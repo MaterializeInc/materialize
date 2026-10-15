@@ -263,9 +263,12 @@ def run_one_scenario(
             # Limit variation from huge pages and freed pages awaiting purge.
             # Allow a second for reuse. Immediate purging slowed index hydration
             # from 603 ms to 789 ms in a local run.
+            # jemalloc reads the prefixed variable. Images from before the prefix
+            # read `MALLOC_CONF`, and a comparison can run one of each.
             for service in (mz, clusterd):
-                service.config["environment"].append(
-                    "MALLOC_CONF=thp:never,dirty_decay_ms:1000,muzzy_decay_ms:0"
+                service.config["environment"].extend(
+                    f"{name}=thp:never,dirty_decay_ms:1000,muzzy_decay_ms:0"
+                    for name in ("_RJEM_MALLOC_CONF", "MALLOC_CONF")
                 )
 
         start_overridden_mz_clusterd_and_cockroach(
