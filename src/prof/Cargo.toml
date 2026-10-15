@@ -15,6 +15,7 @@ anyhow.workspace = true
 backtrace.workspace = true
 jemalloc_pprof = { workspace = true, optional = true }
 pprof_util.workspace = true
+mz-alloc-track = { path = "../alloc-track", optional = true }
 mz-ore = { path = "../ore", default-features = false, features = ["async"] }
 pprof.workspace = true
 tikv-jemalloc-ctl = { workspace = true, optional = true }
@@ -25,3 +26,5 @@ tokio.workspace = true
 default = []
 # Whether to enable profiling features that depend on jemalloc.
 jemalloc = ["tikv-jemalloc-ctl", "jemalloc_pprof"]
+# Whether to enable profiles from the allocation tracker.
+alloc-track = ["dep:mz-alloc-track"]
