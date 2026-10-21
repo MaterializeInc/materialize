@@ -1203,6 +1203,7 @@ fn pack_full_statement_execution_update(
         result_size.into(),
         rows_returned.into(),
         execution_strategy.into(),
+        Datum::UInt64(began_record.throttled_count),
     ]);
     row
 }
