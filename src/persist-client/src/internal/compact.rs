@@ -250,6 +250,10 @@ where
                         }
                     }
 
+                    // Counts whole requests. `applied` and `noop` count every chunk that an
+                    // incremental compaction applies.
+                    metrics.compaction.finished.inc();
+
                     // we can safely ignore errors here, it's possible the caller
                     // wasn't interested in waiting and dropped their receiver
                     let _ = completer.send(Ok(()));
@@ -1151,6 +1155,7 @@ mod tests {
 
     use crate::PersistLocation;
     use crate::batch::BLOB_TARGET_SIZE;
+    use crate::internal::state::ENABLE_INCREMENTAL_COMPACTION;
     use crate::internal::trace::SpineId;
     use crate::tests::{all_ok, expect_fetch_part, new_test_client_cache};
 
@@ -1233,6 +1238,58 @@ mod tests {
         .await;
         assert_eq!(part.desc, res.output.desc);
         assert_eq!(updates, all_ok(&data, 10));
+    }
+
+    #[mz_persist_proc::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
+    async fn finished_counts_requests(dyncfgs: ConfigUpdates) {
+        let cache = new_test_client_cache(&dyncfgs);
+        // Splits the compaction into several chunks, each applied on its own.
+        cache.cfg.set_config(&ENABLE_INCREMENTAL_COMPACTION, true);
+        cache.cfg.set_config(&COMPACTION_MEMORY_BOUND_BYTES, 0);
+        cache.cfg.set_config(&COMPACTION_HEURISTIC_MIN_INPUTS, 1);
+        let (mut write, _) = cache
+            .open(PersistLocation::new_in_mem())
+            .await
+            .expect("client construction failed")
+            .expect_open::<String, String, u64, i64>(ShardId::new())
+            .await;
+
+        // Compaction needs the schema id of its inputs.
+        write.try_register_schema().await;
+
+        let mut inputs = vec![];
+        for i in 0..4 {
+            let t = u64::cast_from(i);
+            let update = ((t.to_string(), "val".to_owned()), t, 1);
+            let batch = write.expect_batch(&[update], t, t + 1).await;
+            inputs.push(IdHollowBatch {
+                batch: Arc::new(batch.into_hollow_batch()),
+                id: SpineId(i, i + 1),
+            });
+        }
+        let req = CompactReq {
+            shard_id: write.machine.shard_id(),
+            desc: Description::new(
+                Antichain::from_elem(0),
+                Antichain::from_elem(4),
+                Antichain::from_elem(10),
+            ),
+            inputs,
+        };
+        let compactor = write.compact.as_ref().expect("compaction hard disabled");
+        compactor
+            .compact_and_apply_background(req, &write.machine)
+            .expect("listener")
+            .await
+            .expect("channel closed")
+            .expect("compaction success");
+
+        let metrics = &write.metrics.compaction;
+        assert_eq!(metrics.requested.get(), 1);
+        // The inputs are not part of the shard, so no chunk applies.
+        assert!(metrics.noop.get() > 1, "expected several chunks");
+        assert_eq!(metrics.finished.get(), 1);
     }
 
     #[mz_persist_proc::test(tokio::test)]

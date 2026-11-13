@@ -822,6 +822,7 @@ pub struct CompactionMetrics {
     pub(crate) timed_out: IntCounter,
     pub(crate) failed: IntCounter,
     pub(crate) noop: IntCounter,
+    pub(crate) finished: IntCounter,
     pub(crate) seconds: Counter,
     pub(crate) concurrency_waits: IntCounter,
     pub(crate) queued_seconds: Counter,
@@ -894,6 +895,10 @@ impl CompactionMetrics {
             noop: registry.register(metric!(
                 name: "mz_persist_compaction_noop",
                 help: "count of compactions discarded (obsolete)",
+            )),
+            finished: registry.register(metric!(
+                name: "mz_persist_compaction_finished",
+                help: "count of background compaction requests that finished, whatever their outcome",
             )),
             seconds: registry.register(metric!(
                 name: "mz_persist_compaction_seconds",
