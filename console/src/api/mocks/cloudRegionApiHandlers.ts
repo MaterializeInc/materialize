@@ -62,3 +62,12 @@ export const buildNetworkErrorRegionResponse = () =>
   http.get("*/api/region/:cloudProvider/:region", () => {
     return HttpResponse.error();
   });
+
+export const buildCreateRegionResponse = (
+  regionState: Region["regionState"] = "enablement-pending",
+  status = 202,
+) =>
+  http.patch("*/api/region/:cloudProvider/:region", () => {
+    const response: Region = { regionState };
+    return HttpResponse.json(response, { status });
+  });

@@ -1,0 +1,146 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+import {
+  QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { millisecondsInSecond } from "date-fns/constants";
+
+import {
+  buildGlobalQueryKey,
+  buildQueryKeyPart,
+} from "~/api/buildQueryKeySchema";
+import {
+  ByocStack,
+  ByocStackGrant,
+  createByocStack,
+  CreateByocStackRequest,
+  createRegion,
+  getByocStack,
+  getRegion,
+  grantByocStack,
+  listByocStacks,
+} from "~/api/cloudGlobalApi";
+
+/** The global API serves a stack's environment as region `byoc/<stack name>`. */
+const BYOC_CLOUD_PROVIDER = "byoc";
+
+const SETUP_POLL_INTERVAL_MS = 15 * millisecondsInSecond;
+
+export const byocQueryKeys = {
+  all: () => buildGlobalQueryKey("byoc"),
+  stacks: () => [...byocQueryKeys.all(), buildQueryKeyPart("stacks")] as const,
+  stack: (name: string) =>
+    [...byocQueryKeys.all(), buildQueryKeyPart("stack", { name })] as const,
+  environment: (stackName: string) =>
+    [
+      ...byocQueryKeys.all(),
+      buildQueryKeyPart("environment", { stackName }),
+    ] as const,
+};
+
+export function useByocStacks() {
+  return useQuery({
+    queryKey: byocQueryKeys.stacks(),
+    queryFn: async ({ signal }) => {
+      const response = await listByocStacks({ signal });
+      return response.data.data;
+    },
+  });
+}
+
+/** A BYOC stack, polled until it is Ready. */
+export function useByocStack(name: string) {
+  return useQuery({
+    queryKey: byocQueryKeys.stack(name),
+    queryFn: async ({ queryKey, signal }) => {
+      const [, { name: stackName }] = queryKey;
+      const response = await getByocStack(stackName, { signal });
+      return response.data;
+    },
+    refetchInterval: (query) =>
+      query.state.data?.phase === "Ready" ? false : SETUP_POLL_INTERVAL_MS,
+  });
+}
+
+/** A BYOC stack's environment, polled until it is enabled. */
+export function useByocEnvironment(stackName: string) {
+  return useQuery({
+    queryKey: byocQueryKeys.environment(stackName),
+    queryFn: async ({ queryKey, signal }) => {
+      const [, { stackName: name }] = queryKey;
+      const response = await getRegion(BYOC_CLOUD_PROVIDER, name, { signal });
+      return response.data;
+    },
+    refetchInterval: (query) =>
+      query.state.data?.regionState === "enabled"
+        ? false
+        : SETUP_POLL_INTERVAL_MS,
+  });
+}
+
+function cacheStack(queryClient: QueryClient, stack: ByocStack) {
+  queryClient.setQueryData(byocQueryKeys.stack(stack.name), stack);
+  return queryClient.invalidateQueries({ queryKey: byocQueryKeys.stacks() });
+}
+
+/**
+ * Creates a BYOC stack. A GCP stack waits for `useGrantByocStack` before it
+ * provisions.
+ */
+export function useCreateByocStack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (request: CreateByocStackRequest) => {
+      const response = await createByocStack(request);
+      return response.data;
+    },
+    onSuccess: (stack) => cacheStack(queryClient, stack),
+  });
+}
+
+/** Sets or replaces a GCP stack's grant, which starts a waiting stack. */
+export function useGrantByocStack() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      name,
+      grant,
+    }: {
+      name: string;
+      grant: ByocStackGrant;
+    }) => {
+      const response = await grantByocStack(name, grant);
+      return response.data;
+    },
+    onSuccess: (stack) => cacheStack(queryClient, stack),
+  });
+}
+
+/**
+ * Creates a BYOC stack's environment. It can run right after the stack is
+ * created: the stack-deployer waits for the stack to be Ready before it
+ * provisions the environment.
+ */
+export function useCreateByocEnvironment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (stackName: string) => {
+      await createRegion(BYOC_CLOUD_PROVIDER, stackName);
+      return stackName;
+    },
+    onSuccess: (stackName) =>
+      queryClient.invalidateQueries({
+        queryKey: byocQueryKeys.environment(stackName),
+      }),
+  });
+}
