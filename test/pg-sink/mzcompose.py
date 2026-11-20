@@ -438,3 +438,55 @@ def workflow_crash_around_commit(
             )
             kill_clusterd(c)
             verify(c)
+
+
+def workflow_stale_progress_row(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """A new environment sinks into a database that an earlier environment
+    left its progress rows in.
+
+    Sink ids count up from the same start in every environment, so the new
+    sinks have the ids of the old ones, and find progress rows under them
+    that are not theirs. They have to write their snapshot all the same, and
+    must not take a frontier from those rows as their own progress.
+    """
+    start(c, "postgres", "materialized")
+    setup(c, rows=1_000)
+    verify(c)
+    old_ids = c.sql_query(
+        "SELECT id FROM mz_sinks WHERE name LIKE 'wf_%' ORDER BY name"
+    )
+
+    c.kill("materialized")
+    c.rm("materialized")
+    c.rm_volumes("mzdata")
+    c.up("materialized")
+
+    setup(c, rows=500, schema="pgsink_wf_second", keep_progress=True)
+    new_ids = c.sql_query(
+        "SELECT id FROM mz_sinks WHERE name LIKE 'wf_%' ORDER BY name"
+    )
+    assert (
+        old_ids == new_ids
+    ), f"the new environment did not reuse the sink ids, so this tested nothing: {old_ids} then {new_ids}"
+
+    # Once each sink has either written its snapshot or halted, Materialize
+    # has to come back from a restart, and the targets have to hold the new
+    # table's rows.
+    td(
+        c,
+        """
+        $ set-sql-timeout duration=300s
+
+        > SELECT count(*)
+          FROM mz_sinks s
+          WHERE s.name LIKE 'wf_%'
+            AND (
+              EXISTS (SELECT 1 FROM mz_internal.mz_sink_statistics st WHERE st.id = s.id AND st.messages_committed > 0)
+              OR EXISTS (SELECT 1 FROM mz_internal.mz_sink_status_history h WHERE h.sink_id = s.id AND h.status = 'stalled')
+            )
+        2
+        """,
+    )
+    c.kill("materialized")
+    c.up("materialized")
+    verify(c, schema="pgsink_wf_second")
