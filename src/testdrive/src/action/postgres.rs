@@ -9,8 +9,10 @@
 
 mod connect;
 mod execute;
+mod query;
 mod verify_slot;
 
 pub use connect::run_connect;
 pub use execute::run_execute;
+pub use query::run_query;
 pub use verify_slot::run_verify_slot;
