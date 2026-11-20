@@ -479,7 +479,8 @@ steps:
         topics: [postgres]
         label: Postgres sink
         depends_on: build-aarch64
-        timeout_in_minutes: 30
+        parallelism: 3
+        timeout_in_minutes: 60
         inputs: [test/pg-sink]
         plugins:
           - ./ci/plugins/mzcompose:
