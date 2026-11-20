@@ -2274,6 +2274,89 @@ mod tests {
         windows_match_model(Shape::Keyless);
     }
 
+    /// Sinks arbitrary values of every supported type that
+    /// `SqlScalarType::enumerate` lists, each as a column of its own, and
+    /// checks that PostgreSQL takes every row.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // needs a database
+    fn arbitrary_values_are_accepted() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        if runtime.block_on(connect_test()).is_none() {
+            return;
+        }
+        let mut builder = RelationDesc::builder();
+        let mut types = Vec::new();
+        let unconstrained = [SqlScalarType::Numeric { max_scale: None }];
+        for typ in SqlScalarType::enumerate().iter().chain(&unconstrained) {
+            if !expect_supported(typ) || types.contains(typ) {
+                continue;
+            }
+            // The generator does not fit its values to a scale or a length,
+            // so they would not be values of these types.
+            if matches!(
+                typ,
+                SqlScalarType::Numeric { max_scale: Some(_) }
+                    | SqlScalarType::Char { length: Some(_) }
+            ) {
+                continue;
+            }
+            // TODO: The DDL for a timestamp with a precision is not valid
+            // PostgreSQL, so a table with such a column cannot be created.
+            // See test/pg-sink/types-timestamp-precision.td.
+            if matches!(
+                typ,
+                SqlScalarType::Timestamp { precision: Some(_) }
+                    | SqlScalarType::TimestampTz { precision: Some(_) }
+            ) {
+                continue;
+            }
+            builder = builder.with_column(format!("c{}", types.len()), typ.clone().nullable(true));
+            types.push(typ.clone());
+        }
+        let desc = builder.finish();
+        // PostgreSQL has no NUL character in `text` or in `jsonb` strings.
+        fn has_nul(datum: Datum) -> bool {
+            match datum {
+                Datum::String(s) => s.contains('\0'),
+                Datum::List(list) => list.iter().any(has_nul),
+                Datum::Map(map) => map.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+                Datum::Array(array) => array.elements().iter().any(has_nul),
+                _ => false,
+            }
+        }
+        let row = mz_repr::arb_row_for_relation(&desc)
+            .prop_filter("NUL character", |row| !row.iter().any(has_nul));
+        let rows = prop::collection::vec(row, 1..8);
+        proptest!(ProptestConfig::with_cases(64), |(rows in rows)| {
+            runtime.block_on(async {
+                let (client, fx) = Fixture::with(&desc, None).await.unwrap();
+                let (epoch, _) = claim_progress_row(&client, &fx.statements, 0).await.unwrap();
+                let mut writer = Writer::new(&client, &fx.statements, epoch).await.unwrap();
+                writer.begin(Timestamp::from(0)).await.unwrap();
+                for row in &rows {
+                    let bytes = fx.encode(row.iter(), 0, 1);
+                    writer.stage(&bytes, Diff::ONE).await.unwrap();
+                }
+                let committed = writer.commit(&frontier(1)).await;
+                let result = match committed {
+                    Ok(n) => {
+                        prop_assert_eq!(n, u64::cast_from(rows.len()));
+                        Ok(())
+                    }
+                    Err(err) => Err(TestCaseError::fail(format!(
+                        "{}",
+                        err.display_with_causes()
+                    ))),
+                };
+                if result.is_err() {
+                    batch_execute(&client, sql!("ROLLBACK")).await.unwrap();
+                }
+                fx.drop(&client).await;
+                result
+            })?;
+        });
+    }
+
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] // needs a database
     async fn concurrent_setup_does_not_collide() {
