@@ -97,8 +97,10 @@ humantime.workspace = true
 mz-build-info = { path = "../build-info" }
 mz-persist = { path = "../persist" }
 mz-http-util = { path = "../http-util" }
+mz-repr = { path = "../repr", features = ["proptest"] }
 mz-orchestrator-tracing = { path = "../orchestrator-tracing" }
 itertools.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
