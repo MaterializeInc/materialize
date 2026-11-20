@@ -1229,7 +1229,10 @@ fn column_ddl(name: &str, typ: &SqlScalarType, nullable: bool) -> Sql {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use mz_repr::GlobalId;
+    use proptest::prelude::*;
     use tokio_postgres::NoTls;
 
     use super::*;
@@ -1244,18 +1247,27 @@ mod tests {
     }
 
     impl Fixture {
-        /// Keys the sink on `id` unless `keyed` is false.
+        /// Sinks `id int NOT NULL, v text`, keyed on `id` unless `keyed` is
+        /// false.
         async fn new(keyed: bool) -> Option<(tokio_postgres::Client, Fixture)> {
-            let client = connect_test().await?;
-            let unique = uuid::Uuid::new_v4();
-            let schema = format!("pgsink_test_{}", unique.simple());
-            let sink_id = GlobalId::User(unique.as_u64_pair().0);
             let desc = RelationDesc::builder()
                 .with_column("id", SqlScalarType::Int32.nullable(false))
                 .with_column("v", SqlScalarType::String.nullable(true))
                 .finish();
             let key: Option<&[usize]> = keyed.then_some(&[0]);
-            let statements = Statements::new(&schema, "target", &desc, key, sink_id).unwrap();
+            Fixture::with(&desc, key).await
+        }
+
+        async fn with(
+            desc: &RelationDesc,
+            key: Option<&[usize]>,
+        ) -> Option<(tokio_postgres::Client, Fixture)> {
+            let client = connect_test().await?;
+            take_turn(&client).await;
+            let unique = uuid::Uuid::new_v4();
+            let schema = format!("pgsink_test_{}", unique.simple());
+            let sink_id = GlobalId::User(unique.as_u64_pair().0);
+            let statements = Statements::new(&schema, "target", desc, key, sink_id).unwrap();
             batch_execute(&client, sql!("CREATE SCHEMA {}", Sql::ident(&schema)))
                 .await
                 .unwrap();
@@ -1266,16 +1278,25 @@ mod tests {
                 schema,
                 sink_id,
                 statements,
-                stage_typ: stage_relation_type(&desc).unwrap(),
+                stage_typ: stage_relation_type(desc).unwrap(),
             };
             Some((client, fixture))
         }
 
         fn row(&self, id: i32, v: Option<&str>, time: u64, diff: i64) -> Vec<u8> {
             let v = v.map_or(Datum::Null, Datum::String);
+            self.encode([Datum::Int32(id), v], time, diff)
+        }
+
+        fn encode<'d>(
+            &self,
+            source: impl IntoIterator<Item = Datum<'d>>,
+            time: u64,
+            diff: i64,
+        ) -> Vec<u8> {
             encode_stage_row(
                 &mut Row::default(),
-                [Datum::Int32(id), v],
+                source,
                 &self.stage_typ,
                 Timestamp::from(time),
                 Diff::from(diff),
@@ -1289,6 +1310,26 @@ mod tests {
                 sql!(
                     "SELECT id, v FROM {}.target ORDER BY id",
                     Sql::ident(&self.schema)
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+            rows.iter().map(|row| (row.get(0), row.get(1))).collect()
+        }
+
+        /// The `id` and `v` columns of every row of `table`.
+        async fn model_rows(
+            &self,
+            client: &tokio_postgres::Client,
+            table: &str,
+        ) -> Vec<(Option<i32>, Option<String>)> {
+            let rows = mz_postgres_util::query(
+                client,
+                sql!(
+                    "SELECT id, v FROM {}.{}",
+                    Sql::ident(&self.schema),
+                    Sql::ident(table)
                 ),
                 &[],
             )
@@ -1325,6 +1366,25 @@ mod tests {
             connection.await.unwrap();
         });
         Some(client)
+    }
+
+    /// Blocks until no other test is using the database, and keeps the turn
+    /// until `client` disconnects.
+    ///
+    /// Sinks into one database are not independent of each other. Every
+    /// window is a SERIALIZABLE transaction that reads and writes the shared
+    /// progress table, and when the transactions of two sinks overlap,
+    /// PostgreSQL may fail one with "could not serialize access due to
+    /// read/write dependencies among transactions". A running sink halts and
+    /// tries the window again. A test fails, so tests take turns. The lock
+    /// is PostgreSQL's because the tests may run in separate processes.
+    async fn take_turn(client: &tokio_postgres::Client) {
+        batch_execute(
+            client,
+            sql!("SELECT pg_advisory_lock({})", Sql::from(SETUP_LOCK + 1)),
+        )
+        .await
+        .unwrap();
     }
 
     fn frontier(time: u64) -> Antichain<Timestamp> {
@@ -1673,5 +1733,703 @@ mod tests {
             .await
             .unwrap();
         fx.drop(&client).await;
+    }
+    /// Whether a Postgres sink can write a column of `typ`.
+    ///
+    /// NOTE: This has no wildcard arm on purpose. A new type has to be placed
+    /// in one of the arms before the tests compile, which is the moment to
+    /// decide whether PostgreSQL has it.
+    fn expect_supported(typ: &SqlScalarType) -> bool {
+        match typ {
+            SqlScalarType::Bool
+            | SqlScalarType::Int16
+            | SqlScalarType::Int32
+            | SqlScalarType::Int64
+            | SqlScalarType::Float32
+            | SqlScalarType::Float64
+            | SqlScalarType::Numeric { .. }
+            | SqlScalarType::Date
+            | SqlScalarType::Time
+            | SqlScalarType::Timestamp { .. }
+            | SqlScalarType::TimestampTz { .. }
+            | SqlScalarType::Interval
+            | SqlScalarType::PgLegacyChar
+            | SqlScalarType::PgLegacyName
+            | SqlScalarType::Bytes
+            | SqlScalarType::String
+            | SqlScalarType::Char { .. }
+            | SqlScalarType::VarChar { .. }
+            | SqlScalarType::Jsonb
+            | SqlScalarType::Uuid
+            | SqlScalarType::Oid
+            | SqlScalarType::RegProc
+            | SqlScalarType::RegType
+            | SqlScalarType::RegClass => true,
+            SqlScalarType::UInt16
+            | SqlScalarType::UInt32
+            | SqlScalarType::UInt64
+            | SqlScalarType::List { .. }
+            | SqlScalarType::Record { .. }
+            | SqlScalarType::Map { .. }
+            | SqlScalarType::Int2Vector
+            | SqlScalarType::MzTimestamp
+            | SqlScalarType::MzAclItem
+            | SqlScalarType::AclItem => false,
+            SqlScalarType::Array(element)
+            | SqlScalarType::Range {
+                element_type: element,
+            } => expect_supported(element),
+        }
+    }
+
+    /// The types the tests run over: every one `SqlScalarType::enumerate`
+    /// lists, and the containers it leaves out.
+    fn all_types() -> Vec<SqlScalarType> {
+        let mut types = SqlScalarType::enumerate().to_vec();
+        types.push(SqlScalarType::AclItem);
+        let int = || Box::new(SqlScalarType::Int32);
+        types.push(SqlScalarType::List {
+            element_type: int(),
+            custom_id: None,
+        });
+        types.push(SqlScalarType::Map {
+            value_type: int(),
+            custom_id: None,
+        });
+        types.push(SqlScalarType::Record {
+            fields: [("f".into(), SqlScalarType::Int32.nullable(true))].into(),
+            custom_id: None,
+        });
+        for element in [
+            SqlScalarType::Int32,
+            SqlScalarType::Int64,
+            SqlScalarType::Numeric { max_scale: None },
+            SqlScalarType::Date,
+            SqlScalarType::Timestamp { precision: None },
+            SqlScalarType::TimestampTz { precision: None },
+        ] {
+            types.push(SqlScalarType::Range {
+                element_type: Box::new(element),
+            });
+        }
+        types
+    }
+
+    #[mz_ore::test]
+    fn type_support_is_decided_for_every_type() {
+        for typ in all_types() {
+            assert_eq!(
+                check_postgres_type(&typ).is_ok(),
+                expect_supported(&typ),
+                "{typ:?}"
+            );
+            let array = SqlScalarType::Array(Box::new(typ.clone()));
+            assert_eq!(
+                check_postgres_type(&array).is_ok(),
+                expect_supported(&typ),
+                "{array:?}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn unsupported_type_is_reported_with_its_column() {
+        let desc = RelationDesc::builder()
+            .with_column("fine", SqlScalarType::Int32.nullable(false))
+            .with_column("big", SqlScalarType::UInt64.nullable(true))
+            .finish();
+        let err = stage_relation_type(&desc).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "column big: type uint8 is not supported by Postgres sinks"
+        );
+        for reserved in [TIMESTAMP_COLUMN, DIFF_COLUMN] {
+            let desc = RelationDesc::builder()
+                .with_column(reserved, SqlScalarType::Int32.nullable(false))
+                .finish();
+            let err = stage_relation_type(&desc).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("column name {reserved} is reserved by Postgres sinks")
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn column_ddl_names_the_postgres_type() {
+        use mz_repr::adt::char::CharLength;
+        use mz_repr::adt::numeric::NumericMaxScale;
+        use mz_repr::adt::varchar::VarCharMaxLength;
+
+        let cases = [
+            (SqlScalarType::Bool, r#""c" boolean"#),
+            (SqlScalarType::Int16, r#""c" smallint"#),
+            (SqlScalarType::Int32, r#""c" integer"#),
+            (SqlScalarType::Int64, r#""c" bigint"#),
+            (SqlScalarType::Float32, r#""c" real"#),
+            (SqlScalarType::Float64, r#""c" double precision"#),
+            (SqlScalarType::Numeric { max_scale: None }, r#""c" numeric"#),
+            (
+                SqlScalarType::Numeric {
+                    max_scale: Some(NumericMaxScale::try_from(2_i64).unwrap()),
+                },
+                r#""c" numeric(39,2)"#,
+            ),
+            (SqlScalarType::String, r#""c" text"#),
+            (
+                SqlScalarType::VarChar { max_length: None },
+                r#""c" character varying"#,
+            ),
+            (
+                SqlScalarType::VarChar {
+                    max_length: Some(VarCharMaxLength::try_from(5_i64).unwrap()),
+                },
+                r#""c" character varying(5)"#,
+            ),
+            (
+                SqlScalarType::Char {
+                    length: Some(CharLength::try_from(5_i64).unwrap()),
+                },
+                r#""c" character(5)"#,
+            ),
+            (SqlScalarType::PgLegacyChar, r#""c" "char""#),
+            (SqlScalarType::PgLegacyName, r#""c" name"#),
+            (SqlScalarType::Bytes, r#""c" bytea"#),
+            (SqlScalarType::Date, r#""c" date"#),
+            (SqlScalarType::Time, r#""c" time"#),
+            (
+                SqlScalarType::Timestamp { precision: None },
+                r#""c" timestamp without time zone"#,
+            ),
+            (
+                SqlScalarType::TimestampTz { precision: None },
+                r#""c" timestamp with time zone"#,
+            ),
+            (SqlScalarType::Interval, r#""c" interval"#),
+            (SqlScalarType::Jsonb, r#""c" jsonb"#),
+            (SqlScalarType::Uuid, r#""c" uuid"#),
+            (SqlScalarType::Oid, r#""c" oid"#),
+            (
+                SqlScalarType::Array(Box::new(SqlScalarType::Int32)),
+                r#""c" integer[]"#,
+            ),
+            (
+                SqlScalarType::Range {
+                    element_type: Box::new(SqlScalarType::Int32),
+                },
+                r#""c" int4range"#,
+            ),
+        ];
+        for (typ, expected) in cases {
+            assert_eq!(column_ddl("c", &typ, true).as_str(), expected, "{typ:?}");
+            assert_eq!(
+                column_ddl("c", &typ, false).as_str(),
+                format!("{expected} NOT NULL"),
+                "{typ:?}"
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn statements_follow_the_shape_of_the_key() {
+        let desc = |id_nullable, v_nullable| {
+            RelationDesc::builder()
+                .with_column("id", SqlScalarType::Int32.nullable(id_nullable))
+                .with_column("v", SqlScalarType::String.nullable(v_nullable))
+                .finish()
+        };
+        let build = |desc: &RelationDesc, key: Option<&[usize]>| {
+            Statements::new("s", "t", desc, key, GlobalId::User(1)).unwrap()
+        };
+
+        // A key with no nullable column is the primary key.
+        let keyed = build(&desc(false, true), Some(&[0]));
+        let ddl = keyed.create_tables.as_str();
+        assert!(ddl.contains(r#"PRIMARY KEY ("id")"#), "{ddl}");
+        assert!(!ddl.contains("CREATE INDEX"), "{ddl}");
+        let Apply::Keyed(apply) = &keyed.apply else {
+            panic!("expected a keyed apply");
+        };
+        let apply = apply.as_str();
+        assert!(apply.contains(r#"t."id" = l."id""#), "{apply}");
+        assert!(apply.contains(r#"SET "v" = l."v""#), "{apply}");
+
+        // A key with a nullable column is an index, matched with a
+        // comparison under which NULL equals NULL.
+        let nullable = build(&desc(true, true), Some(&[0]));
+        let ddl = nullable.create_tables.as_str();
+        assert!(!ddl.contains(r#"PRIMARY KEY ("id")"#), "{ddl}");
+        assert!(
+            ddl.contains(r#"CREATE INDEX IF NOT EXISTS "t_mz_key_idx" ON "s"."t" ("id")"#),
+            "{ddl}"
+        );
+        let Apply::Keyed(apply) = &nullable.apply else {
+            panic!("expected a keyed apply");
+        };
+        let apply = apply.as_str();
+        assert!(
+            apply.contains(r#"t."id" IS NOT DISTINCT FROM l."id""#),
+            "{apply}"
+        );
+
+        // A key of every column leaves nothing to update.
+        let whole = build(&desc(false, false), Some(&[0, 1]));
+        let ddl = whole.create_tables.as_str();
+        assert!(ddl.contains(r#"PRIMARY KEY ("id", "v")"#), "{ddl}");
+        let Apply::Keyed(apply) = &whole.apply else {
+            panic!("expected a keyed apply");
+        };
+        let apply = apply.as_str();
+        assert!(!apply.contains(" SET "), "{apply}");
+        assert!(apply.contains("updated AS (SELECT 1 FROM"), "{apply}");
+
+        // No key, no index.
+        let keyless = build(&desc(true, true), None);
+        let ddl = keyless.create_tables.as_str();
+        assert!(!ddl.contains(r#"PRIMARY KEY ("id""#), "{ddl}");
+        assert!(!ddl.contains("CREATE INDEX"), "{ddl}");
+        assert!(matches!(keyless.apply, Apply::Keyless { .. }));
+    }
+
+    #[mz_ore::test]
+    fn statements_quote_every_name() {
+        let schema = r#"zq"schema"#;
+        let table = "zq table";
+        let column = r#"zq"col umn"#;
+        let desc = RelationDesc::builder()
+            .with_column("Zq", SqlScalarType::Int32.nullable(false))
+            .with_column(column, SqlScalarType::String.nullable(true))
+            .finish();
+        for key in [Some(&[0_usize][..]), None] {
+            let statements = Statements::new(schema, table, &desc, key, GlobalId::User(1)).unwrap();
+            let mut all = vec![
+                statements.create_tables.as_str().to_string(),
+                statements.create_stage.as_str().to_string(),
+                statements.copy.as_str().to_string(),
+            ];
+            match &statements.apply {
+                Apply::Keyed(apply) => all.push(apply.as_str().to_string()),
+                Apply::Keyless { insert, retract } => {
+                    all.push(insert.as_str().to_string());
+                    all.push(retract.as_str().to_string());
+                }
+            }
+            for statement in all {
+                // Take out every correctly quoted occurrence, as an
+                // identifier or as a string literal. What is left must not
+                // mention the names at all.
+                let mut rest = statement.clone();
+                for quoted in [
+                    r#"'"zq""schema"."zq table"'"#,
+                    r#""zq""schema""#,
+                    r#""zq table""#,
+                    r#""zq""col umn""#,
+                    r#""Zq""#,
+                    r#""zq table_mz_key_idx""#,
+                    r#"'zq"schema'"#,
+                    r#"'zq table'"#,
+                ] {
+                    rest = rest.replace(quoted, "");
+                }
+                for raw in ["zq", "Zq"] {
+                    assert!(!rest.contains(raw), "unquoted {raw} in {statement}");
+                }
+            }
+        }
+    }
+
+    #[mz_ore::test]
+    fn frontiers_map_to_bigints() {
+        assert_eq!(frontier_bound(&frontier(0)).unwrap(), 0);
+        assert_eq!(frontier_bound(&frontier(5)).unwrap(), 5);
+        assert_eq!(frontier_bound(&Antichain::new()).unwrap(), i64::MAX);
+        let max = u64::try_from(i64::MAX).unwrap();
+        assert_eq!(timestamp_to_i64(Timestamp::from(max)).unwrap(), i64::MAX);
+        assert!(timestamp_to_i64(Timestamp::from(max + 1)).is_err());
+        assert!(frontier_bound(&frontier(u64::MAX)).is_err());
+    }
+
+    /// One row of the two column relation the model tests sink.
+    type ModelRow = (Option<i32>, Option<String>);
+
+    /// The shapes of sink the model test runs.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Shape {
+        /// `id int NOT NULL, v text`, keyed on `id`.
+        Keyed,
+        /// `id int, v text`, keyed on `id`, which may be NULL.
+        NullableKey,
+        /// `id int NOT NULL, v text NOT NULL`, keyed on both.
+        WholeRowKey,
+        /// `id int, v text`, with no key.
+        Keyless,
+    }
+
+    impl Shape {
+        fn desc(self) -> RelationDesc {
+            let (id_nullable, v_nullable) = match self {
+                Shape::Keyed => (false, true),
+                Shape::NullableKey | Shape::Keyless => (true, true),
+                Shape::WholeRowKey => (false, false),
+            };
+            RelationDesc::builder()
+                .with_column("id", SqlScalarType::Int32.nullable(id_nullable))
+                .with_column("v", SqlScalarType::String.nullable(v_nullable))
+                .finish()
+        }
+
+        fn key(self) -> Option<&'static [usize]> {
+            match self {
+                Shape::Keyed | Shape::NullableKey => Some(&[0]),
+                Shape::WholeRowKey => Some(&[0, 1]),
+                Shape::Keyless => None,
+            }
+        }
+
+        /// The rows the relation can hold, grouped by key. A keyed relation
+        /// holds at most one row of each group at a time. The keyless one
+        /// has a single group and holds any number of copies of each row.
+        fn groups(self) -> Vec<Vec<ModelRow>> {
+            let ids: &[Option<i32>] = match self {
+                Shape::Keyed | Shape::WholeRowKey => &[Some(1), Some(2), Some(3)],
+                Shape::NullableKey | Shape::Keyless => &[None, Some(1), Some(2)],
+            };
+            let values: &[Option<&str>] = match self {
+                Shape::WholeRowKey => &[Some("a"), Some("b")],
+                _ => &[None, Some("a"), Some("b")],
+            };
+            let rows = |id: &Option<i32>| -> Vec<ModelRow> {
+                values.iter().map(|v| (*id, v.map(String::from))).collect()
+            };
+            match self {
+                Shape::Keyed | Shape::NullableKey => ids.iter().map(rows).collect(),
+                Shape::WholeRowKey => ids.iter().flat_map(rows).map(|row| vec![row]).collect(),
+                Shape::Keyless => vec![ids.iter().flat_map(rows).collect()],
+            }
+        }
+
+        /// The contents of the relation at one timestamp: how many copies of
+        /// each row of each group it holds.
+        fn state(self) -> BoxedStrategy<Vec<Vec<i64>>> {
+            let groups = self.groups();
+            match self {
+                Shape::Keyless => groups
+                    .iter()
+                    .map(|rows| prop::collection::vec(0..=2_i64, rows.len()))
+                    .collect::<Vec<_>>()
+                    .boxed(),
+                _ => groups
+                    .iter()
+                    .map(|rows| {
+                        let len = rows.len();
+                        prop::option::of(0..len).prop_map(move |present| {
+                            (0..len)
+                                .map(|i| i64::from(Some(i) == present))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .boxed(),
+            }
+        }
+    }
+
+    /// Applies random windows to a real target table and compares it with a
+    /// model after each one.
+    ///
+    /// A window is a run of consecutive states of the relation, one per
+    /// timestamp, staged as the differences between them. So a window holds
+    /// keys that are created, changed, dropped and recreated in any
+    /// combination, and the target has to end up at the window's last state.
+    /// For the keyed shapes a trigger also checks that no key saw more than
+    /// one row operation.
+    fn windows_match_model(shape: Shape) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        if runtime.block_on(connect_test()).is_none() {
+            return;
+        }
+        let groups = shape.groups();
+        let windows = prop::collection::vec(prop::collection::vec(shape.state(), 1..4), 1..5);
+        proptest!(ProptestConfig::with_cases(48), |(windows in windows)| {
+            runtime.block_on(async {
+                let (client, fx) = Fixture::with(&shape.desc(), shape.key()).await.unwrap();
+                let (epoch, _) = claim_progress_row(&client, &fx.statements, 0).await.unwrap();
+                let mut writer = Writer::new(&client, &fx.statements, epoch).await.unwrap();
+                batch_execute(
+                    &client,
+                    sql!(
+                        "CREATE TABLE {}.ops (id int, v text); \
+                         CREATE FUNCTION {}.log_op() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                         BEGIN \
+                           IF TG_OP = 'DELETE' THEN \
+                             INSERT INTO {}.ops VALUES (OLD.id, OLD.v); \
+                           ELSE \
+                             INSERT INTO {}.ops VALUES (NEW.id, NEW.v); \
+                           END IF; \
+                           RETURN NULL; \
+                         END $$; \
+                         CREATE TRIGGER log_op AFTER INSERT OR UPDATE OR DELETE ON {}.target \
+                         FOR EACH ROW EXECUTE FUNCTION {}.log_op()",
+                        Sql::ident(&fx.schema),
+                        Sql::ident(&fx.schema),
+                        Sql::ident(&fx.schema),
+                        Sql::ident(&fx.schema),
+                        Sql::ident(&fx.schema),
+                        Sql::ident(&fx.schema),
+                    ),
+                )
+                .await
+                .unwrap();
+
+                let mut state: Vec<Vec<i64>> =
+                    groups.iter().map(|rows| vec![0; rows.len()]).collect();
+                let mut time = 0;
+                for window in &windows {
+                    let lower = time;
+                    let mut staged = 0;
+                    for next in window {
+                        for (g, rows) in groups.iter().enumerate() {
+                            for (r, (id, v)) in rows.iter().enumerate() {
+                                let diff = next[g][r] - state[g][r];
+                                if diff == 0 {
+                                    continue;
+                                }
+                                let datums = [
+                                    id.map_or(Datum::Null, Datum::Int32),
+                                    v.as_deref().map_or(Datum::Null, Datum::String),
+                                ];
+                                let bytes = fx.encode(datums, time, diff);
+                                writer.begin(Timestamp::from(lower)).await.unwrap();
+                                writer.stage(&bytes, Diff::from(diff.abs())).await.unwrap();
+                                staged += diff.unsigned_abs();
+                            }
+                        }
+                        state.clone_from(next);
+                        time += 1;
+                    }
+                    let committed = writer.commit(&frontier(time)).await.unwrap();
+                    prop_assert_eq!(committed, staged);
+                    prop_assert_eq!(fx.frontier(&client).await, i64::try_from(time).unwrap());
+
+                    let mut expected: Vec<ModelRow> = Vec::new();
+                    for (g, rows) in groups.iter().enumerate() {
+                        for (r, row) in rows.iter().enumerate() {
+                            for _ in 0..state[g][r] {
+                                expected.push(row.clone());
+                            }
+                        }
+                    }
+                    expected.sort();
+                    let mut actual = fx.model_rows(&client, "target").await;
+                    actual.sort();
+                    prop_assert_eq!(actual, expected, "after the window ending at {}", time);
+
+                    if shape != Shape::Keyless {
+                        let mut touched = BTreeMap::new();
+                        for row in fx.model_rows(&client, "ops").await {
+                            let group = groups.iter().position(|rows| rows.contains(&row));
+                            *touched.entry(group).or_insert(0) += 1;
+                        }
+                        prop_assert!(
+                            touched.values().all(|n| *n == 1),
+                            "a key saw several row operations in the window ending at {}: {:?}",
+                            time,
+                            touched
+                        );
+                        batch_execute(
+                            &client,
+                            sql!("DELETE FROM {}.ops", Sql::ident(&fx.schema)),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+                fx.drop(&client).await;
+                Ok(())
+            })?;
+        });
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // needs a database
+    fn keyed_windows_match_model() {
+        windows_match_model(Shape::Keyed);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // needs a database
+    fn nullable_key_windows_match_model() {
+        windows_match_model(Shape::NullableKey);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // needs a database
+    fn whole_row_key_windows_match_model() {
+        windows_match_model(Shape::WholeRowKey);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // needs a database
+    fn keyless_windows_match_model() {
+        windows_match_model(Shape::Keyless);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // needs a database
+    async fn concurrent_setup_does_not_collide() {
+        if connect_test().await.is_none() {
+            return;
+        }
+        let desc = RelationDesc::builder()
+            .with_column("id", SqlScalarType::Int32.nullable(false))
+            .finish();
+        let unique = uuid::Uuid::new_v4();
+        let schema = format!("pgsink_test_{}", unique.simple());
+        let admin = connect_test().await.unwrap();
+        take_turn(&admin).await;
+        batch_execute(&admin, sql!("CREATE SCHEMA {}", Sql::ident(&schema)))
+            .await
+            .unwrap();
+
+        // Sinks that start together race each other to create the shared
+        // progress table, and here the same target table as well.
+        let mut setups = Vec::new();
+        for i in 0..8_u64 {
+            let sink_id = GlobalId::User(unique.as_u64_pair().0.wrapping_add(i));
+            let statements =
+                Statements::new(&schema, "target", &desc, Some(&[0]), sink_id).unwrap();
+            setups.push(async move {
+                let client = connect_test().await.unwrap();
+                batch_execute(&client, statements.create_tables.clone()).await
+            });
+        }
+        for result in futures::future::join_all(setups).await {
+            result.unwrap();
+        }
+
+        let row = query_one(
+            &admin,
+            sql!(
+                "SELECT count(*) FROM materialize.sink_progress WHERE sink_schema = {}",
+                Sql::literal(&schema)
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 8);
+        batch_execute(
+            &admin,
+            sql!(
+                "DROP SCHEMA {} CASCADE; DELETE FROM materialize.sink_progress WHERE sink_schema = {}",
+                Sql::ident(&schema),
+                Sql::literal(&schema),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // needs a database
+    async fn large_windows_are_staged_in_chunks() {
+        let Some((client, fx)) = Fixture::new(false).await else {
+            return;
+        };
+        let (epoch, _) = claim_progress_row(&client, &fx.statements, 0)
+            .await
+            .unwrap();
+        let mut writer = Writer::new(&client, &fx.statements, epoch).await.unwrap();
+
+        // 3,000 different rows of about 1 kB cross the chunk size several
+        // times, and one row with a multiplicity of 5,000 crosses it inside
+        // a single call.
+        let value = "x".repeat(1000);
+        writer.begin(Timestamp::from(0)).await.unwrap();
+        for id in 0..3000 {
+            let bytes = fx.row(id, Some(&value), 0, 1);
+            writer.stage(&bytes, Diff::ONE).await.unwrap();
+        }
+        let bytes = fx.row(-1, Some(&value), 0, 5000);
+        assert!(bytes.len() * 5000 > COPY_CHUNK_BYTES);
+        writer.stage(&bytes, Diff::from(5000)).await.unwrap();
+        assert_eq!(writer.commit(&frontier(1)).await.unwrap(), 8000);
+
+        let row = query_one(
+            &client,
+            sql!(
+                "SELECT count(*), count(DISTINCT id), count(*) FILTER (WHERE id = -1), \
+                 min(length(v)), max(length(v)) FROM {}.target",
+                Sql::ident(&fx.schema)
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+        let counts: (i64, i64, i64) = (row.get(0), row.get(1), row.get(2));
+        assert_eq!(counts, (8000, 3001, 5000));
+        assert_eq!((row.get::<_, i32>(3), row.get::<_, i32>(4)), (1000, 1000));
+
+        // Retracting part of the multiplicity leaves the rest.
+        writer.begin(Timestamp::from(1)).await.unwrap();
+        let bytes = fx.row(-1, Some(&value), 1, -1);
+        writer.stage(&bytes, Diff::from(4999)).await.unwrap();
+        assert_eq!(writer.commit(&frontier(2)).await.unwrap(), 4999);
+        let row = query_one(
+            &client,
+            sql!(
+                "SELECT count(*) FROM {}.target WHERE id = -1",
+                Sql::ident(&fx.schema)
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1);
+
+        fx.drop(&client).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // needs a database
+    async fn replica_identity_is_set_only_without_a_primary_key() {
+        async fn replica_identity(client: &tokio_postgres::Client, schema: &str) -> String {
+            let relation = Sql::literal(&format!("{}.target", Sql::ident(schema).as_str()));
+            let query = sql!(
+                "SELECT relreplident::text FROM pg_class WHERE oid = {}::regclass",
+                relation
+            );
+            let row = query_one(client, query, &[]).await.unwrap();
+            row.get(0)
+        }
+
+        // A primary key is a replica identity already.
+        let Some((client, keyed)) = Fixture::new(true).await else {
+            return;
+        };
+        assert_eq!(replica_identity(&client, &keyed.schema).await, "d");
+        keyed.drop(&client).await;
+        // Ends this connection's turn, which the next fixture waits for.
+        drop(client);
+
+        // Without one, deletes need the whole row as the identity.
+        let (client, keyless) = Fixture::new(false).await.unwrap();
+        assert_eq!(replica_identity(&client, &keyless.schema).await, "f");
+
+        // An identity the user chose is left alone, here `NOTHING`.
+        batch_execute(
+            &client,
+            sql!(
+                "ALTER TABLE {}.target REPLICA IDENTITY NOTHING",
+                Sql::ident(&keyless.schema)
+            ),
+        )
+        .await
+        .unwrap();
+        batch_execute(&client, keyless.statements.create_tables.clone())
+            .await
+            .unwrap();
+        assert_eq!(replica_identity(&client, &keyless.schema).await, "n");
+        keyless.drop(&client).await;
     }
 }

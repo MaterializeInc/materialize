@@ -8945,6 +8945,7 @@ dependencies = [
  "pin-project",
  "postgres-replication",
  "prometheus",
+ "proptest",
  "rand 0.8.6",
  "rdkafka",
  "regex",
