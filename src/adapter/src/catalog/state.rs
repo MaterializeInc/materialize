@@ -2570,7 +2570,7 @@ impl CatalogState {
                     &SchemaSpecifier::Temporary,
                     conn_id,
                 )
-                .and_then(|schema| schema.items.get(&name.item))
+                .and_then(|schema| get_schema_entries(schema).get(&name.item))
             {
                 Some(id) => return Ok(self.get_entry(id)),
                 None => search_path.to_vec(),
