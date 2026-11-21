@@ -144,6 +144,18 @@ CREATE TABLE u (i INT); SELECT 1;
 ----
 db error: ERROR: CREATE TABLE u (i int4) cannot be run inside a transaction block
 
+# FROM SOURCE or FROM WEBHOOK in a later statement must not make the first one
+# parse as CREATE TABLE ... FROM SOURCE.
+simple
+CREATE TABLE u (i INT); CREATE TABLE v FROM SOURCE s (REFERENCE r);
+----
+db error: ERROR: CREATE TABLE u (i int4) cannot be run inside a transaction block
+
+simple
+CREATE TABLE u (i INT); CREATE SOURCE w FROM WEBHOOK BODY FORMAT TEXT;
+----
+db error: ERROR: CREATE TABLE u (i int4) cannot be run inside a transaction block
+
 # Multiple reads in the same query string are ok.
 simple
 SELECT 1; SELECT 2
