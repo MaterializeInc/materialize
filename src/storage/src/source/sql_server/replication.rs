@@ -107,16 +107,6 @@ pub(crate) fn render<'scope>(
                 return Ok::<_, TransientError>(());
             }
 
-            let connection_config = source
-                .connection
-                .resolve_config(
-                    &config.config.connection_context.secrets_reader,
-                    &config.config,
-                    InTask::Yes,
-                )
-                .await?;
-            let mut client = mz_sql_server_util::Client::connect(connection_config).await?;
-
             // The decoder is specific to the export, and each export pulls data from a specific capture instance.
             let mut decoder_map: BTreeMap<_, _> = BTreeMap::new();
             // Maps the 'capture instance' to the output index for all outputs of this worker
@@ -146,26 +136,6 @@ pub(crate) fn render<'scope>(
                 initial_lsns.insert(output.output_index, output.initial_lsn);
             }
 
-            if let Some(definite_error) = validate_upstream(&mut client, &source, &config).await? {
-                tracing::warn!(?definite_error, "Restore detected, exiting");
-                return_definite_error(
-                    definite_error,
-                    capture_instances.values().flat_map(|indexes| indexes.iter().copied()),
-                    &mut data_outputs,
-                    data_cap_sets,
-                    &definite_error_handle,
-                    definite_error_cap_set,
-                )
-                .await;
-                return Ok(());
-            }
-
-            let cdc_metrics = PrometheusSqlServerCdcMetrics{inner: &metrics};
-            let mut cdc_handle = client
-                .cdc(capture_instances.keys().cloned(), cdc_metrics)
-                .max_lsn_wait(MAX_LSN_WAIT.get(config.config.config_set()));
-            cdc_handle.wait_for_ready().await?;
-
             // Rewinds need to keep track of 2 timestamps to ensure that
             // all replicas emit the same set of updates for any given timestamp.
             // These are the initial_lsn and snapshot_lsn, where initial_lsn must be
@@ -190,6 +160,38 @@ pub(crate) fn render<'scope>(
                 }
             }
             tracing::debug!("rewinds to process: {rewinds:?}");
+
+            // NOTE: The connection is opened only after the rewind input closes. A connection
+            // opened earlier would sit idle for the whole snapshot.
+            let connection_config = source
+                .connection
+                .resolve_config(
+                    &config.config.connection_context.secrets_reader,
+                    &config.config,
+                    InTask::Yes,
+                )
+                .await?;
+            let mut client = mz_sql_server_util::Client::connect(connection_config).await?;
+
+            if let Some(definite_error) = validate_upstream(&mut client, &source, &config).await? {
+                tracing::warn!(?definite_error, "Restore detected, exiting");
+                return_definite_error(
+                    definite_error,
+                    capture_instances.values().flat_map(|indexes| indexes.iter().copied()),
+                    &mut data_outputs,
+                    data_cap_sets,
+                    &definite_error_handle,
+                    definite_error_cap_set,
+                )
+                .await;
+                return Ok(());
+            }
+
+            let cdc_metrics = PrometheusSqlServerCdcMetrics{inner: &metrics};
+            let mut cdc_handle = client
+                .cdc(capture_instances.keys().cloned(), cdc_metrics)
+                .max_lsn_wait(MAX_LSN_WAIT.get(config.config.config_set()));
+            cdc_handle.wait_for_ready().await?;
 
             // Resumption point is the minimum LSN that has been observed per capture instance.
             let mut resume_lsns = BTreeMap::new();
