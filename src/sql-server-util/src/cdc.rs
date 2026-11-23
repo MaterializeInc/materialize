@@ -59,7 +59,7 @@
 //! After completing the snapshot we use [`crate::inspect::get_changes_asc`] which will return
 //! all changes between a `[lower, upper)` bound of [`Lsn`]s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -342,7 +342,7 @@ pub struct SnapshotFence<'a, M: SqlServerCdcMetrics> {
 
 impl<'a, M: SqlServerCdcMetrics> SnapshotFence<'a, M> {
     /// Locks `tables` against writes in a transaction on `client` and returns once every lock
-    /// is held.
+    /// is held. Each distinct table is locked once, in schema and table name order.
     ///
     /// Each lock waits at most `lock_timeout` for writers to finish, and the call fails if one
     /// does not. If acquiring the locks deadlocks with another session, SQL Server cancels this
@@ -365,19 +365,23 @@ impl<'a, M: SqlServerCdcMetrics> SnapshotFence<'a, M> {
             ))
             .await?;
 
+        // A table with several capture instances appears in `tables` once per instance.
+        let lock_targets: BTreeSet<(&str, &str)> = tables
+            .iter()
+            .map(|table| (&*table.schema_name, &*table.name))
+            .collect();
         let mut gauges = LockGauges {
             metrics,
-            tables: Vec::with_capacity(tables.len()),
+            tables: Vec::with_capacity(lock_targets.len()),
         };
         let mut txn = client.transaction().await?;
-        for table in tables {
-            let qualified_table_name = format!("{}.{}", table.schema_name, table.name);
+        for (schema_name, table_name) in lock_targets {
+            let qualified_table_name = format!("{schema_name}.{table_name}");
             gauges
                 .metrics
                 .snapshot_table_lock_start(&qualified_table_name);
             gauges.tables.push(qualified_table_name);
-            txn.lock_table_shared(&table.schema_name, &table.name)
-                .await?;
+            txn.lock_table_shared(schema_name, table_name).await?;
         }
         txn.create_savepoint(SAVEPOINT_NAME).await?;
         let lsn = txn.get_lsn().await?;
