@@ -29,12 +29,25 @@ catalog implications is when we update everything downstream of those writes.
 Implications are derived from the committed diff, not from the input ops and not
 from sequencer closures.
 
-Why derive from the diff? So a side effect fires identically whether this node
-applied the change or whether it is following a catalog change made by another
-writer. This is the same distributed stance as "No local-only assumptions"
-below, and a more scalable multi-`environmentd` coordinator depends on it (PR
-#29673, `database-issues#8488`). No code applies another node's diff today, but
-the framework is built so that capability is achievable.
+Why derive from the diff? Each owner must enact the change whether it committed
+the transaction or followed another writer. The shared catalog applies committed
+updates and derives implications. The adapter enacts coordinator effects, while
+native replicas reconcile their own execution. This is the same distributed
+stance as "No local-only assumptions" below.
+
+Derived builtin catalog rows have a separate publication owner: only the
+successful committer publishes its commit's diffs. Followers still apply the
+catalog changes and reconstruct local plan metadata, but do not republish those
+rows. Fresh initialization may seed projections. Joining or restarting must not
+reset shared projections or replay full positive snapshots. For these projections
+only, M3 accepts out-of-order publication and persistent inconsistency after
+publication failure. This does not relax user-data or runtime ownership.
+
+Native catalog-driven Paused/Dropped history has the same scoped M3 delivery
+limitation, including synthetic per-replica Paused markers. Only the successful committer
+publishes these events. Followers still enact local effects, and join/restart
+reconstruction emits no historical transitions. Current existence and zero-replica
+placement come from the catalog, not successful delivery of those events.
 
 Two contracts on the implications phase:
 
@@ -43,7 +56,11 @@ Two contracts on the implications phase:
   catalog with unapplied downstream effects cannot be recovered in-process and
   is left to restart and bootstrap.
 - It requires consolidated updates: at most one addition and one retraction per
-  item. See the `apply_catalog_implications` doc comment.
+  item. Catch-up must apply and enact each committed transaction against its own
+  projected catalog before advancing to the next. Flattening a prefix violates
+  this contract. Netting its endpoints also loses intermediate table versions and
+  replacement transitions. See the `apply_catalog_implications` doc comment.
+
 
 #### Legacy paths being migrated away from
 
@@ -85,6 +102,7 @@ transaction nets replacement drops against creates, its implications must queue
 those drops before the creates. An orchestrator can retry a failed create
 indefinitely. Queuing the drop behind it would deadlock a replacement against
 the same physical quota that catalog accounting correctly considered available.
+
 
 ## Correctness Invariants
 
@@ -157,6 +175,7 @@ an in-process counter and assuming no other writer exists --- is incorrect
 unless the backing store is also consulted or the invariant is otherwise
 guaranteed system-wide. Always ask: "does this still work if another node is
 running the same code against the same backing store?"
+
 
 ### Checklist for timestamp-related changes
 
@@ -270,19 +289,19 @@ right state.
 
 Sessions cache catalog snapshots and reuse them while
 `Catalog::transient_revision` is unchanged (see
-`doc/developer/design/20260709_session_catalog_snapshot_cache.md`). Only
-`Catalog::transact` bumps the revision. So when adding a new way to mutate
-the Coordinator's in-memory catalog, either route it through `transact` or
-keep the change invisible to session-visible catalog reads (name resolution,
-planning). Otherwise sessions serve stale catalogs where today they would see
-the change.
+`doc/developer/design/20260709_session_catalog_snapshot_cache.md`). Both
+`Catalog::transact` and committed-update refresh advance the revision when their
+updates affect planning. Classify against the transaction's pre-application state.
+Metadata-only protection and progress must not invalidate that planning context.
+Any other mutation of the coordinator's in-memory catalog must preserve these
+rules, or sessions can reuse stale name resolution and plans.
 
 ### Group commits and generation handover
 
 At runtime, one group committer per `environmentd` serializes txns-shard operations:
 
 ```text
-append / register / forget -> FIFO group committer -> table-write worker -> txns shard
+append / register / detach / forget -> FIFO group committer -> table-write worker
 ```
 
 FIFO ordering prevents an append from overtaking table registration or forgetting. Bootstrap is
@@ -298,12 +317,15 @@ shared oracle write timestamp -> advance catalog upper -> compare-and-append txn
 
 The successful timestamp is applied to the oracle only after the txns write is durable.
 
-On `environmentd` bootstrap in read/write mode:
+#### Generation barrier
+
+On adapter bootstrap:
 
 ```text
 catalog fence -> set up and register tables -> txns write advances table uppers
-              -> snapshot and reset system tables -> start serving
+              -> publish committed builtin updates -> start serving
 ```
+
 
 The snapshots cannot complete until the txns write has advanced the table uppers. Therefore:
 

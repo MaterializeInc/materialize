@@ -7,8 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-// TODO(jkosh44) Move to mz_catalog crate.
-
 //! Persistent metadata storage for the coordinator.
 
 use std::borrow::Cow;
@@ -17,6 +15,23 @@ use std::convert;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use crate::builtin::{
+    BUILTIN_PREFIXES, BuiltinCluster, BuiltinLog, BuiltinSource, BuiltinTable,
+    MZ_CATALOG_SERVER_CLUSTER,
+};
+use crate::config::{
+    AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap, Config, StateConfig,
+};
+use crate::durable::CatalogError as DurableError;
+use crate::durable::{
+    BootstrapArgs, DurableCatalogState, TestCatalogStateBuilder, test_bootstrap_args,
+};
+use crate::expr_cache::{ExpressionCacheHandle, GlobalExpressions, LocalExpressions};
+use crate::memory::error::{Error, ErrorKind};
+use crate::memory::objects::{
+    CatalogCollectionEntry, CatalogEntry, CatalogItem, Cluster, ClusterReplica, Database,
+    NetworkPolicy, Role, RoleAuth, Schema,
+};
 use futures::future::BoxFuture;
 use futures::{Future, FutureExt};
 use itertools::Itertools;
@@ -28,28 +43,10 @@ use mz_adapter_types::bootstrap_builtin_cluster_config::{
 use mz_adapter_types::connection::ConnectionId;
 use mz_audit_log::{EventType, FullNameV1, ObjectType, VersionedStorageUsage};
 use mz_build_info::{BuildInfo, DUMMY_BUILD_INFO};
-use mz_catalog::builtin::{
-    BUILTIN_PREFIXES, BuiltinCluster, BuiltinLog, BuiltinSource, BuiltinTable,
-    MZ_CATALOG_SERVER_CLUSTER,
-};
-use mz_catalog::config::{
-    AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap, Config, StateConfig,
-};
-#[cfg(test)]
-use mz_catalog::durable::CatalogError;
-use mz_catalog::durable::{
-    BootstrapArgs, DurableCatalogState, STORAGE_USAGE_ID_ALLOC_KEY, TestCatalogStateBuilder,
-    test_bootstrap_args,
-};
-use mz_catalog::expr_cache::{ExpressionCacheHandle, GlobalExpressions, LocalExpressions};
-use mz_catalog::memory::error::{Error, ErrorKind};
-use mz_catalog::memory::objects::{
-    CatalogCollectionEntry, CatalogEntry, CatalogItem, Cluster, ClusterReplica, Database,
-    NetworkPolicy, Role, RoleAuth, Schema,
-};
 use mz_cloud_resources::AwsExternalIdPrefix;
+use mz_cluster_client::CatalogPosition;
 use mz_compute_types::dataflows::DataflowDescription;
-use mz_controller::clusters::ReplicaLocation;
+use mz_controller_types::clusters::ReplicaLocation;
 use mz_controller_types::{ClusterId, ReplicaId};
 use mz_expr::OptimizedMirRelationExpr;
 use mz_license_keys::ValidatedLicenseKey;
@@ -80,7 +77,7 @@ use mz_sql::names::{
 use mz_sql::plan::{Plan, PlanNotice, StatementDesc};
 use mz_sql::rbac;
 use mz_sql::session::metadata::SessionMetadata;
-use mz_sql::session::user::{MZ_SYSTEM_ROLE_ID, SUPPORT_USER, SYSTEM_USER};
+use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
 use mz_sql::session::vars::SystemVars;
 use mz_sql_parser::ast::QualifiedReplica;
 use mz_storage_types::connections::ConnectionContext;
@@ -88,7 +85,6 @@ use mz_storage_types::connections::inline::{ConnectionResolver, InlinedConnectio
 use mz_transform::dataflow::DataflowMetainfo;
 use mz_transform::notice::OptimizerNotice;
 use tokio::sync::MutexGuard;
-use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 // DO NOT add any more imports from `crate` outside of `crate::catalog`.
@@ -96,26 +92,35 @@ pub use crate::catalog::builtin_table_updates::BuiltinTableUpdate;
 pub use crate::catalog::open::{InitializeStateResult, OpenCatalogResult};
 pub use crate::catalog::state::CatalogState;
 pub use crate::catalog::transact::{
-    DropObjectInfo, InjectedAuditEvent, Op, ReplicaCreateDropReason, TransactionResult,
+    DropObjectInfo, InjectedAuditEvent, Op, ReplicaCreateDropReason, TransactionCatchUp,
+    TransactionResult,
 };
-use crate::command::CatalogDump;
-use crate::coord::TargetCluster;
-#[cfg(test)]
-use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
-use crate::session::{Portal, PreparedStatement, Session};
-use crate::util::ResultExt;
-use crate::{AdapterError, AdapterNotice, ExecuteResponse};
+use crate::memory::implications::ParsedStateUpdate;
 
 mod builtin_table_updates;
-pub(crate) mod consistency;
+pub mod consistency;
 mod migrate;
 
 mod apply;
-pub(crate) mod cluster_state;
+pub mod cluster_state;
+mod deployment_configuration;
+mod deployment_initialization;
+#[cfg(test)]
+mod deployment_initialization_tests;
+mod error;
 mod open;
+mod retention;
 mod state;
-mod timeline;
+mod table;
+pub use table::{PreparedTableInfrastructure, TableInfrastructure, TableTxns};
+#[cfg(any(test, feature = "test"))]
+pub mod test_support;
 mod transact;
+pub mod transaction_context;
+mod util;
+pub use error::CatalogError;
+pub use util::sort_topological;
+use util::{ResultExt, index_sql};
 
 /// A `Catalog` keeps track of the SQL objects known to the planner.
 ///
@@ -143,36 +148,116 @@ mod transact;
 pub struct Catalog {
     state: CatalogState,
     expr_cache_handle: Option<ExpressionCacheHandle>,
-    storage: Arc<tokio::sync::Mutex<Box<dyn mz_catalog::durable::DurableCatalogState>>>,
+    storage: Arc<tokio::sync::Mutex<Box<dyn crate::durable::DurableCatalogState>>>,
     transient_revision: u64,
+    planning_position: Option<CatalogPosition>,
+    observed_position: Option<CatalogPosition>,
+    /// Opening context needed to reconstruct persisted state independently of this catalog.
+    diagnostic_config: Arc<StateConfig>,
     /// The latest `transient_revision`, shared by all clones of this catalog.
     /// While `transient_revision` is this clone's own revision, frozen when
     /// the snapshot was taken, this field always tracks the latest revision
     /// across all clones. Comparing the two lets a snapshot holder detect
-    /// from off-thread whether its snapshot is still current, via
+    /// from off-thread whether its planning-visible state is still current, via
     /// [`Catalog::transient_revision_is_current`], without a Coordinator
     /// round-trip (see `PeekClient::catalog_snapshot`).
     ///
     /// The store happens in `transact`, before the transaction's effects can
     /// be observed anywhere (responses, notices, builtin table writes), so a
-    /// session that has observed any evidence of a catalog change is
+    /// session that has observed any evidence of a planning-visible change is
     /// guaranteed to see the corresponding bump.
     shared_transient_revision: Arc<AtomicU64>,
+    #[cfg(test)]
+    before_commit: Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    before_table_registration:
+        Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
+}
+
+/// A finite drained catalog prefix, applied in commit order before fetching more.
+///
+/// The caller must enact each returned transaction before applying the next one,
+/// then finish the prefix. Do not submit catalog transactions or refresh this
+/// catalog while a prefix is outstanding. Failure requires process recovery.
+#[must_use]
+pub struct CommittedCatalogPrefix {
+    transactions: std::collections::btree_map::IntoIter<
+        mz_repr::Timestamp,
+        Vec<crate::memory::objects::StateUpdate>,
+    >,
+    upper: mz_repr::Timestamp,
+    planning_upper: Option<mz_repr::Timestamp>,
 }
 
 /// A handle for advancing the durable catalog upper off the coordinator loop.
 #[derive(Debug, Clone)]
 pub struct CatalogUpperHandle {
-    storage: Arc<tokio::sync::Mutex<Box<dyn mz_catalog::durable::DurableCatalogState>>>,
+    storage: Arc<tokio::sync::Mutex<Box<dyn crate::durable::DurableCatalogState>>>,
+}
+
+/// A committed projection and the initialization metadata from that same prefix.
+/// Shard identities are immutable once initialized. An absent identity requires
+/// completing initialization and reopening before the corresponding runtime starts.
+pub struct OpenCommittedCatalog {
+    pub catalog: Catalog,
+    pub initial_updates: Vec<ParsedStateUpdate>,
+    pub expression_cache_shard: Option<mz_persist_client::ShardId>,
+    pub plan_store: Option<ExpressionCacheHandle>,
+    pub txn_wal_shard: Option<mz_persist_client::ShardId>,
+}
+
+#[async_trait::async_trait]
+impl mz_storage_client::controller::CollectionMetadataCertifier for CatalogUpperHandle {
+    async fn collection_metadata_for_observations(
+        &self,
+        bindings: &BTreeSet<(GlobalId, mz_persist_client::ShardId)>,
+    ) -> Result<
+        BTreeMap<GlobalId, mz_storage_client::controller::CertifiedCollectionMetadata>,
+        anyhow::Error,
+    > {
+        Ok(self
+            .storage
+            .lock()
+            .await
+            .collection_metadata_for_observations(bindings)
+            .await?)
+    }
 }
 
 impl CatalogUpperHandle {
+    /// Certifies requested collection mappings against a freshly fetched prefix.
+    ///
+    /// Registration callers must allocate and fence their WAL timestamp first,
+    /// and repeat certification after any definitive WAL conflict.
+    /// Frontier retirement callers must first observe the rows they certify.
+    /// Exact bindings are never readmitted after a committed deletion.
+    pub async fn collection_shards_at_current(
+        &self,
+        ids: &BTreeSet<GlobalId>,
+    ) -> Result<BTreeMap<GlobalId, mz_persist_client::ShardId>, crate::durable::CatalogError> {
+        self.storage
+            .lock()
+            .await
+            .collection_shards_at_current(ids)
+            .await
+    }
+
     /// Advances the durable catalog upper to at least `new_upper`.
     pub async fn advance_upper(
         &self,
         new_upper: mz_repr::Timestamp,
-    ) -> Result<(), mz_catalog::durable::CatalogError> {
-        self.storage.lock().await.advance_upper(new_upper).await
+    ) -> Result<(), crate::durable::CatalogError> {
+        loop {
+            let complete = {
+                let mut storage = self.storage.lock().await;
+                storage.try_advance_upper(new_upper).await?
+            };
+            if complete {
+                return Ok(());
+            }
+            // A definitive conflict leaves no pending write. Release the shared
+            // handle so queued projection refreshes can run before another attempt.
+        }
     }
 }
 
@@ -185,12 +270,65 @@ impl Clone for Catalog {
             expr_cache_handle: self.expr_cache_handle.clone(),
             storage: Arc::clone(&self.storage),
             transient_revision: self.transient_revision,
+            planning_position: self.planning_position,
+            observed_position: self.observed_position,
+            diagnostic_config: Arc::clone(&self.diagnostic_config),
             shared_transient_revision: Arc::clone(&self.shared_transient_revision),
+            #[cfg(test)]
+            before_commit: self.before_commit.clone(),
+            #[cfg(test)]
+            before_table_registration: self.before_table_registration.clone(),
         }
     }
 }
 
 impl Catalog {
+    /// Validates requested resources against the deployment launch configuration.
+    pub fn validate_adapter_size(size: &str, sizes: &BTreeSet<String>) -> Result<(), Error> {
+        if sizes.contains(size) {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorKind::InvalidAdapterSize {
+                size: size.to_owned(),
+                expected: sizes.iter().cloned().collect(),
+            }))
+        }
+    }
+
+    /// Attempts durable retirement of a non-active deployment.
+    ///
+    /// Returns false on contention. Callers must retry outside the coordinator
+    /// loop and preserve the target identity. The durable layer validates serving
+    /// authority and serializes retirement with promotion.
+    /// Call [`Self::discard_retirement_preparation`] when the retry sequence ends.
+    pub async fn try_retire_deployment(
+        &self,
+        generation: u64,
+    ) -> Result<bool, crate::durable::CatalogError> {
+        let mut storage = self.storage.lock().await;
+        let retired = storage.retire_deployment(generation).await?;
+        if retired
+            && let Some(cache) = &self.expr_cache_handle
+            && let Some(members) = storage.deployment_members()
+        {
+            cache.reclaim_unused_releases(members.values().cloned().collect());
+        }
+        Ok(retired)
+    }
+
+    /// Releases local preparation after a completed retirement retry sequence.
+    /// This is memory cleanup, not cancellation of a submitted durable write.
+    pub async fn discard_retirement_preparation(&self) {
+        self.storage.lock().await.discard_retirement_preparation();
+    }
+
+    /// Non-durable environment context needed to reconstruct this catalog in a replica.
+    pub fn replica_config(&self) -> crate::config::ReplicaCatalogConfig {
+        let mut config = crate::config::ReplicaCatalogConfig::from_state(&self.diagnostic_config);
+        config.system_parameter_defaults = self.state.system_config().defaults();
+        config
+    }
+
     /// Set the optimized plan for the item identified by `id`.
     ///
     /// # Panics
@@ -264,11 +402,14 @@ impl Catalog {
     }
 }
 
+/// A catalog snapshot and resolution context, independent of a serving session.
+///
+/// Prepared statements and portals are absent, and plan notices are discarded.
 #[derive(Debug)]
-pub struct ConnCatalog<'a> {
+pub struct CatalogStateView<'a> {
     state: Cow<'a, CatalogState>,
     /// Because we don't have any way of removing items from the catalog
-    /// temporarily, we allow the ConnCatalog to pretend that a set of items
+    /// temporarily, we allow the catalog view to pretend that a set of items
     /// don't exist during resolution.
     ///
     /// This feature is necessary to allow re-planning of statements, which is
@@ -282,13 +423,32 @@ pub struct ConnCatalog<'a> {
     database: Option<DatabaseId>,
     search_path: Vec<(ResolvedDatabaseSpecifier, SchemaSpecifier)>,
     role_id: RoleId,
-    prepared_statements: Option<&'a BTreeMap<String, PreparedStatement>>,
-    portals: Option<&'a BTreeMap<String, Portal>>,
-    notices_tx: UnboundedSender<AdapterNotice>,
     restrict_to_user_objects: bool,
 }
 
-impl ConnCatalog<'_> {
+impl CatalogStateView<'_> {
+    /// Resolves against `state` using the caller's already-resolved session names.
+    pub fn new<'a>(
+        state: &'a CatalogState,
+        conn_id: ConnectionId,
+        cluster: String,
+        database: Option<DatabaseId>,
+        search_path: Vec<(ResolvedDatabaseSpecifier, SchemaSpecifier)>,
+        role_id: RoleId,
+        restrict_to_user_objects: bool,
+    ) -> CatalogStateView<'a> {
+        CatalogStateView {
+            state: Cow::Borrowed(state),
+            unresolvable_ids: BTreeSet::new(),
+            conn_id,
+            cluster,
+            database,
+            search_path,
+            role_id,
+            restrict_to_user_objects,
+        }
+    }
+
     pub fn conn_id(&self) -> &ConnectionId {
         &self.conn_id
     }
@@ -328,7 +488,7 @@ impl ConnCatalog<'_> {
     }
 }
 
-impl ConnectionResolver for ConnCatalog<'_> {
+impl ConnectionResolver for CatalogStateView<'_> {
     fn resolve_connection(
         &self,
         id: CatalogItemId,
@@ -355,16 +515,51 @@ pub struct DebugAwsContext {
 }
 
 impl Catalog {
+    /// The durable prefix required by this projection's planning-visible state.
+    ///
+    /// Starts conservatively at the reconstructed prefix and advances only for
+    /// planning-visible changes. Progress and read-protection metadata do not
+    /// advance it. Savepoints return `None` because their writes are local.
+    pub fn planning_position(&self) -> Option<CatalogPosition> {
+        self.planning_position
+    }
+
+    /// A complete durable prefix applied to this projection, with an exclusive upper.
+    ///
+    /// This is frozen in a clone, not shared with the durable handle or other
+    /// projections. Fetching or advancing a remote upper does not advance this
+    /// certificate. Savepoints return `None`.
+    pub fn observed_position(&self) -> Option<CatalogPosition> {
+        self.observed_position
+    }
+
+    /// Publish only after the corresponding prefix has been applied to `state`.
+    fn advance_positions(
+        &mut self,
+        upper: mz_repr::Timestamp,
+        planning_upper: Option<mz_repr::Timestamp>,
+    ) {
+        if let Some(position) = &mut self.observed_position {
+            assert!(upper >= position.upper, "applied catalog prefix regressed");
+            position.upper = upper;
+            if let Some(upper) = planning_upper {
+                assert!(upper <= position.upper);
+                self.planning_position = Some(CatalogPosition { upper, ..*position });
+            }
+        }
+    }
+
     /// Returns the catalog's transient revision, which starts at 1 and is
-    /// incremented on every change. This is not persisted to disk, and will
-    /// restart on every load.
+    /// incremented on every planning-visible change, including system configuration.
+    /// Audit logs, read protection, and shard finalization bookkeeping do not affect it.
+    /// It is not persisted to disk and restarts on every load.
     pub fn transient_revision(&self) -> u64 {
         self.transient_revision
     }
 
     /// Reports whether this catalog's transient revision is still the latest,
-    /// i.e., whether no catalog transaction has committed since this snapshot
-    /// was taken. Can be called on a snapshot from off-thread, without a
+    /// i.e., whether its planning-visible state is equivalent to the current
+    /// catalog's. Can be called on a snapshot from off-thread, without a
     /// Coordinator round-trip. See the field documentation on
     /// `shared_transient_revision`.
     pub fn transient_revision_is_current(&self) -> bool {
@@ -467,7 +662,11 @@ impl Catalog {
         bootstrap_args: &BootstrapArgs,
     ) -> Result<Catalog, anyhow::Error> {
         let now = SYSTEM_TIME.clone();
-        let environment_id = None;
+        let environment_id = Some(
+            format!("local-az1-{organization_id}-0")
+                .parse()
+                .expect("valid debug environment ID"),
+        );
         let openable_storage = TestCatalogStateBuilder::new(persist_client.clone())
             .with_organization_id(organization_id)
             .with_default_deploy_generation()
@@ -504,7 +703,11 @@ impl Catalog {
         aws_context: Option<DebugAwsContext>,
     ) -> Result<Catalog, anyhow::Error> {
         let now = SYSTEM_TIME.clone();
-        let environment_id = None;
+        let environment_id = Some(
+            format!("local-az1-{organization_id}-0")
+                .parse()
+                .expect("valid debug environment ID"),
+        );
         let openable_storage = TestCatalogStateBuilder::new(persist_client.clone())
             .with_organization_id(organization_id)
             .with_default_deploy_generation()
@@ -536,7 +739,11 @@ impl Catalog {
         bootstrap_args: &BootstrapArgs,
     ) -> Result<Catalog, anyhow::Error> {
         let now = SYSTEM_TIME.clone();
-        let environment_id = None;
+        let environment_id = Some(
+            format!("local-az1-{organization_id}-0")
+                .parse()
+                .expect("valid debug environment ID"),
+        );
         let openable_storage = TestCatalogStateBuilder::new(persist_client.clone())
             .with_organization_id(organization_id)
             .build()
@@ -598,7 +805,10 @@ impl Catalog {
         .await
     }
 
-    async fn open_debug_catalog_inner(
+    /// Reconstructs a debug catalog from caller-prepared durable storage without reopening it.
+    ///
+    /// Storage must retain its initial update stream.
+    pub async fn open_debug_catalog_inner(
         persist_client: PersistClient,
         storage: Box<dyn DurableCatalogState>,
         now: NowFn,
@@ -650,6 +860,7 @@ impl Catalog {
 
         let OpenCatalogResult {
             catalog,
+            initialized_catalog: _,
             last_seen_version: _,
             migrated_storage_collections_0dt: _,
             new_builtin_collections: _,
@@ -713,26 +924,79 @@ impl Catalog {
         Ok(catalog)
     }
 
-    pub fn for_session<'a>(&'a self, session: &'a Session) -> ConnCatalog<'a> {
-        self.state.for_session(session)
-    }
-
-    pub fn for_sessionless_user(&self, role_id: RoleId) -> ConnCatalog<'_> {
+    pub fn for_sessionless_user(&self, role_id: RoleId) -> CatalogStateView<'_> {
         self.state.for_sessionless_user(role_id)
     }
 
-    pub fn for_system_session(&self) -> ConnCatalog<'_> {
+    pub fn for_system_session(&self) -> CatalogStateView<'_> {
         self.state.for_system_session()
     }
 
-    async fn storage<'a>(
+    pub async fn storage<'a>(
         &'a self,
-    ) -> MutexGuard<'a, Box<dyn mz_catalog::durable::DurableCatalogState>> {
+    ) -> MutexGuard<'a, Box<dyn crate::durable::DurableCatalogState>> {
         self.storage.lock().await
     }
 
     pub async fn current_upper(&self) -> mz_repr::Timestamp {
         self.storage().await.current_upper().await
+    }
+
+    /// Read authoritative own-deployment membership for cleanup after listing services.
+    /// Does not substitute the caller's potentially older installed inventory.
+    pub async fn committed_cluster_replicas(
+        &self,
+    ) -> Result<BTreeSet<(ClusterId, ReplicaId)>, CatalogError> {
+        let generation = self.state.deployment_generation();
+        Ok(self
+            .committed_replica_memberships()
+            .await?
+            .into_iter()
+            .filter(|replica| replica.deployment_generation == generation)
+            .map(|replica| (replica.cluster_id, replica.replica_id))
+            .collect())
+    }
+
+    /// Reads committed realizations across deployments for explicit carryover.
+    /// These records are not a replacement for local routing inventory.
+    pub async fn committed_replica_memberships(
+        &self,
+    ) -> Result<Vec<crate::durable::ClusterReplica>, CatalogError> {
+        use crate::durable::objects::{ClusterReplica, DurableType};
+        let snapshot = self.storage().await.snapshot().await?;
+        Ok(snapshot
+            .cluster_replicas
+            .into_iter()
+            .map(|(key, value)| ClusterReplica::from_key_value(key, value))
+            .collect())
+    }
+
+    /// Returns the catalog-owned transaction WAL identity established at bootstrap.
+    pub async fn txn_wal_shard(&self) -> Result<mz_persist_client::ShardId, CatalogError> {
+        // This identity is immutable during runtime. Reading it requires a
+        // fenced durable snapshot, not an up-to-date SQL working copy. Snapshot
+        // reads leave peer updates queued for normal catalog application.
+        let snapshot = self.storage().await.snapshot().await?;
+        let value = snapshot.txn_wal_shard.get(&()).ok_or_else(|| {
+            CatalogError::internal(
+                "query client initialization",
+                "transaction WAL has not been initialized",
+            )
+        })?;
+        Ok(value.shard)
+    }
+
+    /// Certifies a durable prefix while the caller serializes catalog snapshot capture.
+    pub async fn current_upper_if_in_sync(&self) -> Result<mz_repr::Timestamp, CatalogError> {
+        let mut storage = self.storage().await;
+        if storage.is_savepoint() || storage.is_read_only() {
+            return Err(CatalogError::ReadOnly);
+        }
+        let upper = storage.current_upper().await;
+        // Allocations and empty upper advancement can run off-loop. Neither may
+        // certify unapplied catalog content as part of the memory snapshot.
+        storage.ensure_not_out_of_sync(upper).await?;
+        Ok(upper)
     }
 
     /// Allocates and returns both a user [`CatalogItemId`] and [`GlobalId`], delegating to
@@ -763,31 +1027,76 @@ impl Catalog {
             .maybe_terminate("allocating user ids")?)
     }
 
+    /// Allocates user IDs once for a retained preparation owner. Contention is
+    /// returned without process termination so that owner can yield and retry.
+    pub async fn try_allocate_user_ids(
+        &self,
+        amount: u64,
+        commit_ts: mz_repr::Timestamp,
+    ) -> Result<Vec<(CatalogItemId, GlobalId)>, Error> {
+        let result = self
+            .storage()
+            .await
+            .try_allocate_ids(crate::durable::USER_ITEM_ALLOC_KEY, amount, commit_ts)
+            .await;
+        let ids = match result {
+            Err(
+                error @ DurableError::Durable(
+                    crate::durable::DurableCatalogError::CatalogOutOfSync { .. },
+                ),
+            ) => return Err(error.into()),
+            result => result.maybe_terminate("allocating prepared user ids")?,
+        };
+        Ok(ids
+            .into_iter()
+            .map(|id| (CatalogItemId::User(id), GlobalId::User(id)))
+            .collect())
+    }
+
     pub async fn allocate_user_id_for_test(&self) -> Result<(CatalogItemId, GlobalId), Error> {
         let commit_ts = self.storage().await.current_upper().await;
         self.allocate_user_id(commit_ts).await
     }
 
-    /// Allocates a single durable id for a storage usage collection batch.
-    ///
-    /// Bumps the durable `STORAGE_USAGE_ID_ALLOC_KEY` allocator by one and
-    /// returns the previous value. The bump is committed at `commit_ts`.
-    /// One id is shared by every row produced by a collection cycle (see
-    /// `Coordinator::storage_usage_update`), so the durable cost is one
-    /// allocator round-trip per cycle, not per shard.
-    pub async fn allocate_storage_usage_id(
+    /// Claims a finish-time interval without occupying the coordinator during retries.
+    /// A definitive conflict retains the measurement, not the failed transaction.
+    pub fn claim_storage_usage_interval(
         &self,
+        interval_start: EpochMillis,
+        collection_timestamp: EpochMillis,
         commit_ts: mz_repr::Timestamp,
-    ) -> Result<u64, Error> {
-        use mz_ore::collections::CollectionExt;
-
-        self.storage()
-            .await
-            .allocate_id(STORAGE_USAGE_ID_ALLOC_KEY, 1, commit_ts)
-            .await
-            .maybe_terminate("allocating storage usage id")
-            .map(|ids| ids.into_element())
-            .err_into()
+    ) -> impl std::future::Future<Output = Result<Option<u64>, Error>> + Send + 'static + use<>
+    {
+        let storage = Arc::clone(&self.storage);
+        async move {
+            for attempt in 0..3 {
+                let result = storage
+                    .lock()
+                    .await
+                    .claim_storage_usage_interval(interval_start, collection_timestamp, commit_ts)
+                    .await;
+                match result {
+                    Err(
+                        error @ DurableError::Durable(
+                            crate::durable::DurableCatalogError::CatalogOutOfSync { .. },
+                        ),
+                    ) => {
+                        if attempt == 2 {
+                            return Err(error.into());
+                        }
+                        // Release the catalog lock before backing off. Submitted writes
+                        // have reached a definitive outcome before this branch.
+                        tokio::time::sleep(std::time::Duration::from_millis(10 << attempt)).await;
+                    }
+                    result => {
+                        return result
+                            .maybe_terminate("claiming storage usage interval")
+                            .err_into();
+                    }
+                }
+            }
+            unreachable!("the final attempt returns")
+        }
     }
 
     /// Get the next user item ID without allocating it.
@@ -944,7 +1253,7 @@ impl Catalog {
 
     pub fn resolve_search_path(
         &self,
-        session: &Session,
+        session: &dyn SessionMetadata,
     ) -> Vec<(ResolvedDatabaseSpecifier, SchemaSpecifier)> {
         self.state.resolve_search_path(session)
     }
@@ -1018,40 +1327,6 @@ impl Catalog {
 
     pub fn get_mz_catalog_server_cluster_id(&self) -> &ClusterId {
         &self.resolve_builtin_cluster(&MZ_CATALOG_SERVER_CLUSTER).id
-    }
-
-    /// Resolves a [`Cluster`] for a TargetCluster.
-    pub fn resolve_target_cluster(
-        &self,
-        target_cluster: TargetCluster,
-        session: &Session,
-    ) -> Result<&Cluster, AdapterError> {
-        match target_cluster {
-            TargetCluster::CatalogServer => {
-                Ok(self.resolve_builtin_cluster(&MZ_CATALOG_SERVER_CLUSTER))
-            }
-            TargetCluster::Active => self.active_cluster(session),
-            TargetCluster::Transaction(cluster_id) => self
-                .try_get_cluster(cluster_id)
-                .ok_or(AdapterError::ConcurrentClusterDrop),
-        }
-    }
-
-    pub fn active_cluster(&self, session: &Session) -> Result<&Cluster, AdapterError> {
-        // TODO(benesch): this check here is not sufficiently protective. It'd
-        // be very easy for a code path to accidentally avoid this check by
-        // calling `resolve_cluster(session.vars().cluster())`.
-        if session.user().name != SYSTEM_USER.name
-            && session.user().name != SUPPORT_USER.name
-            && session.vars().cluster() == SYSTEM_USER.name
-        {
-            coord_bail!(
-                "system cluster '{}' cannot execute user queries",
-                SYSTEM_USER.name
-            );
-        }
-        let cluster = self.resolve_cluster(session.vars().cluster())?;
-        Ok(cluster)
     }
 
     pub fn state(&self) -> &CatalogState {
@@ -1180,22 +1455,12 @@ impl Catalog {
             .register(conn_id.clone(), uuid);
     }
 
-    fn item_exists_in_temp_schemas(&self, conn_id: &ConnectionId, item_name: &str) -> bool {
-        // A temporary namespace is registered at the connection's first
-        // temporary-item creation, so it's valid for one to not exist yet.
-        self.state
-            .temporary_namespaces
-            .schema(conn_id)
-            .map(|schema| schema.items.contains_key(item_name))
-            .unwrap_or(false)
-    }
-
     /// Removes the connection's temporary namespace, if it has one.
     pub fn drop_temporary_namespace(&mut self, conn_id: &ConnectionId) {
         self.state.temporary_namespaces.unregister(conn_id)
     }
 
-    pub(crate) fn object_dependents(
+    pub fn object_dependents(
         &self,
         object_ids: &Vec<ObjectId>,
         conn_id: &ConnectionId,
@@ -1235,7 +1500,7 @@ impl Catalog {
 
     pub fn concretize_replica_location(
         &self,
-        location: mz_catalog::durable::ReplicaLocation,
+        location: crate::durable::ReplicaLocation,
         allowed_sizes: &Vec<String>,
         allowed_availability_zones: Option<&[String]>,
         allow_disabled: bool,
@@ -1248,7 +1513,7 @@ impl Catalog {
         )
     }
 
-    pub(crate) fn ensure_valid_replica_size(
+    pub fn ensure_valid_replica_size(
         &self,
         allowed_sizes: &[String],
         size: &String,
@@ -1286,11 +1551,11 @@ impl Catalog {
 
     /// Advances the catalog upper to at least `new_upper`.
     ///
-    /// Empty progress can overtake `new_upper`. A durable upper mismatch with content returns
-    /// `CatalogOutOfSync`. See [`mz_catalog::durable::DurableCatalogState::advance_upper`] for
-    /// fencing semantics.
+    /// Concurrent content is retained for this writer's next projection refresh.
+    /// Upper advancement retries contention without replaying content. See
+    /// [`crate::durable::DurableCatalogState::advance_upper`] for fencing semantics.
     #[mz_ore::instrument(level = "debug")]
-    pub async fn advance_upper(&self, new_upper: mz_repr::Timestamp) -> Result<(), AdapterError> {
+    pub async fn advance_upper(&self, new_upper: mz_repr::Timestamp) -> Result<(), CatalogError> {
         Ok(self.storage().await.advance_upper(new_upper).await?)
     }
 
@@ -1311,8 +1576,131 @@ impl Catalog {
     /// There are no guarantees about the format of the serialized state, except
     /// that the serialized state for two identical catalogs will compare
     /// identically.
-    pub fn dump(&self) -> Result<CatalogDump, Error> {
-        Ok(CatalogDump::new(self.state.dump(None)?))
+    pub fn dump(&self) -> Result<String, Error> {
+        self.state.dump(None)
+    }
+
+    pub async fn open_diagnostic_reader(
+        &self,
+    ) -> Result<crate::durable::CatalogSnapshotReader, CatalogError> {
+        let config = &self.diagnostic_config;
+        let bootstrap = BootstrapArgs {
+            controller_initialization: false,
+            default_adapter_size: crate::durable::DEFAULT_ADAPTER_SIZE.into(),
+            cluster_replica_size_map: config.cluster_replica_sizes.clone(),
+            default_cluster_replica_size: config.builtin_system_cluster_config.size.clone(),
+            default_cluster_replication_factor: config
+                .builtin_system_cluster_config
+                .replication_factor,
+            bootstrap_role: None,
+        };
+        Ok(crate::durable::CatalogSnapshotReader::open(
+            config.persist_client.clone(),
+            config.environment_id.organization_id(),
+            config.build_info.semver_version(),
+            &bootstrap,
+        )
+        .await?)
+    }
+
+    /// Opens an independent projection of an initialized, same-version catalog.
+    ///
+    /// `storage` must be an already joined handle whose initial updates have not
+    /// been consumed. This does not bootstrap, migrate, reconcile, or produce
+    /// executable dataflow plans. It rejects reconstruction that would require durable changes.
+    /// The caller owns generation admission and any downstream runtime setup.
+    /// Initial parsed updates are returned before subsequent stream updates.
+    /// `cache_build` identifies a provisioner-validated compatible writer whose
+    /// local expressions may be reused. Its store is returned for written-plan
+    /// reads without cache reconciliation. `None` keeps diagnostic replay uncached.
+    pub fn open_committed(
+        config: StateConfig,
+        storage: Box<dyn DurableCatalogState>,
+        cache_build: Option<semver::Version>,
+    ) -> impl std::future::Future<Output = Result<OpenCommittedCatalog, CatalogError>> {
+        Self::open_committed_inner(config, storage, cache_build, false)
+    }
+
+    /// Opens a replica projection, deferring builtin-view optimization until an
+    /// item needs its exact description. This catalog must not plan SQL execution.
+    /// Admission, committed replay and immutable-plan selection are unchanged.
+    pub fn open_replica(
+        config: StateConfig,
+        storage: Box<dyn DurableCatalogState>,
+        cache_build: Option<semver::Version>,
+    ) -> impl std::future::Future<Output = Result<OpenCommittedCatalog, CatalogError>> {
+        Self::open_committed_inner(config, storage, cache_build, true)
+    }
+
+    async fn open_committed_inner(
+        config: StateConfig,
+        mut storage: Box<dyn DurableCatalogState>,
+        cache_build: Option<semver::Version>,
+        defer_builtin_view_optimization: bool,
+    ) -> Result<OpenCommittedCatalog, CatalogError> {
+        use mz_storage_client::controller::StorageTxn;
+        let diagnostic_config = Arc::new(Self::diagnostic_state_config(&config));
+        let deployment_generation = storage.get_deployment_generation().await?;
+        let shard_id = storage.shard_id();
+        let is_savepoint = storage.is_savepoint();
+        let is_bootstrap_complete = storage.is_bootstrap_complete();
+        let mut updates = Vec::new();
+        let (snapshot, upper, expression_cache_shard, txn_wal_shard) = loop {
+            updates.extend(storage.sync_to_current_updates().await?);
+            match storage.transaction().await {
+                Ok(tx) => {
+                    break (
+                        tx.current_snapshot(),
+                        tx.upper(),
+                        tx.get_expression_cache_shard(),
+                        tx.get_txn_wal_shard(),
+                    );
+                }
+                Err(DurableError::Durable(
+                    crate::durable::DurableCatalogError::CatalogOutOfSync { .. },
+                )) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let result = Self::reconstruct_state_and_updates(
+            config,
+            crate::durable::CatalogSnapshot {
+                snapshot,
+                updates,
+                upper,
+                deployment_generation,
+                is_bootstrap_complete,
+            },
+            cache_build,
+            defer_builtin_view_optimization,
+        )
+        .await?;
+        storage.mark_bootstrap_complete().await;
+        let position = (!is_savepoint).then_some(CatalogPosition {
+            shard_id,
+            deployment_generation,
+            upper,
+        });
+        Ok(OpenCommittedCatalog {
+            catalog: Self {
+                state: result.state,
+                expr_cache_handle: None,
+                storage: Arc::new(tokio::sync::Mutex::new(storage)),
+                transient_revision: 1,
+                planning_position: position,
+                observed_position: position,
+                shared_transient_revision: Arc::new(AtomicU64::new(1)),
+                diagnostic_config,
+                #[cfg(test)]
+                before_commit: None,
+                #[cfg(test)]
+                before_table_registration: None,
+            },
+            initial_updates: result.catalog_updates,
+            plan_store: result.expr_cache_handle,
+            expression_cache_shard,
+            txn_wal_shard,
+        })
     }
 
     /// Checks the [`Catalog`]s internal consistency.
@@ -1551,28 +1939,26 @@ impl Catalog {
         }
     }
 
-    /// See [`CatalogState::deserialize_plan_with_enable_for_item_parsing`].
-    pub(crate) fn deserialize_plan_with_enable_for_item_parsing(
+    /// Reconstructs a stored statement with catalog-item parsing features enabled.
+    /// Temporary feature overrides are restored before returning.
+    pub fn deserialize_plan_with_enable_for_item_parsing(
         &mut self,
         create_sql: &str,
         force_if_exists_skip: bool,
-    ) -> Result<(Plan, ResolvedIds), AdapterError> {
+    ) -> Result<(Plan, ResolvedIds), CatalogError> {
         self.state
             .deserialize_plan_with_enable_for_item_parsing(create_sql, force_if_exists_skip)
+            .map_err(Into::into)
     }
 
-    /// Cache global and, optionally, local expressions for the given
-    /// `GlobalId` of an item being created, whose only version is therefore
-    /// the root [`RelationVersion`].
-    ///
-    /// Takes the plans and metainfo directly as parameters (rather than
-    /// fishing them out of catalog state), so this can be called **before**
-    /// the catalog transaction that creates the item. Returns the future
-    /// returned by [`Catalog::update_expression_cache`]; callers should
-    /// `.await` it before the catalog transaction commits, so the durable
-    /// expression cache is observed to contain the entries by the time any
-    /// other process (or a subsequent bootstrap on this process) reads them.
-    pub(crate) fn cache_expressions(
+    pub fn expression_build_version(build_info: &mz_build_info::BuildInfo) -> semver::Version {
+        crate::expr_cache::expression_build_version(build_info)
+    }
+
+    /// Durably prepares a new item's plan and returns the selection to commit with its DDL.
+    /// Requires catalog read protection and an open immutable-plan store. Optional
+    /// expression caching cannot substitute for durable plan publication.
+    pub async fn prepare_item_plan(
         &self,
         id: GlobalId,
         local_mir: Option<OptimizedMirRelationExpr>,
@@ -1580,7 +1966,13 @@ impl Catalog {
         mut physical_plan: DataflowDescription<mz_compute_types::plan::LirRelationExpr>,
         dataflow_metainfos: DataflowMetainfo<Arc<OptimizerNotice>>,
         optimizer_features: OptimizerFeatures,
-    ) -> BoxFuture<'static, ()> {
+    ) -> Result<Vec<Op>, CatalogError> {
+        if !self.state.catalog_read_protection_enabled() {
+            return Err(CatalogError::internal(
+                "prepare maintained plan",
+                "catalog read protection is not enabled",
+            ));
+        }
         // Make sure we're not caching the result of timestamp selection, as
         // it will almost certainly be wrong if we re-install the dataflow at
         // a later time.
@@ -1600,20 +1992,120 @@ impl Catalog {
                 },
             ));
         }
-        let global_exprs = vec![(
-            id,
-            GlobalExpressions {
-                global_mir,
-                physical_plan,
-                dataflow_metainfos,
-                optimizer_features,
-                item_version: RelationVersion::root(),
-            },
-        )];
-        self.update_expression_cache(local_exprs, global_exprs, Default::default())
+        let global = GlobalExpressions {
+            global_mir,
+            physical_plan,
+            dataflow_metainfos,
+            optimizer_features,
+            item_version: RelationVersion::root(),
+        };
+        let selection = self.write_plans(BTreeMap::from([(id, global)])).await?;
+        self.update_expression_cache(local_exprs, Vec::new(), Default::default())
+            .await;
+        Ok(selection)
     }
 
-    pub(crate) fn update_expression_cache<'a, 'b>(
+    /// Writes immutable candidates as one batch before selecting them in a catalog transaction.
+    /// The transaction must validate their imports and predecessors against its final state.
+    pub fn write_plans(
+        &self,
+        plans: BTreeMap<GlobalId, GlobalExpressions>,
+    ) -> impl std::future::Future<Output = Result<Vec<Op>, CatalogError>> + Send + 'static + use<>
+    {
+        // Capture selection predecessors once. The returned future retains neither
+        // the catalog nor its durable storage/oracle handles while publishing.
+        let prepared = (|| -> Result<_, CatalogError> {
+            let store = self.expr_cache_handle.clone().ok_or_else(|| {
+                CatalogError::internal("write maintained plan", "expression store is not open")
+            })?;
+            let build_version = self.state.written_plan_namespace();
+            let mut entries = Vec::with_capacity(plans.len());
+            let mut selections = Vec::with_capacity(plans.len());
+            for (id, mut plan) in plans {
+                // Installation and recovery select timestamps from current protected history.
+                plan.global_mir.as_of = None;
+                plan.global_mir.until = Default::default();
+                plan.physical_plan.as_of = None;
+                plan.physical_plan.until = Default::default();
+                let expected_revision = self.state.written_plan(id, &build_version);
+                let revision = Uuid::new_v4();
+                let imports = plan.collection_imports().copied().collect();
+                let introspection = crate::durable::objects::WrittenPlanIntrospection {
+                    physical_imports: plan
+                        .physical_plan
+                        .source_imports
+                        .keys()
+                        .chain(plan.physical_plan.index_imports.keys())
+                        .copied()
+                        .collect(),
+                    refresh_schedule: plan.physical_plan.refresh_schedule.clone(),
+                    initial_storage_as_of: plan
+                        .physical_plan
+                        .initial_storage_as_of
+                        .as_ref()
+                        .and_then(|frontier| frontier.as_option().copied()),
+                };
+                entries.push((id, revision, plan));
+                selections.push(Op::SetWrittenPlan {
+                    id,
+                    build_version: build_version.clone(),
+                    expected_revision,
+                    revision: Some(revision),
+                    imports,
+                    introspection,
+                    replica_owner: None,
+                });
+            }
+            Ok((store, entries, selections))
+        })();
+        async move {
+            let (store, entries, selections) = prepared?;
+            store.write_plans(entries).await.map_err(|error| {
+                CatalogError::internal("write maintained plan", error.to_string())
+            })?;
+            Ok(selections)
+        }
+    }
+
+    /// Reads specified immutable revisions in the committed-plan namespace. Missing entries are omitted.
+    pub async fn read_written_plans(
+        &self,
+        revisions: Vec<(GlobalId, Uuid)>,
+    ) -> Result<BTreeMap<GlobalId, GlobalExpressions>, CatalogError> {
+        let store = self.expr_cache_handle.as_ref().ok_or_else(|| {
+            CatalogError::internal("read maintained plans", "expression store is not open")
+        })?;
+        Ok(store
+            .read_plans(revisions)
+            .await
+            .map_err(|error| CatalogError::internal("read maintained plans", error.to_string()))?
+            .into_iter()
+            .map(|((id, _), plan)| (id, plan))
+            .collect())
+    }
+
+    /// Reads this snapshot's selected plan, independently of installation.
+    /// A missing selection or immutable entry is not a request to replan.
+    pub async fn selected_plan(
+        &self,
+        id: GlobalId,
+    ) -> Result<Option<GlobalExpressions>, CatalogError> {
+        let build = self.state.written_plan_namespace();
+        let Some(revision) = self.state.written_plan(id, &build) else {
+            return Ok(None);
+        };
+        Ok(self
+            .read_written_plans(vec![(id, revision)])
+            .await?
+            .remove(&id))
+    }
+
+    /// Returns a best-effort cached plan, whose compatibility the caller must validate.
+    pub async fn cached_global_expressions(&self, id: GlobalId) -> Option<GlobalExpressions> {
+        self.expr_cache_handle.as_ref()?.get_global(id).await
+    }
+
+    pub fn update_expression_cache<'a, 'b>(
         &'a self,
         new_local_expressions: Vec<(GlobalId, LocalExpressions)>,
         new_global_expressions: Vec<(GlobalId, GlobalExpressions)>,
@@ -1632,25 +2124,237 @@ impl Catalog {
         }
     }
 
-    /// Listen for and apply all unconsumed updates to the durable catalog state.
-    // TODO(jkosh44) When this method is actually used outside of a test we can remove the
-    // `#[cfg(test)]` annotation.
-    #[cfg(test)]
-    async fn sync_to_current_updates(
+    /// Classify an update against the catalog state before applying its transaction.
+    fn update_affects_planning(
+        state: &CatalogState,
+        update: &crate::memory::objects::StateUpdate,
+    ) -> bool {
+        use crate::memory::objects::{StateDiff, StateUpdateKind};
+        match &update.kind {
+            StateUpdateKind::CollectionCompactionBound(_)
+            | StateUpdateKind::MaintainedReadRequirement(_)
+            | StateUpdateKind::ClientIncarnation(_)
+            | StateUpdateKind::ClientReadRequirement(_)
+            | StateUpdateKind::UnfinalizedShard(_)
+            | StateUpdateKind::AdapterRuntime(_)
+            | StateUpdateKind::AuditLog(_) => false,
+            // These records affect only their deployment's planning projection.
+            // Replica membership remains planning-visible because foreign members
+            // can establish the existence of an explicitly targeted replica.
+            StateUpdateKind::ClusterRuntime(runtime) => {
+                runtime.deployment_generation == state.deployment_generation
+            }
+            StateUpdateKind::ReplicaSystemConfiguration(config) => {
+                config.deployment_generation == state.deployment_generation
+            }
+            // Client release can retire storage metadata after SQL has dropped
+            // the collection. That cleanup does not change planning, but live
+            // mappings (including foreign temporary items) and additions do.
+            StateUpdateKind::StorageCollectionMetadata(metadata)
+                if update.diff == StateDiff::Retraction
+                    && !state.contains_live_collection(&metadata.id) =>
+            {
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Apply this writer's unconsumed committed updates. Downstream owners must
+    /// enact the returned implications even when their own transaction failed.
+    /// Unapplicable committed state requires process recovery, never continuation
+    /// with a stale or partially updated projection.
+    pub async fn sync_to_current_updates(
         &mut self,
+    ) -> Result<Vec<ParsedStateUpdate>, DurableError> {
+        self.sync_updates_inner(None).await
+    }
+
+    /// Applies the locally observed committed prefix, including fencing checks,
+    /// without first fetching newer consensus state. This is not operation-time
+    /// certification. Background followers must also drive [`Self::upper_frontiers`]
+    /// so missing notifications cannot leave their shared state stale indefinitely.
+    pub async fn sync_to_observed_updates(
+        &mut self,
+    ) -> Result<Vec<ParsedStateUpdate>, DurableError> {
+        let upper = self.storage().await.observed_upper();
+        self.sync_updates_through(upper).await
+    }
+
+    /// Observes catalog progress using Persist's notifications and fallback.
+    /// Polling this stream keeps shared progress available to
+    /// [`Self::sync_to_observed_updates`], but does not apply catalog contents or
+    /// certify freshness. The stream owns no catalog read protection.
+    pub async fn upper_frontiers(
+        &self,
     ) -> Result<
-        (
-            Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
-            Vec<ParsedStateUpdate>,
-        ),
-        CatalogError,
+        impl futures::Stream<Item = timely::progress::Antichain<mz_repr::Timestamp>>
+        + Send
+        + 'static
+        + use<>,
+        mz_persist_client::error::InvalidUsage<mz_repr::Timestamp>,
     > {
-        let updates = self.storage().await.sync_to_current_updates().await?;
-        let (builtin_table_updates, catalog_updates) = self
-            .state
-            .apply_updates(updates, &mut state::LocalExpressionCache::Closed)
-            .await;
-        Ok((builtin_table_updates, catalog_updates))
+        use mz_storage_types::StorageDiff;
+        use mz_storage_types::sources::SourceData;
+
+        let shard = self.storage().await.shard_id();
+        self.diagnostic_config
+            .persist_client
+            .upper_frontiers::<SourceData, (), mz_repr::Timestamp, StorageDiff>(
+                shard,
+                mz_persist_client::Diagnostics {
+                    shard_name: "catalog".into(),
+                    handle_purpose: "catalog progress".into(),
+                },
+            )
+            .await
+    }
+
+    /// Apply a complete prefix through an exclusive upper. Already synchronized
+    /// progress is drained locally, without fetching newer consensus state.
+    /// Waits if the requested upper is not durable yet. Callers that cannot wait
+    /// for a writer must first establish it, for example with [`Self::advance_upper`].
+    pub async fn sync_updates_through(
+        &mut self,
+        upper: mz_repr::Timestamp,
+    ) -> Result<Vec<ParsedStateUpdate>, DurableError> {
+        self.sync_updates_inner(Some(upper)).await
+    }
+
+    async fn sync_updates_inner(
+        &mut self,
+        target_upper: Option<mz_repr::Timestamp>,
+    ) -> Result<Vec<ParsedStateUpdate>, DurableError> {
+        let mut prefix = self.fetch_committed_prefix(target_upper).await?;
+        let mut updates = Vec::new();
+        while let Some(transaction) = self.apply_next_committed_transaction(&mut prefix).await {
+            updates.extend(transaction);
+        }
+        self.finish_committed_prefix(prefix);
+        Ok(updates)
+    }
+
+    /// Drains a finite durable prefix without applying it to the local projection.
+    /// See [`CommittedCatalogPrefix`] for the caller's completion contract.
+    pub async fn fetch_committed_prefix(
+        &mut self,
+        target_upper: Option<mz_repr::Timestamp>,
+    ) -> Result<CommittedCatalogPrefix, DurableError> {
+        let target_upper =
+            target_upper.map(|upper| self.observed_position.map_or(upper, |p| upper.max(p.upper)));
+        let (updates, upper) = match mz_ore::future::OreFutureExt::ore_catch_unwind(
+            std::panic::AssertUnwindSafe(async {
+                let mut storage = self.storage().await;
+                match target_upper {
+                    Some(upper) => {
+                        let updates = storage.sync_updates(upper).await?;
+                        Ok::<_, DurableError>((updates, upper))
+                    }
+                    None => {
+                        let updates = storage.sync_to_current_updates().await?;
+                        Ok((updates, storage.synced_upper()))
+                    }
+                }
+            }),
+        )
+        .await
+        {
+            Ok(Ok(updates)) => updates,
+            Ok(Err(
+                error @ DurableError::Durable(crate::durable::DurableCatalogError::Fence(_)),
+            )) => return Err(error),
+            Ok(Err(error)) => {
+                mz_ore::halt!("cannot decode committed catalog changes, restart required: {error}")
+            }
+            Err(payload) => {
+                let cause = mz_ore::panic::downcast_panic_message(&*payload);
+                mz_ore::halt!("cannot decode committed catalog changes, restart required: {cause}")
+            }
+        };
+        Ok(self.prepare_committed_prefix(updates, upper))
+    }
+
+    /// Applies a drained durable prefix independently of any candidate transaction.
+    /// Its protection bookkeeping must survive candidate rejection or CAS loss.
+    /// Derived builtin rows belong to the originating commit, not its followers.
+    /// Applying the prefix still updates local plans, notices and all catalog effects.
+    async fn apply_committed_updates(
+        &mut self,
+        updates: Vec<crate::memory::objects::StateUpdate>,
+        upper: mz_repr::Timestamp,
+    ) -> Vec<ParsedStateUpdate> {
+        let mut prefix = self.prepare_committed_prefix(updates, upper);
+        let mut parsed = Vec::new();
+        while let Some(transaction) = self.apply_next_committed_transaction(&mut prefix).await {
+            parsed.extend(transaction);
+        }
+        self.finish_committed_prefix(prefix);
+        parsed
+    }
+
+    fn prepare_committed_prefix(
+        &self,
+        updates: Vec<crate::memory::objects::StateUpdate>,
+        upper: mz_repr::Timestamp,
+    ) -> CommittedCatalogPrefix {
+        let mut transactions = BTreeMap::<_, Vec<_>>::new();
+        for update in updates {
+            transactions.entry(update.ts).or_default().push(update);
+        }
+        CommittedCatalogPrefix {
+            transactions: transactions.into_iter(),
+            upper,
+            planning_upper: None,
+        }
+    }
+
+    /// Applies one complete transaction and returns effects for that exact state.
+    /// Enact these effects before applying the next transaction in the prefix.
+    pub async fn apply_next_committed_transaction(
+        &mut self,
+        prefix: &mut CommittedCatalogPrefix,
+    ) -> Option<Vec<ParsedStateUpdate>> {
+        let (ts, updates) = prefix.transactions.next()?;
+        let (catalog_updates, planning_upper) =
+            mz_ore::future::OreFutureExt::ore_catch_unwind(std::panic::AssertUnwindSafe(async {
+                let planning_upper = updates
+                    .iter()
+                    .any(|update| Self::update_affects_planning(&self.state, update))
+                    .then(|| ts.step_forward());
+                let (_, parsed_updates) = self
+                    .state
+                    .apply_updates(updates, &mut state::LocalExpressionCache::Closed)
+                    .await;
+                (parsed_updates, planning_upper)
+            }))
+            .await
+            .unwrap_or_else(|payload| {
+                let cause = mz_ore::panic::downcast_panic_message(&*payload);
+                mz_ore::halt!("cannot apply committed catalog changes, restart required: {cause}")
+            });
+        if planning_upper.is_some() {
+            prefix.planning_upper = planning_upper;
+        }
+        // Effects can become visible during enactment. Invalidate earlier local
+        // planning snapshots before that, not only after the entire prefix.
+        self.advance_positions(ts.step_forward(), planning_upper);
+        if planning_upper.is_some() {
+            self.transient_revision += 1;
+            self.shared_transient_revision
+                .store(self.transient_revision, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some(catalog_updates)
+    }
+
+    /// Finishes a fully applied prefix, including progress with no content updates.
+    pub fn finish_committed_prefix(&mut self, prefix: CommittedCatalogPrefix) {
+        assert!(
+            prefix.transactions.len() == 0,
+            "committed prefix must be fully applied"
+        );
+        let upper = prefix.upper;
+        let planning_upper = prefix.planning_upper;
+        self.advance_positions(upper, planning_upper);
     }
 }
 
@@ -1687,11 +2391,11 @@ pub fn is_public_role(name: &str) -> bool {
     name == &*PUBLIC_ROLE_NAME
 }
 
-pub(crate) fn catalog_type_to_audit_object_type(sql_type: SqlCatalogItemType) -> ObjectType {
+pub fn catalog_type_to_audit_object_type(sql_type: SqlCatalogItemType) -> ObjectType {
     object_type_to_audit_object_type(sql_type.into())
 }
 
-pub(crate) fn comment_id_to_audit_object_type(id: CommentObjectId) -> ObjectType {
+pub fn comment_id_to_audit_object_type(id: CommentObjectId) -> ObjectType {
     match id {
         CommentObjectId::Table(_) => ObjectType::Table,
         CommentObjectId::View(_) => ObjectType::View,
@@ -1715,15 +2419,11 @@ pub(crate) fn comment_id_to_audit_object_type(id: CommentObjectId) -> ObjectType
     }
 }
 
-pub(crate) fn object_type_to_audit_object_type(
-    object_type: mz_sql::catalog::ObjectType,
-) -> ObjectType {
+pub fn object_type_to_audit_object_type(object_type: mz_sql::catalog::ObjectType) -> ObjectType {
     system_object_type_to_audit_object_type(&SystemObjectType::Object(object_type))
 }
 
-pub(crate) fn system_object_type_to_audit_object_type(
-    system_type: &SystemObjectType,
-) -> ObjectType {
+pub fn system_object_type_to_audit_object_type(system_type: &SystemObjectType) -> ObjectType {
     match system_type {
         SystemObjectType::Object(object_type) => match object_type {
             mz_sql::catalog::ObjectType::Table => ObjectType::Table,
@@ -1754,15 +2454,6 @@ pub enum UpdatePrivilegeVariant {
     Revoke,
 }
 
-impl From<UpdatePrivilegeVariant> for ExecuteResponse {
-    fn from(variant: UpdatePrivilegeVariant) -> Self {
-        match variant {
-            UpdatePrivilegeVariant::Grant => ExecuteResponse::GrantedPrivilege,
-            UpdatePrivilegeVariant::Revoke => ExecuteResponse::RevokedPrivilege,
-        }
-    }
-}
-
 impl From<UpdatePrivilegeVariant> for EventType {
     fn from(variant: UpdatePrivilegeVariant) -> Self {
         match variant {
@@ -1772,7 +2463,7 @@ impl From<UpdatePrivilegeVariant> for EventType {
     }
 }
 
-impl ConnCatalog<'_> {
+impl CatalogStateView<'_> {
     fn resolve_item_name(
         &self,
         name: &PartialItemName,
@@ -1795,7 +2486,7 @@ impl ConnCatalog<'_> {
     }
 }
 
-impl ExprHumanizer for ConnCatalog<'_> {
+impl ExprHumanizer for CatalogStateView<'_> {
     fn humanize_id(&self, id: GlobalId) -> Option<String> {
         let entry = self.state.try_get_entry_by_global_id(&id)?;
         Some(self.resolve_full_name(entry.name()).to_string())
@@ -1945,7 +2636,7 @@ impl ExprHumanizer for ConnCatalog<'_> {
     }
 }
 
-impl SessionCatalog for ConnCatalog<'_> {
+impl SessionCatalog for CatalogStateView<'_> {
     fn active_role_id(&self) -> &RoleId {
         &self.role_id
     }
@@ -1954,16 +2645,12 @@ impl SessionCatalog for ConnCatalog<'_> {
         self.restrict_to_user_objects
     }
 
-    fn get_prepared_statement_desc(&self, name: &str) -> Option<&StatementDesc> {
-        self.prepared_statements
-            .as_ref()
-            .map(|ps| ps.get(name).map(|ps| ps.desc()))
-            .flatten()
+    fn get_prepared_statement_desc(&self, _name: &str) -> Option<&StatementDesc> {
+        None
     }
 
-    fn get_portal_desc_unverified(&self, portal_name: &str) -> Option<&StatementDesc> {
-        self.portals
-            .and_then(|portals| portals.get(portal_name).map(|portal| &portal.desc))
+    fn get_portal_desc_unverified(&self, _portal_name: &str) -> Option<&StatementDesc> {
+        None
     }
 
     fn active_database(&self) -> Option<&DatabaseId> {
@@ -2062,6 +2749,15 @@ impl SessionCatalog for ConnCatalog<'_> {
         self.state.is_system_schema_specifier(schema)
     }
 
+    fn resolve_adapter(&self, name: &str) -> Result<mz_repr::AdapterId, SqlCatalogError> {
+        self.state
+            .adapter_declarations()
+            .values()
+            .find(|adapter| adapter.name == name)
+            .map(|adapter| adapter.id)
+            .ok_or_else(|| SqlCatalogError::UnknownAdapter(name.into()))
+    }
+
     fn resolve_role(
         &self,
         role_name: &str,
@@ -2141,6 +2837,15 @@ impl SessionCatalog for ConnCatalog<'_> {
         Ok(self.state.resolve_cluster_replica(cluster_replica_name)?)
     }
 
+    fn resolve_materialized_view_replica(
+        &self,
+        cluster_id: ClusterId,
+        name: &str,
+    ) -> Result<ReplicaId, SqlCatalogError> {
+        self.state
+            .resolve_materialized_view_replica(cluster_id, name)
+    }
+
     fn resolve_item(
         &self,
         name: &PartialItemName,
@@ -2212,10 +2917,14 @@ impl SessionCatalog for ConnCatalog<'_> {
         id: &GlobalId,
     ) -> Option<Box<dyn mz_sql::catalog::CatalogCollectionItem>> {
         let entry = self.state.try_get_entry_by_global_id(id)?;
-        let entry = match &entry.item {
-            CatalogItem::Table(table) => {
-                let (version, _gid) = table
-                    .collections
+        let collections = match &entry.item {
+            CatalogItem::Table(table) => Some(&table.collections),
+            CatalogItem::MaterializedView(mv) => Some(&mv.collections),
+            _ => None,
+        };
+        let entry = match collections {
+            Some(collections) => {
+                let (version, _gid) = collections
                     .iter()
                     .find(|(_version, gid)| *gid == id)
                     .expect("catalog out of sync, mismatched GlobalId");
@@ -2235,10 +2944,14 @@ impl SessionCatalog for ConnCatalog<'_> {
         id: &GlobalId,
     ) -> Box<dyn mz_sql::catalog::CatalogCollectionItem> {
         let entry = self.state.get_entry_by_global_id(id);
-        let entry = match &entry.item {
-            CatalogItem::Table(table) => {
-                let (version, _gid) = table
-                    .collections
+        let collections = match &entry.item {
+            CatalogItem::Table(table) => Some(&table.collections),
+            CatalogItem::MaterializedView(mv) => Some(&mv.collections),
+            _ => None,
+        };
+        let entry = match collections {
+            Some(collections) => {
+                let (version, _gid) = collections
                     .iter()
                     .find(|(_version, gid)| *gid == id)
                     .expect("catalog out of sync, mismatched GlobalId");
@@ -2479,9 +3192,7 @@ impl SessionCatalog for ConnCatalog<'_> {
         res
     }
 
-    fn add_notice(&self, notice: PlanNotice) {
-        let _ = self.notices_tx.send(notice.into());
-    }
+    fn add_notice(&self, _notice: PlanNotice) {}
 
     fn get_item_comments(&self, id: &CatalogItemId) -> Option<&BTreeMap<Option<usize>, String>> {
         let comment_id = self.state.get_comment_id(ObjectId::Item(*id));
@@ -2498,1570 +3209,4 @@ impl SessionCatalog for ConnCatalog<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
-    use std::{env, iter};
-
-    use itertools::Itertools;
-    use mz_catalog::memory::objects::CatalogItem;
-    use mz_postgres_util::{query, sql};
-    use tokio_postgres::NoTls;
-    use tokio_postgres::types::Type;
-    use uuid::Uuid;
-
-    use mz_catalog::SYSTEM_CONN_ID;
-    use mz_catalog::builtin::{BUILTINS, Builtin, BuiltinType};
-    use mz_catalog::durable::{CatalogError, DurableCatalogError, FenceError, test_bootstrap_args};
-    use mz_controller_types::{ClusterId, ReplicaId};
-    use mz_expr::{Eval, MirScalarExpr};
-    use mz_ore::now::to_datetime;
-    use mz_ore::{assert_err, assert_ok, soft_assert_eq_or_log, task};
-    use mz_persist_client::PersistClient;
-    use mz_pgrepr::oid::{FIRST_MATERIALIZE_OID, FIRST_UNPINNED_OID, FIRST_USER_OID};
-    use mz_repr::namespaces::{INFORMATION_SCHEMA, PG_CATALOG_SCHEMA};
-    use mz_repr::role_id::RoleId;
-    use mz_repr::{
-        CatalogItemId, Datum, GlobalId, RelationVersionSelector, Row, RowArena, SqlRelationType,
-        SqlScalarType, Timestamp,
-    };
-    use mz_sql::catalog::{CatalogSchema, CatalogType, SessionCatalog};
-    use mz_sql::func::{Func, FuncImpl, OP_IMPLS, Operation};
-    use mz_sql::names::{
-        self, DatabaseId, ItemQualifiers, ObjectId, PartialItemName, QualifiedItemName,
-        ResolvedDatabaseSpecifier, SchemaId, SchemaSpecifier, SystemObjectId,
-    };
-    use mz_sql::plan::{
-        CoercibleScalarExpr, ExprContext, HirScalarExpr, HirToMirConfig, PlanContext, QueryContext,
-        QueryLifetime, Scope, StatementContext,
-    };
-    use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
-    use mz_sql::session::vars::{SystemVars, VarInput};
-
-    use crate::catalog::state::LocalExpressionCache;
-    use crate::catalog::{Catalog, DebugAwsContext, Op};
-    use crate::optimize::dataflows::{EvalTime, ExprPrep, ExprPrepOneShot};
-    use crate::session::Session;
-
-    /// System sessions have an empty `search_path` so it's necessary to
-    /// schema-qualify all referenced items.
-    ///
-    /// Dummy (and ostensibly client) sessions contain system schemas in their
-    /// search paths, so do not require schema qualification on system objects such
-    /// as types.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_minimal_qualification() {
-        Catalog::with_debug(|catalog| async move {
-            struct TestCase {
-                input: QualifiedItemName,
-                system_output: PartialItemName,
-                normal_output: PartialItemName,
-            }
-
-            let test_cases = vec![
-                TestCase {
-                    input: QualifiedItemName {
-                        qualifiers: ItemQualifiers {
-                            database_spec: ResolvedDatabaseSpecifier::Ambient,
-                            schema_spec: SchemaSpecifier::Id(catalog.get_pg_catalog_schema_id()),
-                        },
-                        item: "numeric".to_string(),
-                    },
-                    system_output: PartialItemName {
-                        database: None,
-                        schema: None,
-                        item: "numeric".to_string(),
-                    },
-                    normal_output: PartialItemName {
-                        database: None,
-                        schema: None,
-                        item: "numeric".to_string(),
-                    },
-                },
-                TestCase {
-                    input: QualifiedItemName {
-                        qualifiers: ItemQualifiers {
-                            database_spec: ResolvedDatabaseSpecifier::Ambient,
-                            schema_spec: SchemaSpecifier::Id(catalog.get_mz_catalog_schema_id()),
-                        },
-                        item: "mz_array_types".to_string(),
-                    },
-                    system_output: PartialItemName {
-                        database: None,
-                        schema: None,
-                        item: "mz_array_types".to_string(),
-                    },
-                    normal_output: PartialItemName {
-                        database: None,
-                        schema: None,
-                        item: "mz_array_types".to_string(),
-                    },
-                },
-            ];
-
-            for tc in test_cases {
-                assert_eq!(
-                    catalog
-                        .for_system_session()
-                        .minimal_qualification(&tc.input),
-                    tc.system_output
-                );
-                assert_eq!(
-                    catalog
-                        .for_session(&Session::dummy())
-                        .minimal_qualification(&tc.input),
-                    tc.normal_output
-                );
-            }
-            catalog.expire().await;
-        })
-        .await
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_catalog_revision() {
-        let persist_client = PersistClient::new_for_tests().await;
-        let organization_id = Uuid::new_v4();
-        let bootstrap_args = test_bootstrap_args();
-        {
-            let mut catalog = Catalog::open_debug_catalog(
-                persist_client.clone(),
-                organization_id.clone(),
-                &bootstrap_args,
-            )
-            .await
-            .expect("unable to open debug catalog");
-            assert_eq!(catalog.transient_revision(), 1);
-            assert!(catalog.transient_revision_is_current());
-            let snapshot = catalog.clone();
-            let commit_ts = catalog.current_upper().await;
-            catalog
-                .transact(
-                    None,
-                    commit_ts,
-                    None,
-                    vec![Op::CreateDatabase {
-                        name: "test".to_string(),
-                        owner_id: MZ_SYSTEM_ROLE_ID,
-                    }],
-                )
-                .await
-                .expect("failed to transact");
-            assert_eq!(catalog.transient_revision(), 2);
-            assert!(catalog.transient_revision_is_current());
-            // The pre-transaction snapshot detects its own staleness through
-            // the shared latest revision.
-            assert!(!snapshot.transient_revision_is_current());
-            catalog.expire().await;
-        }
-        {
-            let catalog =
-                Catalog::open_debug_catalog(persist_client, organization_id, &bootstrap_args)
-                    .await
-                    .expect("unable to open debug catalog");
-            // Re-opening the same catalog resets the transient_revision to 1.
-            assert_eq!(catalog.transient_revision(), 1);
-            catalog.expire().await;
-        }
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_effective_search_path() {
-        Catalog::with_debug(|catalog| async move {
-            let mz_catalog_schema = (
-                ResolvedDatabaseSpecifier::Ambient,
-                SchemaSpecifier::Id(catalog.state().get_mz_catalog_schema_id()),
-            );
-            let pg_catalog_schema = (
-                ResolvedDatabaseSpecifier::Ambient,
-                SchemaSpecifier::Id(catalog.state().get_pg_catalog_schema_id()),
-            );
-            let mz_temp_schema = (
-                ResolvedDatabaseSpecifier::Ambient,
-                SchemaSpecifier::Temporary,
-            );
-
-            // Behavior with the default search_schema (public)
-            let session = Session::dummy();
-            let conn_catalog = catalog.for_session(&session);
-            assert_ne!(
-                conn_catalog.effective_search_path(false),
-                conn_catalog.search_path
-            );
-            assert_ne!(
-                conn_catalog.effective_search_path(true),
-                conn_catalog.search_path
-            );
-            assert_eq!(
-                conn_catalog.effective_search_path(false),
-                vec![
-                    mz_catalog_schema.clone(),
-                    pg_catalog_schema.clone(),
-                    conn_catalog.search_path[0].clone()
-                ]
-            );
-            assert_eq!(
-                conn_catalog.effective_search_path(true),
-                vec![
-                    mz_temp_schema.clone(),
-                    mz_catalog_schema.clone(),
-                    pg_catalog_schema.clone(),
-                    conn_catalog.search_path[0].clone()
-                ]
-            );
-
-            // missing schemas are added when missing
-            let mut session = Session::dummy();
-            session
-                .vars_mut()
-                .set(
-                    &SystemVars::new(),
-                    "search_path",
-                    VarInput::Flat(mz_repr::namespaces::PG_CATALOG_SCHEMA),
-                    false,
-                )
-                .expect("failed to set search_path");
-            let conn_catalog = catalog.for_session(&session);
-            assert_ne!(
-                conn_catalog.effective_search_path(false),
-                conn_catalog.search_path
-            );
-            assert_ne!(
-                conn_catalog.effective_search_path(true),
-                conn_catalog.search_path
-            );
-            assert_eq!(
-                conn_catalog.effective_search_path(false),
-                vec![mz_catalog_schema.clone(), pg_catalog_schema.clone()]
-            );
-            assert_eq!(
-                conn_catalog.effective_search_path(true),
-                vec![
-                    mz_temp_schema.clone(),
-                    mz_catalog_schema.clone(),
-                    pg_catalog_schema.clone()
-                ]
-            );
-
-            let mut session = Session::dummy();
-            session
-                .vars_mut()
-                .set(
-                    &SystemVars::new(),
-                    "search_path",
-                    VarInput::Flat(mz_repr::namespaces::MZ_CATALOG_SCHEMA),
-                    false,
-                )
-                .expect("failed to set search_path");
-            let conn_catalog = catalog.for_session(&session);
-            assert_ne!(
-                conn_catalog.effective_search_path(false),
-                conn_catalog.search_path
-            );
-            assert_ne!(
-                conn_catalog.effective_search_path(true),
-                conn_catalog.search_path
-            );
-            assert_eq!(
-                conn_catalog.effective_search_path(false),
-                vec![pg_catalog_schema.clone(), mz_catalog_schema.clone()]
-            );
-            assert_eq!(
-                conn_catalog.effective_search_path(true),
-                vec![
-                    mz_temp_schema.clone(),
-                    pg_catalog_schema.clone(),
-                    mz_catalog_schema.clone()
-                ]
-            );
-
-            let mut session = Session::dummy();
-            session
-                .vars_mut()
-                .set(
-                    &SystemVars::new(),
-                    "search_path",
-                    VarInput::Flat(mz_repr::namespaces::MZ_TEMP_SCHEMA),
-                    false,
-                )
-                .expect("failed to set search_path");
-            let conn_catalog = catalog.for_session(&session);
-            assert_ne!(
-                conn_catalog.effective_search_path(false),
-                conn_catalog.search_path
-            );
-            assert_ne!(
-                conn_catalog.effective_search_path(true),
-                conn_catalog.search_path
-            );
-            // Because we lazily initialize the `mz_temp` schema,
-            // an explicit `mz_temp` search path before the first
-            // temporary item creation gets filtered out in
-            // `effective_search_path`.
-            assert_eq!(
-                conn_catalog.effective_search_path(false),
-                vec![mz_catalog_schema.clone(), pg_catalog_schema.clone(),]
-            );
-            assert_eq!(
-                conn_catalog.effective_search_path(true),
-                vec![mz_temp_schema, mz_catalog_schema, pg_catalog_schema]
-            );
-            catalog.expire().await;
-        })
-        .await
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_normalized_create() {
-        use mz_ore::collections::CollectionExt;
-        Catalog::with_debug(|catalog| async move {
-            let conn_catalog = catalog.for_system_session();
-            let scx = &mut StatementContext::new(None, &conn_catalog);
-
-            let parsed = mz_sql_parser::parser::parse_statements(
-                "create view public.foo as select 1 as bar",
-            )
-            .expect("")
-            .into_element()
-            .ast;
-
-            let (stmt, _) = names::resolve(scx.catalog, parsed).expect("");
-
-            // Ensure that all identifiers are quoted.
-            assert_eq!(
-                r#"CREATE VIEW "materialize"."public"."foo" AS SELECT 1 AS "bar""#,
-                mz_sql::normalize::create_statement(scx, stmt).expect(""),
-            );
-            catalog.expire().await;
-        })
-        .await;
-    }
-
-    /// Resolving a statement and resolving its normalized `create_sql` must
-    /// yield the same `ResolvedIds`.
-    ///
-    /// The in-memory catalog records the ids from the first resolution, while
-    /// a catalog reload re-derives them from the stored `create_sql`. Any
-    /// disagreement makes the reloaded catalog differ from the in-memory one.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] // slow
-    async fn test_resolved_ids_survive_create_sql_round_trip() {
-        use mz_ore::collections::CollectionExt;
-        Catalog::with_debug(|catalog| async move {
-            let conn_catalog = catalog.for_system_session();
-            let scx = &mut StatementContext::new(None, &conn_catalog);
-
-            let resolve_and_normalize = |scx: &mut StatementContext, sql: &str| {
-                let parsed = mz_sql_parser::parser::parse_statements(sql)
-                    .expect("parses")
-                    .into_element()
-                    .ast;
-                let (stmt, ids) = names::resolve(scx.catalog, parsed).expect("resolves");
-                let normalized =
-                    mz_sql::normalize::create_statement(scx, stmt).expect("normalizes");
-                (ids, normalized)
-            };
-
-            const ARRAY_SUFFIX: &str = "create table public.t (a pg_catalog.int4[])";
-            const ARRAY_TYPE: &str = "create table public.t (a pg_catalog._int4)";
-            const ELEMENT_TYPE: &str = "create table public.t (a pg_catalog.int4)";
-
-            let mut ids_by_spelling: BTreeMap<&str, Vec<CatalogItemId>> = BTreeMap::new();
-            for sql in [
-                ARRAY_SUFFIX,
-                ARRAY_TYPE,
-                ELEMENT_TYPE,
-                "create table public.t (a pg_catalog.int4 list)",
-                "create view public.v as select null::pg_catalog.text[]",
-            ] {
-                let (ids, normalized) = resolve_and_normalize(scx, sql);
-                let (round_tripped_ids, _) = resolve_and_normalize(scx, &normalized);
-                assert_eq!(
-                    ids.items().collect::<Vec<_>>(),
-                    round_tripped_ids.items().collect::<Vec<_>>(),
-                    "resolving {normalized:?} produced different ids than {sql:?}",
-                );
-                ids_by_spelling.insert(sql, ids.items().copied().collect());
-            }
-
-            // `int4[]` and `_int4` name the same type, so both spellings must
-            // record the same ids. `int4[]` is only ever stored as `_int4`,
-            // so this is what keeps the reloaded catalog identical to the
-            // in-memory one.
-            assert_eq!(
-                ids_by_spelling[ARRAY_SUFFIX], ids_by_spelling[ARRAY_TYPE],
-                "{ARRAY_SUFFIX:?} and {ARRAY_TYPE:?} must resolve to the same ids",
-            );
-
-            // Neither spelling records the element type: an array reference
-            // names the array type alone.
-            let element_ids = &ids_by_spelling[ELEMENT_TYPE];
-            assert!(
-                ids_by_spelling[ARRAY_SUFFIX]
-                    .iter()
-                    .all(|id| !element_ids.contains(id)),
-                "{ARRAY_SUFFIX:?} recorded an element type id from {ELEMENT_TYPE:?}",
-            );
-
-            catalog.expire().await;
-        })
-        .await;
-    }
-
-    // Test that if a large catalog item is somehow committed, then we can still load the catalog.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] // slow
-    async fn test_large_catalog_item() {
-        let view_def = "CREATE VIEW \"materialize\".\"public\".\"v\" AS SELECT 1 FROM (SELECT 1";
-        let column = ", 1";
-        let view_def_size = view_def.bytes().count();
-        let column_size = column.bytes().count();
-        let column_count =
-            (mz_sql_parser::parser::MAX_STATEMENT_BATCH_SIZE - view_def_size) / column_size + 1;
-        let columns = iter::repeat(column).take(column_count).join("");
-        let create_sql = format!("{view_def}{columns})");
-        let create_sql_check = create_sql.clone();
-        assert_ok!(mz_sql_parser::parser::parse_statements(&create_sql));
-        assert_err!(mz_sql_parser::parser::parse_statements_with_limit(
-            &create_sql
-        ));
-
-        let persist_client = PersistClient::new_for_tests().await;
-        let organization_id = Uuid::new_v4();
-        let id = CatalogItemId::User(1);
-        let gid = GlobalId::User(1);
-        let bootstrap_args = test_bootstrap_args();
-        {
-            let mut catalog = Catalog::open_debug_catalog(
-                persist_client.clone(),
-                organization_id.clone(),
-                &bootstrap_args,
-            )
-            .await
-            .expect("unable to open debug catalog");
-            let item = catalog
-                .state()
-                .deserialize_item(
-                    gid,
-                    &create_sql,
-                    &BTreeMap::new(),
-                    &mut LocalExpressionCache::Closed,
-                    None,
-                )
-                .expect("unable to parse view");
-            let commit_ts = catalog.current_upper().await;
-            catalog
-                .transact(
-                    None,
-                    commit_ts,
-                    None,
-                    vec![Op::CreateItem {
-                        item,
-                        name: QualifiedItemName {
-                            qualifiers: ItemQualifiers {
-                                database_spec: ResolvedDatabaseSpecifier::Id(DatabaseId::User(1)),
-                                schema_spec: SchemaSpecifier::Id(SchemaId::User(3)),
-                            },
-                            item: "v".to_string(),
-                        },
-                        id,
-                        owner_id: MZ_SYSTEM_ROLE_ID,
-                    }],
-                )
-                .await
-                .expect("failed to transact");
-            catalog.expire().await;
-        }
-        {
-            let catalog =
-                Catalog::open_debug_catalog(persist_client, organization_id, &bootstrap_args)
-                    .await
-                    .expect("unable to open debug catalog");
-            let view = catalog.get_entry(&id);
-            assert_eq!("v", view.name.item);
-            match &view.item {
-                CatalogItem::View(view) => assert_eq!(create_sql_check, view.create_sql),
-                item => panic!("expected view, got {}", item.typ()),
-            }
-            catalog.expire().await;
-        }
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_object_type() {
-        Catalog::with_debug(|catalog| async move {
-            let conn_catalog = catalog.for_system_session();
-
-            assert_eq!(
-                mz_sql::catalog::ObjectType::ClusterReplica,
-                conn_catalog.get_object_type(&ObjectId::ClusterReplica((
-                    ClusterId::user(1).expect("1 is a valid ID"),
-                    ReplicaId::User(1)
-                )))
-            );
-            assert_eq!(
-                mz_sql::catalog::ObjectType::Role,
-                conn_catalog.get_object_type(&ObjectId::Role(RoleId::User(1)))
-            );
-            catalog.expire().await;
-        })
-        .await;
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_get_privileges() {
-        Catalog::with_debug(|catalog| async move {
-            let conn_catalog = catalog.for_system_session();
-
-            assert_eq!(
-                None,
-                conn_catalog.get_privileges(&SystemObjectId::Object(ObjectId::ClusterReplica((
-                    ClusterId::user(1).expect("1 is a valid ID"),
-                    ReplicaId::User(1),
-                ))))
-            );
-            assert_eq!(
-                None,
-                conn_catalog
-                    .get_privileges(&SystemObjectId::Object(ObjectId::Role(RoleId::User(1))))
-            );
-            catalog.expire().await;
-        })
-        .await;
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn verify_builtin_descs() {
-        // Provide a full AWS context so the builtin AWS connection views resolve
-        // as they do in a cloud environment. Without an account id,
-        // `mz_aws_privatelink_connections.principal` folds to NULL, its
-        // `WHERE principal IS NOT NULL` filter is statically unsatisfiable, and
-        // the optimizer infers an extra empty key that the declared desc, which
-        // describes the cloud shape, does not carry.
-        let aws_context = DebugAwsContext {
-            aws_account_id: Some("123456789000".to_string()),
-            aws_external_id_prefix: Some("eb5cb59b-e2fe-41f3-87ca-d2176a495345".to_string()),
-            aws_connection_role_arn: Some(
-                "arn:aws:iam::123456789000:role/MaterializeConnection".to_string(),
-            ),
-        };
-        Catalog::with_debug_aws_context(aws_context, |catalog| async move {
-            let conn_catalog = catalog.for_system_session();
-
-            for builtin in BUILTINS::iter() {
-                let (schema, name, expected_desc) = match builtin {
-                    Builtin::Table(t) => (&t.schema, &t.name, &t.desc),
-                    Builtin::View(v) => (&v.schema, &v.name, &v.desc),
-                    Builtin::MaterializedView(mv) => (&mv.schema, &mv.name, &mv.desc),
-                    Builtin::Source(s) => (&s.schema, &s.name, &s.desc),
-                    Builtin::Log(_)
-                    | Builtin::Type(_)
-                    | Builtin::Func(_)
-                    | Builtin::Index(_)
-                    | Builtin::Connection(_) => continue,
-                };
-                let item = conn_catalog
-                    .resolve_item(&PartialItemName {
-                        database: None,
-                        schema: Some(schema.to_string()),
-                        item: name.to_string(),
-                    })
-                    .expect("unable to resolve item")
-                    .at_version(RelationVersionSelector::Latest);
-
-                let actual_desc = item.relation_desc().expect("invalid item type");
-                for (index, ((actual_name, actual_typ), (expected_name, expected_typ))) in
-                    actual_desc.iter().zip_eq(expected_desc.iter()).enumerate()
-                {
-                    assert_eq!(
-                        actual_name, expected_name,
-                        "item {schema}.{name} column {index} name did not match its expected name"
-                    );
-                    assert_eq!(
-                        actual_typ, expected_typ,
-                        "item {schema}.{name} column {index} ('{actual_name}') type did not match its expected type"
-                    );
-                }
-                assert_eq!(
-                    &*actual_desc, expected_desc,
-                    "item {schema}.{name} did not match its expected RelationDesc"
-                );
-            }
-            catalog.expire().await;
-        })
-        .await
-    }
-
-    // Connect to a running Postgres server and verify that our builtin
-    // types and functions match it, in addition to some other things.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_compare_builtins_postgres() {
-        async fn inner(catalog: Catalog) {
-            // Verify that all builtin functions:
-            // - have a unique OID
-            // - if they have a postgres counterpart (same oid) then they have matching name
-            let (client, connection) = tokio_postgres::connect(
-                &env::var("POSTGRES_URL").unwrap_or_else(|_| "host=localhost user=postgres".into()),
-                NoTls,
-            )
-            .await
-            .expect("failed to connect to Postgres");
-
-            task::spawn(|| "compare_builtin_postgres", async move {
-                if let Err(e) = connection.await {
-                    panic!("connection error: {}", e);
-                }
-            });
-
-            struct PgProc {
-                name: String,
-                arg_oids: Vec<u32>,
-                ret_oid: Option<u32>,
-                ret_set: bool,
-            }
-
-            struct PgType {
-                name: String,
-                ty: String,
-                elem: u32,
-                array: u32,
-                input: u32,
-                receive: u32,
-                send: u32,
-            }
-
-            struct PgOper {
-                oprresult: u32,
-                name: String,
-            }
-
-            let pg_proc: BTreeMap<_, _> = query(
-                &client,
-                sql!(
-                    "SELECT
-                    p.oid,
-                    proname,
-                    proargtypes,
-                    prorettype,
-                    proretset
-                FROM pg_proc p
-                JOIN pg_namespace n ON p.pronamespace = n.oid"
-                ),
-                &[],
-            )
-            .await
-            .expect("pg query failed")
-            .into_iter()
-            .map(|row| {
-                let oid: u32 = row.get("oid");
-                let pg_proc = PgProc {
-                    name: row.get("proname"),
-                    arg_oids: row.get("proargtypes"),
-                    ret_oid: row.get("prorettype"),
-                    ret_set: row.get("proretset"),
-                };
-                (oid, pg_proc)
-            })
-            .collect();
-
-            let pg_type: BTreeMap<_, _> = query(
-                &client,
-                sql!(
-                    "SELECT oid, typname, typtype::text, typelem, typarray, typinput::oid, typreceive::oid as typreceive, typsend::oid as typsend FROM pg_type"
-                ),
-                &[],
-            )
-            .await
-                .expect("pg query failed")
-                .into_iter()
-                .map(|row| {
-                    let oid: u32 = row.get("oid");
-                    let pg_type = PgType {
-                        name: row.get("typname"),
-                        ty: row.get("typtype"),
-                        elem: row.get("typelem"),
-                        array: row.get("typarray"),
-                        input: row.get("typinput"),
-                        receive: row.get("typreceive"),
-                        send: row.get("typsend"),
-                    };
-                    (oid, pg_type)
-                })
-                .collect();
-
-            let pg_oper: BTreeMap<_, _> = query(
-                &client,
-                sql!("SELECT oid, oprname, oprresult FROM pg_operator"),
-                &[],
-            )
-            .await
-            .expect("pg query failed")
-            .into_iter()
-            .map(|row| {
-                let oid: u32 = row.get("oid");
-                let pg_oper = PgOper {
-                    name: row.get("oprname"),
-                    oprresult: row.get("oprresult"),
-                };
-                (oid, pg_oper)
-            })
-            .collect();
-
-            let conn_catalog = catalog.for_system_session();
-            let resolve_type_oid = |item: &str| {
-                conn_catalog
-                    .resolve_type(&PartialItemName {
-                        database: None,
-                        // All functions we check exist in PG, so the types must, as
-                        // well
-                        schema: Some(PG_CATALOG_SCHEMA.into()),
-                        item: item.to_string(),
-                    })
-                    .expect("unable to resolve type")
-                    .oid()
-            };
-
-            let func_oids: BTreeSet<_> = BUILTINS::funcs()
-                .flat_map(|f| f.inner.func_impls().into_iter().map(|f| f.oid))
-                .collect();
-
-            let mut all_oids = BTreeSet::new();
-
-            // A function to determine if two oids are equivalent enough for these tests. We don't
-            // support some types, so map exceptions here.
-            let equivalent_types: BTreeSet<(Option<u32>, Option<u32>)> = BTreeSet::from_iter(
-                [
-                    // We don't support NAME.
-                    (Type::NAME, Type::TEXT),
-                    (Type::NAME_ARRAY, Type::TEXT_ARRAY),
-                    // We don't support time with time zone.
-                    (Type::TIME, Type::TIMETZ),
-                    (Type::TIME_ARRAY, Type::TIMETZ_ARRAY),
-                ]
-                .map(|(a, b)| (Some(a.oid()), Some(b.oid()))),
-            );
-            let ignore_return_types: BTreeSet<u32> = BTreeSet::from([
-                1619, // pg_typeof: TODO: We now have regtype and can correctly implement this.
-            ]);
-            let is_same_type = |fn_oid: u32, a: Option<u32>, b: Option<u32>| -> bool {
-                if ignore_return_types.contains(&fn_oid) {
-                    return true;
-                }
-                if equivalent_types.contains(&(a, b)) || equivalent_types.contains(&(b, a)) {
-                    return true;
-                }
-                a == b
-            };
-
-            for builtin in BUILTINS::iter() {
-                match builtin {
-                    Builtin::Type(ty) => {
-                        assert!(all_oids.insert(ty.oid), "{} reused oid {}", ty.name, ty.oid);
-
-                        if ty.oid >= FIRST_MATERIALIZE_OID {
-                            // High OIDs are reserved in Materialize and don't have
-                            // PostgreSQL counterparts.
-                            continue;
-                        }
-
-                        // For types that have a PostgreSQL counterpart, verify that
-                        // the name and oid match.
-                        let pg_ty = pg_type.get(&ty.oid).unwrap_or_else(|| {
-                            panic!("pg_proc missing type {}: oid {}", ty.name, ty.oid)
-                        });
-                        assert_eq!(
-                            ty.name, pg_ty.name,
-                            "oid {} has name {} in postgres; expected {}",
-                            ty.oid, pg_ty.name, ty.name,
-                        );
-
-                        let (typinput_oid, typreceive_oid, typsend_oid) =
-                            match &ty.details.pg_metadata {
-                                None => (0, 0, 0),
-                                Some(pgmeta) => (
-                                    pgmeta.typinput_oid,
-                                    pgmeta.typreceive_oid,
-                                    pgmeta.typsend_oid,
-                                ),
-                            };
-                        assert_eq!(
-                            typinput_oid, pg_ty.input,
-                            "type {} has typinput OID {:?} in mz but {:?} in pg",
-                            ty.name, typinput_oid, pg_ty.input,
-                        );
-                        assert_eq!(
-                            typreceive_oid, pg_ty.receive,
-                            "type {} has typreceive OID {:?} in mz but {:?} in pg",
-                            ty.name, typreceive_oid, pg_ty.receive,
-                        );
-                        // Unlike typinput and typreceive below, typsend is not also
-                        // checked against `func_oids`. Nothing resolves a typsend OID
-                        // to a name, so the corresponding `*send` functions are
-                        // deliberately not registered as builtins.
-                        assert_eq!(
-                            typsend_oid, pg_ty.send,
-                            "type {} has typsend OID {:?} in mz but {:?} in pg",
-                            ty.name, typsend_oid, pg_ty.send,
-                        );
-                        if typinput_oid != 0 {
-                            assert!(
-                                func_oids.contains(&typinput_oid),
-                                "type {} has typinput OID {} that does not exist in pg_proc",
-                                ty.name,
-                                typinput_oid,
-                            );
-                        }
-                        if typreceive_oid != 0 {
-                            assert!(
-                                func_oids.contains(&typreceive_oid),
-                                "type {} has typreceive OID {} that does not exist in pg_proc",
-                                ty.name,
-                                typreceive_oid,
-                            );
-                        }
-
-                        // Ensure the type matches.
-                        match &ty.details.typ {
-                            CatalogType::Array { element_reference } => {
-                                let elem_ty = BUILTINS::iter()
-                                    .filter_map(|builtin| match builtin {
-                                        Builtin::Type(ty @ BuiltinType { name, .. })
-                                            if element_reference == name =>
-                                        {
-                                            Some(ty)
-                                        }
-                                        _ => None,
-                                    })
-                                    .next();
-                                let elem_ty = match elem_ty {
-                                    Some(ty) => ty,
-                                    None => {
-                                        panic!("{} is unexpectedly not a type", element_reference)
-                                    }
-                                };
-                                assert_eq!(
-                                    pg_ty.elem, elem_ty.oid,
-                                    "type {} has mismatched element OIDs",
-                                    ty.name
-                                )
-                            }
-                            CatalogType::Pseudo => {
-                                assert_eq!(
-                                    pg_ty.ty, "p",
-                                    "type {} is not a pseudo type as expected",
-                                    ty.name
-                                )
-                            }
-                            CatalogType::Range { .. } => {
-                                assert_eq!(
-                                    pg_ty.ty, "r",
-                                    "type {} is not a range type as expected",
-                                    ty.name
-                                );
-                            }
-                            _ => {
-                                assert_eq!(
-                                    pg_ty.ty, "b",
-                                    "type {} is not a base type as expected",
-                                    ty.name
-                                )
-                            }
-                        }
-
-                        // Ensure the array type reference is correct.
-                        let schema = catalog
-                            .resolve_schema_in_database(
-                                &ResolvedDatabaseSpecifier::Ambient,
-                                ty.schema,
-                                &SYSTEM_CONN_ID,
-                            )
-                            .expect("unable to resolve schema");
-                        let allocated_type = catalog
-                            .resolve_type(
-                                None,
-                                &vec![(ResolvedDatabaseSpecifier::Ambient, schema.id().clone())],
-                                &PartialItemName {
-                                    database: None,
-                                    schema: Some(schema.name().schema.clone()),
-                                    item: ty.name.to_string(),
-                                },
-                                &SYSTEM_CONN_ID,
-                            )
-                            .expect("unable to resolve type");
-                        let ty = if let CatalogItem::Type(ty) = &allocated_type.item {
-                            ty
-                        } else {
-                            panic!("unexpectedly not a type")
-                        };
-                        match ty.details.array_id {
-                            Some(array_id) => {
-                                let array_ty = catalog.get_entry(&array_id);
-                                assert_eq!(
-                                    pg_ty.array, array_ty.oid,
-                                    "type {} has mismatched array OIDs",
-                                    allocated_type.name.item,
-                                );
-                            }
-                            None => assert_eq!(
-                                pg_ty.array, 0,
-                                "type {} does not have an array type in mz but does in pg",
-                                allocated_type.name.item,
-                            ),
-                        }
-                    }
-                    Builtin::Func(func) => {
-                        for imp in func.inner.func_impls() {
-                            assert!(
-                                all_oids.insert(imp.oid),
-                                "{} reused oid {}",
-                                func.name,
-                                imp.oid
-                            );
-
-                            assert!(
-                                imp.oid < FIRST_USER_OID,
-                                "built-in function {} erroneously has OID in user space ({})",
-                                func.name,
-                                imp.oid,
-                            );
-
-                            // For functions that have a postgres counterpart, verify that the name and
-                            // oid match.
-                            let pg_fn = if imp.oid >= FIRST_UNPINNED_OID {
-                                continue;
-                            } else {
-                                pg_proc.get(&imp.oid).unwrap_or_else(|| {
-                                    panic!(
-                                        "pg_proc missing function {}: oid {}",
-                                        func.name, imp.oid
-                                    )
-                                })
-                            };
-                            assert_eq!(
-                                func.name, pg_fn.name,
-                                "funcs with oid {} don't match names: {} in mz, {} in pg",
-                                imp.oid, func.name, pg_fn.name
-                            );
-
-                            // Complain, but don't fail, if argument oids don't match.
-                            // TODO: make these match.
-                            let imp_arg_oids = imp
-                                .arg_typs
-                                .iter()
-                                .map(|item| resolve_type_oid(item))
-                                .collect::<Vec<_>>();
-
-                            if imp_arg_oids != pg_fn.arg_oids {
-                                println!(
-                                    "funcs with oid {} ({}) don't match arguments: {:?} in mz, {:?} in pg",
-                                    imp.oid, func.name, imp_arg_oids, pg_fn.arg_oids
-                                );
-                            }
-
-                            let imp_return_oid = imp.return_typ.map(resolve_type_oid);
-
-                            assert!(
-                                is_same_type(imp.oid, imp_return_oid, pg_fn.ret_oid),
-                                "funcs with oid {} ({}) don't match return types: {:?} in mz, {:?} in pg",
-                                imp.oid,
-                                func.name,
-                                imp_return_oid,
-                                pg_fn.ret_oid
-                            );
-
-                            assert_eq!(
-                                imp.return_is_set, pg_fn.ret_set,
-                                "funcs with oid {} ({}) don't match set-returning value: {:?} in mz, {:?} in pg",
-                                imp.oid, func.name, imp.return_is_set, pg_fn.ret_set
-                            );
-                        }
-                    }
-                    _ => (),
-                }
-            }
-
-            for (op, func) in OP_IMPLS.iter() {
-                for imp in func.func_impls() {
-                    assert!(all_oids.insert(imp.oid), "{} reused oid {}", op, imp.oid);
-
-                    // For operators that have a postgres counterpart, verify that the name and oid match.
-                    let pg_op = if imp.oid >= FIRST_UNPINNED_OID {
-                        continue;
-                    } else {
-                        pg_oper.get(&imp.oid).unwrap_or_else(|| {
-                            panic!("pg_operator missing operator {}: oid {}", op, imp.oid)
-                        })
-                    };
-
-                    assert_eq!(*op, pg_op.name);
-
-                    let imp_return_oid =
-                        imp.return_typ.map(resolve_type_oid).expect("must have oid");
-                    if imp_return_oid != pg_op.oprresult {
-                        panic!(
-                            "operators with oid {} ({}) don't match return typs: {} in mz, {} in pg",
-                            imp.oid, op, imp_return_oid, pg_op.oprresult
-                        );
-                    }
-                }
-            }
-            catalog.expire().await;
-        }
-
-        Catalog::with_debug(inner).await
-    }
-
-    // Execute all builtin functions with all combinations of arguments from interesting datums.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_smoketest_all_builtins() {
-        fn inner(catalog: Catalog) -> Vec<mz_ore::task::JoinHandle<()>> {
-            let catalog = Arc::new(catalog);
-            let conn_catalog = catalog.for_system_session();
-
-            let resolve_type_oid = |item: &str| conn_catalog.state().get_system_type(item).oid();
-            let mut handles = Vec::new();
-
-            // Extracted during planning; always panics when executed.
-            let ignore_names = BTreeSet::from([
-                "avg",
-                "avg_internal_v1",
-                "bool_and",
-                "bool_or",
-                "has_table_privilege", // > 3 s each
-                "has_type_privilege",  // > 3 s each
-                "mod",
-                "mz_panic",
-                "mz_sleep",
-                "pow",
-                "stddev_pop",
-                "stddev_samp",
-                "stddev",
-                "var_pop",
-                "var_samp",
-                "variance",
-            ]);
-
-            let fns = BUILTINS::funcs()
-                .map(|func| (&func.name, func.inner))
-                .chain(OP_IMPLS.iter());
-
-            for (name, func) in fns {
-                if ignore_names.contains(name) {
-                    continue;
-                }
-                let Func::Scalar(impls) = func else {
-                    continue;
-                };
-
-                'outer: for imp in impls {
-                    let details = imp.details();
-                    let mut styps = Vec::new();
-                    for item in details.arg_typs.iter() {
-                        let oid = resolve_type_oid(item);
-                        let Ok(pgtyp) = mz_pgrepr::Type::from_oid(oid) else {
-                            continue 'outer;
-                        };
-                        styps.push(SqlScalarType::try_from(&pgtyp).expect("must exist"));
-                    }
-                    let datums = styps
-                        .iter()
-                        .map(|styp| {
-                            let mut datums = vec![Datum::Null];
-                            datums.extend(styp.interesting_datums());
-                            datums
-                        })
-                        .collect::<Vec<_>>();
-                    // Skip nullary fns.
-                    if datums.is_empty() {
-                        continue;
-                    }
-
-                    let return_oid = details
-                        .return_typ
-                        .map(resolve_type_oid)
-                        .expect("must exist");
-                    let return_styp = mz_pgrepr::Type::from_oid(return_oid)
-                        .ok()
-                        .map(|typ| SqlScalarType::try_from(&typ).expect("must exist"));
-
-                    let mut idxs = vec![0; datums.len()];
-                    while idxs[0] < datums[0].len() {
-                        let mut args = Vec::with_capacity(idxs.len());
-                        for i in 0..(datums.len()) {
-                            args.push(datums[i][idxs[i]]);
-                        }
-
-                        let op = &imp.op;
-                        let scalars = args
-                            .iter()
-                            .enumerate()
-                            .map(|(i, datum)| {
-                                CoercibleScalarExpr::Coerced(HirScalarExpr::literal(
-                                    datum.clone(),
-                                    styps[i].clone(),
-                                ))
-                            })
-                            .collect();
-
-                        let call_name = format!(
-                            "{name}({}) (oid: {})",
-                            args.iter()
-                                .map(|d| d.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            imp.oid
-                        );
-                        let catalog = Arc::clone(&catalog);
-                        let call_name_fn = call_name.clone();
-                        let return_styp = return_styp.clone();
-                        let handle = task::spawn_blocking(
-                            || call_name,
-                            move || {
-                                smoketest_fn(
-                                    name,
-                                    call_name_fn,
-                                    op,
-                                    imp,
-                                    args,
-                                    catalog,
-                                    scalars,
-                                    return_styp,
-                                )
-                            },
-                        );
-                        handles.push(handle);
-
-                        // Advance to the next datum combination.
-                        for i in (0..datums.len()).rev() {
-                            idxs[i] += 1;
-                            if idxs[i] >= datums[i].len() {
-                                if i == 0 {
-                                    break;
-                                }
-                                idxs[i] = 0;
-                                continue;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            handles
-        }
-
-        let handles = Catalog::with_debug(|catalog| async { inner(catalog) }).await;
-        for handle in handles {
-            handle.await;
-        }
-    }
-
-    fn smoketest_fn(
-        name: &&str,
-        call_name: String,
-        op: &Operation<HirScalarExpr>,
-        imp: &FuncImpl<HirScalarExpr>,
-        args: Vec<Datum<'_>>,
-        catalog: Arc<Catalog>,
-        scalars: Vec<CoercibleScalarExpr>,
-        return_styp: Option<SqlScalarType>,
-    ) {
-        let conn_catalog = catalog.for_system_session();
-        let pcx = PlanContext::zero();
-        let scx = StatementContext::new(Some(&pcx), &conn_catalog);
-        let qcx = QueryContext::root(&scx, QueryLifetime::OneShot);
-        let ecx = ExprContext {
-            qcx: &qcx,
-            name: "smoketest",
-            scope: &Scope::empty(),
-            relation_type: &SqlRelationType::empty(),
-            allow_aggregates: false,
-            allow_subqueries: false,
-            allow_parameters: false,
-            allow_windows: false,
-        };
-        let arena = RowArena::new();
-        let mut session = Session::dummy();
-        session
-            .start_transaction(to_datetime(0), None, None)
-            .expect("must succeed");
-        let prep_style = ExprPrepOneShot {
-            logical_time: EvalTime::Time(Timestamp::MIN),
-            session: &session,
-            catalog_state: &catalog.state,
-        };
-
-        // Execute the function as much as possible, ensuring no panics occur, but
-        // otherwise ignoring eval errors. We also do various other checks.
-        let res = (op.0)(&ecx, scalars, &imp.params, vec![]);
-        if let Ok(hir) = res {
-            let uneliminated_result_row = {
-                if let HirScalarExpr::CallUnary { func, .. } = &hir
-                    && func.is_eliminable_cast()
-                {
-                    let mut uneliminated_mir = hir
-                        .clone()
-                        .lower_uncorrelated(HirToMirConfig {
-                            enable_cast_elimination: false,
-                            ..catalog.system_config().into()
-                        })
-                        .expect("lowering eliminable cast should always succeed");
-                    prep_style
-                        .prep_scalar_expr(&mut uneliminated_mir)
-                        .expect("must succeed");
-
-                    // Pack the row, to avoid lifetime issues with the MIR we lowered here
-                    uneliminated_mir
-                        .eval(&[], &arena)
-                        .ok()
-                        .map(|datum| Row::pack([datum]))
-                } else {
-                    None
-                }
-            };
-
-            if let Ok(mut mir) = hir.lower_uncorrelated(catalog.system_config()) {
-                // Populate unmaterialized functions.
-                prep_style.prep_scalar_expr(&mut mir).expect("must succeed");
-
-                if let Ok(eval_result_datum) = mir.eval(&[], &arena) {
-                    if let Some(return_styp) = return_styp {
-                        let mir_typ = mir.typ(&[]);
-                        // MIR type inference should be consistent with the type
-                        // we get from the catalog.
-                        soft_assert_eq_or_log!(
-                            mir_typ.scalar_type,
-                            (&return_styp).into(),
-                            "MIR type did not match the catalog type (cast elimination/repr type error)"
-                        );
-                        // The following will check not just that the scalar type
-                        // is ok, but also catches if the function returned a null
-                        // but the MIR type inference said "non-nullable".
-                        if !eval_result_datum.is_instance_of(&mir_typ) {
-                            panic!(
-                                "{call_name}: expected return type of {return_styp:?}, got {eval_result_datum}"
-                            );
-                        }
-                        // Check the consistency of `is_eliminable_cast`---we should get the same datum either way.
-                        if let Some(row) = uneliminated_result_row {
-                            let uneliminated_result_datum = row.unpack_first();
-                            assert_eq!(
-                                uneliminated_result_datum, eval_result_datum,
-                                "datums should not change if cast is eliminable"
-                            );
-                        }
-                        // Check the consistency of `introduces_nulls` and
-                        // `propagates_nulls` with `MirScalarExpr::typ`.
-                        if let Some((introduces_nulls, propagates_nulls)) =
-                            call_introduces_propagates_nulls(&mir)
-                        {
-                            if introduces_nulls {
-                                // If the function introduces_nulls, then the return
-                                // type should always be nullable, regardless of
-                                // the nullability of the input types.
-                                assert!(
-                                    mir_typ.nullable,
-                                    "fn named `{}` called on args `{:?}` (lowered to `{}`) yielded mir_typ.nullable: {}",
-                                    name, args, mir, mir_typ.nullable
-                                );
-                            } else {
-                                let any_input_null = args.iter().any(|arg| arg.is_null());
-                                if !any_input_null {
-                                    assert!(
-                                        !mir_typ.nullable,
-                                        "fn named `{}` called on args `{:?}` (lowered to `{}`) yielded mir_typ.nullable: {}",
-                                        name, args, mir, mir_typ.nullable
-                                    );
-                                } else if propagates_nulls {
-                                    // propagates_nulls means the optimizer short-circuits
-                                    // all-null inputs, so the output must be nullable.
-                                    assert!(
-                                        mir_typ.nullable,
-                                        "fn named `{}` called on args `{:?}` (lowered to `{}`) yielded mir_typ.nullable: {}",
-                                        name, args, mir, mir_typ.nullable
-                                    );
-                                }
-                                // When propagates_nulls is false, the output may still
-                                // be nullable if a non-nullable parameter received a null
-                                // input (per-position null rejection). The is_instance_of
-                                // check above ensures type consistency.
-                            }
-                        }
-                        // Check that `MirScalarExpr::reduce` yields the same result
-                        // as the real evaluation.
-                        let mut reduced = mir.clone();
-                        reduced.reduce(&[]);
-                        match reduced {
-                            MirScalarExpr::Literal(reduce_result, ctyp) => {
-                                match reduce_result {
-                                    Ok(reduce_result_row) => {
-                                        let reduce_result_datum = reduce_result_row.unpack_first();
-                                        assert_eq!(
-                                            reduce_result_datum,
-                                            eval_result_datum,
-                                            "eval/reduce datum mismatch: fn named `{}` called on args `{:?}` (lowered to `{}`) evaluated to `{}` with typ `{:?}`, but reduced to `{}` with typ `{:?}`",
-                                            name,
-                                            args,
-                                            mir,
-                                            eval_result_datum,
-                                            mir_typ.scalar_type,
-                                            reduce_result_datum,
-                                            ctyp.scalar_type
-                                        );
-                                        // Let's check that the types also match.
-                                        // (We are not checking nullability here,
-                                        // because it's ok when we know a more
-                                        // precise nullability after actually
-                                        // evaluating a function than before.)
-                                        assert_eq!(
-                                            ctyp.scalar_type,
-                                            mir_typ.scalar_type,
-                                            "eval/reduce type mismatch: fn named `{}` called on args `{:?}` (lowered to `{}`) evaluated to `{}` with typ `{:?}`, but reduced to `{}` with typ `{:?}`",
-                                            name,
-                                            args,
-                                            mir,
-                                            eval_result_datum,
-                                            mir_typ.scalar_type,
-                                            reduce_result_datum,
-                                            ctyp.scalar_type
-                                        );
-                                    }
-                                    Err(..) => {} // It's ok, we might have given invalid args to the function
-                                }
-                            }
-                            _ => unreachable!(
-                                "all args are literals, so should have reduced to a literal"
-                            ),
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// If the given MirScalarExpr
-    ///  - is a function call, and
-    ///  - all arguments are literals
-    /// then it returns whether the called function (introduces_nulls, propagates_nulls).
-    fn call_introduces_propagates_nulls(mir_func_call: &MirScalarExpr) -> Option<(bool, bool)> {
-        match mir_func_call {
-            MirScalarExpr::CallUnary { func, expr } => {
-                if expr.is_literal() {
-                    Some((func.introduces_nulls(), func.propagates_nulls()))
-                } else {
-                    None
-                }
-            }
-            MirScalarExpr::CallBinary { func, expr1, expr2 } => {
-                if expr1.is_literal() && expr2.is_literal() {
-                    Some((func.introduces_nulls(), func.propagates_nulls()))
-                } else {
-                    None
-                }
-            }
-            MirScalarExpr::CallVariadic { func, exprs } => {
-                if exprs.iter().all(|arg| arg.is_literal()) {
-                    Some((func.introduces_nulls(), func.propagates_nulls()))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    // Make sure pg views don't use types that only exist in Materialize.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_pg_views_forbidden_types() {
-        Catalog::with_debug(|catalog| async move {
-            let conn_catalog = catalog.for_system_session();
-
-            for view in BUILTINS::views().filter(|view| {
-                view.schema == PG_CATALOG_SCHEMA || view.schema == INFORMATION_SCHEMA
-            }) {
-                let item = conn_catalog
-                    .resolve_item(&PartialItemName {
-                        database: None,
-                        schema: Some(view.schema.to_string()),
-                        item: view.name.to_string(),
-                    })
-                    .expect("unable to resolve view")
-                    // TODO(alter_table)
-                    .at_version(RelationVersionSelector::Latest);
-                let full_name = conn_catalog.resolve_full_name(item.name());
-                let desc = item.relation_desc().expect("invalid item type");
-                for col_type in desc.iter_types() {
-                    match &col_type.scalar_type {
-                        typ @ SqlScalarType::UInt16
-                        | typ @ SqlScalarType::UInt32
-                        | typ @ SqlScalarType::UInt64
-                        | typ @ SqlScalarType::MzTimestamp
-                        | typ @ SqlScalarType::List { .. }
-                        | typ @ SqlScalarType::Map { .. }
-                        | typ @ SqlScalarType::MzAclItem => {
-                            panic!("{typ:?} type found in {full_name}");
-                        }
-                        SqlScalarType::AclItem
-                        | SqlScalarType::Bool
-                        | SqlScalarType::Int16
-                        | SqlScalarType::Int32
-                        | SqlScalarType::Int64
-                        | SqlScalarType::Float32
-                        | SqlScalarType::Float64
-                        | SqlScalarType::Numeric { .. }
-                        | SqlScalarType::Date
-                        | SqlScalarType::Time
-                        | SqlScalarType::Timestamp { .. }
-                        | SqlScalarType::TimestampTz { .. }
-                        | SqlScalarType::Interval
-                        | SqlScalarType::PgLegacyChar
-                        | SqlScalarType::Bytes
-                        | SqlScalarType::String
-                        | SqlScalarType::Char { .. }
-                        | SqlScalarType::VarChar { .. }
-                        | SqlScalarType::Jsonb
-                        | SqlScalarType::Uuid
-                        | SqlScalarType::Array(_)
-                        | SqlScalarType::Record { .. }
-                        | SqlScalarType::Oid
-                        | SqlScalarType::RegProc
-                        | SqlScalarType::RegType
-                        | SqlScalarType::RegClass
-                        | SqlScalarType::Int2Vector
-                        | SqlScalarType::Range { .. }
-                        | SqlScalarType::PgLegacyName => {}
-                    }
-                }
-            }
-            catalog.expire().await;
-        })
-        .await
-    }
-
-    // Make sure objects reside in the `mz_introspection` schema iff they depend on per-replica
-    // introspection relations.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] // unsupported operation: returning ready events from epoll_wait is not yet implemented
-    async fn test_mz_introspection_builtins() {
-        Catalog::with_debug(|catalog| async move {
-            let conn_catalog = catalog.for_system_session();
-
-            let introspection_schema_id = catalog.get_mz_introspection_schema_id();
-            let introspection_schema_spec = SchemaSpecifier::Id(introspection_schema_id);
-
-            for entry in catalog.entries() {
-                let schema_spec = entry.name().qualifiers.schema_spec;
-                let introspection_deps = catalog.introspection_dependencies(entry.id);
-                if introspection_deps.is_empty() {
-                    assert!(
-                        schema_spec != introspection_schema_spec,
-                        "entry does not depend on introspection sources but is in \
-                         `mz_introspection`: {}",
-                        conn_catalog.resolve_full_name(entry.name()),
-                    );
-                } else {
-                    assert!(
-                        schema_spec == introspection_schema_spec,
-                        "entry depends on introspection sources but is not in \
-                         `mz_introspection`: {}",
-                        conn_catalog.resolve_full_name(entry.name()),
-                    );
-                }
-            }
-        })
-        .await
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
-    async fn test_multi_subscriber_catalog() {
-        let persist_client = PersistClient::new_for_tests().await;
-        let bootstrap_args = test_bootstrap_args();
-        let organization_id = Uuid::new_v4();
-        let db_name = "DB";
-
-        let mut writer_catalog = Catalog::open_debug_catalog(
-            persist_client.clone(),
-            organization_id.clone(),
-            &bootstrap_args,
-        )
-        .await
-        .expect("open_debug_catalog");
-        let mut read_only_catalog = Catalog::open_debug_read_only_catalog(
-            persist_client.clone(),
-            organization_id.clone(),
-            &bootstrap_args,
-        )
-        .await
-        .expect("open_debug_read_only_catalog");
-        assert_err!(writer_catalog.resolve_database(db_name));
-        assert_err!(read_only_catalog.resolve_database(db_name));
-
-        let commit_ts = writer_catalog.current_upper().await;
-        writer_catalog
-            .transact(
-                None,
-                commit_ts,
-                None,
-                vec![Op::CreateDatabase {
-                    name: db_name.to_string(),
-                    owner_id: MZ_SYSTEM_ROLE_ID,
-                }],
-            )
-            .await
-            .expect("failed to transact");
-
-        let write_db = writer_catalog
-            .resolve_database(db_name)
-            .expect("resolve_database");
-        read_only_catalog
-            .sync_to_current_updates()
-            .await
-            .expect("sync_to_current_updates");
-        let read_db = read_only_catalog
-            .resolve_database(db_name)
-            .expect("resolve_database");
-
-        assert_eq!(write_db, read_db);
-
-        let writer_catalog_fencer =
-            Catalog::open_debug_catalog(persist_client, organization_id, &bootstrap_args)
-                .await
-                .expect("open_debug_catalog for fencer");
-        let fencer_db = writer_catalog_fencer
-            .resolve_database(db_name)
-            .expect("resolve_database for fencer");
-        assert_eq!(fencer_db, read_db);
-
-        let write_fence_err = writer_catalog
-            .sync_to_current_updates()
-            .await
-            .expect_err("sync_to_current_updates for fencer");
-        assert!(matches!(
-            write_fence_err,
-            CatalogError::Durable(DurableCatalogError::Fence(FenceError::Epoch { .. }))
-        ));
-        let read_fence_err = read_only_catalog
-            .sync_to_current_updates()
-            .await
-            .expect_err("sync_to_current_updates after fencer");
-        assert!(matches!(
-            read_fence_err,
-            CatalogError::Durable(DurableCatalogError::Fence(FenceError::Epoch { .. }))
-        ));
-
-        writer_catalog.expire().await;
-        read_only_catalog.expire().await;
-        writer_catalog_fencer.expire().await;
-    }
-}
+mod tests;

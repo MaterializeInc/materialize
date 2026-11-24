@@ -24,7 +24,6 @@ use mz_sql_parser::ast::{self, Statement};
 use mz_sql_parser::parser::ParserStatementError;
 use serde::Serialize;
 
-// DO NOT add any more imports from `crate` outside of `crate::catalog`.
 use super::CatalogState;
 
 #[derive(Debug, Default, Clone, Serialize, PartialEq)]
@@ -55,6 +54,53 @@ impl CatalogInconsistencies {
             && comments.is_empty()
             && object_dependencies.is_empty()
             && items.is_empty()
+    }
+}
+
+impl super::Catalog {
+    pub async fn check_durable_consistency(
+        &self,
+        input: crate::durable::CatalogSnapshot,
+    ) -> Result<(), crate::catalog::CatalogError> {
+        self.check_consistency()
+            .map_err(|error| crate::catalog::CatalogError::Internal(error.to_string()))?;
+        let reconstructed = self.reconstruct_state(input).await?;
+        // Shard finalization is asynchronous and is not applied to CatalogState.
+        let unfinalized_shards = self
+            .state
+            .storage_metadata
+            .unfinalized_shards
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let memory = self.state.dump(None)?;
+        let disk = reconstructed.dump(Some(unfinalized_shards))?;
+        if memory != disk {
+            let memory_lines: Vec<_> = memory.lines().collect();
+            let disk_lines: Vec<_> = disk.lines().collect();
+            let common_len = memory_lines.len().min(disk_lines.len());
+            let first = (0..common_len)
+                .find(|&i| memory_lines[i] != disk_lines[i])
+                .unwrap_or(common_len);
+            let start = first.saturating_sub(5);
+            return Err(crate::catalog::CatalogError::Internal(format!(
+                "in-memory catalog differs from durable reconstruction at line {}\nmemory:\n{}\ndurable:\n{}",
+                first + 1,
+                memory_lines[start..]
+                    .iter()
+                    .take(20)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                disk_lines[start..]
+                    .iter()
+                    .take(20)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -345,11 +391,17 @@ impl CatalogState {
                     }
                 }
                 CommentObjectId::ClusterReplica((cluster_id, replica_id)) => {
-                    let replica = self
-                        .clusters_by_id
-                        .get(&cluster_id)
-                        .and_then(|cluster| cluster.replica(replica_id));
-                    if replica.is_none() {
+                    // Comments are shared even when their declaration has no
+                    // local realization or their physical owner is a peer.
+                    let declared = self
+                        .cluster_replica_declarations
+                        .get(&replica_id)
+                        .is_some_and(|declaration| declaration.cluster_id == cluster_id);
+                    let physical = self
+                        .replica_membership
+                        .iter()
+                        .any(|((_, id), cluster)| *id == replica_id && *cluster == cluster_id);
+                    if !declared && !physical {
                         comment_inconsistencies
                             .push(CommentInconsistency::Dangling(comment_object_id));
                     }
