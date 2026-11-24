@@ -314,15 +314,6 @@ impl Coordinator {
                     },
                 );
             }
-            Message::DropObjectsStageReady { ctx, span, stage } => {
-                self.defer_catalog_retry(
-                    ctx,
-                    super::PlanStatement::DropObjects {
-                        stage: Box::new(stage),
-                        span,
-                    },
-                );
-            }
             Message::CreateIndexStageReady { ctx, span, stage } => {
                 // Only allocation/commit backoff releases admission. Optimizer
                 // completion and transient EXPLAIN keep their existing routes.

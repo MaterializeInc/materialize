@@ -4332,9 +4332,6 @@ impl Coordinator {
             crate::coord::PlanStatement::CatalogCommit { stage, span } => {
                 self.sequence_staged(ctx, span, *stage).boxed_local().await;
             }
-            crate::coord::PlanStatement::DropObjects { stage, span } => {
-                self.sequence_staged(ctx, span, *stage).boxed_local().await;
-            }
             crate::coord::PlanStatement::CreateIndex { stage, span } => {
                 self.sequence_staged(ctx, span, *stage).boxed_local().await;
             }

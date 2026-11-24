@@ -4,3 +4,4 @@
 | --- | --- | ---: |
 | Remove the catalog publication measurement workflow and its CI job (`9ac0f4724f`, `fcd570ed39`) | Denied | 0 |
 | Remove replica-only deferred builtin-view optimization | Approved and committed | 397 |
+| Share the catalog commit retry stage for DROP OBJECTS (`84e1f4f1be`) | Approved and committed | 139 |

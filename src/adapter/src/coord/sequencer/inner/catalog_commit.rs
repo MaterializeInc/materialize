@@ -16,7 +16,8 @@ use tracing::Span;
 
 use crate::command::ExecuteResponse;
 use crate::coord::{
-    CatalogCommitOps, CatalogCommitStage, Coordinator, Message, PlanValidity, StageResult, Staged,
+    CatalogCommitEffect, CatalogCommitOps, CatalogCommitStage, Coordinator, Message, PlanValidity,
+    StageResult, Staged,
 };
 use crate::{AdapterError, AdapterNotice, ExecuteContext, catalog};
 
@@ -71,19 +72,52 @@ impl Staged for CatalogCommitStage {
         {
             ctx.session().add_notice(notice);
         }
-        match (result, self.already_exists_notice) {
+        match (result, self.effect) {
             (
                 Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
                     kind: ErrorKind::Sql(CatalogError::DatabaseAlreadyExists(_)),
                 })),
-                Some(notice @ AdapterNotice::DatabaseAlreadyExists { .. }),
+                Some(CatalogCommitEffect::AlreadyExists(
+                    notice @ AdapterNotice::DatabaseAlreadyExists { .. },
+                )),
             )
             | (
                 Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
                     kind: ErrorKind::Sql(CatalogError::SchemaAlreadyExists(_)),
                 })),
-                Some(notice @ AdapterNotice::SchemaAlreadyExists { .. }),
+                Some(CatalogCommitEffect::AlreadyExists(
+                    notice @ AdapterNotice::SchemaAlreadyExists { .. },
+                )),
             ) => ctx.session().add_notice(notice),
+            (
+                Ok(true),
+                Some(CatalogCommitEffect::Dropped {
+                    dropped_active_db,
+                    dropped_active_cluster,
+                    expr_cache_invalidate_ids,
+                }),
+            ) => {
+                if !expr_cache_invalidate_ids.is_empty() {
+                    let _fut = coord.catalog().update_expression_cache(
+                        Default::default(),
+                        Default::default(),
+                        expr_cache_invalidate_ids,
+                    );
+                }
+                fail::fail_point!("after_sequencer_drop_replica");
+                if dropped_active_db {
+                    ctx.session()
+                        .add_notice(AdapterNotice::DroppedActiveDatabase {
+                            name: ctx.session().vars().database().to_string(),
+                        });
+                }
+                if dropped_active_cluster {
+                    ctx.session()
+                        .add_notice(AdapterNotice::DroppedActiveCluster {
+                            name: ctx.session().vars().cluster().to_string(),
+                        });
+                }
+            }
             (result, _) => {
                 result?;
             }
@@ -142,7 +176,7 @@ impl Coordinator {
             ctx,
             CatalogCommitOps::Ready(ops),
             response,
-            already_exists_notice,
+            already_exists_notice.map(CatalogCommitEffect::AlreadyExists),
         )
         .await;
     }
@@ -152,7 +186,7 @@ impl Coordinator {
         ctx: ExecuteContext,
         ops: CatalogCommitOps,
         response: ExecuteResponse,
-        already_exists_notice: Option<AdapterNotice>,
+        effect: Option<CatalogCommitEffect>,
     ) {
         let stage = CatalogCommitStage {
             validity: PlanValidity::new(
@@ -166,7 +200,7 @@ impl Coordinator {
             ops,
             prepared: None,
             response,
-            already_exists_notice,
+            effect,
         };
         self.sequence_staged(ctx, Span::current(), stage).await;
     }

@@ -89,7 +89,7 @@ projection, so catch up after success as well as conflict. Validate the original
 planning revision before constructing a catalog candidate. Allocation does not
 recertify an old plan. Retain assigned IDs across final-write metadata retries.
 
-The staged catalog-commit, DROP, CREATE INDEX, CREATE VIEW and automatic-birth
+The staged catalog-commit (including DROP), CREATE INDEX, CREATE VIEW and automatic-birth
 CREATE MATERIALIZED VIEW commit paths release DDL admission during definitive retry
 backoff. Their continuations retain preparation and input holds, then join the
 existing DDL queue and reacquire its

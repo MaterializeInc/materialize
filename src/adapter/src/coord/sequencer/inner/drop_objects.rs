@@ -7,93 +7,16 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::BTreeSet;
-
 use mz_ore::collections::HashSet;
 use mz_ore::instrument;
 use mz_sql::catalog::ErrorMessageObjectDescription;
 use mz_sql::names::ObjectId;
 use mz_sql::plan;
-use mz_sql::session::metadata::SessionMetadata;
-use tracing::Span;
 
 use super::{DropOps, return_if_err};
 use crate::command::ExecuteResponse;
-use crate::coord::{Coordinator, DropObjectsStage, Message, PlanValidity, StageResult, Staged};
-use crate::{AdapterError, AdapterNotice, ExecuteContext};
-
-impl Staged for DropObjectsStage {
-    type Ctx = ExecuteContext;
-
-    fn validity(&mut self) -> &mut PlanValidity {
-        &mut self.validity
-    }
-
-    async fn stage(
-        mut self,
-        coord: &mut Coordinator,
-        ctx: &mut ExecuteContext,
-    ) -> Result<StageResult<Box<Self>>, AdapterError> {
-        if coord.catalog().transient_revision() != self.planning_revision {
-            // No attempt has run in this reacquired turn. Replan within it.
-            return Err(AdapterError::CatalogSnapshotChanged);
-        }
-        let committed = match coord
-            .try_catalog_transact_with_context(ctx, &self.ops, &mut self.prepared)
-            .await
-        {
-            Err(AdapterError::CatalogSnapshotChanged) => {
-                coord.release_ddl_lock(ctx.session().conn_id());
-                return Err(AdapterError::CatalogSnapshotChanged);
-            }
-            result => result?,
-        };
-        if !committed {
-            coord.release_ddl_lock(ctx.session().conn_id());
-            let delay = coord.read_protection_conflict_delay();
-            return Ok(StageResult::Await(Box::pin(async move {
-                tokio::time::sleep(delay).await;
-                Ok(Box::new(self))
-            })));
-        }
-
-        if !self.expr_cache_invalidate_ids.is_empty() {
-            let _fut = coord.catalog().update_expression_cache(
-                Default::default(),
-                Default::default(),
-                self.expr_cache_invalidate_ids,
-            );
-        }
-        fail::fail_point!("after_sequencer_drop_replica");
-        if self.dropped_active_db {
-            ctx.session()
-                .add_notice(AdapterNotice::DroppedActiveDatabase {
-                    name: ctx.session().vars().database().to_string(),
-                });
-        }
-        if self.dropped_active_cluster {
-            ctx.session()
-                .add_notice(AdapterNotice::DroppedActiveCluster {
-                    name: ctx.session().vars().cluster().to_string(),
-                });
-        }
-        Ok(StageResult::Response(ExecuteResponse::DroppedObject(
-            self.object_type,
-        )))
-    }
-
-    fn message(self, ctx: ExecuteContext, span: Span) -> Message {
-        Message::DropObjectsStageReady {
-            ctx,
-            span,
-            stage: self,
-        }
-    }
-
-    fn cancel_enabled(&self) -> bool {
-        true
-    }
-}
+use crate::coord::{CatalogCommitEffect, CatalogCommitOps, Coordinator};
+use crate::{AdapterNotice, ExecuteContext};
 
 impl Coordinator {
     #[instrument]
@@ -136,22 +59,16 @@ impl Coordinator {
             dropped_active_db,
             dropped_active_cluster,
         } = return_if_err!(self.sequence_drop_common(ctx.session(), drop_ids), ctx);
-        let stage = DropObjectsStage {
-            validity: PlanValidity::new(
-                self.catalog(),
-                BTreeSet::new(),
-                None,
-                None,
-                ctx.session().role_metadata().clone(),
-            ),
-            planning_revision: self.catalog().transient_revision(),
-            ops,
-            prepared: None,
-            object_type,
-            dropped_active_db,
-            dropped_active_cluster,
-            expr_cache_invalidate_ids,
-        };
-        self.sequence_staged(ctx, Span::current(), stage).await;
+        self.sequence_catalog_commit_ops(
+            ctx,
+            CatalogCommitOps::Ready(ops),
+            ExecuteResponse::DroppedObject(object_type),
+            Some(CatalogCommitEffect::Dropped {
+                dropped_active_db,
+                dropped_active_cluster,
+                expr_cache_invalidate_ids,
+            }),
+        )
+        .await;
     }
 }
