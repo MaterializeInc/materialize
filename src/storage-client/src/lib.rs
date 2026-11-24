@@ -10,9 +10,13 @@
 //! Materialize's storage layer.
 
 pub mod client;
+pub mod collection_reader;
+pub mod collection_writer;
 pub mod controller;
 pub mod healthcheck;
 pub mod metrics;
+pub mod read_protection;
+pub mod shard_finalization;
 pub mod sink;
 pub mod statistics;
 pub mod storage_collections;
