@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -29,10 +28,9 @@ use mz_proto::TryFromProtoError;
 use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem};
 use mz_repr::network_policy_id::NetworkPolicyId;
 use mz_repr::role_id::RoleId;
-use mz_repr::{CatalogItemId, Diff, GlobalId, RelationVersion};
+use mz_repr::{AdapterId, CatalogItemId, Diff, GlobalId, RelationVersion};
 use mz_sql::catalog::{
-    CatalogError as SqlCatalogError, CatalogItemType, ObjectType, PasswordAction,
-    RoleAttributesRaw, RoleMembership, RoleVars,
+    CatalogError as SqlCatalogError, CatalogItemType, ObjectType, RoleMembership, RoleVars,
 };
 use mz_sql::names::{CommentObjectId, DatabaseId, ResolvedDatabaseSpecifier, SchemaId};
 use mz_sql::plan::NetworkPolicyRule;
@@ -49,29 +47,39 @@ use crate::durable::initialize::{
 };
 use crate::durable::objects::serialization::{RustType, proto};
 use crate::durable::objects::{
-    AuditLogKey, Cluster, ClusterConfig, ClusterIntrospectionSourceIndexKey,
-    ClusterIntrospectionSourceIndexValue, ClusterKey, ClusterReplica, ClusterReplicaKey,
-    ClusterReplicaValue, ClusterSystemConfiguration, ClusterSystemConfigurationKey,
-    ClusterSystemConfigurationValue, ClusterValue, CommentKey, CommentValue, Config, ConfigKey,
-    ConfigValue, Database, DatabaseKey, DatabaseValue, DefaultPrivilegesKey,
-    DefaultPrivilegesValue, DurableType, GidMappingKey, GidMappingValue, IdAllocKey, IdAllocValue,
-    IntrospectionSourceIndex, Item, ItemKey, ItemValue, NetworkPolicyKey, NetworkPolicyValue,
-    ReplicaConfig, ReplicaSystemConfiguration, ReplicaSystemConfigurationKey,
-    ReplicaSystemConfigurationValue, Role, RoleKey, RoleValue, Schema, SchemaKey, SchemaValue,
-    ServerConfigurationKey, ServerConfigurationValue, SettingKey, SettingValue, SourceReference,
-    SourceReferencesKey, SourceReferencesValue, StorageCollectionMetadataKey,
-    StorageCollectionMetadataValue, SystemObjectDescription, SystemObjectMapping,
-    SystemPrivilegesKey, SystemPrivilegesValue, TxnWalShardValue, UnfinalizedShardKey,
+    AdapterDeclaration, AdapterDeclarationKey, AdapterDeclarationValue, AdapterRuntime,
+    AdapterRuntimeKey, AdapterRuntimeValue, AuditLogKey, ClientIncarnationKey,
+    ClientIncarnationValue, ClientReadRequirementKey, ClientReadRequirementValue,
+    ClientRealization, Cluster, ClusterConfig, ClusterIntrospectionSourceIndexKey,
+    ClusterIntrospectionSourceIndexValue, ClusterKey, ClusterReplica, ClusterReplicaDeclaration,
+    ClusterReplicaDeclarationKey, ClusterReplicaDeclarationValue, ClusterReplicaKey,
+    ClusterReplicaValue, ClusterRuntime, ClusterRuntimeKey, ClusterRuntimeValue,
+    ClusterSystemConfiguration, ClusterSystemConfigurationKey, ClusterSystemConfigurationValue,
+    ClusterValue, CollectionCompactionBound, CollectionCompactionBoundKey,
+    CollectionCompactionBoundValue, CommentKey, CommentValue, Config, ConfigKey, ConfigValue,
+    Database, DatabaseKey, DatabaseValue, DefaultPrivilegesKey, DefaultPrivilegesValue,
+    DurableType, GidMappingKey, GidMappingValue, IdAllocKey, IdAllocValue,
+    IntrospectionSourceIndex, Item, ItemKey, ItemValue, MaintainedReadRequirement,
+    MaintainedReadRequirementKey, MaintainedReadRequirementValue, NetworkPolicyKey,
+    NetworkPolicyValue, ReadProtectionIndex, ReplicaConfig, ReplicaSystemConfiguration,
+    ReplicaSystemConfigurationKey, ReplicaSystemConfigurationValue, Role, RoleKey, RoleValue,
+    Schema, SchemaKey, SchemaValue, ServerConfigurationKey, ServerConfigurationValue, SettingKey,
+    SettingValue, SourceReference, SourceReferencesKey, SourceReferencesValue,
+    StorageCollectionMetadataKey, StorageCollectionMetadataValue, SystemObjectDescription,
+    SystemObjectMapping, SystemPrivilegesKey, SystemPrivilegesValue, TxnWalShardValue,
+    UnfinalizedShardKey, WrittenPlan, WrittenPlanKey, WrittenPlanValue,
 };
+use crate::durable::objects::{NameIndex, NameIndexes, NameScope, NamedCatalogValue, OidIndex};
 use crate::durable::{
     AUDIT_LOG_ID_ALLOC_KEY, BUILTIN_MIGRATION_SHARD_KEY, CATALOG_CONTENT_VERSION_KEY, CatalogError,
     DATABASE_ID_ALLOC_KEY, DefaultPrivilege, DurableCatalogError, DurableCatalogState,
     EXPRESSION_CACHE_SHARD_KEY, MOCK_AUTHENTICATION_NONCE_KEY, NetworkPolicy, OID_ALLOC_KEY,
     SCHEMA_ID_ALLOC_KEY, SYSTEM_CLUSTER_ID_ALLOC_KEY, SYSTEM_ITEM_ALLOC_KEY,
     SYSTEM_REPLICA_ID_ALLOC_KEY, Snapshot, SystemConfiguration, USER_ITEM_ALLOC_KEY,
-    USER_NETWORK_POLICY_ID_ALLOC_KEY, USER_ROLE_ID_ALLOC_KEY,
+    USER_NETWORK_POLICY_ID_ALLOC_KEY, USER_REPLICA_ID_ALLOC_KEY, USER_ROLE_ID_ALLOC_KEY,
 };
 use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+use crate::role_password::{PreparedPasswordAction, PreparedRoleAttributes};
 
 type Timestamp = u64;
 
@@ -85,7 +93,15 @@ struct CommitCapability;
 pub struct Transaction<'a> {
     #[derivative(Debug = "ignore")]
     #[derivative(PartialEq = "ignore")]
-    durable_catalog: &'a mut dyn DurableCatalogState,
+    durable_catalog: Option<&'a mut dyn DurableCatalogState>,
+    is_bootstrap_complete: bool,
+    is_savepoint: bool,
+    deployment_generation: u64,
+    /// Restricted authority at this transaction's base. A promotion is catalog
+    /// content, so CAS rebasing cannot silently retain a stale authority decision.
+    prewarming_plan_build: Option<String>,
+    read_protection_index: ReadProtectionIndex,
+    oid_index: OidIndex,
     databases: TableTransaction<DatabaseKey, DatabaseValue>,
     schemas: TableTransaction<SchemaKey, SchemaValue>,
     items: TableTransaction<ItemKey, ItemValue>,
@@ -93,7 +109,12 @@ pub struct Transaction<'a> {
     roles: TableTransaction<RoleKey, RoleValue>,
     role_auth: TableTransaction<RoleAuthKey, RoleAuthValue>,
     clusters: TableTransaction<ClusterKey, ClusterValue>,
+    adapter_declarations: TableTransaction<AdapterDeclarationKey, AdapterDeclarationValue>,
     cluster_replicas: TableTransaction<ClusterReplicaKey, ClusterReplicaValue>,
+    cluster_replica_declarations:
+        TableTransaction<ClusterReplicaDeclarationKey, ClusterReplicaDeclarationValue>,
+    cluster_runtimes: TableTransaction<ClusterRuntimeKey, ClusterRuntimeValue>,
+    adapter_runtimes: TableTransaction<AdapterRuntimeKey, AdapterRuntimeValue>,
     introspection_sources:
         TableTransaction<ClusterIntrospectionSourceIndexKey, ClusterIntrospectionSourceIndexValue>,
     id_allocator: TableTransaction<IdAllocKey, IdAllocValue>,
@@ -111,6 +132,17 @@ pub struct Transaction<'a> {
     network_policies: TableTransaction<NetworkPolicyKey, NetworkPolicyValue>,
     storage_collection_metadata:
         TableTransaction<StorageCollectionMetadataKey, StorageCollectionMetadataValue>,
+    collection_compaction_bounds:
+        TableTransaction<CollectionCompactionBoundKey, CollectionCompactionBoundValue>,
+    maintained_read_requirements:
+        TableTransaction<MaintainedReadRequirementKey, MaintainedReadRequirementValue>,
+    client_incarnations: TableTransaction<ClientIncarnationKey, ClientIncarnationValue>,
+    written_plans: TableTransaction<WrittenPlanKey, WrittenPlanValue>,
+    client_read_requirements:
+        TableTransaction<ClientReadRequirementKey, ClientReadRequirementValue>,
+    // Grant rekeying during execution replacement preserves retained-history
+    // validation, including grants on indexes that have since been dropped.
+    client_requirement_predecessors: BTreeMap<u64, u64>,
     unfinalized_shards: TableTransaction<UnfinalizedShardKey, ()>,
     txn_wal_shard: TableTransaction<(), TxnWalShardValue>,
     // Don't make this a table transaction so that it's not read into the
@@ -150,10 +182,56 @@ impl<'a> DryRunTransaction<'a> {
     }
 }
 
+impl DryRunTransaction<'static> {
+    /// Constructs non-committable state from an owned snapshot and its opening context.
+    /// The snapshot's derived indexes must match its tables. After manual name or
+    /// scope edits, call [`Snapshot::rebuild_name_indexes`] before importing it.
+    /// After OID or OID-bearing table membership edits, call [`Snapshot::rebuild_oid_index`].
+    pub fn from_snapshot(
+        snapshot: Snapshot,
+        upper: mz_repr::Timestamp,
+        is_bootstrap_complete: bool,
+        is_savepoint: bool,
+        deployment_generation: u64,
+    ) -> Result<Self, CatalogError> {
+        Ok(Self {
+            transaction: Transaction::from_snapshot(
+                snapshot,
+                upper,
+                is_bootstrap_complete,
+                is_savepoint,
+                deployment_generation,
+            )?,
+        })
+    }
+}
+
 impl<'a> Transaction<'a> {
     pub(super) fn new(
         durable_catalog: &'a mut dyn DurableCatalogState,
+        snapshot: Snapshot,
+        upper: mz_repr::Timestamp,
+        deployment_generation: u64,
+        prewarming_plan_build: Option<String>,
+    ) -> Result<Transaction<'a>, CatalogError> {
+        let mut transaction = Self::from_snapshot(
+            snapshot,
+            upper,
+            durable_catalog.is_bootstrap_complete(),
+            durable_catalog.is_savepoint(),
+            deployment_generation,
+        )?;
+        transaction.durable_catalog = Some(durable_catalog);
+        transaction.prewarming_plan_build = prewarming_plan_build;
+        transaction.commit_capability = Some(CommitCapability);
+        Ok(transaction)
+    }
+
+    fn from_snapshot(
         Snapshot {
+            name_indexes,
+            oid_index,
+            read_protection_index,
             databases,
             schemas,
             roles,
@@ -163,6 +241,10 @@ impl<'a> Transaction<'a> {
             clusters,
             network_policies,
             cluster_replicas,
+            adapter_declarations,
+            cluster_replica_declarations,
+            cluster_runtimes,
+            adapter_runtimes,
             introspection_sources,
             id_allocator,
             configs,
@@ -175,10 +257,18 @@ impl<'a> Transaction<'a> {
             default_privileges,
             system_privileges,
             storage_collection_metadata,
+            collection_compaction_bounds,
+            maintained_read_requirements,
+            client_incarnations,
+            written_plans,
+            client_read_requirements,
             unfinalized_shards,
             txn_wal_shard,
         }: Snapshot,
         upper: mz_repr::Timestamp,
+        is_bootstrap_complete: bool,
+        is_savepoint: bool,
+        deployment_generation: u64,
     ) -> Result<Transaction<'a>, CatalogError> {
         // For these collections uniqueness is plain equality of the name fields, so the same
         // predicate answers both "do these two conflict?" and "did this update keep the same key?".
@@ -192,19 +282,33 @@ impl<'a> Transaction<'a> {
             |a, b| a.name == b.name;
         let cluster_replica_unique_fn: fn(&ClusterReplicaValue, &ClusterReplicaValue) -> bool =
             |a, b| a.cluster_id == b.cluster_id && a.name == b.name;
+        let adapter_unique_fn: fn(&AdapterDeclarationValue, &AdapterDeclarationValue) -> bool =
+            |a, b| a.name == b.name;
+        let declaration_unique_fn: fn(
+            &ClusterReplicaDeclarationValue,
+            &ClusterReplicaDeclarationValue,
+        ) -> bool = |a, b| a.cluster_id == b.cluster_id && a.name == b.name;
 
         Ok(Transaction {
-            durable_catalog,
+            durable_catalog: None,
+            is_bootstrap_complete,
+            is_savepoint,
+            deployment_generation,
+            prewarming_plan_build: None,
+            read_protection_index,
+            oid_index,
             databases: TableTransaction::new_with_uniqueness_fn(
                 databases,
                 database_unique_fn,
                 database_unique_fn,
-            )?,
+            )?
+            .with_name_index(name_indexes.databases),
             schemas: TableTransaction::new_with_uniqueness_fn(
                 schemas,
                 schema_unique_fn,
                 schema_unique_fn,
-            )?,
+            )?
+            .with_name_index(name_indexes.schemas),
             // Temporary items from different sessions may share a name in the
             // temporary schema (whose durable schema id is a sentinel shared
             // by every session), so name uniqueness is additionally scoped by
@@ -231,25 +335,45 @@ impl<'a> Transaction<'a> {
                         // `item_type` is slow, only compute it once name and schema match.
                         && prev.item_type() == next.item_type()
                 },
-            )?,
+            )?
+            .with_name_index(name_indexes.items),
             comments: TableTransaction::new(comments)?,
-            roles: TableTransaction::new_with_uniqueness_fn(roles, role_key, role_key)?,
+            roles: TableTransaction::new_with_uniqueness_fn(roles, role_key, role_key)?
+                .with_name_index(name_indexes.roles),
             role_auth: TableTransaction::new(role_auth)?,
             clusters: TableTransaction::new_with_uniqueness_fn(
                 clusters,
                 cluster_unique_fn,
                 cluster_unique_fn,
-            )?,
+            )?
+            .with_name_index(name_indexes.clusters),
             network_policies: TableTransaction::new_with_uniqueness_fn(
                 network_policies,
                 network_policy_unique_fn,
                 network_policy_unique_fn,
-            )?,
+            )?
+            .with_name_index(name_indexes.network_policies),
             cluster_replicas: TableTransaction::new_with_uniqueness_fn(
                 cluster_replicas,
                 cluster_replica_unique_fn,
                 cluster_replica_unique_fn,
-            )?,
+            )?
+            .with_name_index(name_indexes.cluster_replicas)
+            .with_uniqueness_partition(|a, b| a.deployment_generation == b.deployment_generation),
+            adapter_declarations: TableTransaction::new_with_uniqueness_fn(
+                adapter_declarations,
+                adapter_unique_fn,
+                adapter_unique_fn,
+            )?
+            .with_name_index(name_indexes.adapter_declarations),
+            cluster_replica_declarations: TableTransaction::new_with_uniqueness_fn(
+                cluster_replica_declarations,
+                declaration_unique_fn,
+                declaration_unique_fn,
+            )?
+            .with_name_index(name_indexes.cluster_replica_declarations),
+            cluster_runtimes: TableTransaction::new(cluster_runtimes)?,
+            adapter_runtimes: TableTransaction::new(adapter_runtimes)?,
             introspection_sources: TableTransaction::new(introspection_sources)?,
             id_allocator: TableTransaction::new(id_allocator)?,
             configs: TableTransaction::new(configs)?,
@@ -262,6 +386,12 @@ impl<'a> Transaction<'a> {
             default_privileges: TableTransaction::new(default_privileges)?,
             system_privileges: TableTransaction::new(system_privileges)?,
             storage_collection_metadata: TableTransaction::new(storage_collection_metadata)?,
+            collection_compaction_bounds: TableTransaction::new(collection_compaction_bounds)?,
+            maintained_read_requirements: TableTransaction::new(maintained_read_requirements)?,
+            client_incarnations: TableTransaction::new(client_incarnations)?,
+            written_plans: TableTransaction::new(written_plans)?,
+            client_read_requirements: TableTransaction::new(client_read_requirements)?,
+            client_requirement_predecessors: BTreeMap::new(),
             unfinalized_shards: TableTransaction::new(unfinalized_shards)?,
             // Uniqueness violations for this value occur at the key rather than
             // the value (the key is the unit struct `()` so this is a singleton
@@ -270,8 +400,92 @@ impl<'a> Transaction<'a> {
             audit_log_updates: Vec::new(),
             upper,
             op_id: 0,
-            commit_capability: Some(CommitCapability),
+            commit_capability: None,
         })
+    }
+
+    /// Reads this transaction's selected revision for exactly one build.
+    pub fn get_written_plan(&self, id: GlobalId, build_version: &str) -> Option<Uuid> {
+        self.written_plans
+            .get(&WrittenPlanKey {
+                id,
+                build_version: build_version.to_owned(),
+            })
+            .map(|value| value.revision)
+    }
+
+    /// Returns all selections, including other builds, without changing them.
+    pub fn get_written_plans(&self) -> impl Iterator<Item = WrittenPlan> + use<'_> {
+        self.written_plans
+            .items()
+            .into_iter()
+            .map(|(key, value)| DurableType::from_key_value(key.clone(), value.clone()))
+    }
+
+    /// Selects already-written immutable expression-shard bytes, or removes the selection.
+    /// The caller must name its own build. This changes only the specified key,
+    /// atomically with the rest of the transaction, and never cleans up other builds.
+    pub fn set_written_plan(
+        &mut self,
+        id: GlobalId,
+        build_version: &str,
+        revision: Option<Uuid>,
+    ) -> Result<(), CatalogError> {
+        self.set_written_plan_with_owner(
+            id,
+            build_version,
+            revision,
+            None,
+            BTreeSet::new(),
+            Default::default(),
+        )
+    }
+
+    /// Selects replica-local work in the same expression shard and build namespace.
+    /// Ownership is immutable for a selected identity. A replica/name pair has at
+    /// most one selected export per build.
+    pub fn set_written_plan_with_owner(
+        &mut self,
+        id: GlobalId,
+        build_version: &str,
+        revision: Option<Uuid>,
+        replica_owner: Option<crate::durable::objects::ReplicaPlanOwner>,
+        imports: BTreeSet<GlobalId>,
+        introspection: crate::durable::objects::WrittenPlanIntrospection,
+    ) -> Result<(), CatalogError> {
+        let key = WrittenPlanKey {
+            id,
+            build_version: build_version.to_owned(),
+        };
+        if revision.is_some() {
+            if self
+                .written_plans
+                .get(&key)
+                .is_some_and(|previous| previous.replica_owner != replica_owner)
+            {
+                return Err(DurableCatalogError::UniquenessViolation.into());
+            }
+            if replica_owner.is_some()
+                && self.get_written_plans().any(|selected| {
+                    selected.id != id
+                        && selected.build_version == build_version
+                        && selected.replica_owner == replica_owner
+                })
+            {
+                return Err(DurableCatalogError::UniquenessViolation.into());
+            }
+        }
+        self.written_plans.set(
+            key,
+            revision.map(|revision| WrittenPlanValue {
+                revision,
+                replica_owner,
+                imports,
+                introspection,
+            }),
+            self.op_id,
+        )?;
+        Ok(())
     }
 
     pub fn get_item(&self, id: &CatalogItemId) -> Option<Item> {
@@ -400,7 +614,7 @@ impl<'a> Transaction<'a> {
         &mut self,
         id: RoleId,
         name: String,
-        attributes: RoleAttributesRaw,
+        attributes: PreparedRoleAttributes,
         membership: RoleMembership,
         vars: RoleVars,
         oid: u32,
@@ -413,7 +627,7 @@ impl<'a> Transaction<'a> {
     pub fn insert_user_role(
         &mut self,
         name: String,
-        attributes: RoleAttributesRaw,
+        attributes: PreparedRoleAttributes,
         membership: RoleMembership,
         vars: RoleVars,
         temporary_oids: &HashSet<u32>,
@@ -429,27 +643,13 @@ impl<'a> Transaction<'a> {
         &mut self,
         id: RoleId,
         name: String,
-        attributes: RoleAttributesRaw,
+        attributes: PreparedRoleAttributes,
         membership: RoleMembership,
         vars: RoleVars,
         oid: u32,
     ) -> Result<(), CatalogError> {
-        if let Some(ref password) = attributes.password {
-            let hash = mz_auth::hash::scram256_hash(
-                password,
-                &attributes
-                    .scram_iterations
-                    .or_else(|| {
-                        soft_panic_or_log!(
-                            "Hash iterations must be set if a password is provided."
-                        );
-                        None
-                    })
-                    // This should never happen, but rather than panicking we'll
-                    // set a known secure value as a fallback.
-                    .unwrap_or_else(|| NonZeroU32::new(600_000).expect("known valid")),
-            )
-            .expect("password hash should be valid");
+        if let Some(password) = attributes.password {
+            let hash = password.into_verifier();
             match self.role_auth.insert(
                 RoleAuthKey { role_id: id },
                 RoleAuthValue {
@@ -469,7 +669,7 @@ impl<'a> Transaction<'a> {
             RoleKey { id },
             RoleValue {
                 name: name.clone(),
-                attributes: attributes.into(),
+                attributes: attributes.attributes,
                 membership,
                 vars,
                 oid,
@@ -608,7 +808,10 @@ impl<'a> Transaction<'a> {
         replica_name: &QualifiedReplica,
         replica_to_name: &str,
     ) -> Result<(), CatalogError> {
-        let key = ClusterReplicaKey { id: replica_id };
+        let key = ClusterReplicaKey {
+            id: replica_id,
+            deployment_generation: self.deployment_generation,
+        };
 
         match self.cluster_replicas.update(
             |k, v| {
@@ -632,6 +835,12 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// The immutable deployment identity of this transaction's catalog handle.
+    pub fn deployment_generation(&self) -> u64 {
+        self.deployment_generation
+    }
+
+    /// Inserts this deployment's realization of a logical replica.
     pub fn insert_cluster_replica_with_id(
         &mut self,
         cluster_id: ClusterId,
@@ -641,7 +850,10 @@ impl<'a> Transaction<'a> {
         owner_id: RoleId,
     ) -> Result<(), CatalogError> {
         if let Err(_) = self.cluster_replicas.insert(
-            ClusterReplicaKey { id: replica_id },
+            ClusterReplicaKey {
+                id: replica_id,
+                deployment_generation: self.deployment_generation,
+            },
             ClusterReplicaValue {
                 cluster_id,
                 name: replica_name.into(),
@@ -752,6 +964,7 @@ impl<'a> Transaction<'a> {
         temporary_oids: &HashSet<u32>,
         versions: BTreeMap<RelationVersion, GlobalId>,
         ephemeral_owner_session: Option<Uuid>,
+        ephemeral_owner_incarnation: Option<u64>,
     ) -> Result<u32, CatalogError> {
         let oid = self.allocate_oid(temporary_oids)?;
         self.insert_item(
@@ -765,6 +978,7 @@ impl<'a> Transaction<'a> {
             privileges,
             versions,
             ephemeral_owner_session,
+            ephemeral_owner_incarnation,
         )?;
         Ok(oid)
     }
@@ -781,25 +995,26 @@ impl<'a> Transaction<'a> {
         privileges: Vec<MzAclItem>,
         extra_versions: BTreeMap<RelationVersion, GlobalId>,
         ephemeral_owner_session: Option<Uuid>,
+        ephemeral_owner_incarnation: Option<u64>,
     ) -> Result<(), CatalogError> {
-        match self.items.insert(
-            ItemKey { id },
-            ItemValue {
-                schema_id,
-                name: item_name.to_string(),
-                create_sql,
-                owner_id,
-                privileges,
-                oid,
-                global_id,
-                extra_versions,
-                ephemeral_owner_session,
-            },
-            self.op_id,
-        ) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(SqlCatalogError::ItemAlreadyExists(id, item_name.to_owned()).into()),
-        }
+        let value = ItemValue {
+            schema_id,
+            name: item_name.to_string(),
+            create_sql,
+            owner_id,
+            privileges,
+            oid,
+            global_id,
+            extra_versions,
+            ephemeral_owner_session,
+            ephemeral_owner_incarnation,
+        };
+        self.items
+            .insert(ItemKey { id }, value, self.op_id)
+            .map_err(|_| {
+                CatalogError::from(SqlCatalogError::ItemAlreadyExists(id, item_name.to_owned()))
+            })?;
+        Ok(())
     }
 
     /// Removes every item owned by an ephemeral session from the transaction,
@@ -807,8 +1022,7 @@ impl<'a> Transaction<'a> {
     /// it: storage collection metadata (moving the backing shards to the
     /// finalization WAL), comments, and source references.
     ///
-    /// Used to reclaim temporary items when the catalog is opened with write
-    /// intent, at which point every session that could own one is dead.
+    /// The caller must have invalidated every session that could own one.
     ///
     /// This must mirror everything the graceful `Op::DropObjects` path
     /// persists for a temporary item, because nothing revisits the leftovers:
@@ -817,11 +1031,20 @@ impl<'a> Transaction<'a> {
     /// `unfinalized_shards` collection, so a metadata row that outlives its
     /// item leaks the persist shard permanently.
     pub fn remove_ephemeral_items(&mut self) {
+        self.remove_ephemeral_items_for_owners(None);
+    }
+
+    /// Reclaims temporary items belonging to the selected invalidated owners.
+    /// `None` selects all owners and requires exclusive cleanup authority.
+    pub(super) fn remove_ephemeral_items_for_owners(&mut self, owners: Option<&BTreeSet<Uuid>>) {
         let mut keys = Vec::new();
         let mut item_ids = BTreeSet::new();
         let mut global_ids = BTreeSet::new();
         for (key, value) in self.items.items() {
-            if value.ephemeral_owner_session.is_none() {
+            let Some(owner) = value.ephemeral_owner_session else {
+                continue;
+            };
+            if owners.is_some_and(|owners| !owners.contains(&owner)) {
                 continue;
             }
             item_ids.insert(key.id);
@@ -858,8 +1081,15 @@ impl<'a> Transaction<'a> {
             "inserting unfinalized shards only fails on duplicate values, which it ignores",
         );
 
-        // Comments on ephemeral items would otherwise dangle and, because
-        // item ids are reused, could later re-attach to an unrelated object.
+        self.remove_item_auxiliary_metadata(&item_ids);
+    }
+
+    /// Removes comments and source references for logically dropped items.
+    /// Storage lifetime is separate and must still go through collection preparation.
+    pub(crate) fn remove_item_auxiliary_metadata(&mut self, item_ids: &BTreeSet<CatalogItemId>) {
+        if item_ids.is_empty() {
+            return;
+        }
         self.comments.delete(
             |key, _value| match key.object_id {
                 CommentObjectId::Table(item_id)
@@ -885,8 +1115,12 @@ impl<'a> Transaction<'a> {
 
         // Only sources hold source references and sources cannot be temporary
         // today, so this is defensive.
-        self.source_references
-            .delete(|key, _value| item_ids.contains(&key.source_id), self.op_id);
+        self.source_references.delete_by_keys(
+            item_ids.iter().map(|source_id| SourceReferencesKey {
+                source_id: *source_id,
+            }),
+            self.op_id,
+        );
     }
 
     pub fn get_and_increment_id(&mut self, key: String) -> Result<u64, CatalogError> {
@@ -899,7 +1133,7 @@ impl<'a> Transaction<'a> {
         amount: u64,
     ) -> Result<Vec<u64>, CatalogError> {
         assert!(
-            key != SYSTEM_ITEM_ALLOC_KEY || !self.durable_catalog.is_bootstrap_complete(),
+            key != SYSTEM_ITEM_ALLOC_KEY || !self.is_bootstrap_complete,
             "system item IDs cannot be allocated outside of bootstrap"
         );
 
@@ -931,7 +1165,7 @@ impl<'a> Transaction<'a> {
         amount: u64,
     ) -> Result<Vec<(CatalogItemId, GlobalId)>, CatalogError> {
         assert!(
-            !self.durable_catalog.is_bootstrap_complete(),
+            !self.is_bootstrap_complete,
             "we can only allocate system item IDs during bootstrap"
         );
         Ok(self
@@ -1088,36 +1322,8 @@ impl<'a> Transaction<'a> {
             return Err(CatalogError::Catalog(SqlCatalogError::OidExhaustion));
         }
 
-        // This is potentially slow to do everytime we allocate an OID. A faster approach might be
-        // to have an ID allocator that is updated everytime an OID is allocated or de-allocated.
-        // However, benchmarking shows that this doesn't make a noticeable difference and the other
-        // approach requires making sure that allocator always stays in-sync which can be
-        // error-prone. If DDL starts slowing down, this is a good place to try and optimize.
-        let mut allocated_oids = HashSet::with_capacity(
-            self.databases.len()
-                + self.schemas.len()
-                + self.roles.len()
-                + self.items.len()
-                + self.introspection_sources.len()
-                + temporary_oids.len(),
-        );
-        self.databases.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.schemas.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.roles.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.items.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.introspection_sources.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-
-        let is_allocated = |oid| allocated_oids.contains(&oid) || temporary_oids.contains(&oid);
+        let allocated_oids = self.current_oid_index();
+        let is_allocated = |oid| allocated_oids.contains(oid) || temporary_oids.contains(&oid);
 
         let start_oid: u32 = self
             .id_allocator
@@ -1164,6 +1370,32 @@ impl<'a> Transaction<'a> {
         Ok(oids)
     }
 
+    /// Shares committed occupancy and overlays only changed rows. Deriving from
+    /// the table overlays also respects failed mutations that restore pending rows.
+    fn current_oid_index(&self) -> OidIndex {
+        fn overlay<K: Ord + Clone + Debug, V: Ord + Clone + Debug>(
+            index: &mut OidIndex,
+            table: &TableTransaction<K, V>,
+            oid: impl Fn(&V) -> u32,
+        ) {
+            for key in table.changed_keys() {
+                if let Some(value) = table.initial.get(key) {
+                    index.update(oid(value), -1);
+                }
+                if let Some(value) = table.get(key) {
+                    index.update(oid(value), 1);
+                }
+            }
+        }
+        let mut index = self.oid_index.clone();
+        overlay(&mut index, &self.databases, |v| v.oid);
+        overlay(&mut index, &self.schemas, |v| v.oid);
+        overlay(&mut index, &self.roles, |v| v.oid);
+        overlay(&mut index, &self.items, |v| v.oid);
+        overlay(&mut index, &self.introspection_sources, |v| v.oid);
+        index
+    }
+
     /// Allocates a single OID. OIDs can be recycled if they aren't currently assigned to any
     /// object.
     pub fn allocate_oid(&mut self, temporary_oids: &HashSet<u32>) -> Result<u32, CatalogError> {
@@ -1180,29 +1412,53 @@ impl<'a> Transaction<'a> {
     /// accumulated `CatalogState`.
     pub fn current_snapshot(&self) -> Snapshot {
         Snapshot {
-            databases: self.databases.current_items_proto(),
-            schemas: self.schemas.current_items_proto(),
-            roles: self.roles.current_items_proto(),
-            role_auth: self.role_auth.current_items_proto(),
-            items: self.items.current_items_proto(),
-            comments: self.comments.current_items_proto(),
-            clusters: self.clusters.current_items_proto(),
-            network_policies: self.network_policies.current_items_proto(),
-            cluster_replicas: self.cluster_replicas.current_items_proto(),
-            introspection_sources: self.introspection_sources.current_items_proto(),
-            id_allocator: self.id_allocator.current_items_proto(),
-            configs: self.configs.current_items_proto(),
-            settings: self.settings.current_items_proto(),
-            system_object_mappings: self.system_gid_mapping.current_items_proto(),
-            system_configurations: self.system_configurations.current_items_proto(),
-            cluster_system_configurations: self.cluster_system_configurations.current_items_proto(),
-            replica_system_configurations: self.replica_system_configurations.current_items_proto(),
-            default_privileges: self.default_privileges.current_items_proto(),
-            source_references: self.source_references.current_items_proto(),
-            system_privileges: self.system_privileges.current_items_proto(),
-            storage_collection_metadata: self.storage_collection_metadata.current_items_proto(),
-            unfinalized_shards: self.unfinalized_shards.current_items_proto(),
-            txn_wal_shard: self.txn_wal_shard.current_items_proto(),
+            name_indexes: NameIndexes {
+                adapter_declarations: self.adapter_declarations.current_name_index(),
+                databases: self.databases.current_name_index(),
+                schemas: self.schemas.current_name_index(),
+                items: self.items.current_name_index(),
+                roles: self.roles.current_name_index(),
+                clusters: self.clusters.current_name_index(),
+                network_policies: self.network_policies.current_name_index(),
+                cluster_replicas: self.cluster_replicas.current_name_index(),
+                cluster_replica_declarations: self
+                    .cluster_replica_declarations
+                    .current_name_index(),
+            },
+            read_protection_index: self.current_read_protection_index(),
+            oid_index: self.current_oid_index(),
+            databases: self.databases.current_items(),
+            schemas: self.schemas.current_items(),
+            roles: self.roles.current_items(),
+            role_auth: self.role_auth.current_items(),
+            items: self.items.current_items(),
+            comments: self.comments.current_items(),
+            clusters: self.clusters.current_items(),
+            network_policies: self.network_policies.current_items(),
+            cluster_replicas: self.cluster_replicas.current_items(),
+            adapter_declarations: self.adapter_declarations.current_items(),
+            cluster_replica_declarations: self.cluster_replica_declarations.current_items(),
+            cluster_runtimes: self.cluster_runtimes.current_items(),
+            adapter_runtimes: self.adapter_runtimes.current_items(),
+            introspection_sources: self.introspection_sources.current_items(),
+            id_allocator: self.id_allocator.current_items(),
+            configs: self.configs.current_items(),
+            settings: self.settings.current_items(),
+            system_object_mappings: self.system_gid_mapping.current_items(),
+            system_configurations: self.system_configurations.current_items(),
+            cluster_system_configurations: self.cluster_system_configurations.current_items(),
+            replica_system_configurations: self.replica_system_configurations.current_items(),
+            default_privileges: self.default_privileges.current_items(),
+            source_references: self.source_references.current_items(),
+            system_privileges: self.system_privileges.current_items(),
+            storage_collection_metadata: self.storage_collection_metadata.current_items(),
+            collection_compaction_bounds: self.collection_compaction_bounds.current_items(),
+            maintained_read_requirements: self.maintained_read_requirements.current_items(),
+            client_incarnations: self.client_incarnations.current_items(),
+            written_plans: self.written_plans.current_items(),
+            client_read_requirements: self.client_read_requirements.current_items(),
+            unfinalized_shards: self.unfinalized_shards.current_items(),
+            txn_wal_shard: self.txn_wal_shard.current_items(),
         }
     }
 
@@ -1439,33 +1695,30 @@ impl<'a> Transaction<'a> {
         // TODO(benesch): this doesn't seem right. Cascade deletions should
         // be entirely the domain of the higher catalog layer, not the
         // storage layer.
-        self.cluster_replicas
+        let replicas = self
+            .cluster_replicas
             .delete(|_k, v| clusters.contains(&v.cluster_id), self.op_id);
+        self.retire_replica_protection(&replicas.into_iter().map(|(key, _)| key).collect());
         self.introspection_sources
             .delete(|k, _v| clusters.contains(&k.cluster_id), self.op_id);
 
         Ok(())
     }
 
-    /// Removes the cluster replica `id` from the transaction.
+    /// Removes this deployment's realization of cluster replica `id`.
     ///
     /// Returns an error if `id` is not found.
     ///
     /// Runtime is linear with respect to the total number of cluster replicas in the catalog.
     /// DO NOT call this function in a loop, use [`Self::remove_cluster_replicas`] instead.
     pub fn remove_cluster_replica(&mut self, id: ReplicaId) -> Result<(), CatalogError> {
-        let deleted = self
-            .cluster_replicas
-            .delete_by_key(ClusterReplicaKey { id }, self.op_id)
-            .is_some();
-        if deleted {
-            Ok(())
-        } else {
-            Err(SqlCatalogError::UnknownClusterReplica(id.to_string()).into())
-        }
+        self.remove_cluster_replicas(&BTreeSet::from([ClusterReplicaKey {
+            id,
+            deployment_generation: self.deployment_generation,
+        }]))
     }
 
-    /// Removes all cluster replicas in `replicas` from the transaction.
+    /// Removes the explicitly qualified cluster realizations from the transaction.
     ///
     /// Returns an error if any id in `replicas` is not found.
     ///
@@ -1473,18 +1726,20 @@ impl<'a> Transaction<'a> {
     /// is up to the caller to either abort the transaction or commit.
     pub fn remove_cluster_replicas(
         &mut self,
-        replicas: &BTreeSet<ReplicaId>,
+        replicas: &BTreeSet<ClusterReplicaKey>,
     ) -> Result<(), CatalogError> {
         if replicas.is_empty() {
             return Ok(());
         }
 
-        let to_remove = replicas
-            .iter()
-            .map(|replica_id| (ClusterReplicaKey { id: *replica_id }, None))
-            .collect();
+        let to_remove = replicas.iter().map(|key| (key.clone(), None)).collect();
         let mut prev = self.cluster_replicas.set_many(to_remove, self.op_id)?;
 
+        let removed = prev
+            .iter()
+            .filter_map(|(key, value)| value.as_ref().map(|_| key.clone()))
+            .collect();
+        self.retire_replica_protection(&removed);
         prev.retain(|_k, v| v.is_none());
         if !prev.is_empty() {
             let err = prev.keys().map(|k| k.id.to_string()).join(", ");
@@ -1492,6 +1747,31 @@ impl<'a> Transaction<'a> {
         }
 
         Ok(())
+    }
+
+    /// Membership removal revokes publication authority and releases protection in
+    /// the same commit. Replica IDs shared by other deployments remain independent.
+    fn retire_replica_protection(&mut self, replicas: &BTreeSet<ClusterReplicaKey>) {
+        if replicas.is_empty() {
+            return;
+        }
+        let retired = self.client_incarnations.delete(
+            |_, client| {
+                client.realization.replica_id().is_some_and(|id| {
+                    replicas.contains(&ClusterReplicaKey {
+                        id,
+                        deployment_generation: client.deployment_generation,
+                    })
+                })
+            },
+            self.op_id,
+        );
+        let requirements = retired
+            .into_iter()
+            .flat_map(|(key, _)| self.client_requirement_keys(key.id))
+            .collect::<BTreeSet<_>>();
+        self.client_read_requirements
+            .delete_by_keys(requirements, self.op_id);
     }
 
     /// Removes item `id` from the transaction.
@@ -1521,7 +1801,8 @@ impl<'a> Transaction<'a> {
         }
 
         let ks: Vec<_> = ids.clone().into_iter().map(|id| ItemKey { id }).collect();
-        let n = self.items.delete_by_keys(ks, self.op_id).len();
+        let deleted = self.items.delete_by_keys(ks, self.op_id);
+        let n = deleted.len();
         if n == ids.len() {
             Ok(())
         } else {
@@ -1554,7 +1835,8 @@ impl<'a> Transaction<'a> {
                 object_name: desc.object_name,
             })
             .collect();
-        let n = self.system_gid_mapping.delete_by_keys(ks, self.op_id).len();
+        let deleted = self.system_gid_mapping.delete_by_keys(ks, self.op_id);
+        let n = deleted.len();
 
         if n == descriptions.len() {
             Ok(())
@@ -1598,10 +1880,8 @@ impl<'a> Transaction<'a> {
             .into_iter()
             .map(|(cluster_id, name)| ClusterIntrospectionSourceIndexKey { cluster_id, name })
             .collect();
-        let n = self
-            .introspection_sources
-            .delete_by_keys(ks, self.op_id)
-            .len();
+        let deleted = self.introspection_sources.delete_by_keys(ks, self.op_id);
+        let n = deleted.len();
         if n == introspection_source_indexes.len() {
             Ok(())
         } else {
@@ -1625,9 +1905,10 @@ impl<'a> Transaction<'a> {
     /// Runtime is linear with respect to the total number of items in the catalog.
     /// DO NOT call this function in a loop, use [`Self::update_items`] instead.
     pub fn update_item(&mut self, id: CatalogItemId, item: Item) -> Result<(), CatalogError> {
-        let updated =
-            self.items
-                .update_by_key(ItemKey { id }, item.into_key_value().1, self.op_id)?;
+        let value = item.into_key_value().1;
+        let updated = self
+            .items
+            .update_by_key(ItemKey { id }, value, self.op_id)?;
         if updated {
             Ok(())
         } else {
@@ -1652,7 +1933,6 @@ impl<'a> Transaction<'a> {
 
         let update_ids: BTreeSet<_> = items.keys().cloned().collect();
         let kvs: Vec<_> = items
-            .clone()
             .into_iter()
             .map(|(id, item)| (ItemKey { id }, item.into_key_value().1))
             .collect();
@@ -1678,19 +1958,15 @@ impl<'a> Transaction<'a> {
         &mut self,
         id: RoleId,
         role: Role,
-        password: PasswordAction,
+        password: PreparedPasswordAction,
     ) -> Result<(), CatalogError> {
         let key = RoleKey { id };
         if self.roles.get(&key).is_some() {
             let auth_key = RoleAuthKey { role_id: id };
 
             match password {
-                PasswordAction::Set(new_password) => {
-                    let hash = mz_auth::hash::scram256_hash(
-                        &new_password.password,
-                        &new_password.scram_iterations,
-                    )
-                    .expect("password hash should be valid");
+                PreparedPasswordAction::Set(new_password) => {
+                    let hash = new_password.into_verifier();
                     let value = RoleAuthValue {
                         password_hash: Some(hash),
                         updated_at: SYSTEM_TIME(),
@@ -1703,7 +1979,7 @@ impl<'a> Transaction<'a> {
                         self.role_auth.insert(auth_key.clone(), value, self.op_id)?;
                     }
                 }
-                PasswordAction::Clear => {
+                PreparedPasswordAction::Clear => {
                     let value = RoleAuthValue {
                         password_hash: None,
                         updated_at: SYSTEM_TIME(),
@@ -1713,7 +1989,7 @@ impl<'a> Transaction<'a> {
                             .update_by_key(auth_key.clone(), value, self.op_id)?;
                     }
                 }
-                PasswordAction::NoChange => {}
+                PreparedPasswordAction::NoChange => {}
             }
 
             self.roles
@@ -1815,7 +2091,7 @@ impl<'a> Transaction<'a> {
 
     /// Updates cluster replica `replica_id` in the transaction to `replica`.
     ///
-    /// Returns an error if `replica_id` is not found.
+    /// Returns an error if the identified realization does not exist.
     ///
     /// Runtime is linear with respect to the total number of cluster replicas in the catalog.
     /// DO NOT call this function in a loop.
@@ -1824,11 +2100,13 @@ impl<'a> Transaction<'a> {
         replica_id: ReplicaId,
         replica: ClusterReplica,
     ) -> Result<(), CatalogError> {
-        let updated = self.cluster_replicas.update_by_key(
-            ClusterReplicaKey { id: replica_id },
-            replica.into_key_value().1,
-            self.op_id,
-        )?;
+        if replica.replica_id != replica_id {
+            return Err(DurableCatalogError::UniquenessViolation.into());
+        }
+        let (key, value) = replica.into_key_value();
+        let updated = self
+            .cluster_replicas
+            .update_by_key(key, value, self.op_id)?;
         if updated {
             Ok(())
         } else {
@@ -2074,7 +2352,7 @@ impl<'a> Transaction<'a> {
             return Ok(());
         }
 
-        let mappings = mappings
+        let mappings: BTreeMap<_, _> = mappings
             .into_iter()
             .map(DurableType::into_key_value)
             .map(|(k, v)| (k, Some(v)))
@@ -2083,7 +2361,7 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Set persisted replica.
+    /// Sets persisted replicas without changing existing deployment ownership.
     pub fn set_replicas(&mut self, replicas: Vec<ClusterReplica>) -> Result<(), CatalogError> {
         if replicas.is_empty() {
             return Ok(());
@@ -2118,6 +2396,28 @@ impl<'a> Transaction<'a> {
         self.configs
             .get(&ConfigKey { key })
             .map(|entry| entry.value)
+    }
+
+    /// Claims a storage-usage interval and allocates its batch ID atomically.
+    /// A crash after commit can leave the claimed interval without table rows.
+    /// Claiming is at-most-once publication permission, not a delivery acknowledgement.
+    pub fn claim_storage_usage_interval(
+        &mut self,
+        interval_start: u64,
+        collection_timestamp: u64,
+    ) -> Result<Option<u64>, CatalogError> {
+        assert!(interval_start <= collection_timestamp);
+        let key = crate::durable::STORAGE_USAGE_COLLECTION_TIMESTAMP_KEY.to_owned();
+        if self
+            .get_config(key.clone())
+            .is_some_and(|ts| ts >= interval_start)
+        {
+            return Ok(None);
+        }
+        let ids =
+            self.get_and_increment_id_by(crate::durable::STORAGE_USAGE_ID_ALLOC_KEY.to_owned(), 1)?;
+        self.set_config(key, Some(collection_timestamp))?;
+        Ok(Some(ids.into_element()))
     }
 
     /// Get the value of a persisted setting.
@@ -2368,6 +2668,7 @@ impl<'a> Transaction<'a> {
     ) -> Result<(), CatalogError> {
         let key = ReplicaSystemConfigurationKey {
             replica_id,
+            deployment_generation: self.deployment_generation,
             name: name.to_string(),
         };
         let value = ReplicaSystemConfigurationValue { value };
@@ -2381,11 +2682,90 @@ impl<'a> Transaction<'a> {
     pub fn remove_replica_system_config(&mut self, replica_id: ReplicaId, name: &str) {
         let key = ReplicaSystemConfigurationKey {
             replica_id,
+            deployment_generation: self.deployment_generation,
             name: name.to_string(),
         };
         self.replica_system_configurations
             .set(key, None, self.op_id)
             .expect("cannot have uniqueness violation");
+    }
+
+    /// Allocates a stable adapter identity in this transaction.
+    pub fn allocate_adapter_id(&mut self) -> Result<AdapterId, CatalogError> {
+        self.get_and_increment_id(super::ADAPTER_ID_ALLOC_KEY.to_string())
+            .map(AdapterId)
+    }
+
+    /// Looks up shared adapter intent by stable identity.
+    pub fn get_adapter_declaration(&self, id: AdapterId) -> Option<AdapterDeclaration> {
+        let key = AdapterDeclarationKey { id };
+        self.adapter_declarations
+            .get(&key)
+            .cloned()
+            .map(|value| AdapterDeclaration::from_key_value(key, value))
+    }
+
+    /// Returns shared adapter intent, including adapters without a current execution.
+    pub fn get_adapter_declarations(&self) -> impl Iterator<Item = AdapterDeclaration> + use<'_> {
+        self.adapter_declarations
+            .items()
+            .into_iter()
+            .map(|(key, value)| AdapterDeclaration::from_key_value(key.clone(), value.clone()))
+    }
+
+    /// Stages a declaration without changing its stable identity.
+    pub fn set_adapter_declaration(
+        &mut self,
+        declaration: AdapterDeclaration,
+    ) -> Result<(), CatalogError> {
+        let (key, value) = declaration.into_key_value();
+        self.adapter_declarations
+            .set(key, Some(value), self.op_id)?;
+        Ok(())
+    }
+
+    /// Removes shared intent and revokes only this adapter's executions and grants
+    /// across deployments. The removal takes effect together at durable commit.
+    pub fn remove_adapter_declaration(&mut self, id: AdapterId) -> Option<AdapterDeclaration> {
+        let keys: Vec<_> = self
+            .adapter_runtimes
+            .items()
+            .keys()
+            .filter(|key| key.adapter_id == id)
+            .map(|key| (*key).clone())
+            .collect();
+        for key in keys {
+            self.adapter_runtimes.delete_by_key(key, self.op_id);
+        }
+
+        let key = AdapterDeclarationKey { id };
+        let previous = self
+            .adapter_declarations
+            .delete_by_key(key.clone(), self.op_id);
+        let retired = self.client_incarnations.delete(
+            |_, client| client.realization == ClientRealization::Adapter(id),
+            self.op_id,
+        );
+        let requirements = retired
+            .into_iter()
+            .flat_map(|(key, _)| self.client_requirement_keys(key.id))
+            .collect::<BTreeSet<_>>();
+        self.client_read_requirements
+            .delete_by_keys(requirements, self.op_id);
+        previous.map(|value| AdapterDeclaration::from_key_value(key, value))
+    }
+
+    /// Removes settings belonging to the explicitly qualified realizations.
+    pub fn remove_replica_system_configs(&mut self, replicas: &BTreeSet<ClusterReplicaKey>) {
+        self.replica_system_configurations.delete(
+            |key, _| {
+                replicas.contains(&ClusterReplicaKey {
+                    id: key.replica_id,
+                    deployment_generation: key.deployment_generation,
+                })
+            },
+            self.op_id,
+        );
     }
 
     pub(crate) fn insert_config(&mut self, key: String, value: u64) -> Result<(), CatalogError> {
@@ -2411,6 +2791,112 @@ impl<'a> Transaction<'a> {
             .items()
             .into_iter()
             .map(|(k, v)| DurableType::from_key_value(k.clone(), v.clone()))
+    }
+
+    pub fn get_cluster_replica_declaration(
+        &self,
+        id: ReplicaId,
+    ) -> Option<ClusterReplicaDeclaration> {
+        let key = ClusterReplicaDeclarationKey { id };
+        self.cluster_replica_declarations
+            .get(&key)
+            .map(|value| DurableType::from_key_value(key, value.clone()))
+    }
+
+    pub fn get_cluster_replica_declarations(
+        &self,
+    ) -> impl Iterator<Item = ClusterReplicaDeclaration> + use<'_> {
+        self.cluster_replica_declarations
+            .items()
+            .into_iter()
+            .map(|(key, value)| DurableType::from_key_value(key.clone(), value.clone()))
+    }
+
+    /// Inserts or replaces shared replica intent, unique by cluster and name.
+    pub fn set_cluster_replica_declaration(
+        &mut self,
+        declaration: ClusterReplicaDeclaration,
+    ) -> Result<(), CatalogError> {
+        let cluster_id = declaration.cluster_id;
+        let replica_name = declaration.name.clone();
+        let (key, value) = declaration.into_key_value();
+        self.cluster_replica_declarations
+            .set(key, Some(value), self.op_id)
+            .map_err(|error| match error {
+                DurableCatalogError::UniquenessViolation => {
+                    let cluster = self
+                        .clusters
+                        .get(&ClusterKey { id: cluster_id })
+                        .expect("cluster exists");
+                    CatalogError::from(SqlCatalogError::DuplicateReplica(
+                        replica_name,
+                        cluster.name.clone(),
+                    ))
+                }
+                error => error.into(),
+            })?;
+        Ok(())
+    }
+
+    /// Removes shared replica intent, returning it if present. Physical replicas are unchanged.
+    pub fn remove_cluster_replica_declaration(
+        &mut self,
+        id: ReplicaId,
+    ) -> Option<ClusterReplicaDeclaration> {
+        let key = ClusterReplicaDeclarationKey { id };
+        self.cluster_replica_declarations
+            .delete_by_key(key.clone(), self.op_id)
+            .map(|value| DurableType::from_key_value(key, value))
+    }
+
+    pub fn get_cluster_runtime(
+        &self,
+        cluster_id: ClusterId,
+        deployment_generation: u64,
+    ) -> Option<ClusterRuntime> {
+        let key = ClusterRuntimeKey {
+            cluster_id,
+            deployment_generation,
+        };
+        self.cluster_runtimes
+            .get(&key)
+            .map(|value| DurableType::from_key_value(key, value.clone()))
+    }
+
+    pub fn get_cluster_runtimes(&self) -> impl Iterator<Item = ClusterRuntime> + use<'_> {
+        self.cluster_runtimes
+            .items()
+            .into_iter()
+            .map(|(key, value)| DurableType::from_key_value(key.clone(), value.clone()))
+    }
+
+    /// Inserts or replaces runtime state for exactly one cluster and deployment generation.
+    pub fn set_cluster_runtime(&mut self, runtime: ClusterRuntime) -> Result<(), CatalogError> {
+        let (key, value) = runtime.into_key_value();
+        self.cluster_runtimes.set(key, Some(value), self.op_id)?;
+        Ok(())
+    }
+
+    /// Removes runtime state for exactly one cluster and deployment generation, if present.
+    pub fn remove_cluster_runtime(
+        &mut self,
+        cluster_id: ClusterId,
+        deployment_generation: u64,
+    ) -> Option<ClusterRuntime> {
+        let key = ClusterRuntimeKey {
+            cluster_id,
+            deployment_generation,
+        };
+        self.cluster_runtimes
+            .delete_by_key(key.clone(), self.op_id)
+            .map(|value| DurableType::from_key_value(key, value))
+    }
+
+    /// Inserts or replaces runtime state for exactly one adapter and deployment generation.
+    pub fn set_adapter_runtime(&mut self, runtime: AdapterRuntime) -> Result<(), CatalogError> {
+        let (key, value) = runtime.into_key_value();
+        self.adapter_runtimes.set(key, Some(value), self.op_id)?;
+        Ok(())
     }
 
     pub fn get_databases(&self) -> impl Iterator<Item = Database> + use<'_> {
@@ -2557,6 +3043,12 @@ impl<'a> Transaction<'a> {
 
         let Transaction {
             durable_catalog: _,
+            is_bootstrap_complete: _,
+            is_savepoint: _,
+            deployment_generation: _,
+            prewarming_plan_build: _,
+            read_protection_index: _,
+            oid_index: _,
             databases,
             schemas,
             items,
@@ -2566,6 +3058,10 @@ impl<'a> Transaction<'a> {
             clusters,
             network_policies,
             cluster_replicas,
+            adapter_declarations,
+            cluster_replica_declarations,
+            cluster_runtimes,
+            adapter_runtimes,
             introspection_sources,
             system_gid_mapping,
             system_configurations,
@@ -2576,6 +3072,12 @@ impl<'a> Transaction<'a> {
             system_privileges,
             audit_log_updates,
             storage_collection_metadata,
+            collection_compaction_bounds,
+            maintained_read_requirements,
+            client_incarnations,
+            written_plans,
+            client_read_requirements,
+            client_requirement_predecessors: _,
             unfinalized_shards,
             // Not representable as a `StateUpdate`.
             id_allocator: _,
@@ -2654,6 +3156,26 @@ impl<'a> Transaction<'a> {
                 self.op_id,
             ))
             .chain(get_collection_op_updates(
+                adapter_declarations,
+                StateUpdateKind::AdapterDeclaration,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
+                cluster_replica_declarations,
+                StateUpdateKind::ClusterReplicaDeclaration,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
+                cluster_runtimes,
+                StateUpdateKind::ClusterRuntime,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
+                adapter_runtimes,
+                StateUpdateKind::AdapterRuntime,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
                 system_gid_mapping,
                 StateUpdateKind::SystemObjectMapping,
                 self.op_id,
@@ -2679,6 +3201,31 @@ impl<'a> Transaction<'a> {
                 self.op_id,
             ))
             .chain(get_collection_op_updates(
+                collection_compaction_bounds,
+                StateUpdateKind::CollectionCompactionBound,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
+                maintained_read_requirements,
+                StateUpdateKind::MaintainedReadRequirement,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
+                client_incarnations,
+                StateUpdateKind::ClientIncarnation,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
+                written_plans,
+                StateUpdateKind::WrittenPlan,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
+                client_read_requirements,
+                StateUpdateKind::ClientReadRequirement,
+                self.op_id,
+            ))
+            .chain(get_collection_op_updates(
                 unfinalized_shards,
                 StateUpdateKind::UnfinalizedShard,
                 self.op_id,
@@ -2699,7 +3246,7 @@ impl<'a> Transaction<'a> {
     }
 
     pub fn is_savepoint(&self) -> bool {
-        self.durable_catalog.is_savepoint()
+        self.is_savepoint
     }
 
     fn commit_op(&mut self) {
@@ -2714,6 +3261,767 @@ impl<'a> Transaction<'a> {
         self.upper
     }
 
+    /// Registers a realization with no current execution. The identity and its
+    /// protection become usable only after durable commit.
+    pub fn create_client_incarnation(
+        &mut self,
+        realization: ClientRealization,
+    ) -> Result<u64, CatalogError> {
+        self.replace_client_incarnation(realization, None)
+    }
+
+    /// Certifies retirement at this transaction's prefix, using the same rule as
+    /// `ClientIncarnationRetirement`. Mere absence is not sufficient.
+    pub(crate) fn is_client_incarnation_retired(&self, incarnation: u64) -> bool {
+        self.id_allocator
+            .get(&IdAllocKey {
+                name: crate::durable::CLIENT_INCARNATION_ALLOC_KEY.to_owned(),
+            })
+            .is_some_and(|allocator| incarnation < allocator.next_id)
+            && self
+                .client_incarnations
+                .get(&ClientIncarnationKey { id: incarnation })
+                .is_none()
+    }
+
+    fn allocate_client_incarnation(
+        &mut self,
+        realization: ClientRealization,
+    ) -> Result<u64, CatalogError> {
+        if let ClientRealization::Replica(id) = realization {
+            if self
+                .cluster_replicas
+                .get(&ClusterReplicaKey {
+                    id,
+                    deployment_generation: self.deployment_generation,
+                })
+                .is_none()
+            {
+                return Err(DurableCatalogError::InvalidReadProtection(format!(
+                    "replica {id} does not exist"
+                ))
+                .into());
+            }
+        }
+        if let ClientRealization::Adapter(id) = realization
+            && self
+                .adapter_declarations
+                .get(&AdapterDeclarationKey { id })
+                .is_none()
+        {
+            return Err(DurableCatalogError::InvalidReadProtection(format!(
+                "adapter {id} does not exist"
+            ))
+            .into());
+        }
+        let name = crate::durable::CLIENT_INCARNATION_ALLOC_KEY.to_string();
+        if self
+            .id_allocator
+            .get(&IdAllocKey { name: name.clone() })
+            .is_none()
+        {
+            self.insert_id_allocator(name.clone(), 1)?;
+        }
+        let id = self.get_and_increment_id(name)?;
+        self.client_incarnations.insert(
+            ClientIncarnationKey { id },
+            ClientIncarnationValue {
+                deployment_generation: self.deployment_generation,
+                realization,
+            },
+            self.op_id,
+        )?;
+        Ok(id)
+    }
+
+    /// Replaces this realization's execution, retaining its committed protection.
+    ///
+    /// The caller captures `expected` once and retains it across transaction
+    /// retries. A mismatch is terminal for that startup attempt. The successor
+    /// must adopt the transferred requirements before publishing its own aggregate.
+    /// The returned identity becomes usable only after this transaction commits.
+    pub fn replace_client_incarnation(
+        &mut self,
+        realization: ClientRealization,
+        expected: Option<u64>,
+    ) -> Result<u64, CatalogError> {
+        let mut current = BTreeSet::new();
+        self.client_incarnations.for_values(|key, value| {
+            if value.deployment_generation == self.deployment_generation
+                && value.realization == realization
+            {
+                current.insert(key.id);
+            }
+        });
+        if current != expected.into_iter().collect() {
+            return Err(DurableCatalogError::InvalidReadProtection(format!(
+                "realization execution changed: expected {expected:?}, found {current:?}"
+            ))
+            .into());
+        }
+        let successor = self.allocate_client_incarnation(realization)?;
+        if let Some(predecessor) = expected {
+            let requirements = self.client_requirement_keys(predecessor);
+            let mut updates = BTreeMap::new();
+            for key in requirements {
+                if let Some(value) = self.client_read_requirements.get(&key).cloned() {
+                    updates.insert(
+                        ClientReadRequirementKey {
+                            incarnation: successor,
+                            id: key.id,
+                        },
+                        Some(value),
+                    );
+                    updates.insert(key, None);
+                }
+            }
+            self.client_read_requirements
+                .set_many(updates, self.op_id)?;
+            self.client_incarnations
+                .delete_by_key(ClientIncarnationKey { id: predecessor }, self.op_id);
+            let original = self
+                .client_requirement_predecessors
+                .get(&predecessor)
+                .copied()
+                .unwrap_or(predecessor);
+            self.client_requirement_predecessors
+                .insert(successor, original);
+        }
+        Ok(successor)
+    }
+
+    /// Adds or strengthens the requested grants without advancing or releasing
+    /// any existing protection. Returns the exact staged frontier for each
+    /// requested collection, including stronger grants already present.
+    ///
+    /// The caller must validate and durably commit before adopting these grants.
+    pub fn grant_client_read_requirements(
+        &mut self,
+        incarnation: u64,
+        mut requirements: BTreeMap<GlobalId, mz_repr::Timestamp>,
+    ) -> Result<BTreeMap<GlobalId, mz_repr::Timestamp>, CatalogError> {
+        self.ensure_client_incarnation(incarnation)?;
+        let mut updates = BTreeMap::new();
+        for (id, frontier) in &mut requirements {
+            let key = ClientReadRequirementKey {
+                incarnation,
+                id: *id,
+            };
+            if let Some(previous) = self.client_read_requirements.get(&key) {
+                *frontier = (*frontier).min(previous.frontier);
+                if *frontier == previous.frontier {
+                    continue;
+                }
+            }
+            updates.insert(
+                key,
+                Some(ClientReadRequirementValue {
+                    frontier: *frontier,
+                }),
+            );
+        }
+        self.client_read_requirements
+            .set_many(updates, self.op_id)?;
+        Ok(requirements)
+    }
+
+    /// Advances only the supplied per-collection frontiers. `None` releases a grant.
+    /// Unmentioned grants remain unchanged. Individual hold counts belong to the
+    /// execution, not the durable catalog.
+    ///
+    /// Input requirements must already account for logical dependencies. The
+    /// caller must validate and durably commit before using changed protection.
+    pub fn update_client_read_requirements(
+        &mut self,
+        incarnation: u64,
+        requirements: BTreeMap<GlobalId, Option<mz_repr::Timestamp>>,
+    ) -> Result<(), CatalogError> {
+        self.ensure_client_incarnation(incarnation)?;
+        for (id, frontier) in &requirements {
+            if let Some(frontier) = frontier {
+                let key = ClientReadRequirementKey {
+                    incarnation,
+                    id: *id,
+                };
+                if !self
+                    .client_read_requirements
+                    .get(&key)
+                    .is_some_and(|previous| previous.frontier <= *frontier)
+                {
+                    return Err(DurableCatalogError::InvalidReadProtection(format!(
+                        "client {incarnation} cannot advance missing or later grant for {id} to {frontier}"
+                    ))
+                    .into());
+                }
+            }
+        }
+        let updates = requirements
+            .into_iter()
+            .filter_map(|(id, frontier)| {
+                let key = ClientReadRequirementKey { incarnation, id };
+                let value = frontier.map(|frontier| ClientReadRequirementValue { frontier });
+                (self.client_read_requirements.get(&key) != value.as_ref()).then_some((key, value))
+            })
+            .collect();
+        self.client_read_requirements
+            .set_many(updates, self.op_id)?;
+        Ok(())
+    }
+
+    fn ensure_client_incarnation(&self, incarnation: u64) -> Result<(), CatalogError> {
+        let key = ClientIncarnationKey { id: incarnation };
+        let previous = self.client_incarnations.get(&key).ok_or_else(|| {
+            DurableCatalogError::InvalidReadProtection(format!(
+                "client incarnation {incarnation} is closed or missing"
+            ))
+        })?;
+        if previous.deployment_generation != self.deployment_generation {
+            return Err(DurableCatalogError::InvalidReadProtection(format!(
+                "client incarnation {incarnation} belongs to deployment {}, not {}",
+                previous.deployment_generation, self.deployment_generation,
+            ))
+            .into());
+        }
+        if let Some(id) = previous.realization.replica_id()
+            && self
+                .cluster_replicas
+                .get(&ClusterReplicaKey {
+                    id,
+                    deployment_generation: self.deployment_generation,
+                })
+                .is_none()
+        {
+            return Err(DurableCatalogError::InvalidReadProtection(format!(
+                "client incarnation {incarnation} belongs to removed replica {id}"
+            ))
+            .into());
+        }
+        if let ClientRealization::Adapter(id) = previous.realization
+            && self
+                .adapter_declarations
+                .get(&AdapterDeclarationKey { id })
+                .is_none()
+        {
+            return Err(DurableCatalogError::InvalidReadProtection(format!(
+                "client incarnation {incarnation} belongs to removed adapter {id}"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    fn client_requirement_keys(&self, incarnation: u64) -> BTreeSet<ClientReadRequirementKey> {
+        self.read_protection_index
+            .client_targets
+            .get(&incarnation)
+            .into_iter()
+            .flat_map(|targets| targets.keys())
+            .map(|id| ClientReadRequirementKey {
+                incarnation,
+                id: *id,
+            })
+            .chain(
+                self.client_read_requirements
+                    .pending
+                    .keys()
+                    .filter(|key| key.incarnation == incarnation)
+                    .cloned(),
+            )
+            .collect()
+    }
+
+    /// Stages a storage collection's or index's compaction permission.
+    ///
+    /// A first storage bound must accompany collection birth. The caller must
+    /// secure actual readability at that bound, including when reusing a shard.
+    /// Validation checks committed permission and read requirements, not physical
+    /// frontiers. An index's initial bound must be justified by its protected inputs.
+    /// `None` denotes the empty frontier, not an ungoverned collection.
+    /// Bound-advancing writers must use [`crate::catalog::Catalog::transact`],
+    /// which also enforces retention derived from the native catalog definitions.
+    pub fn set_collection_compaction_bound(
+        &mut self,
+        id: GlobalId,
+        frontier: Option<mz_repr::Timestamp>,
+    ) -> Result<(), CatalogError> {
+        self.collection_compaction_bounds.set(
+            CollectionCompactionBoundKey { id },
+            Some(CollectionCompactionBoundValue { frontier }),
+            self.op_id,
+        )?;
+        Ok(())
+    }
+
+    /// Returns the candidate permission, distinguishing absence from completion.
+    pub(crate) fn proposed_compaction_bound(
+        &self,
+        id: GlobalId,
+    ) -> Option<timely::progress::Antichain<mz_repr::Timestamp>> {
+        self.collection_compaction_bounds
+            .get(&CollectionCompactionBoundKey { id })
+            .map(|bound| bound.frontier.into_iter().collect())
+    }
+
+    /// Returns committed permission, or the first staged birth permission.
+    /// Later proposals in the same batch cannot justify their own advancement.
+    pub(crate) fn initial_compaction_bound(
+        &self,
+        id: GlobalId,
+    ) -> Option<timely::progress::Antichain<mz_repr::Timestamp>> {
+        let key = CollectionCompactionBoundKey { id };
+        self.collection_compaction_bounds
+            .initial
+            .get(&key)
+            .or_else(|| {
+                self.collection_compaction_bounds
+                    .pending
+                    .get(&key)?
+                    .iter()
+                    .find(|update| update.diff == Diff::ONE)
+                    .map(|update| &update.value)
+            })
+            .map(|bound| bound.frontier.into_iter().collect())
+    }
+
+    /// Returns all permission identities touched by this transaction.
+    pub(crate) fn changed_compaction_bounds(&self) -> impl Iterator<Item = GlobalId> + '_ {
+        self.collection_compaction_bounds
+            .pending
+            .keys()
+            .map(|key| key.id)
+    }
+
+    /// Returns recovery requirements whose selected imports need revalidation.
+    pub(crate) fn changed_maintained_read_requirements(
+        &self,
+    ) -> impl Iterator<Item = GlobalId> + '_ {
+        self.maintained_read_requirements
+            .pending
+            .keys()
+            .map(|key| key.id)
+    }
+
+    /// Resolves an input shard against the candidate collection lifetimes.
+    pub(crate) fn retention_input_shard(&self, id: GlobalId) -> Option<ShardId> {
+        self.storage_collection_metadata
+            .get(&StorageCollectionMetadataKey { id })
+            .map(|metadata| metadata.shard)
+    }
+
+    /// Stages a maintained read requirement, checked against permission at commit.
+    ///
+    /// The caller supplies all logical inputs and may advance the required frontier
+    /// only when recovery no longer needs earlier history. `None` marks completion.
+    pub fn set_maintained_read_requirement(
+        &mut self,
+        id: GlobalId,
+        inputs: BTreeSet<GlobalId>,
+        frontier: Option<mz_repr::Timestamp>,
+    ) -> Result<(), CatalogError> {
+        self.maintained_read_requirements.set(
+            MaintainedReadRequirementKey { id },
+            Some(MaintainedReadRequirementValue { inputs, frontier }),
+            self.op_id,
+        )?;
+        Ok(())
+    }
+
+    /// Stages protection records in bulk, checked against the final state at commit.
+    ///
+    /// The caller must satisfy the readability and recovery contracts of
+    /// [`Self::set_collection_compaction_bound`] and [`Self::set_maintained_read_requirement`].
+    /// Advancement requires the native catalog transaction's object-retention check.
+    /// For repeated IDs in either vector, the last record wins.
+    pub fn set_read_protection(
+        &mut self,
+        requirements: Vec<MaintainedReadRequirement>,
+        bounds: Vec<CollectionCompactionBound>,
+    ) -> Result<(), CatalogError> {
+        self.maintained_read_requirements.set_many(
+            requirements
+                .into_iter()
+                .map(|requirement| {
+                    let (key, value) = requirement.into_key_value();
+                    (key, Some(value))
+                })
+                .collect(),
+            self.op_id,
+        )?;
+        self.collection_compaction_bounds.set_many(
+            bounds
+                .into_iter()
+                .map(|bound| {
+                    let (key, value) = bound.into_key_value();
+                    (key, Some(value))
+                })
+                .collect(),
+            self.op_id,
+        )?;
+        Ok(())
+    }
+
+    fn pending_index_identities(&self) -> (ReadProtectionIndex, BTreeSet<GlobalId>) {
+        let mut index = self.read_protection_index.clone();
+        let mut touched = BTreeSet::new();
+        // Only pending owner keys are visited. Include intermediate identities for
+        // retirement, but apply only initial/final identities to the projection.
+        macro_rules! project {
+            ($table:expr, $identity:expr) => {
+                for (key, updates) in &$table.pending {
+                    let identity = $identity;
+                    for value in $table
+                        .initial
+                        .get(key)
+                        .into_iter()
+                        .chain(updates.iter().map(|u| &u.value))
+                    {
+                        if let Some(id) = identity(key, value) {
+                            touched.insert(id);
+                        }
+                    }
+                    if let Some(id) = $table.initial.get(key).and_then(|v| identity(key, v)) {
+                        index.update_identity(id, -1);
+                    }
+                    if let Some(id) = $table.get(key).and_then(|v| identity(key, v)) {
+                        index.update_identity(id, 1);
+                    }
+                }
+            };
+        }
+        project!(self.items, |_: &ItemKey, v: &ItemValue| {
+            (v.item_type() == CatalogItemType::Index).then_some(v.global_id)
+        });
+        project!(
+            self.system_gid_mapping,
+            |k: &GidMappingKey, v: &GidMappingValue| {
+                (k.object_type == CatalogItemType::Index).then_some(GlobalId::from(v.global_id))
+            }
+        );
+        project!(
+            self.introspection_sources,
+            |_: &ClusterIntrospectionSourceIndexKey, v: &ClusterIntrospectionSourceIndexValue| {
+                Some(GlobalId::from(v.global_id))
+            }
+        );
+        (index, touched)
+    }
+
+    fn current_read_protection_index(&self) -> ReadProtectionIndex {
+        let (mut index, _) = self.pending_index_identities();
+        for key in self.client_read_requirements.pending.keys() {
+            if self.client_read_requirements.initial.contains_key(key) {
+                index.update_client_requirement(key, -1);
+            }
+            if self.client_read_requirements.get(key).is_some() {
+                index.update_client_requirement(key, 1);
+            }
+        }
+        for key in self.maintained_read_requirements.pending.keys() {
+            if let Some(value) = self.maintained_read_requirements.initial.get(key) {
+                index.update_requirement(key.id, value, -1);
+            }
+            if let Some(value) = self.maintained_read_requirements.get(key) {
+                index.update_requirement(key.id, value, 1);
+            }
+        }
+        index
+    }
+
+    /// Retires sparse bounds for index identities absent from the final batch.
+    ///
+    /// Call after staging all lifetime changes, before extracting adapter updates,
+    /// exporting a dry-run snapshot, or validating/committing the transaction.
+    /// Repeated calls are safe without intervening lifetime changes. Storage bound
+    /// cleanup belongs to `delete_collection_metadata`.
+    pub fn finalize_index_compaction_bounds(&mut self) {
+        let (index, touched) = self.pending_index_identities();
+        let retired = touched
+            .into_iter()
+            .filter(|id| {
+                let key = StorageCollectionMetadataKey { id: *id };
+                !index.contains_index(*id)
+                    && self.storage_collection_metadata.get(&key).is_none()
+                    && !self.storage_collection_metadata.initial.contains_key(&key)
+            })
+            .map(|id| CollectionCompactionBoundKey { id })
+            .collect::<Vec<_>>();
+        self.collection_compaction_bounds
+            .delete_by_keys(retired, self.op_id);
+    }
+
+    /// Validates ownership only for changed items. Retired executions may leave
+    /// existing items behind until background reclamation, but cannot create new
+    /// ones. Ownership cannot move when a definition or its privileges change.
+    pub fn validate_ephemeral_item_ownership(&self) -> Result<(), CatalogError> {
+        for key in self.items.changed_keys() {
+            let Some(item) = self.items.get(key) else {
+                continue;
+            };
+            let invalid = |reason| {
+                CatalogError::from(DurableCatalogError::NotWritable(format!(
+                    "invalid temporary ownership for {}: {reason}",
+                    key.id
+                )))
+            };
+            let ownership = (
+                item.ephemeral_owner_session,
+                item.ephemeral_owner_incarnation,
+            );
+            if ownership.0.is_some() != ownership.1.is_some() {
+                return Err(invalid("session and execution must be present together"));
+            }
+            if let Some(initial) = self.items.initial.get(key) {
+                if ownership
+                    != (
+                        initial.ephemeral_owner_session,
+                        initial.ephemeral_owner_incarnation,
+                    )
+                {
+                    return Err(invalid("ownership is immutable"));
+                }
+                continue;
+            }
+            if let Some(incarnation) = item.ephemeral_owner_incarnation {
+                let Some(owner) = self
+                    .client_incarnations
+                    .get(&ClientIncarnationKey { id: incarnation })
+                else {
+                    return Err(invalid("creating execution is not live"));
+                };
+                if owner.deployment_generation != self.deployment_generation
+                    || !matches!(owner.realization, ClientRealization::Adapter(_))
+                {
+                    return Err(invalid(
+                        "creating execution must be an adapter in this deployment",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates changed protection records and affected unchanged consumers.
+    ///
+    /// Requires a valid initial snapshot and its matching derived projection.
+    /// Call after finalization and before entering a commit path that treats errors as fatal.
+    pub fn validate_read_protection(&self) -> Result<(), CatalogError> {
+        let invalid =
+            |message| CatalogError::from(DurableCatalogError::InvalidReadProtection(message));
+        let (indexes, mut touched) = self.pending_index_identities();
+        touched.extend(
+            self.storage_collection_metadata
+                .pending
+                .keys()
+                .map(|k| k.id),
+        );
+        touched.extend(
+            self.collection_compaction_bounds
+                .pending
+                .keys()
+                .map(|k| k.id),
+        );
+        let storage_exists = |id| {
+            self.storage_collection_metadata
+                .get(&StorageCollectionMetadataKey { id })
+                .is_some()
+        };
+        let owns_bound = |id| storage_exists(id) || indexes.contains_index(id);
+        let protected_initially = self
+            .configs
+            .initial
+            .get(&ConfigKey {
+                key: "catalog_read_protection_enabled".to_string(),
+            })
+            .is_some_and(|v| v.value == 1);
+
+        // Baseline comparison preserves history across delete/reinsert and ID swaps.
+        for id in &touched {
+            let key = CollectionCompactionBoundKey { id: *id };
+            let initial = self.collection_compaction_bounds.initial.get(&key);
+            let bound = self.collection_compaction_bounds.get(&key);
+            if owns_bound(*id) {
+                if let Some(initial) = initial {
+                    let Some(bound) = bound else {
+                        return Err(invalid(format!(
+                            "collection {id} lost its compaction bound"
+                        )));
+                    };
+                    let monotonic = match (initial.frontier, bound.frontier) {
+                        (_, None) => true,
+                        (Some(initial), Some(final_frontier)) => initial <= final_frontier,
+                        (None, Some(_)) => false,
+                    };
+                    if !monotonic {
+                        return Err(invalid(format!(
+                            "collection {id} compaction bound regressed"
+                        )));
+                    }
+                }
+            }
+            if bound.is_some() {
+                if initial.is_none()
+                    && (self
+                        .storage_collection_metadata
+                        .initial
+                        .contains_key(&StorageCollectionMetadataKey { id: *id })
+                        || (self.read_protection_index.contains_index(*id) && !protected_initially))
+                {
+                    return Err(invalid(format!(
+                        "cannot introduce a compaction bound for existing collection {id}"
+                    )));
+                }
+                if !owns_bound(*id) {
+                    return Err(invalid(format!(
+                        "compaction bound owner {id} has neither storage metadata nor an index identity"
+                    )));
+                }
+            }
+        }
+
+        let check_input = |owner, input, required| {
+            let readable = storage_exists(input)
+                && self
+                    .collection_compaction_bounds
+                    .get(&CollectionCompactionBoundKey { id: input })
+                    .and_then(|bound| bound.frontier)
+                    .is_some_and(|bound| bound <= required);
+            if readable {
+                Ok(())
+            } else {
+                Err(invalid(format!(
+                    "read requirement {owner} needs input {input} readable at {required}"
+                )))
+            }
+        };
+        let changed_requirements = self
+            .maintained_read_requirements
+            .pending
+            .keys()
+            .map(|k| k.id)
+            .chain(
+                self.storage_collection_metadata
+                    .pending
+                    .keys()
+                    .map(|k| k.id),
+            )
+            .collect::<BTreeSet<_>>();
+        for id in &changed_requirements {
+            let Some(requirement) = self
+                .maintained_read_requirements
+                .get(&MaintainedReadRequirementKey { id: *id })
+            else {
+                continue;
+            };
+            if !storage_exists(*id) {
+                return Err(invalid(format!(
+                    "read requirement owner {id} has no storage metadata"
+                )));
+            }
+            if let Some(required) = requirement.frontier {
+                for input in &requirement.inputs {
+                    check_input(*id, *input, required)?;
+                }
+            }
+        }
+        // Client requirements name their direct target. Index input coverage is
+        // checked by the adapter, using independent storage-leaf requirements.
+        let mut client_keys: BTreeSet<_> = self
+            .client_read_requirements
+            .pending
+            .keys()
+            .cloned()
+            .collect();
+        for id in &touched {
+            if let Some(clients) = self.read_protection_index.client_consumers.get(id) {
+                client_keys.extend(clients.keys().map(|incarnation| ClientReadRequirementKey {
+                    incarnation: *incarnation,
+                    id: *id,
+                }));
+            }
+        }
+        for key in self.client_incarnations.pending.keys() {
+            // Renewal alone does not revisit the incarnation's requirements.
+            if self.client_incarnations.get(key).is_none() {
+                client_keys.extend(self.client_requirement_keys(key.id));
+            }
+        }
+        for key in client_keys {
+            let Some(requirement) = self.client_read_requirements.get(&key) else {
+                continue;
+            };
+            if self
+                .client_incarnations
+                .get(&ClientIncarnationKey {
+                    id: key.incarnation,
+                })
+                .is_none()
+            {
+                return Err(invalid(format!(
+                    "client requirement references closed incarnation {}",
+                    key.incarnation
+                )));
+            }
+            let new_grant = self
+                .client_read_requirements
+                .initial
+                .get(&ClientReadRequirementKey {
+                    incarnation: self
+                        .client_requirement_predecessors
+                        .get(&key.incarnation)
+                        .copied()
+                        .unwrap_or(key.incarnation),
+                    id: key.id,
+                })
+                .is_none_or(|initial| requirement.frontier < initial.frontier);
+            let storage_initially = self
+                .storage_collection_metadata
+                .initial
+                .contains_key(&StorageCollectionMetadataKey { id: key.id });
+            // Existing index grants may drain after index retirement. They cannot
+            // recreate the index or its permission, nor grant earlier history.
+            if (new_grant && !owns_bound(key.id)) || (storage_initially && !storage_exists(key.id))
+            {
+                return Err(invalid(format!(
+                    "client requirement target {} has no live storage or index identity",
+                    key.id
+                )));
+            }
+            let bound = self
+                .collection_compaction_bounds
+                .get(&CollectionCompactionBoundKey { id: key.id });
+            if bound.is_some_and(|bound| {
+                bound
+                    .frontier
+                    .is_none_or(|frontier| frontier > requirement.frontier)
+            }) || (storage_exists(key.id) && bound.is_none())
+            {
+                return Err(invalid(format!(
+                    "client incarnation {} needs target {} readable at {}",
+                    key.incarnation, key.id, requirement.frontier
+                )));
+            }
+        }
+        for input in touched {
+            if let Some(consumers) = self.read_protection_index.active_consumers.get(&input) {
+                for (owner, _) in consumers {
+                    if changed_requirements.contains(owner) {
+                        continue;
+                    }
+                    let requirement = self
+                        .maintained_read_requirements
+                        .get(&MaintainedReadRequirementKey { id: *owner })
+                        .expect("reverse edge has an unchanged requirement");
+                    check_input(
+                        *owner,
+                        input,
+                        requirement.frontier.expect("reverse edge is active"),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_committable(&self) -> Result<(), CatalogError> {
         match self.commit_capability {
             Some(_) => Ok(()),
@@ -2721,16 +4029,289 @@ impl<'a> Transaction<'a> {
         }
     }
 
-    /// Verifies that this process has not missed catalog content updates.
-    pub(super) async fn ensure_not_out_of_sync(&mut self) -> Result<(), CatalogError> {
-        self.durable_catalog
-            .ensure_not_out_of_sync(self.upper)
-            .await
+    pub(crate) fn is_prewarming(&self) -> bool {
+        self.prewarming_plan_build.is_some()
+    }
+
+    pub(crate) fn validate_prewarming_writes(&self) -> Result<(), CatalogError> {
+        let Some(build) = &self.prewarming_plan_build else {
+            return Ok(());
+        };
+        // Exhaustive destructuring makes each new collection an explicit authority decision.
+        let Transaction {
+            durable_catalog: _,
+            is_bootstrap_complete: _,
+            is_savepoint: _,
+            deployment_generation,
+            prewarming_plan_build: _,
+            read_protection_index: _,
+            oid_index: _,
+            databases,
+            schemas,
+            items,
+            comments,
+            roles,
+            role_auth,
+            clusters,
+            cluster_replicas,
+            adapter_declarations,
+            cluster_replica_declarations,
+            cluster_runtimes,
+            adapter_runtimes,
+            introspection_sources,
+            id_allocator,
+            configs,
+            settings,
+            system_gid_mapping,
+            system_configurations,
+            cluster_system_configurations,
+            replica_system_configurations,
+            default_privileges,
+            source_references,
+            system_privileges,
+            network_policies,
+            storage_collection_metadata,
+            collection_compaction_bounds: _,
+            maintained_read_requirements: _,
+            client_incarnations,
+            written_plans,
+            client_read_requirements,
+            client_requirement_predecessors: _,
+            unfinalized_shards,
+            txn_wal_shard,
+            audit_log_updates,
+            upper: _,
+            op_id: _,
+            commit_capability: _,
+        } = self;
+        let denied = |what: &str| {
+            CatalogError::from(DurableCatalogError::NotWritable(format!(
+                "prewarming deployment cannot modify {what}"
+            )))
+        };
+        macro_rules! forbid_changes {
+            ($($table:ident),* $(,)?) => {
+                $(if $table.changed_keys().next().is_some() {
+                    return Err(denied(stringify!($table)));
+                })*
+            };
+        }
+        forbid_changes!(
+            databases,
+            schemas,
+            items,
+            roles,
+            role_auth,
+            clusters,
+            adapter_declarations,
+            cluster_replica_declarations,
+            introspection_sources,
+            configs,
+            settings,
+            system_gid_mapping,
+            system_configurations,
+            cluster_system_configurations,
+            default_privileges,
+            source_references,
+            system_privileges,
+            network_policies,
+            storage_collection_metadata,
+            unfinalized_shards,
+            txn_wal_shard,
+        );
+        if !audit_log_updates.is_empty() {
+            return Err(denied("audit log"));
+        }
+        // Private membership does not authorize another deployment's lifecycle.
+        // Deployment is part of the key, including for deletions.
+        for key in cluster_replicas.changed_keys() {
+            if key.deployment_generation != *deployment_generation {
+                return Err(denied("another deployment's physical replica"));
+            }
+        }
+        for key in cluster_runtimes.changed_keys() {
+            if key.deployment_generation != *deployment_generation {
+                return Err(denied("another deployment's cluster runtime"));
+            }
+        }
+        for key in adapter_runtimes.changed_keys() {
+            if key.deployment_generation != *deployment_generation {
+                return Err(denied("another deployment's adapter runtime"));
+            }
+        }
+        // Private retirement may remove an annotation only when this handle
+        // held the final realization and no shared declaration survives.
+        for key in comments.changed_keys() {
+            let CommentObjectId::ClusterReplica((cluster_id, id)) = key.object_id else {
+                return Err(denied("shared comments"));
+            };
+            let own_key = ClusterReplicaKey {
+                id,
+                deployment_generation: *deployment_generation,
+            };
+            if comments.get(key).is_some()
+                || !cluster_replicas
+                    .initial
+                    .get(&own_key)
+                    .is_some_and(|replica| replica.cluster_id == cluster_id)
+                || cluster_replicas.items().keys().any(|key| key.id == id)
+                || cluster_replica_declarations
+                    .get(&ClusterReplicaDeclarationKey { id })
+                    .is_some()
+            {
+                return Err(denied("shared comments"));
+            }
+        }
+        let owns_replica = |id| {
+            let key = ClusterReplicaKey {
+                id,
+                deployment_generation: *deployment_generation,
+            };
+            cluster_replicas
+                .get(&key)
+                .or_else(|| cluster_replicas.initial.get(&key))
+                .is_some()
+        };
+        for key in replica_system_configurations.changed_keys() {
+            if key.deployment_generation != *deployment_generation || !owns_replica(key.replica_id)
+            {
+                return Err(denied("another deployment's replica configuration"));
+            }
+        }
+        // Reservations are monotone and confer no authority to create SQL definitions.
+        for key in id_allocator.changed_keys() {
+            if !matches!(
+                key.name.as_str(),
+                crate::durable::CLIENT_INCARNATION_ALLOC_KEY
+                    | USER_ITEM_ALLOC_KEY
+                    | USER_REPLICA_ID_ALLOC_KEY
+                    | SYSTEM_REPLICA_ID_ALLOC_KEY
+                    | AUDIT_LOG_ID_ALLOC_KEY
+            ) || id_allocator.get(key).is_none_or(|next| {
+                id_allocator
+                    .initial
+                    .get(key)
+                    .is_some_and(|old| next.next_id < old.next_id)
+            }) {
+                return Err(denied(
+                    "ID allocator outside monotone metadata reservations",
+                ));
+            }
+        }
+        for key in written_plans.changed_keys() {
+            if key.build_version != *build
+                || written_plans
+                    .initial
+                    .get(key)
+                    .into_iter()
+                    .chain(written_plans.get(key))
+                    .any(|plan| {
+                        plan.replica_owner.as_ref().is_some_and(|owner| {
+                            owner.deployment_generation != *deployment_generation
+                                || !owns_replica(owner.replica_id)
+                        })
+                    })
+            {
+                return Err(denied("foreign or unscoped replica plan selection"));
+            }
+        }
+        for key in client_incarnations.changed_keys() {
+            if let Some(client) = client_incarnations.get(key)
+                && (client.deployment_generation != *deployment_generation
+                    || client_incarnations.initial.get(key).is_some_and(|old| {
+                        old.deployment_generation != client.deployment_generation
+                            || old.realization != client.realization
+                    }))
+            {
+                return Err(denied("another deployment's client incarnation"));
+            }
+        }
+        for key in client_read_requirements.changed_keys() {
+            match client_incarnations.get(&ClientIncarnationKey {
+                id: key.incarnation,
+            }) {
+                Some(client) if client.deployment_generation == *deployment_generation => {}
+                // Heartbeat-qualified reclamation removes the incarnation and its
+                // requirements together. It does not transfer their ownership.
+                None if client_read_requirements.get(key).is_none() => {}
+                _ => return Err(denied("another deployment's read requirements")),
+            }
+        }
+        // Shared compaction proposals remain subject to the complete protection
+        // validation. A deployment role is not permission to discard required history.
+        Ok(())
     }
 
     pub(crate) fn into_parts(
-        self,
+        mut self,
     ) -> Result<(TransactionBatch, &'a mut dyn DurableCatalogState), CatalogError> {
+        for key in self.cluster_replicas.changed_keys() {
+            if let Some(next) = self.cluster_replicas.get(key) {
+                if !self.cluster_replicas.initial.contains_key(key)
+                    && key.deployment_generation != self.deployment_generation
+                {
+                    return Err(DurableCatalogError::NotWritable(
+                        "physical replica ownership cannot be transferred".into(),
+                    )
+                    .into());
+                }
+                let declaration = self
+                    .cluster_replica_declarations
+                    .get(&ClusterReplicaDeclarationKey { id: key.id });
+                let conflicting_member = self
+                    .cluster_replicas
+                    .items()
+                    .into_iter()
+                    .any(|(peer, value)| peer.id == key.id && value.cluster_id != next.cluster_id)
+                    || self.cluster_replicas.initial.iter().any(|(peer, value)| {
+                        peer.id == key.id && value.cluster_id != next.cluster_id
+                    });
+                if declaration.is_some_and(|declaration| declaration.cluster_id != next.cluster_id)
+                    || conflicting_member
+                    || self
+                        .cluster_replicas
+                        .initial
+                        .get(key)
+                        .is_some_and(|previous| previous.cluster_id != next.cluster_id)
+                {
+                    return Err(DurableCatalogError::NotWritable(
+                        "logical replica cannot belong to different clusters".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+        for key in self.cluster_runtimes.changed_keys() {
+            if self.cluster_runtimes.get(key).is_some()
+                && !self.cluster_runtimes.initial.contains_key(key)
+                && key.deployment_generation != self.deployment_generation
+            {
+                return Err(DurableCatalogError::NotWritable(
+                    "cluster runtime creation belongs to its deployment".into(),
+                )
+                .into());
+            }
+        }
+        for key in self.adapter_runtimes.changed_keys() {
+            if self.adapter_runtimes.get(key).is_some() {
+                if key.deployment_generation != self.deployment_generation {
+                    return Err(DurableCatalogError::NotWritable(
+                        "adapter runtime belongs to another deployment".into(),
+                    )
+                    .into());
+                }
+                if self.get_adapter_declaration(key.adapter_id).is_none() {
+                    return Err(DurableCatalogError::NotWritable(
+                        "adapter runtime requires an existing declaration".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+        self.finalize_index_compaction_bounds();
+        self.validate_ephemeral_item_ownership()?;
+        self.validate_read_protection()?;
+        self.validate_prewarming_writes()?;
         let commit_capability = self
             .commit_capability
             .ok_or(DurableCatalogError::DryRunTransaction)?;
@@ -2749,6 +4330,10 @@ impl<'a> Transaction<'a> {
             role_auth: self.role_auth.pending(),
             clusters: self.clusters.pending(),
             cluster_replicas: self.cluster_replicas.pending(),
+            adapter_declarations: self.adapter_declarations.pending(),
+            cluster_replica_declarations: self.cluster_replica_declarations.pending(),
+            cluster_runtimes: self.cluster_runtimes.pending(),
+            adapter_runtimes: self.adapter_runtimes.pending(),
             network_policies: self.network_policies.pending(),
             introspection_sources: self.introspection_sources.pending(),
             id_allocator: self.id_allocator.pending(),
@@ -2762,19 +4347,33 @@ impl<'a> Transaction<'a> {
             default_privileges: self.default_privileges.pending(),
             system_privileges: self.system_privileges.pending(),
             storage_collection_metadata: self.storage_collection_metadata.pending(),
+            collection_compaction_bounds: self.collection_compaction_bounds.pending(),
+            maintained_read_requirements: self.maintained_read_requirements.pending(),
+            client_incarnations: self.client_incarnations.pending(),
+            written_plans: self.written_plans.pending(),
+            client_read_requirements: self.client_read_requirements.pending(),
             unfinalized_shards: self.unfinalized_shards.pending(),
             txn_wal_shard: self.txn_wal_shard.pending(),
             audit_log_updates,
             upper: self.upper,
             _commit_capability: commit_capability,
         };
-        Ok((txn_batch, self.durable_catalog))
+        Ok((
+            txn_batch,
+            self.durable_catalog
+                .ok_or(DurableCatalogError::DryRunTransaction)?,
+        ))
     }
 
     /// Commits the storage transaction to durable storage.
     ///
-    /// [`DurableCatalogError::DryRunTransaction`] is a pre-effect
-    /// programming error that leaves durable state unchanged. Any other error
+    /// [`DurableCatalogError::DryRunTransaction`],
+    /// [`DurableCatalogError::InvalidReadProtection`],
+    /// [`DurableCatalogError::NotWritable`], and
+    /// [`DurableCatalogError::CatalogOutOfSync`] do not commit this transaction.
+    /// On a content conflict, consume peer updates and rebuild against the refreshed
+    /// projection before retrying. Read protection validation fails before any commit
+    /// effects. Any other error
     /// outside read-only mode indicates the catalog may be in an indeterminate
     /// state and needs to be fully re-read before proceeding. In general, such
     /// errors must be fatal to the calling process. We do not panic/halt here so
@@ -2786,10 +4385,33 @@ impl<'a> Transaction<'a> {
     ///
     /// In read-only mode, this will return an error for non-empty transactions indicating that the
     /// catalog is not writeable.
-    #[mz_ore::instrument(level = "debug")]
-    pub(crate) async fn commit_internal(
+    pub(crate) fn commit_internal(
         self,
-        commit_ts: mz_repr::Timestamp,
+        commit_ts: impl Into<crate::durable::CatalogCommitTimestamp> + std::fmt::Debug,
+    ) -> impl std::future::Future<
+        Output = Result<(&'a mut dyn DurableCatalogState, mz_repr::Timestamp), CatalogError>,
+    > {
+        // Return the shared future directly. Another async delegation frame makes
+        // catalog reconstruction overflow replica worker stacks in debug builds.
+        self.commit_internal_with_empty_progress_retry(commit_ts, true)
+    }
+
+    /// Makes one CAS attempt, returning even empty-upper contention to the owner.
+    /// Validation and definitive commit completion are identical to `commit_internal`.
+    pub(crate) fn commit_internal_once(
+        self,
+        commit_ts: impl Into<crate::durable::CatalogCommitTimestamp> + std::fmt::Debug,
+    ) -> impl std::future::Future<
+        Output = Result<(&'a mut dyn DurableCatalogState, mz_repr::Timestamp), CatalogError>,
+    > {
+        self.commit_internal_with_empty_progress_retry(commit_ts, false)
+    }
+
+    #[mz_ore::instrument(level = "debug", name = "commit_internal")]
+    async fn commit_internal_with_empty_progress_retry(
+        self,
+        commit_ts: impl Into<crate::durable::CatalogCommitTimestamp> + std::fmt::Debug,
+        retry_empty_progress: bool,
     ) -> Result<(&'a mut dyn DurableCatalogState, mz_repr::Timestamp), CatalogError> {
         self.ensure_committable()?;
         let (mut txn_batch, durable_catalog) = self.into_parts()?;
@@ -2802,6 +4424,10 @@ impl<'a> Transaction<'a> {
             role_auth,
             clusters,
             cluster_replicas,
+            adapter_declarations,
+            cluster_replica_declarations,
+            cluster_runtimes,
+            adapter_runtimes,
             network_policies,
             introspection_sources,
             id_allocator,
@@ -2815,6 +4441,11 @@ impl<'a> Transaction<'a> {
             default_privileges,
             system_privileges,
             storage_collection_metadata,
+            collection_compaction_bounds,
+            maintained_read_requirements,
+            client_incarnations,
+            written_plans,
+            client_read_requirements,
             unfinalized_shards,
             txn_wal_shard,
             audit_log_updates,
@@ -2831,6 +4462,10 @@ impl<'a> Transaction<'a> {
         differential_dataflow::consolidation::consolidate_updates(role_auth);
         differential_dataflow::consolidation::consolidate_updates(clusters);
         differential_dataflow::consolidation::consolidate_updates(cluster_replicas);
+        differential_dataflow::consolidation::consolidate_updates(adapter_declarations);
+        differential_dataflow::consolidation::consolidate_updates(cluster_replica_declarations);
+        differential_dataflow::consolidation::consolidate_updates(cluster_runtimes);
+        differential_dataflow::consolidation::consolidate_updates(adapter_runtimes);
         differential_dataflow::consolidation::consolidate_updates(network_policies);
         differential_dataflow::consolidation::consolidate_updates(introspection_sources);
         differential_dataflow::consolidation::consolidate_updates(id_allocator);
@@ -2844,20 +4479,29 @@ impl<'a> Transaction<'a> {
         differential_dataflow::consolidation::consolidate_updates(default_privileges);
         differential_dataflow::consolidation::consolidate_updates(system_privileges);
         differential_dataflow::consolidation::consolidate_updates(storage_collection_metadata);
+        differential_dataflow::consolidation::consolidate_updates(collection_compaction_bounds);
+        differential_dataflow::consolidation::consolidate_updates(maintained_read_requirements);
+        differential_dataflow::consolidation::consolidate_updates(client_incarnations);
+        differential_dataflow::consolidation::consolidate_updates(written_plans);
+        differential_dataflow::consolidation::consolidate_updates(client_read_requirements);
         differential_dataflow::consolidation::consolidate_updates(unfinalized_shards);
         differential_dataflow::consolidation::consolidate_updates(txn_wal_shard);
         differential_dataflow::consolidation::consolidate_updates(audit_log_updates);
 
         let upper = durable_catalog
-            .commit_transaction(txn_batch, commit_ts)
+            .commit_transaction(txn_batch, commit_ts.into(), retry_empty_progress)
             .await?;
         Ok((durable_catalog, upper))
     }
 
     /// Commits the storage transaction to durable storage.
     ///
-    /// [`DurableCatalogError::DryRunTransaction`] is a pre-effect
-    /// programming error that leaves durable state unchanged. Any other error
+    /// [`DurableCatalogError::DryRunTransaction`],
+    /// [`DurableCatalogError::InvalidReadProtection`], and
+    /// [`DurableCatalogError::CatalogOutOfSync`] do not commit this transaction.
+    /// On a content conflict, consume peer updates and rebuild against the refreshed
+    /// projection before retrying. Read protection validation fails before any commit
+    /// effects. Any other error
     /// outside read-only mode indicates the catalog may be in an indeterminate
     /// state and needs to be fully re-read before proceeding. In general, such
     /// errors must be fatal to the calling process. We do not panic/halt here so
@@ -2876,14 +4520,51 @@ impl<'a> Transaction<'a> {
     /// about the caller in this method, in practice it results in duplicate work on every commit.
     #[mz_ore::instrument(level = "debug")]
     pub async fn commit(self, commit_ts: mz_repr::Timestamp) -> Result<(), CatalogError> {
+        self.commit_with_upper(commit_ts).await.map(|_| ())
+    }
+
+    /// Like [`Self::commit`], returning the actual exclusive commit upper.
+    ///
+    /// The caller's timestamp is a lower bound. Empty progress and timestamp
+    /// allocation can move the successful batch above it. The same update
+    /// consumption and error contracts as [`Self::commit`] apply.
+    /// An operation-scoped oracle allocation can be supplied as a
+    /// [`crate::durable::CatalogCommitTimestamp`] to avoid allocating again.
+    /// Read-only empty transactions return their synchronized prefix's upper.
+    /// Savepoint commits return a local upper, not a durable certificate.
+    pub fn commit_with_upper(
+        self,
+        commit_ts: impl Into<crate::durable::CatalogCommitTimestamp> + std::fmt::Debug,
+    ) -> impl std::future::Future<Output = Result<mz_repr::Timestamp, CatalogError>> {
+        self.commit_with_upper_inner(commit_ts, true)
+    }
+
+    /// Commits once, returning all definitive upper conflicts to the caller.
+    /// Validation, completion and consumption of own updates match `commit_with_upper`.
+    pub fn commit_with_upper_once(
+        self,
+        commit_ts: impl Into<crate::durable::CatalogCommitTimestamp> + std::fmt::Debug,
+    ) -> impl std::future::Future<Output = Result<mz_repr::Timestamp, CatalogError>> {
+        self.commit_with_upper_inner(commit_ts, false)
+    }
+
+    async fn commit_with_upper_inner(
+        mut self,
+        commit_ts: impl Into<crate::durable::CatalogCommitTimestamp> + std::fmt::Debug,
+        retry_empty_progress: bool,
+    ) -> Result<mz_repr::Timestamp, CatalogError> {
+        let commit_ts = commit_ts.into();
         self.ensure_committable()?;
+        self.finalize_index_compaction_bounds();
         let op_updates = self.get_op_updates();
         assert!(
             op_updates.is_empty(),
             "unconsumed transaction updates: {op_updates:?}"
         );
 
-        let (durable_storage, upper) = self.commit_internal(commit_ts).await?;
+        let (durable_storage, upper) = self
+            .commit_internal_with_empty_progress_retry(commit_ts, retry_empty_progress)
+            .await?;
         // Drain all the updates from the commit since it is assumed that they were already applied.
         let updates = durable_storage.sync_updates(upper).await?;
         // Writable and savepoint catalogs should have consumed all updates before committing a
@@ -2898,10 +4579,10 @@ impl<'a> Transaction<'a> {
             durable_storage.is_read_only()
                 || updates
                     .iter()
-                    .all(|update| update.ts >= commit_ts && update.ts < upper),
+                    .all(|update| update.ts >= commit_ts.lower_bound() && update.ts < upper),
             "unconsumed updates existed before transaction commit: commit_ts={commit_ts:?}, upper={upper:?}, updates:{updates:?}"
         );
-        Ok(())
+        Ok(upper)
     }
 }
 
@@ -2951,12 +4632,38 @@ impl StorageTxn for Transaction<'_> {
     }
 
     fn delete_collection_metadata(&mut self, ids: BTreeSet<GlobalId>) -> Vec<(GlobalId, ShardId)> {
-        let ks: Vec<_> = ids
-            .into_iter()
-            .map(|id| StorageCollectionMetadataKey { id })
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        // Dropping a producer retires its maintenance even while client readers
+        // keep its output metadata and permission alive.
+        let owners: Vec<_> = ids
+            .iter()
+            .filter(|id| {
+                self.storage_collection_metadata
+                    .get(&StorageCollectionMetadataKey { id: **id })
+                    .is_some()
+            })
+            .map(|id| MaintainedReadRequirementKey { id: *id })
             .collect();
-        self.storage_collection_metadata
-            .delete_by_keys(ks, self.op_id)
+        self.maintained_read_requirements
+            .delete_by_keys(owners, self.op_id);
+        let index = self.current_read_protection_index();
+        let deleted = self.storage_collection_metadata.delete_by_keys(
+            ids.into_iter()
+                .filter(|id| !index.client_consumers.contains_key(id))
+                .map(|id| StorageCollectionMetadataKey { id }),
+            self.op_id,
+        );
+        // Only actual storage owners authorize cleanup. An unknown owner must
+        // remain visible to protection validation.
+        self.collection_compaction_bounds.delete_by_keys(
+            deleted
+                .iter()
+                .map(|(key, _)| CollectionCompactionBoundKey { id: key.id }),
+            self.op_id,
+        );
+        deleted
             .into_iter()
             .map(
                 |(
@@ -3026,6 +4733,18 @@ pub struct TransactionBatch {
     pub(crate) role_auth: Vec<(proto::RoleAuthKey, proto::RoleAuthValue, Diff)>,
     pub(crate) clusters: Vec<(proto::ClusterKey, proto::ClusterValue, Diff)>,
     pub(crate) cluster_replicas: Vec<(proto::ClusterReplicaKey, proto::ClusterReplicaValue, Diff)>,
+    pub(crate) adapter_declarations: Vec<(
+        proto::AdapterDeclarationKey,
+        proto::AdapterDeclarationValue,
+        Diff,
+    )>,
+    pub(crate) cluster_replica_declarations: Vec<(
+        proto::ClusterReplicaDeclarationKey,
+        proto::ClusterReplicaDeclarationValue,
+        Diff,
+    )>,
+    pub(crate) cluster_runtimes: Vec<(proto::ClusterRuntimeKey, proto::ClusterRuntimeValue, Diff)>,
+    pub(crate) adapter_runtimes: Vec<(proto::AdapterRuntimeKey, proto::AdapterRuntimeValue, Diff)>,
     pub(crate) network_policies: Vec<(proto::NetworkPolicyKey, proto::NetworkPolicyValue, Diff)>,
     pub(crate) introspection_sources: Vec<(
         proto::ClusterIntrospectionSourceIndexKey,
@@ -3071,6 +4790,27 @@ pub struct TransactionBatch {
         proto::StorageCollectionMetadataValue,
         Diff,
     )>,
+    pub(crate) collection_compaction_bounds: Vec<(
+        proto::CollectionCompactionBoundKey,
+        proto::CollectionCompactionBoundValue,
+        Diff,
+    )>,
+    pub(crate) maintained_read_requirements: Vec<(
+        proto::MaintainedReadRequirementKey,
+        proto::MaintainedReadRequirementValue,
+        Diff,
+    )>,
+    pub(crate) client_incarnations: Vec<(
+        proto::ClientIncarnationKey,
+        proto::ClientIncarnationValue,
+        Diff,
+    )>,
+    pub(crate) written_plans: Vec<(proto::WrittenPlanKey, proto::WrittenPlanValue, Diff)>,
+    pub(crate) client_read_requirements: Vec<(
+        proto::ClientReadRequirementKey,
+        proto::ClientReadRequirementValue,
+        Diff,
+    )>,
     pub(crate) unfinalized_shards: Vec<(proto::UnfinalizedShardKey, (), Diff)>,
     pub(crate) txn_wal_shard: Vec<((), proto::TxnWalShardValue, Diff)>,
     pub(crate) audit_log_updates: Vec<(proto::AuditLogKey, (), Diff)>,
@@ -3092,6 +4832,10 @@ impl TransactionBatch {
             role_auth,
             clusters,
             cluster_replicas,
+            adapter_declarations,
+            cluster_replica_declarations,
+            cluster_runtimes,
+            adapter_runtimes,
             network_policies,
             introspection_sources,
             id_allocator,
@@ -3105,6 +4849,11 @@ impl TransactionBatch {
             default_privileges,
             system_privileges,
             storage_collection_metadata,
+            collection_compaction_bounds,
+            maintained_read_requirements,
+            client_incarnations,
+            written_plans,
+            client_read_requirements,
             unfinalized_shards,
             txn_wal_shard,
             audit_log_updates,
@@ -3119,6 +4868,10 @@ impl TransactionBatch {
             && role_auth.is_empty()
             && clusters.is_empty()
             && cluster_replicas.is_empty()
+            && adapter_declarations.is_empty()
+            && cluster_replica_declarations.is_empty()
+            && cluster_runtimes.is_empty()
+            && adapter_runtimes.is_empty()
             && network_policies.is_empty()
             && introspection_sources.is_empty()
             && id_allocator.is_empty()
@@ -3132,6 +4885,11 @@ impl TransactionBatch {
             && default_privileges.is_empty()
             && system_privileges.is_empty()
             && storage_collection_metadata.is_empty()
+            && collection_compaction_bounds.is_empty()
+            && maintained_read_requirements.is_empty()
+            && client_incarnations.is_empty()
+            && written_plans.is_empty()
+            && client_read_requirements.is_empty()
             && unfinalized_shards.is_empty()
             && txn_wal_shard.is_empty()
             && audit_log_updates.is_empty()
@@ -3145,7 +4903,8 @@ struct TransactionUpdate<V> {
     diff: Diff,
 }
 
-/// Utility trait to check for plan validity.
+/// Name grouping for the independent full-table test oracle.
+#[cfg(test)]
 trait UniqueName {
     /// Does the item have a unique name? If yes, we can check for name equality in validity
     /// checking.
@@ -3154,6 +4913,7 @@ trait UniqueName {
     fn unique_name(&self) -> &str;
 }
 
+#[cfg(test)]
 mod unique_name {
     use crate::durable::objects::*;
 
@@ -3185,6 +4945,7 @@ mod unique_name {
 
     impl_unique_name! {
         ClusterReplicaValue,
+        ClusterReplicaDeclarationValue,
         ClusterValue,
         DatabaseValue,
         ItemValue,
@@ -3196,6 +4957,8 @@ mod unique_name {
     impl_no_unique_name!(
         (),
         ClusterIntrospectionSourceIndexValue,
+        ClusterRuntimeValue,
+        AdapterRuntimeValue,
         ClusterSystemConfigurationValue,
         CommentValue,
         ConfigValue,
@@ -3207,6 +4970,11 @@ mod unique_name {
         SettingValue,
         SourceReferencesValue,
         StorageCollectionMetadataValue,
+        CollectionCompactionBoundValue,
+        MaintainedReadRequirementValue,
+        ClientIncarnationValue,
+        WrittenPlanValue,
+        ClientReadRequirementValue,
         SystemPrivilegesValue,
         TxnWalShardValue,
         RoleAuthValue,
@@ -3226,7 +4994,8 @@ mod unique_name {
 /// unchanged every field `violation` reads. It is used as an optimization
 /// since `violation` is an expensive operation to run.
 #[derive(Debug)]
-struct UniquenessCheck<V> {
+struct UniquenessCheck<K, V> {
+    same_partition: fn(a: &K, b: &K) -> bool,
     violation: fn(a: &V, b: &V) -> bool,
     is_unique_key_unchanged_after_update: fn(prev: &V, next: &V) -> bool,
 }
@@ -3241,38 +5010,32 @@ struct UniquenessCheck<V> {
 /// `K` is the primary key type. Multiple entries with the same key are disallowed.
 /// `V` is the an arbitrary value type.
 #[derive(Debug)]
-struct TableTransaction<K, V> {
-    initial: BTreeMap<K, V>,
+struct TableTransaction<K: Ord, V> {
+    initial: imbl::OrdMap<K, V>,
+    name_index: Option<(NameIndex<K>, fn(&K, &V) -> NameScope)>,
     // The desired updates to keys after commit.
     // Invariant: Value is sorted by `ts`.
     pending: BTreeMap<K, Vec<TransactionUpdate<V>>>,
     // `None` for collections with no uniqueness constraint.
-    uniqueness_check: Option<UniquenessCheck<V>>,
+    uniqueness_check: Option<UniquenessCheck<K, V>>,
 }
 
 impl<K, V> TableTransaction<K, V>
 where
     K: Ord + Eq + Clone + Debug,
-    V: Ord + Clone + Debug + UniqueName,
+    V: Ord + Clone + Debug,
 {
-    /// Create a new TableTransaction with initial data.
-    ///
-    /// Internally the catalog serializes data as protobuf. All fields in a proto message are
-    /// optional, which makes using them in Rust cumbersome. Generic parameters `KP` and `VP` are
-    /// protobuf types which deserialize to `K` and `V` that a [`TableTransaction`] is generic
-    /// over.
-    fn new<KP, VP>(initial: BTreeMap<KP, VP>) -> Result<Self, TryFromProtoError>
-    where
-        K: RustType<KP>,
-        V: RustType<VP>,
-    {
-        let initial = initial
-            .into_iter()
-            .map(RustType::from_proto)
-            .collect::<Result<_, _>>()?;
+    fn changed_keys(&self) -> impl Iterator<Item = &K> {
+        self.pending
+            .keys()
+            .filter(|key| self.initial.get(*key) != self.get(*key))
+    }
 
+    /// Shares the committed records without decoding or copying the table.
+    fn new(initial: imbl::OrdMap<K, V>) -> Result<Self, TryFromProtoError> {
         Ok(Self {
             initial,
+            name_index: None,
             pending: BTreeMap::new(),
             uniqueness_check: None,
         })
@@ -3280,28 +5043,89 @@ where
 
     /// Like [`Self::new`], but with the collection's uniqueness constraint.
     /// See [`UniquenessCheck`] for more details on the uniqueness constraint.
-    fn new_with_uniqueness_fn<KP, VP>(
-        initial: BTreeMap<KP, VP>,
+    fn new_with_uniqueness_fn(
+        initial: imbl::OrdMap<K, V>,
         uniqueness_violation: fn(a: &V, b: &V) -> bool,
         is_unique_key_unchanged_after_update: fn(prev: &V, next: &V) -> bool,
-    ) -> Result<Self, TryFromProtoError>
-    where
-        K: RustType<KP>,
-        V: RustType<VP>,
-    {
-        let initial = initial
-            .into_iter()
-            .map(RustType::from_proto)
-            .collect::<Result<_, _>>()?;
-
+    ) -> Result<Self, TryFromProtoError> {
         Ok(Self {
             initial,
+            name_index: None,
             pending: BTreeMap::new(),
             uniqueness_check: Some(UniquenessCheck {
+                same_partition: |_, _| true,
                 violation: uniqueness_violation,
                 is_unique_key_unchanged_after_update,
             }),
         })
+    }
+
+    /// Restricts value uniqueness to entries in the same primary-key partition.
+    fn with_uniqueness_partition(mut self, same_partition: fn(&K, &K) -> bool) -> Self {
+        self.uniqueness_check
+            .as_mut()
+            .expect("a partition requires a uniqueness constraint")
+            .same_partition = same_partition;
+        self
+    }
+
+    /// The supplied index must describe exactly `initial`. Only production
+    /// constraints whose conflicts imply equal scopes may use this path.
+    fn with_name_index(mut self, index: NameIndex<K>) -> Self
+    where
+        V: NamedCatalogValue<K>,
+    {
+        self.name_index = Some((index, |key, value| value.name_scope(key)));
+        self
+    }
+
+    fn current_name_index(&self) -> NameIndex<K> {
+        let (mut index, scope) = self.name_index.clone().expect("named collection");
+        for key in self.changed_keys() {
+            if let Some(value) = self.initial.get(key) {
+                index.update(scope(key, value), key.clone(), -1);
+            }
+            if let Some(value) = self.get(key) {
+                index.update(scope(key, value), key.clone(), 1);
+            }
+        }
+        index
+    }
+
+    /// Visits matching committed candidates and transaction changes. Include the
+    /// primary key even outside the bucket to preserve duplicate-key errors.
+    /// Ordering matches `for_values`, including its error precedence on insert.
+    fn for_candidates(&self, key: &K, value: &V, mut f: impl FnMut(&K, &V)) {
+        if self.uniqueness_check.is_none() {
+            if let Some(value) = self.get(key) {
+                f(key, value);
+            }
+            return;
+        }
+        let Some((index, scope)) = &self.name_index else {
+            self.for_values(f);
+            return;
+        };
+        for key in self.pending.keys() {
+            if let Some(value) = self.get(key) {
+                f(key, value);
+            }
+        }
+        let bucket = scope(key, value);
+        let mut keys: BTreeSet<&K> = index
+            .candidates
+            .get(&bucket)
+            .into_iter()
+            .flat_map(|keys| keys.iter())
+            .collect();
+        keys.insert(key);
+        for key in keys {
+            if !self.pending.contains_key(key) {
+                if let Some(value) = self.initial.get(key) {
+                    f(key, value);
+                }
+            }
+        }
     }
 
     /// Consumes and returns the pending changes and their diffs. `Diff` is
@@ -3311,7 +5135,13 @@ where
         K: RustType<KP>,
         V: RustType<VP>,
     {
-        soft_assert_no_log!(self.verify().is_ok());
+        soft_assert_no_log!(
+            self.pending
+                .values()
+                .all(|pending| pending.is_sorted_by(|a, b| a.ts <= b.ts)),
+            "pending should be sorted by timestamp: {:?}",
+            self.pending
+        );
         // Pending describes the desired final state for some keys. K,V pairs should be
         // retracted if they already exist and were deleted or are being updated.
         self.pending
@@ -3332,27 +5162,31 @@ where
     ///
     /// Runtime is O(n^2), where n is the number of items in `self`, if
     /// [`UniqueName::HAS_UNIQUE_NAME`] is false for `V`. Prefer using [`Self::verify_keys`].
-    fn verify(&self) -> Result<(), DurableCatalogError> {
+    #[cfg(test)]
+    fn verify(&self) -> Result<(), DurableCatalogError>
+    where
+        V: UniqueName,
+    {
         if let Some(check) = &self.uniqueness_check {
             // Compare each value to each other value and ensure they are unique.
-            let items = self.values();
+            let items = self.items();
             if V::HAS_UNIQUE_NAME {
-                let by_name: BTreeMap<_, _> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(v, vi)| (vi.unique_name(), (v, vi)))
-                    .collect();
-                for (i, vi) in items.iter().enumerate() {
-                    if let Some((j, vj)) = by_name.get(vi.unique_name()) {
-                        if i != *j && (check.violation)(vi, *vj) {
+                let mut by_name: BTreeMap<_, Vec<(&K, &V)>> = BTreeMap::new();
+                for (key, value) in &items {
+                    let peers = by_name.entry(value.unique_name()).or_default();
+                    for (other_key, other_value) in peers.iter() {
+                        if (check.same_partition)(key, other_key)
+                            && (check.violation)(value, other_value)
+                        {
                             return Err(DurableCatalogError::UniquenessViolation);
                         }
                     }
+                    peers.push((*key, *value));
                 }
             } else {
-                for (i, vi) in items.iter().enumerate() {
-                    for (j, vj) in items.iter().enumerate() {
-                        if i != j && (check.violation)(vi, vj) {
+                for (ki, vi) in &items {
+                    for (kj, vj) in &items {
+                        if ki != kj && (check.same_partition)(ki, kj) && (check.violation)(vi, vj) {
                             return Err(DurableCatalogError::UniquenessViolation);
                         }
                     }
@@ -3371,8 +5205,8 @@ where
 
     /// Verifies that no items in `self` violate `self.uniqueness_check` with `keys`.
     ///
-    /// Runtime is O(n * k), where n is the number of items in `self` and k is the number of
-    /// items in `keys`.
+    /// Indexed collections visit only the matching committed buckets and pending
+    /// changes per key. Arbitrary predicates retain the full-table fallback.
     fn verify_keys<'a>(
         &self,
         keys: impl IntoIterator<Item = &'a K>,
@@ -3381,20 +5215,23 @@ where
         K: 'a,
     {
         if let Some(check) = &self.uniqueness_check {
-            let entries: Vec<_> = keys
-                .into_iter()
-                .filter_map(|key| self.get(key).map(|value| (key, value)))
-                .collect();
-            // Compare each value in `entries` to each value in `self` and ensure they are unique.
-            for (ki, vi) in self.items() {
-                for (kj, vj) in &entries {
-                    if ki != *kj && (check.violation)(vi, vj) {
+            for key in keys {
+                if let Some(value) = self.get(key) {
+                    let mut violation = false;
+                    self.for_candidates(key, value, |other_key, other_value| {
+                        if key != other_key
+                            && (check.same_partition)(other_key, key)
+                            && (check.violation)(other_value, value)
+                        {
+                            violation = true;
+                        }
+                    });
+                    if violation {
                         return Err(DurableCatalogError::UniquenessViolation);
                     }
                 }
             }
         }
-        soft_assert_no_log!(self.verify().is_ok());
         Ok(())
     }
 
@@ -3450,19 +5287,19 @@ where
         items
     }
 
-    /// Returns the current items as proto-typed key-value pairs, suitable for
-    /// constructing a [`Snapshot`]. This merges `initial` and `pending` to
-    /// produce the current view and converts back to proto types.
-    fn current_items_proto<KP, VP>(&self) -> BTreeMap<KP, VP>
-    where
-        K: RustType<KP>,
-        V: RustType<VP>,
-        KP: Ord,
-    {
-        let mut items = BTreeMap::new();
-        self.for_values(|k, v| {
-            items.insert(k.into_proto(), v.into_proto());
-        });
+    /// Produces the current view by applying only the transaction's overlay.
+    fn current_items(&self) -> imbl::OrdMap<K, V> {
+        let mut items = self.initial.clone();
+        for key in self.changed_keys() {
+            match self.get(key) {
+                Some(value) => {
+                    items.insert(key.clone(), value.clone());
+                }
+                None => {
+                    items.remove(key);
+                }
+            }
+        }
         items
     }
 
@@ -3485,15 +5322,6 @@ where
         items
     }
 
-    /// Returns the number of items viewable in the current transaction.
-    fn len(&self) -> usize {
-        let mut count = 0;
-        self.for_values(|_, _| {
-            count += 1;
-        });
-        count
-    }
-
     /// Iterates over the items viewable in the current transaction, and provides a
     /// map where additional pending items can be inserted, which will be appended
     /// to current pending items. Does not verify uniqueness.
@@ -3513,13 +5341,13 @@ where
     /// Returns an error if the uniqueness check failed or the key already exists.
     fn insert(&mut self, k: K, v: V, ts: Timestamp) -> Result<(), DurableCatalogError> {
         let mut violation = None;
-        let uniqueness_violation = self.uniqueness_check.as_ref().map(|check| check.violation);
-        self.for_values(|for_k, for_v| {
+        let uniqueness_check = self.uniqueness_check.as_ref();
+        self.for_candidates(&k, &v, |for_k, for_v| {
             if &k == for_k {
                 violation = Some(DurableCatalogError::DuplicateKey);
             }
-            if let Some(uniqueness_violation) = uniqueness_violation {
-                if uniqueness_violation(for_v, &v) {
+            if let Some(check) = uniqueness_check {
+                if (check.same_partition)(for_k, &k) && (check.violation)(for_v, &v) {
                     violation = Some(DurableCatalogError::UniquenessViolation);
                 }
             }
@@ -3532,7 +5360,6 @@ where
             ts,
             diff: Diff::ONE,
         });
-        soft_assert_no_log!(self.verify().is_ok());
         Ok(())
     }
 
@@ -3544,9 +5371,9 @@ where
     ///
     /// Prefer using [`Self::update_by_key`] or [`Self::update_by_keys`], which generally have
     /// better performance.
-    fn update<F: Fn(&K, &V) -> Option<V>>(
+    fn update<F: FnMut(&K, &V) -> Option<V>>(
         &mut self,
-        f: F,
+        mut f: F,
         ts: Timestamp,
     ) -> Result<Diff, DurableCatalogError> {
         let mut changed = Diff::ZERO;
@@ -3783,7 +5610,6 @@ where
                 });
             }
         });
-        soft_assert_no_log!(self.verify().is_ok());
         deleted
     }
 
@@ -3811,11 +5637,14 @@ where
 }
 
 #[cfg(test)]
+mod lifecycle_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
-    use mz_controller::clusters::ReplicaLogging;
+    use mz_controller_types::clusters::ReplicaLogging;
     use mz_ore::now::SYSTEM_TIME;
     use mz_ore::{assert_none, assert_ok};
     use mz_persist_client::cache::PersistClientCache;
@@ -3828,12 +5657,588 @@ mod tests {
     use crate::memory;
 
     #[mz_ore::test]
+    fn prepared_role_password_survives_candidate_rebuilds() {
+        use crate::catalog::Op;
+        use mz_sql::catalog::RoleAttributesRaw;
+        use std::num::NonZeroU32;
+
+        let mut raw = RoleAttributesRaw::new();
+        raw.password = Some("create-secret".into());
+        raw.scram_iterations = NonZeroU32::new(4096);
+        let create = Op::CreateRole {
+            name: "role".into(),
+            attributes: raw.clone().into(),
+        };
+        let mut create_verifiers = Vec::new();
+        let mut alter_verifiers = Vec::new();
+        raw.password = Some("alter-secret".into());
+        let alter = Op::alter_role(
+            RoleId::User(1),
+            "role".into(),
+            raw,
+            false,
+            RoleVars::default(),
+            NonZeroU32::new(8192).unwrap(),
+        );
+        for attempt in 1..=2 {
+            let mut tx =
+                Transaction::from_snapshot(Snapshot::empty(), 0.into(), false, false, 0).unwrap();
+            tx.insert_id_allocator(USER_ROLE_ID_ALLOC_KEY.into(), attempt)
+                .unwrap();
+            tx.insert_id_allocator(OID_ALLOC_KEY.into(), u64::from(FIRST_USER_OID) + attempt)
+                .unwrap();
+            let Op::CreateRole { name, attributes } = create.clone() else {
+                unreachable!()
+            };
+            let before = SYSTEM_TIME();
+            let (id, oid) = tx
+                .insert_user_role(
+                    name.clone(),
+                    attributes.clone(),
+                    RoleMembership::new(),
+                    RoleVars::default(),
+                    &HashSet::new(),
+                )
+                .unwrap();
+            // Allocations belong to the candidate, not to the prepared verifier.
+            assert_eq!(id, RoleId::User(attempt));
+            assert_eq!(u64::from(oid), u64::from(FIRST_USER_OID) + attempt);
+            let key = RoleAuthKey { role_id: id };
+            let snapshot = tx.current_snapshot();
+            let auth = snapshot.role_auth.get(&key).unwrap();
+            assert!(auth.updated_at >= before);
+            create_verifiers.push(auth.password_hash.clone().unwrap());
+            assert!(
+                tx.insert_user_role(
+                    name,
+                    attributes,
+                    RoleMembership::new(),
+                    RoleVars::default(),
+                    &HashSet::new()
+                )
+                .is_err()
+            );
+
+            // Discard the failed candidate, then retry ALTER against the same base.
+            let mut tx = Transaction::from_snapshot(snapshot, 0.into(), false, false, 0).unwrap();
+            let role = tx.get_roles().find(|role| role.id == id).unwrap();
+            let Op::AlterRole { password, .. } = alter.clone() else {
+                unreachable!()
+            };
+            let before = SYSTEM_TIME();
+            tx.update_role(id, role.clone(), password).unwrap();
+            let snapshot = tx.current_snapshot();
+            let auth = snapshot.role_auth.get(&key).unwrap();
+            assert!(auth.updated_at >= before);
+            alter_verifiers.push(auth.password_hash.clone().unwrap());
+            tx.update_role(id, role.clone(), PreparedPasswordAction::NoChange)
+                .unwrap();
+            assert_eq!(tx.current_snapshot().role_auth.get(&key), Some(auth));
+            tx.update_role(id, role, PreparedPasswordAction::Clear)
+                .unwrap();
+            assert_eq!(
+                tx.current_snapshot()
+                    .role_auth
+                    .get(&key)
+                    .unwrap()
+                    .password_hash,
+                None
+            );
+        }
+        // SCRAM includes a random salt, so rehashing per candidate changes these bytes.
+        assert_eq!(create_verifiers[0], create_verifiers[1]);
+        assert_eq!(alter_verifiers[0], alter_verifiers[1]);
+        assert_ne!(create_verifiers[0], alter_verifiers[0]);
+    }
+
+    #[mz_ore::test]
+    fn prepared_password_actions_without_auth_record() {
+        use crate::role_password::PreparedPassword;
+        use mz_sql::catalog::RoleAttributesRaw;
+        use std::num::NonZeroU32;
+
+        let mut tx =
+            Transaction::from_snapshot(Snapshot::empty(), 0.into(), false, false, 0).unwrap();
+        let id = RoleId::Public;
+        tx.insert_builtin_role(
+            id,
+            "public".into(),
+            RoleAttributesRaw::new().into(),
+            RoleMembership::new(),
+            RoleVars::default(),
+            1,
+        )
+        .unwrap();
+        let role = tx.get_roles().find(|role| role.id == id).unwrap();
+        let key = RoleAuthKey { role_id: id };
+        for action in [
+            PreparedPasswordAction::NoChange,
+            PreparedPasswordAction::Clear,
+        ] {
+            tx.update_role(id, role.clone(), action).unwrap();
+            assert!(tx.current_snapshot().role_auth.get(&key).is_none());
+        }
+        let password = PreparedPasswordAction::Set(PreparedPassword::new(
+            &"secret".into(),
+            NonZeroU32::new(4096).unwrap(),
+        ));
+        assert!(
+            tx.update_role(RoleId::User(99), role.clone(), password.clone())
+                .is_err()
+        );
+        assert!(tx.current_snapshot().role_auth.is_empty());
+        tx.update_role(id, role, password).unwrap();
+        let snapshot = tx.current_snapshot();
+        let verifier = snapshot
+            .role_auth
+            .get(&key)
+            .unwrap()
+            .password_hash
+            .as_ref()
+            .unwrap();
+        mz_auth::hash::scram256_verify(&"secret".into(), verifier).unwrap();
+    }
+
+    #[mz_ore::test]
+    fn replica_names_are_unique_within_deployment() {
+        let key = |id, deployment_generation| ClusterReplicaKey {
+            id: ReplicaId::User(id),
+            deployment_generation,
+        };
+        let value = |name: &str| ClusterReplicaValue {
+            cluster_id: ClusterId::User(1),
+            name: name.into(),
+            owner_id: RoleId::User(1),
+            config: ReplicaConfig {
+                location: ReplicaLocation::Unmanaged {
+                    storagectl_addrs: Vec::new(),
+                    computectl_addrs: Vec::new(),
+                },
+                logging: ReplicaLogging {
+                    log_logging: false,
+                    interval: None,
+                },
+                arrangement_compression: false,
+            },
+        };
+        let mut txn =
+            Transaction::from_snapshot(Snapshot::empty(), 0.into(), false, false, 0).unwrap();
+        txn.cluster_replicas
+            .insert(key(1, 0), value("r1"), 0)
+            .unwrap();
+        txn.cluster_replicas
+            .insert(key(1, 1), value("r1"), 0)
+            .unwrap();
+        let mut txn =
+            Transaction::from_snapshot(txn.current_snapshot(), 0.into(), false, false, 0).unwrap();
+        let table = &mut txn.cluster_replicas;
+        assert_ok!(table.verify());
+        assert!(matches!(
+            table.insert(key(2, 0), value("r1"), 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        assert_ok!(table.insert(key(2, 0), value("private"), 0));
+        assert!(matches!(
+            table.update_by_key(key(2, 0), value("r1"), 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        assert_eq!(table.delete(|k, _| *k == key(1, 0), 0).len(), 1);
+        assert!(table.update_by_key(key(2, 0), value("r1"), 0).unwrap());
+        assert_ok!(table.verify());
+        assert_eq!(table.items().get(&key(1, 1)), Some(&&value("r1")));
+    }
+
+    #[mz_ore::test]
+    fn oid_allocation_overlays_duplicates_and_failed_mutations() {
+        let key = |id| DatabaseKey {
+            id: DatabaseId::User(id),
+        };
+        let value = |name: &str, oid| DatabaseValue {
+            name: name.into(),
+            owner_id: RoleId::User(1),
+            privileges: Vec::new(),
+            oid,
+        };
+        let mut txn =
+            Transaction::from_snapshot(Snapshot::empty(), 0.into(), false, false, 0).unwrap();
+        txn.insert_id_allocator(OID_ALLOC_KEY.into(), FIRST_USER_OID.into())
+            .unwrap();
+        txn.databases
+            .insert(key(1), value("a", FIRST_USER_OID), 0)
+            .unwrap();
+        txn.databases
+            .insert(key(2), value("b", FIRST_USER_OID), 0)
+            .unwrap();
+        let base = txn.current_snapshot();
+        let mut dry =
+            DryRunTransaction::from_snapshot(base.clone(), 0.into(), false, false, 0).unwrap();
+        let txn = dry.transaction_mut();
+        txn.databases.set(key(1), None, 0).unwrap();
+        assert_eq!(
+            txn.allocate_oid(&HashSet::new()).unwrap(),
+            FIRST_USER_OID + 1
+        );
+        // A uniqueness failure must restore both the row and its occupancy.
+        txn.databases
+            .set(key(2), Some(value("collision", FIRST_USER_OID + 3)), 0)
+            .unwrap();
+        txn.databases
+            .insert(key(3), value("other", FIRST_USER_OID + 2), 0)
+            .unwrap();
+        assert!(
+            txn.databases
+                .update_by_key(key(2), value("other", FIRST_USER_OID + 4), 0)
+                .is_err()
+        );
+        assert_eq!(
+            txn.allocate_oid(&HashSet::new()).unwrap(),
+            FIRST_USER_OID + 4
+        );
+        txn.databases.set(key(2), None, 0).unwrap();
+        txn.databases
+            .insert(key(2), value("reinserted", FIRST_USER_OID + 5), 0)
+            .unwrap();
+        let exported = dry.current_snapshot();
+        let mut rebuilt = exported.clone();
+        rebuilt.rebuild_oid_index();
+        assert_eq!(exported.oid_index, rebuilt.oid_index);
+        let mut imported =
+            DryRunTransaction::from_snapshot(exported, 0.into(), false, false, 0).unwrap();
+        assert_eq!(
+            imported
+                .transaction_mut()
+                .allocate_oid(&HashSet::new())
+                .unwrap(),
+            FIRST_USER_OID + 6
+        );
+        // The final holder of the original OID was replaced, so it is reusable.
+        imported
+            .transaction_mut()
+            .id_allocator
+            .set(
+                IdAllocKey {
+                    name: OID_ALLOC_KEY.into(),
+                },
+                Some(IdAllocValue {
+                    next_id: FIRST_USER_OID.into(),
+                }),
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            imported
+                .transaction_mut()
+                .allocate_oid(&HashSet::new())
+                .unwrap(),
+            FIRST_USER_OID
+        );
+        let mut retry =
+            DryRunTransaction::from_snapshot(base.clone(), 0.into(), false, false, 0).unwrap();
+        assert_eq!(
+            retry
+                .transaction_mut()
+                .allocate_oid(&HashSet::new())
+                .unwrap(),
+            FIRST_USER_OID + 1
+        );
+        // Manual edits require explicit rebuilding before import, just like names.
+        let mut edited = base;
+        edited.databases.clear();
+        edited.rebuild_name_indexes();
+        edited.rebuild_oid_index();
+        let mut imported =
+            DryRunTransaction::from_snapshot(edited, 0.into(), false, false, 0).unwrap();
+        assert_eq!(
+            imported
+                .transaction_mut()
+                .allocate_oid(&HashSet::new())
+                .unwrap(),
+            FIRST_USER_OID
+        );
+    }
+
+    #[mz_ore::test]
+    fn oid_allocation_five_tables_temporary_oids_and_wraparound() {
+        let mut txn =
+            Transaction::from_snapshot(Snapshot::empty(), 0.into(), false, false, 0).unwrap();
+        txn.insert_id_allocator(OID_ALLOC_KEY.into(), u32::MAX.into())
+            .unwrap();
+        txn.databases
+            .insert(
+                DatabaseKey {
+                    id: DatabaseId::User(1),
+                },
+                DatabaseValue {
+                    name: "db".into(),
+                    owner_id: RoleId::User(1),
+                    privileges: Vec::new(),
+                    oid: u32::MAX,
+                },
+                0,
+            )
+            .unwrap();
+        txn.schemas
+            .insert(
+                SchemaKey {
+                    id: SchemaId::User(1),
+                },
+                SchemaValue {
+                    database_id: None,
+                    name: "schema".into(),
+                    owner_id: RoleId::User(1),
+                    privileges: Vec::new(),
+                    oid: FIRST_USER_OID,
+                },
+                0,
+            )
+            .unwrap();
+        txn.roles
+            .insert(
+                RoleKey {
+                    id: RoleId::User(1),
+                },
+                RoleValue {
+                    name: "role".into(),
+                    attributes: mz_sql::catalog::RoleAttributes::new(),
+                    membership: RoleMembership::new(),
+                    vars: Default::default(),
+                    oid: FIRST_USER_OID + 1,
+                },
+                0,
+            )
+            .unwrap();
+        txn.items
+            .insert(
+                ItemKey {
+                    id: CatalogItemId::User(1),
+                },
+                ItemValue {
+                    schema_id: SchemaId::User(1),
+                    name: "item".into(),
+                    ephemeral_owner_session: Some(Uuid::new_v4()),
+                    ephemeral_owner_incarnation: Some(1),
+                    create_sql: "CREATE TABLE item".into(),
+                    owner_id: RoleId::User(1),
+                    privileges: Vec::new(),
+                    oid: FIRST_USER_OID + 2,
+                    global_id: GlobalId::User(1),
+                    extra_versions: BTreeMap::new(),
+                },
+                0,
+            )
+            .unwrap();
+        txn.introspection_sources
+            .insert(
+                ClusterIntrospectionSourceIndexKey {
+                    cluster_id: ClusterId::User(1),
+                    name: "index".into(),
+                },
+                ClusterIntrospectionSourceIndexValue {
+                    catalog_id: CatalogItemId::IntrospectionSourceIndex(1)
+                        .try_into()
+                        .unwrap(),
+                    global_id: GlobalId::IntrospectionSourceIndex(1).try_into().unwrap(),
+                    oid: FIRST_USER_OID + 3,
+                },
+                0,
+            )
+            .unwrap();
+        let snapshot = txn.current_snapshot();
+        let mut rebuilt = snapshot.clone();
+        rebuilt.rebuild_oid_index();
+        assert_eq!(snapshot.oid_index, rebuilt.oid_index);
+        let temporary = HashSet::from([FIRST_USER_OID + 4]);
+        assert_eq!(
+            txn.allocate_oids(2, &temporary).unwrap(),
+            vec![FIRST_USER_OID + 5, FIRST_USER_OID + 6]
+        );
+        let mut reopened = Transaction::from_snapshot(snapshot, 0.into(), false, false, 0).unwrap();
+        assert_eq!(
+            reopened.allocate_oids(2, &temporary).unwrap(),
+            vec![FIRST_USER_OID + 5, FIRST_USER_OID + 6]
+        );
+        let before = reopened.current_snapshot();
+        assert!(matches!(
+            reopened.allocate_oids(u64::from(u32::MAX) + 1, &temporary),
+            Err(CatalogError::Catalog(SqlCatalogError::OidExhaustion))
+        ));
+        assert_eq!(reopened.current_snapshot(), before);
+        assert_eq!(
+            reopened.allocate_oids(0, &temporary).unwrap(),
+            Vec::<u32>::new()
+        );
+        assert_eq!(reopened.current_snapshot(), before);
+    }
+
+    #[mz_ore::test]
+    fn indexed_item_scopes_and_snapshot_overlays() {
+        let key = |id| ItemKey {
+            id: CatalogItemId::User(id),
+        };
+        let value = |schema, session, sql: &str| ItemValue {
+            schema_id: SchemaId::User(schema),
+            name: "shared".into(),
+            ephemeral_owner_session: session,
+            ephemeral_owner_incarnation: session.map(|_| 1),
+            create_sql: sql.into(),
+            owner_id: RoleId::User(1),
+            privileges: Vec::new(),
+            oid: 1,
+            global_id: GlobalId::User(1),
+            extra_versions: BTreeMap::new(),
+        };
+        let secret = value(1, None, "CREATE SECRET shared");
+        let ty = value(1, None, "CREATE TYPE shared");
+        let table = value(1, None, "CREATE TABLE shared");
+        let mut txn =
+            Transaction::from_snapshot(Snapshot::empty(), 0.into(), false, false, 0).unwrap();
+        txn.items.insert(key(1), secret.clone(), 0).unwrap();
+        // Types and secrets may share a name, unlike types and tables.
+        txn.items.insert(key(2), ty.clone(), 0).unwrap();
+        txn.items
+            .insert(key(3), value(2, None, "CREATE TABLE shared"), 0)
+            .unwrap();
+        txn.items
+            .insert(
+                key(4),
+                value(1, Some(Uuid::new_v4()), "CREATE TABLE shared"),
+                0,
+            )
+            .unwrap();
+        let before = txn.current_snapshot();
+        let mut txn =
+            Transaction::from_snapshot(before.clone(), 0.into(), false, false, 0).unwrap();
+        assert!(matches!(
+            txn.items.insert(key(5), table.clone(), 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        txn.items.set(key(1), None, 0).unwrap();
+        assert!(matches!(
+            txn.items.insert(key(5), table.clone(), 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        txn.items.set(key(2), None, 0).unwrap();
+        txn.items.insert(key(5), table.clone(), 0).unwrap();
+        let after = txn.current_snapshot();
+        let mut reopened =
+            Transaction::from_snapshot(after.clone(), 0.into(), false, false, 0).unwrap();
+        assert!(matches!(
+            reopened.items.insert(key(6), table.clone(), 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        reopened.items.set(key(5), None, 0).unwrap();
+        reopened.items.insert(key(6), secret, 0).unwrap();
+        reopened.items.insert(key(7), ty, 0).unwrap();
+        // Snapshot derivation must not mutate a shared base or leave retracted keys.
+        assert_eq!(before.items.len(), 4);
+        // Explicit OIDs below the user range can be shared by distinct item types.
+        for snapshot in [&before, &after, &reopened.current_snapshot()] {
+            let mut rebuilt = snapshot.clone();
+            rebuilt.rebuild_oid_index();
+            assert_eq!(snapshot.oid_index, rebuilt.oid_index);
+        }
+        assert_eq!(
+            after.name_indexes.items.candidates[&table.name_scope(&key(5))],
+            [key(5)].into_iter().collect::<imbl::OrdSet<_>>()
+        );
+
+        let mut edited = after.clone();
+        edited.items.get_mut(&key(5)).unwrap().name = "manual_name".into();
+        edited.rebuild_name_indexes();
+        let mut imported =
+            DryRunTransaction::from_snapshot(edited, 0.into(), false, false, 0).unwrap();
+        let mut duplicate = table.clone();
+        duplicate.name = "manual_name".into();
+        assert!(matches!(
+            imported
+                .transaction_mut()
+                .items
+                .insert(key(8), duplicate, 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+    }
+
+    #[mz_ore::test]
+    fn unconstrained_insert_checks_only_primary_key() {
+        let initial = (0..128).map(|key| (key, "value".to_owned())).collect();
+        let mut table = TableTransaction::new(initial).unwrap();
+        let mut visited = 0;
+        table.for_candidates(&5, &"value".to_owned(), |_, _| visited += 1);
+        assert_eq!(visited, 1);
+        assert!(matches!(
+            table.insert(5, "replacement".to_owned(), 0),
+            Err(DurableCatalogError::DuplicateKey)
+        ));
+        table.set(5, None, 0).unwrap();
+        table.insert(5, "replacement".to_owned(), 1).unwrap();
+        assert_eq!(table.get(&5).map(String::as_str), Some("replacement"));
+    }
+
+    #[mz_ore::test]
+    fn indexed_candidates_are_bounded_by_scope_and_changes() {
+        let mut txn =
+            Transaction::from_snapshot(Snapshot::empty(), 0.into(), false, false, 0).unwrap();
+        for id in 1..=128 {
+            txn.schemas
+                .insert(
+                    SchemaKey {
+                        id: SchemaId::User(id),
+                    },
+                    SchemaValue {
+                        database_id: Some(DatabaseId::User(id)),
+                        name: "shared".into(),
+                        owner_id: RoleId::User(1),
+                        privileges: Vec::new(),
+                        oid: 1,
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+        let mut txn =
+            Transaction::from_snapshot(txn.current_snapshot(), 0.into(), false, false, 0).unwrap();
+        let key = SchemaKey {
+            id: SchemaId::User(1),
+        };
+        let value = txn.schemas.get(&key).unwrap().clone();
+        let mut visited = 0;
+        txn.schemas
+            .for_candidates(&key, &value, |_, _| visited += 1);
+        assert_eq!(visited, 1);
+        let mut renamed = value.clone();
+        renamed.name = "other".into();
+        assert!(matches!(
+            txn.schemas.insert(key, renamed, 0),
+            Err(DurableCatalogError::DuplicateKey)
+        ));
+        assert!(matches!(
+            txn.schemas.insert(key, value.clone(), 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        let other = SchemaKey {
+            id: SchemaId::User(129),
+        };
+        assert!(matches!(
+            txn.schemas.insert(other, value.clone(), 0),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        txn.schemas.set(key, None, 0).unwrap();
+        txn.schemas.insert(other, value.clone(), 0).unwrap();
+        let mut visited = 0;
+        txn.schemas
+            .for_candidates(&key, &value, |_, _| visited += 1);
+        assert_eq!(visited, 1);
+    }
+
+    #[mz_ore::test]
     fn test_table_transaction_simple() {
         fn uniqueness_violation(a: &String, b: &String) -> bool {
             a == b
         }
         let mut table = TableTransaction::new_with_uniqueness_fn(
-            BTreeMap::from([(1i64.to_le_bytes().to_vec(), "a".to_string())]),
+            [(1i64.to_le_bytes().to_vec(), "a".to_string())]
+                .into_iter()
+                .collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -3866,10 +6271,12 @@ mod tests {
             panic!("uniqueness scan ran for an update that kept the same unique key");
         }
         let mut table = TableTransaction::new_with_uniqueness_fn(
-            BTreeMap::from([
+            [
                 (1i64.to_le_bytes().to_vec(), "a1".to_string()),
                 (2i64.to_le_bytes().to_vec(), "b1".to_string()),
-            ]),
+            ]
+            .into_iter()
+            .collect(),
             panic_uniqueness_violation,
             // We treat the first character as the unique key.
             first_char_same,
@@ -3888,10 +6295,12 @@ mod tests {
             a.chars().next() == b.chars().next()
         }
         let mut table = TableTransaction::new_with_uniqueness_fn(
-            BTreeMap::from([
+            [
                 (1i64.to_le_bytes().to_vec(), "a1".to_string()),
                 (2i64.to_le_bytes().to_vec(), "b1".to_string()),
-            ]),
+            ]
+            .into_iter()
+            .collect(),
             real_uniqueness_violation,
             first_char_same,
         )
@@ -3934,7 +6343,7 @@ mod tests {
         table.insert(1i64.to_le_bytes().to_vec(), "v1".to_string());
         table.insert(2i64.to_le_bytes().to_vec(), "v2".to_string());
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4003,7 +6412,7 @@ mod tests {
         );
 
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4059,7 +6468,7 @@ mod tests {
         );
 
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4076,7 +6485,7 @@ mod tests {
         );
 
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4093,7 +6502,7 @@ mod tests {
 
         // Verify we don't try to delete v3 or v4 during commit.
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4117,7 +6526,7 @@ mod tests {
 
         // Test `set`.
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4151,7 +6560,7 @@ mod tests {
 
         // Duplicate `set`.
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4164,7 +6573,7 @@ mod tests {
 
         // Test `set_many`.
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4221,7 +6630,7 @@ mod tests {
 
         // Duplicate `set_many`.
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4248,7 +6657,7 @@ mod tests {
 
         // Test `update_by_key`
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4290,7 +6699,7 @@ mod tests {
 
         // Duplicate `update_by_key`.
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4313,7 +6722,7 @@ mod tests {
 
         // Test `update_by_keys`
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4371,7 +6780,7 @@ mod tests {
 
         // Duplicate `update_by_keys`.
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4399,7 +6808,7 @@ mod tests {
 
         // Test `delete_by_key`
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4427,7 +6836,7 @@ mod tests {
 
         // Test `delete_by_keys`
         let mut table_txn = TableTransaction::new_with_uniqueness_fn(
-            table.clone(),
+            table.clone().into_iter().collect(),
             uniqueness_violation,
             uniqueness_violation,
         )
@@ -4461,6 +6870,63 @@ mod tests {
         );
         commit(&mut table, pending);
         assert_eq!(table, BTreeMap::new());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn storage_usage_claim_yields_on_empty_upper_progress() {
+        use crate::durable::STORAGE_USAGE_ID_ALLOC_KEY;
+        let builder =
+            TestCatalogStateBuilder::new(mz_persist_client::PersistClient::new_for_tests().await)
+                .with_default_deploy_generation();
+        let mut first = builder
+            .clone()
+            .unwrap_build()
+            .await
+            .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+            .await
+            .unwrap();
+        first.sync_to_current_updates().await.unwrap();
+        let mut txn = first.transaction().await.unwrap();
+        txn.set_config("catalog_read_protection_enabled".into(), Some(2))
+            .unwrap();
+        let ts = txn.upper();
+        txn.commit(ts).await.unwrap();
+        let mut peer = builder.unwrap_build().await.join().await.unwrap();
+        first.sync_to_current_updates().await.unwrap();
+        let next_id = first.get_next_id(STORAGE_USAGE_ID_ALLOC_KEY).await.unwrap();
+
+        for _ in 0..3 {
+            let mut txn = first.transaction().await.unwrap();
+            assert_eq!(
+                txn.claim_storage_usage_interval(100, 110).unwrap(),
+                Some(next_id)
+            );
+            let ts = txn.upper();
+            peer.advance_upper(ts.step_forward()).await.unwrap();
+            assert!(matches!(
+                txn.commit_internal_once(ts).await,
+                Err(CatalogError::Durable(
+                    DurableCatalogError::CatalogOutOfSync {
+                        update_count: 0,
+                        ..
+                    }
+                ))
+            ));
+            assert_eq!(first.storage_usage_collection_timestamp(), None);
+            assert_eq!(
+                first.get_next_id(STORAGE_USAGE_ID_ALLOC_KEY).await.unwrap(),
+                next_id
+            );
+        }
+        assert_eq!(
+            first
+                .claim_storage_usage_interval(100, 110, ts)
+                .await
+                .unwrap(),
+            Some(next_id)
+        );
+        first.expire().await;
+        peer.expire().await;
     }
 
     #[mz_ore::test(tokio::test)]
@@ -4629,6 +7095,103 @@ mod tests {
                 .unwrap(),
             initial_id
         );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_adapter_runtime_authority_and_cleanup() {
+        let persist = mz_persist_client::PersistClient::new_for_tests().await;
+        let mut state = TestCatalogStateBuilder::new(persist)
+            .with_default_deploy_generation()
+            .unwrap_build()
+            .await
+            .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+            .await
+            .unwrap();
+        state.sync_to_current_updates().await.unwrap();
+        let mut tx = state.transaction().await.unwrap();
+        let id = AdapterId(42);
+        let generation = tx.deployment_generation();
+        let runtime = AdapterRuntime {
+            adapter_id: id,
+            deployment_generation: generation,
+            endpoints: vec![],
+            status: None,
+            reason: None,
+            restart_count: None,
+            status_changed_at: None,
+            ready: None,
+            readiness_error: None,
+            readiness_changed_at: None,
+            provisioning_error: None,
+        };
+        tx.set_adapter_runtime(runtime.clone()).unwrap();
+        assert!(matches!(
+            tx.into_parts(),
+            Err(CatalogError::Durable(DurableCatalogError::NotWritable(_)))
+        ));
+
+        state.sync_to_current_updates().await.unwrap();
+        let mut tx = state.transaction().await.unwrap();
+        tx.set_adapter_declaration(AdapterDeclaration {
+            id,
+            name: "observed".into(),
+            size: "1".into(),
+        })
+        .unwrap();
+        tx.set_adapter_runtime(runtime.clone()).unwrap();
+        let ts = tx.upper;
+        tx.commit_internal(ts).await.unwrap();
+
+        // Existing foreign rows cannot be overwritten, not just created.
+        state.sync_to_current_updates().await.unwrap();
+        let mut tx = state.transaction().await.unwrap();
+        tx.deployment_generation = generation + 1;
+        tx.set_adapter_runtime(AdapterRuntime {
+            ready: Some(true),
+            ..runtime.clone()
+        })
+        .unwrap();
+        assert!(matches!(
+            tx.into_parts(),
+            Err(CatalogError::Durable(DurableCatalogError::NotWritable(_)))
+        ));
+
+        state.sync_to_current_updates().await.unwrap();
+        let mut tx = state.transaction().await.unwrap();
+        tx.prewarming_plan_build = Some("test-build".into());
+        tx.set_adapter_runtime(AdapterRuntime {
+            ready: Some(true),
+            ..runtime.clone()
+        })
+        .unwrap();
+        tx.validate_prewarming_writes()
+            .expect("own observations are prewarming metadata");
+        assert!(
+            tx.adapter_runtimes
+                .delete_by_key(
+                    AdapterRuntimeKey {
+                        adapter_id: id,
+                        deployment_generation: generation,
+                    },
+                    tx.op_id
+                )
+                .is_some()
+        );
+        tx.deployment_generation = generation + 1;
+        assert!(tx.validate_prewarming_writes().is_err());
+        drop(tx);
+
+        // Seed a recovered snapshot with realizations in two deployments.
+        let mut snapshot = state.snapshot().await.unwrap();
+        let (key, value) = AdapterRuntime {
+            deployment_generation: generation + 1,
+            ..runtime
+        }
+        .into_key_value();
+        snapshot.adapter_runtimes.insert(key, value);
+        let mut dry_run = state.transaction_from_snapshot(snapshot).unwrap();
+        dry_run.transaction_mut().remove_adapter_declaration(id);
+        assert!(dry_run.current_snapshot().adapter_runtimes.is_empty());
     }
 
     /// Regression test for DB-147: inserting a replica with an explicit id must not consume the
