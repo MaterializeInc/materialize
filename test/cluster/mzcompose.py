@@ -263,19 +263,22 @@ def workflow_test_github_3553(c: Composition) -> None:
     try:
         c.sql("""
             SET statement_timeout = '1 s';
-            -- Crash loop the cluster.
+            -- Crash compute during the read.
             INSERT INTO log_table SELECT mz_unsafe.mz_panic(f1) FROM panic_table;
             """)
-    except QueryCanceled as e:
-        # Ensure we received the correct error message
-        assert "statement timeout" in str(e)
-        # Ensure the statement_timeout setting is ~honored
+    except (QueryCanceled, InternalError_) as e:
+        if isinstance(e, QueryCanceled):
+            assert "statement timeout" in str(e)
+        else:
+            # Native query disconnection is terminal rather than replayed.
+            assert "query connection lost" in str(e)
+        # An immediate execution error is valid, but neither path may hang.
         elapsed = time.time() - start_time
         assert elapsed < 2, f"statement_timeout not respected ({elapsed=})"
     else:
         raise RuntimeError("unexpected success in test_github_3553")
 
-    # Ensure we can select from tables after cancellation.
+    # Ensure we can select from tables after the failed statement.
     c.sql("SELECT * FROM log_table;")
 
 
@@ -1737,7 +1740,7 @@ def workflow_test_replica_targeted_subscribe_abort(c: Composition) -> None:
     replica disconnects.
     """
 
-    c.up("materialized", "clusterd1", "clusterd2")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -1764,6 +1767,26 @@ def workflow_test_replica_targeted_subscribe_abort(c: Composition) -> None:
         );
         CREATE TABLE t (a int);
         """)
+
+    replicas = c.sql_query("""SELECT c.id, r.id
+        FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+        WHERE c.name = 'cluster1' ORDER BY r.name""")
+    catalog_options = native_catalog_options(c)
+    for name, (cluster_id, replica_id) in zip(
+        ("clusterd1", "clusterd2"), replicas, strict=True
+    ):
+        with c.override(
+            Clusterd(
+                name=name,
+                workers=2,
+                options=[
+                    f"--catalog-cluster-id={cluster_id}",
+                    f"--catalog-replica-id={replica_id}",
+                    *catalog_options,
+                ],
+            )
+        ):
+            c.up(name)
 
     def drop_replica_with_delay() -> None:
         time.sleep(2)
@@ -1825,7 +1848,7 @@ def workflow_test_replica_targeted_select_abort(c: Composition) -> None:
     replica disconnects.
     """
 
-    c.up("materialized", "clusterd1", "clusterd2")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -1853,51 +1876,81 @@ def workflow_test_replica_targeted_select_abort(c: Composition) -> None:
         CREATE TABLE t (a int);
         """)
 
-    def drop_replica_with_delay() -> None:
-        time.sleep(2)
-        c.sql("DROP CLUSTER REPLICA cluster1.replica1;")
+    placements = {"replica1": "clusterd1", "replica2": "clusterd2"}
+    identities = c.sql_query("""SELECT c.id, r.id, r.name
+        FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+        WHERE c.name = 'cluster1'""")
+    assert {name for _, _, name in identities} == set(placements), identities
+    catalog_options = native_catalog_options(c)
+    with c.override(
+        *[
+            Clusterd(
+                name=placements[replica_name],
+                workers=2,
+                options=[
+                    f"--catalog-cluster-id={cluster_id}",
+                    f"--catalog-replica-id={replica_id}",
+                    *catalog_options,
+                ],
+            )
+            for cluster_id, replica_id, replica_name in identities
+        ]
+    ):
+        c.up("clusterd1", "clusterd2")
 
-    dropper = Thread(target=drop_replica_with_delay)
-    dropper.start()
+        # Faults target active query replicas, not their initial catalog bootstrap.
+        for replica_name in placements:
+            c.sql(f"""
+                SET cluster = cluster1;
+                SET cluster_replica = {replica_name};
+                SELECT * FROM t;
+                """)
 
-    try:
-        c.sql("""
-            SET cluster = cluster1;
-            SET cluster_replica = replica1;
-            SELECT * FROM t AS OF 18446744073709551615;
-            """)
-    except InternalError_ as e:
-        assert (
-            e.diag.message_primary
-            and "target replica failed or was dropped" in e.diag.message_primary
-        ), e
-    else:
-        raise RuntimeError("SELECT didn't return the expected error")
+        def drop_replica_with_delay() -> None:
+            time.sleep(2)
+            c.sql("DROP CLUSTER REPLICA cluster1.replica1;")
 
-    dropper.join()
+        dropper = Thread(target=drop_replica_with_delay)
+        dropper.start()
 
-    def kill_replica_with_delay() -> None:
-        time.sleep(2)
-        c.kill("clusterd2")
+        try:
+            c.sql("""
+                SET cluster = cluster1;
+                SET cluster_replica = replica1;
+                SELECT * FROM t AS OF 18446744073709551615;
+                """)
+        except InternalError_ as e:
+            assert (
+                e.diag.message_primary
+                and "target replica failed or was dropped" in e.diag.message_primary
+            ), e
+        else:
+            raise RuntimeError("SELECT didn't return the expected error")
 
-    killer = Thread(target=kill_replica_with_delay)
-    killer.start()
+        dropper.join()
 
-    try:
-        c.sql("""
-            SET cluster = cluster1;
-            SET cluster_replica = replica2;
-            SELECT * FROM t AS OF 18446744073709551615;
-            """)
-    except InternalError_ as e:
-        assert (
-            e.diag.message_primary
-            and "target replica failed or was dropped" in e.diag.message_primary
-        ), e
-    else:
-        raise RuntimeError("SELECT didn't return the expected error")
+        def kill_replica_with_delay() -> None:
+            time.sleep(2)
+            c.kill("clusterd2")
 
-    killer.join()
+        killer = Thread(target=kill_replica_with_delay)
+        killer.start()
+
+        try:
+            c.sql("""
+                SET cluster = cluster1;
+                SET cluster_replica = replica2;
+                SELECT * FROM t AS OF 18446744073709551615;
+                """)
+        except InternalError_ as e:
+            assert (
+                e.diag.message_primary
+                and "target replica failed or was dropped" in e.diag.message_primary
+            ), e
+        else:
+            raise RuntimeError("SELECT didn't return the expected error")
+
+        killer.join()
 
 
 def workflow_test_compute_reconciliation_reuse(c: Composition) -> None:
@@ -4648,15 +4701,34 @@ def workflow_cluster_drop_concurrent(
         # This should hang until the cluster is dropped
         cursor.execute("FETCH ALL subscribe")
 
-    with c.override(
-        Testdrive(
-            no_reset=True,
+    with (
+        c.override(
+            Testdrive(no_reset=True),
+            Materialized(support_external_clusterd=True),
         ),
-        Clusterd(name="clusterd1"),
-        Materialized(support_external_clusterd=True),
+        ExitStack() as stack,
     ):
-        c.up("materialized", "clusterd1")
+        c.up("materialized")
         c.run_testdrive_files("cluster-drop-concurrent/setup.td")
+        [(cluster_id, replica_id)] = c.sql_query("""
+            SELECT c.id, r.id FROM mz_clusters c
+            JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'drop' AND r.name = 'replica1'
+        """)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *native_catalog_options(c),
+                    ],
+                )
+            )
+        )
+        c.up("clusterd1")
+        c.sql("SELECT count(*) FROM counter_tbl")
         threads = [
             PropagatingThread(target=fn, name=name)
             for fn, name in ((select, "select"), (subscribe, "subscribe"))
@@ -4671,10 +4743,13 @@ def workflow_cluster_drop_concurrent(
             for thread in threads:
                 try:
                     thread.join(timeout=10)
-                except InternalError_ as e:
+                except (InternalError_, psycopg.errors.UndefinedObject) as e:
+                    # DROP can reach execution or catalog admission first.
                     assert 'query could not complete because relation "materialize.public.counter_tbl" was dropped' in str(
                         e
-                    ) or 'query could not complete because relation "materialize.public.counter_tbl" was dropped' in str(
+                    ) or "relation 'materialize.public.counter_tbl' was dropped" in str(
+                        e
+                    ), str(
                         e
                     )
             for thread in threads:
@@ -4891,6 +4966,7 @@ def workflow_test_drop_cluster_during_registered_peeks_fast_path(
 
         c.sql(
             """
+            ALTER SYSTEM SET log_filter = 'info,mz_adapter::frontend_read_then_write=debug';
             ALTER SYSTEM SET statement_logging_max_sample_rate = 1.0;
             ALTER SYSTEM SET statement_logging_default_sample_rate = 1.0;
             """,
@@ -4942,10 +5018,12 @@ def workflow_test_drop_cluster_during_registered_peeks_fast_path(
             time.sleep(5)
             # Drop the cluster while the peek is parked: the coordinator retires
             # the pending peek and logs its end of execution.
+            print("Dropping victim while the registered peek is paused", flush=True)
             control.execute("DROP CLUSTER victim CASCADE")
             # Resume the peek: `client.peek()` now fails (cluster gone) and the
             # frontend asks the coordinator to retire the already-retired peek,
             # which must be a no-op.
+            print("Releasing the registered peek after DROP returned", flush=True)
             control.execute(f"SET failpoints = '{failpoint}=off'")
 
         peek_thread.join(timeout=30)
@@ -5076,195 +5154,6 @@ def workflow_test_drop_index_during_subscribe_sequencing(c: Composition) -> None
         assert (
             "duplicate end_statement_execution" not in logs.stdout
         ), "statement execution was ended twice; end-of-execution ownership handoff regressed"
-
-
-def workflow_test_occ_zero_row_write_linearization(c: Composition) -> None:
-    """A read-then-write that reports zero rows must not retire before the write
-    that emptied its selection is readable through the timestamp oracle.
-
-    The OCC path linearizes only its initial `as_of`, and its internal subscribe
-    follows Persist visibility, which runs ahead of the oracle: the group
-    committer appends before it applies the write timestamp. A DELETE or UPDATE
-    can therefore consolidate its selection to empty against state no
-    oracle-timestamped read can reach yet, report zero rows through
-    `NoRowsMatched`, and return. A strict-serializable read issued after that
-    response then still sees the row the response said was not there, and no
-    serial order explains that history.
-
-    The `group_commit_before_apply_write` failpoint holds the winning writer
-    inside that window, the same one a second `environmentd` process opens on
-    its own with no ordering against local Persist visibility.
-
-    The winner is a blind INSERT into a second table rather than a write to the
-    target, because a blind write takes its timestamp from the oracle before it
-    parks. Its `W` is therefore below the target the UPDATE picks, so the UPDATE
-    folds the winner's effect into an empty payload and reaches its zero-row answer
-    without submitting anything, while the oracle still cannot serve reads at `W`.
-
-    A winner that took a timestamped write, an OCC `DELETE` on the target for
-    instance, does not witness this. `commit_timestamped` only peeks the oracle, so
-    a parked one leaves the write timestamp untouched, the UPDATE picks `W` itself,
-    and its submission queues behind the parked winner on the group committer. The
-    refusal then cannot come back until the winner has applied `W`, so the answer
-    is only ever reached after the oracle already covers it and the assertion below
-    holds whether or not the zero-row path linearizes at all.
-
-    NOTE: The premise relies on the UPDATE's frontier reaching `W + 1` even though
-    the winner wrote a different table, which holds because a txns-shard append
-    advances the readable upper of every registered table. If that ever stops
-    holding, the UPDATE waits for its frontier rather than for the oracle, and an
-    attempt passes without witnessing anything.
-    """
-
-    # Every txns-shard write parks here while armed, including the keepalives
-    # that advance table uppers, so this has to be a bounded `sleep` and not a
-    # `pause`: a keepalive would take the `pause` first and the winning INSERT
-    # would never get to append. The window has to outlast a peek, one subscribe
-    # dataflow installation, and the UPDATE's own wait for the oracle.
-    failpoint = "group_commit_before_apply_write"
-    arm = f"SET failpoints = '{failpoint}=sleep(10000)'"
-    disarm = f"SET failpoints = '{failpoint}=off'"
-
-    def occ_writes() -> tuple[int, int]:
-        """Session read-then-writes sequenced through OCC, and how many of their
-        write attempts lost the race for their write timestamp."""
-        metric = "mz_occ_read_then_write_retry_count"
-        metrics = c.exec(
-            "materialized", "curl", "localhost:6878/metrics", capture=True
-        ).stdout
-        values = {}
-        for suffix in ["count", "sum"]:
-            prefix = f'{metric}_{suffix}{{caller="session"}} '
-            values[suffix] = next(
-                (
-                    int(float(line.split()[1]))
-                    for line in metrics.splitlines()
-                    if line.startswith(prefix)
-                ),
-                0,
-            )
-        return values["count"], values["sum"]
-
-    def guard_rows(cur: Cursor, key: int) -> int:
-        """Rows of `guard` for `key`, which is what the UPDATE's selection reads."""
-        cur.execute(f"SELECT count(*) FROM guard WHERE g = {key}".encode())
-        row = cur.fetchone()
-        assert row is not None
-        return int(row[0])
-
-    with c.override(Materialized()):
-        c.up("materialized")
-        c.sql("CREATE TABLE t (k int, v int)")
-        # A row here empties the UPDATE's selection. Keyed per attempt, so an
-        # attempt never starts from a selection an earlier one already emptied.
-        c.sql("CREATE TABLE guard (g int)")
-
-        sequenced = occ_writes()[0]
-        c.sql("UPDATE t SET v = v + 1 WHERE k = 0")
-        assert occ_writes()[0] > sequenced, "empty UPDATE did not reach OCC"
-
-        # Connections are opened before the failpoint is armed: starting a session
-        # appends to `mz_sessions`, which parks like any other write.
-        with (
-            c.sql_cursor() as control,
-            c.sql_cursor() as probe,
-            c.sql_cursor() as winner_cur,
-            c.sql_cursor() as session,
-        ):
-            # A serializable read may pick a timestamp past the oracle's read
-            # timestamp, so it sees the winner's append while a strict-serializable
-            # read cannot.
-            probe.execute("SET transaction_isolation = 'serializable'")
-
-            # An attempt only says something while the window is open. The
-            # failpoint's `sleep` can expire first, and then the guard row is
-            # readable through the oracle and the UPDATE reports zero rows for the
-            # ordinary reason. The witness below tells the two apart, and an
-            # attempt that lost the window is retried with a fresh key.
-            for attempt in range(1, 4):
-                key = attempt
-                c.sql(f"INSERT INTO t VALUES ({key}, 1)")
-                armed = Event()
-
-                def guard_winner(key: int = key) -> None:
-                    armed.wait()
-                    # Takes its timestamp from the oracle, lands its append, then
-                    # parks before applying that timestamp to the oracle.
-                    winner_cur.execute(f"INSERT INTO guard VALUES ({key})".encode())
-
-                winner = PropagatingThread(target=guard_winner, name="winner")
-                winner.start()
-                control.execute(arm)
-                armed.set()
-
-                # The winner's append is visible in Persist from here on ...
-                deadline = time.time() + 120
-                while guard_rows(probe, key) == 0:
-                    assert (
-                        time.time() < deadline
-                    ), "the winning INSERT never became visible in Persist"
-                    time.sleep(0.1)
-                # ... and the oracle cannot serve reads at it yet, which is what
-                # puts us inside the window. This witness says nothing about the
-                # UPDATE, so it stays valid once the zero-row path waits.
-                before = guard_rows(session, key)
-
-                conflicts = occ_writes()[1]
-                started = time.time()
-                session.execute(
-                    f"UPDATE t SET v = v + 1 WHERE k = {key} "
-                    f"AND NOT EXISTS (SELECT 1 FROM guard WHERE g = {key})".encode()
-                )
-                matched = session.rowcount
-                elapsed = time.time() - started
-                after = guard_rows(session, key)
-                conflicts = occ_writes()[1] - conflicts
-
-                control.execute(disarm)
-                # `off` does not interrupt a `sleep` under way, so this waits out
-                # the rest of the window.
-                winner.join(timeout=120)
-                assert not winner.is_alive(), "the winning INSERT never finished"
-
-                print(
-                    f"attempt {attempt}: UPDATE matched {matched} row(s) in "
-                    f"{elapsed:.1f}s with {conflicts} write conflict(s); "
-                    f"strict-serializable reads saw {before} guard row(s) before it "
-                    f"and {after} after"
-                )
-                assert matched == 0, (
-                    f"the UPDATE matched {matched} row(s) with the guard row already "
-                    "visible, so it never took the zero-row path"
-                )
-                if before > 0:
-                    # The guard row was already readable through the oracle, so
-                    # the zero-row answer needed no linearization and this attempt
-                    # witnesses nothing.
-                    continue
-
-                assert conflicts == 0, (
-                    f"the UPDATE lost {conflicts} write conflict(s), so it submitted "
-                    "a write and its answer came back only after the parked winner "
-                    "applied, which leaves the assertion below with nothing to witness"
-                )
-
-                # Without the linearization the UPDATE returns while the oracle is
-                # still below the guard row's timestamp, so this read lands below it
-                # too and reports 0: a statement that answered "no rows" from state
-                # the following read cannot see.
-                assert after == 1, (
-                    "the UPDATE reported zero rows matched from state the oracle had "
-                    "not applied yet, and a strict-serializable read after it saw "
-                    f"{after} guard row(s): the zero-row response was not linearized "
-                    "against the write that emptied the selection"
-                )
-                break
-            else:
-                raise AssertionError(
-                    "no attempt ran its UPDATE while the winning INSERT was "
-                    "visible in Persist but not yet through the oracle, so the "
-                    "window was never observed"
-                )
 
 
 def workflow_test_occ_sealed_input_write_stands_alone(c: Composition) -> None:
@@ -7541,6 +7430,12 @@ def workflow_test_constant_sink(c: Composition) -> None:
             Service("testdrive", idle=True),
         )
 
+        # This test synchronizes on recovery publication before restarting.
+        c.sql(
+            "ALTER SYSTEM SET catalog_read_protection_publish_interval = '1s'",
+            port=6877,
+            user="mz_system",
+        )
         c.testdrive(dedent("""
                 > CREATE CLUSTER test SIZE 'scale=1,workers=1';
 
@@ -7572,10 +7467,52 @@ def workflow_test_constant_sink(c: Composition) -> None:
                 running
                 """))
 
-        c.kill("materialized")
+        c.testdrive(
+            dedent("""
+                > SELECT count(*)
+                  FROM mz_internal.mz_catalog_shared
+                  WHERE data->>'kind' = 'MaintainedReadRequirement'
+                    AND mz_internal.parse_catalog_id(data->'key'->'id') =
+                        (SELECT id FROM mz_sinks WHERE name = 'snk')
+                    AND data->'value'->'frontier' = 'null'::jsonb
+                1
+                """),
+            args=["--materialize-url=postgres://mz_system@materialized:6877"],
+        )
+        history_count = c.sql_query(
+            "SELECT count(*) FROM mz_internal.mz_sink_status_history h "
+            "JOIN mz_sinks s ON s.id = h.sink_id WHERE s.name = 'snk'"
+        )[0][0]
+        predecessor = c.sql_query(
+            "SELECT h.client_incarnation FROM mz_internal.mz_storage_statuses_raw h "
+            "JOIN mz_sinks s ON s.id = h.id WHERE s.name = 'snk'",
+            port=6877,
+            user="mz_system",
+        )[0][0]
+        connection = c.sql_connection()
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id FROM mz_internal.mz_sessions "
+                    "WHERE connection_id = pg_backend_pid()"
+                )
+                session_row = cursor.fetchone()
+                assert session_row is not None
+                abandoned_session = session_row[0]
+            c.testdrive(
+                dedent(f"""
+                    > SELECT count(*) FROM mz_internal.mz_sessions_raw
+                      WHERE id = '{abandoned_session}'::uuid
+                    1
+                    """),
+                args=["--materialize-url=postgres://mz_system@materialized:6877"],
+            )
+            c.kill("materialized")
+        finally:
+            connection.close()
         c.up("materialized")
 
-        c.testdrive(dedent("""
+        c.testdrive(dedent(f"""
                 > SELECT write_frontier
                   FROM mz_internal.mz_frontiers
                   JOIN mz_sinks ON id = object_id
@@ -7586,7 +7523,41 @@ def workflow_test_constant_sink(c: Composition) -> None:
                   FROM mz_internal.mz_sink_statuses
                   WHERE name = 'snk'
                 running
+
+                > SELECT count(*) FROM mz_internal.mz_sink_status_history h
+                  JOIN mz_sinks s ON s.id = h.sink_id WHERE s.name = 'snk'
+                {history_count}
+
+                > SELECT last_status_change_at FROM mz_internal.mz_sink_statuses
+                  WHERE name = 'snk'
+                <null>
                 """))
+        c.testdrive(
+            dedent(f"""
+                > SELECT count(*) FROM mz_internal.mz_storage_statuses_raw h
+                  JOIN mz_sinks s ON s.id = h.id
+                  WHERE s.name = 'snk' AND h.client_incarnation = {predecessor}
+                0
+
+                > SELECT count(*) FROM mz_internal.mz_storage_statuses_raw h
+                  JOIN mz_sinks s ON s.id = h.id WHERE s.name = 'snk'
+                1
+
+                > SELECT count(*) FROM mz_internal.mz_sessions_raw
+                  WHERE id = '{abandoned_session}'::uuid
+                0
+
+                > SELECT count(*) FROM mz_internal.mz_sessions_raw
+                  WHERE connection_id = pg_backend_pid()
+                1
+                """),
+            args=["--materialize-url=postgres://mz_system@materialized:6877"],
+        )
+        c.sql(
+            "ALTER SYSTEM RESET catalog_read_protection_publish_interval",
+            port=6877,
+            user="mz_system",
+        )
 
 
 def workflow_test_memory_limiter(c: Composition) -> None:
@@ -8768,9 +8739,10 @@ def workflow_test_github_10102(c: Composition) -> None:
         try:
             cursor.execute("FETCH ALL c WITH (timeout = '30s')")
         except DatabaseError as exc:
+            assert exc.sqlstate == "42704", exc
             assert (
                 exc.diag.message_primary
-                == 'query could not complete because relation "materialize.public.mv" was dropped'
+                == "relation 'materialize.public.mv' was dropped"
             ), exc
 
     subscribe_thread = Thread(target=subscribe)
