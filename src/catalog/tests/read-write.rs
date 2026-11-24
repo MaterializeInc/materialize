@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use insta::assert_debug_snapshot;
-use itertools::Itertools;
 use mz_audit_log::{EventDetails, EventType, EventV1, IdNameV1, VersionedEvent};
 use mz_catalog::durable::objects::serialization::RustType;
 use mz_catalog::durable::objects::serialization::proto;
@@ -33,6 +32,9 @@ use mz_sql::catalog::{RoleAttributesRaw, RoleMembership, RoleVars};
 use mz_sql::names::{CommentObjectId, DatabaseId, ResolvedDatabaseSpecifier, SchemaId};
 use mz_storage_client::controller::StorageTxn;
 use uuid::Uuid;
+
+#[path = "read-write/oracle.rs"]
+mod oracle;
 
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
@@ -88,10 +90,17 @@ async fn test_advance_upper_fencing(state_builder: TestCatalogStateBuilder) {
 async fn test_persist_allocate_id() {
     let persist_client = PersistClient::new_for_tests().await;
     let state_builder = TestCatalogStateBuilder::new(persist_client);
-    test_allocate_id(state_builder).await;
+    test_allocate_id(state_builder, false).await;
 }
 
-async fn test_allocate_id(state_builder: TestCatalogStateBuilder) {
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn test_persist_try_allocate_ids() {
+    let state_builder = TestCatalogStateBuilder::new(PersistClient::new_for_tests().await);
+    test_allocate_id(state_builder, true).await;
+}
+
+async fn test_allocate_id(state_builder: TestCatalogStateBuilder, single_attempt: bool) {
     let state_builder = state_builder.with_default_deploy_generation();
 
     let id_type = USER_ITEM_ALLOC_KEY;
@@ -105,7 +114,18 @@ async fn test_allocate_id(state_builder: TestCatalogStateBuilder) {
     let start_id = state.get_next_id(id_type).await.unwrap();
     let commit_ts = state.current_upper().await;
     // Allocation does not require the initial update queue to be drained.
-    let ids = state.allocate_id(id_type, 3, commit_ts).await.unwrap();
+    let ids = if single_attempt {
+        assert!(
+            state
+                .try_allocate_ids(id_type, 0, commit_ts)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        state.try_allocate_ids(id_type, 3, commit_ts).await.unwrap()
+    } else {
+        state.allocate_id(id_type, 3, commit_ts).await.unwrap()
+    };
     assert_eq!(ids, (start_id..(start_id + 3)).collect::<Vec<_>>());
 
     let snapshot_id_allocs: Vec<_> = state
@@ -114,15 +134,78 @@ async fn test_allocate_id(state_builder: TestCatalogStateBuilder) {
         .unwrap()
         .id_allocator
         .into_iter()
-        .map(RustType::from_proto)
-        .map_ok(|(k, v)| IdAlloc::from_key_value(k, v))
-        .collect::<Result<_, _>>()
-        .unwrap();
+        .map(|(k, v)| IdAlloc::from_key_value(k, v))
+        .collect();
     assert!(snapshot_id_allocs.contains(&IdAlloc {
         name: id_type.to_string(),
         next_id: start_id + 3,
     }));
     Box::new(state).expire().await;
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn test_persist_same_generation_rejects_stale_transaction() {
+    let builder = TestCatalogStateBuilder::new(PersistClient::new_for_tests().await)
+        .with_default_deploy_generation();
+    let mut first = builder
+        .clone()
+        .unwrap_build()
+        .await
+        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    first.sync_to_current_updates().await.unwrap();
+    let mut txn = first.transaction().await.unwrap();
+    txn.set_config("catalog_read_protection_enabled".into(), Some(2))
+        .unwrap();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+    let mut second = builder.unwrap_build().await.join().await.unwrap();
+    first.sync_to_current_updates().await.unwrap();
+    second.sync_to_current_updates().await.unwrap();
+
+    let initial_id = first.get_next_id(USER_ITEM_ALLOC_KEY).await.unwrap();
+    let mut first_txn = first.transaction().await.unwrap();
+    let mut stale_txn = second.transaction().await.unwrap();
+    for txn in [&mut first_txn, &mut stale_txn] {
+        assert_eq!(
+            txn.get_and_increment_id_by(USER_ITEM_ALLOC_KEY.into(), 1)
+                .unwrap(),
+            vec![initial_id]
+        );
+        let _ = txn.get_and_commit_op_updates();
+    }
+    let ts = first_txn.upper();
+    first_txn.commit(ts).await.unwrap();
+    let CatalogError::Durable(DurableCatalogError::CatalogOutOfSync { upper, .. }) =
+        stale_txn.commit(ts).await.unwrap_err()
+    else {
+        panic!("stale transaction must report a catalog conflict");
+    };
+    assert_eq!(upper, second.synced_upper());
+    // The reported prefix is sufficient to refresh the projection before retrying.
+    // Allocator changes are durable content without projection updates.
+    second.sync_updates(upper).await.unwrap();
+    drop(second.transaction().await.unwrap());
+    assert_eq!(
+        second.get_next_id(USER_ITEM_ALLOC_KEY).await.unwrap(),
+        initial_id + 1
+    );
+    // Rebuilding is allowed, but replaying the rejected batch would duplicate the ID.
+    assert_eq!(
+        second
+            .allocate_id(USER_ITEM_ALLOC_KEY, 1, ts)
+            .await
+            .unwrap(),
+        vec![initial_id + 1]
+    );
+    assert_eq!(
+        first.get_next_id(USER_ITEM_ALLOC_KEY).await.unwrap(),
+        initial_id + 2
+    );
+    first.expire().await;
+    second.expire().await;
 }
 
 #[mz_ore::test(tokio::test)]
@@ -137,23 +220,26 @@ async fn test_persist_transaction_rejects_pending_catalog_content() {
         .await
         .unwrap();
 
-    let mut update_counts = Vec::new();
+    let mut conflicts = Vec::new();
     for _ in 0..2 {
         let err = state.transaction().await.unwrap_err();
         match err {
             CatalogError::Durable(DurableCatalogError::CatalogOutOfSync {
-                update_count, ..
+                update_count,
+                upper,
             }) => {
                 assert!(update_count > 0);
-                update_counts.push(update_count);
+                assert_eq!(upper, state.synced_upper());
+                conflicts.push((update_count, upper));
             }
             err => panic!("unexpected error: {err:?}"),
         }
     }
-    assert_eq!(update_counts[0], update_counts[1]);
+    assert_eq!(conflicts[0], conflicts[1]);
 
-    let updates = state.sync_to_current_updates().await.unwrap();
-    assert_eq!(updates.len(), update_counts[0]);
+    let (update_count, upper) = conflicts[0];
+    let updates = state.sync_updates(upper).await.unwrap();
+    assert_eq!(updates.len(), update_count);
 
     let txn = state.transaction().await.unwrap();
     drop(txn);
@@ -355,6 +441,37 @@ async fn test_persist_conflicts_with_empty_progress_rebase() {
     let next_id = state.get_next_id(id_type).await.unwrap();
     assert_eq!(next_id, start_id + 1);
 
+    let mut txn = state.transaction().await.unwrap();
+    let ts = txn.upper();
+    assert_eq!(
+        txn.get_and_increment_id_by(id_type.to_owned(), 1).unwrap(),
+        vec![next_id]
+    );
+    let _ = txn.get_and_commit_op_updates();
+    raw_write
+        .compare_and_append(
+            Vec::<((SourceData, ()), mz_repr::Timestamp, i64)>::new(),
+            Antichain::from_elem(ts),
+            Antichain::from_elem(ts.step_forward()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        txn.commit_with_upper_once(ts).await,
+        Err(CatalogError::Durable(
+            DurableCatalogError::CatalogOutOfSync {
+                update_count: 0,
+                ..
+            }
+        ))
+    ));
+    assert_eq!(state.get_next_id(id_type).await.unwrap(), next_id);
+    assert_eq!(
+        state.try_allocate_ids(id_type, 1, ts).await.unwrap(),
+        vec![next_id]
+    );
+
     Box::new(state).expire().await;
 }
 
@@ -456,6 +573,7 @@ async fn test_items(state_builder: TestCatalogStateBuilder) {
             privileges: vec![],
             extra_versions: BTreeMap::new(),
             ephemeral_owner_session: None,
+            ephemeral_owner_incarnation: None,
         },
         Item {
             id: CatalogItemId::User(200),
@@ -468,6 +586,7 @@ async fn test_items(state_builder: TestCatalogStateBuilder) {
             privileges: vec![],
             extra_versions: BTreeMap::new(),
             ephemeral_owner_session: None,
+            ephemeral_owner_incarnation: None,
         },
     ];
 
@@ -495,6 +614,7 @@ async fn test_items(state_builder: TestCatalogStateBuilder) {
             item.privileges.clone(),
             item.extra_versions.clone(),
             item.ephemeral_owner_session,
+            item.ephemeral_owner_incarnation,
         )
         .unwrap();
     }
@@ -509,10 +629,8 @@ async fn test_items(state_builder: TestCatalogStateBuilder) {
         .unwrap()
         .items
         .into_iter()
-        .map(RustType::from_proto)
-        .map_ok(|(k, v)| Item::from_key_value(k, v))
-        .collect::<Result<_, _>>()
-        .unwrap();
+        .map(|(k, v)| Item::from_key_value(k, v))
+        .collect();
     for item in &items {
         assert!(snapshot_items.contains(item));
     }
@@ -557,6 +675,11 @@ async fn test_ephemeral_items(state_builder: TestCatalogStateBuilder) {
 
     let mut txn = state.transaction().await.unwrap();
 
+    let incarnation = txn
+        .create_client_incarnation(mz_catalog::durable::ClientRealization::Adapter(
+            mz_catalog::durable::DEFAULT_ADAPTER_ID,
+        ))
+        .expect("register temporary items' adapter");
     let insert = |txn: &mut mz_catalog::durable::Transaction,
                   id: u64,
                   schema_id: SchemaId,
@@ -573,6 +696,7 @@ async fn test_ephemeral_items(state_builder: TestCatalogStateBuilder) {
             vec![],
             BTreeMap::new(),
             owner_session,
+            owner_session.map(|_| incarnation),
         )
     };
 
@@ -593,6 +717,7 @@ async fn test_ephemeral_items(state_builder: TestCatalogStateBuilder) {
         vec![],
         BTreeMap::from([(RelationVersion::root().bump(), GlobalId::User(501))]),
         Some(session_a),
+        Some(incarnation),
     )
     .unwrap();
 
@@ -648,10 +773,8 @@ async fn test_ephemeral_items(state_builder: TestCatalogStateBuilder) {
         .unwrap()
         .items
         .into_iter()
-        .map(RustType::from_proto)
-        .map_ok(|(k, v)| Item::from_key_value(k, v))
-        .collect::<Result<_, _>>()
-        .unwrap();
+        .map(|(k, v)| Item::from_key_value(k, v))
+        .collect();
 
     // Nothing ephemeral survives, and the normal item is untouched.
     assert!(
@@ -678,10 +801,8 @@ async fn test_ephemeral_items(state_builder: TestCatalogStateBuilder) {
         .unwrap()
         .comments
         .into_iter()
-        .map(RustType::from_proto)
-        .map_ok(|(k, v)| Comment::from_key_value(k, v))
-        .collect::<Result<_, _>>()
-        .unwrap();
+        .map(|(k, v)| Comment::from_key_value(k, v))
+        .collect();
     assert_eq!(
         snapshot_comments
             .iter()
@@ -817,7 +938,7 @@ async fn test_non_writer_commits(state_builder: TestCatalogStateBuilder) {
         let (role_id, _) = txn
             .insert_user_role(
                 role_name.to_string(),
-                RoleAttributesRaw::new(),
+                RoleAttributesRaw::new().into(),
                 RoleMembership::new(),
                 RoleVars::default(),
                 &HashSet::new(),
@@ -830,10 +951,14 @@ async fn test_non_writer_commits(state_builder: TestCatalogStateBuilder) {
 
         let roles = writer_state.snapshot().await.unwrap().roles;
         let role = roles
-            .get(&proto::RoleKey {
-                id: role_id.into_proto(),
-            })
+            .get(
+                &mz_catalog::durable::objects::RoleKey::from_proto(proto::RoleKey {
+                    id: role_id.into_proto(),
+                })
+                .unwrap(),
+            )
             .unwrap();
+        let role: proto::RoleValue = role.into_proto();
         assert_eq!(role_name, &role.name);
 
         role_id
@@ -859,17 +984,24 @@ async fn test_non_writer_commits(state_builder: TestCatalogStateBuilder) {
         // Savepoint catalogs do not yet know how to update themselves in response to concurrent
         // writes from writer catalogs, so it should not see the new role.
         let roles = snapshot.roles;
-        let role = roles.get(&proto::RoleKey {
-            id: role_id.into_proto(),
-        });
+        let role = roles.get(
+            &mz_catalog::durable::objects::RoleKey::from_proto(proto::RoleKey {
+                id: role_id.into_proto(),
+            })
+            .unwrap(),
+        );
         assert_eq!(None, role);
 
         let dbs = snapshot.databases;
         let db = dbs
-            .get(&proto::DatabaseKey {
-                id: proto::DatabaseId::User(db_id),
-            })
+            .get(
+                &mz_catalog::durable::objects::DatabaseKey::from_proto(proto::DatabaseKey {
+                    id: proto::DatabaseId::User(db_id),
+                })
+                .unwrap(),
+            )
             .unwrap();
+        let db: proto::DatabaseValue = db.into_proto();
         assert_eq!(db_name, &db.name);
     }
 
@@ -881,6 +1013,189 @@ async fn test_non_writer_commits(state_builder: TestCatalogStateBuilder) {
         let commit_ts = txn.upper();
         txn.commit(commit_ts).await.unwrap();
     }
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn test_persist_exact_prefix() {
+    let persist = PersistClient::new_for_tests().await;
+    let organization_id = Uuid::new_v4();
+    let builder = TestCatalogStateBuilder::new(persist.clone())
+        .with_organization_id(organization_id)
+        .with_default_deploy_generation();
+    let mut writer = builder
+        .clone()
+        .unwrap_build()
+        .await
+        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    let _ = writer.sync_to_current_updates().await.unwrap();
+    let shard = writer.shard_id();
+    async fn resources(persist: &PersistClient, shard: ShardId) -> (usize, usize) {
+        let state = serde_json::to_value(
+            persist
+                .inspect_shard::<mz_repr::Timestamp>(&shard)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        (
+            state["leased_readers"].as_object().unwrap().len(),
+            state["writers"].as_object().unwrap().len(),
+        )
+    }
+    let initial_resources = resources(&persist, shard).await;
+    let reader = |persist: PersistClient| async move {
+        mz_catalog::durable::CatalogSnapshotReader::open(
+            persist,
+            organization_id,
+            semver::Version::new(0, 0, 0),
+            &test_bootstrap_args(),
+        )
+        .await
+        .unwrap()
+    };
+    let exact = reader(persist.clone()).await;
+    let before_fence = reader(persist.clone()).await;
+    let at_fence = reader(persist.clone()).await;
+    let live = reader(persist.clone()).await;
+    let backwards = reader(persist.clone()).await;
+    let opened_upper = writer.current_upper().await;
+    assert!(
+        backwards
+            .into_snapshot_at(opened_upper.saturating_sub(1))
+            .await
+            .is_err()
+    );
+
+    let input = GlobalId::User(1000);
+    let output = GlobalId::User(1001);
+    let mut txn = writer.transaction().await.unwrap();
+    txn.insert_collection_metadata(
+        [input, output]
+            .into_iter()
+            .map(|id| (id, ShardId::new()))
+            .collect(),
+    )
+    .unwrap();
+    txn.set_collection_compaction_bound(input, Some(10.into()))
+        .unwrap();
+    txn.set_maintained_read_requirement(output, BTreeSet::from([input]), Some(10.into()))
+        .unwrap();
+    let incarnation = txn
+        .create_client_incarnation(mz_catalog::durable::ClientRealization::Adapter(
+            mz_catalog::durable::DEFAULT_ADAPTER_ID,
+        ))
+        .expect("register temporary view's adapter");
+    txn.insert_item(
+        CatalogItemId::User(2000),
+        22_000,
+        GlobalId::User(2000),
+        SchemaId::User(0),
+        "temporary_view",
+        "CREATE VIEW temporary_view AS SELECT 1".into(),
+        RoleId::User(1),
+        vec![],
+        BTreeMap::new(),
+        Some(Uuid::new_v4()),
+        Some(incarnation),
+    )
+    .unwrap();
+    let expected = txn.current_snapshot();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+
+    let expected_upper = writer.current_upper().await;
+    let replayed = reader(persist.clone()).await;
+    assert_eq!(
+        replayed
+            .into_snapshot_at(expected_upper)
+            .await
+            .unwrap()
+            .snapshot,
+        expected
+    );
+    let mut txn = writer.transaction().await.unwrap();
+    txn.set_collection_compaction_bound(input, Some(20.into()))
+        .unwrap();
+    txn.set_maintained_read_requirement(output, BTreeSet::from([input]), None)
+        .unwrap();
+    txn.remove_ephemeral_items();
+    txn.get_and_increment_id(USER_ITEM_ALLOC_KEY.into())
+        .unwrap();
+    let changed = txn.current_snapshot();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+    let later_upper = writer.current_upper().await;
+    assert!(later_upper > expected_upper);
+
+    // Keep publishing while extraction consumes the earlier exclusive prefix.
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (published, publishing) = tokio::sync::oneshot::channel();
+    let publisher = mz_ore::task::spawn(|| "catalog-prefix-publisher", async move {
+        let mut published = Some(published);
+        while matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            let upper = writer.current_upper().await.step_forward();
+            writer.advance_upper(upper).await.unwrap();
+            if let Some(published) = published.take() {
+                let _ = published.send(());
+            }
+            tokio::task::yield_now().await;
+        }
+        writer
+    });
+    publishing.await.unwrap();
+    let owned = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        exact.into_snapshot_at(expected_upper),
+    )
+    .await;
+    let _ = stop.send(());
+    let writer = publisher.await;
+    let owned = owned
+        .expect("extraction must not wait for publication to stop")
+        .unwrap();
+    assert_eq!(owned.upper, expected_upper);
+    assert_eq!(owned.snapshot, expected);
+    assert!(!owned.updates.is_empty());
+    assert!(
+        owned
+            .updates
+            .iter()
+            .all(|update| update.ts < expected_upper)
+    );
+    assert_eq!(
+        live.into_snapshot_at(later_upper).await.unwrap().snapshot,
+        changed
+    );
+    let mut next_writer = builder
+        .clone()
+        .unwrap_build()
+        .await
+        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    let fenced_upper = next_writer.current_upper().await;
+    assert!(matches!(
+        at_fence.into_snapshot_at(fenced_upper).await,
+        Err(CatalogError::Durable(DurableCatalogError::Fence(_)))
+    ));
+    let before_fence = before_fence.into_snapshot_at(expected_upper).await.unwrap();
+    assert_eq!(before_fence.snapshot, expected);
+    assert_eq!(before_fence.updates, owned.updates);
+    next_writer.expire().await;
+    assert_eq!(resources(&persist, shard).await, initial_resources);
+    writer.expire().await;
+
+    let unused = reader(persist.clone()).await;
+    unused.expire().await;
+    assert_eq!(resources(&persist, shard).await, (0, 0));
 }
 
 /// Verifies that computing next IDs from max existing catalog items gives
@@ -940,6 +1255,7 @@ async fn test_persist_ddl_detection_with_batch_allocated_ids() {
             vec![],
             BTreeMap::new(),
             None,
+            None,
         )
         .unwrap();
     }
@@ -979,109 +1295,13 @@ async fn test_persist_ddl_detection_with_batch_allocated_ids() {
     Box::new(state).expire().await;
 }
 
-/// Regression test for incident-970: quadratic consolidation during catalog sync.
-///
-/// When a reader syncs through K timestamps, apply_updates() was calling
-/// consolidate() on the entire snapshot for each timestamp, resulting in
-/// O(K * N log N) work instead of O(N log N). This test verifies that syncing
-/// through many timestamps only consolidates the snapshot a constant number of
-/// times, not once per timestamp.
+/// A captured snapshot remains immutable while its reader follows peer updates.
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)]
-async fn test_persist_sync_consolidation_not_quadratic() {
+async fn test_persist_snapshot_isolation_during_peer_updates() {
     let persist_client = PersistClient::new_for_tests().await;
-    let metrics = Arc::new(Metrics::new(&MetricsRegistry::new()));
     let state_builder =
         TestCatalogStateBuilder::new(persist_client).with_default_deploy_generation();
-    // Share metrics between writer and reader so we can observe consolidation counts.
-    let state_builder = state_builder.with_metrics(Arc::clone(&metrics));
-
-    // Open a writer catalog.
-    let mut writer = state_builder
-        .clone()
-        .unwrap_build()
-        .await
-        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
-        .await
-        .unwrap();
-    let _ = writer.sync_to_current_updates().await.unwrap();
-
-    // Open a read-only catalog, caught up to the current upper.
-    let mut reader = state_builder
-        .clone()
-        .unwrap_build()
-        .await
-        .open_read_only(&test_bootstrap_args())
-        .await
-        .unwrap();
-    let _ = reader.sync_to_current_updates().await.unwrap();
-
-    // Writer creates many databases, each in its own transaction at a distinct
-    // timestamp. This mirrors the incident scenario where DDL happened across
-    // many timestamps while a read-only envd was restarting.
-    let num_timestamps: u64 = 100;
-    for i in 0..num_timestamps {
-        let mut txn = writer.transaction().await.unwrap();
-        txn.insert_user_database(
-            &format!("db_{i}"),
-            RoleId::User(1),
-            Vec::new(),
-            &HashSet::new(),
-        )
-        .unwrap();
-        let _ = txn.get_and_commit_op_updates();
-        let commit_ts = txn.upper();
-        txn.commit(commit_ts).await.unwrap();
-    }
-
-    // Record the consolidation counter before the reader syncs.
-    let consolidations_before = metrics.snapshot_consolidations.get();
-
-    // Reader syncs through all timestamps. With the quadratic bug, this would
-    // call consolidate() once per timestamp (num_timestamps times). With the
-    // fix, it should consolidate only once after processing all timestamps.
-    let updates = reader.sync_to_current_updates().await.unwrap();
-    let consolidations_after = metrics.snapshot_consolidations.get();
-    let consolidations_during_sync = consolidations_after - consolidations_before;
-
-    // Verify correctness: reader received updates and can see all databases.
-    assert!(
-        !updates.is_empty(),
-        "reader should have received updates from writer"
-    );
-    let snapshot = reader.snapshot().await.unwrap();
-    for i in 0..num_timestamps {
-        let db_name = format!("db_{i}");
-        let found = snapshot.databases.values().any(|db| db.name == db_name);
-        assert!(found, "database {db_name} not found in reader snapshot");
-    }
-
-    // The key assertion: consolidation should happen O(log N) times during
-    // the sync (from the doubling strategy), NOT once per timestamp (which
-    // would be num_timestamps = 100). We allow a generous bound here.
-    assert!(
-        consolidations_during_sync < 10,
-        "sync through {num_timestamps} timestamps triggered {consolidations_during_sync} \
-         snapshot consolidations, suggesting quadratic behavior (expected < 10)"
-    );
-
-    Box::new(writer).expire().await;
-    Box::new(reader).expire().await;
-}
-
-/// Verify that the reader's snapshot stays bounded during sync catch-up, even
-/// when the writer churns the same object many times across timestamps. Without
-/// the doubling consolidation in `sync_inner`, the snapshot would grow with
-/// every retract+insert pair; with it, the snapshot stays within ~3x the live
-/// catalog size.
-#[mz_ore::test(tokio::test)]
-#[cfg_attr(miri, ignore)]
-async fn test_persist_sync_snapshot_stays_bounded_under_churn() {
-    let persist_client = PersistClient::new_for_tests().await;
-    let metrics = Arc::new(Metrics::new(&MetricsRegistry::new()));
-    let state_builder = TestCatalogStateBuilder::new(persist_client)
-        .with_default_deploy_generation()
-        .with_metrics(Arc::clone(&metrics));
 
     // Open writer, create one database to churn.
     let mut writer = state_builder
@@ -1109,7 +1329,7 @@ async fn test_persist_sync_snapshot_stays_bounded_under_churn() {
         .await
         .unwrap();
     let _ = reader.sync_to_current_updates().await.unwrap();
-    let peak_before = metrics.snapshot_max_entries.get();
+    let before = reader.snapshot().await.unwrap();
 
     // Rename the same database 200 times, each in its own transaction.
     let num_renames: u64 = 200;
@@ -1132,33 +1352,562 @@ async fn test_persist_sync_snapshot_stays_bounded_under_churn() {
     // Reader syncs through all 200 renames.
     let _ = reader.sync_to_current_updates().await.unwrap();
 
-    // Verify correctness: only one database, with the final name.
-    let snapshot = reader.snapshot().await.unwrap();
-    let churn_dbs: Vec<_> = snapshot
-        .databases
-        .values()
-        .filter(|d| d.name.starts_with("churn_db"))
-        .collect();
-    assert_eq!(churn_dbs.len(), 1, "{churn_dbs:#?}");
-    assert_eq!(churn_dbs[0].name, format!("churn_db_{}", num_renames - 1));
+    let current = reader.snapshot().await.unwrap();
+    let read_db = |snapshot: &mz_catalog::durable::Snapshot| {
+        snapshot
+            .databases
+            .iter()
+            .map(|(key, value)| Database::from_key_value(key.clone(), value.clone()))
+            .find(|database| database.id == db_id)
+            .expect("database retained")
+    };
+    assert_eq!(read_db(&before).name, "churn_db");
+    assert_eq!(read_db(&current), db);
+    assert_eq!(before.databases.len(), current.databases.len());
 
-    // The key assertion: the snapshot high-water mark should stay bounded,
-    // not grow proportionally to num_renames. The doubling consolidation
-    // keeps it within ~3x the live catalog size.
-    let peak_after = metrics.snapshot_max_entries.get();
-    let peak_delta = peak_after - peak_before;
-    // With doubling consolidation, the snapshot stays bounded. Without
-    // consolidation this would grow by ~387 for 200 renames; with it, the
-    // delta should be much smaller. We use 3x to allow headroom for
-    // variance in how persist batches deliveries.
-    let bounded = peak_before * 3;
-    assert!(
-        peak_delta < bounded,
-        "peak unconsolidated snapshot grew by {peak_delta} over {num_renames} \
-         renames (peak_before={peak_before}, peak_after={peak_after}); \
-         expected < {bounded}"
-    );
+    // Committed replay and dry-run export must carry the same name membership
+    // as their rows, including names freed by retractions.
+    for (snapshot, occupied, available) in [
+        (before, "churn_db", db.name.as_str()),
+        (current, db.name.as_str(), "churn_db"),
+    ] {
+        let mut dry_run = mz_catalog::durable::DryRunTransaction::from_snapshot(
+            snapshot,
+            0.into(),
+            true,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(
+            dry_run
+                .transaction_mut()
+                .insert_user_database(occupied, RoleId::User(1), Vec::new(), &HashSet::new(),)
+                .is_err()
+        );
+        dry_run
+            .transaction_mut()
+            .insert_user_database(available, RoleId::User(1), Vec::new(), &HashSet::new())
+            .unwrap();
+        let mut reopened = mz_catalog::durable::DryRunTransaction::from_snapshot(
+            dry_run.current_snapshot(),
+            0.into(),
+            true,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(
+            reopened
+                .transaction_mut()
+                .insert_user_database(available, RoleId::User(1), Vec::new(), &HashSet::new(),)
+                .is_err()
+        );
+    }
 
     Box::new(writer).expire().await;
     Box::new(reader).expire().await;
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn test_persist_committed_row_traffic() {
+    use mz_repr::adt::jsonb::Jsonb;
+    use mz_storage_types::sources::SourceData;
+
+    fn traffic(registry: &MetricsRegistry) -> BTreeMap<(String, String), f64> {
+        registry
+            .gather()
+            .into_iter()
+            .filter(|family| {
+                matches!(
+                    family.name(),
+                    "mz_catalog_committed_updates" | "mz_catalog_committed_update_bytes"
+                )
+            })
+            .flat_map(|family| {
+                family
+                    .get_metric()
+                    .iter()
+                    .map(|metric| {
+                        assert_eq!(metric.get_label().len(), 1);
+                        let label = &metric.get_label()[0];
+                        assert_eq!(label.name(), "kind");
+                        (
+                            (family.name().to_owned(), label.value().to_owned()),
+                            metric.get_counter().as_ref().unwrap().value(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn packed_bytes(kind: proto::StateUpdateKind, tag: &str) -> f64 {
+        let json = serde_json::to_value(kind).unwrap();
+        assert_eq!(json["kind"], tag);
+        let source = SourceData(Ok(Jsonb::from_serde_json(json).unwrap().into_row()));
+        let bytes = source.0.unwrap().byte_len();
+        assert!(bytes > 0);
+        f64::from(u32::try_from(bytes).unwrap())
+    }
+
+    let registry = MetricsRegistry::new();
+    let metrics = Arc::new(Metrics::new(&registry));
+    let zero = traffic(&registry);
+    assert_eq!(zero.len(), 6);
+    for kind in ["compaction_bound", "maintained_read_requirement", "other"] {
+        for metric in [
+            "mz_catalog_committed_updates",
+            "mz_catalog_committed_update_bytes",
+        ] {
+            assert_eq!(zero[&(metric.to_owned(), kind.to_owned())], 0.0);
+        }
+    }
+    let builder = TestCatalogStateBuilder::new(PersistClient::new_for_tests().await)
+        .with_default_deploy_generation()
+        .with_metrics(metrics);
+    let mut state = builder
+        .clone()
+        .unwrap_build()
+        .await
+        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    let _ = state.sync_to_current_updates().await.unwrap();
+    let input = GlobalId::User(1000);
+    let output = GlobalId::User(1001);
+
+    let mut previous_bytes = [0.0; 2];
+    for frontier in [10u64, 20] {
+        let before = traffic(&registry);
+        let mut txn = state.transaction().await.unwrap();
+        // A storage collection's first bound must be published with its metadata.
+        if frontier == 10 {
+            txn.insert_collection_metadata(
+                [input, output]
+                    .into_iter()
+                    .map(|id| (id, ShardId::new()))
+                    .collect(),
+            )
+            .unwrap();
+        }
+        txn.set_collection_compaction_bound(input, Some(frontier.into()))
+            .unwrap();
+        txn.set_maintained_read_requirement(output, BTreeSet::from([input]), Some(frontier.into()))
+            .unwrap();
+        let snapshot = txn.current_snapshot();
+        let metadata_bytes = if frontier == 10 {
+            snapshot
+                .storage_collection_metadata
+                .into_iter()
+                .map(|(key, value)| {
+                    packed_bytes(
+                        proto::StateUpdateKind::StorageCollectionMetadata(
+                            proto::StorageCollectionMetadata {
+                                key: key.into_proto(),
+                                value: value.into_proto(),
+                            },
+                        ),
+                        "StorageCollectionMetadata",
+                    )
+                })
+                .sum::<f64>()
+        } else {
+            0.0
+        };
+        let (key, value) = snapshot
+            .collection_compaction_bounds
+            .into_iter()
+            .next()
+            .unwrap();
+        let bound_bytes = packed_bytes(
+            proto::StateUpdateKind::CollectionCompactionBound(proto::CollectionCompactionBound {
+                key: key.into_proto(),
+                value: value.into_proto(),
+            }),
+            "CollectionCompactionBound",
+        );
+        let (key, value) = snapshot
+            .maintained_read_requirements
+            .into_iter()
+            .next()
+            .unwrap();
+        let requirement_bytes = packed_bytes(
+            proto::StateUpdateKind::MaintainedReadRequirement(proto::MaintainedReadRequirement {
+                key: key.into_proto(),
+                value: value.into_proto(),
+            }),
+            "MaintainedReadRequirement",
+        );
+        let _ = txn.get_and_commit_op_updates();
+        let ts = txn.upper();
+        txn.commit(ts).await.unwrap();
+        let after = traffic(&registry);
+        for (i, (kind, bytes)) in [
+            ("compaction_bound", bound_bytes),
+            ("maintained_read_requirement", requirement_bytes),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let updates_key = ("mz_catalog_committed_updates".to_owned(), kind.to_owned());
+            let bytes_key = (
+                "mz_catalog_committed_update_bytes".to_owned(),
+                kind.to_owned(),
+            );
+            assert_eq!(
+                after[&updates_key] - before[&updates_key],
+                if frontier == 10 { 1.0 } else { 2.0 }
+            );
+            assert_eq!(
+                after[&bytes_key] - before[&bytes_key],
+                bytes + previous_bytes[i]
+            );
+            previous_bytes[i] = bytes;
+        }
+        for (metric, expected) in [
+            (
+                "mz_catalog_committed_updates",
+                if frontier == 10 { 2.0 } else { 0.0 },
+            ),
+            ("mz_catalog_committed_update_bytes", metadata_bytes),
+        ] {
+            let key = (metric.to_owned(), "other".to_owned());
+            assert_eq!(after[&key] - before[&key], expected);
+        }
+    }
+
+    let before = traffic(&registry);
+    let mut txn = state.transaction().await.unwrap();
+    txn.insert_user_database("traffic_db", RoleId::User(1), Vec::new(), &HashSet::new())
+        .unwrap();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+    let after = traffic(&registry);
+    for (key, value) in &before {
+        if key.1 == "other" {
+            assert!(after[key] > *value);
+        } else {
+            assert_eq!(after[key], *value);
+        }
+    }
+
+    let mut txn = state.transaction().await.unwrap();
+    txn.set_collection_compaction_bound(input, Some(20.into()))
+        .unwrap();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+    assert_eq!(traffic(&registry), after);
+
+    let mut reader = builder
+        .clone()
+        .unwrap_build()
+        .await
+        .open_read_only(&test_bootstrap_args())
+        .await
+        .unwrap();
+    let _ = reader.sync_to_current_updates().await.unwrap();
+    let mut txn = reader.transaction().await.unwrap();
+    txn.set_maintained_read_requirement(output, BTreeSet::from([input]), Some(30.into()))
+        .unwrap();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    assert!(matches!(
+        txn.commit(ts).await.unwrap_err(),
+        CatalogError::Durable(DurableCatalogError::NotWritable(_))
+    ));
+    assert_eq!(traffic(&registry), after);
+
+    let mut savepoint = builder
+        .clone()
+        .unwrap_build()
+        .await
+        .open_savepoint(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    let _ = savepoint.sync_to_current_updates().await.unwrap();
+    let mut txn = savepoint.transaction().await.unwrap();
+    txn.set_maintained_read_requirement(output, BTreeSet::from([input]), Some(30.into()))
+        .unwrap();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+    assert_eq!(traffic(&registry), after);
+
+    // Fence a transaction after it is prepared, so its durable append fails.
+    let requirements_before_failure = state.snapshot().await.unwrap().maintained_read_requirements;
+    let mut txn = state.transaction().await.unwrap();
+    txn.set_maintained_read_requirement(output, BTreeSet::from([input]), Some(30.into()))
+        .unwrap();
+    let _ = txn.get_and_commit_op_updates();
+    let mut replacement = builder
+        .unwrap_build()
+        .await
+        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    let before_failure = traffic(&registry);
+    let ts = txn.upper();
+    assert!(matches!(
+        txn.commit(ts).await.unwrap_err(),
+        CatalogError::Durable(DurableCatalogError::Fence(FenceError::Epoch { .. }))
+    ));
+    assert_eq!(traffic(&registry), before_failure);
+    replacement.sync_to_current_updates().await.unwrap();
+    assert_eq!(
+        replacement
+            .snapshot()
+            .await
+            .unwrap()
+            .maintained_read_requirements,
+        requirements_before_failure
+    );
+    Box::new(replacement).expire().await;
+    Box::new(savepoint).expire().await;
+    Box::new(reader).expire().await;
+    Box::new(state).expire().await;
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn test_persist_read_protection() {
+    use mz_catalog::durable::objects::{CollectionCompactionBound, MaintainedReadRequirement};
+
+    let builder = TestCatalogStateBuilder::new(PersistClient::new_for_tests().await)
+        .with_default_deploy_generation();
+    let mut state = builder
+        .clone()
+        .unwrap_build()
+        .await
+        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    let _ = state.sync_to_current_updates().await.unwrap();
+    let input = GlobalId::User(1000);
+    let output = GlobalId::User(1001);
+    let ungoverned = GlobalId::User(1002);
+    let mut txn = state.transaction().await.unwrap();
+    txn.insert_collection_metadata(
+        [input, output, ungoverned]
+            .into_iter()
+            .map(|id| (id, ShardId::new()))
+            .collect(),
+    )
+    .unwrap();
+    txn.set_collection_compaction_bound(input, Some(10.into()))
+        .unwrap();
+    txn.set_maintained_read_requirement(output, BTreeSet::from([input]), Some(10.into()))
+        .unwrap();
+    txn.validate_read_protection().unwrap();
+    let expected = txn.current_snapshot();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+    Box::new(state).expire().await;
+
+    let mut state = builder
+        .unwrap_build()
+        .await
+        .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+        .await
+        .unwrap();
+    let _ = state.sync_to_current_updates().await.unwrap();
+    let snapshot = state.snapshot().await.unwrap();
+    assert_eq!(
+        snapshot.collection_compaction_bounds,
+        expected.collection_compaction_bounds
+    );
+    assert_eq!(
+        snapshot.maintained_read_requirements,
+        expected.maintained_read_requirements
+    );
+    let bounds: Vec<CollectionCompactionBound> = snapshot
+        .collection_compaction_bounds
+        .into_iter()
+        .map(|(k, v)| DurableType::from_key_value(k, v))
+        .collect();
+    assert_eq!(
+        bounds,
+        vec![CollectionCompactionBound {
+            id: input,
+            frontier: Some(10.into())
+        }]
+    );
+    let requirements: Vec<MaintainedReadRequirement> = snapshot
+        .maintained_read_requirements
+        .into_iter()
+        .map(|(k, v)| DurableType::from_key_value(k, v))
+        .collect();
+    assert_eq!(
+        requirements,
+        vec![MaintainedReadRequirement {
+            id: output,
+            inputs: BTreeSet::from([input]),
+            frontier: Some(10.into()),
+        }]
+    );
+
+    // Each rejected commit must leave the persisted protection state unchanged.
+    for scenario in 0..13 {
+        let mut txn = state.transaction().await.unwrap();
+        match scenario {
+            0 => txn
+                .set_maintained_read_requirement(
+                    ungoverned,
+                    BTreeSet::from([input]),
+                    Some(9.into()),
+                )
+                .unwrap(),
+            1 => txn
+                .set_collection_compaction_bound(input, Some(11.into()))
+                .unwrap(),
+            2 => txn
+                .set_collection_compaction_bound(input, Some(9.into()))
+                .unwrap(),
+            3 | 4 => {
+                txn.delete_collection_metadata(BTreeSet::from([input]));
+                txn.insert_collection_metadata(BTreeMap::from([(input, ShardId::new())]))
+                    .unwrap();
+                if scenario == 3 {
+                    txn.set_collection_compaction_bound(input, Some(9.into()))
+                        .unwrap();
+                }
+            }
+            5 => {
+                txn.delete_collection_metadata(BTreeSet::from([input]));
+            }
+            6 => txn.set_collection_compaction_bound(input, None).unwrap(),
+            7 => txn
+                .set_maintained_read_requirement(
+                    output,
+                    BTreeSet::from([ungoverned]),
+                    Some(10.into()),
+                )
+                .unwrap(),
+            8 => txn
+                .set_collection_compaction_bound(GlobalId::User(9999), Some(0.into()))
+                .unwrap(),
+            9 => txn
+                .set_maintained_read_requirement(GlobalId::User(9999), BTreeSet::new(), None)
+                .unwrap(),
+            10 => txn
+                .set_collection_compaction_bound(ungoverned, Some(10.into()))
+                .unwrap(),
+            11 => txn
+                .set_collection_compaction_bound(ungoverned, None)
+                .unwrap(),
+            12 => {
+                txn.delete_collection_metadata(BTreeSet::from([ungoverned]));
+                txn.insert_collection_metadata(BTreeMap::from([(ungoverned, ShardId::new())]))
+                    .unwrap();
+                txn.set_collection_compaction_bound(ungoverned, Some(10.into()))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                txn.validate_read_protection(),
+                Err(CatalogError::Durable(
+                    DurableCatalogError::InvalidReadProtection(_)
+                ))
+            ),
+            "scenario {scenario}"
+        );
+        let _ = txn.get_and_commit_op_updates();
+        let ts = txn.upper();
+        assert!(
+            matches!(
+                txn.commit(ts).await,
+                Err(CatalogError::Durable(
+                    DurableCatalogError::InvalidReadProtection(_)
+                ))
+            ),
+            "scenario {scenario}"
+        );
+        let snapshot = state.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot.storage_collection_metadata,
+            expected.storage_collection_metadata
+        );
+        assert_eq!(
+            snapshot.collection_compaction_bounds,
+            expected.collection_compaction_bounds
+        );
+        assert_eq!(
+            snapshot.maintained_read_requirements,
+            expected.maintained_read_requirements
+        );
+    }
+
+    for bound_first in [true, false] {
+        let mut txn = state.transaction().await.unwrap();
+        let frontier = Some(if bound_first { 20.into() } else { 30.into() });
+        if bound_first {
+            txn.set_collection_compaction_bound(input, frontier)
+                .unwrap();
+        }
+        txn.set_maintained_read_requirement(output, BTreeSet::from([input]), frontier)
+            .unwrap();
+        if !bound_first {
+            txn.set_collection_compaction_bound(input, frontier)
+                .unwrap();
+        }
+        txn.validate_read_protection().unwrap();
+        let _ = txn.get_and_commit_op_updates();
+        let ts = txn.upper();
+        txn.commit(ts).await.unwrap();
+    }
+
+    let mut txn = state.transaction().await.unwrap();
+    txn.delete_collection_metadata(BTreeSet::from([input, output]));
+    txn.validate_read_protection().unwrap();
+    assert!(
+        txn.current_snapshot()
+            .collection_compaction_bounds
+            .is_empty()
+    );
+    assert!(
+        txn.current_snapshot()
+            .maintained_read_requirements
+            .is_empty()
+    );
+    drop(txn);
+
+    let mut txn = state.transaction().await.unwrap();
+    txn.set_maintained_read_requirement(output, BTreeSet::from([input, ungoverned]), None)
+        .unwrap();
+    txn.set_collection_compaction_bound(input, None).unwrap();
+    txn.validate_read_protection().unwrap();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+
+    let mut txn = state.transaction().await.unwrap();
+    txn.set_collection_compaction_bound(input, Some(40.into()))
+        .unwrap();
+    assert!(matches!(
+        txn.validate_read_protection(),
+        Err(CatalogError::Durable(
+            DurableCatalogError::InvalidReadProtection(_)
+        ))
+    ));
+    drop(txn);
+
+    let mut txn = state.transaction().await.unwrap();
+    txn.delete_collection_metadata(BTreeSet::from([input]));
+    txn.validate_read_protection().unwrap();
+    assert_eq!(txn.current_snapshot().maintained_read_requirements.len(), 1);
+    txn.delete_collection_metadata(BTreeSet::from([output]));
+    txn.validate_read_protection().unwrap();
+    let _ = txn.get_and_commit_op_updates();
+    let ts = txn.upper();
+    txn.commit(ts).await.unwrap();
+    let snapshot = state.snapshot().await.unwrap();
+    assert!(snapshot.collection_compaction_bounds.is_empty());
+    assert!(snapshot.maintained_read_requirements.is_empty());
+    Box::new(state).expire().await;
 }

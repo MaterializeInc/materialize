@@ -7,11 +7,12 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+mod deployments;
 #[cfg(test)]
 mod tests;
 
 use std::cmp::max;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
@@ -26,8 +27,8 @@ use mz_ore::cast::CastFrom;
 use mz_ore::metrics::MetricsFutureExt;
 use mz_ore::now::EpochMillis;
 use mz_ore::{
-    soft_assert_eq_no_log, soft_assert_eq_or_log, soft_assert_ne_or_log, soft_assert_no_log,
-    soft_assert_or_log, soft_panic_or_log,
+    soft_assert_eq_or_log, soft_assert_ne_or_log, soft_assert_no_log, soft_assert_or_log,
+    soft_panic_or_log,
 };
 use mz_persist_client::cfg::USE_CRITICAL_SINCE_CATALOG;
 use mz_persist_client::cli::admin::{CATALOG_FORCE_COMPACTION_FUEL, CATALOG_FORCE_COMPACTION_WAIT};
@@ -38,11 +39,12 @@ use mz_persist_client::write::WriteHandle;
 use mz_persist_client::{Diagnostics, PersistClient, ShardId};
 use mz_persist_types::codec_impls::UnitSchema;
 use mz_proto::TryFromProtoError;
-use mz_repr::Diff;
+use mz_repr::{Diff, GlobalId};
 use mz_storage_client::controller::PersistEpoch;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::sources::SourceData;
 use sha2::Digest;
+use timely::PartialOrder;
 use timely::progress::{Antichain, Timestamp as TimelyTimestamp};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -51,7 +53,7 @@ use crate::durable::debug::{Collection, CollectionType, DebugCatalogState, Trace
 use crate::durable::error::FenceError;
 use crate::durable::initialize::{
     ENABLE_0DT_DEPLOYMENT_PANIC_AFTER_TIMEOUT, SYSTEM_CONFIG_SYNCED_KEY, USER_VERSION_KEY,
-    WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL, WITH_0DT_DEPLOYMENT_MAX_WAIT,
+    WITH_0DT_DEPLOYMENT_MAX_WAIT,
 };
 use crate::durable::metrics::Metrics;
 use crate::durable::objects::serialization::RustType;
@@ -59,9 +61,9 @@ use crate::durable::objects::state_update::{
     IntoStateUpdateKindJson, StateUpdate, StateUpdateKind, StateUpdateKindJson,
     TryIntoStateUpdateKind,
 };
-use crate::durable::objects::{AuditLogKey, FenceToken, Snapshot};
+use crate::durable::objects::{AuditLogKey, DeploymentAdmission, FenceToken, Snapshot};
 use crate::durable::transaction::TransactionBatch;
-use crate::durable::upgrade::upgrade;
+use crate::durable::upgrade::{self, upgrade};
 use crate::durable::{
     BootstrapArgs, CATALOG_CONTENT_VERSION_KEY, CatalogError, DryRunTransaction,
     DurableCatalogError, DurableCatalogState, Epoch, OpenableDurableCatalogState,
@@ -71,6 +73,9 @@ use crate::memory;
 
 /// New-type used to represent timestamps in persist.
 pub(crate) type Timestamp = mz_repr::Timestamp;
+
+/// Durable environment latch, also observed after fresh catalog initialization.
+const READ_PROTECTION_CONFIG: &str = "catalog_read_protection_enabled";
 
 /// The minimum value of an epoch.
 const MIN_EPOCH: Epoch = Epoch::new(1).expect("1 is non-zero");
@@ -95,7 +100,7 @@ pub const _BUILTIN_MIGRATION_SEED: usize = 3;
 /// Legacy seed used to generate the persist shard ID for the expression cache. DO NOT REUSE.
 pub const _EXPRESSION_CACHE_SEED: usize = 4;
 
-/// Durable catalog mode that dictates the effect of mutable operations.
+/// Durable catalog read and write behavior.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum Mode {
     /// Mutable operations are prohibited.
@@ -118,7 +123,12 @@ pub(crate) enum FenceableToken {
         current_deploy_generation: Option<u64>,
     },
     /// The current token has not been fenced.
-    Unfenced { current_token: FenceToken },
+    Unfenced {
+        /// This handle's identity. Observing promotion must not replace it.
+        current_token: FenceToken,
+        /// Latest durable authority, distinct from a prewarming handle's identity.
+        durable_token: Option<FenceToken>,
+    },
     /// The current token has been fenced.
     Fenced {
         current_token: FenceToken,
@@ -176,37 +186,38 @@ impl FenceableToken {
         }
     }
 
-    /// Returns `Err` if `token` fences out `self`, `Ok` otherwise.
-    fn maybe_fence(&mut self, token: FenceToken) -> Result<(), FenceError> {
+    fn durable_token(&self) -> Option<&FenceToken> {
         match self {
-            FenceableToken::Initializing {
-                durable_token,
-                current_deploy_generation,
-                ..
-            } => {
-                match durable_token {
-                    Some(durable_token) => {
-                        *durable_token = max(durable_token.clone(), token.clone());
-                    }
-                    None => {
-                        *durable_token = Some(token.clone());
-                    }
-                }
-                if let Some(current_deploy_generation) = current_deploy_generation {
-                    if *current_deploy_generation < token.deploy_generation {
-                        *self = FenceableToken::Fenced {
-                            current_token: FenceToken {
-                                deploy_generation: *current_deploy_generation,
-                                epoch: token.epoch,
-                            },
-                            fence_token: token,
-                        };
-                        self.validate()?;
-                    }
-                }
+            Self::Initializing { durable_token, .. } | Self::Unfenced { durable_token, .. } => {
+                durable_token.as_ref()
             }
-            FenceableToken::Unfenced { current_token } => {
-                if *current_token < token {
+            Self::Fenced { fence_token, .. } => Some(fence_token),
+        }
+    }
+
+    /// Protected participants survive changes of active generation. Their
+    /// membership retirement is checked separately at completed catalog prefixes.
+    /// Exclusive participants remain fenced by a newer token.
+    fn maybe_fence(&mut self, token: FenceToken, protected: bool) -> Result<(), FenceError> {
+        match self {
+            FenceableToken::Initializing { durable_token, .. } => {
+                *durable_token = Some(match durable_token.take() {
+                    Some(observed) => max(observed, token),
+                    None => token,
+                });
+                // A reconstructed snapshot may deliver its fence before its
+                // protection configuration. Pre-open authority is checked only
+                // after the complete prefix establishes which rules apply.
+            }
+            FenceableToken::Unfenced {
+                current_token,
+                durable_token,
+            } => {
+                *durable_token = Some(match durable_token.take() {
+                    Some(observed) => max(observed, token.clone()),
+                    None => token.clone(),
+                });
+                if !protected && *current_token < token {
                     *self = FenceableToken::Fenced {
                         current_token: current_token.clone(),
                         fence_token: token,
@@ -222,12 +233,30 @@ impl FenceableToken {
         Ok(())
     }
 
+    fn generate_admin_token(&self) -> Result<Option<FenceableToken>, DurableCatalogError> {
+        self.validate()?;
+        match self {
+            Self::Initializing { durable_token, .. } => {
+                let current_token = durable_token
+                    .clone()
+                    .ok_or(DurableCatalogError::Uninitialized)?;
+                Ok(Some(Self::Unfenced {
+                    durable_token: Some(current_token.clone()),
+                    current_token,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Returns a [`FenceableToken::Unfenced`] token and the updates to the catalog required to
     /// transition to the `Unfenced` state if `self` is [`FenceableToken::Initializing`], otherwise
     /// returns `None`.
     fn generate_unfenced_token(
         &self,
         mode: Mode,
+        exclusive: bool,
+        promote: bool,
     ) -> Result<Option<(Vec<(StateUpdateKind, Diff)>, FenceableToken)>, DurableCatalogError> {
         let (durable_token, current_deploy_generation) = match self {
             FenceableToken::Initializing {
@@ -251,14 +280,14 @@ impl FenceableToken {
             // We cannot initialize a catalog without a deploy generation.
             .ok_or(DurableCatalogError::Uninitialized)?;
         let mut current_epoch = durable_token
+            .as_ref()
             .map(|token| token.epoch)
             .unwrap_or(MIN_EPOCH)
             .get();
-        // Only writable catalogs attempt to increment the epoch.
-        if matches!(mode, Mode::Writable) {
-            current_epoch = current_epoch + 1;
+        if exclusive && mode == Mode::Writable {
+            current_epoch += 1;
         }
-        let current_epoch = Epoch::new(current_epoch).expect("known to be non-zero");
+        let current_epoch = Epoch::new(current_epoch).expect("nonzero epoch");
         let current_token = FenceToken {
             deploy_generation: current_deploy_generation,
             epoch: current_epoch,
@@ -269,7 +298,17 @@ impl FenceableToken {
             Diff::ONE,
         ));
 
-        let current_fenceable_token = FenceableToken::Unfenced { current_token };
+        if !promote || durable_token.as_ref() == Some(&current_token) {
+            fence_updates.clear();
+        }
+        let current_fenceable_token = FenceableToken::Unfenced {
+            durable_token: if mode == Mode::Writable && promote {
+                Some(current_token.clone())
+            } else {
+                durable_token
+            },
+            current_token,
+        };
 
         Ok(Some((fence_updates, current_fenceable_token)))
     }
@@ -279,7 +318,7 @@ impl FenceableToken {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CompareAndAppendError {
     #[error(transparent)]
-    Fence(#[from] FenceError),
+    Durable(#[from] DurableCatalogError),
     /// Catalog encountered an upper mismatch when trying to write to the catalog: another
     /// writer moved the upper between our snapshot of it and the write. Handled by the conflict
     /// classification in the commit and advance paths (rebase over empty progress, surface
@@ -296,7 +335,10 @@ pub(crate) enum CompareAndAppendError {
 impl CompareAndAppendError {
     pub(crate) fn unwrap_fence_error(self) -> FenceError {
         match self {
-            CompareAndAppendError::Fence(e) => e,
+            CompareAndAppendError::Durable(DurableCatalogError::Fence(e)) => e,
+            CompareAndAppendError::Durable(e) => {
+                panic!("unexpected recovery requirement during upgrade: {e}")
+            }
             e @ CompareAndAppendError::UpperMismatch { .. } => {
                 panic!("unexpected upper mismatch: {e:?}")
             }
@@ -314,6 +356,20 @@ impl From<UpperMismatch<Timestamp>> for CompareAndAppendError {
 }
 
 pub(crate) trait ApplyUpdate<T: IntoStateUpdateKindJson> {
+    /// Whether explicit retirement forbids this deployment from participating.
+    fn deployment_is_retired(&self, generation: u64) -> bool;
+
+    /// Whether the applied prefix uses membership-based read protection.
+    fn read_protection_enabled(&self) -> bool;
+
+    /// Format authorization from the applied catalog prefix, when protected.
+    fn persist_target(&self) -> Option<&semver::Version>;
+
+    /// Validate runtime identity after consuming a complete durable prefix.
+    fn validate_runtime(&self) -> Result<(), DurableCatalogError> {
+        Ok(())
+    }
+
     /// Process and apply `update`.
     ///
     /// Returns `Some` if `update` should be cached in memory and `None` otherwise.
@@ -340,8 +396,13 @@ pub(crate) trait ApplyUpdate<T: IntoStateUpdateKindJson> {
 /// respectively.
 #[derive(Debug)]
 pub(crate) struct PersistHandle<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> {
-    /// The [`Mode`] that this catalog was opened in.
+    /// The catalog's read and write mode.
     pub(crate) mode: Mode,
+    /// Joined writers may publish updates but cannot upgrade shared Persist metadata.
+    is_join: bool,
+    /// Set only after this writable handle commits fresh initialization.
+    initialized_catalog: bool,
+    prewarming_plan_build: Option<String>,
     /// Since handle to control compaction.
     since_handle: SinceHandle<SourceData, (), Timestamp, StorageDiff>,
     /// Write handle to persist.
@@ -368,6 +429,7 @@ pub(crate) struct PersistHandle<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> {
     bootstrap_complete: bool,
     /// Metrics for the persist catalog.
     metrics: Arc<Metrics>,
+    timestamp_oracle: Option<crate::durable::CatalogTimestampOracle>,
     /// Snapshot size at the last amortized consolidation, used by
     /// [`Self::maybe_consolidate`] to decide when to consolidate. Initialized
     /// lazily on the first call.
@@ -377,9 +439,94 @@ pub(crate) struct PersistHandle<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> {
     /// This distinguishes empty upper progress from content. Memory updates are insufficient
     /// because kinds such as ID allocators do not produce them.
     updates_applied: u64,
+    /// Lazily seeded for the caller's bounded retirement retry sequence.
+    /// Raw keys preserve compatible-build fields absent from the typed snapshot.
+    retirement_snapshot: Option<RetirementSnapshot>,
+}
+
+#[derive(Debug)]
+struct RetirementSnapshot {
+    /// The seed includes this timestamp. The listener can still be behind it
+    /// after empty upper advances, so seed-covered deltas must not be replayed.
+    as_of: Timestamp,
+    rows: BTreeSet<StateUpdateKindJson>,
+}
+
+impl RetirementSnapshot {
+    fn apply(
+        &mut self,
+        updates: &[StateUpdate<StateUpdateKindJson>],
+    ) -> Result<(), DurableCatalogError> {
+        let mut changes: Vec<_> = updates
+            .iter()
+            .filter(|update| update.ts > self.as_of)
+            .filter(|update| super::promotion::is_retirement_input(&update.kind))
+            .map(|update| (update.kind.clone(), update.diff))
+            .collect();
+        differential_dataflow::consolidation::consolidate(&mut changes);
+        for (row, diff) in changes {
+            let valid = if diff == Diff::ONE {
+                self.rows.insert(row)
+            } else if diff == Diff::MINUS_ONE {
+                self.rows.remove(&row)
+            } else {
+                false
+            };
+            if !valid {
+                return Err(DurableCatalogError::Internal(
+                    "invalid retained retirement input; retry with a fresh snapshot".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
+    fn validate_runtime(&self) -> Result<(), DurableCatalogError> {
+        self.fenceable_token.validate()?;
+        self.validate_deployment_membership()?;
+        self.update_applier.validate_runtime()?;
+        if let Some(target) = self.update_applier.persist_target() {
+            self.persist_client
+                .set_state_version_target(target.clone())
+                .map_err(|error| DurableCatalogError::NotWritable(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn validate_deployment_membership(&self) -> Result<(), DurableCatalogError> {
+        let generation = match &self.fenceable_token {
+            FenceableToken::Initializing {
+                current_deploy_generation,
+                durable_token,
+            } => {
+                if !self.update_applier.read_protection_enabled()
+                    && let (Some(current), Some(durable)) =
+                        (current_deploy_generation, durable_token)
+                    && *current < durable.deploy_generation
+                {
+                    return Err(FenceError::DeployGeneration {
+                        current_generation: *current,
+                        fence_generation: durable.deploy_generation,
+                    }
+                    .into());
+                }
+                *current_deploy_generation
+            }
+            _ => self
+                .fenceable_token
+                .token()
+                .map(|token| token.deploy_generation),
+        };
+        if let Some(generation) = generation
+            && self.update_applier.deployment_is_retired(generation)
+        {
+            return Err(FenceError::DeploymentRetired { generation }.into());
+        }
+        Ok(())
+    }
+
     /// Fetch the current upper of the catalog state.
     #[mz_ore::instrument]
     async fn current_upper(&mut self) -> Timestamp {
@@ -399,25 +546,63 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
     pub(crate) async fn compare_and_append<S: IntoStateUpdateKindJson>(
         &mut self,
         updates: Vec<(S, Diff)>,
-        commit_ts: Timestamp,
+        commit_ts: impl Into<crate::durable::CatalogCommitTimestamp> + std::fmt::Debug,
     ) -> Result<Timestamp, CompareAndAppendError> {
+        self.validate_runtime()?;
+        let commit_ts = commit_ts.into();
+        let (commit_ts, allocation) = if let Some(oracle) = &self.timestamp_oracle {
+            // The allocation orders this operation after previously completed
+            // reads and writes. Internal prefix reads are ordered by the CAS:
+            // the commit is at or beyond the prefix used by the candidate.
+            // Writers without an operation-scoped allocation must obtain one
+            // here. A peek or a rebased upper is not an allocation.
+            let allocated = if let Some(allocated) = commit_ts.allocation {
+                allocated
+            } else {
+                oracle.oracle.write_ts().await.timestamp
+            };
+            (
+                max(commit_ts.lower_bound(), max(self.upper, allocated)),
+                Some(allocated),
+            )
+        } else {
+            (commit_ts.lower_bound(), None)
+        };
+        let mut traffic = [(0u64, 0u64); 3];
         let updates = updates.into_iter().map(|(kind, diff)| {
             let kind: StateUpdateKindJson = kind.into();
-            (
-                (Into::<SourceData>::into(kind), ()),
-                commit_ts,
-                diff.into_inner(),
-            )
+            let index = match kind.kind() {
+                "CollectionCompactionBound" => 0,
+                "MaintainedReadRequirement" => 1,
+                _ => 2,
+            };
+            let row = SourceData::from(kind);
+            traffic[index].0 += 1;
+            traffic[index].1 += u64::try_from(row.0.as_ref().expect("catalog row").byte_len())
+                .expect("row length fits in u64");
+            ((row, ()), commit_ts, diff.into_inner())
         });
-        let next_upper = commit_ts.step_forward();
         // Upper mismatches are classified by the commit and advance callers.
-        self.compare_and_append_inner(updates, next_upper).await?;
+        let next_upper = self
+            .compare_and_append_inner(updates, commit_ts, allocation)
+            .await?;
 
-        self.sync(next_upper).await?;
+        // Publication succeeded even if the subsequent local sync fails.
+        for ((updates, bytes), (update_count, byte_count)) in
+            self.metrics.committed_row_traffic.iter().zip_eq(traffic)
+        {
+            updates.inc_by(update_count);
+            bytes.inc_by(byte_count);
+        }
+
+        let result = self.sync(next_upper).await;
+        result?;
         Ok(next_upper)
     }
 
-    /// Compare-and-append `updates` to the catalog shard, advancing the upper to `next_upper`.
+    /// Compare-and-append `updates` at `commit_ts`, returning its successor upper.
+    /// An oracle allocation identifies a content commit requiring completion.
+    /// Empty prefix advances do not complete an oracle write.
     ///
     /// On success, updating `self.upper` is left to the caller. The caller can thus decide whether
     /// or not it needs to sync the catalog.
@@ -425,34 +610,92 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
     /// # Panics
     ///
     /// Panics if not in `Writable` mode.
-    /// Panics if `next_upper` is not greater than `self.upper`.
+    /// Panics if `commit_ts` is less than `self.upper`.
     async fn compare_and_append_inner(
         &mut self,
         updates: impl IntoIterator<Item = ((SourceData, ()), Timestamp, StorageDiff)>,
-        next_upper: Timestamp,
-    ) -> Result<(), CompareAndAppendError> {
+        commit_ts: Timestamp,
+        allocation: Option<Timestamp>,
+    ) -> Result<Timestamp, CompareAndAppendError> {
+        self.validate_runtime()?;
         assert_eq!(self.mode, Mode::Writable);
         assert!(
-            next_upper > self.upper,
-            "next_upper ({next_upper}) not greater than current upper ({})",
+            commit_ts >= self.upper,
+            "commit timestamp ({commit_ts}) is less than current upper ({})",
             self.upper,
         );
 
-        let res = self
-            .write_handle
-            .compare_and_append(
-                updates,
-                Antichain::from_elem(self.upper),
-                Antichain::from_elem(next_upper),
-            )
-            .await
-            .expect("invalid usage");
+        if let Some(oracle) = self.timestamp_oracle.clone() {
+            // Ordinary empty prefix advances need no extra oracle call. Only
+            // outliers need to establish inherited progress beyond this handle.
+            let inherited = self.upper.max(allocation.unwrap_or(Timestamp::MIN));
+            if oracle.check_timestamp(commit_ts, inherited).is_err() {
+                // A peer may have durably introduced this progress since our
+                // snapshot. Refresh before classifying it as a new jump. Return
+                // any advancement to the caller's normal conflict validation.
+                let expected_upper = self.upper;
+
+                let result = self.sync_to_current_upper().await;
+                result?;
+                if self.upper != expected_upper {
+                    debug!(
+                        target: "mz_adapter::frontend_read_then_write",
+                        phase = "timestamp_check",
+                        outcome = "upper_mismatch",
+                        "durable catalog timestamp check",
+                    );
+                    return Err(CompareAndAppendError::UpperMismatch {
+                        expected_upper,
+                        actual_upper: self.upper,
+                    });
+                }
+
+                let inherited = self.upper.max(oracle.oracle.peek_write_ts().await);
+                let result = oracle.check_timestamp(commit_ts, inherited);
+                debug!(
+                    target: "mz_adapter::frontend_read_then_write",
+                    phase = "timestamp_check",
+                    outcome = if result.is_ok() { "ok" } else { "error" },
+                    "durable catalog timestamp check",
+                );
+                result?;
+            }
+        }
+        let next_upper = commit_ts.step_forward();
+
+        let expected = Antichain::from_elem(self.upper);
+        let current = self.write_handle.shared_upper();
+        let known_stale = PartialOrder::less_than(&expected, &current);
+        let res = if known_stale {
+            // Cached progress can only understate the durable upper. Avoid
+            // building and deleting a batch whose append must already lose.
+            // The mismatch's current upper is a lower bound. Both paths still
+            // catch up below to detect fences and classify the refreshed state.
+            Ok(Err(UpperMismatch { expected, current }))
+        } else {
+            self.write_handle
+                .compare_and_append(updates, expected, Antichain::from_elem(next_upper))
+                .await
+        };
+        let res = res.expect("invalid usage");
 
         if let Err(e @ UpperMismatch { .. }) = res {
-            // Most likely we were fenced out.
-            // Sync to the current upper to detect that.
-            self.sync_to_current_upper().await?;
+            // The rejected append already supplies a durable boundary. Consume
+            // it to detect fencing without rereading the same progress. A later
+            // peer commit is handled by the caller's next validated attempt.
+
+            let result = self.sync(antichain_to_timestamp(e.current.clone())).await;
+            result?;
             return Err(e.into());
+        }
+
+        if allocation.is_some()
+            && let Some(oracle) = &self.timestamp_oracle
+        {
+            // Durability precedes completion, which precedes acknowledgement.
+            // Do this before any local sync that can fail after publication.
+
+            oracle.oracle.apply_write(commit_ts).await;
         }
 
         // Lag the shard's upper by 1 to keep it readable.
@@ -463,6 +706,7 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
         // That's not needed here, so we use the since handle's opaque token to avoid any comparison
         // failures.
         let opaque = self.since_handle.opaque().clone();
+
         let downgrade = self
             .since_handle
             .maybe_compare_and_downgrade_since(&opaque, (&opaque, &downgrade_to))
@@ -471,7 +715,50 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
             soft_panic_or_log!("found opaque value {e:?}, but expected {opaque:?}");
         }
 
-        Ok(())
+        Ok(next_upper)
+    }
+
+    /// Commits updates prepared from this handle's current prefix.
+    ///
+    /// Empty upper progress preserves the candidate, including exact raw rows, when
+    /// retrying is enabled. Otherwise return contention to the owning task after
+    /// one attempt. Content changes always require rebuilding the candidate.
+    async fn commit_exact_prefix<S: IntoStateUpdateKindJson + Clone>(
+        &mut self,
+        updates: Vec<(S, Diff)>,
+        mut commit_ts: crate::durable::CatalogCommitTimestamp,
+        retry_empty_progress: bool,
+    ) -> Result<Timestamp, DurableCatalogError> {
+        let mut attempt = 0u64;
+        loop {
+            let updates_applied_before = self.updates_applied;
+            attempt += 1;
+
+            let result = self.compare_and_append(updates.clone(), commit_ts).await;
+            match result {
+                Ok(next_upper) => return Ok(next_upper),
+                Err(CompareAndAppendError::Durable(error)) => return Err(error),
+                Err(CompareAndAppendError::UpperMismatch { .. }) => {
+                    // The mismatch synchronized the handle. Retry only if it applied no
+                    // content.
+                    let result = self.classify_upper_mismatch(updates_applied_before);
+                    debug!(
+                        target: "mz_adapter::frontend_read_then_write",
+                        phase = "commit_mismatch", attempt,
+                        outcome = if result.is_ok() { "retry" } else { "error" },
+                        "durable catalog mismatch classified",
+                    );
+                    result?;
+                    if !retry_empty_progress {
+                        return Err(DurableCatalogError::CatalogOutOfSync {
+                            update_count: 0,
+                            upper: self.upper,
+                        });
+                    }
+                    commit_ts = commit_ts.advance_to(self.upper);
+                }
+            }
+        }
     }
 
     /// Accepts an upper mismatch caused only by empty progress.
@@ -481,12 +768,13 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
     fn classify_upper_mismatch(
         &self,
         updates_applied_before: u64,
-        actual_upper: Timestamp,
     ) -> Result<(), DurableCatalogError> {
         if self.updates_applied != updates_applied_before {
             Err(DurableCatalogError::CatalogOutOfSync {
                 update_count: usize::cast_from(self.updates_applied - updates_applied_before),
-                upper: actual_upper,
+                // Synchronization can pass the upper reported by the failed CAS.
+                // Give the caller the whole prefix to drain before rebuilding.
+                upper: self.upper,
             })
         } else {
             Ok(())
@@ -522,39 +810,70 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
 
     /// Listen and apply all updates that are currently in persist.
     ///
-    /// Returns an error if this instance has been fenced out.
+    /// Returns fencing, bootstrap-bound runtime recovery, or retained-retirement
+    /// preparation errors. A preparation failure discards that optional snapshot
+    /// after applying the consumed prefix to ordinary catalog state.
     #[mz_ore::instrument]
-    pub(crate) async fn sync_to_current_upper(&mut self) -> Result<(), FenceError> {
+    pub(crate) async fn sync_to_current_upper(&mut self) -> Result<(), DurableCatalogError> {
         let upper = self.current_upper().await;
         self.sync(upper).await
     }
 
     /// Listen and apply all updates up to `target_upper`.
     ///
-    /// Returns an error if this instance has been fenced out.
+    /// Returns fencing, bootstrap-bound runtime recovery, or retained-retirement
+    /// preparation errors. A preparation failure discards that optional snapshot
+    /// after applying the consumed prefix to ordinary catalog state.
     #[mz_ore::instrument(level = "debug")]
-    pub(crate) async fn sync(&mut self, target_upper: Timestamp) -> Result<(), FenceError> {
+    pub(crate) async fn sync(
+        &mut self,
+        target_upper: Timestamp,
+    ) -> Result<(), DurableCatalogError> {
+        self.sync_with_limit(target_upper, false).await
+    }
+
+    fn sync_with_limit(
+        &mut self,
+        target_upper: Timestamp,
+        terminal: bool,
+    ) -> impl std::future::Future<Output = Result<(), DurableCatalogError>> + '_ {
         self.metrics.syncs.inc();
         let histogram = self.metrics.sync_latency_seconds.clone();
-        self.sync_inner(target_upper)
-            .wall_time()
-            .observe(histogram)
-            .await
+        async move {
+            // A failed or canceled catch-up must not leave a partially updated
+            // raw projection available for a later retirement attempt.
+            let mut retirement = self.retirement_snapshot.take();
+            let result = self
+                .sync_inner(target_upper, terminal, &mut retirement)
+                .wall_time()
+                .observe(histogram)
+                .await;
+            if result.is_ok() {
+                self.retirement_snapshot = retirement;
+            }
+            result
+        }
     }
 
     #[mz_ore::instrument(level = "debug")]
-    async fn sync_inner(&mut self, target_upper: Timestamp) -> Result<(), FenceError> {
+    async fn sync_inner(
+        &mut self,
+        target_upper: Timestamp,
+        terminal: bool,
+        retirement: &mut Option<RetirementSnapshot>,
+    ) -> Result<(), DurableCatalogError> {
         self.fenceable_token.validate()?;
 
         // Savepoint catalogs do not yet know how to update themselves in response to concurrent
         // writes from writer catalogs.
         if self.mode == Mode::Savepoint {
             self.upper = max(self.upper, target_upper);
-            return Ok(());
+            return self.validate_runtime();
         }
 
         let mut updates: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let updates_applied_before = self.updates_applied;
+        let mut retirement_error = None;
 
         // Reset the amortized consolidation tracker so it picks up the
         // current snapshot size as its baseline.
@@ -567,12 +886,21 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
                     ListenEvent::Progress(upper) => {
                         debug!("synced up to {upper:?}");
                         self.upper = antichain_to_timestamp(upper);
+                        if terminal {
+                            self.upper = self.upper.min(target_upper);
+                        }
                         // Attempt to apply updates in batches of a single timestamp. If another
                         // catalog wrote a fence token at one timestamp and then updates in a new
                         // format at a later timestamp, then we want to apply the fence token
                         // before attempting to deserialize the new updates.
                         while let Some((ts, updates)) = updates.pop_first() {
                             assert!(ts < self.upper, "expected {} < {}", ts, self.upper);
+                            if let Some(snapshot) = retirement.as_mut() {
+                                if let Err(error) = snapshot.apply(&updates) {
+                                    *retirement = None;
+                                    retirement_error = Some(error);
+                                }
+                            }
                             let updates = updates.into_iter().map(
                                 |update: StateUpdate<StateUpdateKindJson>| {
                                     let kind =
@@ -585,12 +913,23 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
                                 },
                             );
                             self.apply_updates(updates)?;
+                            // A retired build must stop before decoding a later
+                            // timestamp that may use an unsupported format.
+                            self.validate_deployment_membership()?;
                             self.maybe_consolidate();
+                        }
+                        if terminal && self.upper == target_upper {
+                            break;
                         }
                     }
                     ListenEvent::Updates(batch_updates) => {
                         for update in batch_updates {
                             let update: StateUpdate<StateUpdateKindJson> = update.into();
+                            // Terminal synchronization discards the suffix of this continuous
+                            // listen, since the consumed handle must never follow it again.
+                            if terminal && update.ts >= target_upper {
+                                continue;
+                            }
                             updates.entry(update.ts).or_default().push(update);
                         }
                     }
@@ -602,7 +941,15 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
         if self.updates_applied != updates_applied_before {
             self.consolidate();
         }
-        Ok(())
+        // Compare the effective final prefix, not individual retractions or
+        // intermediate values. Consuming fences first preserves their precedence.
+        // The listener already consumed this prefix. Finish applying it even if
+        // the optional retirement snapshot failed, so retrying cannot skip data.
+        // Runtime fencing takes precedence over a discarded preparation.
+        let result = self
+            .validate_runtime()
+            .and_then(|()| retirement_error.map_or(Ok(()), Err));
+        result
     }
 
     /// Apply a batch of updates and then consolidate the snapshot. This is the
@@ -637,6 +984,11 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
             .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
             .collect();
 
+        // Count before typed consolidation. Compatible writers may change opaque fields that
+        // this build discards, leaving a cancelling typed pair. Exact raw retractions must still
+        // treat that as content rather than empty progress.
+        self.updates_applied += u64::cast_from(updates.len());
+
         // This helps guarantee that for a single key, there is at most a single retraction and a
         // single insertion per timestamp. Otherwise, we would need to match the retractions and
         // insertions up by value and manually figure out what the end value should be.
@@ -652,8 +1004,6 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
             if diff != Diff::ONE && diff != Diff::MINUS_ONE {
                 panic!("invalid update in consolidated trace: ({kind:?}, {ts:?}, {diff:?})");
             }
-            self.updates_applied += 1;
-
             match self.update_applier.apply_update(
                 StateUpdate { kind, ts, diff },
                 &mut self.fenceable_token,
@@ -719,17 +1069,6 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
         differential_dataflow::consolidation::consolidate_updates(&mut self.snapshot);
     }
 
-    /// Execute and return the results of `f` on the current catalog trace.
-    ///
-    /// Will return an error if the catalog has been fenced out.
-    async fn with_trace<R>(
-        &mut self,
-        f: impl FnOnce(&Vec<(T, Timestamp, Diff)>) -> Result<R, CatalogError>,
-    ) -> Result<R, CatalogError> {
-        self.sync_to_current_upper().await?;
-        f(&self.snapshot)
-    }
-
     /// Open a read handle to the catalog.
     async fn read_handle(&self) -> ReadHandle<SourceData, (), Timestamp, StorageDiff> {
         self.persist_client
@@ -754,7 +1093,99 @@ impl<T: TryIntoStateUpdateKind, U: ApplyUpdate<T>> PersistHandle<T, U> {
     }
 }
 
-impl<U: ApplyUpdate<StateUpdateKind>> PersistHandle<StateUpdateKind, U> {
+impl PersistCatalogState {
+    fn retirement_admission(
+        &self,
+        generation: u64,
+    ) -> Result<(DeploymentAdmission, DeploymentAdmission), CatalogError> {
+        let own = self
+            .fenceable_token
+            .token()
+            .expect("opened catalog identity");
+        let active = self
+            .fenceable_token
+            .durable_token()
+            .expect("opened catalog authority")
+            .deploy_generation;
+        if self.mode != Mode::Writable
+            || !self.update_applier.protected
+            || own.deploy_generation != active
+        {
+            return Err(DurableCatalogError::NotWritable(
+                "deployment retirement requires the serving protected catalog".into(),
+            )
+            .into());
+        }
+        let previous = self
+            .update_applier
+            .deployment_admission
+            .as_ref()
+            .ok_or_else(|| {
+                DurableCatalogError::NotWritable("missing deployment admission metadata".into())
+            })?
+            .clone();
+        let mut admission = previous.clone();
+        admission.retire(generation, active)?;
+        Ok((previous, admission))
+    }
+
+    async fn prepare_retirement_snapshot(&mut self) -> Result<(), DurableCatalogError> {
+        let mut read_handle = self.read_handle().await;
+        let as_of = as_of(&read_handle, self.upper);
+        let rows = snapshot_binary(&mut read_handle, as_of, &self.metrics)
+            .await
+            .map(|update| update.kind)
+            .filter(super::promotion::is_retirement_input)
+            .collect();
+        read_handle.expire().await;
+        self.retirement_snapshot = Some(RetirementSnapshot { as_of, rows });
+        // The leased reader can force a newer seed cut. Catch authority up to
+        // that cut, and incorporate any suffix observed while reading the seed.
+        let target = self.current_upper().await.max(as_of.step_forward());
+        self.sync(target).await
+    }
+
+    async fn retire_deployment_inner(&mut self, generation: u64) -> Result<bool, CatalogError> {
+        self.sync_to_current_upper().await?;
+        let (mut previous, mut admission) = self.retirement_admission(generation)?;
+        if admission == previous {
+            return Ok(true);
+        }
+        if self.retirement_snapshot.is_none() {
+            self.prepare_retirement_snapshot().await?;
+            // Preparation can observe promotion or another retirement. Never
+            // carry admission or cleanup decisions across that catch-up.
+            (previous, admission) = self.retirement_admission(generation)?;
+            if admission == previous {
+                return Ok(true);
+            }
+        }
+        let snapshot = self.retirement_snapshot.as_ref().expect("prepared above");
+        let mut updates: Vec<_> =
+            super::promotion::retired_realizations(snapshot.rows.iter(), generation..=generation)?
+                .into_iter()
+                .map(|row| (row, Diff::MINUS_ONE))
+                .collect();
+        updates.push((
+            StateUpdateKind::DeploymentAdmission(previous).into(),
+            Diff::MINUS_ONE,
+        ));
+        updates.push((
+            StateUpdateKind::DeploymentAdmission(admission).into(),
+            Diff::ONE,
+        ));
+        // This remains one full-prefix commit, including exclusion and cleanup.
+        // Retain current raw inputs on conflict, never this candidate's diffs.
+        match self
+            .commit_exact_prefix(updates, self.upper.into(), true)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(DurableCatalogError::CatalogOutOfSync { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Execute and return the results of `f` on the current catalog snapshot.
     ///
     /// Will return an error if the catalog has been fenced out.
@@ -762,128 +1193,13 @@ impl<U: ApplyUpdate<StateUpdateKind>> PersistHandle<StateUpdateKind, U> {
         &mut self,
         f: impl FnOnce(Snapshot) -> Result<T, CatalogError>,
     ) -> Result<T, CatalogError> {
-        fn apply<K, V>(map: &mut BTreeMap<K, V>, key: &K, value: &V, diff: Diff)
-        where
-            K: Ord + Clone,
-            V: Ord + Clone + Debug,
-        {
-            let key = key.clone();
-            let value = value.clone();
-            if diff == Diff::ONE {
-                let prev = map.insert(key, value);
-                assert_eq!(
-                    prev, None,
-                    "values must be explicitly retracted before inserting a new value"
-                );
-            } else if diff == Diff::MINUS_ONE {
-                let prev = map.remove(&key);
-                assert_eq!(
-                    prev,
-                    Some(value),
-                    "retraction does not match existing value"
-                );
-            }
-        }
+        self.sync_to_current_upper().await?;
+        f(self.cached_snapshot()?)
+    }
 
-        self.with_trace(|trace| {
-            let mut snapshot = Snapshot::empty();
-            for (kind, ts, diff) in trace {
-                let diff = *diff;
-                if diff != Diff::ONE && diff != Diff::MINUS_ONE {
-                    panic!("invalid update in consolidated trace: ({kind:?}, {ts:?}, {diff:?})");
-                }
-
-                match kind {
-                    StateUpdateKind::AuditLog(_key, ()) => {
-                        // Ignore for snapshots.
-                    }
-                    StateUpdateKind::Cluster(key, value) => {
-                        apply(&mut snapshot.clusters, key, value, diff);
-                    }
-                    StateUpdateKind::ClusterReplica(key, value) => {
-                        apply(&mut snapshot.cluster_replicas, key, value, diff);
-                    }
-                    StateUpdateKind::Comment(key, value) => {
-                        apply(&mut snapshot.comments, key, value, diff);
-                    }
-                    StateUpdateKind::Config(key, value) => {
-                        apply(&mut snapshot.configs, key, value, diff);
-                    }
-                    StateUpdateKind::Database(key, value) => {
-                        apply(&mut snapshot.databases, key, value, diff);
-                    }
-                    StateUpdateKind::DefaultPrivilege(key, value) => {
-                        apply(&mut snapshot.default_privileges, key, value, diff);
-                    }
-                    StateUpdateKind::FenceToken(_token) => {
-                        // Ignore for snapshots.
-                    }
-                    StateUpdateKind::IdAllocator(key, value) => {
-                        apply(&mut snapshot.id_allocator, key, value, diff);
-                    }
-                    StateUpdateKind::IntrospectionSourceIndex(key, value) => {
-                        apply(&mut snapshot.introspection_sources, key, value, diff);
-                    }
-                    StateUpdateKind::Item(key, value) => {
-                        apply(&mut snapshot.items, key, value, diff);
-                    }
-                    StateUpdateKind::NetworkPolicy(key, value) => {
-                        apply(&mut snapshot.network_policies, key, value, diff);
-                    }
-                    StateUpdateKind::Role(key, value) => {
-                        apply(&mut snapshot.roles, key, value, diff);
-                    }
-                    StateUpdateKind::Schema(key, value) => {
-                        apply(&mut snapshot.schemas, key, value, diff);
-                    }
-                    StateUpdateKind::Setting(key, value) => {
-                        apply(&mut snapshot.settings, key, value, diff);
-                    }
-                    StateUpdateKind::SourceReferences(key, value) => {
-                        apply(&mut snapshot.source_references, key, value, diff);
-                    }
-                    StateUpdateKind::SystemConfiguration(key, value) => {
-                        apply(&mut snapshot.system_configurations, key, value, diff);
-                    }
-                    StateUpdateKind::ClusterSystemConfiguration(key, value) => {
-                        apply(
-                            &mut snapshot.cluster_system_configurations,
-                            key,
-                            value,
-                            diff,
-                        );
-                    }
-                    StateUpdateKind::ReplicaSystemConfiguration(key, value) => {
-                        apply(
-                            &mut snapshot.replica_system_configurations,
-                            key,
-                            value,
-                            diff,
-                        );
-                    }
-                    StateUpdateKind::SystemObjectMapping(key, value) => {
-                        apply(&mut snapshot.system_object_mappings, key, value, diff);
-                    }
-                    StateUpdateKind::SystemPrivilege(key, value) => {
-                        apply(&mut snapshot.system_privileges, key, value, diff);
-                    }
-                    StateUpdateKind::StorageCollectionMetadata(key, value) => {
-                        apply(&mut snapshot.storage_collection_metadata, key, value, diff);
-                    }
-                    StateUpdateKind::UnfinalizedShard(key, ()) => {
-                        apply(&mut snapshot.unfinalized_shards, key, &(), diff);
-                    }
-                    StateUpdateKind::TxnWalShard((), value) => {
-                        apply(&mut snapshot.txn_wal_shard, &(), value, diff);
-                    }
-                    StateUpdateKind::RoleAuth(key, value) => {
-                        apply(&mut snapshot.role_auth, key, value, diff);
-                    }
-                }
-            }
-            f(snapshot)
-        })
-        .await
+    fn cached_snapshot(&self) -> Result<Snapshot, CatalogError> {
+        self.validate_runtime()?;
+        Ok(self.update_applier.snapshot.clone())
     }
 
     /// Generates an iterator of [`StateUpdate`] that contain all updates to the catalog
@@ -894,11 +1210,19 @@ impl<U: ApplyUpdate<StateUpdateKind>> PersistHandle<StateUpdateKind, U> {
     /// The output is consolidated and sorted by timestamp in ascending order.
     #[mz_ore::instrument(level = "debug")]
     async fn persist_snapshot(&self) -> impl Iterator<Item = StateUpdate> + DoubleEndedIterator {
+        self.persist_snapshot_raw()
+            .await
+            .map(|update| update.try_into().expect("kind decoding error"))
+    }
+
+    // Retractions must preserve fields written by compatible builds that this
+    // build does not interpret. A typed round trip can change the Persist key.
+    async fn persist_snapshot_raw(
+        &self,
+    ) -> impl Iterator<Item = StateUpdate<StateUpdateKindJson>> + DoubleEndedIterator {
         let mut read_handle = self.read_handle().await;
         let as_of = as_of(&read_handle, self.upper);
-        let snapshot = snapshot_binary(&mut read_handle, as_of, &self.metrics)
-            .await
-            .map(|update| update.try_into().expect("kind decoding error"));
+        let snapshot = snapshot_binary(&mut read_handle, as_of, &self.metrics).await;
         read_handle.expire().await;
         snapshot
     }
@@ -911,6 +1235,7 @@ pub(crate) struct UnopenedCatalogStateInner {
     configs: BTreeMap<String, u64>,
     /// A cache of the settings collection of the catalog.
     settings: BTreeMap<String, String>,
+    deployment_admission: Option<DeploymentAdmission>,
 }
 
 impl UnopenedCatalogStateInner {
@@ -918,11 +1243,33 @@ impl UnopenedCatalogStateInner {
         UnopenedCatalogStateInner {
             configs: BTreeMap::new(),
             settings: BTreeMap::new(),
+            deployment_admission: None,
         }
     }
 }
 
 impl ApplyUpdate<StateUpdateKindJson> for UnopenedCatalogStateInner {
+    fn deployment_is_retired(&self, generation: u64) -> bool {
+        self.deployment_admission
+            .as_ref()
+            .is_some_and(|admission| admission.retired.contains(&generation))
+    }
+
+    fn read_protection_enabled(&self) -> bool {
+        self.configs
+            .get(READ_PROTECTION_CONFIG)
+            .is_some_and(|value| *value != 0)
+    }
+
+    fn persist_target(&self) -> Option<&semver::Version> {
+        self.configs
+            .get(READ_PROTECTION_CONFIG)
+            .is_some_and(|value| *value != 0)
+            .then_some(self.deployment_admission.as_ref())
+            .flatten()
+            .map(|admission| &admission.persist_target)
+    }
+
     fn apply_update(
         &mut self,
         update: StateUpdate<StateUpdateKindJson>,
@@ -932,6 +1279,12 @@ impl ApplyUpdate<StateUpdateKindJson> for UnopenedCatalogStateInner {
         if !update.kind.is_audit_log() && update.kind.is_always_deserializable() {
             let kind = TryInto::try_into(&update.kind).expect("kind is known to be deserializable");
             match (kind, update.diff) {
+                (StateUpdateKind::DeploymentAdmission(admission), Diff::ONE) => {
+                    assert!(self.deployment_admission.replace(admission).is_none());
+                }
+                (StateUpdateKind::DeploymentAdmission(admission), Diff::MINUS_ONE) => {
+                    assert_eq!(self.deployment_admission.take(), Some(admission));
+                }
                 (StateUpdateKind::Config(key, value), Diff::ONE) => {
                     let prev = self.configs.insert(key.key, value.value);
                     assert_eq!(
@@ -963,7 +1316,12 @@ impl ApplyUpdate<StateUpdateKindJson> for UnopenedCatalogStateInner {
                     );
                 }
                 (StateUpdateKind::FenceToken(fence_token), Diff::ONE) => {
-                    current_fence_token.maybe_fence(fence_token)?;
+                    current_fence_token.maybe_fence(
+                        fence_token,
+                        self.configs
+                            .get(READ_PROTECTION_CONFIG)
+                            .is_some_and(|v| *v != 0),
+                    )?;
                 }
                 _ => {}
             }
@@ -983,6 +1341,16 @@ impl ApplyUpdate<StateUpdateKindJson> for UnopenedCatalogStateInner {
 pub(crate) type UnopenedPersistCatalogState =
     PersistHandle<StateUpdateKindJson, UnopenedCatalogStateInner>;
 
+#[derive(Clone, Copy, Debug)]
+enum OpenPurpose<'a> {
+    Bootstrap(&'a BootstrapArgs),
+    Promotion(&'a BootstrapArgs),
+    Join,
+    Prewarm(&'a str),
+    Admit,
+    JoinAdmitted(&'a str),
+}
+
 impl UnopenedPersistCatalogState {
     /// Create a new [`UnopenedPersistCatalogState`] to the catalog state associated with
     /// `organization_id`.
@@ -996,8 +1364,9 @@ impl UnopenedPersistCatalogState {
         version: semver::Version,
         deploy_generation: Option<u64>,
         metrics: Arc<Metrics>,
+        timestamp_oracle: Option<crate::durable::CatalogTimestampOracle>,
     ) -> Result<UnopenedPersistCatalogState, DurableCatalogError> {
-        let catalog_shard_id = shard_id(organization_id, CATALOG_SEED);
+        let catalog_shard_id = catalog_shard_id(organization_id);
         debug!(?catalog_shard_id, "new persist backed catalog state");
 
         // Check the catalog shard version to ensure that we are compatible with the persist
@@ -1081,6 +1450,9 @@ impl UnopenedPersistCatalogState {
         let mut handle = UnopenedPersistCatalogState {
             // Unopened catalogs are always writeable until they're opened in an explicit mode.
             mode: Mode::Writable,
+            is_join: false,
+            initialized_catalog: false,
+            prewarming_plan_build: None,
             since_handle,
             write_handle,
             listen,
@@ -1094,8 +1466,10 @@ impl UnopenedPersistCatalogState {
             catalog_content_version: version,
             bootstrap_complete: false,
             metrics,
+            timestamp_oracle,
             size_at_last_consolidation: None,
             updates_applied: 0,
+            retirement_snapshot: None,
         };
         // If the snapshot is not consolidated, and we see multiple epoch values while applying the
         // updates, then we might accidentally fence ourselves out.
@@ -1142,8 +1516,54 @@ impl UnopenedPersistCatalogState {
         mut self,
         mode: Mode,
         initial_ts: Timestamp,
-        bootstrap_args: &BootstrapArgs,
-    ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        purpose: OpenPurpose<'_>,
+    ) -> Result<Box<PersistCatalogState>, CatalogError> {
+        let bootstrap_args = match purpose {
+            OpenPurpose::Bootstrap(args) | OpenPurpose::Promotion(args) => Some(args),
+            OpenPurpose::Join
+            | OpenPurpose::Prewarm(_)
+            | OpenPurpose::Admit
+            | OpenPurpose::JoinAdmitted(_) => None,
+        };
+        let join = bootstrap_args.is_none();
+        let prewarming_plan_build = match purpose {
+            OpenPurpose::Prewarm(build) | OpenPurpose::JoinAdmitted(build) => {
+                let version = build.parse::<semver::Version>().map_err(|_| {
+                    DurableCatalogError::NotWritable("invalid prewarming build identity".into())
+                })?;
+                if version.cmp_precedence(&self.catalog_content_version)
+                    != std::cmp::Ordering::Equal
+                {
+                    return Err(DurableCatalogError::NotWritable(
+                        "prewarming build identity does not match writer version".into(),
+                    )
+                    .into());
+                }
+                Some(build.to_owned())
+            }
+            _ => None,
+        };
+        // Replica prewarming retains its deployment-scoped metadata authority.
+        // An admitted SQL adapter is an ordinary shared writer, but joins without
+        // initialization or migrations.
+        let prewarming_plan_build = if matches!(purpose, OpenPurpose::Prewarm(_)) {
+            // Real-build admission above is independent of plan decoding. Scope
+            // native prewarming writes to the same shared namespace as readers.
+            prewarming_plan_build.map(|build| {
+                if self
+                    .update_applier
+                    .configs
+                    .get(READ_PROTECTION_CONFIG)
+                    .is_some_and(|value| *value != 0)
+                {
+                    crate::expr_cache::PROTOTYPE_SHARED_PLAN_NAMESPACE.to_owned()
+                } else {
+                    build
+                }
+            })
+        } else {
+            None
+        };
         // It would be nice to use `initial_ts` here, but it comes from the system clock, not the
         // timestamp oracle.
         let mut commit_ts = self.upper;
@@ -1175,44 +1595,248 @@ impl UnopenedPersistCatalogState {
 
         let read_only = matches!(self.mode, Mode::Readonly);
 
-        // Fence out previous catalogs.
+        let protected;
+        let deferred_admission_updates;
+        // Admit this generation with a compare-and-append.
         loop {
             self.sync_to_current_upper().await?;
             commit_ts = max(commit_ts, self.upper);
-            let (fence_updates, current_fenceable_token) = self
+            // Refuse unsupported conversion before fencing an existing deployment
+            // or publishing any admission changes.
+            if !read_only
+                && let Some(&version) = self.update_applier.configs.get(USER_VERSION_KEY)
+                && version < upgrade::MIN_INITIALIZATION_VERSION
+            {
+                return Err(DurableCatalogError::IncompatibleDataVersion {
+                    found_version: version,
+                    min_catalog_version: upgrade::MIN_INITIALIZATION_VERSION,
+                    catalog_version: upgrade::CATALOG_VERSION,
+                }
+                .into());
+            }
+            // Resample provenance inside admission, before fencing or migrations.
+            // A pre-open check alone can race another environment creator.
+            let controller_pending = self
+                .update_applier
+                .configs
+                .get(super::CONTROLLER_INITIALIZATION_COMPLETE_KEY)
+                == Some(&0);
+            let controller_initializer =
+                bootstrap_args.is_some_and(|args| args.controller_initialization);
+            if (controller_initializer && self.is_initialized_inner() && !controller_pending)
+                || (controller_pending
+                    && (join || (matches!(self.mode, Mode::Writable) && !controller_initializer)))
+            {
+                return Err(DurableCatalogError::NotWritable(
+                    "catalog initialization admission does not match controller provenance".into(),
+                )
+                .into());
+            }
+            if controller_pending
+                && controller_initializer
+                && self
+                    .update_applier
+                    .settings
+                    .get(super::CATALOG_CONTENT_VERSION_KEY)
+                    != Some(&self.catalog_content_version.to_string())
+            {
+                return Err(DurableCatalogError::NotWritable(
+                    "unfinished controller initialization requires its original build version"
+                        .into(),
+                )
+                .into());
+            }
+            let protection_enabled = self
+                .update_applier
+                .configs
+                .get(READ_PROTECTION_CONFIG)
+                .is_some_and(|v| *v != 0);
+            if join || (protection_enabled && matches!(self.mode, Mode::Writable)) {
+                if !self.is_initialized_inner() {
+                    return Err(DurableCatalogError::Uninitialized.into());
+                }
+                if !protection_enabled {
+                    return Err(DurableCatalogError::NotWritable(
+                        "joining requires catalog read protection".into(),
+                    )
+                    .into());
+                }
+                let version = self.update_applier.configs.get(USER_VERSION_KEY).copied();
+                if version != Some(crate::durable::upgrade::CATALOG_VERSION) {
+                    return Err(DurableCatalogError::NotWritable(
+                        "joining requires the current catalog version".into(),
+                    )
+                    .into());
+                }
+            }
+            let durable_generation = self.fenceable_token.token().map(|t| t.deploy_generation);
+            let (mut fence_updates, current_fenceable_token) = self
                 .fenceable_token
-                .generate_unfenced_token(self.mode)?
+                .generate_unfenced_token(self.mode, !protection_enabled && !join, !join)?
                 .ok_or_else(|| {
                     DurableCatalogError::Internal(
                         "catalog should not have fenced before opening".to_string(),
                     )
                 })?;
+            let admitted_generation = current_fenceable_token
+                .token()
+                .expect("admitted token")
+                .deploy_generation;
+            if !join
+                && protection_enabled
+                && durable_generation.is_some_and(|generation| generation > admitted_generation)
+            {
+                return Err(DurableCatalogError::NotWritable(
+                    "cannot move active execution authority to an older deployment".into(),
+                )
+                .into());
+            }
+            // Bootstrap may initialize or resume its own generation, but shared
+            // execution authority changes only through explicit promotion.
+            if protection_enabled
+                && matches!(self.mode, Mode::Writable)
+                && matches!(purpose, OpenPurpose::Bootstrap(_))
+                && durable_generation != Some(admitted_generation)
+            {
+                return Err(DurableCatalogError::NotWritable(
+                    "protected catalogs change active authority only through promotion".into(),
+                )
+                .into());
+            }
+            if controller_pending && durable_generation != Some(admitted_generation) {
+                return Err(DurableCatalogError::NotWritable(
+                    "unfinished initialization requires its original deployment generation".into(),
+                )
+                .into());
+            }
+            if protection_enabled
+                && durable_generation.is_some_and(|generation| generation < admitted_generation)
+                && matches!(
+                    purpose,
+                    OpenPurpose::Promotion(_)
+                        | OpenPurpose::Admit
+                        | OpenPurpose::Prewarm(_)
+                        | OpenPurpose::JoinAdmitted(_)
+                )
+            {
+                // Revalidate on every CAS attempt. A serving writer can add a
+                // targeted MV after prewarming starts or promotion is authorized.
+                super::promotion::validate_native_promotion(
+                    self.snapshot.iter().map(|(kind, _, _)| kind),
+                )?;
+            }
+            if matches!(purpose, OpenPurpose::Join)
+                && durable_generation != Some(admitted_generation)
+            {
+                return Err(DurableCatalogError::NotWritable(
+                    "joining cannot promote the deployment generation".into(),
+                )
+                .into());
+            }
             debug!(
                 ?self.upper,
                 ?self.fenceable_token,
                 ?current_fenceable_token,
                 "fencing previous catalogs"
             );
-            if matches!(self.mode, Mode::Writable) {
-                match self
-                    .compare_and_append(fence_updates.clone(), commit_ts)
-                    .await
+            let promoting = !join
+                && durable_generation.is_some_and(|generation| generation < admitted_generation);
+            let defer_admission = matches!(self.mode, Mode::Writable)
+                && !protection_enabled
+                && self
+                    .update_applier
+                    .configs
+                    .get(USER_VERSION_KEY)
+                    .is_some_and(|version| *version < crate::durable::upgrade::CATALOG_VERSION);
+            let mut admission_updates = Vec::new();
+            let admission = if matches!(self.mode, Mode::Writable) {
+                let previous = self.update_applier.deployment_admission.as_ref();
+                if matches!(purpose, OpenPurpose::JoinAdmitted(_))
+                    && !previous.is_some_and(|admission| {
+                        admission.members.contains_key(&admitted_generation)
+                    })
                 {
+                    return Err(DurableCatalogError::NotWritable(
+                        "joining requires an initialized deployment".into(),
+                    )
+                    .into());
+                }
+                let mut admission = match previous {
+                    Some(value) => value.clone(),
+                    None if protection_enabled => {
+                        return Err(DurableCatalogError::NotWritable(
+                            "protected catalog is missing deployment admission metadata".into(),
+                        )
+                        .into());
+                    }
+                    None => {
+                        DeploymentAdmission::initial(self.persist_client.build_version().clone())
+                    }
+                };
+                admission.admit(
+                    admitted_generation,
+                    self.persist_client.build_version(),
+                    !protection_enabled && !join,
+                    (!protection_enabled && promoting).then_some(admitted_generation),
+                )?;
+                if previous != Some(&admission) {
+                    if let Some(previous) = previous {
+                        admission_updates.push((
+                            StateUpdateKind::DeploymentAdmission(previous.clone()),
+                            Diff::MINUS_ONE,
+                        ));
+                    }
+                    admission_updates.push((
+                        StateUpdateKind::DeploymentAdmission(admission.clone()),
+                        Diff::ONE,
+                    ));
+                }
+                Some(admission)
+            } else {
+                None
+            };
+            if !defer_admission {
+                fence_updates.append(&mut admission_updates);
+            }
+            let fence_updates: Vec<_> = fence_updates
+                .into_iter()
+                .map(|(row, diff)| (StateUpdateKindJson::from(row), diff))
+                .collect();
+            // Protected promotion changes execution authority, not membership
+            // or reader lifetime. Explicit retirement owns their cleanup.
+            if matches!(self.mode, Mode::Writable) {
+                match self.compare_and_append(fence_updates, commit_ts).await {
                     Ok(upper) => {
                         commit_ts = upper;
                     }
-                    Err(CompareAndAppendError::Fence(e)) => return Err(e.into()),
+                    Err(CompareAndAppendError::Durable(error)) => return Err(error.into()),
                     Err(e @ CompareAndAppendError::UpperMismatch { .. }) => {
                         warn!("catalog write failed due to upper mismatch, retrying: {e:?}");
                         continue;
                     }
                 }
             }
+            protected = protection_enabled;
+            if protection_enabled {
+                if let Some(admission) = admission {
+                    // Only the successful admission CAS authorizes this target.
+                    // Retried attempts must not expose speculative advancement.
+                    self.persist_client
+                        .set_state_version_target(admission.persist_target)
+                        .map_err(|error| DurableCatalogError::NotWritable(error.to_string()))?;
+                }
+            }
+            deferred_admission_updates = admission_updates;
             self.fenceable_token = current_fenceable_token;
             break;
         }
 
-        if matches!(self.mode, Mode::Writable) {
+        // Surviving admitted versions still depend on the current shared schema
+        // and content version. Promotion reconstructs it without migrations or
+        // shared initialization, just like a joining adapter.
+        let join = join || (protected && matches!(purpose, OpenPurpose::Promotion(_)));
+
+        if !join && matches!(self.mode, Mode::Writable) {
             // One-time migration: The catalog previously used `CONTROLLER_CRITICAL_SINCE` for its
             // since handle. Now it uses its own `CATALOG_CRITICAL_SINCE`, to free
             // `CONTROLLER_CRITICAL_SINCE` up for the storage controller. The catalog and
@@ -1271,8 +1895,17 @@ impl UnopenedPersistCatalogState {
         drop(audit_logs);
 
         // Perform data migrations.
-        if is_initialized && !read_only {
+        if is_initialized && !read_only && !join {
             commit_ts = upgrade(&mut self, commit_ts).await?;
+        }
+        if !deferred_admission_updates.is_empty() {
+            // Historical decoders must see only their own schema. The exclusive
+            // fence is already durable, but admission must wait for the upgrade.
+            // Publish under that fence and upper before exposing the opened catalog.
+            commit_ts = self
+                .compare_and_append(deferred_admission_updates, commit_ts)
+                .await
+                .map_err(|e| e.unwrap_fence_error())?;
         }
 
         debug!(
@@ -1282,6 +1915,9 @@ impl UnopenedPersistCatalogState {
         );
         let mut catalog = PersistCatalogState {
             mode: self.mode,
+            is_join: join,
+            initialized_catalog: false,
+            prewarming_plan_build,
             since_handle: self.since_handle,
             write_handle: self.write_handle,
             listen: self.listen,
@@ -1295,8 +1931,10 @@ impl UnopenedPersistCatalogState {
             catalog_content_version: self.catalog_content_version,
             bootstrap_complete: false,
             metrics: self.metrics,
+            timestamp_oracle: self.timestamp_oracle,
             size_at_last_consolidation: None,
             updates_applied: 0,
+            retirement_snapshot: None,
         };
         catalog.metrics.collection_entries.reset();
         // Normally, `collection_entries` is updated in `apply_updates`. The audit log updates skip
@@ -1312,69 +1950,81 @@ impl UnopenedPersistCatalogState {
         });
         catalog.apply_updates_and_consolidate(updates)?;
 
+        if join {
+            return Ok(Box::new(catalog));
+        }
+
         let catalog_content_version = catalog.catalog_content_version.to_string();
-        let txn = if is_initialized {
-            let mut txn = catalog.transaction_unchecked().await?;
+        loop {
+            let mut txn =
+                match catalog.transaction_unchecked().await {
+                    Ok(txn) => txn,
+                    Err(CatalogError::Durable(DurableCatalogError::CatalogOutOfSync {
+                        ..
+                    })) if protected => continue,
+                    Err(error) => return Err(error),
+                };
+            // Resample on every attempt so a conflicting initializer cannot
+            // transfer initialization provenance to this handle.
+            let initializing = txn.get_config(USER_VERSION_KEY.into()).is_none();
+            let txn = if !initializing {
+                // Ad-hoc migration: Initialize the `migration_version` expected by adapter to be
+                // present in existing catalogs.
+                //
+                // Note: Need to exclude read-only catalog mode here, because in that mode all
+                // transactions are expected to be no-ops.
+                // TODO: remove this once we only support upgrades from version >= 0.164
+                // An interrupted controller creation has not run builtin
+                // initialization yet. Backfilling would suppress native birth.
+                let controller_pending =
+                    txn.get_config(super::CONTROLLER_INITIALIZATION_COMPLETE_KEY.into()) == Some(0);
+                if txn.get_setting("migration_version".into()).is_none()
+                    && mode != Mode::Readonly
+                    && !controller_pending
+                {
+                    let old_version = txn.get_catalog_content_version();
+                    txn.set_setting("migration_version".into(), old_version.map(Into::into))?;
+                }
 
-            // Ad-hoc migration: Initialize the `migration_version` expected by adapter to be
-            // present in existing catalogs.
-            //
-            // Note: Need to exclude read-only catalog mode here, because in that mode all
-            // transactions are expected to be no-ops.
-            // TODO: remove this once we only support upgrades from version >= 0.164
-            if txn.get_setting("migration_version".into()).is_none() && mode != Mode::Readonly {
-                let old_version = txn.get_catalog_content_version();
-                txn.set_setting("migration_version".into(), old_version.map(Into::into))?;
+                // Only an exclusive open invalidates every previous owner.
+                if !protected && mode != Mode::Readonly {
+                    txn.remove_ephemeral_items_for_owners(None);
+                }
+
+                // Protected participants share the initialized schema. A restart
+                // must not raise the content floor above surviving older builds.
+                if !protected {
+                    txn.set_catalog_content_version(catalog_content_version.clone())?;
+                }
+                txn
+            } else {
+                initialize::initialize(
+                    &mut txn,
+                    bootstrap_args.expect("ordinary open has bootstrap arguments"),
+                    initial_ts.into(),
+                    catalog_content_version.clone(),
+                )
+                .await?;
+                txn
+            };
+
+            if read_only {
+                let (txn_batch, _) = txn.into_parts()?;
+                // The upper here doesn't matter because we are only applying the updates in memory.
+                let updates = StateUpdate::from_txn_batch_ts(txn_batch, catalog.upper);
+                catalog.apply_updates_and_consolidate(updates)?;
+            } else {
+                match txn.commit_internal(commit_ts).await {
+                    Ok(_) => {
+                        catalog.initialized_catalog = initializing && mode == Mode::Writable;
+                    }
+                    Err(CatalogError::Durable(DurableCatalogError::CatalogOutOfSync {
+                        ..
+                    })) if protected => continue,
+                    Err(error) => return Err(error),
+                }
             }
-
-            // Opening the catalog with write intent fences out every previous
-            // catalog owner, so all sessions served by previous owners are
-            // dead. Reclaim the temporary items they owned here, before
-            // anything else reads the catalog.
-            //
-            // NOTE: This only reclaims on the fence, which covers a
-            // single-writer world where every crash is followed by some
-            // process's writable open. Once several serving envds run
-            // concurrently, a peer crash triggers no fence here, so
-            // reclaiming its sessions' items needs the durable
-            // envd-heartbeat mechanism described in the durable temporary
-            // objects design doc.
-            if mode != Mode::Readonly {
-                txn.remove_ephemeral_items();
-            }
-
-            txn.set_catalog_content_version(catalog_content_version)?;
-            txn
-        } else {
-            soft_assert_eq_no_log!(
-                catalog
-                    .snapshot
-                    .iter()
-                    .filter(|(kind, _, _)| !matches!(kind, StateUpdateKind::FenceToken(_)))
-                    .count(),
-                0,
-                "trace should not contain any updates for an uninitialized catalog: {:#?}",
-                catalog.snapshot
-            );
-
-            let mut txn = catalog.transaction_unchecked().await?;
-            initialize::initialize(
-                &mut txn,
-                bootstrap_args,
-                initial_ts.into(),
-                catalog_content_version,
-            )
-            .await?;
-            txn
-        };
-
-        if read_only {
-            let (txn_batch, _) = txn.into_parts()?;
-            // The upper here doesn't matter because we are only applying the updates in memory.
-            let updates = StateUpdate::from_txn_batch_ts(txn_batch, catalog.upper);
-            catalog.apply_updates_and_consolidate(updates)?;
-        } else {
-            txn.commit_internal(commit_ts).await?;
+            break;
         }
 
         if matches!(catalog.mode, Mode::Writable) {
@@ -1407,6 +2057,30 @@ impl UnopenedPersistCatalogState {
         }
 
         Ok(Box::new(catalog))
+    }
+
+    async fn open_active(
+        mut self: Box<Self>,
+        purpose: OpenPurpose<'_>,
+    ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        // Discover the durable generation, not the pending deployment's generation.
+        let durable_token = self.fenceable_token.validate()?;
+        self.fenceable_token = FenceableToken::Initializing {
+            durable_token,
+            current_deploy_generation: None,
+        };
+        self.sync_to_current_upper().await?;
+        let token = self
+            .fenceable_token
+            .validate()?
+            .ok_or(DurableCatalogError::Uninitialized)?;
+        self.fenceable_token = FenceableToken::Initializing {
+            durable_token: Some(token.clone()),
+            current_deploy_generation: Some(token.deploy_generation),
+        };
+        Ok(self
+            .open_inner(Mode::Writable, Timestamp::minimum(), purpose)
+            .await?)
     }
 
     /// Reports if the catalog state has been initialized.
@@ -1471,9 +2145,14 @@ impl OpenableDurableCatalogState for UnopenedPersistCatalogState {
         initial_ts: Timestamp,
         bootstrap_args: &BootstrapArgs,
     ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
-        self.open_inner(Mode::Savepoint, initial_ts, bootstrap_args)
+        Ok(self
+            .open_inner(
+                Mode::Savepoint,
+                initial_ts,
+                OpenPurpose::Bootstrap(bootstrap_args),
+            )
             .boxed()
-            .await
+            .await?)
     }
 
     #[mz_ore::instrument]
@@ -1481,9 +2160,14 @@ impl OpenableDurableCatalogState for UnopenedPersistCatalogState {
         mut self: Box<Self>,
         bootstrap_args: &BootstrapArgs,
     ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
-        self.open_inner(Mode::Readonly, EpochMillis::MIN.into(), bootstrap_args)
+        Ok(self
+            .open_inner(
+                Mode::Readonly,
+                EpochMillis::MIN.into(),
+                OpenPurpose::Bootstrap(bootstrap_args),
+            )
             .boxed()
-            .await
+            .await?)
     }
 
     #[mz_ore::instrument]
@@ -1492,9 +2176,74 @@ impl OpenableDurableCatalogState for UnopenedPersistCatalogState {
         initial_ts: Timestamp,
         bootstrap_args: &BootstrapArgs,
     ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
-        self.open_inner(Mode::Writable, initial_ts, bootstrap_args)
+        Ok(self
+            .open_inner(
+                Mode::Writable,
+                initial_ts,
+                OpenPurpose::Bootstrap(bootstrap_args),
+            )
             .boxed()
-            .await
+            .await?)
+    }
+
+    #[mz_ore::instrument]
+    async fn open_for_promotion(
+        self: Box<Self>,
+        initial_ts: Timestamp,
+        bootstrap_args: &BootstrapArgs,
+    ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        Ok(self
+            .open_inner(
+                Mode::Writable,
+                initial_ts,
+                OpenPurpose::Promotion(bootstrap_args),
+            )
+            .boxed()
+            .await?)
+    }
+
+    async fn join(mut self: Box<Self>) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        Ok(self
+            .open_inner(Mode::Writable, Timestamp::minimum(), OpenPurpose::Join)
+            .await?)
+    }
+
+    async fn join_prewarming(
+        self: Box<Self>,
+        plan_build: &str,
+    ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        Ok(self
+            .open_inner(
+                Mode::Writable,
+                Timestamp::minimum(),
+                OpenPurpose::Prewarm(plan_build),
+            )
+            .await?)
+    }
+
+    async fn admit(self: Box<Self>) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        Ok(self
+            .open_inner(Mode::Writable, Timestamp::minimum(), OpenPurpose::Admit)
+            .await?)
+    }
+
+    async fn join_admitted(
+        self: Box<Self>,
+        plan_build: &str,
+    ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        Ok(self
+            .open_inner(
+                Mode::Writable,
+                Timestamp::minimum(),
+                OpenPurpose::JoinAdmitted(plan_build),
+            )
+            .await?)
+    }
+
+    async fn join_active(
+        mut self: Box<Self>,
+    ) -> Result<Box<dyn DurableCatalogState>, CatalogError> {
+        self.open_active(OpenPurpose::Join).await
     }
 
     #[mz_ore::instrument(level = "debug")]
@@ -1527,22 +2276,24 @@ impl OpenableDurableCatalogState for UnopenedPersistCatalogState {
     }
 
     #[mz_ore::instrument(level = "debug")]
-    async fn get_0dt_deployment_max_wait(&mut self) -> Result<Option<Duration>, CatalogError> {
-        let value = self
-            .get_current_config(WITH_0DT_DEPLOYMENT_MAX_WAIT)
-            .await?;
-        match value {
-            None => Ok(None),
-            Some(millis) => Ok(Some(Duration::from_millis(millis))),
-        }
+    async fn catalog_read_protection_enabled(&mut self) -> Result<bool, CatalogError> {
+        Ok(self
+            .get_current_config(READ_PROTECTION_CONFIG)
+            .await?
+            .is_some_and(|value| value != 0))
+    }
+
+    async fn controller_initialization_pending(&mut self) -> Result<bool, CatalogError> {
+        Ok(self
+            .get_current_config(super::CONTROLLER_INITIALIZATION_COMPLETE_KEY)
+            .await?
+            == Some(0))
     }
 
     #[mz_ore::instrument(level = "debug")]
-    async fn get_0dt_deployment_ddl_check_interval(
-        &mut self,
-    ) -> Result<Option<Duration>, CatalogError> {
+    async fn get_0dt_deployment_max_wait(&mut self) -> Result<Option<Duration>, CatalogError> {
         let value = self
-            .get_current_config(WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL)
+            .get_current_config(WITH_0DT_DEPLOYMENT_MAX_WAIT)
             .await?;
         match value {
             None => Ok(None),
@@ -1610,23 +2361,333 @@ impl OpenableDurableCatalogState for UnopenedPersistCatalogState {
 struct CatalogStateInner {
     /// A trace of all catalog updates that can be consumed by some higher layer.
     updates: VecDeque<memory::objects::StateUpdate>,
+    snapshot: Snapshot,
+    /// Follow the durable latch, rather than freezing the mode at open: adapter
+    /// latches protection after initializing a fresh catalog.
+    protected: bool,
+    deployment_admission: Option<DeploymentAdmission>,
+    runtime_identity: RuntimeIdentity,
+    bootstrap_identity: Option<RuntimeIdentity>,
+}
+
+/// Values used to construct runtime components rather than incremental memory updates.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RuntimeIdentity {
+    read_protection_mode: bool,
+    txn_wal_shard: Option<String>,
+    // Settings initialize bootstrap resources, including expression-cache shards
+    // and authentication state. Unlike SystemConfiguration, they have no live
+    // application path.
+    settings: BTreeMap<String, String>,
 }
 
 impl CatalogStateInner {
     fn new() -> CatalogStateInner {
         CatalogStateInner {
             updates: VecDeque::new(),
+            snapshot: Snapshot::empty(),
+            protected: false,
+            deployment_admission: None,
+            runtime_identity: RuntimeIdentity::default(),
+            bootstrap_identity: None,
+        }
+    }
+    fn apply_snapshot_update(&mut self, update: &StateUpdate<StateUpdateKind>) {
+        fn apply<K, V, KP, VP>(map: &mut imbl::OrdMap<K, V>, key: &KP, value: &VP, diff: Diff)
+        where
+            K: Ord + Clone + RustType<KP>,
+            V: Ord + Clone + Debug + RustType<VP>,
+            KP: Clone,
+            VP: Clone,
+        {
+            let key = K::from_proto(key.clone()).expect("invalid persisted key");
+            let value = V::from_proto(value.clone()).expect("invalid persisted value");
+            if diff == Diff::ONE {
+                assert_eq!(map.insert(key, value), None, "duplicate catalog key");
+            } else {
+                assert_eq!(diff, Diff::MINUS_ONE);
+                assert_eq!(map.remove(&key), Some(value), "catalog retraction mismatch");
+            }
+        }
+        fn apply_named<K, V, KP, VP>(
+            map: &mut imbl::OrdMap<K, V>,
+            index: &mut crate::durable::objects::NameIndex<K>,
+            key: &KP,
+            value: &VP,
+            diff: Diff,
+        ) where
+            K: Ord + Clone + RustType<KP>,
+            V: Ord + Clone + Debug + RustType<VP> + crate::durable::objects::NamedCatalogValue<K>,
+            KP: Clone,
+            VP: Clone,
+        {
+            let key = K::from_proto(key.clone()).expect("invalid persisted key");
+            let value = V::from_proto(value.clone()).expect("invalid persisted value");
+            index.update(value.name_scope(&key), key.clone(), diff.into_inner());
+            if diff == Diff::ONE {
+                assert_eq!(map.insert(key, value), None, "duplicate catalog key");
+            } else {
+                assert_eq!(diff, Diff::MINUS_ONE);
+                assert_eq!(map.remove(&key), Some(value), "catalog retraction mismatch");
+            }
+        }
+        let snapshot = &mut self.snapshot;
+        snapshot.oid_index.apply_update(update);
+        let kind = &update.kind;
+        let diff = update.diff;
+        match kind {
+            StateUpdateKind::AuditLog(_key, ()) => {
+                // Ignore for snapshots.
+            }
+            StateUpdateKind::Cluster(key, value) => {
+                apply_named(
+                    &mut snapshot.clusters,
+                    &mut snapshot.name_indexes.clusters,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::ClusterReplica(key, value) => {
+                apply_named(
+                    &mut snapshot.cluster_replicas,
+                    &mut snapshot.name_indexes.cluster_replicas,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::ClusterReplicaDeclaration(key, value) => {
+                apply_named(
+                    &mut snapshot.cluster_replica_declarations,
+                    &mut snapshot.name_indexes.cluster_replica_declarations,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::AdapterDeclaration(key, value) => {
+                apply_named(
+                    &mut snapshot.adapter_declarations,
+                    &mut snapshot.name_indexes.adapter_declarations,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::ClusterRuntime(key, value) => {
+                apply(&mut snapshot.cluster_runtimes, key, value, diff);
+            }
+            StateUpdateKind::AdapterRuntime(key, value) => {
+                apply(&mut snapshot.adapter_runtimes, key, value, diff);
+            }
+            StateUpdateKind::Comment(key, value) => {
+                apply(&mut snapshot.comments, key, value, diff);
+            }
+            StateUpdateKind::Config(key, value) => {
+                apply(&mut snapshot.configs, key, value, diff);
+            }
+            StateUpdateKind::Database(key, value) => {
+                apply_named(
+                    &mut snapshot.databases,
+                    &mut snapshot.name_indexes.databases,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::DefaultPrivilege(key, value) => {
+                apply(&mut snapshot.default_privileges, key, value, diff);
+            }
+            StateUpdateKind::FenceToken(_) | StateUpdateKind::DeploymentAdmission(_) => {
+                // Admission authority is not mutable through catalog transactions.
+            }
+            StateUpdateKind::IdAllocator(key, value) => {
+                apply(&mut snapshot.id_allocator, key, value, diff);
+            }
+            StateUpdateKind::IntrospectionSourceIndex(key, value) => {
+                apply(&mut snapshot.introspection_sources, key, value, diff);
+            }
+            StateUpdateKind::Item(key, value) => {
+                apply_named(
+                    &mut snapshot.items,
+                    &mut snapshot.name_indexes.items,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::NetworkPolicy(key, value) => {
+                apply_named(
+                    &mut snapshot.network_policies,
+                    &mut snapshot.name_indexes.network_policies,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::Role(key, value) => {
+                apply_named(
+                    &mut snapshot.roles,
+                    &mut snapshot.name_indexes.roles,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::Schema(key, value) => {
+                apply_named(
+                    &mut snapshot.schemas,
+                    &mut snapshot.name_indexes.schemas,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::Setting(key, value) => {
+                apply(&mut snapshot.settings, key, value, diff);
+            }
+            StateUpdateKind::SourceReferences(key, value) => {
+                apply(&mut snapshot.source_references, key, value, diff);
+            }
+            StateUpdateKind::SystemConfiguration(key, value) => {
+                apply(&mut snapshot.system_configurations, key, value, diff);
+            }
+            StateUpdateKind::ClusterSystemConfiguration(key, value) => {
+                apply(
+                    &mut snapshot.cluster_system_configurations,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::ReplicaSystemConfiguration(key, value) => {
+                apply(
+                    &mut snapshot.replica_system_configurations,
+                    key,
+                    value,
+                    diff,
+                );
+            }
+            StateUpdateKind::SystemObjectMapping(key, value) => {
+                apply(&mut snapshot.system_object_mappings, key, value, diff);
+            }
+            StateUpdateKind::SystemPrivilege(key, value) => {
+                apply(&mut snapshot.system_privileges, key, value, diff);
+            }
+            StateUpdateKind::CollectionCompactionBound(key, value) => {
+                apply(&mut snapshot.collection_compaction_bounds, key, value, diff);
+            }
+            StateUpdateKind::MaintainedReadRequirement(key, value) => {
+                apply(&mut snapshot.maintained_read_requirements, key, value, diff);
+            }
+            StateUpdateKind::ClientIncarnation(key, value) => {
+                apply(&mut snapshot.client_incarnations, key, value, diff);
+            }
+            StateUpdateKind::WrittenPlan(key, value) => {
+                apply(&mut snapshot.written_plans, key, value, diff);
+            }
+            StateUpdateKind::ClientReadRequirement(key, value) => {
+                apply(&mut snapshot.client_read_requirements, key, value, diff);
+            }
+            StateUpdateKind::StorageCollectionMetadata(key, value) => {
+                apply(&mut snapshot.storage_collection_metadata, key, value, diff);
+            }
+            StateUpdateKind::UnfinalizedShard(key, ()) => {
+                apply(&mut snapshot.unfinalized_shards, key, &(), diff);
+            }
+            StateUpdateKind::TxnWalShard((), value) => {
+                apply(&mut snapshot.txn_wal_shard, &(), value, diff);
+            }
+            StateUpdateKind::RoleAuth(key, value) => {
+                apply(&mut snapshot.role_auth, key, value, diff);
+            }
         }
     }
 }
 
 impl ApplyUpdate<StateUpdateKind> for CatalogStateInner {
+    fn deployment_is_retired(&self, generation: u64) -> bool {
+        self.deployment_admission
+            .as_ref()
+            .is_some_and(|admission| admission.retired.contains(&generation))
+    }
+
+    fn read_protection_enabled(&self) -> bool {
+        self.protected
+    }
+
+    fn persist_target(&self) -> Option<&semver::Version> {
+        self.protected
+            .then_some(self.deployment_admission.as_ref())
+            .flatten()
+            .map(|admission| &admission.persist_target)
+    }
+
+    fn validate_runtime(&self) -> Result<(), DurableCatalogError> {
+        if let Some(identity) = &self.bootstrap_identity {
+            let field =
+                if identity.read_protection_mode != self.runtime_identity.read_protection_mode {
+                    Some(READ_PROTECTION_CONFIG)
+                } else if identity.txn_wal_shard != self.runtime_identity.txn_wal_shard {
+                    Some("TxnWalShard")
+                } else if identity.settings != self.runtime_identity.settings {
+                    Some("Setting")
+                } else {
+                    None
+                };
+            if let Some(field) = field {
+                return Err(DurableCatalogError::RestartRequired { field });
+            }
+        }
+        Ok(())
+    }
+
     fn apply_update(
         &mut self,
         update: StateUpdate<StateUpdateKind>,
         current_fence_token: &mut FenceableToken,
         metrics: &Arc<Metrics>,
     ) -> Result<Option<StateUpdate<StateUpdateKind>>, FenceError> {
+        if let StateUpdateKind::DeploymentAdmission(admission) = &update.kind {
+            if update.diff == Diff::ONE {
+                assert!(
+                    self.deployment_admission
+                        .replace(admission.clone())
+                        .is_none()
+                );
+            } else {
+                assert_eq!(self.deployment_admission.take(), Some(admission.clone()));
+            }
+        }
+        if let StateUpdateKind::Config(key, value) = &update.kind {
+            if key.key == READ_PROTECTION_CONFIG {
+                self.protected = update.diff == Diff::ONE && value.value != 0;
+                self.runtime_identity.read_protection_mode = self.protected;
+            }
+        }
+        if let StateUpdateKind::TxnWalShard((), value) = &update.kind {
+            self.runtime_identity.txn_wal_shard =
+                (update.diff == Diff::ONE).then(|| value.shard.clone());
+        }
+        if let StateUpdateKind::Setting(key, value) = &update.kind
+            && !matches!(
+                key.name.as_str(),
+                CATALOG_CONTENT_VERSION_KEY | "migration_version"
+            )
+        {
+            // Version markers describe catalog writers and completed migrations,
+            // not resources captured by a running replica's bootstrap.
+            if update.diff == Diff::ONE {
+                self.runtime_identity
+                    .settings
+                    .insert(key.name.clone(), value.value.clone());
+            } else {
+                self.runtime_identity.settings.remove(&key.name);
+            }
+        }
+        self.snapshot.read_protection_index.apply_update(&update);
+        self.apply_snapshot_update(&update);
         if let Some(collection_type) = update.kind.collection_type() {
             metrics
                 .collection_entries
@@ -1648,14 +2709,12 @@ impl ApplyUpdate<StateUpdateKind> for CatalogStateInner {
             // Nothing to due for fence token retractions but wait for the next insertion.
             (StateUpdateKind::FenceToken(_), Diff::MINUS_ONE) => Ok(None),
             (StateUpdateKind::FenceToken(token), Diff::ONE) => {
-                current_fence_token.maybe_fence(token)?;
+                current_fence_token.maybe_fence(token, self.protected)?;
                 Ok(None)
             }
-            (kind, diff) => Ok(Some(StateUpdate {
-                kind,
-                ts: update.ts,
-                diff,
-            })),
+            // Opened catalogs keep current records in the shared typed snapshot.
+            // The generic trace is reserved for historical-schema open/migration.
+            _ => Ok(None),
         }
     }
 }
@@ -1667,13 +2726,141 @@ impl ApplyUpdate<StateUpdateKind> for CatalogStateInner {
 /// so that it can expire its leases. If/when rust gets AsyncDrop, this will be done automatically.
 type PersistCatalogState = PersistHandle<StateUpdateKind, CatalogStateInner>;
 
+/// An independent readonly acquisition consumed by exact-prefix reconstruction.
+#[derive(Debug)]
+pub struct CatalogSnapshotReader {
+    state: Box<PersistCatalogState>,
+}
+
+impl CatalogSnapshotReader {
+    /// Opens an ordinary readonly catalog without a deployment generation override.
+    pub async fn open(
+        persist_client: PersistClient,
+        organization_id: Uuid,
+        version: semver::Version,
+        bootstrap_args: &BootstrapArgs,
+    ) -> Result<Self, CatalogError> {
+        let state = UnopenedPersistCatalogState::new(
+            persist_client,
+            organization_id,
+            version,
+            None,
+            Arc::new(Metrics::new(&mz_ore::metrics::MetricsRegistry::new())),
+            None,
+        )
+        .await?
+        .open_inner(
+            Mode::Readonly,
+            EpochMillis::MIN.into(),
+            OpenPurpose::Bootstrap(bootstrap_args),
+        )
+        .await?;
+        Ok(Self { state })
+    }
+
+    /// Consumes the acquisition at exactly `exclusive_upper`, releasing resources on success or error.
+    ///
+    /// Open before capturing memory. The prefix excludes updates at the upper and later,
+    /// including later fences. Backwards requests and observed fences are errors.
+    pub async fn into_snapshot_at(
+        self,
+        exclusive_upper: Timestamp,
+    ) -> Result<crate::durable::CatalogSnapshot, CatalogError> {
+        let mut state = self.state;
+        let result = async {
+            state.fenceable_token.validate()?;
+            if exclusive_upper < state.upper {
+                return Err(DurableCatalogError::Internal(format!(
+                    "catalog prefix {exclusive_upper} predates acquisition upper {}",
+                    state.upper,
+                ))
+                .into());
+            }
+            state.sync_with_limit(exclusive_upper, true).await?;
+            Ok(crate::durable::CatalogSnapshot {
+                snapshot: state.cached_snapshot()?,
+                updates: state.update_applier.updates.drain(..).collect(),
+                upper: exclusive_upper,
+                deployment_generation: state
+                    .fenceable_token
+                    .token()
+                    .expect("opened catalog has a fence token")
+                    .deploy_generation,
+                is_bootstrap_complete: state.bootstrap_complete,
+            })
+        }
+        .await;
+        state.expire().await;
+        result
+    }
+
+    /// Releases the acquisition without extracting a snapshot.
+    pub async fn expire(self) {
+        self.state.expire().await;
+    }
+}
+
 impl PersistHandle<StateUpdateKind, CatalogStateInner> {
+    fn collection_metadata(
+        &self,
+        ids: &BTreeSet<GlobalId>,
+    ) -> BTreeMap<GlobalId, mz_storage_client::controller::CertifiedCollectionMetadata> {
+        ids.iter()
+            .filter_map(|id| {
+                self.update_applier
+                    .snapshot
+                    .storage_collection_metadata
+                    .get(&crate::durable::objects::StorageCollectionMetadataKey { id: *id })
+                    .map(|value| {
+                        (
+                            *id,
+                            mz_storage_client::controller::CertifiedCollectionMetadata {
+                                shard: value.shard,
+                                compaction_bound: self
+                                    .update_applier
+                                    .snapshot
+                                    .collection_compaction_bounds
+                                    .get(&crate::durable::objects::CollectionCompactionBoundKey {
+                                        id: *id,
+                                    })
+                                    .map(|bound| Antichain::from_iter(bound.frontier)),
+                            },
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    fn prewarming_namespace(&self) -> Option<String> {
+        let own = self.fenceable_token.token().expect("opened identity");
+        let active = self
+            .fenceable_token
+            .durable_token()
+            .expect("opened authority");
+        if self.mode == Mode::Writable && own.deploy_generation > active.deploy_generation {
+            self.prewarming_plan_build.clone()
+        } else {
+            None
+        }
+    }
+
     /// Creates a transaction without validating pending catalog updates.
     async fn transaction_unchecked(&mut self) -> Result<Transaction<'_>, CatalogError> {
         self.metrics.transactions_started.inc();
-        let snapshot = self.snapshot().await?;
+        self.sync_to_current_upper().await?;
+        self.transaction_from_synced_snapshot()
+    }
+
+    fn transaction_from_synced_snapshot(&mut self) -> Result<Transaction<'_>, CatalogError> {
+        let snapshot = self.cached_snapshot()?;
         let commit_ts = self.upper;
-        Transaction::new(self, snapshot, commit_ts)
+        let generation = self
+            .fenceable_token
+            .token()
+            .expect("opened catalog has a generation")
+            .deploy_generation;
+        let namespace = self.prewarming_namespace();
+        Transaction::new(self, snapshot, commit_ts, generation, namespace)
     }
 }
 
@@ -1697,6 +2884,16 @@ impl ReadOnlyDurableCatalogState for PersistCatalogState {
 
     fn is_bootstrap_complete(&self) -> bool {
         self.bootstrap_complete
+    }
+
+    fn deployment_members(&self) -> Option<&BTreeMap<u64, semver::Version>> {
+        if self.mode != Mode::Writable || !self.update_applier.protected {
+            return None;
+        }
+        self.update_applier
+            .deployment_admission
+            .as_ref()
+            .map(|admission| &admission.members)
     }
 
     async fn get_audit_logs(&mut self) -> Result<Vec<VersionedEvent>, CatalogError> {
@@ -1726,20 +2923,26 @@ impl ReadOnlyDurableCatalogState for PersistCatalogState {
 
     #[mz_ore::instrument(level = "debug")]
     async fn get_next_id(&mut self, id_type: &str) -> Result<u64, CatalogError> {
-        self.with_trace(|trace| {
-            Ok(trace
-                .into_iter()
-                .rev()
-                .filter_map(|(kind, _, _)| match kind {
-                    StateUpdateKind::IdAllocator(key, value) if key.name == id_type => {
-                        Some(value.next_id)
-                    }
-                    _ => None,
+        self.with_snapshot(|snapshot| {
+            Ok(snapshot
+                .id_allocator
+                .get(&crate::durable::objects::IdAllocKey {
+                    name: id_type.to_owned(),
                 })
-                .next()
-                .expect("must exist"))
+                .expect("must exist")
+                .next_id)
         })
         .await
+    }
+
+    fn storage_usage_collection_timestamp(&self) -> Option<u64> {
+        self.update_applier
+            .snapshot
+            .configs
+            .get(&crate::durable::objects::ConfigKey {
+                key: crate::durable::STORAGE_USAGE_COLLECTION_TIMESTAMP_KEY.to_owned(),
+            })
+            .map(|value| value.value)
     }
 
     #[mz_ore::instrument(level = "debug")]
@@ -1757,12 +2960,100 @@ impl ReadOnlyDurableCatalogState for PersistCatalogState {
         self.with_snapshot(Ok).await
     }
 
+    fn client_incarnation_retirement(
+        &self,
+    ) -> Result<crate::durable::ClientIncarnationRetirement, CatalogError> {
+        self.validate_runtime()?;
+        if self.mode != Mode::Writable {
+            return Err(DurableCatalogError::NotWritable(
+                "incarnation retirement requires a writable catalog".into(),
+            )
+            .into());
+        }
+        let snapshot = &self.update_applier.snapshot;
+        Ok(crate::durable::ClientIncarnationRetirement {
+            next_id: snapshot
+                .id_allocator
+                .get(&crate::durable::objects::IdAllocKey {
+                    name: crate::durable::CLIENT_INCARNATION_ALLOC_KEY.into(),
+                })
+                .map(|value| value.next_id),
+            live: snapshot
+                .client_incarnations
+                .keys()
+                .map(|key| key.id)
+                .collect(),
+        })
+    }
+
+    async fn collection_metadata_at_current(
+        &mut self,
+        ids: &BTreeSet<GlobalId>,
+    ) -> Result<
+        BTreeMap<GlobalId, mz_storage_client::controller::CertifiedCollectionMetadata>,
+        CatalogError,
+    > {
+        self.validate_runtime()?;
+        if self.mode != Mode::Writable {
+            return Err(DurableCatalogError::NotWritable(
+                "registration certification requires a writable catalog".into(),
+            )
+            .into());
+        }
+        self.sync_to_current_upper().await?;
+        Ok(self.collection_metadata(ids))
+    }
+
+    async fn collection_metadata_for_observations(
+        &mut self,
+        bindings: &BTreeSet<(GlobalId, ShardId)>,
+    ) -> Result<
+        BTreeMap<GlobalId, mz_storage_client::controller::CertifiedCollectionMetadata>,
+        CatalogError,
+    > {
+        self.validate_runtime()?;
+        if self.mode != Mode::Writable {
+            return Err(DurableCatalogError::NotWritable(
+                "observation certification requires a writable catalog".into(),
+            )
+            .into());
+        }
+        self.sync(self.observed_upper()).await?;
+        let ids = bindings.iter().map(|(id, _)| *id).collect();
+        let metadata = self.collection_metadata(&ids);
+        if bindings
+            .iter()
+            .all(|(id, shard)| metadata.get(id).is_some_and(|m| m.shard == *shard))
+        {
+            return Ok(metadata);
+        }
+        // The cached prefix may predate this exact binding's admission. A
+        // different shard under the same ID is not proof of its retirement.
+        self.collection_metadata_at_current(&ids).await
+    }
+
     #[mz_ore::instrument(level = "debug")]
     async fn sync_to_current_updates(
         &mut self,
     ) -> Result<Vec<memory::objects::StateUpdate>, CatalogError> {
-        let upper = self.current_upper().await;
-        self.sync_updates(upper).await
+        self.sync_to_current_updates_if(&|_| true).await
+    }
+
+    async fn sync_to_current_updates_if(
+        &mut self,
+        accept: &(dyn for<'a> Fn(&'a memory::objects::StateUpdate) -> bool + Send + Sync),
+    ) -> Result<Vec<memory::objects::StateUpdate>, CatalogError> {
+        self.sync_to_current_upper().await?;
+        if !self.update_applier.updates.iter().all(accept) {
+            return Err(DurableCatalogError::CatalogOutOfSync {
+                update_count: self.update_applier.updates.len(),
+                upper: self.upper,
+            }
+            .into());
+        }
+        // Listen can overshoot its target. Drain the whole synchronized prefix
+        // so callers can pair these updates with `synced_upper`.
+        Ok(self.update_applier.updates.drain(..).collect())
     }
 
     #[mz_ore::instrument(level = "debug")]
@@ -1813,11 +3104,43 @@ impl ReadOnlyDurableCatalogState for PersistCatalogState {
     async fn current_upper(&mut self) -> Timestamp {
         self.current_upper().await
     }
+
+    fn observed_upper(&self) -> Timestamp {
+        match self.mode {
+            Mode::Writable | Mode::Readonly => {
+                antichain_to_timestamp(self.write_handle.shared_upper()).max(self.upper)
+            }
+            Mode::Savepoint => self.upper,
+        }
+    }
+
+    fn synced_upper(&self) -> Timestamp {
+        self.upper
+    }
+
+    fn active_deployment_generation(&self) -> u64 {
+        self.fenceable_token
+            .durable_token()
+            .expect("opened authority")
+            .deploy_generation
+    }
 }
 
 #[async_trait]
 #[allow(mismatched_lifetime_syntaxes)]
 impl DurableCatalogState for PersistCatalogState {
+    async fn retire_deployment(&mut self, generation: u64) -> Result<bool, CatalogError> {
+        let result = self.retire_deployment_inner(generation).await;
+        if !matches!(result, Ok(false)) {
+            self.retirement_snapshot = None;
+        }
+        result
+    }
+
+    fn discard_retirement_preparation(&mut self) {
+        self.retirement_snapshot = None;
+    }
+
     fn is_read_only(&self) -> bool {
         matches!(self.mode, Mode::Readonly)
     }
@@ -1826,9 +3149,21 @@ impl DurableCatalogState for PersistCatalogState {
         matches!(self.mode, Mode::Savepoint)
     }
 
+    fn is_join(&self) -> bool {
+        self.is_join
+    }
+
+    fn initialized_catalog(&self) -> bool {
+        self.initialized_catalog
+    }
+
     async fn mark_bootstrap_complete(&mut self) {
+        if !self.bootstrap_complete {
+            self.update_applier.bootstrap_identity =
+                Some(self.update_applier.runtime_identity.clone());
+        }
         self.bootstrap_complete = true;
-        if matches!(self.mode, Mode::Writable) {
+        if matches!(self.mode, Mode::Writable) && !self.is_join {
             self.since_handle
                 .upgrade_version()
                 .await
@@ -1838,17 +3173,33 @@ impl DurableCatalogState for PersistCatalogState {
 
     #[mz_ore::instrument(level = "debug")]
     async fn transaction(&mut self) -> Result<Transaction, CatalogError> {
-        let mut txn = self.transaction_unchecked().await?;
-        txn.ensure_not_out_of_sync().await?;
-        Ok(txn)
+        self.metrics.transactions_started.inc();
+        self.sync_to_current_upper().await?;
+        // Reject a stale projection before opening a transaction from the shared snapshot.
+        self.ensure_not_out_of_sync(self.upper).await?;
+        self.transaction_from_synced_snapshot()
+    }
+
+    async fn transaction_at_synced_upper(&mut self) -> Result<Transaction, CatalogError> {
+        self.metrics.transactions_started.inc();
+        self.ensure_not_out_of_sync(self.upper).await?;
+        self.transaction_from_synced_snapshot()
     }
 
     fn transaction_from_snapshot(
         &mut self,
         snapshot: Snapshot,
     ) -> Result<DryRunTransaction, CatalogError> {
+        self.validate_runtime()?;
         let commit_ts = self.upper;
-        Transaction::new(self, snapshot, commit_ts).map(DryRunTransaction::new)
+        let generation = self
+            .fenceable_token
+            .token()
+            .expect("opened catalog has a generation")
+            .deploy_generation;
+        let namespace = self.prewarming_namespace();
+        Transaction::new(self, snapshot, commit_ts, generation, namespace)
+            .map(DryRunTransaction::new)
     }
 
     #[mz_ore::instrument(level = "debug")]
@@ -1862,30 +3213,76 @@ impl DurableCatalogState for PersistCatalogState {
         if amount == 0 {
             return Ok(Vec::new());
         }
-        let mut txn = self.transaction_unchecked().await?;
-        let ids = txn.get_and_increment_id_by(id_type.to_string(), amount)?;
-        txn.commit_internal(commit_ts).await?;
+        let ids = loop {
+            let mut txn = self.transaction_unchecked().await?;
+            let ids = txn.get_and_increment_id_by(id_type.to_string(), amount)?;
+            fail::fail_point!("catalog_allocate_id_before_commit");
+            match txn.commit_internal(commit_ts).await {
+                Ok(_) => break ids,
+                Err(CatalogError::Durable(DurableCatalogError::CatalogOutOfSync { .. })) => {
+                    // Recompute from the synchronized snapshot, without draining the
+                    // memory updates owed to this handle's projection.
+                }
+                Err(error) => return Err(error),
+            }
+        };
         self.metrics
             .allocate_id_seconds
             .observe(start.elapsed().as_secs_f64());
         Ok(ids)
     }
 
+    async fn try_allocate_ids(
+        &mut self,
+        id_type: &str,
+        amount: u64,
+        commit_ts: Timestamp,
+    ) -> Result<Vec<u64>, CatalogError> {
+        if amount == 0 {
+            return Ok(Vec::new());
+        }
+        let mut txn = self.transaction_unchecked().await?;
+        let ids = txn.get_and_increment_id_by(id_type.to_owned(), amount)?;
+        fail::fail_point!("catalog_allocate_id_before_commit");
+        txn.commit_internal_once(commit_ts).await?;
+        Ok(ids)
+    }
+
+    #[mz_ore::instrument(level = "debug")]
+    async fn claim_storage_usage_interval(
+        &mut self,
+        interval_start: u64,
+        collection_timestamp: u64,
+        commit_ts: Timestamp,
+    ) -> Result<Option<u64>, CatalogError> {
+        let mut txn = self.transaction_unchecked().await?;
+        let Some(batch_id) =
+            txn.claim_storage_usage_interval(interval_start, collection_timestamp)?
+        else {
+            return Ok(None);
+        };
+        txn.commit_internal_once(commit_ts).await?;
+        Ok(Some(batch_id))
+    }
+
     #[mz_ore::instrument(level = "debug")]
     async fn commit_transaction(
         &mut self,
         txn_batch: TransactionBatch,
-        commit_ts: Timestamp,
+        commit_ts: crate::durable::CatalogCommitTimestamp,
+        retry_empty_progress: bool,
     ) -> Result<Timestamp, CatalogError> {
         async fn commit_transaction_inner(
             catalog: &mut PersistCatalogState,
             txn_batch: TransactionBatch,
-            commit_ts: Timestamp,
+            commit_ts: crate::durable::CatalogCommitTimestamp,
+            retry_empty_progress: bool,
         ) -> Result<Timestamp, CatalogError> {
+            catalog.validate_runtime()?;
             // If the transaction is empty then we don't error, even in read-only mode.
             // This is mostly for legacy reasons (i.e. with enough elbow grease this
             // behavior can be changed without breaking any fundamental assumptions).
-            if catalog.mode == Mode::Readonly {
+            if catalog.is_read_only() {
                 let updates: Vec<_> = StateUpdate::from_txn_batch(txn_batch).collect();
                 if !updates.is_empty() {
                     let collection_types: Vec<_> = updates
@@ -1913,31 +3310,23 @@ impl DurableCatalogState for PersistCatalogState {
             debug!("committing updates: {updates:?}");
 
             // Empty upper progress does not invalidate the transaction.
-            let mut commit_ts = max(commit_ts, catalog.upper);
+            let commit_ts = commit_ts.advance_to(catalog.upper);
 
             let next_upper = match catalog.mode {
-                Mode::Writable => loop {
-                    let updates_applied_before = catalog.updates_applied;
-                    match catalog.compare_and_append(updates.clone(), commit_ts).await {
-                        Ok(next_upper) => break next_upper,
-                        Err(CompareAndAppendError::Fence(e)) => return Err(e.into()),
-                        Err(CompareAndAppendError::UpperMismatch { actual_upper, .. }) => {
-                            // The mismatch synchronized the handle. Retry only if it applied no
-                            // content.
-                            catalog
-                                .classify_upper_mismatch(updates_applied_before, actual_upper)?;
-                            commit_ts = max(commit_ts, catalog.upper);
-                        }
-                    }
-                },
+                Mode::Writable => {
+                    catalog
+                        .commit_exact_prefix(updates, commit_ts, retry_empty_progress)
+                        .await?
+                }
                 Mode::Savepoint => {
                     let updates = updates.into_iter().map(|(kind, diff)| StateUpdate {
                         kind,
-                        ts: commit_ts,
+                        ts: commit_ts.lower_bound(),
                         diff,
                     });
                     catalog.apply_updates_and_consolidate(updates)?;
-                    catalog.upper = commit_ts.step_forward();
+                    catalog.validate_runtime()?;
+                    catalog.upper = commit_ts.lower_bound().step_forward();
                     catalog.upper
                 }
                 Mode::Readonly => unreachable!("handled above"),
@@ -1947,7 +3336,7 @@ impl DurableCatalogState for PersistCatalogState {
         }
         self.metrics.transaction_commits.inc();
         let histogram = self.metrics.transaction_commit_latency_seconds.clone();
-        commit_transaction_inner(self, txn_batch, commit_ts)
+        commit_transaction_inner(self, txn_batch, commit_ts, retry_empty_progress)
             .wall_time()
             .observe(histogram)
             .await
@@ -1956,39 +3345,53 @@ impl DurableCatalogState for PersistCatalogState {
     #[mz_ore::instrument(level = "debug")]
     async fn advance_upper(&mut self, new_upper: Timestamp) -> Result<(), CatalogError> {
         loop {
-            if self.upper >= new_upper {
-                // This does not consult Persist. It only revalidates a fence already cached by
-                // this handle, since a sync can advance `upper` while recording the fence.
-                self.fenceable_token.validate()?;
+            if self.try_advance_upper(new_upper).await? {
                 return Ok(());
             }
+        }
+    }
 
-            match self.mode {
-                Mode::Writable => {}
-                Mode::Savepoint => {
-                    self.upper = new_upper;
-                    return Ok(());
-                }
-                Mode::Readonly => {
-                    return Err(DurableCatalogError::NotWritable(
-                        "cannot advance upper of a read-only catalog".into(),
-                    )
-                    .into());
-                }
+    async fn try_advance_upper(&mut self, new_upper: Timestamp) -> Result<bool, CatalogError> {
+        self.validate_runtime()?;
+        if self.upper >= new_upper {
+            // This does not consult Persist. It only revalidates a fence already cached by
+            // this handle, since a sync can advance `upper` while recording the fence.
+            self.fenceable_token.validate()?;
+            return Ok(true);
+        }
+
+        match self.mode {
+            Mode::Writable => {}
+            Mode::Savepoint => {
+                self.upper = new_upper;
+                return Ok(true);
             }
+            Mode::Readonly => {
+                return Err(DurableCatalogError::NotWritable(
+                    "cannot advance upper of a read-only catalog".into(),
+                )
+                .into());
+            }
+        }
 
-            let updates_applied_before = self.updates_applied;
-            match self.compare_and_append_inner([], new_upper).await {
-                Ok(()) => {
-                    self.upper = new_upper;
-                    // No sync needed since no data was written.
-                    return Ok(());
-                }
-                Err(CompareAndAppendError::Fence(e)) => return Err(e.into()),
-                Err(CompareAndAppendError::UpperMismatch { actual_upper, .. }) => {
-                    // The mismatch synchronized the handle. Retry only if it applied no content.
-                    self.classify_upper_mismatch(updates_applied_before, actual_upper)?;
-                }
+        // This only certifies an empty catalog prefix. In particular, a
+        // table writer calls it before its own durable append, so it must
+        // not announce completion of that writer's timestamp.
+        match self
+            .compare_and_append_inner([], new_upper.step_back().expect("advancing upper"), None)
+            .await
+        {
+            Ok(_) => {
+                self.upper = new_upper;
+                // No sync needed since no data was written.
+                Ok(true)
+            }
+            Err(CompareAndAppendError::Durable(error)) => Err(error.into()),
+            Err(CompareAndAppendError::UpperMismatch { .. }) => {
+                // Empty progress has no snapshot-dependent decisions. The sync
+                // retains content updates for the caller's projection.
+                self.validate_runtime()?;
+                Ok(self.upper >= new_upper)
             }
         }
     }
@@ -1996,6 +3399,11 @@ impl DurableCatalogState for PersistCatalogState {
     fn shard_id(&self) -> ShardId {
         self.shard_id
     }
+}
+
+/// The catalog shard that bootstraps an organization's durable admission authority.
+pub fn catalog_shard_id(organization_id: Uuid) -> ShardId {
+    shard_id(organization_id, CATALOG_SEED)
 }
 
 /// Deterministically generate a shard ID for the given `organization_id` and `seed`.
@@ -2111,14 +3519,27 @@ impl Trace {
                 StateUpdateKind::ClusterReplica(k, v) => {
                     trace.cluster_replicas.values.push(((k, v), ts, diff))
                 }
+                StateUpdateKind::ClusterReplicaDeclaration(k, v) => trace
+                    .cluster_replica_declarations
+                    .values
+                    .push(((k, v), ts, diff)),
+                StateUpdateKind::AdapterDeclaration(k, v) => {
+                    trace.adapter_declarations.values.push(((k, v), ts, diff))
+                }
+                StateUpdateKind::ClusterRuntime(k, v) => {
+                    trace.cluster_runtimes.values.push(((k, v), ts, diff))
+                }
+                StateUpdateKind::AdapterRuntime(k, v) => {
+                    trace.adapter_runtimes.values.push(((k, v), ts, diff))
+                }
                 StateUpdateKind::Comment(k, v) => trace.comments.values.push(((k, v), ts, diff)),
                 StateUpdateKind::Config(k, v) => trace.configs.values.push(((k, v), ts, diff)),
                 StateUpdateKind::Database(k, v) => trace.databases.values.push(((k, v), ts, diff)),
                 StateUpdateKind::DefaultPrivilege(k, v) => {
                     trace.default_privileges.values.push(((k, v), ts, diff))
                 }
-                StateUpdateKind::FenceToken(_) => {
-                    // Fence token not included in trace.
+                StateUpdateKind::FenceToken(_) | StateUpdateKind::DeploymentAdmission(_) => {
+                    // Admission authority is not a transactional collection.
                 }
                 StateUpdateKind::IdAllocator(k, v) => {
                     trace.id_allocator.values.push(((k, v), ts, diff))
@@ -2153,6 +3574,24 @@ impl Trace {
                 StateUpdateKind::SystemPrivilege(k, v) => {
                     trace.system_privileges.values.push(((k, v), ts, diff))
                 }
+                StateUpdateKind::CollectionCompactionBound(k, v) => trace
+                    .collection_compaction_bounds
+                    .values
+                    .push(((k, v), ts, diff)),
+                StateUpdateKind::MaintainedReadRequirement(k, v) => trace
+                    .maintained_read_requirements
+                    .values
+                    .push(((k, v), ts, diff)),
+                StateUpdateKind::ClientIncarnation(k, v) => {
+                    trace.client_incarnations.values.push(((k, v), ts, diff))
+                }
+                StateUpdateKind::WrittenPlan(k, v) => {
+                    trace.written_plans.values.push(((k, v), ts, diff))
+                }
+                StateUpdateKind::ClientReadRequirement(k, v) => trace
+                    .client_read_requirements
+                    .values
+                    .push(((k, v), ts, diff)),
                 StateUpdateKind::StorageCollectionMetadata(k, v) => trace
                     .storage_collection_metadata
                     .values
@@ -2177,6 +3616,7 @@ impl UnopenedPersistCatalogState {
         &mut self,
         key: T::Key,
         value: T::Value,
+        force: bool,
     ) -> Result<Option<T::Value>, CatalogError>
     where
         T::Key: PartialEq + Eq + Debug + Clone,
@@ -2187,6 +3627,14 @@ impl UnopenedPersistCatalogState {
             let value = value.clone();
             let snapshot = self.current_snapshot().await?;
             let trace = Trace::from_snapshot(snapshot);
+            if !force
+                && let Some(reason) =
+                    trace.live_mutation_reason(mz_ore::now::SYSTEM_TIME().into(), self.upper)
+            {
+                return Err(DurableCatalogError::NotWritable(format!(
+                    "refusing to edit a live environment: {reason}; use --force to override the liveness check"
+                )).into());
+            }
             let collection_trace = T::collection_trace(trace);
             let prev_values: Vec<_> = collection_trace
                 .values
@@ -2208,28 +3656,19 @@ impl UnopenedPersistCatalogState {
                 .map(|((k, v), _, _)| (T::update(k, v), Diff::MINUS_ONE))
                 .collect();
             updates.push((T::update(key, value), Diff::ONE));
-            // We must fence out all other catalogs, if we haven't already, since we are writing.
-            match self.fenceable_token.generate_unfenced_token(self.mode)? {
-                Some((fence_updates, current_fenceable_token)) => {
-                    updates.extend(fence_updates.clone());
-                    match self.compare_and_append(updates, self.upper).await {
-                        Ok(_) => {
-                            self.fenceable_token = current_fenceable_token;
-                            break prev_value;
-                        }
-                        Err(CompareAndAppendError::Fence(e)) => return Err(e.into()),
-                        Err(e @ CompareAndAppendError::UpperMismatch { .. }) => {
-                            warn!("catalog write failed due to upper mismatch, retrying: {e:?}");
-                            continue;
-                        }
+            // Manual mutations never acquire exclusive ownership or promote.
+            let token = self.fenceable_token.generate_admin_token()?;
+            match self.compare_and_append(updates, self.upper).await {
+                Ok(_) => {
+                    if let Some(token) = token {
+                        self.fenceable_token = token;
                     }
-                }
-                None => {
-                    self.compare_and_append(updates, self.upper)
-                        .await
-                        .map_err(|e| e.unwrap_fence_error())?;
                     break prev_value;
                 }
+                Err(CompareAndAppendError::Durable(error)) => return Err(error.into()),
+                // Refresh and repeat the liveness check against the next CAS
+                // snapshot. A separate precheck would race a renewing client.
+                Err(CompareAndAppendError::UpperMismatch { .. }) => continue,
             }
         };
         Ok(prev_value)
@@ -2240,6 +3679,7 @@ impl UnopenedPersistCatalogState {
     pub(crate) async fn debug_delete<T: Collection>(
         &mut self,
         key: T::Key,
+        force: bool,
     ) -> Result<(), CatalogError>
     where
         T::Key: PartialEq + Eq + Debug + Clone,
@@ -2249,8 +3689,16 @@ impl UnopenedPersistCatalogState {
             let key = key.clone();
             let snapshot = self.current_snapshot().await?;
             let trace = Trace::from_snapshot(snapshot);
+            if !force
+                && let Some(reason) =
+                    trace.live_mutation_reason(mz_ore::now::SYSTEM_TIME().into(), self.upper)
+            {
+                return Err(DurableCatalogError::NotWritable(format!(
+                    "refusing to delete from a live environment: {reason}; use --force to override the liveness check"
+                )).into());
+            }
             let collection_trace = T::collection_trace(trace);
-            let mut retractions: Vec<_> = collection_trace
+            let retractions: Vec<_> = collection_trace
                 .values
                 .into_iter()
                 .filter(|((k, _), _, diff)| {
@@ -2260,28 +3708,17 @@ impl UnopenedPersistCatalogState {
                 .map(|((k, v), _, _)| (T::update(k, v), Diff::MINUS_ONE))
                 .collect();
 
-            // We must fence out all other catalogs, if we haven't already, since we are writing.
-            match self.fenceable_token.generate_unfenced_token(self.mode)? {
-                Some((fence_updates, current_fenceable_token)) => {
-                    retractions.extend(fence_updates.clone());
-                    match self.compare_and_append(retractions, self.upper).await {
-                        Ok(_) => {
-                            self.fenceable_token = current_fenceable_token;
-                            break;
-                        }
-                        Err(CompareAndAppendError::Fence(e)) => return Err(e.into()),
-                        Err(e @ CompareAndAppendError::UpperMismatch { .. }) => {
-                            warn!("catalog write failed due to upper mismatch, retrying: {e:?}");
-                            continue;
-                        }
+            // Manual mutations never acquire exclusive ownership or promote.
+            let token = self.fenceable_token.generate_admin_token()?;
+            match self.compare_and_append(retractions, self.upper).await {
+                Ok(_) => {
+                    if let Some(token) = token {
+                        self.fenceable_token = token;
                     }
-                }
-                None => {
-                    self.compare_and_append(retractions, self.upper)
-                        .await
-                        .map_err(|e| e.unwrap_fence_error())?;
                     break;
                 }
+                Err(CompareAndAppendError::Durable(error)) => return Err(error.into()),
+                Err(CompareAndAppendError::UpperMismatch { .. }) => continue,
             }
         }
         Ok(())
@@ -2300,5 +3737,80 @@ impl UnopenedPersistCatalogState {
             let kind = TryIntoStateUpdateKind::try_into(kind).expect("kind decoding error");
             StateUpdate { kind, ts, diff }
         }))
+    }
+}
+
+#[cfg(test)]
+mod oid_tests {
+    use super::*;
+    use crate::durable::objects::{DatabaseKey, DatabaseValue, SchemaKey, SchemaValue};
+    use mz_repr::role_id::RoleId;
+    use mz_sql::names::{DatabaseId, SchemaId};
+
+    #[mz_ore::test]
+    fn snapshot_replay_preserves_duplicate_oid_occupancy() {
+        let db = |id, oid| {
+            StateUpdateKind::Database(
+                DatabaseKey {
+                    id: DatabaseId::User(id),
+                }
+                .into_proto(),
+                DatabaseValue {
+                    name: format!("db{id}"),
+                    owner_id: RoleId::User(1),
+                    privileges: Vec::new(),
+                    oid,
+                }
+                .into_proto(),
+            )
+        };
+        let schema = StateUpdateKind::Schema(
+            SchemaKey {
+                id: SchemaId::User(1),
+            }
+            .into_proto(),
+            SchemaValue {
+                database_id: None,
+                name: "schema".into(),
+                owner_id: RoleId::User(1),
+                privileges: Vec::new(),
+                oid: 42,
+            }
+            .into_proto(),
+        );
+        let mut state = CatalogStateInner::new();
+        let mut replay = CatalogStateInner::new();
+        let mut history = Vec::new();
+        for (kind, diff) in [
+            (db(1, 42), Diff::ONE),
+            (schema.clone(), Diff::ONE),
+            (db(1, 42), Diff::MINUS_ONE),
+            (db(1, 43), Diff::ONE),
+            (schema, Diff::MINUS_ONE),
+            (db(1, 43), Diff::MINUS_ONE),
+            (db(1, 42), Diff::ONE),
+        ] {
+            let retained = state.snapshot.clone();
+            let update = StateUpdate {
+                kind,
+                ts: 0.into(),
+                diff,
+            };
+            state.apply_snapshot_update(&update);
+            history.push(update);
+            let mut rebuilt = state.snapshot.clone();
+            rebuilt.rebuild_oid_index();
+            assert_eq!(state.snapshot.oid_index, rebuilt.oid_index);
+            // Updating a derived index must not alter an already exported snapshot.
+            let mut rebuilt = retained.clone();
+            rebuilt.rebuild_oid_index();
+            assert_eq!(retained.oid_index, rebuilt.oid_index);
+        }
+        for update in &history {
+            replay.apply_snapshot_update(update);
+        }
+        assert_eq!(state.snapshot, replay.snapshot);
+        assert!(replay.snapshot.oid_index.contains(42));
+        assert!(!replay.snapshot.oid_index.contains(43));
     }
 }
