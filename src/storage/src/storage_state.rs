@@ -11,70 +11,31 @@
 //! other kinds of workers, potentially other components that might be sharing
 //! the same timely cluster.
 //!
-//! ## Controller and internal communication
+//! ## Native admission and internal communication
 //!
-//! A worker receives _external_ [`StorageCommands`](StorageCommand) from the
-//! storage controller, via a channel. Storage workers also share an _internal_
-//! control/command fabric ([`internal_control`]). Internal commands go through
-//! a sequencer dataflow that ensures that all workers receive all commands in
-//! the same consistent order.
+//! The replica's catalog follower authorizes maintained storage commands. Native
+//! admission, query commands and worker feedback share the internal sequencer,
+//! so every worker renders dataflows in the same order. An operator failure
+//! retires its captured execution and requests reauthorization. Workers cannot
+//! recreate maintained work from cached descriptions.
 //!
-//! We need to make sure that commands that cause dataflows to be rendered are
-//! processed in the same consistent order across all workers because timely
-//! requires this. To achieve this, we make sure that only internal commands can
-//! cause dataflows to be rendered. External commands (from the controller)
-//! cause internal commands to be broadcast (by only one worker), to get
-//! dataflows rendered.
+//! ## Async ingestion recovery
 //!
-//! The internal command fabric is also used to broadcast messages from a local
-//! operator/worker to all workers. For example, when we need to tear down and
-//! restart a dataflow on all workers when an error is encountered.
+//! After admitting [`StorageCommand::RunIngestion`], worker zero submits its
+//! description and execution identity to
+//! [`AsyncStorageWorker::update_ingestion_frontiers_for`]. The async worker
+//! calculates readable input and resumption frontiers without blocking timely.
+//! Its result is broadcast as [`InternalStorageCommand::CreateIngestionDataflow`].
+//! Each worker checks that the original execution is still admitted before
+//! rendering. A delayed result for a retired or replaced execution only completes
+//! that attempt's startup bookkeeping. It cannot recreate or replace a dataflow.
 //!
-//! ## Async Storage Worker
-//!
-//! The storage worker has a companion [`AsyncStorageWorker`] that must be used
-//! when running code that requires `async`. This is needed because a timely
-//! main loop cannot run `async` code.
-//!
-//! ## Example flow of commands for `RunIngestion`
-//!
-//! With external commands, internal commands, and the async worker,
-//! understanding where and how commands from the controller are realized can
-//! get complicated. We will follow the complete flow for `RunIngestion`, as an
-//! example:
-//!
-//! 1. Worker receives a [`StorageCommand::RunIngestion`] command from the
-//!    controller.
-//! 2. This command is processed in [`StorageState::handle_storage_command`].
-//!    This step cannot render dataflows, because it does not have access to the
-//!    timely worker. It will only set up state that stays over the whole
-//!    lifetime of the source, such as the `reported_frontier`. Putting in place
-//!    this reported frontier will enable frontier reporting for that source. We
-//!    will not start reporting when we only see an internal command for
-//!    rendering a dataflow, which can "overtake" the external `RunIngestion`
-//!    command.
-//! 3. During processing of that command, we call
-//!    [`AsyncStorageWorker::update_ingestion_frontiers`], which causes a command to
-//!    be sent to the async worker.
-//! 4. We eventually get a response from the async worker:
-//!    [`AsyncStorageWorkerResponse::IngestionFrontiersUpdated`].
-//! 5. This response is handled in [`Worker::handle_async_worker_response`].
-//! 6. Handling that response causes a
-//!    [`InternalStorageCommand::CreateIngestionDataflow`] to be broadcast to
-//!    all workers via the internal command fabric.
-//! 7. This message will be processed (on each worker) in
-//!    [`Worker::handle_internal_storage_command`]. This is what will cause the
-//!    required dataflow to be rendered on all workers.
-//!
-//! The process described above assumes that the `RunIngestion` is _not_ an
-//! update, i.e. it is in response to a `CREATE SOURCE`-like statement.
-//!
-//! The primary distinction when handling a `RunIngestion` that represents an
-//! update, is that it might fill out new internal state in the mid-level
-//! clients on the way toward being run.
+//! Replacement preparation keeps the previous dataflow alive until the new
+//! execution is ready to render. DROP removes its operators immediately, but
+//! pending startup and input-reader completion still govern protection release.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -82,6 +43,7 @@ use std::thread;
 use std::time::Duration;
 
 use fail::fail_point;
+use mz_cluster_client::CatalogPosition;
 use mz_ore::now::NowFn;
 use mz_ore::soft_assert_or_log;
 use mz_ore::tracing::TracingHandle;
@@ -91,16 +53,14 @@ use mz_persist_client::operators::shard_source::ErrorHandler;
 use mz_repr::{GlobalId, Timestamp};
 use mz_rocksdb::config::SharedWriteBufferManager;
 use mz_storage_client::client::{
-    RunIngestionCommand, StatusUpdate, StorageCommand, StorageResponse,
+    RunIngestionCommand, RunOneshotIngestion, StatusUpdate, StorageCommand, StorageResponse,
 };
-use mz_storage_types::AlterCompatible;
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::controller::CollectionMetadata;
 use mz_storage_types::dyncfgs::STORAGE_SERVER_MAINTENANCE_INTERVAL;
 use mz_storage_types::oneshot_sources::OneshotIngestionDescription;
 use mz_storage_types::sinks::StorageSinkDesc;
-use mz_storage_types::sources::IngestionDescription;
 use mz_timely_util::builder_async::PressOnDropButton;
 use mz_txn_wal::operator::TxnsContext;
 use timely::order::PartialOrder;
@@ -110,7 +70,7 @@ use timely::worker::Worker as TimelyWorker;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::internal_control::{
@@ -126,6 +86,26 @@ pub mod async_storage_worker;
 type CommandReceiver = mpsc::UnboundedReceiver<StorageCommand>;
 type ResponseSender = mpsc::UnboundedSender<StorageResponse>;
 
+/// A local endpoint is classified by its first worker-visible command.
+struct Peer {
+    commands: CommandReceiver,
+    responses: ResponseSender,
+    opened: bool,
+}
+
+/// Lives in the sequencer's order, independently of local endpoint arrival.
+#[derive(Default)]
+struct Query {
+    /// Retained until disconnect to suppress repeated runs and runs overtaken by
+    /// cancellation, even after the ingestion itself has been reclaimed.
+    seen: BTreeSet<Uuid>,
+    pending: BTreeMap<Uuid, Box<RunOneshotIngestion>>,
+    /// Terminal callbacks observed in the common order, one per worker.
+    finished: BTreeMap<Uuid, usize>,
+    responses: Vec<StorageResponse>,
+    observations: bool,
+}
+
 /// State maintained for each worker thread.
 ///
 /// Much of this state can be viewed as local variables for the worker thread,
@@ -140,6 +120,59 @@ pub struct Worker<'w> {
     pub client_rx: mpsc::UnboundedReceiver<(Uuid, CommandReceiver, ResponseSender)>,
     /// The state associated with collection ingress and egress.
     pub storage_state: StorageState,
+}
+
+/// Complete storage worker state between turns on a shared Timely host.
+/// Detaching releases only the Timely borrow, not client or execution state.
+pub struct GuestWorker {
+    client_rx: mpsc::UnboundedReceiver<(Uuid, CommandReceiver, ResponseSender)>,
+    storage_state: StorageState,
+}
+
+impl GuestWorker {
+    /// Borrows the host to dispatch commands or perform periodic work.
+    pub fn attach(self, timely_worker: &mut TimelyWorker) -> Worker<'_> {
+        Worker::from_state(timely_worker, self.client_rx, self.storage_state)
+    }
+
+    /// Whether arrivals are queued that have already unparked the host.
+    pub fn busy(&self) -> bool {
+        !self.client_rx.is_empty()
+            || self
+                .storage_state
+                .replica_commands
+                .as_ref()
+                .is_some_and(|rx| !rx.is_empty())
+            || self
+                .storage_state
+                .peers
+                .values()
+                .any(|peer| !peer.commands.is_empty())
+            || !self.storage_state.async_worker.is_empty()
+    }
+
+    /// Bounds host parking by storage's periodic reporting deadlines.
+    pub fn park_duration(&self, last_maintenance: Instant, last_stats_time: Instant) -> Duration {
+        storage_park_duration(&self.storage_state, last_maintenance, last_stats_time)
+    }
+}
+
+fn storage_park_duration(
+    state: &StorageState,
+    last_maintenance: Instant,
+    last_stats_time: Instant,
+) -> Duration {
+    let stats = state
+        .storage_configuration
+        .parameters
+        .statistics_collection_interval
+        .saturating_sub(last_stats_time.elapsed());
+    match (last_maintenance + state.server_maintenance_interval)
+        .checked_duration_since(Instant::now())
+    {
+        Some(maintenance) => maintenance.min(stats),
+        None => stats,
+    }
 }
 
 impl<'w> Worker<'w> {
@@ -189,11 +222,60 @@ impl<'w> Worker<'w> {
         // this once we have a clearer boundary between what sources/sinks need
         // and the full "power" of the internal command flow, which should stay
         // internal to the worker/not be exposed to source/sink implementations.
+        Self::from_state(timely_worker, client_rx, storage_state)
+    }
+
+    /// Attaches retained storage state to its hosting Timely worker.
+    pub fn from_state(
+        timely_worker: &'w mut TimelyWorker,
+        client_rx: mpsc::UnboundedReceiver<(Uuid, CommandReceiver, ResponseSender)>,
+        storage_state: StorageState,
+    ) -> Self {
         Self {
             timely_worker,
             client_rx,
             storage_state,
         }
+    }
+
+    /// Releases the host borrow while retaining all storage worker state.
+    pub fn into_guest(self) -> GuestWorker {
+        GuestWorker {
+            client_rx: self.client_rx,
+            storage_state: self.storage_state,
+        }
+    }
+
+    /// Enables native execution on every guest worker, returning its endpoint on worker zero.
+    pub fn enable_replica_guest(&mut self) -> Option<crate::server::ReplicaStorageBuilder> {
+        let (commands, responses) = self.enable_replica();
+        (self.timely_worker.index() == 0).then(|| {
+            crate::server::ReplicaStorageBuilder((
+                commands,
+                std::thread::current(),
+                responses,
+                self.timely_worker.peers(),
+            ))
+        })
+    }
+
+    /// Installs native ingress and progress in the existing worker runtime.
+    /// Call once on every worker, before running or accepting connections.
+    pub(crate) fn enable_replica(
+        &mut self,
+    ) -> (
+        mpsc::UnboundedSender<crate::replica::ReplicaCommand>,
+        mpsc::UnboundedReceiver<(usize, crate::replica::WorkerResponse)>,
+    ) {
+        assert!(self.storage_state.replica_progress.is_none());
+        let (progress, responses) = mz_cluster::replica_progress::render(self.timely_worker);
+        self.storage_state.replica_progress = Some(progress);
+        self.storage_state.executions = Some(Default::default());
+        let (commands, receiver) = mpsc::unbounded_channel();
+        if self.timely_worker.index() == 0 {
+            self.storage_state.replica_commands = Some(receiver);
+        }
+        (commands, responses)
     }
 }
 
@@ -230,7 +312,7 @@ impl StorageState {
         // we only create the async worker once because a) the worker state is
         // re-used when a new client connects and b) commands that have already
         // been sent and might yield a response will be lost if a new iteration
-        // of `run_client` creates a new async worker.
+        // of the client loop creates a new async worker.
         //
         // If we created a new async worker every time we get a new client
         // (likely because the controller re-started and re-connected), we can
@@ -242,7 +324,7 @@ impl StorageState {
         //
         // The core idea is that both the sequencer and the async worker are
         // part of the per-worker state, and must be treated as such, meaning
-        // they must survive between invocations of `run_client`.
+        // they must survive across client connections.
 
         // TODO(aljoscha): This thread unparking business seems brittle, but that's
         // also how the command channel works currently. We can wrap it inside a
@@ -255,6 +337,7 @@ impl StorageState {
         let cluster_memory_limit = instance_context.cluster_memory_limit;
 
         let storage_state = StorageState {
+            executions: None,
             source_uppers: BTreeMap::new(),
             source_tokens: BTreeMap::new(),
             metrics,
@@ -262,6 +345,14 @@ impl StorageState {
             ingestions: BTreeMap::new(),
             exports: BTreeMap::new(),
             oneshot_ingestions: BTreeMap::new(),
+            query_owners: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            queries: BTreeMap::new(),
+            query_ready: false,
+            replica_commands: None,
+            replica_progress: None,
+            applied_catalog_position: None,
+            catalog_catchup: None,
             now,
             timely_worker_index,
             timely_worker_peers,
@@ -270,7 +361,6 @@ impl StorageState {
             txns_ctx,
             sink_tokens: BTreeMap::new(),
             sink_write_frontiers: BTreeMap::new(),
-            dropped_ids: Vec::new(),
             aggregated_statistics: AggregatedStatistics::new(
                 timely_worker_index,
                 timely_worker_peers,
@@ -298,6 +388,7 @@ impl StorageState {
 
 /// Worker-local state related to the ingress or egress of collections of data.
 pub struct StorageState {
+    pub(crate) executions: Option<crate::replica::Executions>,
     /// The highest observed upper frontier for collection.
     ///
     /// This is shared among all source instances, so that they can jointly advance the
@@ -313,12 +404,29 @@ pub struct StorageState {
     pub metrics: StorageMetrics,
     /// Tracks the conditional write frontiers we have reported.
     pub reported_frontiers: BTreeMap<GlobalId, Antichain<Timestamp>>,
-    /// Descriptions of each installed ingestion.
-    pub ingestions: BTreeMap<GlobalId, IngestionDescription<CollectionMetadata>>,
+    /// Installed ingestions, used for rendering and resolving export ownership.
+    pub ingestions: BTreeMap<GlobalId, RunIngestionCommand>,
     /// Descriptions of each installed export.
     pub exports: BTreeMap<GlobalId, StorageSinkDesc<CollectionMetadata, mz_repr::Timestamp>>,
     /// Descriptions of oneshot ingestions that are currently running.
     pub oneshot_ingestions: BTreeMap<uuid::Uuid, OneshotIngestionDescription<ProtoBatch>>,
+    /// Query ownership outlives local completion, until all workers finish.
+    /// Only the owning query or all-worker completion may reclaim these IDs.
+    query_owners: BTreeMap<Uuid, Uuid>,
+    // The guest host creates temporary Worker wrappers, so connection and query
+    // state must live here rather than in the wrapper.
+    peers: BTreeMap<Uuid, Peer>,
+    queries: BTreeMap<Uuid, Query>,
+    query_ready: bool,
+    /// Native maintained ingress, present only on global worker zero.
+    replica_commands: Option<mpsc::UnboundedReceiver<crate::replica::ReplicaCommand>>,
+    /// Native progress on every worker, independent of host/lane ownership.
+    replica_progress: Option<mz_cluster::replica_progress::Sender<crate::replica::WorkerResponse>>,
+    /// Undefined until a native catalog marker passes rendering-stage configuration.
+    /// Query requirements and catalog observations cannot advance this prefix.
+    applied_catalog_position: Option<CatalogPosition>,
+    /// Highest outstanding catch-up hint, coalesced across pending queries.
+    catalog_catchup: Option<CatalogPosition>,
     /// Undocumented
     pub now: NowFn,
     /// Index of the associated timely dataflow worker.
@@ -340,8 +448,6 @@ pub struct StorageState {
     /// Frontier of sink writes (all subsequent writes will be at times at or
     /// equal to this frontier)
     pub sink_write_frontiers: BTreeMap<GlobalId, Rc<RefCell<Antichain<Timestamp>>>>,
-    /// Collection ids that have been dropped but not yet reported as dropped
-    pub dropped_ids: Vec<GlobalId>,
 
     /// Statistics for sources and sinks.
     pub aggregated_statistics: AggregatedStatistics,
@@ -351,7 +457,7 @@ pub struct StorageState {
     ///
     /// **NOTE**: Operators that append to this collection should take care to only add new
     /// status updates if the status of the ingestion/export in question has _changed_.
-    pub shared_status_updates: Rc<RefCell<Vec<StatusUpdate>>>,
+    pub shared_status_updates: Rc<RefCell<Vec<crate::replica::StatusEvent>>>,
 
     /// The latest status update for each object.
     pub latest_status_updates: BTreeMap<GlobalId, StatusUpdate>,
@@ -404,15 +510,48 @@ pub struct StorageState {
 }
 
 impl StorageState {
+    /// Resolve export errors to the ingestion attempt that owns their readers.
+    pub(crate) fn execution_owner(&self, id: GlobalId) -> GlobalId {
+        self.ingestions
+            .iter()
+            .find_map(|(owner, run)| {
+                run.description
+                    .source_exports
+                    .contains_key(&id)
+                    .then_some(*owner)
+            })
+            .unwrap_or(id)
+    }
+
+    pub(crate) fn execution(&self, id: GlobalId) -> Option<u64> {
+        self.executions
+            .as_ref()?
+            .current
+            .get(&self.execution_owner(id))
+            .copied()
+    }
+
+    fn finish_startup(&mut self, execution: u64) {
+        self.executions
+            .as_mut()
+            .expect("native execution state")
+            .started(execution);
+    }
+
     /// Return an error handler that triggers a suspend and restart of the corresponding storage
     /// dataflow.
     pub fn error_handler(&self, context: &'static str, id: GlobalId) -> ErrorHandler {
         let tx = self.internal_cmd_tx.clone();
+        let execution = self.execution(id);
+        let id = self.execution_owner(id);
         ErrorHandler::signal(move |e| {
-            tx.send(InternalStorageCommand::SuspendAndRestart {
-                id,
-                reason: format!("{context}: {e:#}"),
-            })
+            if let Some(execution) = execution {
+                tx.send(InternalStorageCommand::SuspendAndRestart {
+                    execution,
+                    id,
+                    reason: format!("{context}: {e:#}"),
+                });
+            }
         })
     }
 }
@@ -457,108 +596,31 @@ impl StorageInstanceContext {
 }
 
 impl<'w> Worker<'w> {
-    /// Waits for client connections and runs them to completion.
+    /// Services native maintained work and query endpoints for the process lifetime.
     pub fn run(&mut self) {
-        while let Some((_nonce, rx, tx)) = self.client_rx.blocking_recv() {
-            self.run_client(rx, tx);
-        }
-    }
-
-    /// Runs this (timely) storage worker until the given `command_rx` is
-    /// disconnected.
-    ///
-    /// See the [module documentation](crate::storage_state) for this
-    /// workers responsibilities, how it communicates with the other workers and
-    /// how commands flow from the controller and through the workers.
-    fn run_client(&mut self, mut command_rx: CommandReceiver, response_tx: ResponseSender) {
-        // At this point, all workers are still reading from the command flow.
-        if self.reconcile(&mut command_rx).is_err() {
-            return;
-        }
-
-        // The last time we reported statistics.
         let mut last_stats_time = Instant::now();
-
-        // The last time we did periodic maintenance.
-        let mut last_maintenance = std::time::Instant::now();
-
-        let mut disconnected = false;
-        while !disconnected {
-            let config = &self.storage_state.storage_configuration;
-            let stats_interval = config.parameters.statistics_collection_interval;
-
-            let maintenance_interval = self.storage_state.server_maintenance_interval;
-
-            let now = std::time::Instant::now();
-            // Determine if we need to perform maintenance, which is true if `maintenance_interval`
-            // time has passed since the last maintenance.
-            let sleep_duration;
-            if now >= last_maintenance + maintenance_interval {
-                last_maintenance = now;
-                sleep_duration = None;
-
-                self.report_frontier_progress(&response_tx);
-            } else {
-                // We didn't perform maintenance, sleep until the next maintenance interval.
-                let next_maintenance = last_maintenance + maintenance_interval;
-                sleep_duration = Some(next_maintenance.saturating_duration_since(now))
-            }
-
-            // Ask Timely to execute a unit of work.
-            //
-            // If there are no pending commands or responses from the async
-            // worker, we ask Timely to park the thread if there's nothing to
-            // do. We rely on another thread unparking us when there's new work
-            // to be done, e.g., when sending a command or when new Kafka
-            // messages have arrived.
-            //
-            // It is critical that we allow Timely to park iff there are no
-            // pending commands or responses. The command may have already been
-            // consumed by the call to `client_rx.recv`. See:
-            // https://github.com/MaterializeInc/materialize/pull/13973#issuecomment-1200312212
-            if command_rx.is_empty() && self.storage_state.async_worker.is_empty() {
-                // Make sure we wake up again to report any pending statistics updates.
-                let mut park_duration = stats_interval.saturating_sub(last_stats_time.elapsed());
-                if let Some(sleep_duration) = sleep_duration {
-                    park_duration = std::cmp::min(sleep_duration, park_duration);
-                }
-                self.timely_worker.step_or_park(Some(park_duration));
+        let mut last_maintenance = Instant::now();
+        loop {
+            self.process_guest(&mut last_maintenance, &mut last_stats_time);
+            if self.client_rx.is_empty()
+                && self
+                    .storage_state
+                    .replica_commands
+                    .as_ref()
+                    .is_none_or(|rx| rx.is_empty())
+                && self
+                    .storage_state
+                    .peers
+                    .values()
+                    .all(|p| p.commands.is_empty())
+                && self.storage_state.async_worker.is_empty()
+            {
+                let park =
+                    storage_park_duration(&self.storage_state, last_maintenance, last_stats_time);
+                self.timely_worker.step_or_park(Some(park));
             } else {
                 self.timely_worker.step();
             }
-
-            // Rerport any dropped ids
-            for id in std::mem::take(&mut self.storage_state.dropped_ids) {
-                self.send_storage_response(&response_tx, StorageResponse::DroppedId(id));
-            }
-
-            self.process_oneshot_ingestions(&response_tx);
-
-            self.report_status_updates(&response_tx);
-
-            if last_stats_time.elapsed() >= stats_interval {
-                self.report_storage_statistics(&response_tx);
-                last_stats_time = Instant::now();
-            }
-
-            // Handle any received commands.
-            loop {
-                match command_rx.try_recv() {
-                    Ok(cmd) => self.storage_state.handle_storage_command(cmd),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-
-            // Handle responses from the async worker.
-            while let Ok(response) = self.storage_state.async_worker.try_recv() {
-                self.handle_async_worker_response(response);
-            }
-
-            // Handle any received commands.
             while let Some(command) = self
                 .storage_state
                 .internal_cmd_rx
@@ -568,6 +630,298 @@ impl<'w> Worker<'w> {
             {
                 self.handle_internal_storage_command(command);
             }
+        }
+    }
+
+    /// Processes arrivals and periodic duties without stepping the host or reading the lane.
+    /// Internal commands must be dispatched separately in the host's common order.
+    pub fn process_guest(&mut self, last_maintenance: &mut Instant, last_stats_time: &mut Instant) {
+        assert!(
+            self.storage_state.replica_progress.is_some(),
+            "native storage ingress must be installed before serving work"
+        );
+        // Native ingress joins the same global order as queries, restarts,
+        // and async worker responses before mutating worker bookkeeping.
+        if let Some(commands) = &mut self.storage_state.replica_commands {
+            for _ in 0..commands.len() + 1 {
+                match commands.try_recv() {
+                    Ok(command) => self
+                        .storage_state
+                        .internal_cmd_tx
+                        .send(InternalStorageCommand::Replica(command)),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => panic!("replica storage ingress lost"),
+                }
+            }
+        }
+        self.poll_clients();
+        while let Ok(response) = self.storage_state.async_worker.try_recv() {
+            self.handle_async_worker_response(response);
+        }
+        let now = Instant::now();
+        if now >= *last_maintenance + self.storage_state.server_maintenance_interval {
+            *last_maintenance = now;
+            self.report_frontier_progress();
+            if let Some(executions) = &mut self.storage_state.executions {
+                for response in executions.report() {
+                    self.storage_state
+                        .replica_progress
+                        .as_ref()
+                        .expect("native progress")
+                        .send(response.into());
+                }
+            }
+        }
+        self.report_dropped_ids();
+        self.process_oneshot_ingestions();
+        self.report_status_updates();
+        if last_stats_time.elapsed()
+            >= self
+                .storage_state
+                .storage_configuration
+                .parameters
+                .statistics_collection_interval
+        {
+            self.report_storage_statistics();
+            *last_stats_time = Instant::now();
+        }
+    }
+
+    fn poll_clients(&mut self) {
+        for _ in 0..self.client_rx.len() {
+            let Ok((nonce, commands, responses)) = self.client_rx.try_recv() else {
+                break;
+            };
+            self.storage_state.peers.entry(nonce).or_insert(Peer {
+                commands,
+                responses,
+                opened: false,
+            });
+        }
+        let nonces: Vec<_> = self.storage_state.peers.keys().copied().collect();
+        for nonce in nonces {
+            // Bound each turn so a producer cannot starve siblings or Timely.
+            // The extra receive observes disconnect even with an empty queue.
+            let budget = self
+                .storage_state
+                .peers
+                .get(&nonce)
+                .map_or(0, |p| p.commands.len() + 1);
+            for _ in 0..budget {
+                let Some(peer) = self.storage_state.peers.get_mut(&nonce) else {
+                    break;
+                };
+                let command = match peer.commands.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => None,
+                };
+                if !peer.opened {
+                    if !matches!(&command, Some(StorageCommand::HelloQuery { .. })) {
+                        self.storage_state.peers.remove(&nonce);
+                        break;
+                    }
+                    peer.opened = true;
+                }
+                let disconnected = command.is_none();
+                // Only global worker zero admits commands, including disconnect.
+                // Other endpoints can arrive after globally sequenced responses.
+                if self.timely_worker.index() == 0 {
+                    self.storage_state
+                        .internal_cmd_tx
+                        .send(InternalStorageCommand::Query { nonce, command });
+                }
+                if disconnected {
+                    self.storage_state.peers.remove(&nonce);
+                    break;
+                }
+            }
+        }
+        self.flush_query_responses();
+    }
+
+    fn flush_query_responses(&mut self) {
+        for (nonce, query) in &mut self.storage_state.queries {
+            if let Some(peer) = self.storage_state.peers.get(nonce).filter(|p| p.opened) {
+                for response in query.responses.drain(..) {
+                    let _ = peer.responses.send(response);
+                }
+            }
+        }
+    }
+
+    fn handle_query(&mut self, nonce: Uuid, command: Option<StorageCommand>) {
+        match command {
+            Some(StorageCommand::HelloQuery { nonce: hello }) => {
+                assert_eq!(nonce, hello);
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    self.storage_state.queries.entry(nonce)
+                {
+                    let query = entry.insert(Query::default());
+                    if self.storage_state.query_ready {
+                        query.responses.push(StorageResponse::QueryReady);
+                    }
+                }
+            }
+            Some(StorageCommand::SubscribeObservations) => {
+                if !self.storage_state.query_ready {
+                    // A malformed query peer must not kill maintained work.
+                    self.handle_query(nonce, None);
+                    return;
+                }
+                let Some(query) = self.storage_state.queries.get_mut(&nonce) else {
+                    return;
+                };
+                // The client waits for aggregate readiness before subscribing, so
+                // every process has its endpoint and current state available.
+                if !query.observations {
+                    query.observations = true;
+                    let now = mz_ore::now::to_datetime((self.storage_state.now)());
+                    query.responses.extend(
+                        self.storage_state
+                            .latest_status_updates
+                            .values()
+                            .cloned()
+                            .map(|mut update| {
+                                update.timestamp = now.clone();
+                                StorageResponse::StatusUpdate(update)
+                            }),
+                    );
+                }
+            }
+            None => {
+                self.storage_state.queries.remove(&nonce);
+                self.storage_state.peers.remove(&nonce);
+                self.storage_state.query_owners.retain(|id, owner| {
+                    if *owner == nonce {
+                        self.storage_state.oneshot_ingestions.remove(id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            Some(StorageCommand::RunOneshotIngestion(ingestion)) => {
+                let Some(query) = self.storage_state.queries.get_mut(&nonce) else {
+                    return;
+                };
+                let id = ingestion.ingestion_id;
+                if !query.seen.insert(id) {
+                    return;
+                }
+                // IDs are replica-wide. A collision must
+                // never replace or expose another connection's ingestion.
+                if self.storage_state.query_owners.contains_key(&id)
+                    || self.storage_state.oneshot_ingestions.contains_key(&id)
+                {
+                    query
+                        .responses
+                        .push(StorageResponse::StagedBatches(BTreeMap::from([(
+                            id,
+                            vec![Err("oneshot ingestion ID is already in use".into())],
+                        )])));
+                    return;
+                }
+                self.storage_state.query_owners.insert(id, nonce);
+                query.pending.insert(id, ingestion);
+            }
+            Some(StorageCommand::CancelOneshotIngestion(id)) => {
+                if let Some(query) = self.storage_state.queries.get_mut(&nonce) {
+                    // Remember cancellation even when it overtakes admission.
+                    query.seen.insert(id);
+                    query.pending.remove(&id);
+                    query.finished.remove(&id);
+                    if self.storage_state.query_owners.get(&id) == Some(&nonce) {
+                        self.storage_state.drop_oneshot_ingestion(id);
+                        self.storage_state.query_owners.remove(&id);
+                    }
+                }
+            }
+            Some(_) => panic!("invalid query command passed role validation"),
+        }
+        self.admit_queries();
+        self.flush_query_responses();
+    }
+
+    fn admit_queries(&mut self) {
+        let applied = self.storage_state.applied_catalog_position;
+        let mut ready = Vec::new();
+        let mut catchup: Option<CatalogPosition> = None;
+        // Oneshots have independent contexts and no connection-local settings.
+        // A newer context's wait must not block another ingestion that is ready.
+        for query in self.storage_state.queries.values_mut() {
+            for ingestion in std::mem::take(&mut query.pending).into_values() {
+                let id = ingestion.ingestion_id;
+                let error = match ingestion.catalog_position.as_deref() {
+                    None => Some("native oneshot ingestion requires catalog position"),
+                    Some(required) if applied.is_some_and(|p| !p.same_history(required)) => {
+                        Some("oneshot catalog history or deployment generation mismatch")
+                    }
+                    _ => None,
+                };
+                if let Some(error) = error {
+                    self.storage_state.query_owners.remove(&id);
+                    query
+                        .responses
+                        .push(StorageResponse::StagedBatches(BTreeMap::from([(
+                            id,
+                            vec![Err(error.into())],
+                        )])));
+                    continue;
+                }
+                if let Some(required) = ingestion.catalog_position.as_deref() {
+                    if !applied.is_some_and(|p| p.covers(required)) {
+                        match &mut catchup {
+                            None => catchup = Some(*required),
+                            Some(position) if position.same_history(required) => {
+                                position.upper = position.upper.max(required.upper);
+                            }
+                            // Bootstrap has no authority to choose a history from
+                            // query tokens. One hint suffices to wake the owner.
+                            Some(_) => (),
+                        }
+                        query.pending.insert(id, ingestion);
+                        continue;
+                    }
+                }
+                if !self.storage_state.query_ready {
+                    query.pending.insert(id, ingestion);
+                    continue;
+                }
+                ready.push(ingestion);
+            }
+        }
+        for ingestion in ready {
+            crate::render::build_oneshot_ingestion_dataflow(
+                self.timely_worker,
+                &mut self.storage_state,
+                ingestion.ingestion_id,
+                ingestion.collection_id,
+                ingestion.collection_meta,
+                ingestion.request,
+            );
+        }
+        match catchup {
+            Some(required) => {
+                if !self
+                    .storage_state
+                    .catalog_catchup
+                    .is_some_and(|p| p.covers(&required))
+                {
+                    self.storage_state.catalog_catchup = Some(required);
+                    if self.timely_worker.index() == 0 {
+                        if let Some(progress) = &self.storage_state.replica_progress {
+                            progress.send(crate::replica::WorkerResponse {
+                                output_generation: None,
+                                response: crate::server::ReplicaStorageResponse::Response(
+                                    StorageResponse::CatalogCatchup(Box::new(required)),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            None => self.storage_state.catalog_catchup = None,
         }
     }
 
@@ -586,6 +940,7 @@ impl<'w> Worker<'w> {
         );
         match async_response {
             AsyncStorageWorkerResponse::IngestionFrontiersUpdated {
+                execution,
                 id,
                 ingestion_description,
                 as_of,
@@ -594,6 +949,7 @@ impl<'w> Worker<'w> {
             } => {
                 self.storage_state.internal_cmd_tx.send(
                     InternalStorageCommand::CreateIngestionDataflow {
+                        execution,
                         id,
                         ingestion_description,
                         as_of,
@@ -602,119 +958,169 @@ impl<'w> Worker<'w> {
                     },
                 );
             }
-            AsyncStorageWorkerResponse::ExportFrontiersUpdated { id, description } => {
-                self.storage_state
-                    .internal_cmd_tx
-                    .send(InternalStorageCommand::RunSinkDataflow(id, description));
-            }
-            AsyncStorageWorkerResponse::DropDataflow(id) => {
-                self.storage_state
-                    .internal_cmd_tx
-                    .send(InternalStorageCommand::DropDataflow(vec![id]));
-            }
         }
     }
 
     /// Entry point for applying an internal storage command.
     pub fn handle_internal_storage_command(&mut self, internal_cmd: InternalStorageCommand) {
         match internal_cmd {
-            InternalStorageCommand::SuspendAndRestart { id, reason } => {
+            InternalStorageCommand::Replica(
+                crate::replica::ReplicaCommand::KafkaPreOpenReply {
+                    request,
+                    execution,
+                    id,
+                    allowed,
+                },
+            ) => {
+                self.storage_state
+                    .executions
+                    .as_mut()
+                    .expect("native runtime")
+                    .kafka_pre_open_reply(request, execution, id, allowed);
+            }
+            InternalStorageCommand::KafkaPreOpen {
+                request,
+                execution,
+                id,
+            } => {
+                // Exactly one response, regardless of which process runs the sink.
+                if self.timely_worker.index() == 0 {
+                    self.storage_state
+                        .replica_progress
+                        .as_ref()
+                        .expect("native runtime")
+                        .send(
+                            crate::replica::ReplicaStorageResponse::KafkaPreOpen {
+                                request,
+                                execution,
+                                id,
+                            }
+                            .into(),
+                        );
+                }
+            }
+            InternalStorageCommand::Replica(crate::replica::ReplicaCommand::Storage(
+                sequence,
+                command,
+            )) => {
+                assert!(self.storage_state.replica_progress.is_some());
+                let dropping = match &command {
+                    StorageCommand::AllowCompaction(_, frontier) => frontier.is_empty(),
+                    _ => false,
+                };
+                if !dropping {
+                    self.storage_state
+                        .executions
+                        .as_mut()
+                        .unwrap()
+                        .outputs
+                        .observe(sequence, &command);
+                }
+                if let Some((id, inputs)) = crate::replica::inputs(&command) {
+                    // Keep existing execution during preparation. Rendering the
+                    // replacement drops its tokens, without releasing old reads.
+                    self.storage_state
+                        .executions
+                        .as_mut()
+                        .unwrap()
+                        .start(sequence, id, inputs);
+                }
+                if matches!(command, StorageCommand::InitializationComplete) {
+                    // Configuration's rendering-stage command was enqueued by
+                    // worker zero while processing preceding native ingress.
+                    // Put readiness behind it, not at this first-stage barrier.
+                    if self.timely_worker.index() == 0 {
+                        self.storage_state
+                            .internal_cmd_tx
+                            .send(InternalStorageCommand::QueryReady);
+                    }
+                } else {
+                    self.storage_state.handle_storage_command(command);
+                }
+            }
+            InternalStorageCommand::Query { nonce, command } => self.handle_query(nonce, command),
+            InternalStorageCommand::ApplyCatalogPosition(position) => {
+                assert!(
+                    self.storage_state
+                        .applied_catalog_position
+                        .is_none_or(|previous| position.covers(&previous)),
+                    "native catalog position must advance within one fenced history"
+                );
+                self.storage_state.applied_catalog_position = Some(*position);
+                self.admit_queries();
+                self.flush_query_responses();
+            }
+            InternalStorageCommand::QueryFinished {
+                nonce,
+                ingestion_id,
+            } => {
+                if self.storage_state.query_owners.get(&ingestion_id) == Some(&nonce) {
+                    let query = self
+                        .storage_state
+                        .queries
+                        .get_mut(&nonce)
+                        .expect("owner exists");
+                    let finished = query.finished.entry(ingestion_id).or_default();
+                    *finished += 1;
+                    if *finished == self.timely_worker.peers() {
+                        query.finished.remove(&ingestion_id);
+                        self.storage_state.drop_oneshot_ingestion(ingestion_id);
+                        self.storage_state.query_owners.remove(&ingestion_id);
+                    }
+                }
+            }
+            InternalStorageCommand::QueryReady => {
+                if !self.storage_state.query_ready {
+                    self.storage_state.query_ready = true;
+                    for query in self.storage_state.queries.values_mut() {
+                        query.responses.push(StorageResponse::QueryReady);
+                    }
+                    self.admit_queries();
+                    self.flush_query_responses();
+                }
+            }
+            InternalStorageCommand::SuspendAndRestart {
+                execution,
+                id,
+                reason,
+            } => {
                 info!(
+                    ?execution,
                     "worker {}/{} initiating suspend-and-restart for {id} because of: {reason}",
                     self.timely_worker.index(),
                     self.timely_worker.peers(),
                 );
-
-                let maybe_ingestion = self.storage_state.ingestions.get(&id).cloned();
-                if let Some(ingestion_description) = maybe_ingestion {
-                    // Yank the token of the previously existing source dataflow.Note that this
-                    // token also includes any source exports/subsources.
-                    let maybe_token = self.storage_state.source_tokens.remove(&id);
-                    if maybe_token.is_none() {
-                        // Something has dropped the source. Make sure we don't
-                        // accidentally re-create it.
-                        return;
-                    }
-
-                    // This needs to be done by one worker, which will
-                    // broadcasts a `CreateIngestionDataflow` command to all
-                    // workers based on the response that contains the
-                    // resumption upper.
-                    //
-                    // Doing this separately on each worker could lead to
-                    // differing resume_uppers which might lead to all kinds of
-                    // mayhem.
-                    //
-                    // TODO(aljoscha): If we ever become worried that this is
-                    // putting undue pressure on worker 0 we can pick the
-                    // designated worker for a source/sink based on `id.hash()`.
-                    if self.timely_worker.index() == 0 {
-                        for (id, _) in ingestion_description.source_exports.iter() {
-                            self.storage_state
-                                .aggregated_statistics
-                                .advance_global_epoch(*id);
-                        }
-                        self.storage_state
-                            .async_worker
-                            .update_ingestion_frontiers(id, ingestion_description);
-                    }
-
-                    // Continue with other commands.
-                    return;
-                }
-
-                let maybe_sink = self.storage_state.exports.get(&id).cloned();
-                if let Some(sink_description) = maybe_sink {
-                    // Yank the token of the previously existing sink
-                    // dataflow.
-                    let maybe_token = self.storage_state.sink_tokens.remove(&id);
-
-                    if maybe_token.is_none() {
-                        // Something has dropped the sink. Make sure we don't
-                        // accidentally re-create it.
-                        return;
-                    }
-
-                    // This needs to be broadcast by one worker and go through
-                    // the internal command fabric, to ensure consistent
-                    // ordering of dataflow rendering across all workers.
-                    if self.timely_worker.index() == 0 {
-                        self.storage_state
-                            .aggregated_statistics
-                            .advance_global_epoch(id);
-                        self.storage_state
-                            .async_worker
-                            .update_sink_frontiers(id, sink_description);
-                    }
-
-                    // Continue with other commands.
-                    return;
-                }
-
-                if !self
+                let executions = self
                     .storage_state
-                    .ingestions
-                    .values()
-                    .any(|v| v.source_exports.contains_key(&id))
-                {
-                    // Our current approach to dropping a source results in a race between shard
-                    // finalization (which happens in the controller) and dataflow shutdown (which
-                    // happens in clusterd). If a source is created and dropped fast enough -or the
-                    // two commands get sufficiently delayed- then it's possible to receive a
-                    // SuspendAndRestart command for an unknown source. We cannot assert that this
-                    // never happens but we log an error here to track how often this happens.
-                    warn!(
-                        "got InternalStorageCommand::SuspendAndRestart for something that is not a source or sink: {id}"
-                    );
+                    .executions
+                    .as_mut()
+                    .expect("native execution state");
+                if executions.current.get(&id) != Some(&execution) {
+                    return;
                 }
+                // Retirement fences late startup and coalesces requests from all
+                // workers. Only the catalog owner can authorize a replacement Run.
+                executions.retire(id);
+                self.storage_state.source_tokens.remove(&id);
+                self.storage_state.sink_tokens.remove(&id);
+                self.storage_state.replica_progress.as_ref().unwrap().send(
+                    crate::server::ReplicaStorageResponse::RestartRequested { execution, id }
+                        .into(),
+                );
             }
             InternalStorageCommand::CreateIngestionDataflow {
+                execution,
                 id: ingestion_id,
                 mut ingestion_description,
                 as_of,
                 mut resume_uppers,
                 mut source_resume_uppers,
             } => {
+                if self.storage_state.execution(ingestion_id) != Some(execution) {
+                    self.storage_state.finish_startup(execution);
+                    return;
+                }
+                self.storage_state.source_tokens.remove(&ingestion_id);
                 info!(
                     ?as_of,
                     ?resume_uppers,
@@ -728,6 +1134,11 @@ impl<'w> Worker<'w> {
                 // machinery will get confused if there are not at least
                 // statistics for the "main" source.
                 for (export_id, export) in ingestion_description.source_exports.iter() {
+                    if self.timely_worker.index() == 0 {
+                        self.storage_state
+                            .aggregated_statistics
+                            .advance_global_epoch(*export_id);
+                    }
                     let resume_upper = resume_uppers[export_id].clone();
                     self.storage_state.aggregated_statistics.initialize_source(
                         *export_id,
@@ -794,6 +1205,7 @@ impl<'w> Worker<'w> {
                         self.timely_worker.index(),
                         self.timely_worker.peers(),
                     );
+                    self.storage_state.finish_startup(execution);
                     return;
                 }
 
@@ -806,23 +1218,14 @@ impl<'w> Worker<'w> {
                     resume_uppers,
                     source_resume_uppers,
                 );
+                self.storage_state.finish_startup(execution);
             }
-            InternalStorageCommand::RunOneshotIngestion {
-                ingestion_id,
-                collection_id,
-                collection_meta,
-                request,
-            } => {
-                crate::render::build_oneshot_ingestion_dataflow(
-                    self.timely_worker,
-                    &mut self.storage_state,
-                    ingestion_id,
-                    collection_id,
-                    collection_meta,
-                    request,
-                );
-            }
-            InternalStorageCommand::RunSinkDataflow(sink_id, sink_description) => {
+            InternalStorageCommand::RunSinkDataflow(execution, sink_id, sink_description) => {
+                if self.storage_state.execution(sink_id) != Some(execution) {
+                    self.storage_state.finish_startup(execution);
+                    return;
+                }
+                self.storage_state.sink_tokens.remove(&sink_id);
                 info!(
                     "worker {}/{} trying to (re-)start sink {sink_id}",
                     self.timely_worker.index(),
@@ -843,6 +1246,11 @@ impl<'w> Worker<'w> {
                     sink_write_frontier.clear();
                     sink_write_frontier.insert(mz_repr::Timestamp::minimum());
                 }
+                if self.timely_worker.index() == 0 {
+                    self.storage_state
+                        .aggregated_statistics
+                        .advance_global_epoch(sink_id);
+                }
                 self.storage_state
                     .aggregated_statistics
                     .initialize_sink(sink_id, || {
@@ -859,18 +1267,7 @@ impl<'w> Worker<'w> {
                     sink_id,
                     sink_description,
                 );
-            }
-            InternalStorageCommand::DropDataflow(ids) => {
-                for id in &ids {
-                    // Clean up per-source / per-sink state.
-                    self.storage_state.source_uppers.remove(id);
-                    self.storage_state.source_tokens.remove(id);
-
-                    self.storage_state.sink_tokens.remove(id);
-                    self.storage_state.sink_write_frontiers.remove(id);
-
-                    self.storage_state.aggregated_statistics.deinitialize(*id);
-                }
+                self.storage_state.finish_startup(execution);
             }
             InternalStorageCommand::UpdateConfiguration { storage_parameters } => {
                 self.storage_state
@@ -937,7 +1334,7 @@ impl<'w> Worker<'w> {
     /// Specifically, this sends information about new timestamp bindings created by dataflow workers,
     /// with the understanding if that if made durable (and ack'd back to the workers) the source will
     /// in fact progress with this write frontier.
-    pub fn report_frontier_progress(&mut self, response_tx: &ResponseSender) {
+    pub fn report_frontier_progress(&mut self) {
         let mut new_uppers = Vec::new();
 
         // Check if any observed frontier should advance the reported frontiers.
@@ -965,13 +1362,13 @@ impl<'w> Worker<'w> {
         }
 
         for (id, upper) in new_uppers {
-            self.send_storage_response(response_tx, StorageResponse::FrontierUpper(id, upper));
+            self.send_storage_response(StorageResponse::FrontierUpper(id, upper));
         }
     }
 
     /// Pumps latest status updates from the buffer shared with operators and
     /// reports any updates that need reporting.
-    pub fn report_status_updates(&mut self, response_tx: &ResponseSender) {
+    pub fn report_status_updates(&mut self) {
         // If we haven't done the initial status report, report all current statuses
         if !self.storage_state.initial_status_reported {
             // We pull initially reported status updates to "now", so that they
@@ -988,19 +1385,34 @@ impl<'w> Worker<'w> {
                 .map(|mut update| {
                     update.timestamp = now_ts.clone();
                     update
-                });
+                })
+                .collect::<Vec<_>>();
             for update in status_updates {
-                self.send_storage_response(response_tx, StorageResponse::StatusUpdate(update));
+                self.send_storage_response(StorageResponse::StatusUpdate(update));
             }
             self.storage_state.initial_status_reported = true;
         }
 
         // Pump updates into our state and stage them for reporting.
-        for shared_update in self.storage_state.shared_status_updates.take() {
-            self.send_storage_response(
-                response_tx,
-                StorageResponse::StatusUpdate(shared_update.clone()),
-            );
+        for event in self.storage_state.shared_status_updates.take() {
+            let current = event.execution.is_none_or(|execution| {
+                self.storage_state.execution(event.owner) == Some(execution)
+            });
+            if let Some(progress) = &self.storage_state.replica_progress {
+                progress.send(
+                    crate::server::ReplicaStorageResponse::Status {
+                        event: event.clone(),
+                        current,
+                    }
+                    .into(),
+                );
+            }
+            if !current {
+                // A retired dataflow must not replace the current attempt's status.
+                continue;
+            }
+            let shared_update = event.update;
+            self.send_storage_response(StorageResponse::StatusUpdate(shared_update.clone()));
 
             self.storage_state
                 .latest_status_updates
@@ -1009,7 +1421,7 @@ impl<'w> Worker<'w> {
     }
 
     /// Report source statistics back to the controller.
-    pub fn report_storage_statistics(&mut self, response_tx: &ResponseSender) {
+    pub fn report_storage_statistics(&mut self) {
         let (sources, sinks) = self.storage_state.aggregated_statistics.emit_local();
         if !sources.is_empty() || !sinks.is_empty() {
             self.storage_state
@@ -1017,25 +1429,86 @@ impl<'w> Worker<'w> {
                 .send(InternalStorageCommand::StatisticsUpdate { sources, sinks })
         }
 
+        // Snapshot resets global counters. Keep aggregating at constant memory
+        // through same-process observer outages, without consuming their deltas.
+        if !self.storage_state.queries.values().any(|q| q.observations) {
+            return;
+        }
         let (sources, sinks) = self.storage_state.aggregated_statistics.snapshot();
         if !sources.is_empty() || !sinks.is_empty() {
-            self.send_storage_response(
-                response_tx,
-                StorageResponse::StatisticsUpdates(sources, sinks),
-            );
+            self.send_storage_response(StorageResponse::StatisticsUpdates(sources, sinks));
         }
     }
 
-    /// Send a response to the coordinator.
-    pub fn send_storage_response(&self, response_tx: &ResponseSender, response: StorageResponse) {
-        // Ignore send errors because the coordinator is free to ignore our
-        // responses. This happens during shutdown.
-        let _ = response_tx.send(response);
+    fn report_dropped_ids(&mut self) {
+        let executions = self
+            .storage_state
+            .executions
+            .as_mut()
+            .expect("native execution state");
+        for (id, generation) in std::mem::take(&mut executions.dropped_outputs) {
+            self.storage_state
+                .replica_progress
+                .as_ref()
+                .expect("native progress")
+                .send(crate::replica::WorkerResponse {
+                    output_generation: Some(generation),
+                    response: crate::server::ReplicaStorageResponse::Response(
+                        StorageResponse::DroppedId(id),
+                    ),
+                });
+        }
+    }
+
+    /// Routes observations to subscribers and maintained progress to its native owner.
+    pub fn send_storage_response(&mut self, response: StorageResponse) {
+        if matches!(
+            response,
+            StorageResponse::StatusUpdate(_) | StorageResponse::StatisticsUpdates(..)
+        ) {
+            for query in self
+                .storage_state
+                .queries
+                .values_mut()
+                .filter(|q| q.observations)
+            {
+                query.responses.push(response.clone());
+            }
+            self.flush_query_responses();
+            return;
+        }
+        let output_generation = if let StorageResponse::FrontierUpper(id, _) = &response {
+            Some(
+                self.storage_state
+                    .executions
+                    .as_ref()
+                    .expect("native execution state")
+                    .outputs
+                    .0[id],
+            )
+        } else {
+            None
+        };
+        self.storage_state
+            .replica_progress
+            .as_ref()
+            .expect("native progress")
+            .send(crate::replica::WorkerResponse {
+                output_generation,
+                response: crate::server::ReplicaStorageResponse::Response(response),
+            });
     }
 
     /// Forward completed oneshot ingestion results to the coordinator.
-    pub fn process_oneshot_ingestions(&mut self, response_tx: &ResponseSender) {
+    pub fn process_oneshot_ingestions(&mut self) {
         for (ingestion_id, ingestion_state) in &mut self.storage_state.oneshot_ingestions {
+            // Cancellation and completion remove ingestion and ownership together on
+            // this worker. Renderer callbacks only enqueue results, never mutate these maps.
+            let owner = *self
+                .storage_state
+                .query_owners
+                .get(ingestion_id)
+                .expect("oneshot ingestion must have a query owner");
             loop {
                 match ingestion_state.results.try_recv() {
                     Ok(result) => {
@@ -1044,7 +1517,17 @@ impl<'w> Worker<'w> {
                             Err(err) => vec![Err(err)],
                         };
                         let staged_batches = BTreeMap::from([(*ingestion_id, response)]);
-                        let _ = response_tx.send(StorageResponse::StagedBatches(staged_batches));
+                        let response = StorageResponse::StagedBatches(staged_batches);
+                        if let Some(query) = self.storage_state.queries.get_mut(&owner) {
+                            query.responses.push(response);
+                        }
+                        // Retain local tokens until every worker delivers its terminal result.
+                        self.storage_state.internal_cmd_tx.send(
+                            InternalStorageCommand::QueryFinished {
+                                nonce: owner,
+                                ingestion_id: *ingestion_id,
+                            },
+                        );
                     }
                     Err(TryRecvError::Empty) => {
                         break;
@@ -1055,309 +1538,7 @@ impl<'w> Worker<'w> {
                 }
             }
         }
-    }
-
-    /// Extract commands until `InitializationComplete`, and make the worker
-    /// reflect those commands. If the worker can not be made to reflect the
-    /// commands, return an error.
-    fn reconcile(&mut self, command_rx: &mut CommandReceiver) -> Result<(), ()> {
-        // To initialize the connection, we want to drain all commands until we
-        // receive a `StorageCommand::InitializationComplete` command to form a
-        // target command state.
-        let mut commands = vec![];
-        loop {
-            match command_rx.blocking_recv().ok_or(())? {
-                StorageCommand::InitializationComplete => break,
-                command => commands.push(command),
-            }
-        }
-
-        self.reconcile_commands(commands);
-        Ok(())
-    }
-
-    /// Reconciles the worker state with the given target command state,
-    /// which the caller has drained from a new client connection up to (exclusive) the
-    /// `InitializationComplete` marker.
-    pub fn reconcile_commands(&mut self, mut commands: Vec<StorageCommand>) {
-        let worker_id = self.timely_worker.index();
-
-        // Track which frontiers this envd expects; we will also set their
-        // initial timestamp to the minimum timestamp to reset them as we don't
-        // know what frontiers the new envd expects.
-        let mut expected_objects = BTreeSet::new();
-
-        let mut drop_commands = BTreeSet::new();
-        let mut running_ingestion_descriptions = self.storage_state.ingestions.clone();
-        let mut running_exports_descriptions = self.storage_state.exports.clone();
-
-        let mut create_oneshot_ingestions: BTreeSet<Uuid> = BTreeSet::new();
-        let mut cancel_oneshot_ingestions: BTreeSet<Uuid> = BTreeSet::new();
-
-        for command in &mut commands {
-            match command {
-                StorageCommand::Hello { .. } => {
-                    panic!("Hello must be captured before")
-                }
-                StorageCommand::AllowCompaction(id, since) => {
-                    info!(%worker_id, ?id, ?since, "reconcile: received AllowCompaction command");
-
-                    // collect all "drop commands". These are `AllowCompaction`
-                    // commands that compact to the empty since. Then, later, we make sure
-                    // we retain only those `Create*` commands that are not dropped. We
-                    // assume that the `AllowCompaction` command is ordered after the
-                    // `Create*` commands but don't assert that.
-                    // WIP: Should we assert?
-                    if since.is_empty() {
-                        drop_commands.insert(*id);
-                    }
-                }
-                StorageCommand::RunIngestion(ingestion) => {
-                    info!(%worker_id, ?ingestion, "reconcile: received RunIngestion command");
-
-                    // Ensure that ingestions are forward-rolling alter compatible.
-                    let prev = running_ingestion_descriptions
-                        .insert(ingestion.id, ingestion.description.clone());
-
-                    if let Some(prev_ingest) = prev {
-                        // If the new ingestion is not exactly equal to the currently running
-                        // ingestion, we must either track that we need to synthesize an update
-                        // command to change the ingestion, or panic.
-                        prev_ingest
-                            .alter_compatible(ingestion.id, &ingestion.description)
-                            .expect("only alter compatible ingestions permitted");
-                    }
-                }
-                StorageCommand::RunSink(export) => {
-                    info!(%worker_id, ?export, "reconcile: received RunSink command");
-
-                    // Ensure that exports are forward-rolling alter compatible.
-                    let prev =
-                        running_exports_descriptions.insert(export.id, export.description.clone());
-
-                    if let Some(prev_export) = prev {
-                        prev_export
-                            .alter_compatible(export.id, &export.description)
-                            .expect("only alter compatible exports permitted");
-                    }
-                }
-                StorageCommand::RunOneshotIngestion(ingestion) => {
-                    info!(
-                        %worker_id,
-                        ingestion_id = %ingestion.ingestion_id,
-                        collection_id = %ingestion.collection_id,
-                        "reconcile: received RunOneshotIngestion command",
-                    );
-                    create_oneshot_ingestions.insert(ingestion.ingestion_id);
-                }
-                StorageCommand::CancelOneshotIngestion(uuid) => {
-                    info!(%worker_id, %uuid, "reconcile: received CancelOneshotIngestion command");
-                    cancel_oneshot_ingestions.insert(*uuid);
-                }
-                StorageCommand::InitializationComplete
-                | StorageCommand::AllowWrites
-                | StorageCommand::UpdateConfiguration(_) => (),
-            }
-        }
-
-        let mut seen_most_recent_definition = BTreeSet::new();
-
-        // We iterate over this backward to ensure that we keep only the most recent ingestion
-        // description.
-        let mut filtered_commands = VecDeque::new();
-        for mut command in commands.into_iter().rev() {
-            let mut should_keep = true;
-            match &mut command {
-                StorageCommand::Hello { .. } => {
-                    panic!("Hello must be captured before")
-                }
-                StorageCommand::RunIngestion(ingestion) => {
-                    // Subsources can be dropped independently of their
-                    // primary source, so we evaluate them in a separate
-                    // loop.
-                    for export_id in ingestion
-                        .description
-                        .source_exports
-                        .keys()
-                        .filter(|export_id| **export_id != ingestion.id)
-                    {
-                        if drop_commands.remove(export_id) {
-                            info!(%worker_id, %export_id, "reconcile: dropping subsource");
-                            self.storage_state.dropped_ids.push(*export_id);
-                        }
-                    }
-
-                    if drop_commands.remove(&ingestion.id)
-                        || self.storage_state.dropped_ids.contains(&ingestion.id)
-                    {
-                        info!(%worker_id, %ingestion.id, "reconcile: dropping ingestion");
-
-                        // If an ingestion is dropped, so too must all of
-                        // its subsources (i.e. ingestion exports, as well
-                        // as its progress subsource).
-                        for id in ingestion.description.collection_ids() {
-                            drop_commands.remove(&id);
-                            self.storage_state.dropped_ids.push(id);
-                        }
-                        should_keep = false;
-                    } else {
-                        let most_recent_defintion =
-                            seen_most_recent_definition.insert(ingestion.id);
-
-                        if most_recent_defintion {
-                            // If this is the most recent definition, this
-                            // is what we will be running when
-                            // reconciliation completes. This definition
-                            // must not include any dropped subsources.
-                            ingestion.description.source_exports.retain(|export_id, _| {
-                                !self.storage_state.dropped_ids.contains(export_id)
-                            });
-
-                            // After clearing any dropped subsources, we can
-                            // state that we expect all of these to exist.
-                            expected_objects.extend(ingestion.description.collection_ids());
-                        }
-
-                        let running_ingestion = self.storage_state.ingestions.get(&ingestion.id);
-
-                        // We keep only:
-                        // - The most recent version of the ingestion, which
-                        //   is why these commands are run in reverse.
-                        // - Ingestions whose descriptions are not exactly
-                        //   those that are currently running.
-                        should_keep = most_recent_defintion
-                            && running_ingestion != Some(&ingestion.description)
-                    }
-                }
-                StorageCommand::RunSink(export) => {
-                    if drop_commands.remove(&export.id)
-                        // If there were multiple `RunSink` in the command
-                        // stream, we want to ensure none of them are
-                        // retained.
-                        || self.storage_state.dropped_ids.contains(&export.id)
-                    {
-                        info!(%worker_id, %export.id, "reconcile: dropping sink");
-
-                        // Make sure that we report back that the ID was
-                        // dropped.
-                        self.storage_state.dropped_ids.push(export.id);
-
-                        should_keep = false
-                    } else {
-                        expected_objects.insert(export.id);
-
-                        let running_sink = self.storage_state.exports.get(&export.id);
-
-                        // We keep only:
-                        // - The most recent version of the sink, which
-                        //   is why these commands are run in reverse.
-                        // - Sinks whose descriptions are not exactly
-                        //   those that are currently running.
-                        should_keep = seen_most_recent_definition.insert(export.id)
-                            && running_sink != Some(&export.description);
-                    }
-                }
-                StorageCommand::RunOneshotIngestion(ingestion) => {
-                    let already_running = self
-                        .storage_state
-                        .oneshot_ingestions
-                        .contains_key(&ingestion.ingestion_id);
-                    let was_canceled = cancel_oneshot_ingestions.contains(&ingestion.ingestion_id);
-
-                    should_keep = !already_running && !was_canceled;
-                }
-                StorageCommand::CancelOneshotIngestion(ingestion_id) => {
-                    let already_running = self
-                        .storage_state
-                        .oneshot_ingestions
-                        .contains_key(ingestion_id);
-                    should_keep = already_running;
-                }
-                StorageCommand::InitializationComplete
-                | StorageCommand::AllowWrites
-                | StorageCommand::UpdateConfiguration(_)
-                | StorageCommand::AllowCompaction(_, _) => (),
-            }
-            if should_keep {
-                filtered_commands.push_front(command);
-            }
-        }
-        let commands = filtered_commands;
-
-        // Make sure all the "drop commands" matched up with a source or sink.
-        // This is also what the regular handler logic for `AllowCompaction`
-        // would do.
-        soft_assert_or_log!(
-            drop_commands.is_empty(),
-            "AllowCompaction commands for non-existent IDs {:?}",
-            drop_commands
-        );
-
-        // Determine the ID of all objects we did _not_ see; these are
-        // considered stale.
-        let stale_objects = self
-            .storage_state
-            .ingestions
-            .values()
-            .map(|i| i.collection_ids())
-            .flatten()
-            .chain(self.storage_state.exports.keys().copied())
-            // Objects are considered stale if we did not see them re-created.
-            .filter(|id| !expected_objects.contains(id))
-            .collect::<Vec<_>>();
-        let stale_oneshot_ingestions = self
-            .storage_state
-            .oneshot_ingestions
-            .keys()
-            .filter(|ingestion_id| {
-                let to_create = create_oneshot_ingestions.contains(ingestion_id);
-                let to_drop = cancel_oneshot_ingestions.contains(ingestion_id);
-                mz_ore::soft_assert_or_log!(
-                    !(!to_create && to_drop),
-                    "attempting to drop oneshot source {ingestion_id} that is not expected to be created during reconciliation"
-                );
-                !to_create && !to_drop
-            })
-            .copied()
-            .collect::<Vec<_>>();
-
-        info!(
-            %worker_id, ?expected_objects, ?stale_objects, ?stale_oneshot_ingestions,
-            "reconcile: modifing storage state to match expected objects",
-        );
-
-        for id in stale_objects {
-            self.storage_state.drop_collection(id);
-        }
-        for id in stale_oneshot_ingestions {
-            self.storage_state.drop_oneshot_ingestion(id);
-        }
-
-        // Do not report dropping any objects that do not belong to expected
-        // objects.
-        self.storage_state
-            .dropped_ids
-            .retain(|id| expected_objects.contains(id));
-
-        // Do not report any frontiers that do not belong to expected objects.
-        // Note that this set of objects can differ from the set of sources and
-        // sinks.
-        self.storage_state
-            .reported_frontiers
-            .retain(|id, _| expected_objects.contains(id));
-
-        // Reset the reported frontiers for the remaining objects.
-        for (_, frontier) in &mut self.storage_state.reported_frontiers {
-            *frontier = Antichain::from_elem(<_>::minimum());
-        }
-
-        // Reset the initial status reported flag when a new client connects
-        self.storage_state.initial_status_reported = false;
-
-        // Execute the modified commands.
-        for command in commands {
-            self.storage_state.handle_storage_command(command);
-        }
+        self.flush_query_responses();
     }
 }
 
@@ -1370,8 +1551,23 @@ impl StorageState {
     /// commands to the `internal_cmd_tx`.
     pub fn handle_storage_command(&mut self, cmd: StorageCommand) {
         match cmd {
-            StorageCommand::Hello { .. } => panic!("Hello must be captured before"),
+            StorageCommand::Hello { .. }
+            | StorageCommand::HelloQuery { .. }
+            | StorageCommand::SubscribeObservations
+            | StorageCommand::RunOneshotIngestion(_)
+            | StorageCommand::CancelOneshotIngestion(_) => {
+                panic!("transport and query commands must be captured before")
+            }
             StorageCommand::InitializationComplete => (),
+            StorageCommand::ApplyCatalogPosition(position) => {
+                // Configuration and retirement emit rendering-stage commands.
+                // Sequence this marker behind them instead of acknowledging the
+                // first-stage native ingress before their effects are applied.
+                if self.timely_worker_index == 0 {
+                    self.internal_cmd_tx
+                        .send(InternalStorageCommand::ApplyCatalogPosition(position));
+                }
+            }
             StorageCommand::AllowWrites => {
                 self.read_only_tx
                     .send(false)
@@ -1379,6 +1575,13 @@ impl StorageState {
                 self.persist_clients.cfg().enable_compaction();
             }
             StorageCommand::UpdateConfiguration(params) => {
+                // Install at ingress, before RunIngestion can submit async shard opens.
+                if let Some(target) = &params.persist_state_version {
+                    self.persist_clients
+                        .cfg()
+                        .set_state_version_target(target.clone())
+                        .expect("invalid authorized Persist state-format target");
+                }
                 // These can be done from all workers safely.
                 debug!("Applying configuration update: {params:?}");
 
@@ -1408,14 +1611,11 @@ impl StorageState {
                 }
             }
             StorageCommand::RunIngestion(ingestion) => {
-                let RunIngestionCommand { id, description } = *ingestion;
-
-                // Remember the ingestion description to facilitate possible
-                // reconciliation later.
-                self.ingestions.insert(id, description.clone());
+                self.ingestions
+                    .insert(ingestion.id, ingestion.as_ref().clone());
 
                 // Initialize shared frontier reporting.
-                for id in description.collection_ids() {
+                for id in ingestion.description.collection_ids() {
                     self.reported_frontiers
                         .entry(id)
                         .or_insert_with(|| Antichain::from_elem(mz_repr::Timestamp::minimum()));
@@ -1432,27 +1632,13 @@ impl StorageState {
                 // ingestion in the local storage state. This is something we might have
                 // interest in fixing in the future, e.g. materialize#19907
                 if self.timely_worker_index == 0 {
+                    let execution = self.execution(ingestion.id).expect("admitted ingestion");
                     self.async_worker
-                        .update_ingestion_frontiers(id, description);
+                        .update_ingestion_frontiers_for(*ingestion, execution);
                 }
-            }
-            StorageCommand::RunOneshotIngestion(oneshot) => {
-                if self.timely_worker_index == 0 {
-                    self.internal_cmd_tx
-                        .send(InternalStorageCommand::RunOneshotIngestion {
-                            ingestion_id: oneshot.ingestion_id,
-                            collection_id: oneshot.collection_id,
-                            collection_meta: oneshot.collection_meta,
-                            request: oneshot.request,
-                        });
-                }
-            }
-            StorageCommand::CancelOneshotIngestion(id) => {
-                self.drop_oneshot_ingestion(id);
             }
             StorageCommand::RunSink(export) => {
-                // Remember the sink description to facilitate possible
-                // reconciliation later.
+                // Track the installed sink for reporting and cleanup.
                 let prev = self.exports.insert(export.id, export.description.clone());
 
                 // New sink, add state.
@@ -1469,6 +1655,7 @@ impl StorageState {
                 if self.timely_worker_index == 0 {
                     self.internal_cmd_tx
                         .send(InternalStorageCommand::RunSinkDataflow(
+                            self.execution(export.id).expect("admitted sink"),
                             export.id,
                             export.description,
                         ));
@@ -1492,39 +1679,23 @@ impl StorageState {
     fn drop_collection(&mut self, id: GlobalId) {
         fail_point!("crash_on_drop");
 
+        let executions = self.executions.as_mut().expect("native execution state");
+        executions.retire(id);
+        if let Some(generation) = executions.outputs.0.remove(&id) {
+            executions.dropped_outputs.push((id, generation));
+        }
+        self.source_tokens.remove(&id);
+        self.sink_tokens.remove(&id);
+        self.source_uppers.remove(&id);
+        self.sink_write_frontiers.remove(&id);
+        self.aggregated_statistics.deinitialize(id);
+
         self.ingestions.remove(&id);
         self.exports.remove(&id);
 
-        let _ = self.latest_status_updates.remove(&id);
+        self.latest_status_updates.remove(&id);
 
-        // This will stop reporting of frontiers.
-        //
-        // If this object still has its frontiers reported, we will notify the
-        // client envd of the drop.
-        if self.reported_frontiers.remove(&id).is_some() {
-            // The only actions left are internal cleanup, so we can commit to
-            // the client that these objects have been dropped.
-            //
-            // This must be done now rather than in response to `DropDataflow`,
-            // otherwise we introduce the possibility of a timing issue where:
-            // - We remove all tracking state from the storage state and send
-            //   `DropDataflow` (i.e. this block).
-            // - While waiting to process that command, we reconcile with a new
-            //   envd. That envd has already committed to its catalog that this
-            //   object no longer exists.
-            // - We process the `DropDataflow` command, and identify that this
-            //   object has been dropped.
-            // - The next time `dropped_ids` is processed, we send a response
-            //   that this ID has been dropped, but the upstream state has no
-            //   record of that object having ever existed.
-            self.dropped_ids.push(id);
-        }
-
-        // Send through async worker for correct ordering with RunIngestion, and
-        // dropping the dataflow is done on async worker response.
-        if self.timely_worker_index == 0 {
-            self.async_worker.drop_dataflow(id);
-        }
+        self.reported_frontiers.remove(&id);
     }
 
     /// Drop the identified oneshot ingestion from the storage state.
@@ -1533,3 +1704,11 @@ impl StorageState {
         info!(%ingestion_id, existed = %prev.is_some(), "dropping oneshot ingestion");
     }
 }
+
+#[cfg(test)]
+#[path = "storage_state/runtime_tests.rs"]
+mod native_runtime_tests;
+
+#[cfg(test)]
+#[path = "storage_state/query_tests.rs"]
+mod query_tests;
