@@ -61,6 +61,42 @@ Two contracts on the implications phase:
   this contract. Netting its endpoints also loses intermediate table versions and
   replacement transitions. See the `apply_catalog_implications` doc comment.
 
+Creator admission also catches up after allocation and before preparing its grant.
+Recheck the revision, incarnation and resource limits after catch-up. A builtin
+index admitted by a peer already has a committed window, not a new creator birth.
+Transaction open and compare-and-append still enforce subsequent freshness.
+Common catalog transactions can absorb complete frontier-only prefixes, including
+peer client grants, maintained frontiers with unchanged inputs, and compaction
+bounds. The caller supplies its protection incarnation and owns caught-up effects
+even on failure. Own-map changes, structural changes and precomputed outgoing
+publications still return to their owner. Apply accepted changes to the committed
+base, then reconstruct the candidate's birth, protection and cleanup decisions.
+Never reappend a failed candidate's diffs. Selected plans and fixed timestamps
+remain intact.
+
+Immediate work is bounded to three attempts with a between-attempt elapsed budget.
+An unfinished submitted write cannot be canceled by that budget. Exhaustion returns
+to the existing staged admission release/backoff/reacquisition path. On failure,
+enact committed bound effects before suspending or releasing a publication barrier.
+On success, merge them with the candidate's effects so its bound changes and drops
+supersede earlier permissions. Do not apply a caught-up bound against an already
+dropped collection. Config operations with shared precommit dynamic-config effects
+are excluded from immediate reconstruction.
+
+Ordinary DDL derives the creator grant inside the real admission candidate, at
+the maximum of the admitted bound and the client's oracle minimum. The pending
+local barrier retains committed grants until the definitive outcome. Successful
+completion adopts the exact committed grants and issues the new timeline tokens
+before another publication can release them. Explicit reconstruction windows
+remain fixed rather than becoming another automatic birth.
+
+Adapter protection belongs to one execution per adapter and deployment and does not expire
+through silence. Startup captures the expected predecessor once, retaining that
+expectation across registration retries. Bootstrap and serving share that execution.
+A confirmed supersession or deployment fence terminates the adapter, rather than
+registering again or continuing to serve with a closed client. An object DROP or
+ordinary acquisition rejection is not evidence of supersession.
+
 Written-plan preparation may also yield while acquiring protection. Retain the
 candidate, selected plans, current optimized replacement and earlier input holds
 across metadata contention. Resume the same fixed-timestamp acquisition against
