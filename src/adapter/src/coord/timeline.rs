@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures::Future;
@@ -32,7 +33,6 @@ use crate::catalog::Catalog;
 use crate::coord::Coordinator;
 use crate::coord::id_bundle::CollectionIdBundle;
 use crate::coord::read_policy::ReadHolds;
-use crate::coord::timestamp_selection::TimestampProvider;
 use crate::optimize::dataflows::DataflowBuilder;
 
 /// An enum describing whether or not a query belongs to a timeline and whether the query can be
@@ -67,17 +67,33 @@ impl TimelineContext {
 /// Global state for a single timeline.
 ///
 /// For each timeline we maintain a timestamp oracle, which is responsible for
-/// providing read (and sometimes write) timestamps, and a set of read holds which
-/// guarantee that those read timestamps are valid.
+/// providing read (and sometimes write) timestamps, and read holds retaining its
+/// readable window. Persisted indexes join through committed admission without
+/// waiting for replica installation. Logging collections need observed readability.
 pub(crate) struct TimelineState {
     pub(crate) oracle: Arc<dyn TimestampOracle<Timestamp> + Send + Sync>,
     pub(crate) read_holds: ReadHolds,
+    /// Collections whose query-readable window is not yet protected.
+    /// In particular, an index need not have a readable replica at installation.
+    pub(crate) pending_read_holds: CollectionIdBundle,
+    /// A definitive publication conflict defers this maintenance owner, without
+    /// dropping its pending IDs or changing the validity of existing holds.
+    pub(crate) read_hold_retry_after: Option<Instant>,
+}
+
+impl TimelineState {
+    pub(crate) fn id_bundle(&self) -> CollectionIdBundle {
+        let mut ids = self.read_holds.id_bundle();
+        ids.extend(&self.pending_read_holds);
+        ids
+    }
 }
 
 impl fmt::Debug for TimelineState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TimelineState")
             .field("read_holds", &self.read_holds)
+            .field("pending_read_holds", &self.pending_read_holds)
             .finish()
     }
 }
@@ -142,7 +158,7 @@ impl Coordinator {
         &self,
         timestamp: Timestamp,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let now = self.now().into();
+        let now = (self.timestamp_oracle_now)().into();
         check_runaway_write_ts(&now, timestamp);
 
         let oracle = self.get_local_timestamp_oracle();
@@ -163,18 +179,12 @@ impl Coordinator {
     ///   - Greater than the largest write timestamp used in the
     ///     [epoch millisecond timeline](Timeline::EpochMilliseconds).
     ///
-    /// In general this is fully satisfied by the getting the current write timestamp in the
-    /// [epoch millisecond timeline](Timeline::EpochMilliseconds) from the timestamp oracle,
-    /// however, in read-only mode we cannot modify the timestamp oracle.
-    pub(crate) async fn get_catalog_write_ts(&mut self) -> Timestamp {
-        if self.read_only_controllers {
-            let (write_ts, upper) =
-                futures::future::join(self.peek_local_write_ts(), self.catalog().current_upper())
-                    .await;
-            std::cmp::max(write_ts, upper)
-        } else {
-            self.get_local_write_ts().await.timestamp
-        }
+    /// Allocates a write timestamp from the
+    /// [epoch millisecond timeline](Timeline::EpochMilliseconds) timestamp oracle.
+    pub(crate) async fn get_catalog_write_ts(
+        &mut self,
+    ) -> mz_catalog::durable::CatalogCommitTimestamp {
+        self.get_local_write_ts().await.into()
     }
 
     /// Ensures that a global timeline state exists for `timeline`.
@@ -185,10 +195,9 @@ impl Coordinator {
         Self::ensure_timeline_state_with_initial_time(
             timeline,
             Timestamp::minimum(),
-            self.catalog().config().now.clone(),
+            self.timestamp_oracle_now.clone(),
             self.timestamp_oracle_config.clone(),
             &mut self.global_timelines,
-            self.read_only_controllers,
         )
         .await
     }
@@ -202,7 +211,6 @@ impl Coordinator {
         now: NowFn,
         oracle_config: Option<TimestampOracleConfig>,
         global_timelines: &'a mut BTreeMap<Timeline, TimelineState>,
-        read_only: bool,
     ) -> &'a mut TimelineState {
         if !global_timelines.contains_key(timeline) {
             info!("opening a new TimestampOracle for timeline {:?}", timeline,);
@@ -226,7 +234,7 @@ impl Coordinator {
             );
 
             let oracle = oracle_config
-                .open(timeline.to_string(), initially, now_fn, read_only)
+                .open(timeline.to_string(), initially, now_fn, false)
                 .await;
 
             let batching_oracle = BatchingTimestampOracle::new(oracle_config.metrics(), oracle);
@@ -239,6 +247,8 @@ impl Coordinator {
                 TimelineState {
                     oracle,
                     read_holds: ReadHolds::new(),
+                    pending_read_holds: CollectionIdBundle::default(),
+                    read_hold_retry_after: None,
                 },
             );
         }
@@ -252,11 +262,16 @@ impl Coordinator {
         timeline: Timeline,
         ids: CollectionIdBundle,
     ) -> bool {
-        let TimelineState { read_holds, .. } = self
+        let TimelineState {
+            read_holds,
+            pending_read_holds,
+            ..
+        } = self
             .global_timelines
             .get_mut(&timeline)
             .expect("all timeslines have a timestamp oracle");
 
+        *pending_read_holds = pending_read_holds.difference(&ids);
         // Remove all of the underlying resources.
         for id in ids.storage_ids {
             read_holds.remove_storage_collection(id);
@@ -266,7 +281,7 @@ impl Coordinator {
                 read_holds.remove_compute_collection(compute_id, id);
             }
         }
-        let became_empty = read_holds.is_empty();
+        let became_empty = read_holds.is_empty() && pending_read_holds.is_empty();
 
         became_empty
     }
@@ -302,65 +317,57 @@ impl Coordinator {
             return;
         }
 
+        let client = self
+            .query_client
+            .clone()
+            .expect("query client initialized before serving");
+
         // Take the map so we can call `&self` methods while mutating the timeline states.
         let global_timelines = std::mem::take(&mut self.global_timelines);
-        for (
-            timeline,
-            TimelineState {
-                oracle,
-                mut read_holds,
-            },
-        ) in global_timelines
-        {
+        for (timeline, mut state) in global_timelines {
             if timeline == Timeline::EpochMilliseconds {
-                self.global_timelines
-                    .insert(timeline, TimelineState { oracle, read_holds });
+                self.global_timelines.insert(timeline, state);
                 continue;
             }
-            if !self.read_only_controllers {
-                // For non realtime sources, we define now as the largest timestamp, not in
-                // advance of any object's upper. This is the largest timestamp that is closed
-                // to writes.
-                let id_bundle = self.catalog().ids_in_timeline(&timeline);
+            let oracle = &state.oracle;
+            // For non realtime sources, we define now as the largest timestamp, not in
+            // advance of any object's upper. This is the largest timestamp that is closed
+            // to writes.
+            let id_bundle = self.catalog().ids_in_timeline(&timeline);
 
-                // Advance the timeline if-and-only-if there are objects in it.
-                // Otherwise we'd advance to the empty frontier, meaning we
-                // close it off for ever.
-                if !id_bundle.is_empty() {
-                    let least_valid_write = self.least_valid_write(&id_bundle);
-                    let now = Self::largest_not_in_advance_of_upper(&least_valid_write);
-                    oracle.apply_write(now).await;
-                    debug!(
-                        least_valid_write = ?least_valid_write,
-                        oracle_read_ts = ?oracle.read_ts().await,
-                        "advanced {:?} to {}",
-                        timeline,
-                        now,
-                    );
-                }
+            // Advance the timeline if-and-only-if there are objects in it.
+            // Otherwise we'd advance to the empty frontier, meaning we
+            // close it off for ever.
+            if !id_bundle.is_empty() {
+                let least_valid_write =
+                    match client.write_frontier(self.catalog(), &id_bundle).await {
+                        Ok(upper) => upper,
+                        Err(error) => {
+                            error!(?timeline, %error, "could not observe timeline write frontier");
+                            // Retain both established and pending protection
+                            // unchanged until observation succeeds.
+                            self.global_timelines.insert(timeline, state);
+                            continue;
+                        }
+                    };
+                let now = Self::largest_not_in_advance_of_upper(&least_valid_write);
+                oracle.apply_write(now).await;
+                debug!(
+                    least_valid_write = ?least_valid_write,
+                    oracle_read_ts = ?oracle.read_ts().await,
+                    "advanced {:?} to {}",
+                    timeline,
+                    now,
+                );
             }
             let read_ts = oracle.read_ts().await;
-            read_holds.downgrade(read_ts);
-            self.global_timelines
-                .insert(timeline, TimelineState { oracle, read_holds });
+            state.read_holds.downgrade(read_ts);
+            self.global_timelines.insert(timeline, state);
         }
     }
 }
 
-/// The highest timestamp the `EpochMilliseconds` write timeline may be advanced to
-/// while the wall clock reads `now`.
-///
-/// A write above this is a runaway: the oracle is monotone and durable, so every later
-/// write and strict-serializable read on the timeline blocks until the wall clock catches
-/// up, across restarts. Group commit stays under it by allocating from the oracle, which
-/// clamps to the clock. A caller that chooses its own write timestamp has to be checked
-/// against it, see `GroupCommitter::commit_timestamped`.
-pub(crate) fn write_ts_upper_bound(now: &mz_repr::Timestamp) -> mz_repr::Timestamp {
-    const TIMESTAMP_INTERVAL_MS: u64 = 5000;
-    const TIMESTAMP_INTERVAL_UPPER_BOUND: u64 = 2;
-
-    now.saturating_add(TIMESTAMP_INTERVAL_MS * TIMESTAMP_INTERVAL_UPPER_BOUND)
-}
+pub(crate) use mz_timestamp_oracle::write_ts_upper_bound;
 
 /// Reports a write timestamp that is further ahead of `now` than
 /// [`write_ts_upper_bound`] allows, the signal that the `EpochMilliseconds` timeline has

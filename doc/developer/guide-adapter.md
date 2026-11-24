@@ -61,6 +61,14 @@ Two contracts on the implications phase:
   this contract. Netting its endpoints also loses intermediate table versions and
   replacement transitions. See the `apply_catalog_implications` doc comment.
 
+Read-protection acquisition can itself publish catalog metadata. Keep pending
+timeline acquisitions with timeline maintenance, not inside committed-diff
+enactment. Creator birth grants stay live through implications and transfer into
+timeline holds during transaction completion. Acquisition and creator transactions
+extend committed protection without flushing unrelated advancement or release,
+which remain owned by aggregate publication. A retryable acquisition must not
+turn a committed statement's completion into a reason to replay that statement.
+
 Creator admission also catches up after allocation and before preparing its grant.
 Recheck the revision, incarnation and resource limits after catch-up. A builtin
 index admitted by a peer already has a committed window, not a new creator birth.
@@ -540,6 +548,37 @@ Already-fixed query timestamps require their existing protection, not automatic
 advancement to a newer since. Unavailable readiness observations must remain not
 ready, rather than becoming an empty successful result.
 
+### Planning eligibility is not execution readability
+
+The catalog determines index candidates and transaction eligibility, even
+before replica installation. Runtime observations must not change that logical
+domain without DDL. Index creation commits a justified initial `as_of` and
+compaction bound with protection for both logical inputs and the selected plan's
+actual imports. Read acquisition uses that committed protection before fixing a
+transaction timestamp, without requiring an installed trace. Neither a bare
+catalog entry nor an assumed `MIN` establishes a valid frontier.
+
+During bootstrap, earlier pending index selections may be planning candidates,
+but their plans, bounds and creator grants must commit before import acquisition.
+Resolve those grants in the admitting transaction, not from a dry-run floor that
+can become stale on conflict. Retain protection for fixed recovery timestamps
+through dependent selection commits. Newly available indexes do not invalidate
+valid stored selections for the same build.
+
+The creating adapter commits its timeline requirement in the same transaction as
+index or MV output admission and adopts the grant into local tokens before another
+publication. Timeline maintenance does not wait for installation. Bootstrap acquires
+these windows for existing indexes before reconstruction, retaining them through the
+ordinary policy handoff. This prevents a scheduled MV's future upper from advancing
+an output or index past the serving oracle window while that client remains
+protected. Protecting an MV's inputs alone does not protect its output from this
+advancement.
+
+SELECT and nonexecuting EXPLAIN share read-hold acquisition and preserve their
+transaction effects. EXPLAIN does not wait for hypothetical execution, including
+on zero-replica clusters. Actual execution separately checks import readability
+and waits for required progress. Installation and plan changes must honor valid
+protection, not skip required history because a chosen import compacted further.
 
 ## Rejected Optimizations
 
