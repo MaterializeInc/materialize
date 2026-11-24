@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use mz_adapter_types::dyncfgs::ENABLE_FRONTEND_SUBSCRIBES;
 use mz_compute_types::ComputeInstanceId;
@@ -40,6 +40,7 @@ use mz_sql::session::vars::{
     CLUSTER, CLUSTER_REPLICA, IsolationLevel, TRANSACTION_ISOLATION, Var, VarInput,
 };
 use mz_sql_parser::ast::{CopyDirection, ExplainStage, ShowStatement, Statement};
+use mz_storage_types::sources::Timeline;
 use mz_transform::EmptyStatisticsOracle;
 use mz_transform::dataflow::DataflowMetainfo;
 use opentelemetry::trace::TraceContextExt;
@@ -60,7 +61,7 @@ use crate::explain::optimizer_trace::OptimizerTrace;
 use crate::optimize::Optimize;
 use crate::optimize::dataflows::{ComputeInstanceSnapshot, DataflowBuilder};
 use crate::peek_client::{ExecutionLogging, TakeOver};
-use crate::session::{Session, TransactionOps, TransactionStatus};
+use crate::session::{RequireLinearization, Session, TransactionOps, TransactionStatus};
 use crate::statement_logging::StatementLifecycleEvent;
 use crate::statement_logging::WatchSetCreation;
 use crate::{
@@ -82,6 +83,9 @@ impl PeekClient {
         portal_name: &str,
         session: &mut Session,
         logging: &mut ExecutionLogging,
+        diagnostic_cancel: impl std::future::Future<Output = ()> + Send,
+        execute_started: std::time::Instant,
+        statement_catalog: Option<crate::peek_client::StatementCatalog>,
     ) -> Result<Option<ExecuteResponse>, AdapterError> {
         // # From handle_execute
 
@@ -98,7 +102,20 @@ impl PeekClient {
             }
         }
 
-        let catalog = self.catalog_snapshot("try_frontend_peek").await;
+        // Catalog certification is shared by statements with different timeout
+        // policies. Keep it cancellable without imposing an execution deadline.
+        let diagnostic_cancel = diagnostic_cancel.boxed().shared();
+        let (mut catalog, mut catalog_read_ts) = match statement_catalog {
+            Some(catalog) => (catalog.catalog, catalog.read_ts),
+            None => {
+                crate::util::run_cancellable(
+                    diagnostic_cancel.clone(),
+                    None,
+                    self.fresh_catalog_snapshot("try_frontend_peek"),
+                )
+                .await?
+            }
+        };
 
         // Extract things from the portal. A failed verification does not begin
         // an entry, mirroring the coordinator: the portal is what statement
@@ -203,8 +220,32 @@ impl PeekClient {
             TakeOver::StatementToRun,
         );
 
-        self.try_frontend_peek_inner(session, catalog, stmt, params, logging)
-            .await
+        loop {
+            let response = self
+                .try_frontend_peek_inner(
+                    session,
+                    Arc::clone(&catalog),
+                    catalog_read_ts,
+                    stmt.clone(),
+                    &params,
+                    logging,
+                    diagnostic_cancel.clone(),
+                    execute_started,
+                )
+                .await?;
+            if response.is_some() {
+                return Ok(response);
+            }
+            // No execution or transaction timestamp was installed. A newer
+            // definition prefix requires planning again, not replaying old work.
+            (catalog, catalog_read_ts) = crate::util::run_cancellable(
+                diagnostic_cancel.clone(),
+                None,
+                self.fresh_catalog_snapshot("replan frontend peek"),
+            )
+            .await?;
+            Coordinator::verify_portal(&catalog, session, portal_name)?;
+        }
     }
 
     /// Executes a coordinator-owned `SELECT`, pinned to `replica_id`, and
@@ -227,10 +268,15 @@ impl PeekClient {
         cluster_id: ClusterId,
         replica_id: ReplicaId,
     ) -> Result<Vec<Row>, AdapterError> {
+        let execute_started = std::time::Instant::now();
         // Not `catalog_snapshot`, which expects the coordinator to outlive its
         // caller. A background client may race the coordinator's shutdown.
-        let CatalogSnapshot { catalog } = self
-            .call_coordinator(|tx| Command::CatalogSnapshot { tx })
+        let CatalogSnapshot { catalog, .. } = self
+            .call_coordinator(|tx| Command::CatalogSnapshot {
+                tx,
+                include_durable_upper: false,
+                through: None,
+            })
             .await?;
         let (cluster_name, replica_name) = {
             let cluster = catalog
@@ -248,9 +294,8 @@ impl PeekClient {
         let system_vars = catalog.system_config();
         // Serializable reads at the freshest time the inputs can serve. A
         // strict-serializable read picks the stalest valid time at or past the
-        // oracle's read timestamp instead. In a read-only environment whose
-        // leader is not running, nothing advances the oracle, and such a read
-        // sees introspection logs as of a time before the replicas started.
+        // oracle's read timestamp instead, which can precede the runtime
+        // observations that this query is meant to inspect.
         for (var, value) in [
             (&CLUSTER, cluster_name.as_str()),
             (&CLUSTER_REPLICA, replica_name.as_str()),
@@ -267,9 +312,12 @@ impl PeekClient {
             .try_frontend_peek_inner(
                 &mut session,
                 catalog,
+                None,
                 Some(Arc::new(stmt)),
-                Params::empty(),
+                &Params::empty(),
                 &mut logging,
+                futures::future::pending::<()>(),
+                execute_started,
             )
             .await?;
 
@@ -314,9 +362,12 @@ impl PeekClient {
         &mut self,
         session: &mut Session,
         catalog: Arc<Catalog>,
+        catalog_read_ts: Option<Timestamp>,
         stmt: Option<Arc<Statement<Raw>>>,
-        params: Params,
+        params: &Params,
         logging: &mut ExecutionLogging,
+        diagnostic_cancel: impl std::future::Future<Output = ()> + Send + Clone,
+        execute_started: std::time::Instant,
     ) -> Result<Option<ExecuteResponse>, AdapterError> {
         let stmt = match stmt {
             Some(stmt) => stmt,
@@ -335,7 +386,7 @@ impl PeekClient {
 
         let pcx = session.pcx();
         let (plan, sql_impl_ids) =
-            mz_sql::plan::plan(Some(pcx), &conn_catalog, stmt, &params, &resolved_ids)?;
+            mz_sql::plan::plan(Some(pcx), &conn_catalog, stmt, params, &resolved_ids)?;
 
         /// What do we do with the result of the select?
         enum QueryPlan<'a> {
@@ -524,9 +575,6 @@ impl PeekClient {
 
         // # From sequence_plan
 
-        // We have checked the plan kind above.
-        assert!(plan.allowed_in_read_only());
-
         let (cluster, target_cluster_id, target_cluster_name) = {
             let target_cluster = match session.transaction().cluster() {
                 // Use the current transaction's cluster.
@@ -565,11 +613,14 @@ impl PeekClient {
             &sql_impl_ids,
         )?;
 
-        if let Some((_, wait_future)) =
+        let waited_for_startup_appends = if let Some((_, wait_future)) =
             coord::appends::waiting_on_startup_appends(&*catalog, session, &plan)
         {
             wait_future.await;
-        }
+            true
+        } else {
+            false
+        };
 
         let max_query_result_size = Some(session.vars().max_query_result_size());
 
@@ -577,8 +628,12 @@ impl PeekClient {
 
         // # From peek_validate
 
-        let compute_instance_snapshot =
-            ComputeInstanceSnapshot::new_without_collections(cluster.id());
+        let candidate_compute = self.query_client.instance_snapshot(&catalog, cluster.id());
+        let compute_instance_snapshot = if explain_ctx.needs_cluster() {
+            candidate_compute.clone()
+        } else {
+            ComputeInstanceSnapshot::new_without_collections(cluster.id())
+        };
 
         let optimizer_config = optimize::OptimizerConfig::from(catalog.system_config())
             .override_from(&catalog.get_cluster(cluster.id()).config.features())
@@ -640,7 +695,19 @@ impl PeekClient {
         let needs_linearized_read_ts =
             Coordinator::needs_linearized_read_ts(&isolation_level, when);
 
+        // A required startup write (such as this session's mz_sessions row) can
+        // commit after catalog validation. Its completion must precede the oracle
+        // read used for data visibility, not just timestamp selection itself.
         let oracle_read_ts = match timeline {
+            Some(Timeline::EpochMilliseconds)
+                if needs_linearized_read_ts
+                    && !when.must_advance_to_timeline_ts()
+                    && isolation_level == IsolationLevel::StrictSerializable
+                    && !waited_for_startup_appends
+                    && catalog_read_ts.is_some() =>
+            {
+                catalog_read_ts
+            }
             Some(timeline) if needs_linearized_read_ts => {
                 let oracle = self.ensure_oracle(timeline).await?;
                 let oracle_read_ts = oracle.read_ts().await;
@@ -669,8 +736,10 @@ impl PeekClient {
 
         // # From peek_timestamp_read_hold
 
-        let dataflow_builder =
-            DataflowBuilder::new(catalog.state(), compute_instance_snapshot.clone());
+        // EXPLAIN may describe a declared index before its trace is installed.
+        // Timestamp/statistics reads and SELECT use the same candidates for
+        // planning and domain construction, protected independently of installation.
+        let dataflow_builder = DataflowBuilder::new(catalog.state(), candidate_compute);
         let input_id_bundle = dataflow_builder.sufficient_collections(source_ids.clone());
 
         // ## From sequence_peek_timestamp
@@ -687,6 +756,7 @@ impl PeekClient {
         // it would be the cleanest to just simply disallow AS OF queries inside transactions.
         let in_immediate_multi_stmt_txn = session.transaction().in_immediate_multi_stmt_txn(when)
             && !matches!(query_plan, QueryPlan::Subscribe { .. });
+        let requires_linearization = RequireLinearization::from(&explain_ctx);
 
         // Fetch or generate a timestamp for this query and fetch or acquire read holds.
         let (determination, read_holds) = match session.get_transaction_timestamp_determination() {
@@ -767,17 +837,47 @@ impl PeekClient {
                     // Simply use the inputs of the current query.
                     &input_id_bundle
                 };
-                let (determination, read_holds) = self
-                    .frontend_determine_timestamp(
+                let (determination, read_holds) = crate::util::run_cancellable(
+                    diagnostic_cancel.clone(),
+                    None,
+                    self.frontend_determine_timestamp(
                         session,
+                        catalog.state(),
                         determine_bundle,
                         when,
                         target_cluster_id,
                         &timeline_context,
                         oracle_read_ts,
                         real_time_recency_ts,
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
+
+                // Explanations use the fresh statement-entry catalog. Their hypothetical
+                // data timestamp can be in the future, with no execution to linearize.
+                if matches!(requires_linearization, RequireLinearization::Required)
+                    && needs_linearized_read_ts
+                    && isolation_level == IsolationLevel::StrictSerializable
+                    && let Some(validated_at) = catalog_read_ts
+                    && let TimestampContext::TimelineTimestamp {
+                        timeline: Timeline::EpochMilliseconds,
+                        chosen_ts: timestamp,
+                        ..
+                    } = &determination.timestamp_context
+                    && *timestamp > validated_at
+                {
+                    let current =
+                        crate::util::run_cancellable(diagnostic_cancel.clone(), None, async {
+                            self.oracle_read_ts_at_least(Timeline::EpochMilliseconds, *timestamp)
+                                .await?;
+                            self.catalog_snapshot_at(Arc::clone(&catalog), *timestamp)
+                                .await
+                        })
+                        .await?;
+                    if current.planning_position() != catalog.planning_position() {
+                        return Ok(None);
+                    }
+                }
 
                 // If this query pins the timestamp of a multi-statement transaction, store
                 // the read holds in the coordinator, so subsequent queries can validate
@@ -856,7 +956,6 @@ impl PeekClient {
         // OF or we're inside an explicit transaction. The latter case is
         // necessary to support PG's `BEGIN` semantics, whose behavior can
         // depend on whether or not reads have occurred in the txn.
-        let requires_linearization = (&explain_ctx).into();
         let mut transaction_determination = determination.clone();
         match query_plan {
             QueryPlan::Subscribe { .. } => {
@@ -891,7 +990,7 @@ impl PeekClient {
             &determination.timestamp_context.antichain(),
             true,
             catalog.system_config(),
-            &*self.storage_collections,
+            (&self.query_client, &*catalog),
         )
         .await
         .unwrap_or_else(|_| Box::new(EmptyStatisticsOracle));
@@ -1284,12 +1383,11 @@ impl PeekClient {
                     coord::sequencer::explain_pushdown_future_inner(
                         session,
                         &*catalog,
-                        &self.storage_collections,
+                        &self.query_client,
                         as_of,
                         mz_now,
                         imports,
                     )
-                    .await
                     .await?,
                 ))
             }
@@ -1351,10 +1449,28 @@ impl PeekClient {
 
                 let max_result_size = catalog.system_config().max_result_size();
 
-                // Clone determination if we need it for emit_timestamp_notice, since it may be
-                // moved into Command::ExecuteSlowPathPeek.
-                let determination_for_notice = if session.vars().emit_timestamp_notice() {
-                    Some(determination.clone())
+                // Observe before dispatch so a diagnostic timeout cannot orphan a peek.
+                let timestamp_notice = if session.vars().emit_timestamp_notice() {
+                    // Diagnostic work has not dispatched a peek. It can stop on
+                    // disconnect, cancellation, or the original execution budget
+                    // without abandoning an executing query.
+                    let timeout = *session.vars().statement_timeout();
+                    let expires = (!timeout.is_zero())
+                        .then_some(timeout)
+                        .and_then(|timeout| execute_started.checked_add(timeout));
+                    let observe = async {
+                        Ok(self
+                            .query_client
+                            .explain_timestamp(
+                                &catalog,
+                                session.conn_id(),
+                                session.pcx().wall_time,
+                                &input_id_bundle,
+                                determination.clone(),
+                            )
+                            .await)
+                    };
+                    Some(crate::util::run_cancellable(diagnostic_cancel, expires, observe).await?)
                 } else {
                     None
                 };
@@ -1394,6 +1510,7 @@ impl PeekClient {
                                 .get(catalog.system_config().dyncfgs());
 
                         self.implement_fast_path_peek_plan(
+                            Arc::clone(&catalog),
                             fast_path_plan,
                             determination.timestamp_context.timestamp_or_default(),
                             finishing,
@@ -1420,6 +1537,7 @@ impl PeekClient {
 
                         let response = self
                             .call_coordinator(|tx| Command::ExecuteSlowPathPeek {
+                                catalog: Arc::clone(&catalog),
                                 dataflow_plan: Box::new(dataflow_plan),
                                 determination,
                                 finishing,
@@ -1444,18 +1562,7 @@ impl PeekClient {
                     }
                 };
 
-                // Add timestamp notice if emit_timestamp_notice is enabled
-                if let Some(determination) = determination_for_notice {
-                    let explanation = self
-                        .call_coordinator(|tx| Command::ExplainTimestamp {
-                            conn_id: session.conn_id().clone(),
-                            session_wall_time: session.pcx().wall_time,
-                            cluster_id: target_cluster_id,
-                            id_bundle: input_id_bundle.clone(),
-                            determination,
-                            tx,
-                        })
-                        .await?;
+                if let Some(explanation) = timestamp_notice {
                     session.add_notice(AdapterNotice::QueryTimestamp { explanation });
                 }
 
@@ -1493,6 +1600,7 @@ impl PeekClient {
 
                 let response = self
                     .call_coordinator(|tx| Command::ExecuteSubscribe {
+                        catalog: Arc::clone(&catalog),
                         df_desc,
                         dependency_ids: subscribe_plan.from.depends_on(),
                         cluster_id: target_cluster_id,
@@ -1573,6 +1681,7 @@ impl PeekClient {
                 // logged by the caller.
                 let response = self
                     .call_coordinator(|tx| Command::ExecuteCopyTo {
+                        catalog: Arc::clone(&catalog),
                         df_desc: Box::new(df_desc),
                         compute_instance: target_cluster_id,
                         target_replica,
@@ -1593,10 +1702,10 @@ impl PeekClient {
     /// query remains executable at that time, and returns those.
     /// The caller is responsible for eventually dropping those read holds.
     ///
-    /// Note: self is taken &mut because of the lazy fetching in `get_compute_instance_client`.
     pub(crate) async fn frontend_determine_timestamp(
         &mut self,
         session: &Session,
+        catalog: &crate::catalog::CatalogState,
         id_bundle: &CollectionIdBundle,
         when: &QueryWhen,
         compute_instance: ComputeInstanceId,
@@ -1609,14 +1718,17 @@ impl PeekClient {
         let isolation_level = session.vars().transaction_isolation();
 
         let (read_holds, upper) = self
-            .acquire_read_holds_and_least_valid_write(id_bundle)
-            .await
-            .map_err(|err| {
-                AdapterError::concurrent_dependency_drop_from_collection_lookup_error(
-                    err,
-                    compute_instance,
+            .acquire_read_holds_and_least_valid_write(id_bundle, |upper| {
+                Coordinator::read_protection_timestamp(
+                    session,
+                    when,
+                    timeline_context,
+                    oracle_read_ts,
+                    real_time_recency_ts,
+                    upper,
                 )
-            })?;
+            })
+            .await?;
         let (det, read_holds) = <Coordinator as TimestampProvider>::determine_timestamp_for_inner(
             session,
             id_bundle,
@@ -1629,6 +1741,9 @@ impl PeekClient {
             upper.clone(),
         )?;
 
+        if det.needs_table_progress(catalog, id_bundle) {
+            self.group_commit_notifier.notify();
+        }
         session
             .metrics()
             .by_cluster()

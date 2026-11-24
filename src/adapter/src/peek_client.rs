@@ -11,16 +11,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use differential_dataflow::consolidation::consolidate;
-use mz_compute_client::controller::error::{CollectionMissing, InstanceMissing};
-use mz_compute_client::controller::instance_client::InstanceClient;
-use mz_compute_client::controller::instance_client::{AcquireReadHoldsError, InstanceShutDown};
 use mz_compute_client::protocol::command::PeekTarget;
 use mz_compute_types::ComputeInstanceId;
 use mz_expr::row::RowCollection;
 use mz_ore::cast::CastFrom;
 use mz_ore::soft_panic_or_log;
 use mz_persist_client::PersistClient;
-use mz_repr::GlobalId;
 use mz_repr::Timestamp;
 use mz_repr::global_id::TransientIdGen;
 use mz_repr::{RelationDesc, Row};
@@ -33,9 +29,9 @@ use mz_storage_types::sources::Timeline;
 use mz_timestamp_oracle::TimestampOracle;
 use prometheus::Histogram;
 use qcell::QCell;
-use thiserror::Error;
 use timely::progress::Antichain;
 use tokio::sync::{Semaphore, oneshot};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::catalog::Catalog;
@@ -51,10 +47,6 @@ use crate::statement_logging::{
 };
 use crate::{AdapterError, Client, CollectionIdBundle, ReadHolds, metrics, statement_logging};
 
-/// Storage collections trait alias we need to consult for since/frontiers.
-pub type StorageCollectionsHandle =
-    Arc<dyn mz_storage_client::storage_collections::StorageCollections + Send + Sync>;
-
 /// Clients needed for peek sequencing in the Adapter Frontend.
 #[derive(Debug, Clone)]
 pub struct PeekClient {
@@ -66,17 +58,11 @@ pub struct PeekClient {
     /// Holds a `Weak` so that an idle session does not keep a superseded
     /// catalog version alive.
     catalog_cache: Weak<Catalog>,
-    /// Channels to talk to each compute Instance task directly. Lazily populated.
-    /// Note that these are never cleaned up. In theory, this could lead to a very slow memory leak
-    /// if a long-running user session keeps peeking on clusters that are being created and dropped
-    /// in a hot loop. Hopefully this won't occur any time soon.
-    compute_instances: BTreeMap<ComputeInstanceId, InstanceClient>,
-    /// Handle to storage collections for reading frontiers and policies.
-    pub storage_collections: StorageCollectionsHandle,
+    pub(crate) query_client: Arc<crate::query_client::QueryClient>,
     /// A generator for transient `GlobalId`s, shared with Coordinator.
     pub transient_id_gen: Arc<TransientIdGen>,
     pub optimizer_metrics: OptimizerMetrics,
-    /// Per-timeline oracles from the coordinator. Lazily populated.
+    /// Per-timeline oracle handles from the coordinator, fetched when absent.
     oracles: BTreeMap<Timeline, Arc<dyn TimestampOracle<Timestamp> + Send + Sync>>,
     persist_client: PersistClient,
     /// Statement logging state for frontend peek sequencing.
@@ -86,8 +72,16 @@ pub struct PeekClient {
     /// Requests a group commit. Used to advance the write timeline when we
     /// need the oracle to move but have nothing to write ourselves.
     pub(crate) group_commit_notifier: GroupCommitNotifier,
-    /// Whether the coordinator is in read-only mode. Mutations must be rejected.
-    pub read_only: bool,
+}
+
+/// A catalog certified during one client operation.
+///
+/// May only be passed from preparation to execution within that same operation.
+/// Never retain it for a subsequent protocol request, including Execute after Parse.
+/// It is deliberately not cloneable.
+pub struct StatementCatalog {
+    pub(crate) catalog: Arc<Catalog>,
+    pub(crate) read_ts: Option<Timestamp>,
 }
 
 /// A command sender that does not make background work keep the coordinator alive.
@@ -150,50 +144,27 @@ impl PeekClient {
     pub(crate) fn new(
         coordinator_client: CoordinatorClient,
         catalog: &Arc<Catalog>,
-        storage_collections: StorageCollectionsHandle,
+        oracles: BTreeMap<Timeline, Arc<dyn TimestampOracle<Timestamp> + Send + Sync>>,
+        query_client: Arc<crate::query_client::QueryClient>,
         transient_id_gen: Arc<TransientIdGen>,
         optimizer_metrics: OptimizerMetrics,
         persist_client: PersistClient,
         statement_logging_frontend: StatementLoggingFrontend,
         occ_write_semaphore: Arc<Semaphore>,
         group_commit_notifier: GroupCommitNotifier,
-        read_only: bool,
     ) -> Self {
         Self {
             coordinator_client,
             catalog_cache: Arc::downgrade(catalog),
-            compute_instances: Default::default(), // lazily populated
-            storage_collections,
+            query_client,
             transient_id_gen,
             optimizer_metrics,
             statement_logging_frontend,
-            oracles: Default::default(), // lazily populated
+            oracles,
             persist_client,
             occ_write_semaphore,
             group_commit_notifier,
-            read_only,
         }
-    }
-
-    pub async fn ensure_compute_instance_client(
-        &mut self,
-        compute_instance: ComputeInstanceId,
-    ) -> Result<InstanceClient, CollectionLookupError> {
-        if !self.compute_instances.contains_key(&compute_instance) {
-            let client = self
-                .call_coordinator(|tx| Command::GetComputeInstanceClient {
-                    instance_id: compute_instance,
-                    tx,
-                })
-                .await
-                .map_err(|_| CollectionLookupError::InstanceShutDown)??;
-            self.compute_instances.insert(compute_instance, client);
-        }
-        Ok(self
-            .compute_instances
-            .get(&compute_instance)
-            .expect("ensured above")
-            .clone())
     }
 
     pub async fn ensure_oracle(
@@ -206,24 +177,124 @@ impl PeekClient {
                     timeline: timeline.clone(),
                     tx,
                 })
-                .await??;
+                .await;
+
+            let oracle = oracle??;
             self.oracles.insert(timeline.clone(), oracle);
         }
         Ok(self.oracles.get_mut(&timeline).expect("ensured above"))
+    }
+
+    /// Obtain an oracle timestamp covering `lower`. A query may request ordinary
+    /// write progress, but must not announce completion on another writer's behalf.
+    pub(crate) async fn oracle_read_ts_at_least(
+        &mut self,
+        timeline: Timeline,
+        lower: Timestamp,
+    ) -> Result<Timestamp, AdapterError> {
+        let notifier = self.group_commit_notifier.clone();
+        let oracle = self.ensure_oracle(timeline).await?;
+        let mut nudged = false;
+        loop {
+            let timestamp = oracle.read_ts().await;
+
+            if timestamp >= lower {
+                return Ok(timestamp);
+            }
+            // One nudge per wait. Repeated nudges cannot overcome the committer's
+            // clock policy and would spin while a future timestamp is pending.
+            if !nudged {
+                notifier.notify();
+                nudged = true;
+            }
+            let wait = std::time::Duration::from_millis(u64::from(lower.saturating_sub(timestamp)))
+                .min(std::time::Duration::from_secs(1));
+
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Validate catalog visibility within this operation's real-time interval.
+    /// The returned EpochMilliseconds timestamp can also anchor a current-data
+    /// read. Savepoints retain their private, frozen planning state.
+    pub(crate) async fn fresh_catalog_snapshot(
+        &mut self,
+        context: &str,
+    ) -> Result<(Arc<Catalog>, Option<Timestamp>), AdapterError> {
+        let mut catalog = self.catalog_snapshot(context).await;
+
+        if catalog.observed_position().is_none() {
+            return Ok((catalog, None));
+        }
+        let mut timestamp = self
+            .oracle_read_ts_at_least(Timeline::EpochMilliseconds, Timestamp::MIN)
+            .await?;
+        loop {
+            let result = self.catalog_snapshot_at(catalog, timestamp).await;
+
+            catalog = result?;
+            let required = catalog
+                .planning_position()
+                .expect("committed catalog")
+                .upper
+                .step_back()
+                .expect("catalog prefix is nonempty");
+
+            if required <= timestamp {
+                return Ok((catalog, Some(timestamp)));
+            }
+            timestamp = self
+                .oracle_read_ts_at_least(Timeline::EpochMilliseconds, required)
+                .await?;
+        }
+    }
+
+    /// Certify the complete prefix through `timestamp`, preserving an immutable
+    /// snapshot when its certificate already suffices. Callers that have planned
+    /// must compare planning positions and replan if the returned context changed.
+    pub(crate) async fn catalog_snapshot_at(
+        &mut self,
+        catalog: Arc<Catalog>,
+        timestamp: Timestamp,
+    ) -> Result<Arc<Catalog>, AdapterError> {
+        if catalog
+            .observed_position()
+            .is_none_or(|position| position.upper > timestamp)
+        {
+            return Ok(catalog);
+        }
+        let snapshot = self
+            .call_coordinator(|tx| Command::CatalogSnapshot {
+                tx,
+                include_durable_upper: true,
+                through: Some(timestamp),
+            })
+            .await?;
+        let upper = snapshot.durable_upper.expect("requested catalog prefix")?;
+        if upper <= timestamp {
+            return Err(AdapterError::Internal(
+                "query catalog prefix is incomplete".into(),
+            ));
+        }
+        self.catalog_cache = Arc::downgrade(&snapshot.catalog);
+        Ok(snapshot.catalog)
     }
 
     /// Fetch a snapshot of the catalog.
     ///
     /// Serves from the session-side cache when the catalog's transient
     /// revision is unchanged since the cached snapshot was taken (see
-    /// [`Catalog::transient_revision_is_current`]). An unchanged revision
-    /// means the cached snapshot is identical to what a fresh fetch would
+    /// [`mz_catalog::catalog::Catalog::transient_revision_is_current`]). An unchanged revision
+    /// means the cached snapshot is planning-equivalent to what a fresh fetch would
     /// return. Otherwise falls back to a `Command::CatalogSnapshot`
     /// round-trip and re-populates the cache.
     ///
     /// Cache misses record the round-trip time in the adapter metrics,
     /// labeled by `context`. Hits and misses are counted in
     /// `catalog_snapshot_cache`.
+    ///
+    /// This cache tracks the local projection, not durable freshness. SQL
+    /// planning separately validates durable visibility before execution.
     pub async fn catalog_snapshot(&mut self, context: &str) -> Arc<Catalog> {
         // NOTE: The upgrade can fail even when the revision is unchanged: any
         // in-place mutation of the Coordinator's catalog (including
@@ -248,9 +319,13 @@ impl PeekClient {
         let start = std::time::Instant::now();
         // Session clients keep the coordinator loop alive. A dropped response
         // here therefore indicates an internal lifecycle bug, unlike a
-        // background compute lookup racing coordinator shutdown.
-        let CatalogSnapshot { catalog } = self
-            .call_coordinator(|tx| Command::CatalogSnapshot { tx })
+        // background command racing coordinator shutdown.
+        let CatalogSnapshot { catalog, .. } = self
+            .call_coordinator(|tx| Command::CatalogSnapshot {
+                tx,
+                include_durable_upper: false,
+                through: None,
+            })
             .await
             .expect("coordinator unexpectedly dropped catalog snapshot response");
         let metrics = self.coordinator_client.metrics();
@@ -281,84 +356,36 @@ impl PeekClient {
         &self.coordinator_client
     }
 
-    /// Acquire read holds on the given compute/storage collections, and
-    /// determine the smallest common valid write frontier among the specified collections.
+    /// Acquire durable read protection on the given compute/storage collections,
+    /// and determine their smallest common valid write frontier.
     ///
-    /// Similar to `Coordinator::acquire_read_holds` and `TimestampProvider::least_valid_write`
-    /// combined.
-    ///
-    /// Note: Unlike the Coordinator/StorageController's `least_valid_write` that treats sinks
-    /// specially when fetching storage frontiers (see `mz_storage_controller::collections_frontiers`),
-    /// we intentionally do not special‑case sinks here because peeks never read from sinks.
-    /// Therefore, using `StorageCollections::collections_frontiers` is sufficient.
-    ///
-    /// Note: self is taken &mut because of the lazy fetching in `get_compute_instance_client`.
+    /// The timestamp selector receives the observed write frontier. Callers
+    /// must validate the chosen timestamp against the acquired read holds.
     pub async fn acquire_read_holds_and_least_valid_write(
         &mut self,
         id_bundle: &CollectionIdBundle,
-    ) -> Result<(ReadHolds, Antichain<Timestamp>), CollectionLookupError> {
-        let mut read_holds = ReadHolds::new();
-        let mut upper = Antichain::new();
-
-        if !id_bundle.storage_ids.is_empty() {
-            let desired_storage: Vec<_> = id_bundle.storage_ids.iter().copied().collect();
-            let storage_read_holds = self
-                .storage_collections
-                .acquire_read_holds(desired_storage)?;
-            read_holds.storage_holds = storage_read_holds
-                .into_iter()
-                .map(|hold| (hold.id(), hold))
-                .collect();
-
-            let storage_ids: Vec<_> = id_bundle.storage_ids.iter().copied().collect();
-            for f in self
-                .storage_collections
-                .collections_frontiers(storage_ids)?
-            {
-                upper.extend(f.write_frontier);
-            }
-        }
-
-        for (&instance_id, collection_ids) in &id_bundle.compute_ids {
-            let client = self.ensure_compute_instance_client(instance_id).await?;
-
-            for (id, read_hold, write_frontier) in client
-                .acquire_read_holds_and_collection_write_frontiers(
-                    collection_ids.iter().copied().collect(),
-                )
-                .await?
-            {
-                let prev = read_holds
-                    .compute_holds
-                    .insert((instance_id, id), read_hold);
-                assert!(
-                    prev.is_none(),
-                    "duplicate compute ID in id_bundle {id_bundle:?}"
-                );
-
-                upper.extend(write_frontier);
-            }
-        }
-
-        Ok((read_holds, upper))
+        timestamp: impl FnOnce(&Antichain<Timestamp>) -> Result<Option<Timestamp>, AdapterError>,
+    ) -> Result<(ReadHolds, Antichain<Timestamp>), AdapterError> {
+        let client = Arc::clone(&self.query_client);
+        let catalog = self.catalog_snapshot("query read protection").await;
+        client
+            .acquire_read_holds_and_upper(&catalog, id_bundle, timestamp)
+            .await
     }
 
     /// Implement a fast-path peek plan.
     /// This is similar to `Coordinator::implement_peek_plan`, but only for fast path peeks.
     ///
-    /// Note: self is taken &mut because of the lazy fetching in `get_compute_instance_client`.
-    ///
-    /// Note: `input_read_holds` has holds for all inputs. For fast-path peeks, this includes the
-    /// peek target. For slow-path peeks (to be implemented later), we'll need to additionally call
-    /// into the Controller to acquire a hold on the peek target after we create the dataflow.
+    /// `input_read_holds` protects all inputs, including the peek target.
     ///
     /// For a constant peek the logging slot stays armed and the caller logs the
     /// end from the returned result. For a `PeekExisting`/`PeekPersist` peek,
     /// successful registration with the coordinator hands ownership of the end
-    /// to the coordinator and the slot is defused here. That holds even when the
-    /// subsequent `client.peek()` fails to issue.
+    /// to the coordinator and the slot is defused here. Query-client failures
+    /// are reported through the peek response and retire the registered peek.
     pub(crate) async fn implement_fast_path_peek_plan(
-        &mut self,
+        &self,
+        catalog: Arc<Catalog>,
         fast_path: FastPathPlan,
         timestamp: Timestamp,
         finishing: mz_expr::RowSetFinishing,
@@ -449,11 +476,7 @@ impl PeekClient {
             }
             FastPathPlan::PeekPersist(coll_id, literal_constraint, mfp) => {
                 let literal_constraints = literal_constraint.map(|r| vec![r]);
-                let metadata = self
-                    .storage_collections
-                    .collection_metadata(coll_id)
-                    .map_err(AdapterError::concurrent_dependency_drop_from_collection_missing)?
-                    .clone();
+                let metadata = self.query_client.collection_metadata(&catalog, coll_id)?;
                 let peek_target = PeekTarget::Persist {
                     id: coll_id,
                     metadata,
@@ -478,6 +501,11 @@ impl PeekClient {
             }
         };
 
+        if !input_read_holds.least_valid_read().less_equal(&timestamp) {
+            return Err(AdapterError::CollectionUnreadable {
+                id: peek_target.id().to_string(),
+            });
+        }
         let (rows_tx, rows_rx) = oneshot::channel();
         let uuid = Uuid::new_v4();
 
@@ -486,26 +514,15 @@ impl PeekClient {
         let cols = (0..intermediate_result_type.arity()).map(|i| format!("peek_{i}"));
         let result_desc = RelationDesc::new(intermediate_result_type.clone(), cols);
 
-        let client = self
-            .ensure_compute_instance_client(compute_instance)
-            .await
-            .map_err(|error| {
-                AdapterError::concurrent_dependency_drop_from_collection_lookup_error(
-                    error,
-                    compute_instance,
-                )
-            })?;
+        let client = Arc::clone(&self.query_client);
+        let registration = client.register_peek(uuid);
 
         // Register coordinator tracking of this peek. This has to complete before issuing the peek.
-        //
-        // Warning: If we fail to actually issue the peek after this point, then we need to
-        // unregister it to avoid an orphaned registration.
         self.call_coordinator(|tx| Command::RegisterFrontendPeek {
             uuid,
             conn_id: conn_id.clone(),
             cluster_id: compute_instance,
             depends_on,
-            is_fast_path: true,
             watch_set,
             tx,
         })
@@ -524,42 +541,52 @@ impl PeekClient {
         // workflow_test_drop_cluster_during_registered_peeks_fast_path.
         fail::fail_point!("peek_after_register_before_issue");
 
-        let finishing_for_instance = finishing.clone();
-        let peek_result = client
-            .peek(
-                peek_target,
+        {
+            use mz_compute_client::controller::PeekNotification;
+            use mz_compute_client::protocol::command::Peek;
+            use mz_compute_client::protocol::response::{PeekError, PeekResponse};
+            let coordinator = self.coordinator_client.clone();
+            let peek = Peek {
+                catalog_position: catalog.planning_position(),
+                target: peek_target,
+                result_desc,
                 literal_constraints,
                 uuid,
                 timestamp,
-                result_desc,
-                finishing_for_instance,
-                mfp,
-                target_read_hold,
-                target_replica,
-                rows_tx,
-            )
-            .await;
-
-        if let Err(err) = peek_result {
-            let err = AdapterError::concurrent_dependency_drop_from_instance_peek_error(
-                err,
-                compute_instance,
+                finishing: finishing.clone(),
+                map_filter_project: mfp,
+                otel_ctx: mz_ore::tracing::OpenTelemetryContext::obtain(),
+            };
+            let offset = finishing.offset;
+            let limit = finishing.limit.map(usize::cast_from);
+            mz_ore::task::spawn(
+                || "query-client-peek",
+                async move {
+                    let mut input_holds = input_read_holds;
+                    input_holds.downgrade(timestamp);
+                    let mut target_hold = target_read_hold;
+                    let _ = target_hold.try_downgrade(Antichain::from_elem(timestamp));
+                    let (response, context) = match client
+                        .peek(compute_instance, target_replica, peek, registration)
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => (
+                            PeekResponse::Error(PeekError::unstructured(error.to_string())),
+                            mz_ore::tracing::OpenTelemetryContext::obtain(),
+                        ),
+                    };
+                    context.attach_as_parent();
+                    let reason = crate::coord::peek::peek_notification_reason(
+                        PeekNotification::new(&response, offset, limit),
+                        true,
+                    );
+                    let (tx, _rx) = oneshot::channel();
+                    coordinator.send(Command::UnregisterFrontendPeek { uuid, reason, tx });
+                    let _ = rows_tx.send(response);
+                }
+                .instrument(tracing::Span::current()),
             );
-            // The peek failed to issue, so no peek response will ever arrive.
-            // The coordinator owns end-of-execution logging (see above), so we
-            // ask it to unregister the peek and retire it with this error. If
-            // a concurrent teardown already retired the peek, the end is
-            // already logged and the unregistration is a no-op.
-            let _ = self
-                .call_coordinator(|tx| Command::UnregisterFrontendPeek {
-                    uuid,
-                    reason: statement_logging::StatementEndedExecutionReason::Errored {
-                        error: err.to_string(),
-                    },
-                    tx,
-                })
-                .await;
-            return Err(err);
         }
 
         let peek_response_stream = Coordinator::create_peek_response_stream(
@@ -981,46 +1008,5 @@ fn terminates_elsewhere(response: &ExecuteResponse) -> bool {
             !matches!(**resp, ExecuteResponse::SendingRowsImmediate { .. })
         }
         _ => false,
-    }
-}
-
-/// Errors arising during collection lookup in peek client operations.
-#[derive(Error, Debug)]
-pub enum CollectionLookupError {
-    /// The specified compute instance does not exist.
-    #[error("instance does not exist: {0}")]
-    InstanceMissing(ComputeInstanceId),
-    /// The specified compute instance has shut down.
-    #[error("the instance has shut down")]
-    InstanceShutDown,
-    /// The compute collection does not exist.
-    #[error("collection does not exist: {0}")]
-    CollectionMissing(GlobalId),
-}
-
-impl From<InstanceMissing> for CollectionLookupError {
-    fn from(error: InstanceMissing) -> Self {
-        Self::InstanceMissing(error.0)
-    }
-}
-
-impl From<InstanceShutDown> for CollectionLookupError {
-    fn from(_error: InstanceShutDown) -> Self {
-        Self::InstanceShutDown
-    }
-}
-
-impl From<CollectionMissing> for CollectionLookupError {
-    fn from(error: CollectionMissing) -> Self {
-        Self::CollectionMissing(error.0)
-    }
-}
-
-impl From<AcquireReadHoldsError> for CollectionLookupError {
-    fn from(error: AcquireReadHoldsError) -> Self {
-        match error {
-            AcquireReadHoldsError::CollectionMissing(id) => Self::CollectionMissing(id),
-            AcquireReadHoldsError::InstanceShutDown => Self::InstanceShutDown,
-        }
     }
 }
