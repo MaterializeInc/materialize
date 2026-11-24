@@ -42,6 +42,7 @@ from inspect import Traceback, getframeinfo, getmembers, isfunction, stack
 from pathlib import Path
 from tempfile import TemporaryFile
 from typing import IO, Any, TextIO, TypeVar, cast
+from unittest import SkipTest
 
 import psycopg
 import sqlparse
@@ -51,6 +52,7 @@ from psycopg.sql import Composed
 
 from materialize import MZ_ROOT, buildkite, mzbuild, spawn, ui
 from materialize.docker import image_registry
+from materialize.mz_version import MzVersion
 from materialize.mzcompose import cluster_replica_size_map, loader
 from materialize.mzcompose.service import Service as MzComposeService
 from materialize.mzcompose.services.materialized import (
@@ -69,7 +71,7 @@ from materialize.ui import (
     CommandFailureCausedUIError,
     UIError,
 )
-from materialize.util import filter_cmd
+from materialize.util import filter_cmd, redact_secrets
 
 
 def _split_complete_lines(buffered: str) -> tuple[str, str]:
@@ -247,6 +249,7 @@ class Composition:
                     raise UIError(f"network {network_name!r} specified more than once")
                 self.compose["networks"][network_name] = network_def
 
+        self._preflight_native_images: set[str] = set()
         # The CLI driver will handle acquiring these dependencies.
         if munge_services:
             self.dependencies = self._munge_services(self.compose["services"].items())
@@ -348,6 +351,8 @@ class Composition:
             for _name, config in services:
                 if "mzbuild" in config:
                     config["image"] = deps[config["mzbuild"]].spec()
+                    if config["mzbuild"] == "materialized":
+                        self._preflight_native_images.add(config["image"])
                     del config["mzbuild"]
         else:
             deps = mzbuild.DependencySet([])
@@ -713,9 +718,9 @@ class Composition:
 
         This context manager provides a very lightweight testing framework. If
         the body of the context manager raises an exception, the test case is
-        considered to have failed; otherwise it is considered to have succeeded.
-        In either case the execution time and status of the test are recorded in
-        `test_results`.
+        considered to have failed, except that `unittest.SkipTest` records a
+        skipped case with its reason. A normal return records success. Every
+        outcome and its execution time are recorded in `test_results`.
 
         Example:
             A simple workflow that executes a table-driven test:
@@ -745,11 +750,18 @@ class Composition:
             raise UIError(f"test case {name} executed twice")
         ui.header(f"Running test case {name}")
         errors = []
+        skipped_reason = None
         start_time = time.time()
         try:
             yield
             end_time = time.time()
             ui.header(f"mzcompose: test case {name} succeeded")
+        except SkipTest as e:
+            end_time = time.time()
+            skipped_reason = str(e) or "Skipped"
+            ui.header(
+                redact_secrets(f"mzcompose: test case {name} skipped: {skipped_reason}")
+            )
         except Exception as e:
             end_time = time.time()
             error_message = f"{e.__class__.__module__}.{e.__class__.__name__}: {e}"
@@ -760,7 +772,7 @@ class Composition:
                 traceback.print_exc()
 
         duration = end_time - start_time
-        self.test_results[name] = TestResult(duration, errors)
+        self.test_results[name] = TestResult(duration, errors, skipped_reason)
 
     def extract_test_errors(
         self, e: Exception, error_message: str
@@ -1321,6 +1333,128 @@ class Composition:
 
         return None
 
+    def _preflight_image_family(self, image: str) -> str:
+        if image in self._preflight_native_images:
+            return "native"
+        repository, _, tag = image.rpartition(":")
+        # Unqualified release tags identify historical artifacts on this branch.
+        # SemVer-valid CI and development tags can also contain native builds.
+        version = MzVersion.try_parse(tag)
+        if (
+            repository
+            in (
+                "materialize/materialized",
+                "ghcr.io/materializeinc/materialize/materialized",
+            )
+            and version is not None
+            and version.prerelease is None
+            and version.build is None
+        ):
+            return "historical"
+        return "unknown"
+
+    @staticmethod
+    def _preflight_packaged_binary(config: dict, mounts: list[str]) -> bool:
+        # Data/config mounts are normal. Other mounts can replace executables
+        # or their libraries, so this optional check cannot establish provenance.
+        data_paths = (
+            "/mzdata",
+            "/scratch",
+            "/share/tmp",
+            "/var/lib/mysql-files",
+            "/coverage",
+            "/listeners_config",
+            "/config_sync.json",
+            "/license_key",
+        )
+        if any(
+            not any(path == root or path.startswith(root + "/") for root in data_paths)
+            for path in map(os.path.normpath, mounts)
+        ):
+            return False
+        environment = config.get("environment", [])
+        if isinstance(environment, dict):
+            environment = [f"{key}={value}" for key, value in environment.items()]
+        if any(
+            item.split("=", 1)[0]
+            in ("PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "MZ_ADAPTERD_IMAGE")
+            for item in environment
+        ):
+            return False
+        command = config.get("command", []) or []
+        if isinstance(command, str):
+            return False
+        return not config.get("entrypoint") and not any(
+            "--adapterd-image" in arg for arg in command
+        )
+
+    def _final_preflight_skip_reason(
+        self, container: str, target: str, rollback: bool
+    ) -> str | None:
+        outer = self.compose["services"]["materialized"]
+        path = {"source": "unknown", "target": self._preflight_image_family(target)}
+        if rollback:
+            path["rollback"] = "native"  # Materialized(), not the running source.
+        path["restored outer definition"] = self._preflight_image_family(
+            outer.get("image", "")
+        )
+        mounts = []
+        for volume in outer.get("volumes", []):
+            mounts.append(
+                volume.split(":")[1]
+                if isinstance(volume, str) and ":" in volume
+                else volume.get("target", "") if isinstance(volume, dict) else ""
+            )
+        if (
+            outer.get("entrypoint") is not None
+            or outer.get("configs")
+            or outer.get("secrets")
+            or not self._preflight_packaged_binary(outer, mounts)
+        ):
+            path["restored outer definition"] = "unknown"
+        try:
+            running = json.loads(spawn.capture(["docker", "inspect", container]))[0]
+            image = json.loads(
+                spawn.capture(
+                    ["docker", "image", "inspect", running["Config"]["Image"]]
+                )
+            )[0]
+            config = running["Config"]
+            # Check the actual container, not the service restored after override.
+            # A retagged image is not evidence about the running image ID.
+            overrides = {
+                "entrypoint": config.get("Entrypoint")
+                != image["Config"].get("Entrypoint"),
+                "command": config.get("Cmd"),
+                "environment": [
+                    entry
+                    for entry in config.get("Env", [])
+                    if entry not in image["Config"].get("Env", [])
+                ],
+            }
+            if running["Image"] == image["Id"] and self._preflight_packaged_binary(
+                overrides, [mount["Destination"] for mount in running["Mounts"]]
+            ):
+                path["source"] = self._preflight_image_family(config["Image"])
+        except (
+            OSError,
+            subprocess.CalledProcessError,
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+        ):
+            # Inspection failure leaves coverage unknown, not the workload failed.
+            pass
+        detail = ", ".join(f"{leg}={family}" for leg, family in path.items())
+        if "unknown" in path.values():
+            return (
+                f"Optional final preflight cannot classify image provenance: {detail}"
+            )
+        if len(set(path.values())) > 1:
+            return f"Unsupported: pre-native published images and local native images share a final preflight path: {detail}"
+        return None
+
     def final_preflight_check(self) -> None:
         """Check if Mz can do the preflight-check and upgrade/rollback with specified version."""
         version = os.getenv("CI_FINAL_PREFLIGHT_CHECK_VERSION")
@@ -1334,10 +1468,22 @@ class Composition:
                 print("Service materialized not running, will not upgrade it.")
                 return
 
+            target = f"{image_registry()}/materialized:{version}"
+            reason = self._final_preflight_skip_reason(
+                ps.stdout.strip(), target, rollback
+            )
+            if reason is not None:
+                index = 1
+                while f"final-preflight-{index}" in self.test_results:
+                    index += 1
+                with self.test_case(f"final-preflight-{index}"):
+                    raise SkipTest(reason)
+                return
+
             self.kill("materialized")
             with self.override(
                 Materialized(
-                    image=f"{image_registry()}/materialized:{version}",
+                    image=target,
                     environment_extra=["MZ_DEPLOY_GENERATION=1"],
                     healthcheck=LEADER_STATUS_HEALTHCHECK,
                 )
@@ -1807,7 +1953,7 @@ class Composition:
                 if result["status"] == status.value:
                     print(" Reached!")
                     return
-            except:
+            except Exception:
                 pass
             print(".", end="")
             if sleep_time:
@@ -1819,14 +1965,12 @@ class Composition:
     def promote_mz(
         self, mz_service: str = "materialized", *, retire_mz_service: str | None
     ) -> None:
-        """Promote `mz_service` to leader and retire the generation it replaces.
+        """Promote `mz_service` to leader.
 
-        `retire_mz_service` names the service running the previous generation.
-        Once `mz_service` is leader, `retire_mz_service` is killed with
-        `kill_fenced_mz`, as the orchestrator removes an old generation after a
-        promotion. Pass `None` only when no other generation runs, or when the
-        caller handles the fenced generation itself, for example by observing
-        it stop on its own or by calling `kill_fenced_mz` later.
+        Native deployments pass `retire_mz_service=None`: promotion preserves
+        peer writers. Use `retire_mz_deployment` before explicit process cleanup.
+        The cleanup argument is only for older images whose promotion fences
+        their predecessor. It does not establish durable native retirement.
         """
         assert (
             retire_mz_service != mz_service
@@ -1849,10 +1993,59 @@ class Composition:
             self.await_mz_deployment_status(DeploymentStatus.IS_LEADER, mz_service)
             self.kill_fenced_mz(retire_mz_service)
 
-    def kill_fenced_mz(self, mz_service: str) -> None:
-        """Kill a Materialize service that a newer generation has fenced out.
+    def retire_mz_deployment(
+        self, mz_service: str, deploy_generation: int, *, environment_id: str
+    ) -> None:
+        """Durably retire a deployment through the surviving active controller.
 
-        `mz_service` must be defined in the composition. A container that has
+        Pass the environment and generation from the target's launch, not from
+        a service definition that may already have been reused. Success permits
+        process cleanup but neither performs it nor waits for process death.
+        """
+        for attempt in range(3):
+            try:
+                result = json.loads(
+                    self.exec(
+                        mz_service,
+                        "curl",
+                        "--fail-with-body",
+                        "--silent",
+                        "--show-error",
+                        "--request",
+                        "POST",
+                        "--header",
+                        "Content-Type: application/json",
+                        "--data",
+                        json.dumps({"environment_id": environment_id}),
+                        f"http://localhost:6882/api/deployments/{deploy_generation}/retire",
+                        capture=True,
+                    ).stdout
+                )
+                break
+            except CommandFailureCausedUIError as error:
+                # Retry only the API's explicit CAS-contention response, with
+                # the same identity. Fencing and identity mismatches must fail.
+                try:
+                    body = json.loads(error.stdout or "")
+                except json.JSONDecodeError:
+                    raise error
+                if (
+                    body != {"error": "catalog changed; retry the request"}
+                    or attempt == 2
+                ):
+                    raise
+                time.sleep(1)
+        assert (
+            result.get("retired") == deploy_generation
+            and result.get("environment_id") == environment_id
+        ), f"Unexpected retirement receipt: {result}"
+
+    def kill_fenced_mz(self, mz_service: str) -> None:
+        """Stop a service whose authority has already been revoked.
+
+        This does not retire or fence the deployment. Native callers must first
+        acknowledge explicit retirement. `mz_service` must be defined in the
+        composition. A container that has
         already stopped and any exit code are accepted. The killed container
         keeps its logs, and the next `down` or the CI hook collects them.
         """

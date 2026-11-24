@@ -8,8 +8,8 @@
 # by the Apache License, Version 2.0.
 
 """
-Explicit deterministic tests for read-only mode and zero downtime deploys (same
-version, no upgrade).
+Explicit deterministic tests for read-only mode and zero downtime deploys.
+Deployments use the same version unless a workflow selects a compatible image.
 """
 
 import json
@@ -17,6 +17,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from textwrap import dedent
 from threading import Thread
+from typing import Any
 
 import psycopg
 import pymysql
@@ -35,6 +36,7 @@ from materialize.mzcompose.services.materialized import (
 from materialize.mzcompose.services.mysql import MySql
 from materialize.mzcompose.services.mz import Mz
 from materialize.mzcompose.services.postgres import Postgres
+from materialize.mzcompose.services.pubsub import Pubsub
 from materialize.mzcompose.services.schema_registry import SchemaRegistry
 from materialize.mzcompose.services.sql_server import (
     SqlServer,
@@ -54,14 +56,35 @@ HYDRATED_SELECT_FACTOR = 10 if sanitizer_enabled() else 1
 
 SYSTEM_PARAMETER_DEFAULTS = get_default_system_parameters()
 
+
+def native_mz(
+    *,
+    options: list[str] | None = None,
+    depends_on: list[str] | None = None,
+    **kwargs: Any,
+) -> Materialized:
+    # Every override replaces the whole service definition. Keep all generations
+    # on the same relay, including compatible-version image overrides.
+    return Materialized(
+        options=[
+            "--persist-pubsub-external",
+            "--persist-pubsub-url=http://pubsub:6879",
+            *(options or []),
+        ],
+        depends_on=["pubsub", *(depends_on or [])],
+        **kwargs,
+    )
+
+
 SERVICES = [
+    Pubsub(),
     MySql(),
     Postgres(),
     SqlServer(),
     Kafka(),
     SchemaRegistry(),
     Mz(app_password=""),
-    Materialized(
+    native_mz(
         name="mz_old",
         sanity_restart=False,
         deploy_generation=0,
@@ -69,7 +92,7 @@ SERVICES = [
         external_metadata_store=True,
         default_replication_factor=2,
     ),
-    Materialized(
+    native_mz(
         name="mz_new",
         sanity_restart=False,
         deploy_generation=1,

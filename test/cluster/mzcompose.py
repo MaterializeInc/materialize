@@ -19,6 +19,7 @@ import socket
 import struct
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import copy
 from datetime import UTC, datetime, timedelta
 from statistics import quantiles
@@ -44,7 +45,7 @@ from materialize.mzcompose.composition import (
     Service,
     WorkflowArgumentParser,
 )
-from materialize.mzcompose.services.clusterd import Clusterd
+from materialize.mzcompose.services.clusterd import Clusterd, native_catalog_options
 from materialize.mzcompose.services.kafka import Kafka
 from materialize.mzcompose.services.localstack import Localstack
 from materialize.mzcompose.services.materialized import Materialized
@@ -122,8 +123,12 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
             ui.warn(f"Skipping {name} under a sanitizer: build has no jemalloc")
             return
 
-        with c.test_case(name):
-            c.workflow(name)
+        # A failed workflow must not leave readers attached when the next one
+        # changes metadata backends or initializes a new catalog history.
+        try:
+            with c.test_case(name):
+                c.workflow(name)
+        finally:
             c.down()
 
     files = buildkite.shard_list(list(c.workflows.keys()), lambda workflow: workflow)
@@ -141,33 +146,9 @@ def workflow_test_smoke(c: Composition, parser: WorkflowArgumentParser) -> None:
     )
     args = parser.parse_args()
 
-    with c.override(
-        Clusterd(
-            name="clusterd1",
-            workers=2,
-            process_names=["clusterd1", "clusterd2"],
-        ),
-        Clusterd(
-            name="clusterd2",
-            workers=2,
-            process_names=["clusterd1", "clusterd2"],
-        ),
-        Clusterd(
-            name="clusterd3",
-            workers=2,
-            process_names=["clusterd3", "clusterd4"],
-        ),
-        Clusterd(
-            name="clusterd4",
-            workers=2,
-            process_names=["clusterd3", "clusterd4"],
-        ),
-    ):
+    with ExitStack() as stack:
         c.up("kafka", "schema-registry", "localstack")
         c.up("materialized")
-
-        # Create a cluster and verify that tests pass.
-        c.up("clusterd1", "clusterd2")
 
         # Make sure cluster1 is owned by the system so it doesn't get dropped
         # between testdrive runs.
@@ -191,12 +172,29 @@ def workflow_test_smoke(c: Composition, parser: WorkflowArgumentParser) -> None:
             user="mz_system",
         )
 
+        catalog_options = native_catalog_options(c)
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+            FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+        for name in ("clusterd1", "clusterd2"):
+            stack.enter_context(
+                c.override(
+                    Clusterd(
+                        name=name,
+                        workers=2,
+                        process_names=["clusterd1", "clusterd2"],
+                        options=[
+                            f"--catalog-cluster-id={cluster_id}",
+                            f"--catalog-replica-id={replica_id}",
+                            *catalog_options,
+                        ],
+                    )
+                )
+            )
+        c.up("clusterd1", "clusterd2")
         c.run_testdrive_files(*args.glob)
 
         # Add a replica to that cluster and verify that tests still pass.
-        c.up("clusterd3")
-        c.up("clusterd4")
-
         c.sql(
             """
             ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;
@@ -211,6 +209,25 @@ def workflow_test_smoke(c: Composition, parser: WorkflowArgumentParser) -> None:
             port=6877,
             user="mz_system",
         )
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+            FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'cluster1' AND r.name = 'replica2'""")
+        for name in ("clusterd3", "clusterd4"):
+            stack.enter_context(
+                c.override(
+                    Clusterd(
+                        name=name,
+                        workers=2,
+                        process_names=["clusterd3", "clusterd4"],
+                        options=[
+                            f"--catalog-cluster-id={cluster_id}",
+                            f"--catalog-replica-id={replica_id}",
+                            *catalog_options,
+                        ],
+                    )
+                )
+            )
+        c.up("clusterd3", "clusterd4")
         c.run_testdrive_files(*args.glob)
 
         # Kill one of the nodes in the first replica of the compute cluster and
@@ -479,7 +496,7 @@ def workflow_test_github_4444(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/4444.
     """
 
-    c.up("materialized", "clusterd1")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -496,36 +513,56 @@ def workflow_test_github_4444(c: Composition) -> None:
             COMPUTE ADDRESSES ['clusterd1:2102'],
             WORKERS 2
         ));
-        SET cluster = cluster1;
-        CREATE TABLE t (a int);
-        CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
-        -- wait for the dataflow to be ready
-        SELECT * FROM mv;
         """)
 
-    # Restart environmentd to trigger a reconciliation on clusterd.
-    c.kill("materialized")
-    c.up("materialized")
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+           FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+           WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+    catalog_options = native_catalog_options(c)
+    with c.override(
+        Clusterd(
+            name="clusterd1",
+            workers=2,
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
+        ),
+    ):
+        c.up("clusterd1")
 
-    print("Sleeping to wait for frontier updates")
-    time.sleep(10)
+        c.sql("""
+            SET cluster = cluster1;
+            CREATE TABLE t (a int);
+            CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
+            -- wait for the dataflow to be ready
+            SELECT * FROM mv;
+            """)
 
-    def extract_frontiers(output: str) -> tuple[int, int]:
-        j = json.loads(output)
-        (upper,) = j["determination"]["upper"]["elements"]
-        (since,) = j["determination"]["since"]["elements"]
-        return (upper, since)
+        # Restart environmentd to trigger a reconciliation on clusterd.
+        c.kill("materialized")
+        c.up("materialized")
 
-    # Verify that there are no empty frontiers.
-    output = c.sql_query("EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM mv")
-    mv_since, mv_upper = extract_frontiers(output[0][0])
-    output = c.sql_query("EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM t")
-    t_since, t_upper = extract_frontiers(output[0][0])
+        print("Sleeping to wait for frontier updates")
+        time.sleep(10)
 
-    assert mv_since, "mv has empty since frontier"
-    assert mv_upper, "mv has empty upper frontier"
-    assert t_since, "t has empty since frontier"
-    assert t_upper, "t has empty upper frontier"
+        def extract_frontiers(output: str) -> tuple[int, int]:
+            j = json.loads(output)
+            (upper,) = j["determination"]["upper"]["elements"]
+            (since,) = j["determination"]["since"]["elements"]
+            return (upper, since)
+
+        # Verify that there are no empty frontiers.
+        output = c.sql_query("EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM mv")
+        mv_since, mv_upper = extract_frontiers(output[0][0])
+        output = c.sql_query("EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM t")
+        t_since, t_upper = extract_frontiers(output[0][0])
+
+        assert mv_since, "mv has empty since frontier"
+        assert mv_upper, "mv has empty upper frontier"
+        assert t_since, "t has empty since frontier"
+        assert t_upper, "t has empty upper frontier"
 
 
 def workflow_test_github_4545(c: Composition) -> None:
@@ -536,7 +573,7 @@ def workflow_test_github_4545(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/4545.
     """
 
-    c.up("materialized", "clusterd1", "clusterd2")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -562,16 +599,43 @@ def workflow_test_github_4545(c: Composition) -> None:
                 INTROSPECTION INTERVAL 0
             )
         );
-        SET cluster = cluster1;
-
-        -- query the introspection sources on the replica with logging enabled
-        SET cluster_replica = logging_on;
-        SELECT * FROM mz_introspection.mz_active_peeks, mz_introspection.mz_compute_exports;
-
-        -- verify that the other replica has not crashed and still responds
-        SET cluster_replica = logging_off;
-        SELECT * FROM mz_tables, mz_sources;
         """)
+
+    catalog_options = native_catalog_options(c)
+    with ExitStack() as stack:
+        for service, replica in (
+            ("clusterd1", "logging_on"),
+            ("clusterd2", "logging_off"),
+        ):
+            [(cluster_id, replica_id)] = c.sql_query(f"""SELECT c.id, r.id
+                   FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+                   WHERE c.name = 'cluster1' AND r.name = '{replica}'""")
+            stack.enter_context(
+                c.override(
+                    Clusterd(
+                        name=service,
+                        workers=2,
+                        options=[
+                            f"--catalog-cluster-id={cluster_id}",
+                            f"--catalog-replica-id={replica_id}",
+                            *catalog_options,
+                        ],
+                    ),
+                )
+            )
+        c.up("clusterd1", "clusterd2")
+
+        c.sql("""
+            SET cluster = cluster1;
+
+            -- query the introspection sources on the replica with logging enabled
+            SET cluster_replica = logging_on;
+            SELECT * FROM mz_introspection.mz_active_peeks, mz_introspection.mz_compute_exports;
+
+            -- verify that the other replica has not crashed and still responds
+            SET cluster_replica = logging_off;
+            SELECT * FROM mz_tables, mz_sources;
+            """)
 
 
 def workflow_test_github_4587(c: Composition) -> None:
@@ -582,10 +646,8 @@ def workflow_test_github_4587(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/4587.
     """
 
-    with c.override(
-        Testdrive(no_reset=True),
-    ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", Service("testdrive", idle=True))
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -604,6 +666,25 @@ def workflow_test_github_4587(c: Composition) -> None:
                 )
             );
             """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'logging_on'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=2,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
 
         # verify that we can query the introspection source
         c.testdrive(input=dedent("""
@@ -661,17 +742,8 @@ def workflow_test_github_4433(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/4433.
     """
 
-    with c.override(
-        Clusterd(
-            name="clusterd1",
-            environment_extra=[
-                "MZ_SOFT_ASSERTIONS=0",
-            ],
-            workers=2,
-        ),
-        Testdrive(no_reset=True),
-    ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", Service("testdrive", idle=True))
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -696,6 +768,31 @@ def workflow_test_github_4433(c: Composition) -> None:
                     WORKERS 2
                 )
             );
+            """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    environment_extra=[
+                        "MZ_SOFT_ASSERTIONS=0",
+                    ],
+                    workers=2,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql("""
             -- Set data for test up.
             SET cluster = cluster1;
             CREATE TABLE base (data bigint, diff bigint);
@@ -732,10 +829,8 @@ def workflow_test_github_4966(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/4966.
     """
 
-    with c.override(
-        Testdrive(no_reset=True),
-    ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", Service("testdrive", idle=True))
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -755,6 +850,25 @@ def workflow_test_github_4966(c: Composition) -> None:
                 )
             );
             """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=2,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
 
         c.testdrive(dedent("""
             $[version>=5500] postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
@@ -802,10 +916,8 @@ def workflow_test_github_5087(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/5087.
     """
 
-    with c.override(
-        Testdrive(no_reset=True),
-    ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", Service("testdrive", idle=True))
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -830,6 +942,28 @@ def workflow_test_github_5087(c: Composition) -> None:
                     WORKERS 2
                 )
             );
+            """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=2,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql("""
             -- Set data for test up
             SET cluster = cluster1;
             CREATE TABLE base (data2 uint2, data4 uint4, data8 uint8, diff bigint);
@@ -948,17 +1082,8 @@ def workflow_test_github_5086(c: Composition) -> None:
     initially not covered, but eventually got supported as well.
     """
 
-    with c.override(
-        Clusterd(
-            name="clusterd1",
-            environment_extra=[
-                "MZ_SOFT_ASSERTIONS=0",
-            ],
-            workers=2,
-        ),
-        Testdrive(no_reset=True),
-    ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", Service("testdrive", idle=True))
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -983,6 +1108,31 @@ def workflow_test_github_5086(c: Composition) -> None:
                     WORKERS 2
                 )
             );
+            """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    environment_extra=[
+                        "MZ_SOFT_ASSERTIONS=0",
+                    ],
+                    workers=2,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql("""
             -- Set data for test up.
             SET cluster = cluster1;
             CREATE TABLE base (data bigint, diff bigint);
@@ -1034,17 +1184,8 @@ def workflow_test_github_5831(c: Composition) -> None:
     underlying correctness issue has been fixed.
     """
 
-    with c.override(
-        Clusterd(
-            name="clusterd1",
-            environment_extra=[
-                "MZ_PERSIST_COMPACTION_DISABLED=true",
-            ],
-            workers=4,
-        ),
-        Testdrive(no_reset=True),
-    ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", Service("testdrive", idle=True))
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -1069,6 +1210,31 @@ def workflow_test_github_5831(c: Composition) -> None:
                     WORKERS 4
                 )
             );
+            """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    environment_extra=[
+                        "MZ_PERSIST_COMPACTION_DISABLED=true",
+                    ],
+                    workers=4,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql("""
             -- Set data for test up.
             SET cluster = cluster1;
             CREATE TABLE base (data bigint, diff bigint);
@@ -1134,17 +1300,8 @@ def workflow_test_single_time_monotonicity_enforcers(c: Composition) -> None:
     behavior of performing repetitions to see if the output matches.
     """
 
-    with c.override(
-        Clusterd(
-            name="clusterd1",
-            environment_extra=[
-                "MZ_PERSIST_COMPACTION_DISABLED=true",
-            ],
-            workers=4,
-        ),
-        Testdrive(no_reset=True),
-    ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", Service("testdrive", idle=True))
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -1169,6 +1326,31 @@ def workflow_test_single_time_monotonicity_enforcers(c: Composition) -> None:
                     WORKERS 4
                 )
             );
+            """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    environment_extra=[
+                        "MZ_PERSIST_COMPACTION_DISABLED=true",
+                    ],
+                    workers=4,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql("""
             -- Set data for test up.
             SET cluster = cluster1;
             CREATE TABLE base (data bigint, diff bigint);
@@ -1430,26 +1612,53 @@ def workflow_test_upsert(c: Composition) -> None:
 def workflow_test_remote_storage(c: Composition) -> None:
     """Test creating sources in a remote clusterd process."""
 
-    with c.override(
-        Testdrive(no_reset=True, consistent_seed=True),
-        Clusterd(
-            name="clusterd1",
-            workers=4,
-            process_names=["clusterd1", "clusterd2"],
+    with (
+        c.override(
+            Testdrive(no_reset=True, consistent_seed=True),
         ),
-        Clusterd(
-            name="clusterd2",
-            workers=4,
-            process_names=["clusterd1", "clusterd2"],
-        ),
+        ExitStack() as stack,
     ):
-        c.up(
-            "materialized",
-            "clusterd1",
-            "clusterd2",
-            "kafka",
-            "schema-registry",
+        c.up("materialized", "kafka", "schema-registry")
+        c.sql(
+            """
+            ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;
+            ALTER SYSTEM SET storage_statistics_collection_interval = 1000;
+            ALTER SYSTEM SET storage_statistics_interval = 2000;
+            """,
+            user="mz_system",
+            port=6877,
         )
+        c.sql("""
+            CREATE CLUSTER storage_cluster REPLICAS (
+                r1 (
+                    STORAGECTL ADDRESSES ['clusterd1:2100', 'clusterd2:2100'],
+                    STORAGE ADDRESSES ['clusterd1:2103', 'clusterd2:2103'],
+                    COMPUTECTL ADDRESSES ['clusterd1:2101', 'clusterd2:2101'],
+                    COMPUTE ADDRESSES ['clusterd1:2102', 'clusterd2:2102'],
+                    WORKERS 4
+                )
+            );
+            """)
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+            FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'storage_cluster' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        for name in ("clusterd1", "clusterd2"):
+            stack.enter_context(
+                c.override(
+                    Clusterd(
+                        name=name,
+                        workers=4,
+                        process_names=["clusterd1", "clusterd2"],
+                        options=[
+                            f"--catalog-cluster-id={cluster_id}",
+                            f"--catalog-replica-id={replica_id}",
+                            *catalog_options,
+                        ],
+                    )
+                )
+            )
+        c.up("clusterd1", "clusterd2")
 
         c.run_testdrive_files("storage/01-create-sources.td")
 
@@ -1494,19 +1703,51 @@ def workflow_test_resource_limits(c: Composition) -> None:
         c.run_testdrive_files("resources/resource-limits.td")
 
 
+def configure_storage_fault_replica(c: Composition) -> list[str]:
+    """Declare the external storage replica and return its native startup options."""
+    c.sql(
+        "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
+        user="mz_system",
+        port=6877,
+    )
+    c.sql("""
+        CREATE CLUSTER storage REPLICAS (
+            r1 (
+                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGE ADDRESSES ['clusterd1:2103'],
+                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTE ADDRESSES ['clusterd1:2102'],
+                WORKERS 4
+            )
+        );
+        """)
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+        FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+        WHERE c.name = 'storage' AND r.name = 'r1'""")
+    return [
+        f"--catalog-cluster-id={cluster_id}",
+        f"--catalog-replica-id={replica_id}",
+        *native_catalog_options(c),
+    ]
+
+
 def workflow_pg_snapshot_resumption(c: Composition) -> None:
     """Test PostgreSQL snapshot resumption."""
 
-    with c.override(
-        # Start postgres for the pg source
-        Testdrive(no_reset=True),
-        Clusterd(
-            name="clusterd1",
-            environment_extra=["FAILPOINTS=pg_snapshot_failure=return"],
-            workers=4,
-        ),
-    ):
-        c.up("materialized", "postgres", "clusterd1")
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", "postgres")
+        options = configure_storage_fault_replica(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    environment_extra=["FAILPOINTS=pg_snapshot_failure=return"],
+                    workers=4,
+                    options=options,
+                )
+            )
+        )
+        c.up("clusterd1")
 
         c.run_testdrive_files("pg-snapshot-resumption/01-configure-postgres.td")
         c.run_testdrive_files("pg-snapshot-resumption/02-create-sources.td")
@@ -1519,7 +1760,7 @@ def workflow_pg_snapshot_resumption(c: Composition) -> None:
 
         with c.override(
             # turn off the failpoint
-            Clusterd(name="clusterd1", workers=4)
+            Clusterd(name="clusterd1", workers=4, options=options)
         ):
             c.up("clusterd1")
             c.run_testdrive_files("pg-snapshot-resumption/05-verify-data.td")
@@ -1528,23 +1769,27 @@ def workflow_pg_snapshot_resumption(c: Composition) -> None:
 def workflow_sink_failure(c: Composition) -> None:
     """Test specific sink failure scenarios"""
 
-    with c.override(
-        # Start postgres for the pg source
-        Testdrive(no_reset=True),
-        Clusterd(
-            name="clusterd1",
-            environment_extra=["FAILPOINTS=kafka_sink_creation_error=return"],
-            workers=4,
-        ),
-    ):
-        c.up("materialized", "kafka", "schema-registry", "clusterd1")
+    with c.override(Testdrive(no_reset=True)), ExitStack() as stack:
+        c.up("materialized", "kafka", "schema-registry")
+        options = configure_storage_fault_replica(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    environment_extra=["FAILPOINTS=kafka_sink_creation_error=return"],
+                    workers=4,
+                    options=options,
+                )
+            )
+        )
+        c.up("clusterd1")
 
         c.run_testdrive_files("sink-failure/01-configure-sinks.td")
         c.run_testdrive_files("sink-failure/02-ensure-sink-down.td")
 
         with c.override(
             # turn off the failpoint
-            Clusterd(name="clusterd1", workers=4)
+            Clusterd(name="clusterd1", workers=4, options=options)
         ):
             c.up("clusterd1")
             c.run_testdrive_files("sink-failure/03-verify-data.td")
@@ -2196,15 +2441,6 @@ def workflow_test_drop_during_reconciliation(c: Composition) -> None:
             },
             support_external_clusterd=True,
         ),
-        Clusterd(
-            name="clusterd1",
-            environment_extra=[
-                # Disable GRPC host checking. We are connecting through a
-                # proxy, so the host in the request URI doesn't match
-                # clusterd's fqdn.
-                "CLUSTERD_GRPC_HOST=",
-            ],
-        ),
         Testdrive(
             no_reset=True,
             default_timeout="30s",
@@ -2212,7 +2448,6 @@ def workflow_test_drop_during_reconciliation(c: Composition) -> None:
     ):
         c.up(
             "materialized",
-            "clusterd1",
             "toxiproxy",
             Service("testdrive", idle=True),
         )
@@ -2239,42 +2474,67 @@ def workflow_test_drop_during_reconciliation(c: Composition) -> None:
                 COMPUTE ADDRESSES ['clusterd1:2102'],
                 WORKERS 1
             ));
-            SET cluster = cluster1;
-
-            CREATE SOURCE s FROM LOAD GENERATOR COUNTER;
-            CREATE TABLE s_tbl FROM SOURCE s;
-            CREATE DEFAULT INDEX on s_tbl;
-            CREATE MATERIALIZED VIEW mv AS SELECT * FROM s_tbl;
             """)
 
-        # Wait for objects to be installed on the cluster.
-        c.sql("SELECT * FROM mv")
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+        catalog_options = native_catalog_options(c)
+        with c.override(
+            Clusterd(
+                name="clusterd1",
+                options=[
+                    f"--catalog-cluster-id={cluster_id}",
+                    f"--catalog-replica-id={replica_id}",
+                    *catalog_options,
+                ],
+                environment_extra=[
+                    # Disable GRPC host checking. We are connecting through a
+                    # proxy, so the host in the request URI doesn't match
+                    # clusterd's fqdn.
+                    "CLUSTERD_GRPC_HOST=",
+                ],
+            ),
+        ):
+            c.up("clusterd1")
 
-        # Sever the connection between envd and clusterd.
-        for port in (2100, 2101):
-            c.testdrive(dedent(f"""
-                    $ http-request method=POST url={toxi_url}/clusterd_{port} content-type=application/json
-                    {{"enabled": false}}
+            c.sql("""
+                SET cluster = cluster1;
+
+                CREATE SOURCE s FROM LOAD GENERATOR COUNTER;
+                CREATE TABLE s_tbl FROM SOURCE s;
+                CREATE DEFAULT INDEX on s_tbl;
+                CREATE MATERIALIZED VIEW mv AS SELECT * FROM s_tbl;
+                """)
+
+            # Wait for objects to be installed on the cluster.
+            c.sql("SELECT * FROM mv")
+
+            # Sever the connection between envd and clusterd.
+            for port in (2100, 2101):
+                c.testdrive(dedent(f"""
+                        $ http-request method=POST url={toxi_url}/clusterd_{port} content-type=application/json
+                        {{"enabled": false}}
+                        """))
+
+            # Drop all objects installed on the cluster.
+            c.sql("DROP SOURCE s CASCADE")
+
+            # Restore the connection between envd and clusterd, causing a
+            # reconciliation.
+            for port in (2100, 2101):
+                c.testdrive(dedent(f"""
+                        $ http-request method=POST url={toxi_url}/clusterd_{port} content-type=application/json
+                        {{"enabled": true}}
+                        """))
+
+            # Confirm the cluster is still healthy and the compute objects have
+            # been dropped. We can't verify the dropping of storage objects due to
+            # the lack of introspection for storage dataflows.
+            c.testdrive(dedent("""
+                    > SET cluster = cluster1;
+                    > SELECT * FROM mz_introspection.mz_compute_exports WHERE export_id LIKE 'u%';
                     """))
-
-        # Drop all objects installed on the cluster.
-        c.sql("DROP SOURCE s CASCADE")
-
-        # Restore the connection between envd and clusterd, causing a
-        # reconciliation.
-        for port in (2100, 2101):
-            c.testdrive(dedent(f"""
-                    $ http-request method=POST url={toxi_url}/clusterd_{port} content-type=application/json
-                    {{"enabled": true}}
-                    """))
-
-        # Confirm the cluster is still healthy and the compute objects have
-        # been dropped. We can't verify the dropping of storage objects due to
-        # the lack of introspection for storage dataflows.
-        c.testdrive(dedent("""
-                > SET cluster = cluster1;
-                > SELECT * FROM mz_introspection.mz_compute_exports WHERE export_id LIKE 'u%';
-                """))
 
 
 def workflow_test_mz_subscriptions(c: Composition) -> None:
@@ -2376,7 +2636,7 @@ def workflow_test_mv_source_sink(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/5676
     """
 
-    c.up("materialized", "clusterd1")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -2395,6 +2655,23 @@ def workflow_test_mv_source_sink(c: Composition) -> None:
         ));
         SET cluster = cluster1;
         """)
+
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+        FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+        WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+    catalog_options = native_catalog_options(c)
+    with c.override(
+        Clusterd(
+            name="clusterd1",
+            workers=2,
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
+        )
+    ):
+        c.up("clusterd1")
 
     def extract_since_ts(output: str) -> int:
         j = json.loads(output)
@@ -3907,103 +4184,134 @@ def workflow_test_profile_fetch(c: Composition) -> None:
     endpoint.
     """
 
-    c.up("materialized", "clusterd1")
-
-    envd_port = c.port("materialized", 6878)
-    envd_url = f"http://localhost:{envd_port}/prof/"
-    clusterd_port = c.port("clusterd1", 6878)
-    clusterd_url = f"http://localhost:{clusterd_port}/"
-
-    def test_post(data: dict[str, str], check: Callable[[int, str], None]) -> None:
-        resp = requests.post(envd_url, data=data)
-        check(resp.status_code, resp.text)
-
-        resp = requests.post(clusterd_url, data=data)
-        check(resp.status_code, resp.text)
-
-    def test_get(path: str, check: Callable[[int, str], None]) -> None:
-        resp = requests.get(envd_url + path)
-        check(resp.status_code, resp.text)
-
-        resp = requests.get(clusterd_url + path)
-        check(resp.status_code, resp.text)
-
-    def make_check(code: int, contents: str) -> Callable[[int, str], None]:
-        def check(code_: int, text: str) -> None:
-            assert code_ == code, f"expected {code}, got {code_}"
-            assert contents in text, f"'{contents}' not found in text: {text}"
-
-        return check
-
-    def make_ok_check(contents: str) -> Callable[[int, str], None]:
-        return make_check(200, contents)
-
-    def check_profiling_disabled(code: int, text: str) -> None:
-        check = make_check(403, "heap profiling not activated")
-        check(code, text)
-
-    # Test fetching heap profiles. Heap profiling should be activated by default.
-    test_post({"action": "dump_jeheap"}, make_ok_check("heap_v2/"))
-    test_post(
-        {"action": "dump_sym_mzfg"}, make_ok_check("mz_fg_version: 1\nAllocated:")
+    c.up("materialized")
+    c.sql(
+        "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
+        user="mz_system",
+        port=6877,
     )
-    test_post(
-        {"action": "mem_fg"},
-        make_ok_check("mz_fg_version: 1\\ndisplay_bytes: 1\\nAllocated:"),
-    )
-    test_get("heap", make_ok_check(""))
+    c.sql("""
+        CREATE CLUSTER profile_fetch REPLICAS (
+            r1 (
+                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGE ADDRESSES ['clusterd1:2103'],
+                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTE ADDRESSES ['clusterd1:2102'],
+                WORKERS 2
+            )
+        );
+        """)
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+        FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+        WHERE c.name = 'profile_fetch' AND r.name = 'r1'""")
+    with c.override(
+        Clusterd(
+            name="clusterd1",
+            workers=2,
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *native_catalog_options(c),
+            ],
+        )
+    ):
+        c.up("clusterd1")
 
-    # Test fetching CPU profiles. This disables memory profiling!
-    test_post(
-        {"action": "time_fg", "time_secs": "1", "hz": "1"},
-        make_ok_check(
-            "mz_fg_version: 1\\nSampling time (s): 1\\nSampling frequency (Hz): 1\\n"
-        ),
-    )
+        envd_port = c.port("materialized", 6878)
+        envd_url = f"http://localhost:{envd_port}/prof/"
+        clusterd_port = c.port("clusterd1", 6878)
+        clusterd_url = f"http://localhost:{clusterd_port}/"
 
-    # Regression test for CLU-109: a sampling frequency of zero used to reach
-    # pprof's `Timer::new`, which computes `1_000_000 / hz` and panicked with a
-    # division by zero, crashing the whole process. It must now be rejected with
-    # a clean error response instead. Parameter validation catches it at the
-    # request boundary and returns a 400.
-    test_post(
-        {"action": "time_fg", "time_secs": "1", "hz": "0"},
-        make_check(400, "`hz` must be greater than zero"),
-    )
+        def test_post(data: dict[str, str], check: Callable[[int, str], None]) -> None:
+            resp = requests.post(envd_url, data=data)
+            check(resp.status_code, resp.text)
 
-    # Deactivate memory profiling.
-    test_post(
-        {"action": "deactivate"},
-        make_ok_check("Jemalloc profiling enabled but inactive"),
-    )
+            resp = requests.post(clusterd_url, data=data)
+            check(resp.status_code, resp.text)
 
-    # Test that fetching heap profiles is forbidden.
-    test_post({"action": "dump_jeheap"}, check_profiling_disabled)
-    test_post({"action": "dump_sym_mzfg"}, check_profiling_disabled)
-    test_post({"action": "mem_fg"}, check_profiling_disabled)
-    test_get("heap", check_profiling_disabled)
+        def test_get(path: str, check: Callable[[int, str], None]) -> None:
+            resp = requests.get(envd_url + path)
+            check(resp.status_code, resp.text)
 
-    # Activate memory profiling again.
-    test_post({"action": "activate"}, make_ok_check("Jemalloc profiling active"))
+            resp = requests.get(clusterd_url + path)
+            check(resp.status_code, resp.text)
 
-    # Test fetching heap profiles again.
-    test_post({"action": "dump_jeheap"}, make_ok_check("heap_v2/"))
-    test_post(
-        {"action": "dump_sym_mzfg"}, make_ok_check("mz_fg_version: 1\nAllocated:")
-    )
-    test_post(
-        {"action": "mem_fg"},
-        make_ok_check("mz_fg_version: 1\\ndisplay_bytes: 1\\nAllocated:"),
-    )
-    test_get("heap", make_ok_check(""))
+        def make_check(code: int, contents: str) -> Callable[[int, str], None]:
+            def check(code_: int, text: str) -> None:
+                assert code_ == code, f"expected {code}, got {code_}"
+                assert contents in text, f"'{contents}' not found in text: {text}"
 
-    # Test fetching CPU profiles again.
-    test_post(
-        {"action": "time_fg", "time_secs": "1", "hz": "1"},
-        make_ok_check(
-            "mz_fg_version: 1\\nSampling time (s): 1\\nSampling frequency (Hz): 1\\n"
-        ),
-    )
+            return check
+
+        def make_ok_check(contents: str) -> Callable[[int, str], None]:
+            return make_check(200, contents)
+
+        def check_profiling_disabled(code: int, text: str) -> None:
+            check = make_check(403, "heap profiling not activated")
+            check(code, text)
+
+        # Test fetching heap profiles. Heap profiling should be activated by default.
+        test_post({"action": "dump_jeheap"}, make_ok_check("heap_v2/"))
+        test_post(
+            {"action": "dump_sym_mzfg"}, make_ok_check("mz_fg_version: 1\nAllocated:")
+        )
+        test_post(
+            {"action": "mem_fg"},
+            make_ok_check("mz_fg_version: 1\\ndisplay_bytes: 1\\nAllocated:"),
+        )
+        test_get("heap", make_ok_check(""))
+
+        # Test fetching CPU profiles. This disables memory profiling!
+        test_post(
+            {"action": "time_fg", "time_secs": "1", "hz": "1"},
+            make_ok_check(
+                "mz_fg_version: 1\\nSampling time (s): 1\\nSampling frequency (Hz): 1\\n"
+            ),
+        )
+
+        # Regression test for CLU-109: a sampling frequency of zero used to reach
+        # pprof's `Timer::new`, which computes `1_000_000 / hz` and panicked with a
+        # division by zero, crashing the whole process. It must now be rejected with
+        # a clean error response instead. Parameter validation catches it at the
+        # request boundary and returns a 400.
+        test_post(
+            {"action": "time_fg", "time_secs": "1", "hz": "0"},
+            make_check(400, "`hz` must be greater than zero"),
+        )
+
+        # Deactivate memory profiling.
+        test_post(
+            {"action": "deactivate"},
+            make_ok_check("Jemalloc profiling enabled but inactive"),
+        )
+
+        # Test that fetching heap profiles is forbidden.
+        test_post({"action": "dump_jeheap"}, check_profiling_disabled)
+        test_post({"action": "dump_sym_mzfg"}, check_profiling_disabled)
+        test_post({"action": "mem_fg"}, check_profiling_disabled)
+        test_get("heap", check_profiling_disabled)
+
+        # Activate memory profiling again.
+        test_post({"action": "activate"}, make_ok_check("Jemalloc profiling active"))
+
+        # Test fetching heap profiles again.
+        test_post({"action": "dump_jeheap"}, make_ok_check("heap_v2/"))
+        test_post(
+            {"action": "dump_sym_mzfg"}, make_ok_check("mz_fg_version: 1\nAllocated:")
+        )
+        test_post(
+            {"action": "mem_fg"},
+            make_ok_check("mz_fg_version: 1\\ndisplay_bytes: 1\\nAllocated:"),
+        )
+        test_get("heap", make_ok_check(""))
+
+        # Test fetching CPU profiles again.
+        test_post(
+            {"action": "time_fg", "time_secs": "1", "hz": "1"},
+            make_ok_check(
+                "mz_fg_version: 1\\nSampling time (s): 1\\nSampling frequency (Hz): 1\\n"
+            ),
+        )
 
 
 def workflow_test_incident_70(c: Composition) -> None:
@@ -4098,14 +4406,49 @@ def workflow_test_github_cloud_7998(
 ) -> None:
     """Regression test for MaterializeInc/cloud#7998."""
 
-    with c.override(
-        Testdrive(no_reset=True),
-        Clusterd(name="clusterd1"),
-        Materialized(
-            support_external_clusterd=True,
+    with (
+        c.override(
+            Testdrive(no_reset=True),
+            Materialized(
+                support_external_clusterd=True,
+            ),
         ),
+        ExitStack() as stack,
     ):
-        c.up("materialized", "clusterd1")
+        c.up("materialized")
+        c.sql(
+            "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
+            user="mz_system",
+            port=6877,
+        )
+        c.sql("""
+            CREATE CLUSTER compute REPLICAS (
+                r1 (
+                    STORAGECTL ADDRESSES ['clusterd1:2100'],
+                    COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                    STORAGE ADDRESSES ['clusterd1:2103'],
+                    COMPUTE ADDRESSES ['clusterd1:2102'],
+                    WORKERS 1
+                )
+            );
+            """)
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+            FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'compute' AND r.name = 'r1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                )
+            )
+        )
+        c.up("clusterd1")
 
         c.run_testdrive_files("github-cloud-7998/setup.td")
 
@@ -4410,7 +4753,7 @@ def workflow_test_hydration_timestamps(c: Composition) -> None:
     """
 
     c.down(destroy_volumes=True)
-    c.up("materialized", "clusterd1")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -4426,66 +4769,88 @@ def workflow_test_hydration_timestamps(c: Composition) -> None:
             COMPUTE ADDRESSES ['clusterd1:2102'],
             WORKERS 2
         ));
-        SET cluster = cluster1;
-        CREATE TABLE t (a int);
-        CREATE INDEX idx ON t (a);
         """)
 
-    def collect_timestamps() -> list[tuple]:
-        """Return one `(worker_id, installed_at, started_at, hydrated_at)` row per worker.
-
-        Retries until every worker reports a complete set of timestamps, since
-        dataflows take an unknown time to hydrate and the introspection
-        relations are updated asynchronously.
-        """
-        deadline = time.time() + 120
-        while True:
-            with c.sql_cursor() as cursor:
-                cursor.execute("SET cluster = cluster1")
-                cursor.execute("""
-                    SELECT h.worker_id, h.installed_at, h.started_at, h.hydrated_at
-                    FROM mz_introspection.mz_compute_hydration_times_per_worker h
-                    JOIN mz_indexes i ON (i.id = h.export_id)
-                    WHERE i.name = 'idx'
-                    ORDER BY h.worker_id
-                    """)
-                rows = [tuple(row) for row in cursor.fetchall()]
-            if len(rows) == 2 and all(all(v is not None for v in row) for row in rows):
-                return rows
-            assert time.time() < deadline, f"idx did not hydrate, last saw: {rows}"
-            time.sleep(1)
-
-    before = collect_timestamps()
-    for worker_id, installed_at, started_at, hydrated_at in before:
-        assert (
-            installed_at <= started_at <= hydrated_at
-        ), f"worker {worker_id} timestamps out of order: {installed_at}, {started_at}, {hydrated_at}"
-
-    # An environmentd restart triggers a reconciliation on clusterd, which
-    # retains the dataflow, so the timestamps describe the same episode and must
-    # not change.
-    c.kill("materialized")
-    c.up("materialized")
-
-    after_environmentd_restart = collect_timestamps()
-    assert before == after_environmentd_restart, (
-        "hydration timestamps changed across an environmentd restart: "
-        f"{before} vs {after_environmentd_restart}"
-    )
-
-    # A replica restart rebuilds the dataflow, which is a new hydration episode,
-    # so every timestamp must be fresh.
-    c.kill("clusterd1")
-    c.up("clusterd1")
-
-    after_replica_restart = collect_timestamps()
-    for (_, before_installed, _, _), (worker_id, after_installed, _, _) in zip(
-        before, after_replica_restart
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+           FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+           WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+    catalog_options = native_catalog_options(c)
+    with c.override(
+        Clusterd(
+            name="clusterd1",
+            workers=2,
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
+        ),
     ):
-        assert after_installed > before_installed, (
-            f"worker {worker_id} kept its installed_at across a replica restart: "
-            f"{before_installed} vs {after_installed}"
+        c.up("clusterd1")
+
+        c.sql("""
+            SET cluster = cluster1;
+            CREATE TABLE t (a int);
+            CREATE INDEX idx ON t (a);
+            """)
+
+        def collect_timestamps() -> list[tuple]:
+            """Return one `(worker_id, installed_at, started_at, hydrated_at)` row per worker.
+
+            Retries until every worker reports a complete set of timestamps, since
+            dataflows take an unknown time to hydrate and the introspection
+            relations are updated asynchronously.
+            """
+            deadline = time.time() + 120
+            while True:
+                with c.sql_cursor() as cursor:
+                    cursor.execute("SET cluster = cluster1")
+                    cursor.execute("""
+                        SELECT h.worker_id, h.installed_at, h.started_at, h.hydrated_at
+                        FROM mz_introspection.mz_compute_hydration_times_per_worker h
+                        JOIN mz_indexes i ON (i.id = h.export_id)
+                        WHERE i.name = 'idx'
+                        ORDER BY h.worker_id
+                        """)
+                    rows = [tuple(row) for row in cursor.fetchall()]
+                if len(rows) == 2 and all(
+                    all(v is not None for v in row) for row in rows
+                ):
+                    return rows
+                assert time.time() < deadline, f"idx did not hydrate, last saw: {rows}"
+                time.sleep(1)
+
+        before = collect_timestamps()
+        for worker_id, installed_at, started_at, hydrated_at in before:
+            assert (
+                installed_at <= started_at <= hydrated_at
+            ), f"worker {worker_id} timestamps out of order: {installed_at}, {started_at}, {hydrated_at}"
+
+        # An environmentd restart triggers a reconciliation on clusterd, which
+        # retains the dataflow, so the timestamps describe the same episode and must
+        # not change.
+        c.kill("materialized")
+        c.up("materialized")
+
+        after_environmentd_restart = collect_timestamps()
+        assert before == after_environmentd_restart, (
+            "hydration timestamps changed across an environmentd restart: "
+            f"{before} vs {after_environmentd_restart}"
         )
+
+        # A replica restart rebuilds the dataflow, which is a new hydration episode,
+        # so every timestamp must be fresh.
+        c.kill("clusterd1")
+        c.up("clusterd1")
+
+        after_replica_restart = collect_timestamps()
+        for (_, before_installed, _, _), (worker_id, after_installed, _, _) in zip(
+            before, after_replica_restart
+        ):
+            assert after_installed > before_installed, (
+                f"worker {worker_id} kept its installed_at across a replica restart: "
+                f"{before_installed} vs {after_installed}"
+            )
 
 
 def workflow_cluster_drop_concurrent(
@@ -5894,18 +6259,21 @@ def workflow_test_github_8734(c: Composition) -> None:
 def workflow_test_github_7798(c: Composition, parser: WorkflowArgumentParser) -> None:
     """Regression test for database-issues#7798."""
 
-    with c.override(
-        Materialized(
-            additional_system_parameter_defaults={
-                "unsafe_enable_unsafe_functions": "true",
-                "unsafe_enable_unorchestrated_cluster_replicas": "true",
-            },
-            support_external_clusterd=True,
+    with (
+        c.override(
+            Materialized(
+                additional_system_parameter_defaults={
+                    "unsafe_enable_unsafe_functions": "true",
+                    "unsafe_enable_unorchestrated_cluster_replicas": "true",
+                },
+                support_external_clusterd=True,
+            ),
+            Testdrive(
+                no_reset=True,
+                default_timeout="10s",
+            ),
         ),
-        Testdrive(
-            no_reset=True,
-            default_timeout="10s",
-        ),
+        ExitStack() as stack,
     ):
 
         def check_frontiers_advance():
@@ -5938,7 +6306,7 @@ def workflow_test_github_7798(c: Composition, parser: WorkflowArgumentParser) ->
                 > ROLLBACK
                 """))
 
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+        c.up("materialized", Service("testdrive", idle=True))
 
         # Create an unmanaged cluster that isn't restarted together with materialized,
         # and therein a source with subsources.
@@ -5953,7 +6321,30 @@ def workflow_test_github_7798(c: Composition, parser: WorkflowArgumentParser) ->
                     WORKERS 2
                 )
             );
+            """,
+        )
 
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'source' AND r.name = 'replica1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=2,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql(
+            """
             CREATE SOURCE lgtpch
             IN CLUSTER source
             FROM LOAD GENERATOR TPCH (SCALE FACTOR 0.001, TICK INTERVAL '1s');
@@ -7184,21 +7575,19 @@ def workflow_test_memory_limiter(c: Composition) -> None:
     does, or does not, manage to hydrate with various limiter configurations.
     """
 
-    with c.override(
-        Materialized(
-            additional_system_parameter_defaults={
-                "enable_lgalloc": "false",
-                "memory_limiter_interval": "100ms",
-                "unsafe_enable_unorchestrated_cluster_replicas": "true",
-            },
-            support_external_clusterd=True,
+    with (
+        c.override(
+            Materialized(
+                additional_system_parameter_defaults={
+                    "enable_lgalloc": "false",
+                    "memory_limiter_interval": "100ms",
+                    "unsafe_enable_unorchestrated_cluster_replicas": "true",
+                },
+                support_external_clusterd=True,
+            ),
+            Testdrive(no_reset=True),
         ),
-        Clusterd(
-            name="clusterd1",
-            # Enforce a heap limit of 1GiB.
-            options=["--heap-limit=1073741824"],
-        ),
-        Testdrive(no_reset=True),
+        ExitStack() as replicas,
     ):
         c.up("materialized", Service("testdrive", idle=True))
 
@@ -7226,6 +7615,27 @@ def workflow_test_memory_limiter(c: Composition) -> None:
                 CREATE MATERIALIZED VIEW mv IN CLUSTER test AS
                     SELECT t1.i i1, t1.x x1, t2.i i2, t2.x x2 FROM t t1, t t2;
                 """)
+
+            [(cluster_id, replica_id)] = c.sql_query("""
+                SELECT c.id, r.id FROM mz_clusters c
+                JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+                WHERE c.name = 'test' AND r.name = 'r1'
+            """)
+            # Each recreation has a new execution identity. Keep its launch
+            # configuration installed through startup, inspection and shutdown.
+            replicas.enter_context(
+                c.override(
+                    Clusterd(
+                        name="clusterd1",
+                        options=[
+                            "--heap-limit=1073741824",
+                            f"--catalog-cluster-id={cluster_id}",
+                            f"--catalog-replica-id={replica_id}",
+                            *native_catalog_options(c),
+                        ],
+                    )
+                )
+            )
 
         # Test 1: The MV should be able to hydrate with a memory limit of 2 GiB.
         c.sql(
@@ -7438,7 +7848,7 @@ def workflow_test_operator_hydration_status_reconciliation(c: Composition) -> No
     """
 
     with c.override(Testdrive(no_reset=True)):
-        c.up("materialized", "clusterd1")
+        c.up("materialized")
 
         c.sql(
             """
@@ -7459,6 +7869,23 @@ def workflow_test_operator_hydration_status_reconciliation(c: Composition) -> No
             CREATE MATERIALIZED VIEW mv AS SELECT * FROM v;
             """,
         )
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+            FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'compute' AND r.name = 'replica1'""")
+        catalog_options = native_catalog_options(c)
+        with c.override(
+            Clusterd(
+                name="clusterd1",
+                workers=2,
+                options=[
+                    f"--catalog-cluster-id={cluster_id}",
+                    f"--catalog-replica-id={replica_id}",
+                    *catalog_options,
+                ],
+            )
+        ):
+            c.up("clusterd1")
 
         # Wait for dataflows to hydrate.
         c.testdrive(dedent("""
@@ -7698,7 +8125,7 @@ def workflow_alter_sink_hang(c: Composition) -> None:
         def alter_sink():
             c.sql("ALTER SINK snk SET FROM t2")
 
-        alter_thread = Thread(target=alter_sink)
+        alter_thread = PropagatingThread(target=alter_sink)
         alter_thread.start()
 
         # Sleep a bit to give the ALTER SINK a chance to run.
@@ -7851,22 +8278,36 @@ def workflow_github_9961(c: Composition):
 
     c.down(destroy_volumes=True)
 
+    c.up("materialized")
+
+    c.sql("""
+        CREATE CLUSTER test REPLICAS (replica1 (
+            STORAGECTL ADDRESSES ['clusterd1:2100'],
+            STORAGE ADDRESSES ['clusterd1:2103'],
+            COMPUTECTL ADDRESSES ['clusterd1:2101'],
+            COMPUTE ADDRESSES ['clusterd1:2102'],
+            WORKERS 1
+        ));
+        """)
+
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+           FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+           WHERE c.name = 'test' AND r.name = 'replica1'""")
+    catalog_options = native_catalog_options(c)
     with c.override(
         Clusterd(
             name="clusterd1",
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
             environment_extra=["FAILPOINTS=mv_advanced_upper=pause"],
         ),
     ):
-        c.up("materialized", "clusterd1")
+        c.up("clusterd1")
 
         c.sql("""
-            CREATE CLUSTER test REPLICAS (replica1 (
-                STORAGECTL ADDRESSES ['clusterd1:2100'],
-                STORAGE ADDRESSES ['clusterd1:2103'],
-                COMPUTECTL ADDRESSES ['clusterd1:2101'],
-                COMPUTE ADDRESSES ['clusterd1:2102'],
-                WORKERS 1
-            ));
             SET cluster = test;
 
             CREATE TABLE t (a int);
