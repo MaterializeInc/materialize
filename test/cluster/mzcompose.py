@@ -18,13 +18,14 @@ import re
 import socket
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import ExitStack
 from copy import copy
 from datetime import UTC, datetime, timedelta
 from statistics import quantiles
 from textwrap import dedent
 from threading import Event, Thread
+from uuid import uuid4
 
 import psycopg
 import requests
@@ -49,8 +50,9 @@ from materialize.mzcompose.services.clusterd import Clusterd, native_catalog_opt
 from materialize.mzcompose.services.kafka import Kafka
 from materialize.mzcompose.services.localstack import Localstack
 from materialize.mzcompose.services.materialized import Materialized
-from materialize.mzcompose.services.minio import Minio
+from materialize.mzcompose.services.minio import Minio, minio_blob_uri
 from materialize.mzcompose.services.mz import Mz
+from materialize.mzcompose.services.persistcli import Persistcli
 from materialize.mzcompose.services.postgres import Postgres
 from materialize.mzcompose.services.redpanda import Redpanda
 from materialize.mzcompose.services.schema_registry import SchemaRegistry
@@ -81,6 +83,8 @@ SERVICES = [
     Postgres(),
     Redpanda(),
     Toxiproxy(),
+    Persistcli(),
+    Testdrive(name="adapter-loss-testdrive"),
     Testdrive(
         volume_workdir="../testdrive:/workdir/testdrive",
         volumes_extra=[".:/workdir/smoke"],
@@ -103,10 +107,12 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     def process(name: str) -> None:
         # incident-70, crash-on-replica-expiration-index, refresh-mv-restart
         # and slow-seqno-hold are slow, run in separate CI step
+        # adapter-loss has its own native acceptance job and reclamation budget.
         # concurrent-connections is too flaky
         # TODO: Reenable test-memory-limiter when database-issues/9502 is fixed
         if name in (
             "default",
+            "adapter-loss",
             "test-concurrent-connections",
             "test-memory-limiter",
         ):
@@ -5752,6 +5758,67 @@ def workflow_test_refresh_mv_warmup(
                 """))
 
 
+def catalog_protection_snapshot(c: Composition) -> dict:
+    response = requests.get(
+        f"http://localhost:{c.port('materialized', 6878)}/api/catalog/dump",
+        timeout=10,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def catalog_client_incarnations(c: Composition) -> dict[str, dict]:
+    return catalog_protection_snapshot(c)["client_incarnations"]
+
+
+def cluster_replica_incarnation(c: Composition, cluster: str) -> str:
+    """Identify the sole user replica's durable client before retiring it."""
+    with c.sql_cursor() as cursor:
+        cursor.execute(
+            "SELECT r.id FROM mz_cluster_replicas r "
+            "JOIN mz_clusters c ON c.id = r.cluster_id WHERE c.name = %s",
+            (cluster,),
+        )
+        [(replica_id,)] = cursor.fetchall()
+    assert replica_id.startswith("u"), replica_id
+    incarnations = catalog_client_incarnations(c)
+    matches = [
+        incarnation
+        for incarnation, client in incarnations.items()
+        if client["realization"] == {"Replica": {"User": int(replica_id[1:])}}
+    ]
+    assert len(matches) == 1, (replica_id, incarnations)
+    return matches[0]
+
+
+def wait_for_client_retirement(
+    c: Composition,
+    incarnations: Collection[str],
+    successors: Collection[dict] = (),
+    timeout: float = 60,
+) -> None:
+    # Observe explicit removal before the separate, short advancement measurement.
+    # Retiring the exact execution also removes its grants atomically.
+    deadline = time.monotonic() + timeout
+    while True:
+        snapshot = catalog_protection_snapshot(c)
+        clients = snapshot["client_incarnations"]
+        remaining = {key: clients[key] for key in incarnations if key in clients}
+        grants = [
+            grant
+            for grant in snapshot["client_read_requirements"]
+            if str(grant[0]) in incarnations
+        ]
+        if not remaining:
+            assert not grants, f"retired executions still own grants: {grants}"
+            if all(list(clients.values()).count(owner) == 1 for owner in successors):
+                return
+        assert (
+            time.monotonic() < deadline
+        ), f"executions not retired/replaced: {remaining}, expected {successors}, got {clients}"
+        time.sleep(0.5)
+
+
 def check_read_frontiers_not_stuck(c: Composition, object_names: list[str]):
     name_filter = ",".join(f"'{n}'" for n in object_names)
     query = f"""
@@ -6219,15 +6286,62 @@ def workflow_test_github_8734(c: Composition) -> None:
     Regression test for database-issues#8734.
     """
 
+    def protection_evidence(label: str) -> None:
+        try:
+            response = requests.get(
+                f"http://localhost:{c.port('materialized', 6878)}/api/catalog/dump",
+                timeout=10,
+            )
+            response.raise_for_status()
+            snapshot = response.json()
+            objects = c.sql_query("""
+                SELECT o.name, o.id, g.global_id FROM mz_objects o
+                JOIN mz_internal.mz_object_global_ids g ON g.id = o.id
+                WHERE o.name IN ('t', 'mv') ORDER BY o.name
+            """)
+            physical = {}
+            with c.sql_connection(port=6877, user="mz_system") as conn:
+                for name, item_id, _ in objects:
+                    row = conn.execute(
+                        sql.SQL("INSPECT SHARD {}").format(sql.Literal(item_id))
+                    ).fetchone()
+                    assert row is not None
+                    physical[name] = {
+                        key: row[0][key] for key in ("shard_id", "since", "upper")
+                    }
+            print(
+                json.dumps(
+                    {
+                        "label": label,
+                        "objects": objects,
+                        "physical": physical,
+                        **{
+                            key: snapshot[key]
+                            for key in (
+                                "client_incarnations",
+                                "client_read_requirements",
+                                "maintained_read_requirements",
+                                "collection_compaction_bounds",
+                            )
+                        },
+                    }
+                )
+            )
+        except Exception as error:
+            print(f"Protection diagnostics failed ({label}): {error}")
+
     with c.override(
         Materialized(
             additional_system_parameter_defaults={
                 "enable_refresh_every_mvs": "true",
+                # Progress is measured over three seconds.
+                "catalog_read_protection_publish_interval": "1s",
             },
             support_external_clusterd=True,
         ),
         Testdrive(no_reset=True),
     ):
+        c.down(destroy_volumes=True)
         c.up("materialized", Service("testdrive", idle=True))
 
         # Create a REFRESH MV and wait for it to refresh once, then take down
@@ -6241,19 +6355,33 @@ def workflow_test_github_8734(c: Composition) -> None:
                 WITH (REFRESH EVERY '60m')
                 AS SELECT * FROM t;
             SELECT * FROM mv;
-
-            ALTER CLUSTER test SET (REPLICATION FACTOR 0);
             """)
+        incarnation = cluster_replica_incarnation(c, "test")
+        c.sql("ALTER CLUSTER test SET (REPLICATION FACTOR 0)")
+        wait_for_client_retirement(c, [incarnation])
 
-        check_read_frontiers_not_stuck(c, ["t"])
+        try:
+            check_read_frontiers_not_stuck(c, ["t"])
+        except Exception:
+            protection_evidence("frontier-stuck-before-restart")
+            raise
 
         # Restart envd, then verify that the table's frontier still advances.
+        protection_evidence("before-restart")
+        # All clients in this isolated fixture run in the container being killed.
+        # Restart must replace their executions before measuring progress.
+        retiring_clients = catalog_client_incarnations(c)
         c.kill("materialized")
         c.up("materialized")
 
         c.sql("SELECT * FROM mv")
+        wait_for_client_retirement(c, retiring_clients, retiring_clients.values())
 
-        check_read_frontiers_not_stuck(c, ["t"])
+        try:
+            check_read_frontiers_not_stuck(c, ["t"])
+        except Exception:
+            protection_evidence("frontier-stuck-after-restart")
+            raise
 
 
 def workflow_test_github_7798(c: Composition, parser: WorkflowArgumentParser) -> None:
@@ -6499,80 +6627,94 @@ def workflow_test_read_frontier_advancement(
     regressions in downgrading read holds.
     """
 
-    c.up("materialized")
+    # Keep the publication period within the three-second progress samples.
+    with c.override(
+        Materialized(
+            propagate_crashes=False,
+            external_metadata_store=True,
+            additional_system_parameter_defaults={
+                "unsafe_enable_unsafe_functions": "true",
+                "unsafe_enable_unorchestrated_cluster_replicas": "true",
+                "catalog_read_protection_publish_interval": "1s",
+            },
+            support_external_clusterd=True,
+        )
+    ):
+        c.up("materialized")
 
-    # Create various dataflows on a cluster with multiple replicas, to also
-    # test tracking of per-replica read holds.
-    c.sql(
-        """
-        CREATE CLUSTER test SIZE 'scale=2,workers=2', REPLICATION FACTOR 4;
-        SET cluster = test;
+        # Create various dataflows on a cluster with multiple replicas, to also
+        # test tracking of per-replica read holds.
+        c.sql(
+            """
+            CREATE CLUSTER test SIZE 'scale=2,workers=2', REPLICATION FACTOR 4;
+            SET cluster = test;
 
-        CREATE TABLE t1 (x int);
-        CREATE TABLE t2 (y int);
+            CREATE TABLE t1 (x int);
+            CREATE TABLE t2 (y int);
 
-        CREATE VIEW v1 AS SELECT * FROM t1 JOIN t2 ON (x = y);
-        CREATE DEFAULT INDEX ON v1;
+            CREATE VIEW v1 AS SELECT * FROM t1 JOIN t2 ON (x = y);
+            CREATE DEFAULT INDEX ON v1;
 
-        CREATE VIEW v2 AS SELECT x + 1 AS a, y + 2 AS b FROM v1;
-        CREATE DEFAULT INDEX ON v2;
+            CREATE VIEW v2 AS SELECT x + 1 AS a, y + 2 AS b FROM v1;
+            CREATE DEFAULT INDEX ON v2;
 
-        CREATE MATERIALIZED VIEW mv1 AS SELECT * FROM v2;
-        CREATE DEFAULT INDEX ON mv1;
+            CREATE MATERIALIZED VIEW mv1 AS SELECT * FROM v2;
+            CREATE DEFAULT INDEX ON mv1;
 
-        CREATE MATERIALIZED VIEW mv2 AS SELECT * FROM mv1, t1;
+            CREATE MATERIALIZED VIEW mv2 AS SELECT * FROM mv1, t1;
 
-        -- wait for dataflows to hydrate
-        SELECT 1 FROM v1, v2, mv1, mv2;
-        """,
-    )
+            -- wait for dataflows to hydrate
+            SELECT 1 FROM v1, v2, mv1, mv2;
+            """,
+        )
 
-    # Run a subscribe in a different thread.
-    def subscribe():
-        cursor = c.sql_cursor()
-        cursor.execute("SET cluster = test")
-        cursor.execute("BEGIN")
-        cursor.execute("DECLARE sub CURSOR FOR SUBSCRIBE (SELECT * FROM mv2)")
-        try:
-            # This should hang until the cluster is dropped. The timeout is
-            # only a failsafe.
-            cursor.execute("FETCH ALL sub WITH (timeout = '30s')")
-        except DatabaseError as exc:
-            assert (
-                exc.diag.message_primary
-                == 'query could not complete because relation "materialize.public.mv2" was dropped'
-            )
+        # Run a subscribe in a different thread.
+        def subscribe():
+            cursor = c.sql_cursor()
+            cursor.execute("SET cluster = test")
+            cursor.execute("BEGIN")
+            cursor.execute("DECLARE sub CURSOR FOR SUBSCRIBE (SELECT * FROM mv2)")
+            try:
+                # This should hang until the cluster is dropped. The timeout is
+                # only a failsafe.
+                cursor.execute("FETCH ALL sub WITH (timeout = '30s')")
+            except DatabaseError as exc:
+                assert exc.sqlstate == "42704", exc
+                assert (
+                    exc.diag.message_primary
+                    == "relation 'materialize.public.mv2' was dropped"
+                ), exc
 
-    subscribe_thread = Thread(target=subscribe)
-    subscribe_thread.start()
+        subscribe_thread = Thread(target=subscribe)
+        subscribe_thread.start()
 
-    # Wait for the subscribe to start and frontier introspection to be refreshed.
-    time.sleep(3)
+        # Wait for the subscribe to start and frontier introspection to be refreshed.
+        time.sleep(3)
 
-    # Check that read frontiers advance.
-    def collect_read_frontiers() -> dict[str, int]:
-        output = c.sql_query("""
-            SELECT object_id, read_frontier
-            FROM mz_internal.mz_frontiers
-            WHERE object_id LIKE 'u%'
-            """)
-        frontiers = {}
-        for row in output:
-            name, frontier = row
-            frontiers[name] = int(frontier)
-        return frontiers
+        # Check that read frontiers advance.
+        def collect_read_frontiers() -> dict[str, int]:
+            output = c.sql_query("""
+                SELECT object_id, read_frontier
+                FROM mz_internal.mz_frontiers
+                WHERE object_id LIKE 'u%'
+                """)
+            frontiers = {}
+            for row in output:
+                name, frontier = row
+                frontiers[name] = int(frontier)
+            return frontiers
 
-    frontiers1 = collect_read_frontiers()
-    time.sleep(3)
-    frontiers2 = collect_read_frontiers()
+        frontiers1 = collect_read_frontiers()
+        time.sleep(3)
+        frontiers2 = collect_read_frontiers()
 
-    for id_ in frontiers1:
-        a, b = frontiers1[id_], frontiers2[id_]
-        assert a < b, f"read frontier of {id_} has not advanced: {a} -> {b}"
+        for id_ in frontiers1:
+            a, b = frontiers1[id_], frontiers2[id_]
+            assert a < b, f"read frontier of {id_} has not advanced: {a} -> {b}"
 
-    # Drop the cluster to cancel the subscribe.
-    c.sql("DROP CLUSTER test CASCADE")
-    subscribe_thread.join()
+        # Drop the cluster to cancel the subscribe.
+        c.sql("DROP CLUSTER test CASCADE")
+        subscribe_thread.join()
 
 
 def workflow_test_adhoc_system_indexes(
@@ -7309,32 +7451,81 @@ def workflow_test_system_cluster_audit_events(
     )
 
 
+def initialize_replicas_before_expiration_test(c: Composition) -> None:
+    # SQL readiness does not imply that replicas have frozen their initial config.
+    # Execute on every existing replica before shortening the global offset for
+    # the external test replica. Introspection reads cannot bypass compute via
+    # a constant or Persist fast path.
+    replicas = c.sql_query(
+        """SELECT c.name, r.name
+           FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+           ORDER BY c.id, r.id""",
+        port=6877,
+        user="mz_system",
+    )
+    with c.sql_cursor(port=6877, user="mz_system") as cursor:
+        cursor.execute("SET auto_route_catalog_queries = false")
+        cursor.execute("SET statement_timeout = '30s'")
+        for cluster, replica in replicas:
+            cursor.execute(sql.SQL("SET cluster = {}").format(sql.Identifier(cluster)))
+            cursor.execute(
+                sql.SQL("SET cluster_replica = {}").format(sql.Identifier(replica))
+            )
+            cursor.execute(
+                "SELECT count(*) FROM mz_introspection.mz_dataflow_operators"
+            )
+            cursor.fetchall()
+
+
 def workflow_crash_on_replica_expiration_mv(
     c: Composition, parser: WorkflowArgumentParser
 ) -> None:
     """
     Tests that clusterd crashes when a replica is set to expire
     """
+    offset = 20
+
+    c.up("materialized")
+    initialize_replicas_before_expiration_test(c)
+    c.sql(
+        f"""
+        ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = 'true';
+        ALTER SYSTEM SET compute_replica_expiration_offset = '{offset}s';
+
+        CREATE CLUSTER test REPLICAS (
+            test (
+                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGE ADDRESSES ['clusterd1:2103'],
+                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTE ADDRESSES ['clusterd1:2102'],
+                WORKERS 1
+            )
+        );
+        """,
+        port=6877,
+        user="mz_system",
+    )
+
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+           FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+           WHERE c.name = 'test' AND r.name = 'test'""")
+    catalog_options = native_catalog_options(c)
     with c.override(
-        Clusterd(name="clusterd1", restart="on-failure"),
+        Clusterd(
+            name="clusterd1",
+            workers=1,
+            restart="on-failure",
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
+        ),
     ):
-        offset = 20
+        c.up("clusterd1")
 
-        c.up("materialized", "clusterd1")
         c.sql(
-            f"""
-            ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = 'true';
-            ALTER SYSTEM SET compute_replica_expiration_offset = '{offset}s';
-
-            CREATE CLUSTER test REPLICAS (
-                test (
-                    STORAGECTL ADDRESSES ['clusterd1:2100'],
-                    STORAGE ADDRESSES ['clusterd1:2103'],
-                    COMPUTECTL ADDRESSES ['clusterd1:2101'],
-                    COMPUTE ADDRESSES ['clusterd1:2102'],
-                    WORKERS 1
-                )
-            );
+            """
             SET CLUSTER TO test;
 
             CREATE TABLE t (x int);
@@ -7375,26 +7566,49 @@ def workflow_crash_on_replica_expiration_index(
     """
     Tests that clusterd crashes when a replica is set to expire
     """
+    offset = 20
+
+    c.up("materialized")
+    initialize_replicas_before_expiration_test(c)
+    c.sql(
+        f"""
+        ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = 'true';
+        ALTER SYSTEM SET compute_replica_expiration_offset = '{offset}s';
+
+        CREATE CLUSTER test REPLICAS (
+            test (
+                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGE ADDRESSES ['clusterd1:2103'],
+                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTE ADDRESSES ['clusterd1:2102'],
+                WORKERS 1
+            )
+        );
+        """,
+        port=6877,
+        user="mz_system",
+    )
+
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+           FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+           WHERE c.name = 'test' AND r.name = 'test'""")
+    catalog_options = native_catalog_options(c)
     with c.override(
-        Clusterd(name="clusterd1", restart="on-failure"),
+        Clusterd(
+            name="clusterd1",
+            workers=1,
+            restart="on-failure",
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
+        ),
     ):
-        offset = 20
+        c.up("clusterd1")
 
-        c.up("materialized", "clusterd1")
         c.sql(
-            f"""
-            ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = 'true';
-            ALTER SYSTEM SET compute_replica_expiration_offset = '{offset}s';
-
-            CREATE CLUSTER test REPLICAS (
-                test (
-                    STORAGECTL ADDRESSES ['clusterd1:2100'],
-                    STORAGE ADDRESSES ['clusterd1:2103'],
-                    COMPUTECTL ADDRESSES ['clusterd1:2101'],
-                    COMPUTE ADDRESSES ['clusterd1:2102'],
-                    WORKERS 1
-                )
-            );
+            """
             SET CLUSTER TO test;
 
             CREATE TABLE t (x int);
@@ -7456,12 +7670,9 @@ def workflow_replica_expiration_creates_retraction_diffs_after_panic(
     """
     Test that retraction diffs within the expiration time are generated after the replica expires and panics
     """
-    with c.override(
-        Testdrive(no_reset=True),
-        Clusterd(name="clusterd1", restart="on-failure"),
-    ):
-
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+    with c.override(Testdrive(no_reset=True)):
+        c.up("materialized", Service("testdrive", idle=True))
+        initialize_replicas_before_expiration_test(c)
         c.testdrive(dedent("""
             $ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
             ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = 'true';
@@ -7476,33 +7687,54 @@ def workflow_replica_expiration_creates_retraction_diffs_after_panic(
                     WORKERS 1
                 )
               );
-            > SET CLUSTER TO test;
-
-            > CREATE TABLE events (
-              content TEXT,
-              event_ts TIMESTAMP
-              );
-
-            > CREATE VIEW events_view AS
-              SELECT event_ts, content
-              FROM events
-              WHERE mz_now() <= event_ts + INTERVAL '80s';
-
-            > CREATE DEFAULT INDEX ON events_view;
-
-            > INSERT INTO events SELECT x::text, now() FROM generate_series(1, 1000) AS x;
-
-            # Retraction diffs are not generated
-            > SELECT records FROM mz_introspection.mz_dataflow_arrangement_sizes
-              WHERE name LIKE '%events_view_primary_idx';
-            1000
-            # Sleep until the replica expires
-            $ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration="60s"
-            # Retraction diffs are now within the expiration time and should be generated
-            > SELECT records FROM mz_introspection.mz_dataflow_arrangement_sizes
-              WHERE name LIKE '%events_view_primary_idx';
-            2000
             """))
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'test' AND r.name = 'test'""")
+        catalog_options = native_catalog_options(c)
+        with c.override(
+            Clusterd(
+                name="clusterd1",
+                workers=1,
+                restart="on-failure",
+                options=[
+                    f"--catalog-cluster-id={cluster_id}",
+                    f"--catalog-replica-id={replica_id}",
+                    *catalog_options,
+                ],
+            ),
+        ):
+            c.up("clusterd1")
+
+            c.testdrive(dedent("""
+                > SET CLUSTER TO test;
+
+                > CREATE TABLE events (
+                  content TEXT,
+                  event_ts TIMESTAMP
+                  );
+
+                > CREATE VIEW events_view AS
+                  SELECT event_ts, content
+                  FROM events
+                  WHERE mz_now() <= event_ts + INTERVAL '80s';
+
+                > CREATE DEFAULT INDEX ON events_view;
+
+                > INSERT INTO events SELECT x::text, now() FROM generate_series(1, 1000) AS x;
+
+                # Retraction diffs are not generated
+                > SELECT records FROM mz_introspection.mz_dataflow_arrangement_sizes
+                  WHERE name LIKE '%events_view_primary_idx';
+                1000
+                # Sleep until the replica expires
+                $ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration="60s"
+                # Retraction diffs are now within the expiration time and should be generated
+                > SELECT records FROM mz_introspection.mz_dataflow_arrangement_sizes
+                  WHERE name LIKE '%events_view_primary_idx';
+                2000
+                """))
 
 
 def workflow_test_constant_sink(c: Composition) -> None:
@@ -7697,74 +7929,120 @@ def workflow_test_paused_cluster_readhold_downgrade(c: Composition):
     periodically advancing, instead of blocking compaction of the index inputs.
     """
 
-    c.up("materialized")
+    with c.override(
+        Materialized(
+            propagate_crashes=False,
+            external_metadata_store=True,
+            additional_system_parameter_defaults={
+                "unsafe_enable_unsafe_functions": "true",
+                "unsafe_enable_unorchestrated_cluster_replicas": "true",
+                # Progress is measured over three seconds.
+                "catalog_read_protection_publish_interval": "1s",
+            },
+            support_external_clusterd=True,
+        )
+    ):
+        c.down(destroy_volumes=True)
+        c.up("materialized")
 
-    # The controller reconciles the replica set asynchronously; drive the tick
-    # down so pause/unpause converge quickly.
-    c.sql(
-        "ALTER SYSTEM SET cluster_controller_tick_interval = '5ms'",
-        port=6877,
-        user="mz_system",
-    )
-
-    def wait_for_replica_count(expected: int) -> None:
-        for _ in range(120):
-            count = int(
-                c.sql_query(
-                    "SELECT count(*) FROM mz_cluster_replicas cr "
-                    "JOIN mz_clusters c ON c.id = cr.cluster_id "
-                    "WHERE c.name = 'test'"
-                )[0][0]
-            )
-            if count == expected:
-                return
-            time.sleep(0.5)
-        raise AssertionError(
-            f"cluster 'test' did not converge to {expected} replica(s)"
+        # The controller reconciles the replica set asynchronously; drive the tick
+        # down so pause/unpause converge quickly.
+        c.sql(
+            "ALTER SYSTEM SET cluster_controller_tick_interval = '5ms'",
+            port=6877,
+            user="mz_system",
         )
 
-    # Create a pause-able cluster, with indexes with different kinds of inputs.
-    c.sql("""
-        CREATE CLUSTER test SIZE 'scale=1,workers=1';
-        SET cluster = test;
+        def wait_for_replica_count(expected: int) -> None:
+            for _ in range(120):
+                count = int(
+                    c.sql_query(
+                        "SELECT count(*) FROM mz_cluster_replicas cr "
+                        "JOIN mz_clusters c ON c.id = cr.cluster_id "
+                        "WHERE c.name = 'test'"
+                    )[0][0]
+                )
+                if count == expected:
+                    return
+                time.sleep(0.5)
+            raise AssertionError(
+                f"cluster 'test' did not converge to {expected} replica(s)"
+            )
 
-        -- index on a storage collection
-        CREATE TABLE t (a int);
-        CREATE INDEX idx1 ON t (a);
+        # Create a pause-able cluster, with indexes with different kinds of inputs.
+        c.sql("""
+            CREATE CLUSTER test SIZE 'scale=1,workers=1';
+            SET cluster = test;
 
-        -- index on an index
-        CREATE INDEX idx2 ON t (a + 1);
+            -- index on a storage collection
+            CREATE TABLE t (a int);
+            CREATE INDEX idx1 ON t (a);
 
-        -- index on a REFRESH MV
-        CREATE MATERIALIZED VIEW mv WITH (REFRESH EVERY '1d') AS SELECT a FROM t;
-        CREATE INDEX idx3 ON mv (a);
+            -- index on an index
+            CREATE INDEX idx2 ON t (a + 1);
 
-        SELECT a FROM t;
-        SELECT a + 1 FROM t;
-        SELECT a FROM mv;
+            -- index on a REFRESH MV
+            CREATE MATERIALIZED VIEW mv WITH (REFRESH EVERY '1d') AS SELECT a FROM t;
+            CREATE INDEX idx3 ON mv (a);
+
+            SELECT a FROM t;
+            SELECT a + 1 FROM t;
+            SELECT a FROM mv;
+            """)
+
+        # Sanity check.
+        check_read_frontiers_not_stuck(c, ["idx1", "idx2", "idx3"])
+
+        # Pause the cluster; read frontiers should still advance. The controller drops
+        # the replica asynchronously, so wait for the pause to take effect first.
+        incarnation = cluster_replica_incarnation(c, "test")
+        c.sql("ALTER CLUSTER test SET (REPLICATION FACTOR 0)")
+        wait_for_replica_count(0)
+        wait_for_client_retirement(c, [incarnation])
+
+        # Without replicas there are no observed index frontiers. The committed
+        # bounds govern protection and reconstruction while execution is paused.
+        index_ids = c.sql_query("""
+            SELECT name, global_id FROM mz_indexes
+            JOIN mz_internal.mz_object_global_ids USING (id)
+            WHERE name IN ('idx1', 'idx2', 'idx3')
         """)
+        assert {name for name, _ in index_ids} == {"idx1", "idx2", "idx3"}
 
-    # Sanity check.
-    check_read_frontiers_not_stuck(c, ["idx1", "idx2", "idx3"])
+        def compaction_bounds() -> dict[str, int]:
+            response = requests.get(
+                f"http://localhost:{c.port('materialized', 6878)}/api/catalog/dump",
+                timeout=10,
+            )
+            response.raise_for_status()
+            bounds = response.json()["collection_compaction_bounds"]
+            result = {}
+            for name, global_id in index_ids:
+                frontier = bounds[global_id]["elements"]
+                assert len(frontier) == 1, (name, frontier)
+                result[name] = int(frontier[0])
+            return result
 
-    # Pause the cluster; read frontiers should still advance. The controller drops
-    # the replica asynchronously, so wait for the pause to take effect first.
-    c.sql("ALTER CLUSTER test SET (REPLICATION FACTOR 0)")
-    wait_for_replica_count(0)
-    check_read_frontiers_not_stuck(c, ["idx1", "idx2", "idx3"])
+        before = compaction_bounds()
+        time.sleep(3)
+        after = compaction_bounds()
+        for name in before:
+            assert (
+                before[name] < after[name]
+            ), f"compaction bound of {name} is stuck, {before[name]} >= {after[name]}"
 
-    # Unpause the cluster; indexes should still be queryable. The controller
-    # recreates the replica asynchronously, so wait for it before issuing index
-    # peeks, which require a replica.
-    c.sql("ALTER CLUSTER test SET (REPLICATION FACTOR 1)")
-    wait_for_replica_count(1)
-    c.sql("""
-        SET cluster = test;
+        # Unpause the cluster; indexes should still be queryable. The controller
+        # recreates the replica asynchronously, so wait for it before issuing index
+        # peeks, which require a replica.
+        c.sql("ALTER CLUSTER test SET (REPLICATION FACTOR 1)")
+        wait_for_replica_count(1)
+        c.sql("""
+            SET cluster = test;
 
-        SELECT a FROM t;
-        SELECT a + 1 FROM t;
-        SELECT a FROM mv;
-        """)
+            SELECT a FROM t;
+            SELECT a + 1 FROM t;
+            SELECT a FROM mv;
+            """)
 
 
 def workflow_test_swap_heap_limiting(c: Composition) -> None:
@@ -8511,9 +8789,13 @@ def workflow_github_11322(c: Composition) -> None:
     # Drop the replacement without applying it.
     c.sql("DROP MATERIALIZED VIEW rp")
 
-    # Verify replacement's collection metadata has been removed.
-    collection_metadata = storage_collection_metadata()
-    assert collection_metadata[mv_id] == mv_shard
+    # Durable read protection releases asynchronously after DROP.
+    for _ in range(60):
+        collection_metadata = storage_collection_metadata()
+        assert collection_metadata[mv_id] == mv_shard
+        if rp_id not in collection_metadata:
+            break
+        time.sleep(1)
     assert rp_id not in collection_metadata
 
     c.kill("materialized")
@@ -8549,87 +8831,127 @@ def workflow_test_replacement_mv_drop_after_restart(c: Composition) -> None:
         assert match is not None, collection_state
         return f"s{match.group(1)}"
 
-    c.down(destroy_volumes=True)
-    c.up("materialized")
+    with c.override(
+        Materialized(
+            propagate_crashes=False,
+            external_metadata_store=True,
+            additional_system_parameter_defaults={
+                "unsafe_enable_unsafe_functions": "true",
+                "unsafe_enable_unorchestrated_cluster_replicas": "true",
+            },
+            support_external_clusterd=True,
+        )
+    ):
+        c.down(destroy_volumes=True)
+        c.up("materialized")
 
-    c.sql("""
-        CREATE CLUSTER stalled SIZE 'scale=1,workers=1', REPLICATION FACTOR 1;
-        CREATE TABLE t (a int);
-        CREATE MATERIALIZED VIEW mv IN CLUSTER stalled AS SELECT * FROM t;
-        CREATE MATERIALIZED VIEW plain_mv IN CLUSTER stalled AS SELECT * FROM t;
-        CREATE REPLACEMENT MATERIALIZED VIEW rp1 FOR mv
-            IN CLUSTER stalled AS SELECT * FROM t;
-        """)
+        c.sql("""
+            CREATE CLUSTER stalled SIZE 'scale=1,workers=1', REPLICATION FACTOR 1;
+            CREATE TABLE t (a int);
+            CREATE MATERIALIZED VIEW mv IN CLUSTER stalled AS SELECT * FROM t;
+            CREATE MATERIALIZED VIEW plain_mv IN CLUSTER stalled AS SELECT * FROM t;
+            CREATE REPLACEMENT MATERIALIZED VIEW rp1 FOR mv
+                IN CLUSTER stalled AS SELECT * FROM t;
+            SELECT * FROM mv;
+            """)
 
-    [(mv_id,)] = c.sql_query("SELECT id FROM mz_materialized_views WHERE name = 'mv'")
-    [(plain_mv_id,)] = c.sql_query(
-        "SELECT id FROM mz_materialized_views WHERE name = 'plain_mv'"
-    )
-    [(rp1_id,)] = c.sql_query("SELECT id FROM mz_materialized_views WHERE name = 'rp1'")
+        [(mv_id,)] = c.sql_query(
+            "SELECT id FROM mz_materialized_views WHERE name = 'mv'"
+        )
+        [(plain_mv_id,)] = c.sql_query(
+            "SELECT id FROM mz_materialized_views WHERE name = 'plain_mv'"
+        )
+        [(rp1_id,)] = c.sql_query(
+            "SELECT id FROM mz_materialized_views WHERE name = 'rp1'"
+        )
 
-    c.sql("""
-        ALTER MATERIALIZED VIEW mv APPLY REPLACEMENT rp1;
-        CREATE REPLACEMENT MATERIALIZED VIEW rp2 FOR mv
-            IN CLUSTER stalled AS SELECT * FROM t;
-        ALTER CLUSTER stalled SET (REPLICATION FACTOR 0);
-        """)
-    [(rp2_id,)] = c.sql_query("SELECT id FROM mz_materialized_views WHERE name = 'rp2'")
+        incarnation = cluster_replica_incarnation(c, "stalled")
+        c.sql("""
+            ALTER MATERIALIZED VIEW mv APPLY REPLACEMENT rp1;
+            CREATE REPLACEMENT MATERIALIZED VIEW rp2 FOR mv
+                IN CLUSTER stalled AS SELECT * FROM t;
+            ALTER CLUSTER stalled SET (REPLICATION FACTOR 0);
+            """)
+        wait_for_client_retirement(c, [incarnation])
+        [(rp2_id,)] = c.sql_query(
+            "SELECT id FROM mz_materialized_views WHERE name = 'rp2'"
+        )
 
-    # Without a replica, no dataflow holds a persist read lease after restart.
-    # Such a lease would delay finalization beyond the runtime of this test.
-    c.kill("materialized")
-    c.up("materialized")
+        # Reconstruct storage ownership without restarting compute dataflows.
+        predecessors = catalog_client_incarnations(c)
+        c.kill("materialized")
+        c.up("materialized")
+        wait_for_client_retirement(c, predecessors, predecessors.values())
 
-    collection_states = storage_collection_states()
-    mv_state = collection_states[mv_id]
-    rp1_state = collection_states[rp1_id]
-    rp2_state = collection_states[rp2_id]
-    plain_mv_state = collection_states[plain_mv_id]
-    mv_shard = data_shard(mv_state)
-    plain_mv_shard = data_shard(plain_mv_state)
+        collection_states = storage_collection_states()
+        mv_state = collection_states[mv_id]
+        rp1_state = collection_states[rp1_id]
+        rp2_state = collection_states[rp2_id]
+        plain_mv_state = collection_states[plain_mv_id]
+        mv_shard = data_shard(mv_state)
+        plain_mv_shard = data_shard(plain_mv_state)
 
-    assert data_shard(rp1_state) == mv_shard
-    assert data_shard(rp2_state) == mv_shard
-    assert "primary: None" in mv_state, mv_state
-    assert f"primary: Some({debug_global_id(mv_id)})" in rp1_state, rp1_state
-    assert f"primary: Some({debug_global_id(rp1_id)})" in rp2_state, rp2_state
-    assert "primary: None" in plain_mv_state, plain_mv_state
-    for collection_state in (mv_state, rp1_state, rp2_state, plain_mv_state):
-        assert "read_policy: LagWriteFrontier" in collection_state, collection_state
+        assert data_shard(rp1_state) == mv_shard
+        assert data_shard(rp2_state) == mv_shard
+        assert "primary: None" in mv_state, mv_state
+        assert f"primary: Some({debug_global_id(mv_id)})" in rp1_state, rp1_state
+        assert f"primary: Some({debug_global_id(rp1_id)})" in rp2_state, rp2_state
+        assert "primary: None" in plain_mv_state, plain_mv_state
+        for collection_state in (mv_state, rp1_state, rp2_state, plain_mv_state):
+            assert "read_policy: LagWriteFrontier" in collection_state, collection_state
 
-    # Drop the staged replacement without applying it.
-    c.sql("DROP MATERIALIZED VIEW rp2")
+        # Keep WAL entries observable: later catalog transactions acknowledge
+        # completed finalization and remove its record.
+        c.sql(
+            "ALTER SYSTEM SET enable_storage_shard_finalization = false",
+            port=6877,
+            user="mz_system",
+        )
+        try:
+            # Drop the staged replacement without applying it, then a plain MV
+            # whose shard must be enqueued for finalization after bootstrap.
+            for name, dropped_id in (("rp2", rp2_id), ("plain_mv", plain_mv_id)):
+                c.sql(f"DROP MATERIALIZED VIEW {name}")
+                # Durable read protection releases asynchronously after DROP.
+                for _ in range(60):
+                    metadata = storage_metadata()
+                    collection_metadata = metadata["collection_metadata"]
+                    unfinalized = metadata["unfinalized_shards"]
+                    assert collection_metadata[mv_id] == mv_shard
+                    assert mv_shard not in unfinalized, (
+                        f"dropping {name} marked the target's shard {mv_shard} for"
+                        f" finalization. Unfinalized shards: {unfinalized}"
+                    )
+                    if dropped_id not in collection_metadata and (
+                        name != "plain_mv" or plain_mv_shard in unfinalized
+                    ):
+                        break
+                    time.sleep(1)
+                assert dropped_id not in collection_metadata, collection_metadata
+            assert plain_mv_shard in unfinalized, (
+                f"dropping a plain MV did not mark its shard {plain_mv_shard} for"
+                f" finalization. Unfinalized shards: {unfinalized}"
+            )
+        finally:
+            c.sql(
+                "ALTER SYSTEM RESET enable_storage_shard_finalization",
+                port=6877,
+                user="mz_system",
+            )
 
-    # The finalization record is removed by the next catalog transaction after
-    # finalization completes, so inspect it immediately after the drop.
-    unfinalized = storage_metadata()["unfinalized_shards"]
-    assert mv_shard not in unfinalized, (
-        f"dropping the replacement marked the target's shard {mv_shard} for"
-        f" finalization. Unfinalized shards: {unfinalized}"
-    )
+        c.sql(
+            "CREATE REPLACEMENT MATERIALIZED VIEW rp3 FOR mv"
+            " IN CLUSTER stalled AS SELECT * FROM t"
+        )
 
-    # A plain MV still owns its shard after bootstrap, so dropping it must
-    # enqueue that shard for finalization.
-    c.sql("DROP MATERIALIZED VIEW plain_mv")
-    unfinalized = storage_metadata()["unfinalized_shards"]
-    assert plain_mv_shard in unfinalized, (
-        f"dropping a plain MV did not mark its shard {plain_mv_shard} for"
-        f" finalization. Unfinalized shards: {unfinalized}"
-    )
-
-    c.sql(
-        "CREATE REPLACEMENT MATERIALIZED VIEW rp3 FOR mv"
-        " IN CLUSTER stalled AS SELECT * FROM t"
-    )
-
-    # The target's shard must not have been sealed.
-    upper_empty = c.sql_query("""
-        SELECT write_frontier IS NULL
-        FROM mz_internal.mz_frontiers
-        JOIN mz_materialized_views ON id = object_id
-        WHERE name = 'mv'
-        """)[0][0]
-    assert not upper_empty, "the target MV's shard was sealed, its data is lost"
+        # The target's shard must not have been sealed.
+        upper_empty = c.sql_query("""
+            SELECT write_frontier IS NULL
+            FROM mz_internal.mz_frontiers
+            JOIN mz_materialized_views ON id = object_id
+            WHERE name = 'mv'
+            """)[0][0]
+        assert not upper_empty, "the target MV's shard was sealed, its data is lost"
 
 
 def workflow_test_github_10102(c: Composition) -> None:
@@ -9183,3 +9505,889 @@ def workflow_test_controller_oracle_stall(
         f"by {growth:.2f}x (ceiling {ceiling}x), so the reads did not stay "
         "bounded per reconciliation phase"
     )
+
+
+def workflow_adapter_loss(c: Composition) -> None:
+    """Source-fed execution and history compaction survive loss of SQL ingress.
+
+    Table/webhook-fed work may pause. The stopped adapter's holds retain history
+    until replacement. Queries and those dataflows must catch up after restart.
+    All outage observations use Kafka or read-only Persist CLI, never another
+    adapter. Physical compaction is checked after adapter replacement with
+    replicas alive, before testing replica reconstruction without SQL ingress.
+    """
+    timeout = 420
+    adapter = Materialized(
+        deploy_generation=1,
+        external_metadata_store=True,
+        external_blob_store=True,
+        use_default_volumes=False,
+        support_external_clusterd=True,
+        # The workflow verifies restart with the native catalog context intact.
+        # A harness restart after the overrides unwind would use another blob
+        # store and omit the replicas' reconstruction configuration.
+        sanity_restart=False,
+        additional_system_parameter_defaults={
+            "enable_catalog_read_protection": "true",
+            "unsafe_enable_unorchestrated_cluster_replicas": "true",
+            "enable_index_options": "true",
+            "persist_inline_writes_single_max_bytes": "0",
+            "persist_compaction_heuristic_min_inputs": "2",
+            "enable_metric_sink": "true",
+        },
+    )
+    replicas = ("clusterd1", "clusterd2", "clusterd3")
+    running_replicas = set(replicas)
+    blob_uri = minio_blob_uri()
+    consensus_uri = (
+        f"postgres://root@{c.metadata_store()}:26257?options=--search_path=consensus"
+    )
+    prefix = f"adapter-loss-{uuid4().hex}"
+    source_topic = f"{prefix}-input"
+    outputs = {name: f"{prefix}-{name}" for name in ("source", "table", "webhook")}
+    td = Testdrive(
+        name="adapter-loss-testdrive",
+        materialize_url=f"postgres://materialize@{adapter.name}:6875",
+        materialize_url_internal=f"postgres://mz_system@{adapter.name}:6877",
+        no_reset=True,
+        no_consistency_checks=True,
+        set_persist_urls=False,
+        materialize_params={"cluster": "compute_cluster"},
+    )
+
+    def produce(value: int, count: int = 1) -> None:
+        c.exec(
+            "kafka",
+            "kafka-console-producer",
+            "--bootstrap-server=kafka:9092",
+            f"--topic={source_topic}",
+            "--command-property=acks=all",
+            stdin="".join(f"{item}\n" for item in range(value, value + count)),
+        )
+
+    def consume(name: str, count: int) -> set[int]:
+        # read_committed is essential: uncommitted sink output is not execution
+        # evidence. Start at the beginning so every check includes the warmup row.
+        result = c.exec(
+            "kafka",
+            "kafka-console-consumer",
+            "--bootstrap-server=kafka:9092",
+            f"--topic={outputs[name]}",
+            "--from-beginning",
+            f"--max-messages={count}",
+            "--timeout-ms=10000",
+            "--command-property=isolation.level=read_committed",
+            capture=True,
+            capture_stderr=True,
+            check=False,
+        )
+        if result.returncode and "TimeoutException" not in (result.stderr or ""):
+            raise RuntimeError(f"Kafka verification failed: {result}")
+        try:
+            return {json.loads(line)["v"] for line in result.stdout.splitlines()}
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                f"Kafka returned non-JSON records: stdout={result.stdout!r}, stderr={result.stderr!r}"
+            ) from error
+
+    def inspect(shard: str) -> dict:
+        wall_start_ms = time.time_ns() // 1_000_000
+        result = c.run(
+            "persistcli",
+            "inspect",
+            "state",
+            "--shard-id",
+            shard,
+            "--blob-uri",
+            blob_uri,
+            "--consensus-uri",
+            consensus_uri,
+            capture=True,
+            rm=True,
+        )
+
+        # CLI inspection serializes ProtoRollup, not SQL INSPECT SHARD's State.
+        # Timestamp codecs store u64 bits in signed protobuf int64 elements.
+        def frontier(proto: dict) -> list[int]:
+            elements = proto["elements"]
+            assert len(elements) <= 1, elements
+            return [element % (2**64) for element in elements]
+
+        rollup = json.loads(result.stdout)
+        trace = rollup["trace"]
+        physical = [
+            *trace["legacy_batches"],
+            *(entry["batch"] for entry in trace["hollow_batches"]),
+        ]
+        # Spine descriptions include empty intervals omitted from hollow batches.
+        # An empty upper means the shard is closed, not timestamp zero.
+        logical = (
+            [entry["batch"] for entry in trace["spine_batches"]]
+            if trace["spine_batches"]
+            else trace["legacy_batches"]
+        )
+        uppers = [frontier(batch["desc"]["upper"]) for batch in logical]
+        upper = (
+            []
+            if any(not upper for upper in uppers)
+            else [max((u[0] for u in uppers), default=0)]
+        )
+        return {
+            "wall_start_ms": wall_start_ms,
+            "wall_end_ms": time.time_ns() // 1_000_000,
+            "leased_readers": rollup["leased_readers"],
+            "critical_readers": rollup["critical_readers"],
+            "since": frontier(trace["since"]),
+            "upper": upper,
+            "batches": [
+                {
+                    "len": batch["len"],
+                    **{
+                        name: frontier(batch["desc"][name])
+                        for name in ("lower", "upper", "since")
+                    },
+                }
+                for batch in physical
+            ],
+        }
+
+    def compacted_past(state: dict, timestamp: int) -> bool:
+        # Require persisted history compaction, not just new batches or permission.
+        return (
+            bool(state["since"])
+            and state["since"][0] > timestamp
+            and any(
+                batch["len"] > 0
+                and batch["lower"][0] <= timestamp
+                and batch["since"]
+                and batch["since"][0] > timestamp
+                for batch in state["batches"]
+            )
+        )
+
+    def absent() -> None:
+        assert not c.is_running(adapter.name), "adapter restarted during absence"
+        for replica in running_replicas:
+            assert c.is_running(replica), f"replica stopped: {replica}"
+
+    def curated_frontiers(replica: str) -> dict[str, float]:
+        response = requests.get(
+            f"http://localhost:{c.port(replica, 6878)}/metrics", timeout=5
+        )
+        response.raise_for_status()
+        return {
+            name: float(value)
+            for name, value in re.findall(
+                r'^mz_compute_metric_sink_frontier_ms\{sink="([^"]+)"\} ([^\s]+)$',
+                response.text,
+                re.MULTILINE,
+            )
+        }
+
+    def observers_advanced(replica: str, before: dict[str, float]) -> bool:
+        current = curated_frontiers(replica)
+        return bool(before) and all(
+            0 < frontier < current.get(name, 0) < float(2**64 - 1)
+            for name, frontier in before.items()
+        )
+
+    def successive_observer_progress(replicas: Collection[str]) -> None:
+        before = {replica: curated_frontiers(replica) for replica in replicas}
+        deadline = time.monotonic() + timeout
+        for _ in range(2):
+            while True:
+                absent()
+                current = {replica: curated_frontiers(replica) for replica in replicas}
+                if all(
+                    metric_names <= before[replica].keys()
+                    and all(
+                        0
+                        < before[replica][name]
+                        < current[replica].get(name, 0)
+                        < float(2**64 - 1)
+                        for name in metric_names
+                    )
+                    for replica in replicas
+                ):
+                    print(f"Curated outage progress: before={before}, after={current}")
+                    before = current
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(
+                        f"Curated frontiers did not keep advancing: {before=}, {current=}"
+                    )
+                time.sleep(0.25)
+
+    with (
+        c.override(adapter, td, Minio(setup_materialize=True)),
+        ExitStack() as replica_overrides,
+    ):
+        c.up("kafka", adapter.name)
+        # Reuse the environment's actual reconstruction context from a managed
+        # replica. This keeps unmanaged replicas on the same size map, defaults,
+        # and deployment metadata without duplicating Rust configuration defaults.
+        catalog_options = native_catalog_options(c, adapter.name)
+        c.sql(
+            """
+            CREATE CLUSTER cluster1 REPLICAS (replica1 (
+                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGE ADDRESSES ['clusterd1:2103'],
+                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTE ADDRESSES ['clusterd1:2102'],
+                WORKERS 2
+            ));
+        """,
+            service=adapter.name,
+        )
+        c.sql(
+            """
+            CREATE CLUSTER compute_cluster REPLICAS (
+                replica1 (
+                    STORAGECTL ADDRESSES ['clusterd2:2100'],
+                    STORAGE ADDRESSES ['clusterd2:2103'],
+                    COMPUTECTL ADDRESSES ['clusterd2:2101'],
+                    COMPUTE ADDRESSES ['clusterd2:2102'], WORKERS 2
+                ),
+                replica2 (
+                    STORAGECTL ADDRESSES ['clusterd3:2100'],
+                    STORAGE ADDRESSES ['clusterd3:2103'],
+                    COMPUTECTL ADDRESSES ['clusterd3:2101'],
+                    COMPUTE ADDRESSES ['clusterd3:2102'], WORKERS 2
+                )
+            );
+            """,
+            service=adapter.name,
+        )
+        placements = {
+            ("cluster1", "replica1"): "clusterd1",
+            ("compute_cluster", "replica1"): "clusterd2",
+            ("compute_cluster", "replica2"): "clusterd3",
+        }
+        identities = c.sql_query(
+            """SELECT c.name, r.name, c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name IN ('cluster1', 'compute_cluster')""",
+            service=adapter.name,
+        )
+        assert {(c, r) for c, r, _, _ in identities} == set(placements), identities
+        replica_overrides.enter_context(
+            c.override(
+                *[
+                    Clusterd(
+                        name=placements[cluster_name, replica_name],
+                        workers=2,
+                        options=[
+                            f"--catalog-cluster-id={cluster_id}",
+                            f"--catalog-replica-id={replica_id}",
+                            *catalog_options,
+                        ],
+                    )
+                    for cluster_name, replica_name, cluster_id, replica_id in identities
+                ]
+            )
+        )
+        c.up(*replicas)
+        c.exec(
+            "kafka",
+            "kafka-topics",
+            "--bootstrap-server=kafka:9092",
+            "--create",
+            f"--topic={source_topic}",
+            "--partitions=1",
+            "--replication-factor=1",
+        )
+        produce(0)
+        deadline = time.monotonic() + timeout
+        while True:
+            with c.sql_connection(
+                service=adapter.name, port=6877, user="mz_system"
+            ) as conn:
+                row = conn.execute("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM mz_internal.mz_catalog_raw
+                        WHERE data->>'kind' = 'ClientIncarnation'
+                          AND data->'value'->'realization'->>'Replica' IS NOT NULL
+                    )
+                """).fetchone()
+                assert row is not None
+                if row[0]:
+                    break
+            if time.monotonic() >= deadline:
+                raise AssertionError("No native replica participant")
+            time.sleep(0.25)
+        # Controls ingest the same Kafka records into a separate shard. Their
+        # permitted stalls must not hold back the source-only compaction check.
+        # The zero-replica retention input has no compute readers. Readers on
+        # the shared recovery input can leave valid Persist leases after SIGKILL.
+        c.testdrive(
+            dedent(f"""
+            > CREATE CONNECTION al_kafka TO KAFKA
+              (BROKER 'kafka:9092', SECURITY PROTOCOL PLAINTEXT)
+            > CREATE SOURCE al_source IN CLUSTER cluster1
+              FROM KAFKA CONNECTION al_kafka (TOPIC '{source_topic}')
+            > CREATE TABLE al_input FROM SOURCE al_source
+              (REFERENCE "{source_topic}") FORMAT TEXT ENVELOPE NONE
+              WITH (RETAIN HISTORY = FOR '1s')
+            > CREATE SOURCE al_history_source IN CLUSTER cluster1
+              FROM KAFKA CONNECTION al_kafka (TOPIC '{source_topic}')
+            > CREATE TABLE al_history_input FROM SOURCE al_history_source
+              (REFERENCE "{source_topic}") FORMAT TEXT ENVELOPE NONE
+              WITH (RETAIN HISTORY = FOR '1s')
+            > CREATE CLUSTER al_history REPLICAS ()
+            > CREATE INDEX al_history_idx IN CLUSTER al_history ON al_history_input (text)
+              WITH (RETAIN HISTORY = FOR '30s')
+            > CREATE SOURCE al_control_source IN CLUSTER cluster1
+              FROM KAFKA CONNECTION al_kafka (TOPIC '{source_topic}')
+            > CREATE TABLE al_control_input FROM SOURCE al_control_source
+              (REFERENCE "{source_topic}") FORMAT TEXT ENVELOPE NONE
+            > CREATE TABLE al_table (factor bigint)
+            > INSERT INTO al_table VALUES (1)
+            > CREATE SOURCE al_webhook IN CLUSTER cluster1
+              FROM WEBHOOK BODY FORMAT TEXT
+            > CREATE MATERIALIZED VIEW al_source_mv IN CLUSTER compute_cluster
+              WITH (RETAIN HISTORY = FOR '1s') AS
+              SELECT text::bigint * 10 AS v FROM al_input
+            > CREATE MATERIALIZED VIEW al_table_mv IN CLUSTER compute_cluster AS
+              SELECT text::bigint * 10 * factor AS v
+              FROM al_control_input CROSS JOIN al_table
+            > CREATE MATERIALIZED VIEW al_webhook_mv IN CLUSTER compute_cluster AS
+              SELECT text::bigint * 10 * body::bigint AS v
+              FROM al_control_input CROSS JOIN al_webhook
+            """),
+            service=td.name,
+        )
+        webhook_url = (
+            f"http://localhost:{c.port(adapter.name, 6876)}"
+            "/api/webhook/materialize/public/al_webhook"
+        )
+        requests.post(webhook_url, data="1", timeout=10).raise_for_status()
+        for name, topic in outputs.items():
+            c.testdrive(
+                dedent(f"""
+                > CREATE SINK al_{name}_sink IN CLUSTER cluster1
+                  FROM al_{name}_mv INTO KAFKA CONNECTION al_kafka (TOPIC '{topic}')
+                  KEY (v) NOT ENFORCED FORMAT JSON ENVELOPE UPSERT
+                > SELECT * FROM al_{name}_mv
+                0
+                """),
+                service=td.name,
+            )
+            assert consume(name, 1) == {0}, f"{name} sink failed warmup"
+
+        # Resolve shard identities while SQL is available. Never run testdrive
+        # during absence: its initialization can connect even for Kafka commands.
+        shards = dict(
+            c.sql_query(
+                """SELECT r.name, s.shard_id FROM mz_internal.mz_storage_shards s
+                   JOIN mz_internal.mz_object_global_ids g ON g.global_id = s.object_id
+                   JOIN mz_catalog.mz_relations r ON r.id = g.id
+                   WHERE r.name IN ('al_input', 'al_source_mv', 'al_history_input')""",
+                service=adapter.name,
+            )
+        )
+        history_shard = shards.pop("al_history_input")
+        assert set(shards) == {"al_input", "al_source_mv"}, shards
+        metric_names = {"mz_metric_arrangement_sizes", "mz_metric_dataflow_errors"}
+        deadline = time.monotonic() + timeout
+        while True:
+            metric_baselines = {
+                replica: curated_frontiers(replica) for replica in replicas
+            }
+            if all(
+                metric_names <= frontiers.keys()
+                and all(0 < frontiers[name] < float(2**64 - 1) for name in metric_names)
+                for frontiers in metric_baselines.values()
+            ):
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"Curated observers did not initialize: {metric_baselines}"
+                )
+            time.sleep(0.25)
+
+        # Keep the warmup reads open across SIGKILL. The transaction's time domain
+        # covers both input and MV, so silence must retain both histories.
+        hold_conn = c.sql_connection(
+            service=adapter.name, startup_params={"statement_timeout": f"{timeout}s"}
+        )
+        hold_conn.execute("SET cluster = compute_cluster")
+        hold_conn.execute("BEGIN")
+        assert hold_conn.execute("SELECT * FROM al_source_mv").fetchall() == [(0,)]
+        assert hold_conn.execute("SELECT * FROM al_input").fetchall() == [("0",)]
+        held_row = hold_conn.execute("SELECT mz_now()::text").fetchone()
+        assert held_row is not None
+        held_ts = int(held_row[0])
+        outage_ids = dict(
+            c.sql_query(
+                """SELECT o.name, g.global_id FROM mz_objects o
+                   JOIN mz_internal.mz_object_global_ids g ON g.id = o.id
+                   WHERE o.name IN ('al_input', 'al_source_mv')""",
+                service=adapter.name,
+            )
+        )
+        outage_json_ids = {
+            name: {"User": int(gid[1:])} for name, gid in outage_ids.items()
+        }
+        snapshot = catalog_protection_snapshot(c)
+        predecessors = snapshot["client_incarnations"]
+        adapter_ids = {
+            key
+            for key, owner in predecessors.items()
+            if "Adapter" in owner["realization"]
+        }
+        assert len(adapter_ids) == 1, predecessors
+        adapter_grants = [
+            (gid, frontier)
+            for owner, gid, frontier in snapshot["client_read_requirements"]
+            if str(owner) in adapter_ids
+        ]
+        for name in shards:
+            assert any(
+                gid == outage_json_ids[name] and frontier <= held_ts
+                for gid, frontier in adapter_grants
+            ), (name, adapter_grants)
+            bound = snapshot["collection_compaction_bounds"][outage_ids[name]][
+                "elements"
+            ]
+            assert bound and bound[0] <= held_ts, (name, bound, held_ts)
+        c.kill(adapter.name)
+        try:
+            absent()
+            history_before = inspect(history_shard)
+            assert history_before["upper"], history_before
+            history_threshold = history_before["upper"][0] - 1
+            before = {name: inspect(shard) for name, shard in shards.items()}
+            assert all(state["upper"] for state in before.values()), before
+            # Post-replacement compaction must pass the retained transaction too,
+            # not merely an older cutoff that silence still permits compacting.
+            thresholds = {
+                name: max(state["upper"][0] - 1, held_ts)
+                for name, state in before.items()
+            }
+            expected = {0}
+            deadline = time.monotonic() + timeout
+            n = 0
+            while True:
+                absent()
+                n += 1
+                produce(n)
+                expected.add(n * 10)
+                actual = consume("source", len(expected))
+                after = {name: inspect(shard) for name, shard in shards.items()}
+                absent()
+                for name, state in after.items():
+                    assert state["since"] and state["since"][0] <= held_ts, (
+                        name,
+                        held_ts,
+                        state,
+                    )
+                if actual == expected and all(
+                    observers_advanced(replica, metric_baselines[replica])
+                    for replica in running_replicas
+                ):
+                    print(f"Adapter absent: Kafka MV/sink rows={sorted(actual)}")
+                    print(
+                        f"Silent adapter retains input and MV history at {held_ts}: {after}"
+                    )
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(
+                        f"Outage acceptance incomplete: Kafka_complete={actual == expected}, "
+                        f"expected={expected}, Kafka={actual}, "
+                        f"compactions before={before}, after={after}"
+                    )
+
+            successive_observer_progress(running_replicas)
+            for shard in shards.values():
+                held_state = inspect(shard)
+                assert (
+                    held_state["since"] and held_state["since"][0] <= held_ts
+                ), held_state
+
+            # Explicit adapter replacement retires the transaction's holds.
+            # Keep replicas alive until physical compaction is observed: SIGKILL
+            # leaves valid Persist reader leases that can still pin old history.
+            c.up(adapter.name)
+            wait_for_client_retirement(
+                c,
+                adapter_ids,
+                [predecessors[key] for key in adapter_ids],
+                timeout=timeout,
+            )
+            # Only replacement releases the stopped adapter's transient holds. Keep
+            # the outage cutoffs and physical-compaction deadline for both shards.
+            deadline = time.monotonic() + timeout
+            compaction_wave_size = None
+            compaction_waves_remaining = 4
+            input_count = 1
+            while True:
+                first = n + 1
+                produce(first, input_count)
+                n += input_count
+                expected.update(value * 10 for value in range(first, n + 1))
+                actual = consume("source", len(expected))
+                after = {name: inspect(shard) for name, shard in shards.items()}
+                physical_progress = {
+                    name: compacted_past(after[name], thresholds[name])
+                    for name in shards
+                }
+                if actual == expected and all(physical_progress.values()):
+                    break
+                assert time.monotonic() < deadline, (
+                    f"History did not compact after adapter replacement: {physical_progress}, "
+                    f"{held_ts=}, {after}, {expected=}, Kafka={actual}"
+                )
+                input_count = 1
+                if (
+                    actual == expected
+                    and not all(physical_progress.values())
+                    and compaction_waves_remaining
+                    and all(
+                        state["since"] and state["since"][0] > thresholds[name]
+                        for name, state in after.items()
+                    )
+                ):
+                    # Permission alone does not rewrite batches. Supply bounded
+                    # ordinary input, completing each wave through Kafka first.
+                    if compaction_wave_size is None:
+                        compaction_wave_size = max(
+                            1,
+                            max(
+                                sum(batch["len"] for batch in state["batches"])
+                                for state in after.values()
+                            ),
+                        )
+                    input_count = compaction_wave_size
+                    compaction_waves_remaining -= 1
+
+            # Capture the executions this outage replaces, including the second
+            # adapter execution and the replicas about to be killed.
+            predecessors = catalog_client_incarnations(c)
+            metric_baselines = {
+                replica: curated_frontiers(replica) for replica in replicas
+            }
+            c.kill(adapter.name)
+            absent()
+            # Reconstruct with no SQL ingress after the first hold was retired.
+            # Stop the surviving compute sibling before producing a fresh value:
+            # its shared Persist upper cannot stand in for restarted-replica work.
+            c.kill("clusterd3")
+            running_replicas.remove("clusterd3")
+            absent()
+            c.up("clusterd3")
+            running_replicas.add("clusterd3")
+            c.kill("clusterd2")
+            running_replicas.remove("clusterd2")
+            n += 1
+            produce(n)
+            expected.add(n * 10)
+            deadline = time.monotonic() + timeout
+            while True:
+                absent()
+                assert not c.is_running("clusterd2"), "compute sibling restarted"
+                actual = consume("source", len(expected))
+                absent()
+                assert not c.is_running("clusterd2"), "compute sibling restarted"
+                if actual == expected and observers_advanced(
+                    "clusterd3", metric_baselines["clusterd3"]
+                ):
+                    print(
+                        f"Restarted replica alone, adapter absent: "
+                        f"fresh Kafka MV/sink value={n * 10}"
+                    )
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(
+                        f"Restarted replica did not reconstruct and progress: "
+                        f"expected={expected}, Kafka={actual}"
+                    )
+
+            successive_observer_progress({"clusterd3"})
+            # This replica is the only source and sink executor in cluster1.
+            # Its replacement must reconstruct both sides without SQL ingress.
+            c.kill("clusterd1")
+            running_replicas.remove("clusterd1")
+            absent()
+            c.up("clusterd1")
+            running_replicas.add("clusterd1")
+            n += 1
+            produce(n)
+            expected.add(n * 10)
+            deadline = time.monotonic() + timeout
+            while True:
+                absent()
+                actual = consume("source", len(expected))
+                if actual == expected and observers_advanced(
+                    "clusterd1", metric_baselines["clusterd1"]
+                ):
+                    print(f"Restarted source and Kafka sink, adapter absent: {n * 10}")
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(
+                        f"Storage replica did not reconstruct: expected={expected}, Kafka={actual}"
+                    )
+
+            successive_observer_progress({"clusterd1"})
+            for name in ("table", "webhook"):
+                actual = consume(name, len(expected))
+                assert {0} <= actual <= expected, (name, actual)
+                print(
+                    f"Adapter absent: {name}-fed rows={sorted(actual)}, "
+                    f"pending (allowed)={sorted(expected - actual)}"
+                )
+            # No SQL write attempt against a stopped adapter. Webhook ingress is
+            # an HTTP negative control, with the same URL verified in warmup.
+            try:
+                response = requests.post(webhook_url, data="2", timeout=5)
+            except (requests.ConnectionError, requests.Timeout):
+                pass
+            else:
+                assert not response.ok, "stopped adapter accepted webhook input"
+            absent()
+        finally:
+            # Restore ingress even on failure, without turning failed outage
+            # observations into passing post-restart observations.
+            c.up(*replicas)
+            c.up(adapter.name)
+            hold_conn.close()
+
+        wait_for_client_retirement(
+            c, predecessors, predecessors.values(), timeout=timeout
+        )
+        # No executor has ever existed for this index. Observe its retention
+        # window across advancing permissions, without an arrangement or reader
+        # protecting the historical points being tested.
+        # Post-restart SQL must not reuse sockets cached before the adapter died.
+        assert (
+            c.sql_query(
+                """SELECT count(*) FROM mz_cluster_replicas r
+               JOIN mz_clusters c ON c.id = r.cluster_id
+               WHERE c.name = 'al_history'""",
+                service=adapter.name,
+                reuse_connection=False,
+            )
+            == [(0,)]
+        )
+        history_ids = dict(
+            c.sql_query(
+                """SELECT o.name, g.global_id FROM mz_objects o
+                   JOIN mz_internal.mz_object_global_ids g ON g.id = o.id
+                   WHERE o.name IN ('al_history_input', 'al_history_idx')""",
+                service=adapter.name,
+                reuse_connection=False,
+            )
+        )
+        assert set(history_ids) == {"al_history_input", "al_history_idx"}, history_ids
+        input_id = history_ids["al_history_input"]
+        index_id = history_ids["al_history_idx"]
+        assert input_id.startswith("u"), input_id
+        input_json_id = {"User": int(input_id[1:])}
+        # This phase distinguishes the 30s index policy from outstanding grants.
+        # Publish advances well within that window. Outage/recovery phases use
+        # the default cadence.
+        c.sql(
+            "ALTER SYSTEM SET catalog_read_protection_publish_interval = '1s'",
+            service=adapter.name,
+            port=6877,
+            user="mz_system",
+        )
+        deadline = time.monotonic() + timeout
+        previous_unmasked = None
+        unmasked_advances = 0
+        while True:
+            # Observe Persist first, so this timestamp is strictly historical at
+            # the catalog snapshot. Leave room on both sides of the 30s window.
+            state = inspect(history_shard)
+            response = requests.get(
+                f"http://localhost:{c.port(adapter.name, 6878)}/api/catalog/dump",
+                timeout=10,
+            )
+            response.raise_for_status()
+            snapshot = response.json()
+            bounds = snapshot["collection_compaction_bounds"]
+            clients = [
+                (incarnation, frontier)
+                for incarnation, gid, frontier in snapshot["client_read_requirements"]
+                if gid == input_json_id
+            ]
+            maintained = {
+                output: frontier
+                for output, (inputs, frontier) in snapshot[
+                    "maintained_read_requirements"
+                ].items()
+                if input_json_id in inputs and frontier is not None
+            }
+            assert len(state["upper"]) == len(state["since"]) == 1, state
+            historical_ts = state["upper"][0] - 15_000
+            input_since = bounds[input_id]["elements"]
+            # A fresh index can lack its own published since. Its logical-input
+            # retention still constrains the input's committed permission.
+            index_since = bounds.get(index_id, {}).get("elements")
+            # Include all outstanding grants, including silent executions.
+            # Startup replica holds may need ordinary progress before this can
+            # pass. The input's own 1s policy cannot account for this history.
+            if (
+                len(input_since) == 1
+                and history_threshold < state["since"][0] <= historical_ts
+                and input_since[0] <= historical_ts
+                and (
+                    index_since is None
+                    or (len(index_since) == 1 and index_since[0] <= historical_ts)
+                )
+                and all(historical_ts < frontier for _, frontier in clients)
+                and all(historical_ts < frontier for frontier in maintained.values())
+            ):
+                current = (state["upper"][0], input_since[0], state["since"][0])
+                if previous_unmasked is None:
+                    previous_unmasked = current
+                elif all(
+                    new > old
+                    for new, old in zip(current, previous_unmasked, strict=True)
+                ):
+                    unmasked_advances += 1
+                    previous_unmasked = current
+                    print(
+                        f"Zero-replica history: {historical_ts=}, {unmasked_advances=}, "
+                        f"upper={state['upper']}, since={state['since']}, "
+                        f"{input_since=}, {index_since=}, {clients=}, {maintained=}"
+                    )
+                    if unmasked_advances == 2:
+                        break
+            else:
+                previous_unmasked = None
+                unmasked_advances = 0
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"No unmasked index-policy history: {historical_ts=}, "
+                    f"upper={state['upper']}, since={state['since']}, "
+                    f"{input_since=}, {index_since=}, {clients=}, {maintained=}"
+                )
+            # Fresh records also let ordinary Persist listeners release prior
+            # batches. Permission alone is not evidence of physical compaction.
+            n += 1
+            produce(n)
+            expected.add(n * 10)
+            time.sleep(0.25)
+
+        c.sql(
+            "ALTER SYSTEM RESET catalog_read_protection_publish_interval",
+            service=adapter.name,
+            port=6877,
+            user="mz_system",
+        )
+        # The two unmasked advances prove the 30s policy without a reader or
+        # executor. Only now extend this index's window to cover the reference
+        # read, hydration, and indexed read, each with its existing 420s budget.
+        c.sql(
+            "ALTER INDEX al_history_idx SET (RETAIN HISTORY = FOR '30m')",
+            service=adapter.name,
+            reuse_connection=False,
+        )
+
+        def peek_strategy_counts() -> dict[str, float]:
+            response = requests.get(
+                f"http://localhost:{c.port(adapter.name, 6878)}/metrics", timeout=10
+            )
+            response.raise_for_status()
+            counts = {"fast-path": 0.0, "persist-fast-path": 0.0}
+            for line in response.text.splitlines():
+                if not line.startswith("mz_time_to_first_row_seconds_count{"):
+                    continue
+                if not re.search(r'(?:\{|,)application_name="psql"(?:,|\})', line):
+                    continue
+                strategy = re.search(r'(?:\{|,)strategy="([^"]+)"', line)
+                assert strategy is not None, line
+                if strategy[1] in counts:
+                    counts[strategy[1]] += float(line.rsplit(" ", 1)[1])
+            return counts
+
+        # Only now introduce a reader. Keep its logical-input hold through
+        # hydration and the indexed read.
+        historical_query = sql.SQL(
+            "SELECT text FROM al_history_input ORDER BY text AS OF {}"
+        ).format(sql.Literal(historical_ts))
+        with c.sql_connection(service=adapter.name) as reference_conn:
+            with reference_conn.cursor() as reference:
+                reference.execute(
+                    sql.SQL("SET statement_timeout = {}").format(
+                        sql.Literal(f"{timeout}s")
+                    )
+                )
+                reference.execute("SET cluster = compute_cluster")
+                reference.execute("BEGIN")
+                reference.execute(historical_query)
+                historical_rows = reference.fetchall()
+                assert historical_rows, "historical reference must include warmup data"
+                # Make current contents observably different from the reference.
+                # The final source/MV/sink checks require this fresh value too.
+                n += 1
+                assert (str(n),) not in historical_rows, historical_rows
+                produce(n)
+                expected.add(n * 10)
+                c.sql(
+                    "CREATE CLUSTER REPLICA al_history.first SIZE 'scale=1,workers=1'",
+                    service=adapter.name,
+                    reuse_connection=False,
+                )
+                with c.sql_connection(service=adapter.name) as index_conn:
+                    with index_conn.cursor() as indexed:
+                        indexed.execute(
+                            sql.SQL("SET statement_timeout = {}").format(
+                                sql.Literal(f"{timeout}s")
+                            )
+                        )
+                        indexed.execute("SET cluster = al_history")
+                        deadline = time.monotonic() + timeout
+                        while True:
+                            indexed.execute(
+                                sql.SQL("EXPLAIN OPTIMIZED PLAN FOR {}").format(
+                                    historical_query
+                                )
+                            )
+                            plan = "\n".join(str(row[0]) for row in indexed.fetchall())
+                            hydrated = c.sql_query(
+                                """SELECT bool_and(h.hydrated)
+                                   FROM mz_internal.mz_compute_hydration_statuses h
+                                   JOIN mz_indexes i ON i.id = h.object_id
+                                   WHERE i.name = 'al_history_idx'""",
+                                service=adapter.name,
+                                reuse_connection=False,
+                            )
+                            if hydrated == [(True,)] and re.search(
+                                r"(?:ReadIndex|Indexed)[^\n]*al_history_idx", plan
+                            ):
+                                break
+                            if time.monotonic() >= deadline:
+                                raise AssertionError(
+                                    f"Historical read must use the reconstructed index: {plan}, {hydrated=}"
+                                )
+                            time.sleep(0.25)
+                        # Only this SELECT uses the psql metric label in this
+                        # fixture. The pgwire metric records the actual execution
+                        # strategy, so EXPLAIN alone or Persist fallback cannot pass.
+                        indexed.execute("SET application_name = 'psql'")
+                        before = peek_strategy_counts()
+                        indexed.execute(historical_query)
+                        assert indexed.fetchall() == historical_rows
+                        after = peek_strategy_counts()
+                        assert after["fast-path"] == before["fast-path"] + 1, (
+                            before,
+                            after,
+                        )
+                        assert (
+                            after["persist-fast-path"] == before["persist-fast-path"]
+                        ), (
+                            before,
+                            after,
+                        )
+                reference.execute("COMMIT")
+
+        for name in outputs:
+            c.testdrive(
+                dedent(f"""
+                > SELECT count(*), max(v) FROM al_{name}_mv
+                {len(expected)} {n * 10}
+                """),
+                service=td.name,
+            )
+            assert consume(name, len(expected)) == expected, name

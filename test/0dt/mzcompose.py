@@ -26,7 +26,11 @@ from psycopg.sql import SQL, Identifier
 
 from materialize import buildkite
 from materialize.mzcompose import get_default_system_parameters, sanitizer_enabled
-from materialize.mzcompose.composition import Composition, Service
+from materialize.mzcompose.composition import (
+    Composition,
+    Service,
+    WorkflowArgumentParser,
+)
 from materialize.mzcompose.services.kafka import Kafka
 from materialize.mzcompose.services.materialized import (
     LEADER_STATUS_HEALTHCHECK,
@@ -1053,6 +1057,413 @@ def workflow_basic(c: Composition) -> None:
             <TIMESTAMP> 1 7
             > COMMIT
             """))
+
+
+def workflow_index_read_protection(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """Follow shared index permissions in every candidate replica while both adapters write."""
+    parser.add_argument(
+        "--index-count",
+        type=int,
+        default=1,
+        help="Stable live cohort including keep (default: 1), plus one live drop index",
+    )
+    parser.add_argument("--publication-interval-ms", type=int, default=1000)
+    args = parser.parse_args()
+    if args.index_count < 1 or args.publication_interval_ms < 1:
+        parser.error("index count and publication interval must be positive")
+    c.down(destroy_volumes=True)
+    c.up("mz_old", Service("testdrive", idle=True))
+    setup(c)
+
+    def query(
+        sql: str, service: str = "mz_old", replica: str | None = None
+    ) -> list[tuple]:
+        with c.sql_connection(
+            service=service,
+            port=6877,
+            user="mz_system",
+            startup_params={
+                "statement_timeout": "5s",
+                "cluster": "cluster",
+                **({"cluster_replica": replica} if replica is not None else {}),
+            },
+        ) as conn:
+            cursor = conn.execute(sql.encode())
+            return cursor.fetchall() if cursor.description is not None else []
+
+    query("ALTER SYSTEM SET enable_logical_compaction_window = true")
+    query("ALTER SYSTEM SET enable_index_options = true")
+    query(f"ALTER SYSTEM SET max_objects_per_schema = {args.index_count + 100}")
+    query("ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = true")
+    unpublished_start = time.monotonic()
+    c.testdrive(dedent("""
+        > CREATE CLUSTER permission_suspended SIZE 'scale=1,workers=1', REPLICATION FACTOR 0;
+        > CREATE TABLE permission_suspended_input (a int);
+        > INSERT INTO permission_suspended_input VALUES (1);
+        > CREATE TABLE permission_input (a int);
+        > INSERT INTO permission_input VALUES (1);
+        > CREATE VIEW permission_keep AS SELECT a + 1 AS a FROM permission_input;
+        > CREATE VIEW permission_drop AS SELECT a + 2 AS a FROM permission_input;
+        > CREATE INDEX permission_keep_idx ON permission_keep (a)
+          WITH (RETAIN HISTORY = FOR '1s');
+        > CREATE INDEX permission_drop_idx ON permission_drop (a)
+          WITH (RETAIN HISTORY = FOR '1s');
+        > CREATE INDEX permission_suspended_idx IN CLUSTER permission_suspended
+          ON permission_suspended_input (a) WITH (RETAIN HISTORY = FOR '1s');
+        > CREATE INDEX permission_bootstrap_drop_idx IN CLUSTER permission_suspended
+          ON permission_suspended_input (a) WITH (RETAIN HISTORY = FOR '1s');
+    """))
+    extra_names = [f"permission_cohort_{i}_idx" for i in range(1, args.index_count)]
+    if extra_names:
+        c.testdrive(
+            "\n".join(
+                f"> CREATE INDEX {name} IN CLUSTER cluster ON permission_input (a) "
+                "WITH (RETAIN HISTORY = FOR '1s');"
+                for name in extra_names
+            )
+        )
+    names = [
+        "permission_keep_idx",
+        "permission_drop_idx",
+        "permission_suspended_idx",
+        "permission_bootstrap_drop_idx",
+        *extra_names,
+    ]
+    names_sql = ", ".join(f"'{name}'" for name in names)
+    ids = dict(query(f"""
+        SELECT o.name, g.global_id FROM mz_objects o
+        JOIN mz_internal.mz_object_global_ids g ON g.id = o.id
+        WHERE o.name IN ({names_sql})
+    """))
+    assert set(ids) == set(names), ids
+    assert len(set(ids.values())) == len(names), ids
+    stable_ids = [ids[name] for name in ["permission_keep_idx", *extra_names]]
+
+    def catalog_bounds(service: str) -> dict:
+        # Strict-serializable reads certify this adapter's catalog through the
+        # query timestamp, so a returned bound has also been applied locally.
+        # Avoid serializing the entire catalog just to observe these permissions.
+        rows = query(
+            """
+            SELECT mz_internal.parse_catalog_id(data->'key'->'id'),
+                   (data->'value'->>'frontier')::numeric
+            FROM mz_internal.mz_catalog_shared
+            WHERE data->>'kind' = 'CollectionCompactionBound'
+            """,
+            service,
+        )
+        bounds = {}
+        for gid, frontier in rows:
+            if gid in ids.values():
+                assert gid not in bounds, (gid, rows)
+                bounds[gid] = {"elements": [] if frontier is None else [int(frontier)]}
+        return bounds
+
+    def permission(bounds: dict, gid: str) -> int:
+        elements = bounds[gid]["elements"]
+        assert len(elements) == 1, (gid, bounds[gid])
+        return elements[0]
+
+    def await_bounds(
+        targets: dict[str, int],
+        service: str = "mz_new",
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + 300
+        while True:
+            bounds = catalog_bounds(service)
+            if all(
+                gid in bounds and permission(bounds, gid) >= target
+                for gid, target in targets.items()
+            ):
+                return
+            assert time.monotonic() < deadline, (service, targets, bounds)
+            time.sleep(0.5)
+
+    def assert_dropped(name: str) -> None:
+        deadline = time.monotonic() + 300
+        for service in ("mz_old", "mz_new"):
+            while True:
+                absent = query(
+                    f"SELECT count(*) FROM mz_indexes WHERE name = '{name}'", service
+                ) == [(0,)]
+                if absent and ids[name] not in catalog_bounds(service):
+                    break
+                assert time.monotonic() < deadline, (service, name)
+                time.sleep(0.5)
+
+    def replicas(generation: int, cluster: str = "cluster") -> list[tuple]:
+        return query(
+            f"""
+            SELECT mz_internal.parse_catalog_id(c.data->'key'->'id'),
+                   c.data->'value'->>'name'
+            FROM mz_internal.mz_catalog_shared c
+            JOIN mz_clusters cl ON cl.id = mz_internal.parse_catalog_id(c.data->'value'->'cluster_id')
+            WHERE c.data->>'kind' = 'ClusterReplica'
+              AND COALESCE((c.data->'key'->>'deployment_generation')::uint8, 0) = {generation}
+              AND cl.name = '{cluster}'
+        """,
+            "mz_new",
+        )
+
+    bounds = catalog_bounds("mz_old")
+    birth = {gid: permission(bounds, gid) for gid in ids.values()}
+    # Either ordering of bootstrap and DROP must work. Neither requires a frozen
+    # catalog: candidate adapters and replicas follow subsequent committed DDL.
+    c.up("mz_new", wait=False)
+    query("DROP INDEX permission_bootstrap_drop_idx")
+    c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
+    assert_dropped("permission_bootstrap_drop_idx")
+    surviving_birth = {
+        gid: value
+        for gid, value in birth.items()
+        if gid != ids["permission_bootstrap_drop_idx"]
+    }
+    await_bounds(surviving_birth)
+    assert time.monotonic() - unpublished_start < 300
+    assert replicas(1, "permission_suspended") == []
+    candidate_replicas = replicas(1)
+    assert len(candidate_replicas) == 2, candidate_replicas
+    replica_ids = {rid for rid, _ in candidate_replicas}
+    assert len(replica_ids) == 2, candidate_replicas
+
+    def observations(gids: list[str]) -> dict[tuple[str, str], tuple[int, int]]:
+        gids_sql = ", ".join(f"'{gid}'" for gid in gids)
+        rows = query(
+            f"""
+            SELECT o.object_id, o.replica_id,
+                   o.read_frontier::text::numeric, o.write_frontier::text::numeric
+            FROM mz_internal.mz_replica_frontier_observations o
+            WHERE o.object_id IN ({gids_sql}) AND o.deployment_generation = 1
+              AND o.read_known AND o.write_known
+              AND o.read_frontier IS NOT NULL AND o.write_frontier IS NOT NULL
+              AND EXISTS (
+                  SELECT 1 FROM mz_internal.mz_catalog_shared c
+                  WHERE c.data->>'kind' = 'ClientIncarnation'
+                    AND (c.data->'key'->>'id')::uint8 = o.client_incarnation
+                    AND COALESCE((c.data->'value'->>'deployment_generation')::uint8, 0) = o.deployment_generation
+                    AND mz_internal.parse_catalog_id(c.data->'value'->'realization'->'Replica') = o.replica_id
+              )
+        """,
+            "mz_new",
+        )
+        result = {(gid, rid): (int(read), int(write)) for gid, rid, read, write in rows}
+        assert len(result) == len(rows), rows
+        return result
+
+    def expected_pairs(gids: list[str]) -> set[tuple[str, str]]:
+        return {(gid, rid) for gid in gids for rid in replica_ids}
+
+    def synchronize_pause() -> None:
+        # An indexed read routed to each replica follows the certified post-pause
+        # catalog before answering. Do this for both deployments before taking a cap.
+        for generation, service in enumerate(("mz_old", "mz_new")):
+            members = replicas(generation)
+            assert len(members) == 2, members
+            assert len({rid for rid, _ in members}) == 2, members
+            for _, name in members:
+                query("SELECT * FROM permission_keep", service, replica=name)
+                plan = query(
+                    "EXPLAIN SELECT * FROM permission_keep", service, replica=name
+                )[0][0]
+                assert "permission_keep_idx" in plan, plan
+
+    with c.override(
+        Testdrive(
+            materialize_url="postgres://materialize@mz_new:6875",
+            materialize_url_internal="postgres://materialize@mz_new:6877",
+            mz_service="mz_new",
+            materialize_params={"cluster": "cluster"},
+            no_reset=True,
+            seed=1,
+            default_timeout=DEFAULT_TIMEOUT,
+        )
+    ):
+        c.up(Service("testdrive", idle=True))
+        c.testdrive(dedent("""
+            > SET statement_timeout = '5s';
+            > SET TRANSACTION_ISOLATION = 'SERIALIZABLE';
+            > SELECT * FROM permission_keep;
+            2
+            > SELECT * FROM permission_drop;
+            3
+        """))
+        initial_gids = stable_ids + [ids["permission_drop_idx"]]
+        deadline = time.monotonic() + 300
+        while True:
+            observed = observations(initial_gids)
+            if all(
+                pair in observed and observed[pair][1] > birth[pair[0]]
+                for pair in expected_pairs(initial_gids)
+            ):
+                break
+            assert time.monotonic() < deadline, (initial_gids, observed)
+            time.sleep(0.5)
+        # Startup and grant acquisition must not advance paused permission, even
+        # for RF0 indexes. Every installed candidate index must retain that history.
+        for service in ("mz_old", "mz_new"):
+            bounds = catalog_bounds(service)
+            assert all(
+                permission(bounds, gid) == initial
+                for gid, initial in surviving_birth.items()
+            ), (service, surviving_birth, bounds)
+        assert all(
+            observed[pair][0] <= birth[pair[0]] for pair in expected_pairs(initial_gids)
+        ), (birth, observed)
+        assert time.monotonic() - unpublished_start < 300
+        query(
+            "ALTER SYSTEM SET catalog_read_protection_publish_interval = "
+            f"'{args.publication_interval_ms}ms'"
+        )
+
+        query(
+            "ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = false"
+        )
+        # Both adapters write. A peer DROP must not prevent permission delivery
+        # to the stable cohort or leave the candidate's catalog frozen.
+        for value in (2, 3):
+            if value == 3:
+                query("DROP INDEX permission_drop_idx")
+                assert_dropped("permission_drop_idx")
+            query(
+                f"INSERT INTO permission_input VALUES ({value})",
+                "mz_new" if value == 2 else "mz_old",
+            )
+            keep = ids["permission_keep_idx"]
+            cohort = stable_ids + ([ids["permission_drop_idx"]] if value == 2 else [])
+            bounds = catalog_bounds("mz_old")
+            baseline = {gid: permission(bounds, gid) for gid in cohort}
+            deadline = time.monotonic() + 300
+            publication_start = time.monotonic()
+            while True:
+                writer_request_start = time.monotonic()
+                bounds = catalog_bounds("mz_old")
+                committed_observed = time.monotonic()
+                targets = {gid: permission(bounds, gid) for gid in cohort}
+                if all(targets[gid] > baseline[gid] for gid in cohort):
+                    break
+                assert time.monotonic() < deadline, (baseline, targets)
+                time.sleep(0.5)
+            committed = targets[keep]
+            assert committed > 0
+            # Capture one committed target set. Candidate adapter catch-up and
+            # replica compaction are separate observations of that permission.
+            await_bounds(targets, deadline=deadline)
+            follower_requests = 0
+            follower_request_seconds = 0.0
+            while True:
+                follower_request_start = time.monotonic()
+                observed = observations(cohort)
+                observed_count = sum(
+                    all(
+                        (gid, rid) in observed
+                        and observed[(gid, rid)][0] >= targets[gid]
+                        for rid in replica_ids
+                    )
+                    for gid in cohort
+                )
+                follower_observed = time.monotonic()
+                follower_requests += 1
+                follower_request_seconds += follower_observed - follower_request_start
+                if observed_count == len(cohort):
+                    break
+                assert time.monotonic() < deadline, (
+                    len(cohort),
+                    observed_count,
+                    targets,
+                )
+                time.sleep(0.5)
+            c.testdrive(dedent(f"""
+                > SET TRANSACTION_ISOLATION = 'SERIALIZABLE';
+                > SELECT count(*), sum(a) FROM permission_keep;
+                {value} {sum(range(2, value + 2))}
+            """))
+            print(
+                json.dumps(
+                    {
+                        "workflow": "index-read-protection",
+                        "publication_interval_ms": args.publication_interval_ms,
+                        "index_count": args.index_count,
+                        "initial_live_index_count": len(stable_ids) + 1,
+                        "cohort_index_count": len(cohort),
+                        "follower_observed_index_count": observed_count,
+                        "observer": "certified permission reads on both adapters and generation-qualified current replica observations at 500ms",
+                        "measurement_scope": "snapshot observation to all-complete read frontier observation, not isolated subscriber CPU or unobserved commit-to-poll latency",
+                        "committed_permission": committed,
+                        "writer_permission_observation_seconds": committed_observed
+                        - publication_start,
+                        "writer_observed_to_follower_frontier_seconds": follower_observed
+                        - committed_observed,
+                        "max_all_complete_observation_lag_seconds": follower_observed
+                        - committed_observed,
+                        "writer_snapshot_request_seconds": committed_observed
+                        - writer_request_start,
+                        "follower_frontier_request_count": follower_requests,
+                        "follower_frontier_request_seconds": follower_request_seconds,
+                        "follower_final_frontier_request_seconds": follower_observed
+                        - follower_request_start,
+                        "follower_read_check_seconds": time.monotonic()
+                        - follower_observed,
+                        "writer_index_dropped": value == 3,
+                    },
+                    sort_keys=True,
+                )
+            )
+            await_bounds(targets)
+            plan = query("EXPLAIN SELECT * FROM permission_keep", "mz_new")[0][0]
+            assert "permission_keep_idx" in plan, plan
+
+        query(
+            "ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = true"
+        )
+        synchronize_pause()
+        capped_start = time.monotonic()
+        query("SELECT 1")
+        cap = permission(catalog_bounds("mz_old"), keep)
+        await_bounds({keep: cap})
+        assert permission(catalog_bounds("mz_new"), keep) == cap
+        for value in (4, 5, 6):
+            previous = observations([keep])
+            assert expected_pairs([keep]) <= previous.keys(), previous
+            query(f"INSERT INTO permission_input VALUES ({value})")
+            deadline = time.monotonic() + 300
+            while True:
+                observed = observations([keep])
+                if all(
+                    pair in observed
+                    and observed[pair][1] > max(previous[pair][1], cap + 1000)
+                    for pair in expected_pairs([keep])
+                ):
+                    break
+                assert time.monotonic() < deadline, (previous, observed, cap)
+                time.sleep(0.5)
+            assert all(observed[pair][0] <= cap for pair in expected_pairs([keep])), (
+                observed,
+                cap,
+            )
+            for service in ("mz_old", "mz_new"):
+                assert permission(catalog_bounds(service), keep) == cap
+            assert time.monotonic() - capped_start < 300
+
+        query(
+            "ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = false"
+        )
+        deadline = time.monotonic() + 300
+        await_bounds({keep: cap + 1}, "mz_old", deadline=deadline)
+        await_bounds({keep: cap + 1}, deadline=deadline)
+        while True:
+            observed = observations([keep])
+            if all(
+                pair in observed and observed[pair][0] > cap
+                for pair in expected_pairs([keep])
+            ):
+                break
+            assert time.monotonic() < deadline, (observed, cap)
+            time.sleep(0.5)
 
 
 def workflow_kafka_source_rehydration(c: Composition) -> None:

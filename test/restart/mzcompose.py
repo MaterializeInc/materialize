@@ -15,7 +15,10 @@ further restart scenarios.
 
 import copy
 import json
+import math
+import re
 import time
+from collections.abc import Callable
 from datetime import datetime
 from textwrap import dedent
 
@@ -863,6 +866,1183 @@ def workflow_bound_size_mz_cluster_replica_metrics_history(c: Composition) -> No
             true
             """),
     )
+
+
+def _catalog_protection_metrics(text: str, shard: str) -> dict:
+    names = (
+        "mz_persist_shard_diff_size_bytes",
+        "mz_persist_shard_cmd_succeeded",
+        "mz_persist_shard_usage_current_state_batches_bytes",
+        "mz_persist_shard_compaction_applied",
+        "mz_persist_shard_batch_part_count",
+    )
+    series = {}
+    for line in text.splitlines():
+        if line.split("{", 1)[0] in names and f'shard="{shard}"' in line:
+            labels, value = line.rsplit(" ", 1)
+            assert labels not in series, labels
+            series[labels] = float(value)
+    counts = {
+        name: sum(key.split("{", 1)[0] == name for key in series) for name in names
+    }
+    assert all(counts.values()), (shard, counts)
+    assert all(math.isfinite(value) for value in series.values()), (shard, series)
+    return {
+        "series": series,
+        "series_counts": counts,
+        "totals": {
+            name: sum(
+                value for key, value in series.items() if key.split("{", 1)[0] == name
+            )
+            for name in names
+        },
+    }
+
+
+def workflow_catalog_read_protection(c: Composition) -> None:
+    """Exercise logical recovery protection and persist compaction without cached plans."""
+    c.down(destroy_volumes=True)
+
+    def query(sql: str) -> list[tuple]:
+        # Observations must not leave a transaction or a blocked peek holding history.
+        with c.sql_connection(
+            port=6877,
+            user="mz_system",
+            startup_params={"statement_timeout": "5s"},
+        ) as conn:
+            cursor = conn.execute(sql.encode())
+            return cursor.fetchall() if cursor.description is not None else []
+
+    def td(sql: str, timeout: float = 120) -> None:
+        c.testdrive(
+            service="testdrive_no_reset",
+            input=f"$ set-sql-timeout duration={timeout:.3f}s force=true\n"
+            "> SET statement_timeout = '5s';\n" + dedent(sql),
+        )
+
+    item_ids: dict[str, str] = {}
+
+    def gid(name: str) -> str:
+        [(item_id, global_id)] = query(f"""
+            SELECT o.id, g.global_id FROM mz_objects o
+            JOIN mz_internal.mz_object_global_ids g ON g.id = o.id
+            WHERE o.name = '{name}'
+        """)
+        item_ids[global_id] = item_id
+        return global_id
+
+    def encoded_id(global_id: str) -> dict[str, int]:
+        tag = {"s": "System", "u": "User"}[global_id[0]]
+        return {tag: int(global_id[1:])}
+
+    def record_sql(kind: str, global_id: str) -> str:
+        key = json.dumps(encoded_id(global_id))
+        return (
+            "SELECT data->'value' FROM mz_internal.mz_catalog_raw "
+            f"WHERE data->>'kind' = '{kind}' AND data->'key'->'id' = '{key}'::jsonb"
+        )
+
+    def record(kind: str, global_id: str) -> dict:
+        [(value,)] = query(record_sql(kind, global_id))
+        return value
+
+    def inspect(global_id: str) -> dict:
+        return query(f"INSPECT SHARD '{item_ids[global_id]}'")[0][0]
+
+    with c.override(
+        Materialized(
+            additional_system_parameter_defaults={
+                "enable_catalog_read_protection": "true",
+                "enable_expression_cache": "false",
+                "enable_logical_compaction_window": "true",
+                "enable_index_options": "true",
+                # Observe advancement within the fixture's existing deadlines.
+                "catalog_read_protection_publish_interval": "1s",
+                # Physical-retention observations require individual shard series.
+                "persist_shard_metrics": "both",
+                # Crash-surviving readers must expire before physical reclamation is observable.
+                "persist_reader_lease_duration": "60s",
+                # Small batches must exercise real blob compaction, not inline writes.
+                "persist_inline_writes_single_max_bytes": "0",
+                "persist_compaction_heuristic_min_inputs": "2",
+            },
+        ),
+        Testdrive(
+            name="testdrive_no_reset",
+            no_reset=True,
+            consistent_seed=True,
+            materialize_url="postgres://mz_system@materialized:6877",
+        ),
+    ):
+        c.up("materialized", Service("testdrive_no_reset", idle=True))
+        td("""
+            > SELECT count(*) > 0 FROM mz_internal.mz_catalog_raw
+              WHERE data->>'kind' = 'CollectionCompactionBound'
+                AND data->'key'->'id' ? 'System';
+            true
+
+            > SELECT count(*) FROM mz_internal.mz_catalog_raw m
+              WHERE m.data->>'kind' = 'StorageCollectionMetadata'
+                AND NOT EXISTS (SELECT 1 FROM mz_internal.mz_catalog_raw b
+                  WHERE b.data->>'kind' = 'CollectionCompactionBound'
+                    AND b.data->'key'->'id' = m.data->'key'->'id');
+            0
+
+            > CREATE CLUSTER protected_refresh SIZE 'scale=1,workers=1', REPLICATION FACTOR 0;
+            > CREATE TABLE protected_live (a int) WITH (RETAIN HISTORY = FOR '1s');
+            > CREATE TABLE protected_eliminated (a int) WITH (RETAIN HISTORY = FOR '1s');
+            > CREATE TABLE protected_control (a int) WITH (RETAIN HISTORY = FOR '1s');
+            > INSERT INTO protected_live VALUES (1);
+            > INSERT INTO protected_eliminated VALUES (1);
+            > INSERT INTO protected_control VALUES (1);
+            > CREATE TABLE protected_catalog_probe (a int);
+        """)
+        td("""
+            > CREATE TABLE protected_index_input (a int) WITH (RETAIN HISTORY = FOR '1s');
+            > INSERT INTO protected_index_input VALUES (1);
+        """)
+        index_input = gid("protected_index_input")
+        td(f"""
+            > SELECT read_frontier::text::numeric > 0
+              FROM mz_internal.mz_frontiers WHERE object_id = '{index_input}';
+            true
+        """)
+        physical_deadline = time.monotonic() + 120
+        while True:
+            physical_since = inspect(index_input)["since"]
+            if physical_since and physical_since[0] > 0:
+                break
+            if time.monotonic() >= physical_deadline:
+                raise UIError(
+                    f"index input physical since did not advance: {physical_since}"
+                )
+            time.sleep(0.5)
+        assert inspect(index_input)["since"][0] > 0
+        query(
+            "ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = true"
+        )
+        advancement_paused_at = time.monotonic()
+        td("""
+            > CREATE INDEX protected_index ON protected_index_input (a)
+              WITH (RETAIN HISTORY = FOR '1s');
+        """)
+        index = gid("protected_index")
+        index_bound_sql = record_sql("CollectionCompactionBound", index)
+        index_frontier_sql = (
+            "SELECT read_frontier::text::numeric, write_frontier::text::numeric "
+            f"FROM mz_internal.mz_frontiers WHERE object_id = '{index}'"
+        )
+
+        def catalog_snapshot() -> dict:
+            response = requests.get(
+                f"http://localhost:{c.port('materialized', 6878)}/api/catalog/dump",
+                timeout=10,
+            )
+            response.raise_for_status()
+            return response.json()
+
+        def index_permission() -> dict | None:
+            return catalog_snapshot()["collection_compaction_bounds"].get(index)
+
+        def peek_strategy_counts() -> dict[str, float]:
+            response = requests.get(
+                f"http://localhost:{c.port('materialized', 6878)}/metrics", timeout=10
+            )
+            response.raise_for_status()
+            counts = {"fast-path": 0.0, "persist-fast-path": 0.0}
+            for line in response.text.splitlines():
+                if not line.startswith("mz_time_to_first_row_seconds_count{"):
+                    continue
+                if not re.search(r'(?:\{|,)application_name="psql"(?:,|\})', line):
+                    continue
+                strategy = re.search(r'(?:\{|,)strategy="([^"]+)"', line)
+                assert strategy is not None, line
+                if strategy[1] in counts:
+                    counts[strategy[1]] += float(line.rsplit(" ", 1)[1])
+            return counts
+
+        def indexed_read(phase: str) -> None:
+            td(f"""
+                > SELECT read_frontier > 0 FROM ({index_frontier_sql}) f;
+                true
+            """)
+            before = peek_strategy_counts()
+            # No other connection in this fixture uses this metric label. The
+            # pgwire latency metric receives the actual execution strategy and
+            # distinguishes index peeks from Persist fallback.
+            td("""
+                > SET application_name = 'psql';
+                > SELECT a FROM protected_index_input;
+                1
+            """)
+            after = peek_strategy_counts()
+            assert after["fast-path"] == before["fast-path"] + 1, (phase, before, after)
+            assert after["persist-fast-path"] == before["persist-fast-path"], (
+                phase,
+                before,
+                after,
+            )
+
+        # The indexed peek certifies the post-pause catalog and waits for the
+        # replica to follow it and install the index before we record permission.
+        indexed_read("pause-synchronized")
+        initial_permission = index_permission()
+        assert initial_permission is not None
+        initial_since = initial_permission["elements"]
+        assert len(initial_since) == 1
+        assert initial_since[0] >= physical_since[0] > 0
+        indexed_read("initial")
+        assert index_permission() == initial_permission
+        pre_crash_incarnations = catalog_snapshot()["client_incarnations"]
+        assert pre_crash_incarnations, "crash proof requires live client incarnations"
+        print(f"Pre-crash client incarnations: {sorted(pre_crash_incarnations)}")
+        c.kill("materialized")
+        c.up("materialized")
+        assert gid("protected_index") == index
+        indexed_read("restarted")
+        assert index_permission() == initial_permission
+        assert time.monotonic() - advancement_paused_at < 300
+        query(
+            "ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = false"
+        )
+        advancement_deadline = time.monotonic() + 120
+        # Restart replaces the exact prior executions and transfers their grants.
+        # Publication can then release requirements the successors no longer need.
+        while True:
+            snapshot = catalog_snapshot()
+            clients = snapshot["client_incarnations"]
+            surviving = pre_crash_incarnations.keys() & clients.keys()
+            if not surviving:
+                assert not any(
+                    str(grant[0]) in pre_crash_incarnations
+                    for grant in snapshot["client_read_requirements"]
+                ), snapshot
+                if all(
+                    list(clients.values()).count(owner) == 1
+                    for owner in pre_crash_incarnations.values()
+                ):
+                    break
+            if time.monotonic() >= advancement_deadline:
+                raise UIError(
+                    f"Pre-crash executions were not replaced: {pre_crash_incarnations}, current: {clients}"
+                )
+            time.sleep(0.5)
+        remaining = advancement_deadline - time.monotonic()
+        if remaining <= 0:
+            raise UIError("Execution replacement exhausted the advancement deadline")
+        td(
+            f"""
+            > SELECT (v->>'frontier')::numeric > {initial_since[0]}
+              FROM ({index_bound_sql}) r(v);
+            true
+            > SELECT read_frontier > 0 FROM ({index_frontier_sql}) f;
+            true
+            """,
+            timeout=remaining,
+        )
+        query(
+            "ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = true"
+        )
+        indexed_read("cap-synchronized")
+        # Drive progress past committed permission without keeping a peek open
+        # to retain index history.
+        capped_start = time.monotonic()
+        published_permission = index_permission()
+        assert published_permission is not None
+        cap = published_permission["elements"][0]
+        for value in range(2, 5):
+            query(f"INSERT INTO protected_index_input VALUES ({value})")
+            [(read, upper)] = query(index_frontier_sql)
+            td(f"""
+                > SELECT write_frontier > {max(upper, cap + 1000)},
+                         read_frontier <= {cap}
+                  FROM ({index_frontier_sql}) f;
+                true true
+            """)
+            assert record("CollectionCompactionBound", index)["frontier"] == cap
+            assert index_permission() == {"elements": [cap]}
+            assert time.monotonic() - capped_start < 300
+        query(
+            "ALTER SYSTEM SET unsafe_pause_catalog_read_protection_publication = false"
+        )
+        # Observe committed protection as the current executions publish progress.
+        snapshot = catalog_snapshot()
+        print(
+            json.dumps(
+                {
+                    "phase": "index-permission-release",
+                    "cap": cap,
+                    "client_incarnations": snapshot["client_incarnations"],
+                    "client_requirements": [
+                        grant
+                        for grant in snapshot["client_read_requirements"]
+                        if grant[1] in (encoded_id(index), encoded_id(index_input))
+                    ],
+                }
+            )
+        )
+        td(
+            f"""
+            > SELECT (v->>'frontier')::numeric > {cap}
+              FROM ({index_bound_sql}) r(v);
+            true
+            > SELECT read_frontier > {cap} FROM ({index_frontier_sql}) f;
+            true
+        """,
+            timeout=420,
+        )
+        permission = record("CollectionCompactionBound", index)["frontier"]
+        c.kill("materialized")
+        c.up("materialized")
+        assert gid("protected_index") == index
+        assert record("CollectionCompactionBound", index)["frontier"] >= permission
+        td(f"""
+            > SELECT read_frontier >= {permission} FROM ({index_frontier_sql}) f;
+            true
+            > SELECT a FROM protected_index_input ORDER BY a;
+            1
+            2
+            3
+            4
+        """)
+        plan = query("EXPLAIN SELECT a FROM protected_index_input")[0][0]
+        assert "protected_index" in plan, plan
+        eliminated_birth = record(
+            "CollectionCompactionBound", gid("protected_eliminated")
+        )["frontier"]
+        td("""
+            > CREATE VIEW protected_logical AS
+              (SELECT a FROM protected_eliminated UNION ALL SELECT a FROM protected_live)
+              EXCEPT ALL SELECT a FROM protected_eliminated;
+            > CREATE MATERIALIZED VIEW protected_once IN CLUSTER protected_refresh
+              WITH (REFRESH AT CREATION) AS SELECT a FROM protected_logical;
+            > CREATE MATERIALIZED VIEW protected_builtin IN CLUSTER protected_refresh
+              WITH (REFRESH AT CREATION)
+              AS SELECT name FROM mz_catalog.mz_tables WHERE name = 'protected_catalog_probe';
+        """)
+        ids = {
+            name: gid(name)
+            for name in (
+                "protected_live",
+                "protected_eliminated",
+                "protected_control",
+                "protected_once",
+                "protected_builtin",
+                "mz_tables",
+                "mz_catalog_raw",
+            )
+        }
+        bound_kind = "CollectionCompactionBound"
+        requirement_kind = "MaintainedReadRequirement"
+        once = record(requirement_kind, ids["protected_once"])
+        td("""
+            > SELECT last_completed_refresh IS NULL, next_refresh IS NOT NULL
+              FROM mz_internal.mz_materialized_view_refreshes r
+              JOIN mz_materialized_views v ON v.id = r.materialized_view_id
+              WHERE v.name = 'protected_once';
+            true true
+        """)
+        [(first_refresh,)] = query("""
+            SELECT next_refresh::text FROM mz_internal.mz_materialized_view_refreshes r
+            JOIN mz_materialized_views v ON v.id = r.materialized_view_id
+            WHERE v.name = 'protected_once'
+        """)
+        first_refresh = int(first_refresh)
+        assert (
+            isinstance(once["frontier"], int) and once["frontier"] <= first_refresh
+        ), once
+        td(f"""
+            > SELECT last_completed_refresh IS NULL, next_refresh = {first_refresh}::mz_timestamp
+              FROM mz_internal.mz_materialized_view_refreshes r
+              JOIN mz_materialized_views v ON v.id = r.materialized_view_id
+              WHERE v.name = 'protected_once';
+            true true
+        """)
+        expected_inputs = [
+            encoded_id(ids[name]) for name in ("protected_live", "protected_eliminated")
+        ]
+        assert sorted(once["inputs"], key=str) == sorted(expected_inputs, key=str), once
+        builtin = record(requirement_kind, ids["protected_builtin"])
+        assert builtin["inputs"] == [encoded_id(ids["mz_tables"])], builtin
+        for global_id in ids.values():
+            assert record(bound_kind, global_id)["frontier"] is not None, global_id
+
+        def verify_plan() -> None:
+            plan = query("EXPLAIN OPTIMIZED PLAN FOR MATERIALIZED VIEW protected_once")[
+                0
+            ][0]
+            assert "protected_live" in plan and "protected_eliminated" not in plan, plan
+            print(plan)
+
+        control_sql = record_sql(bound_kind, ids["protected_control"])
+
+        def await_state(
+            description: str,
+            ready: Callable[[], bool],
+            timeout: float = 420,
+            advance: Callable[[], None] | None = None,
+        ) -> None:
+            # INSPECT is not composable SQL. Native testdrive Retry waits for each
+            # publication advance, then we inspect without acquiring input read holds.
+            deadline = time.monotonic() + timeout
+            while True:
+                control_bound = record(bound_kind, ids["protected_control"])["frontier"]
+                if ready():
+                    return
+                if time.monotonic() >= deadline:
+                    sample(f"timeout: {description}")
+                    raise UIError(f"timed out waiting for {description}")
+                if advance is not None:
+                    advance()
+                # Persist schedules merges in response to writes. Keep producing real
+                # batches while waiting, including after a requirement has completed.
+                # Blind writes keep this compaction pump independent of input reads
+                # and their protection. The eliminated relation cancels from the MV.
+                for _ in range(8):
+                    query("INSERT INTO protected_eliminated VALUES (1)")
+                    query("INSERT INTO protected_control VALUES (1)")
+                print(f"Waiting for {description}")
+                try:
+                    td(
+                        f"""
+                        > SELECT (v->>'frontier')::numeric > {control_bound}
+                          FROM ({control_sql}) AS r(v);
+                        true
+                        """,
+                        timeout=max(1, deadline - time.monotonic()),
+                    )
+                except Exception:
+                    try:
+                        sample(f"publication failure: {description}")
+                    except Exception as error:
+                        print(f"Additional protection diagnostics failed: {error}")
+                    raise
+
+        def batches(state: dict) -> list[dict]:
+            return [*state["batches"], *state["hollow_batches"].values()]
+
+        def compacted_past(state: dict, timestamp: int) -> bool:
+            # A nonempty persisted batch covering the old input, with an advanced
+            # batch since, proves a merge was applied. The shard since alone doesn't.
+            return any(
+                batch["len"] > 0
+                and batch["lower"][0] <= timestamp
+                and batch["since"]
+                and batch["since"][0] > timestamp
+                for batch in batches(state)
+            )
+
+        def updates(state: dict) -> int:
+            return sum(batch["len"] for batch in batches(state))
+
+        def sample(label: str) -> dict:
+            history_start = time.monotonic()
+            catalog_state = inspect(ids["mz_catalog_raw"])
+            catalog_inspection_end = time.monotonic()
+            metrics_start = time.monotonic()
+            response = requests.get(
+                f"http://localhost:{c.port('materialized', 6878)}/metrics", timeout=10
+            )
+            metrics_end = time.monotonic()
+            response.raise_for_status()
+
+            def metrics_for(shard_id: str, name: str) -> dict:
+                try:
+                    return _catalog_protection_metrics(response.text, shard_id)
+                except AssertionError:
+                    print(f"Metric observation failed: {label}, {name}, {shard_id}")
+                    print("Original shard metric series:")
+                    print(
+                        "\n".join(
+                            line
+                            for line in response.text.splitlines()
+                            if f'shard="{shard_id}"' in line
+                        )
+                    )
+                    try:
+                        followup = requests.get(response.url, timeout=10)
+                        followup.raise_for_status()
+                        print("Immediate follow-up shard metric series:")
+                        print(
+                            "\n".join(
+                                line
+                                for line in followup.text.splitlines()
+                                if f'shard="{shard_id}"' in line
+                            )
+                        )
+                    except requests.RequestException as error:
+                        print(f"Follow-up metric observation failed: {error}")
+                    raise
+
+            catalog_metrics = metrics_for(catalog_state["shard_id"], "mz_catalog_raw")
+            counters = {
+                metric: catalog_metrics["totals"][metric]
+                for metric in (
+                    "mz_persist_shard_diff_size_bytes",
+                    "mz_persist_shard_cmd_succeeded",
+                )
+            }
+            state = {
+                "label": label,
+                "metrics_start": metrics_start,
+                "metrics_end": metrics_end,
+                "catalog_inspection_start": history_start,
+                "catalog_inspection_end": catalog_inspection_end,
+                "catalog_metrics": catalog_metrics,
+                "catalog_seqno": catalog_state["seqno"],
+                "catalog_counters": counters,
+                "client_protection": [
+                    row[0]
+                    for row in query(
+                        "SELECT data FROM mz_internal.mz_catalog_raw "
+                        "WHERE data->>'kind' IN ('ClientIncarnation', 'ClientReadRequirement') "
+                        "ORDER BY data::text"
+                    )
+                ],
+                "collections": {},
+            }
+            for name, global_id in ids.items():
+                inspection_start = time.monotonic()
+                shard = inspect(global_id)
+                inspection_end = time.monotonic()
+                state["collections"][name] = {
+                    "inspection_start": inspection_start,
+                    "inspection_end": inspection_end,
+                    "id": global_id,
+                    "bound": record(bound_kind, global_id),
+                    "shard_id": shard["shard_id"],
+                    "since": shard["since"],
+                    "upper": shard["upper"],
+                    "environmentd_metrics": metrics_for(shard["shard_id"], name),
+                    "updates": updates(shard),
+                    "persist_upper_minus_since_ms": (
+                        shard["upper"][0] - shard["since"][0]
+                        if shard["upper"] and shard["since"]
+                        else None
+                    ),
+                    "batches": [
+                        {key: batch[key] for key in ("lower", "upper", "since", "len")}
+                        for batch in batches(shard)
+                    ],
+                }
+            state["requirements"] = {
+                name: record(requirement_kind, ids[name])
+                for name in ids
+                if name in ("protected_once", "protected_builtin", "protected_ongoing")
+            }
+            byte_metric = "mz_persist_shard_usage_current_state_batches_bytes"
+            state["extra_retained_input_bytes"] = (
+                state["collections"]["protected_eliminated"]["environmentd_metrics"][
+                    "totals"
+                ][byte_metric]
+                - state["collections"]["protected_control"]["environmentd_metrics"][
+                    "totals"
+                ][byte_metric]
+            )
+            print(json.dumps(state, sort_keys=True))
+            return state
+
+        def verify_pending() -> bool:
+            assert record(requirement_kind, ids["protected_once"]) == once
+            assert record(requirement_kind, ids["protected_builtin"]) == builtin
+            assert query("""
+                SELECT count(*) FROM mz_cluster_replicas r
+                JOIN mz_clusters c ON c.id = r.cluster_id
+                WHERE c.name = 'protected_refresh'
+            """) == [(0,)]
+            for name in ("protected_live", "protected_eliminated"):
+                assert inspect(ids[name])["since"][0] <= first_refresh, name
+                assert record(bound_kind, ids[name])["frontier"] <= first_refresh, name
+            eliminated = inspect(ids["protected_eliminated"])
+            control = inspect(ids["protected_control"])
+            # Both tables receive the same revisions. Fewer updates on the control
+            # demonstrates consolidation of history that the eliminated input retains.
+            checks = {
+                "control_since_advanced": control["since"][0] > first_refresh,
+                "control_compacted": compacted_past(control, first_refresh),
+                "eliminated_compacted": compacted_past(eliminated, eliminated_birth),
+                "control_reclaims_more": updates(control) < updates(eliminated),
+            }
+            print(
+                json.dumps(
+                    {
+                        "probe": checks,
+                        "first_refresh": first_refresh,
+                        "eliminated_birth": eliminated_birth,
+                        "control_since": control["since"],
+                        "eliminated_since": eliminated["since"],
+                        "control_updates": updates(control),
+                        "eliminated_updates": updates(eliminated),
+                        "control_batches": [
+                            {
+                                key: batch[key]
+                                for key in ("lower", "upper", "since", "len")
+                            }
+                            for batch in batches(control)
+                        ],
+                        "eliminated_batches": [
+                            {
+                                key: batch[key]
+                                for key in ("lower", "upper", "since", "len")
+                            }
+                            for batch in batches(eliminated)
+                        ],
+                    }
+                ),
+                flush=True,
+            )
+            return all(checks.values())
+
+        verify_plan()
+        before = sample("pending-before-writes")
+        td("""
+            > UPDATE protected_live SET a = 2;
+            > UPDATE protected_eliminated SET a = 2;
+            > UPDATE protected_control SET a = 2;
+            > ALTER TABLE protected_catalog_probe RENAME TO protected_catalog_probe_renamed;
+        """)
+        await_state(
+            "control physically compacted past first refresh",
+            verify_pending,
+            timeout=420,
+        )
+        after = sample("pending-after-compaction")
+        assert (
+            before["catalog_metrics"]["series"].keys()
+            == after["catalog_metrics"]["series"].keys()
+        )
+        assert all(
+            after["catalog_counters"][metric] >= value
+            for metric, value in before["catalog_counters"].items()
+        )
+        elapsed = after["metrics_end"] - before["metrics_start"]
+        # These are measured catalog-shard totals, including builtin maintenance,
+        # not an attribution of every persist command to bound publication.
+        print(
+            json.dumps(
+                {
+                    "cost_scope": "combined catalog traffic during variable-duration correctness proof, not a cost comparison",
+                    "counter_sample_outer_seconds": elapsed,
+                    "counter_sample_inner_seconds": after["metrics_start"]
+                    - before["metrics_end"],
+                    "catalog_counter_deltas": {
+                        metric: value - before["catalog_counters"][metric]
+                        for metric, value in after["catalog_counters"].items()
+                    },
+                    "catalog_diff_bytes_per_second_lower_bound": (
+                        after["catalog_counters"]["mz_persist_shard_diff_size_bytes"]
+                        - before["catalog_counters"]["mz_persist_shard_diff_size_bytes"]
+                    )
+                    / elapsed,
+                },
+                sort_keys=True,
+            )
+        )
+
+        def rejected_while_physically_readable() -> bool:
+            permission = record(bound_kind, ids["protected_control"])["frontier"]
+            before_since = inspect(ids["protected_control"])["since"][0]
+            if before_since >= permission:
+                return False
+            historical = permission - 1
+            td(f"""
+                ! CREATE MATERIALIZED VIEW protected_rejected
+                  IN CLUSTER protected_refresh WITH (REFRESH AT {historical})
+                  AS SELECT a FROM protected_control WHERE false;
+                contains: REFRESH AT requested for a time where not all the inputs are readable
+            """)
+            after_since = inspect(ids["protected_control"])["since"][0]
+            # Persist since is monotonic. Both observations must bracket the
+            # rejection while H is physically readable, otherwise try another gap.
+            print(
+                json.dumps(
+                    {
+                        "admission_timestamp": historical,
+                        "permission": permission,
+                        "persist_since_before": before_since,
+                        "persist_since_after": after_since,
+                    }
+                )
+            )
+            return after_since <= historical
+
+        await_state(
+            "historical admission rejected during physical compaction lag",
+            rejected_while_physically_readable,
+        )
+
+        c.kill("materialized")
+        c.up("materialized")
+        verify_plan()
+        assert verify_pending()
+        sample("recovered-without-replica")
+        td("""
+            > ALTER CLUSTER protected_refresh SET (REPLICATION FACTOR 1);
+            > SELECT a FROM protected_once;
+            1
+            > SELECT a FROM protected_live;
+            2
+            > SELECT name FROM protected_builtin;
+            protected_catalog_probe
+        """)
+        for name in ("protected_once", "protected_builtin"):
+            td(f"""
+                > SELECT v->>'frontier' IS NULL
+                  FROM ({record_sql(requirement_kind, ids[name])}) AS r(v);
+                true
+            """)
+            assert inspect(ids[name])["upper"] == [], name
+
+        def history_released() -> bool:
+            eliminated = inspect(ids["protected_eliminated"])
+            return (
+                eliminated["since"][0] > first_refresh
+                and inspect(ids["protected_live"])["since"][0] > first_refresh
+                and compacted_past(eliminated, first_refresh)
+            )
+
+        await_state(
+            "completed requirement releasing input history",
+            history_released,
+            timeout=420,
+        )
+        sample("completed-without-dropping-mv")
+
+        td("""
+            > CREATE MATERIALIZED VIEW protected_ongoing IN CLUSTER protected_refresh
+              AS SELECT a FROM protected_logical;
+            > SELECT a FROM protected_ongoing;
+            2
+        """)
+        ids["protected_ongoing"] = gid("protected_ongoing")
+        ongoing = record(requirement_kind, ids["protected_ongoing"])
+        assert sorted(ongoing["inputs"], key=str) == sorted(
+            expected_inputs, key=str
+        ), ongoing
+        start = ongoing["frontier"]
+        assert isinstance(start, int), ongoing
+        td("""
+            > UPDATE protected_live SET a = 3;
+            > SELECT a FROM protected_ongoing;
+            3
+            > SELECT a FROM protected_once;
+            1
+        """)
+
+        def ongoing_advanced() -> bool:
+            eliminated = inspect(ids["protected_eliminated"])
+            requirement = record(requirement_kind, ids["protected_ongoing"])
+            upper = inspect(ids["protected_ongoing"])["upper"]
+            frontier = requirement["frontier"]
+            assert frontier is not None and upper, (requirement, upper)
+            assert eliminated["since"][0] <= frontier <= upper[0] - 1
+            return frontier > start and compacted_past(eliminated, start)
+
+        await_state(
+            "ongoing requirement advancing with durable output", ongoing_advanced
+        )
+        sample("ongoing-not-completed")
+
+        # Pending replacements can make shared-shard registration groups cyclic
+        # even though the catalog's query dependency graph is acyclic.
+        td("""
+            > CREATE MATERIALIZED VIEW protected_a IN CLUSTER protected_refresh
+              AS SELECT a FROM protected_live;
+            > CREATE MATERIALIZED VIEW protected_b IN CLUSTER protected_refresh
+              AS SELECT a FROM protected_live;
+            > CREATE REPLACEMENT MATERIALIZED VIEW protected_ar FOR protected_a
+              IN CLUSTER protected_refresh AS SELECT a FROM protected_b;
+            > CREATE REPLACEMENT MATERIALIZED VIEW protected_br FOR protected_b
+              IN CLUSTER protected_refresh AS SELECT a FROM protected_a;
+            > CREATE MATERIALIZED VIEW protected_downstream IN CLUSTER protected_refresh
+              AS SELECT a FROM protected_a JOIN protected_b USING (a);
+            > SELECT a FROM protected_downstream;
+            3
+        """)
+        c.kill("materialized")
+        c.up("materialized")
+        td("""
+            > SELECT a FROM protected_downstream;
+            3
+            > SELECT a FROM protected_ongoing;
+            3
+            > SELECT a FROM protected_once;
+            1
+            > SELECT name FROM protected_builtin;
+            protected_catalog_probe
+            > DROP MATERIALIZED VIEW protected_ar;
+            > DROP MATERIALIZED VIEW protected_br;
+        """)
+
+        c.up("kafka")
+        td("""
+            > CREATE CONNECTION protected_kafka TO KAFKA
+              (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT);
+            > CREATE CLUSTER protected_ingest SIZE 'scale=1,workers=1';
+            > CREATE CLUSTER protected_sink_cluster SIZE 'scale=1,workers=1', REPLICATION FACTOR 0;
+            $ kafka-create-topic topic=protected-source partitions=1
+            $ kafka-ingest format=bytes topic=protected-source
+            one
+            two
+            > CREATE SOURCE protected_source IN CLUSTER protected_ingest
+              FROM KAFKA CONNECTION protected_kafka
+              (TOPIC 'testdrive-protected-source-${testdrive.seed}');
+            > ALTER SOURCE protected_source SET (RETAIN HISTORY = FOR '1s');
+            > CREATE TABLE protected_export FROM SOURCE protected_source
+              (REFERENCE "testdrive-protected-source-${testdrive.seed}")
+              FORMAT TEXT WITH (RETAIN HISTORY = FOR '1s');
+            > SELECT * FROM protected_export;
+            one
+            two
+
+            > CREATE TABLE protected_sink_input (a int) WITH (RETAIN HISTORY = FOR '1s');
+            > INSERT INTO protected_sink_input VALUES (1);
+            > CREATE SINK protected_sink IN CLUSTER protected_sink_cluster
+              FROM protected_sink_input INTO KAFKA CONNECTION protected_kafka
+              (TOPIC 'protected-sink-${testdrive.seed}') FORMAT JSON ENVELOPE DEBEZIUM;
+        """)
+        source = gid("protected_source")
+        export = gid("protected_export")
+        sink = gid("protected_sink")
+        sink_input = gid("protected_sink_input")
+
+        def storage_requirement(owner: str, inputs: list[str]) -> dict:
+            # Sample input limits before the requirement, and durable output after it.
+            # Monotonicity makes these inequalities safe across publication races.
+            limits = [
+                (record(bound_kind, input_id)["frontier"], inspect(input_id)["since"])
+                for input_id in inputs
+            ]
+            requirement = record(requirement_kind, owner)
+            assert sorted(requirement["inputs"], key=str) == sorted(
+                [encoded_id(input_id) for input_id in inputs], key=str
+            ), requirement
+            frontier = requirement["frontier"]
+            assert isinstance(frontier, int), requirement
+            assert all(
+                bound is not None
+                and bound <= frontier
+                and since
+                and since[0] <= frontier
+                for bound, since in limits
+            ), (requirement, limits)
+            return requirement
+
+        def storage_advanced(owner: str, inputs: list[str], start: int) -> bool:
+            requirement = storage_requirement(owner, inputs)
+            upper = inspect(owner)["upper"]
+            print(
+                json.dumps({"owner": owner, "requirement": requirement, "upper": upper})
+            )
+            if requirement["frontier"] <= start:
+                return False
+            assert upper and requirement["frontier"] <= upper[0] - 1, (
+                requirement,
+                upper,
+            )
+            return True
+
+        pending_sink = storage_requirement(sink, [sink, sink_input])
+        sink_start = pending_sink["frontier"]
+        assert inspect(sink)["upper"] == [0]
+        td("""
+            > DELETE FROM protected_sink_input;
+            > INSERT INTO protected_sink_input VALUES (2);
+        """)
+
+        def sink_pending() -> bool:
+            assert storage_requirement(sink, [sink, sink_input]) == pending_sink
+            assert inspect(sink)["upper"] == [0]
+            assert query("""
+                SELECT count(*) FROM mz_cluster_replicas r
+                JOIN mz_clusters c ON c.id = r.cluster_id
+                WHERE c.name = 'protected_sink_cluster'
+            """) == [(0,)]
+            return record(bound_kind, ids["protected_control"])["frontier"] > sink_start
+
+        await_state(
+            "short retention elapsing with initial sink output pending", sink_pending
+        )
+        await_state(
+            "remap permission advancing before export birth",
+            lambda: (
+                storage_advanced(source, [source], 0)
+                and record(bound_kind, source)["frontier"] > 0
+            ),
+        )
+        td("""
+            > ALTER CLUSTER protected_ingest SET (REPLICATION FACTOR 0);
+        """)
+        remap_permission = record(bound_kind, source)["frontier"]
+        remap_since = inspect(source)["since"]
+        td("""
+            > CREATE TABLE protected_late_export FROM SOURCE protected_source
+              (REFERENCE "testdrive-protected-source-${testdrive.seed}")
+              FORMAT TEXT WITH (RETAIN HISTORY = FOR '1s');
+        """)
+        late_export = gid("protected_late_export")
+        late_birth = storage_requirement(late_export, [source, late_export])
+        birth = late_birth["frontier"]
+        assert birth >= remap_permission > 0, (late_birth, remap_permission)
+        assert record(bound_kind, late_export)["frontier"] == birth
+        assert inspect(late_export)["upper"] == [0]
+        # This records physical lag but does not require it. Native SQL read holds
+        # constrain catalog permission too, so they cannot pin only physical since.
+        print(
+            json.dumps(
+                {
+                    "export_birth": birth,
+                    "remap_permission_before_birth": remap_permission,
+                    "remap_since_before_birth": remap_since,
+                    "remap_since_after_birth": inspect(source)["since"],
+                }
+            )
+        )
+
+        c.kill("materialized")
+        c.up("materialized")
+        assert sink_pending()
+        assert storage_requirement(late_export, [source, late_export]) == late_birth
+        assert inspect(late_export)["upper"] == [0]
+        td("""
+            > ALTER CLUSTER protected_ingest SET (REPLICATION FACTOR 1);
+            > ALTER CLUSTER protected_sink_cluster SET (REPLICATION FACTOR 1);
+            > SELECT * FROM protected_export;
+            one
+            two
+            > SELECT * FROM protected_late_export;
+            one
+            two
+            $ kafka-verify-data format=json sink=materialize.public.protected_sink key=false sort-messages=true
+            {"before": null, "after": {"a": 1}}
+            {"before": null, "after": {"a": 2}}
+            {"before": {"a": 1}, "after": null}
+            $ kafka-ingest format=bytes topic=protected-source
+            three
+            > SELECT * FROM protected_late_export;
+            one
+            three
+            two
+        """)
+        await_state(
+            "source recovery requirements advancing and remap readers releasing history",
+            lambda: (
+                storage_advanced(source, [source], birth)
+                and storage_advanced(export, [source, export], birth)
+                and storage_advanced(late_export, [source, late_export], birth)
+                and inspect(late_export)["since"][0] > birth
+                and inspect(source)["since"][0] > birth
+            ),
+            # Ingestion resumption retains its leased reader for 300 seconds.
+            timeout=360,
+        )
+        source_rows = ["one", "two", "three"]
+
+        def drive_remap_compaction() -> None:
+            # Empty progress batches can fuse without merging the old nonempty
+            # remap batch. New offsets drive merges after the readers release history.
+            row = f"compaction-probe-{len(source_rows)}"
+            source_rows.append(row)
+            td(f"""
+                $ kafka-ingest format=bytes topic=protected-source
+                {row}
+                > SELECT count(*) FROM protected_late_export;
+                {len(source_rows)}
+            """)
+
+        def verify_source_rows() -> None:
+            expected = "\n".join(sorted(source_rows))
+            td(
+                f"> SELECT * FROM protected_export;\n{expected}\n"
+                f"> SELECT * FROM protected_late_export;\n{expected}\n"
+            )
+
+        await_state(
+            "remap batches physically compacting past export birth",
+            lambda: compacted_past(inspect(source), birth),
+            advance=drive_remap_compaction,
+        )
+        verify_source_rows()
+        await_state(
+            "sink durable progress releasing initial input history",
+            lambda: (
+                storage_advanced(sink, [sink, sink_input], sink_start)
+                and inspect(sink_input)["since"][0] > sink_start
+            ),
+        )
+
+        td("""
+            > CREATE TABLE protected_sink_next (a int) WITH (RETAIN HISTORY = FOR '1s');
+            > INSERT INTO protected_sink_next VALUES (99);
+        """)
+        sink_next = gid("protected_sink_next")
+        # A table's physical upper can lag its committed txn-WAL writes. Use the
+        # SQL oracle after INSERT to put the ignored row behind the sink's progress.
+        [(timestamp,)] = query(
+            "EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM protected_sink_next"
+        )
+        next_snapshot = int(json.loads(timestamp)["determination"]["oracle_read_ts"])
+        await_state(
+            "sink progress passing the replacement input snapshot",
+            lambda: storage_advanced(sink, [sink, sink_input], next_snapshot),
+        )
+        td("""
+            > ALTER SINK protected_sink SET FROM protected_sink_next;
+            > ALTER CLUSTER protected_sink_cluster SET (REPLICATION FACTOR 0);
+        """)
+        before_restart = storage_requirement(sink, [sink, sink_next])
+        assert before_restart["frontier"] > next_snapshot
+        c.kill("materialized")
+        c.up("materialized")
+        # Restart fences the old worker before more input arrives. At a stationary
+        # upper, publication must reach exactly its predecessor, not just stay below it.
+        await_state(
+            "recovered paused sink publishing its durable upper predecessor",
+            lambda: (
+                storage_requirement(sink, [sink, sink_next])["frontier"]
+                == inspect(sink)["upper"][0] - 1
+            ),
+        )
+        altered = storage_requirement(sink, [sink, sink_next])
+        assert altered["frontier"] >= before_restart["frontier"]
+        td(f"""
+            > SELECT read_frontier <= {altered["frontier"]}::mz_timestamp,
+                     write_frontier = {altered["frontier"] + 1}::mz_timestamp
+              FROM mz_internal.mz_frontiers WHERE object_id = '{sink}';
+            true true
+        """)
+        td("""
+            > INSERT INTO protected_sink_next VALUES (3);
+            > INSERT INTO protected_sink_input VALUES (100);
+        """)
+        await_state(
+            "ALTER releasing the old input while protecting the new one",
+            lambda: record(bound_kind, sink_input)["frontier"] > altered["frontier"],
+        )
+        assert storage_requirement(sink, [sink, sink_next]) == altered
+        verify_source_rows()
+        td("""
+            > ALTER CLUSTER protected_sink_cluster SET (REPLICATION FACTOR 1);
+            $ kafka-verify-data format=json sink=materialize.public.protected_sink key=false
+            {"before": null, "after": {"a": 3}}
+            $ kafka-ingest format=bytes topic=protected-source
+            four
+        """)
+        source_rows.append("four")
+        verify_source_rows()
+        await_state(
+            "altered sink advancing after recovery",
+            lambda: (
+                storage_advanced(sink, [sink, sink_next], altered["frontier"])
+                and inspect(sink_next)["since"][0] > altered["frontier"]
+            ),
+        )
+
+        td("""
+            > ALTER CLUSTER protected_sink_cluster SET (REPLICATION FACTOR 0);
+            > CREATE TABLE protected_no_snapshot_input (a int)
+              WITH (RETAIN HISTORY = FOR '1s');
+            > INSERT INTO protected_no_snapshot_input VALUES (10);
+        """)
+        no_snapshot_input = gid("protected_no_snapshot_input")
+        [(timestamp,)] = query(
+            "EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM protected_no_snapshot_input"
+        )
+        old_row = int(json.loads(timestamp)["determination"]["oracle_read_ts"])
+        fresh_sink = ""
+        fresh_requirement: dict = {}
+        attempt = 0
+
+        def fresh_sink_during_lag() -> bool:
+            nonlocal fresh_sink, fresh_requirement, attempt
+            permission = record(bound_kind, no_snapshot_input)["frontier"]
+            since_before = inspect(no_snapshot_input)["since"][0]
+            if permission <= old_row or since_before >= permission:
+                return False
+            attempt += 1
+            td(f"""
+                > CREATE SINK protected_no_snapshot IN CLUSTER protected_sink_cluster
+                  FROM protected_no_snapshot_input INTO KAFKA CONNECTION protected_kafka
+                  (TOPIC 'protected-no-snapshot-{attempt}-${{testdrive.seed}}')
+                  FORMAT JSON ENVELOPE DEBEZIUM WITH (SNAPSHOT = false);
+            """)
+            # Bracket admission before catalog diagnostics add query latency.
+            # Physical since is monotone, so this observation covers CREATE even
+            # if it advances while we subsequently inspect the committed records.
+            since_after = inspect(no_snapshot_input)["since"][0]
+            fresh_sink = gid("protected_no_snapshot")
+            fresh_requirement = storage_requirement(
+                fresh_sink, [fresh_sink, no_snapshot_input]
+            )
+            permission_after = record(bound_kind, no_snapshot_input)["frontier"]
+            assert permission <= fresh_requirement["frontier"] <= permission_after, (
+                fresh_requirement,
+                permission,
+                permission_after,
+            )
+            assert inspect(fresh_sink)["upper"] == [0]
+            print(
+                json.dumps(
+                    {
+                        "fresh_sink_snapshot": False,
+                        "permission_before_birth": permission,
+                        "permission_after_birth": permission_after,
+                        "requirement": fresh_requirement,
+                        "since_before_birth": since_before,
+                        "since_after_birth": since_after,
+                    },
+                    sort_keys=True,
+                )
+            )
+            if since_after >= permission:
+                # A creation only counts if physical lag brackets admission.
+                query("DROP SINK protected_no_snapshot")
+                return False
+            return True
+
+        await_state(
+            "fresh SNAPSHOT=false sink admitted during physical lag",
+            fresh_sink_during_lag,
+        )
+        td("""
+            > DELETE FROM protected_no_snapshot_input;
+            > INSERT INTO protected_no_snapshot_input VALUES (20);
+        """)
+        fresh_start = fresh_requirement["frontier"]
+        await_state(
+            "fresh sink changes pending beyond the retention window",
+            lambda: (
+                record(bound_kind, ids["protected_control"])["frontier"] > fresh_start
+            ),
+        )
+        assert (
+            storage_requirement(fresh_sink, [fresh_sink, no_snapshot_input])
+            == fresh_requirement
+        )
+        assert inspect(fresh_sink)["upper"] == [0]
+        c.kill("materialized")
+        c.up("materialized")
+        assert (
+            storage_requirement(fresh_sink, [fresh_sink, no_snapshot_input])
+            == fresh_requirement
+        )
+        assert inspect(fresh_sink)["upper"] == [0]
+        td("""
+            > ALTER CLUSTER protected_sink_cluster SET (REPLICATION FACTOR 1);
+            $ kafka-verify-data format=json sink=materialize.public.protected_no_snapshot key=false sort-messages=true
+            {"before": null, "after": {"a": 20}}
+            {"before": {"a": 10}, "after": null}
+        """)
+        await_state(
+            "fresh sink requirement advancing only after durable output",
+            lambda: (
+                storage_advanced(
+                    fresh_sink, [fresh_sink, no_snapshot_input], fresh_start
+                )
+                and inspect(no_snapshot_input)["since"][0] > fresh_start
+            ),
+        )
+        c.down(destroy_volumes=True)
 
 
 def workflow_index_compute_dependencies(c: Composition) -> None:
@@ -1746,7 +2926,11 @@ def workflow_hydration_history_survives_restart(c: Composition) -> None:
 
 def workflow_default(c: Composition) -> None:
     def process(name: str) -> None:
-        if name == "default":
+        # The protection and publication workflows have dedicated CI jobs.
+        if name in (
+            "default",
+            "catalog-read-protection",
+        ):
             return
 
         with c.test_case(name):
