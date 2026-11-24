@@ -27,19 +27,9 @@
 //! ## Differential collections
 //!
 //! These are very similar to the self-correcting persist_sink. We have an
-//! in-memory desired state and continually make it so that persist matches
-//! desired. As described below (in the task implementation), we could do this
-//! in a memory efficient way by keeping open a persist read handle and
-//! continually updating/consolidating our desired collection. This way, we
-//! would be memory-efficient even in read-only mode.
-//!
-//! This is an evolution of the current design where, on startup, we bring the
-//! persist collection into a known state (mostly by retracting everything) and
-//! then assume that this `envd` is the only writer. We panic when that is ever
-//! not the case, which we notice when the upper of a collection changes
-//! unexpectedly. With this new design we can instead continually update our
-//! view of the persist shard and emit updates when needed, when desired
-//! changed.
+//! in-memory desired state and reconcile it against a retained snapshot plus
+//! incremental Persist subscription. Upper conflicts return to the command
+//! loop with a bounded backoff before refreshing and preparing another append.
 //!
 //! NOTE: As it is, we always keep all of desired in memory. Only when told to
 //! go out of read-only mode would we start attempting to write.
@@ -58,6 +48,7 @@
 //! [`CollectionManager::monotonic_appender`].
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt::Debug;
@@ -69,22 +60,20 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail};
 use chrono::{DateTime, Utc};
-use differential_dataflow::consolidation;
 use futures::future::BoxFuture;
-use futures::stream::StreamExt;
 use futures::{Future, FutureExt};
 use mz_cluster_client::ReplicaId;
 use mz_dyncfg::ConfigSet;
 use mz_ore::now::NowFn;
-use mz_ore::retry::Retry;
 use mz_ore::soft_panic_or_log;
 use mz_ore::task::AbortOnDropHandle;
-use mz_persist_client::batch::Added;
-use mz_persist_client::read::ReadHandle;
+use mz_persist_client::batch::{Added, Batch};
+use mz_persist_client::read::{ListenEvent, ReadHandle, Subscribe};
 use mz_persist_client::write::WriteHandle;
 use mz_repr::adt::timestamp::CheckedTimestamp;
-use mz_repr::{ColumnName, DatumVec, Diff, GlobalId, Row, Timestamp};
+use mz_repr::{ColumnName, Datum, DatumVec, Diff, GlobalId, Row, Timestamp};
 use mz_storage_client::client::{AppendOnlyUpdate, Status, TimestamplessUpdate};
+use mz_storage_client::collection_writer::monotonic_append;
 use mz_storage_client::controller::{IntrospectionType, MonotonicAppender, StorageWriteOp};
 use mz_storage_client::healthcheck::{
     MZ_SINK_STATUS_HISTORY_DESC, MZ_SOURCE_STATUS_HISTORY_DESC, REPLICA_METRICS_HISTORY_DESC,
@@ -147,11 +136,79 @@ pub enum CollectionManagerKind {
     Differential,
 }
 
+/// Provenance added at persistence, without changing the producer's row contract.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RowScope {
+    Unscoped,
+    /// NULL identifies legacy or shared observations. Native observations name their
+    /// deployment so reconciliation cannot retract a peer's realization.
+    Deployment(Option<u64>),
+    /// Object-global events retain shared NULL provenance, even in native mode.
+    NullableReplica {
+        generation: Option<u64>,
+        replica_column: usize,
+    },
+}
+
+impl RowScope {
+    fn encode(self, row: Row) -> Row {
+        match self {
+            Self::Unscoped => row,
+            Self::NullableReplica {
+                generation,
+                replica_column,
+            } => {
+                let generation = if row.iter().nth(replica_column) == Some(Datum::Null) {
+                    None
+                } else {
+                    generation
+                };
+                Self::Deployment(generation).encode(row)
+            }
+            Self::Deployment(generation) => Row::pack(row.iter().chain(std::iter::once(
+                generation.map_or(Datum::Null, Datum::UInt64),
+            ))),
+        }
+    }
+
+    pub(crate) fn owns(self, row: &Row) -> bool {
+        match self {
+            Self::Unscoped => true,
+            Self::NullableReplica {
+                generation,
+                replica_column,
+            } => {
+                let generation = if row.iter().nth(replica_column) == Some(Datum::Null) {
+                    None
+                } else {
+                    generation
+                };
+                Self::Deployment(generation).owns(row)
+            }
+            Self::Deployment(generation) => {
+                row.iter().last() == Some(generation.map_or(Datum::Null, Datum::UInt64))
+            }
+        }
+    }
+
+    pub(crate) fn producer_row(self, row: &Row) -> Cow<'_, Row> {
+        match self {
+            Self::Unscoped => Cow::Borrowed(row),
+            Self::Deployment(_) | Self::NullableReplica { .. } => {
+                let mut datums = row.unpack();
+                datums.pop().expect("qualified observation has provenance");
+                Cow::Owned(Row::pack(datums))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CollectionManager {
     /// When a [`CollectionManager`] is in read-only mode it must not affect any
     /// changes to external state.
     read_only: bool,
+    native_deployment: Option<u64>,
 
     // WIP: Name TBD! I thought about `managed_collections`, `ivm_collections`,
     // `self_correcting_collections`.
@@ -184,7 +241,11 @@ pub struct CollectionManager {
 ///     - The `CollectionManager` handles contention by permitting and ignoring errors.
 ///     - Closed collections will not panic if they continue receiving these requests.
 impl CollectionManager {
-    pub(super) fn new(read_only: bool, now: NowFn) -> CollectionManager {
+    pub(super) fn new(
+        read_only: bool,
+        now: NowFn,
+        native_deployment: Option<u64>,
+    ) -> CollectionManager {
         let batch_duration_ms: u64 = STORAGE_MANAGED_COLLECTIONS_BATCH_DURATION_DEFAULT
             .as_millis()
             .try_into()
@@ -192,6 +253,7 @@ impl CollectionManager {
 
         CollectionManager {
             read_only,
+            native_deployment,
             differential_collections: Arc::new(Mutex::new(BTreeMap::new())),
             append_only_collections: Arc::new(Mutex::new(BTreeMap::new())),
             user_batch_duration_ms: Arc::new(AtomicU64::new(batch_duration_ms)),
@@ -227,6 +289,55 @@ impl CollectionManager {
             + Sync
             + 'static,
     {
+        let owned: fn(&Row) -> bool = match introspection_config.introspection_type {
+            IntrospectionType::StorageSourceStatistics => owns_replicated_source_statistics,
+            _ => |_| true,
+        };
+        let row_scope = match introspection_config.introspection_type {
+            IntrospectionType::StorageSourceStatistics
+            | IntrospectionType::StorageSinkStatistics
+            | IntrospectionType::ComputeHydrationTimes
+            | IntrospectionType::ComputeObjectArrangementSizes
+            | IntrospectionType::ComputeErrorCounts
+            | IntrospectionType::ComputeOperatorHydrationStatus => {
+                RowScope::Deployment(self.native_deployment)
+            }
+            _ => RowScope::Unscoped,
+        };
+        self.register_differential_writer(
+            id,
+            write_handle,
+            read_handle_fn,
+            force_writable,
+            owned,
+            row_scope,
+            DifferentialWriteTask::<R>::prepare(id, introspection_config, row_scope).boxed(),
+        );
+    }
+
+    /// Registers a writer that reconciles only rows accepted by `owned`.
+    ///
+    /// Writers sharing a shard must own disjoint partitions. Every appended row
+    /// must be owned. `owned` and write-operation filters see producer rows,
+    /// while `row_scope` qualifies the persisted rows and reconciliation partition.
+    /// `initialize` runs before reconciliation, unless read-only
+    /// mode suppresses writes (respecting `force_writable`). It can seed desired
+    /// state through `differential_write`, but must not await those writes.
+    pub(crate) fn register_differential_writer<R>(
+        &self,
+        id: GlobalId,
+        write_handle: WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+        read_handle_fn: R,
+        force_writable: bool,
+        owned: fn(&Row) -> bool,
+        row_scope: RowScope,
+        initialize: BoxFuture<'static, ()>,
+    ) where
+        R: FnMut() -> BoxFuture<'static, ReadHandle<SourceData, (), Timestamp, StorageDiff>>
+            + Send
+            + Sync
+            + 'static,
+    {
         let mut guard = self
             .differential_collections
             .lock()
@@ -251,7 +362,9 @@ impl CollectionManager {
             read_handle_fn,
             read_only,
             self.now.clone(),
-            introspection_config,
+            owned,
+            row_scope,
+            initialize,
         );
         let prev = guard.insert(id, writer_and_handle);
 
@@ -299,6 +412,7 @@ impl CollectionManager {
             read_only,
             self.now.clone(),
             Arc::clone(&self.user_batch_duration_ms),
+            self.native_deployment,
             introspection_config,
         );
         let prev = guard.insert(id, writer_and_handle);
@@ -363,16 +477,13 @@ impl CollectionManager {
         }
     }
 
-    /// Returns a sender for writes to the given differential collection.
-    ///
-    /// # Panics
-    /// - If `id` does not belong to a differential collections.
-    pub(super) fn differential_write_sender(&self, id: GlobalId) -> DifferentialWriteChannel {
+    /// Returns a sender while the differential collection is registered.
+    pub(super) fn differential_write_sender(
+        &self,
+        id: GlobalId,
+    ) -> Option<DifferentialWriteChannel> {
         let collections = self.differential_collections.lock().expect("poisoned");
-        match collections.get(&id) {
-            Some((tx, _, _)) => tx.clone(),
-            None => panic!("missing differential collection: {id}"),
-        }
+        collections.get(&id).map(|(tx, _, _)| tx.clone())
     }
 
     /// Appends `updates` to the append-only collection identified by `id`, at
@@ -423,15 +534,6 @@ impl CollectionManager {
         }
     }
 
-    /// Appends the given `updates` to the differential collection identified by `id`.
-    ///
-    /// # Panics
-    /// - If `id` does not belong to a differential collection.
-    /// - If the collection closed.
-    pub(super) fn differential_append(&self, id: GlobalId, updates: Vec<(Row, Diff)>) {
-        self.differential_write(id, StorageWriteOp::Append { updates })
-    }
-
     /// Returns a [`MonotonicAppender`] that can be used to monotonically append updates to the
     /// collection correlated with `id`.
     pub(super) fn monotonic_appender(
@@ -460,12 +562,29 @@ impl CollectionManager {
     }
 }
 
+/// `replica_id` is non-NULL for replicated sources and NULL exclusively for
+/// webhooks, including retained history. The lifecycle controller owns only the
+/// replicated partition of MZ_SOURCE_STATISTICS_RAW_DESC.
+fn owns_replicated_source_statistics(row: &Row) -> bool {
+    !row.iter()
+        .nth(1)
+        .expect("source statistics replica_id")
+        .is_null()
+}
+
 pub(crate) struct DifferentialIntrospectionConfig {
     pub(crate) recent_upper: Antichain<Timestamp>,
     pub(crate) introspection_type: IntrospectionType,
     pub(crate) storage_collections: Arc<dyn StorageCollections + Send + Sync>,
     pub(crate) collection_manager: collection_mgmt::CollectionManager,
-    pub(crate) source_statistics: Arc<Mutex<statistics::SourceStatistics>>,
+    pub(crate) source_statistics: Arc<
+        Mutex<
+            BTreeMap<
+                (GlobalId, Option<ReplicaId>),
+                mz_storage_client::statistics::ControllerSourceStatistics,
+            >,
+        >,
+    >,
     pub(crate) sink_statistics:
         Arc<Mutex<BTreeMap<(GlobalId, Option<ReplicaId>), ControllerSinkStatistics>>>,
     pub(crate) statistics_interval: Duration,
@@ -477,10 +596,6 @@ pub(crate) struct DifferentialIntrospectionConfig {
 
 /// A task that will make it so that the state in persist matches the desired
 /// state and continuously bump the upper for the specified collection.
-///
-/// NOTE: This implementation is a bit clunky, and could be optimized by not keeping
-/// all of desired in memory (see commend below). It is meant to showcase the
-/// general approach.
 struct DifferentialWriteTask<R>
 where
     R: FnMut() -> Pin<
@@ -495,6 +610,10 @@ where
 
     /// For getting a [`ReadHandle`] to sync our state to persist contents.
     read_handle_fn: R,
+
+    /// Stable partition of the shard that this writer may reconcile.
+    owned: fn(&Row) -> bool,
+    row_scope: RowScope,
 
     read_only: bool,
 
@@ -513,25 +632,20 @@ where
 
     /// The contents of the collection as it should be according to whoever is
     /// driving us around.
-    // This is memory inefficient: we always keep a full copy of
-    // desired, so that we can re-derive a to_write if/when someone else
-    // writes to persist and we notice because of an upper conflict.
-    // This is optimized for the case where we rarely have more than one
-    // writer.
-    //
-    // We can optimize for a multi-writer case by keeping an open
-    // ReadHandle and continually reading updates from persist, updating
-    // a desired in place. Similar to the self-correcting persist_sink.
-    desired: Vec<(Row, Diff)>,
+    desired: BTreeMap<Row, Diff>,
 
-    /// Updates that we have to write when next writing to persist. This is
-    /// determined by looking at what is desired and what is in persist.
-    to_write: Vec<(Row, Diff)>,
+    /// One snapshot followed by incremental updates, including our own writes.
+    /// The observed map is complete through `observed_upper`, not necessarily
+    /// through the write handle's most recently observed upper.
+    observed: BTreeMap<Row, Diff>,
+    observed_upper: Timestamp,
+    // The listen retains a leased since and advances it as progress is consumed.
+    // Lease expiry follows Persist's normal reader recovery contract.
+    subscription: Option<Subscribe<SourceData, (), Timestamp, StorageDiff>>,
 
     /// Current upper of the persist shard. We keep track of this so that we
     /// realize when someone else writes to the shard, in which case we have to
-    /// update our state of the world, that is update our `to_write` based on
-    /// `desired` and the contents of the persist shard.
+    /// refresh the incremental observation before preparing another append.
     current_upper: Timestamp,
 }
 
@@ -551,7 +665,9 @@ where
         read_handle_fn: R,
         read_only: bool,
         now: NowFn,
-        introspection_config: DifferentialIntrospectionConfig,
+        owned: fn(&Row) -> bool,
+        row_scope: RowScope,
+        initialize: BoxFuture<'static, ()>,
     ) -> (DifferentialWriteChannel, WriteTask, ShutdownSender) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -562,13 +678,17 @@ where
             id,
             write_handle,
             read_handle_fn,
+            owned,
+            row_scope,
             read_only,
             now,
             upper_tick_interval,
             cmd_rx: rx,
             shutdown_rx,
-            desired: Vec::new(),
-            to_write: Vec::new(),
+            desired: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            observed_upper: Timestamp::MIN,
+            subscription: None,
             current_upper: Timestamp::MIN,
         };
 
@@ -576,7 +696,7 @@ where
             || format!("CollectionManager-differential_write_task-{id}"),
             async move {
                 if !task.read_only {
-                    task.prepare(introspection_config).await;
+                    initialize.await;
                 }
                 let res = task.run().await;
 
@@ -602,60 +722,68 @@ where
     ///
     /// This might include consolidation, deleting older entries or seeding
     /// in-memory state of, say, scrapers, with current collection contents.
-    async fn prepare(&self, introspection_config: DifferentialIntrospectionConfig) {
-        tracing::info!(%self.id, ?introspection_config.introspection_type, "preparing differential introspection collection for writes");
+    async fn prepare(
+        id: GlobalId,
+        introspection_config: DifferentialIntrospectionConfig,
+        row_scope: RowScope,
+    ) {
+        tracing::info!(%id, ?introspection_config.introspection_type, "preparing differential introspection collection for writes");
 
         match introspection_config.introspection_type {
             IntrospectionType::ShardMapping => {
-                // Done by the `append_shard_mappings` call.
-            }
-            IntrospectionType::Frontiers | IntrospectionType::ReplicaFrontiers => {
-                // Differential collections start with an empty
-                // desired state. No need to manually reset.
+                // No native publisher. The public mapping is catalog-derived.
             }
             IntrospectionType::StorageSourceStatistics => {
                 let prev = snapshot_statistics(
-                    self.id,
+                    id,
                     introspection_config.recent_upper,
                     &introspection_config.storage_collections,
                 )
                 .await;
+                // Restore only this deployment's replicated partition. Scrapers
+                // consume producer rows and must never inherit peer counters.
+                let prev = prev
+                    .into_iter()
+                    .filter(|row| row_scope.owns(row))
+                    .map(|row| row_scope.producer_row(&row).into_owned())
+                    .filter(owns_replicated_source_statistics)
+                    .collect();
 
                 let scraper_token = statistics::spawn_statistics_scraper(
-                    self.id.clone(),
+                    id,
                     // These do a shallow copy.
                     introspection_config.collection_manager,
                     Arc::clone(&introspection_config.source_statistics),
                     prev,
-                    introspection_config.statistics_interval.clone(),
-                    introspection_config.statistics_interval_receiver.clone(),
+                    introspection_config.statistics_interval,
+                    introspection_config.statistics_interval_receiver,
                     introspection_config.statistics_retention_duration,
                     introspection_config.metrics,
                 );
-                let web_token = statistics::spawn_webhook_statistics_scraper(
-                    introspection_config.source_statistics,
-                    introspection_config.statistics_interval,
-                    introspection_config.statistics_interval_receiver,
-                );
 
-                // Make sure these are dropped when the controller is
+                // Make sure this is dropped when the controller is
                 // dropped, so that the internal task will stop.
                 introspection_config
                     .introspection_tokens
                     .lock()
                     .expect("poisoned")
-                    .insert(self.id, Box::new((scraper_token, web_token)));
+                    .insert(id, scraper_token);
             }
             IntrospectionType::StorageSinkStatistics => {
                 let prev = snapshot_statistics(
-                    self.id,
+                    id,
                     introspection_config.recent_upper,
                     &introspection_config.storage_collections,
                 )
                 .await;
+                let prev = prev
+                    .into_iter()
+                    .filter(|row| row_scope.owns(row))
+                    .map(|row| row_scope.producer_row(&row).into_owned())
+                    .collect();
 
                 let scraper_token = statistics::spawn_statistics_scraper(
-                    self.id.clone(),
+                    id,
                     introspection_config.collection_manager,
                     Arc::clone(&introspection_config.sink_statistics),
                     prev,
@@ -671,7 +799,7 @@ where
                     .introspection_tokens
                     .lock()
                     .expect("poisoned")
-                    .insert(self.id, scraper_token);
+                    .insert(id, scraper_token);
             }
 
             IntrospectionType::ComputeDependencies
@@ -692,6 +820,9 @@ where
             | introspection_type @ IntrospectionType::SessionHistory
             | introspection_type @ IntrospectionType::StatementLifecycleHistory
             | introspection_type @ IntrospectionType::SqlText
+            | introspection_type @ IntrospectionType::StorageFrontierObservations
+            | introspection_type @ IntrospectionType::ReplicaFrontierObservations
+            | introspection_type @ IntrospectionType::StorageStatuses
             | introspection_type @ IntrospectionType::SourceStatusHistory
             | introspection_type @ IntrospectionType::SinkStatusHistory
             | introspection_type @ IntrospectionType::PrivatelinkConnectionStatusHistory
@@ -702,320 +833,327 @@ where
     }
 
     async fn run(mut self) -> ControlFlow<String> {
-        let mut updates = Vec::new();
+        let mut responders = Vec::new();
+        let mut retry_at = None;
+        let mut attempts = 0u32;
+        let mut next_write = Instant::now();
+        let mut commands_open = true;
         loop {
+            if !commands_open && responders.is_empty() {
+                return ControlFlow::Break("sender has been dropped".to_string());
+            }
             tokio::select! {
-                // Prefer sending actual updates over just bumping the upper,
-                // because sending updates also bump the upper.
                 biased;
-
-                // Listen for a shutdown signal so we can gracefully cleanup.
                 _ = &mut self.shutdown_rx => {
-                    self.handle_shutdown();
-
+                    self.handle_shutdown(responders);
                     return ControlFlow::Break("graceful shutdown".to_string());
                 }
-
-                // Pull a chunk of queued updates off the channel.
-                () = recv_all_commands(&mut self.cmd_rx, &mut updates) => {
-                    if updates.is_empty() {
-                        // Sender has been dropped, which means the collection
-                        // should have been unregistered, break out of the run
-                        // loop if we weren't already aborted.
-                        return ControlFlow::Break("sender has been dropped".to_string());
+                _ = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
                     }
-                    self.handle_updates(&mut updates).await?;
-                }
+                } => {
+                    // Once a subscription protects our observed state, first
+                    // attempts rely on CAS to reject unseen peer writes. Initial
+                    // acquisition and retries still refresh. After contention,
+                    // do so AFTER backoff: peers can advance while we sleep.
+                    let upper = if attempts == 0 && self.subscription.is_some() {
+                        self.write_handle.shared_upper()
+                    } else {
+                        self.write_handle.fetch_recent_upper().await.clone()
+                    };
+                    let Some(target) = upper.as_option().copied() else {
+                        self.handle_shutdown(responders);
+                        return ControlFlow::Break("upper is the empty antichain".to_string());
+                    };
+                    let mut commands = Vec::new();
+                    let stopped = {
+                        let refresh = Self::sync_to_persist(
+                            &mut self.read_handle_fn,
+                            &mut self.subscription,
+                            &mut self.observed,
+                            &mut self.observed_upper,
+                            target,
+                            self.row_scope,
+                            self.owned,
+                        );
+                        tokio::pin!(refresh);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut self.shutdown_rx => break true,
+                                // Keep the SAME read future alive across command
+                                // arrivals. Subscribe::next and fetching leased
+                                // parts must not be cancelled and restarted.
+                                open = &mut refresh => break !open,
+                                Some(command) = self.cmd_rx.recv() => commands.push(command),
+                            }
+                        }
+                    };
+                    if stopped {
+                        responders.extend(commands.into_iter().map(|(_, tx)| tx));
+                        self.handle_shutdown(responders);
+                        return ControlFlow::Break("graceful shutdown".to_string());
+                    }
+                    self.current_upper = std::cmp::max(target, self.observed_upper);
+                    for (op, tx) in commands {
+                        self.apply_write_op(op).await;
+                        responders.push(tx);
+                    }
 
-                // If we haven't received any updates, then we'll move the upper forward.
-                _ = self.upper_tick_interval.tick() => {
-                    if self.read_only {
-                        // Not bumping uppers while in read-only mode.
+                    // A peer can satisfy a timer's empty advancement. It cannot
+                    // acknowledge commands, even when their net delta is empty.
+                    if responders.is_empty()
+                        && Timestamp::from((self.now)()) <= self.current_upper
+                    {
+                        retry_at = None;
+                        attempts = 0;
                         continue;
                     }
-                    self.tick_upper().await?;
-                },
+                    let started = Instant::now();
+                    match self.write_to_persist().await {
+                        Ok(()) => {
+                            notify_listeners(std::mem::take(&mut responders), || Ok(()));
+                            retry_at = None;
+                            attempts = 0;
+                            next_write =
+                                started + STORAGE_MANAGED_COLLECTIONS_BATCH_DURATION_DEFAULT;
+                        }
+                        Err(current_upper) => {
+                            attempts += 1;
+                            tracing::debug!(
+                                id = %self.id, attempts,
+                                expected_upper = %self.current_upper,
+                                ?current_upper, "differential append contended"
+                            );
+                            if current_upper.is_empty() {
+                                self.handle_shutdown(responders);
+                                return ControlFlow::Break("upper is the empty antichain".to_string());
+                            }
+                            if attempts >= 20 {
+                                let invalid_upper = InvalidUpper { id: self.id, current_upper };
+                                notify_listeners(std::mem::take(&mut responders), || {
+                                    Err(StorageError::InvalidUppers(vec![invalid_upper.clone()]))
+                                });
+                                error!("exhausted retries when appending to managed collection {}", self.id);
+                                retry_at = None;
+                                attempts = 0;
+                            } else {
+                                let seconds = 1.25_f64
+                                    .powi(i32::try_from(attempts - 1).unwrap())
+                                    .min(3.0);
+                                retry_at = Some(Instant::now() + Duration::from_secs_f64(seconds));
+                            }
+                        }
+                    }
+                }
+                command = self.cmd_rx.recv(), if commands_open => {
+                    let Some((op, tx)) = command else {
+                        // Accepted commands still need a definitive outcome,
+                        // even if their producer has dropped the send channel.
+                        commands_open = false;
+                        continue;
+                    };
+                    let mut commands = vec![(op, tx)];
+                    for _ in 1..1024 {
+                        let Ok(command) = self.cmd_rx.try_recv() else { break };
+                        commands.push(command);
+                    }
+                    for (op, tx) in commands {
+                        self.apply_write_op(op).await;
+                        if !self.read_only {
+                            responders.push(tx);
+                        }
+                    }
+                    if !self.read_only {
+                        retry_at.get_or_insert(next_write);
+                        self.upper_tick_interval.reset();
+                    }
+                }
+                _ = self.upper_tick_interval.tick() => {
+                    if !self.read_only && Timestamp::from((self.now)()) > self.current_upper {
+                        retry_at.get_or_insert(next_write);
+                    }
+                }
             }
+            // Ready command channels and in-memory Persist can otherwise keep
+            // this loop on the executor indefinitely.
+            tokio::task::yield_now().await;
         }
     }
 
-    async fn tick_upper(&mut self) -> ControlFlow<String> {
-        let now = Timestamp::from((self.now)());
-
-        if now <= self.current_upper {
-            // Upper is already further along than current wall-clock time, no
-            // need to bump it.
-            return ControlFlow::Continue(());
-        }
-
-        assert!(!self.read_only);
-        let res = self
-            .write_handle
-            .compare_and_append_batch(
-                &mut [],
-                Antichain::from_elem(self.current_upper),
-                Antichain::from_elem(now),
-                true,
-            )
-            .await
-            .expect("valid usage");
-        match res {
-            // All good!
-            Ok(()) => {
-                tracing::debug!(%self.id, "bumped upper of differential collection");
-                self.current_upper = now;
-            }
-            Err(err) => {
-                // Someone else wrote to the collection or bumped the upper. We
-                // need to sync to latest persist state and potentially patch up
-                // our `to_write`, based on what we learn and `desired`.
-
-                let actual_upper = if let Some(ts) = err.current.as_option() {
-                    *ts
-                } else {
-                    return ControlFlow::Break("upper is the empty antichain".to_string());
-                };
-
-                tracing::info!(%self.id, ?actual_upper, expected_upper = ?self.current_upper, "upper mismatch while bumping upper, syncing to persist state");
-
-                self.current_upper = actual_upper;
-
-                self.sync_to_persist().await;
-            }
-        }
-
-        ControlFlow::Continue(())
-    }
-
-    fn handle_shutdown(&mut self) {
-        let mut senders = Vec::new();
-
-        // Prevent new messages from being sent.
+    fn handle_shutdown(&mut self, mut senders: Vec<oneshot::Sender<Result<(), StorageError>>>) {
         self.cmd_rx.close();
-
-        // Get as many waiting senders as possible.
         while let Ok((_batch, sender)) = self.cmd_rx.try_recv() {
             senders.push(sender);
         }
-
-        // Notify them that this collection is closed.
-        //
-        // Note: if a task is shutting down, that indicates the source has been
-        // dropped, at which point the identifier is invalid. Returning this
-        // error provides a better user experience.
         notify_listeners(senders, || Err(StorageError::IdentifierInvalid(self.id)));
     }
 
-    async fn handle_updates(
-        &mut self,
-        batch: &mut Vec<(StorageWriteOp, oneshot::Sender<Result<(), StorageError>>)>,
-    ) -> ControlFlow<String> {
-        // Put in place _some_ rate limiting.
-        let batch_duration_ms = STORAGE_MANAGED_COLLECTIONS_BATCH_DURATION_DEFAULT;
-
-        let use_batch_now = Instant::now();
-        let min_time_to_complete = use_batch_now + batch_duration_ms;
-
-        tracing::debug!(
-            ?use_batch_now,
-            ?batch_duration_ms,
-            ?min_time_to_complete,
-            "batch duration",
-        );
-
-        let mut responders = Vec::with_capacity(batch.len());
-        for (op, tx) in batch.drain(..) {
-            self.apply_write_op(op);
-            responders.push(tx);
-        }
-
-        // TODO: Maybe don't do it every time?
-        consolidation::consolidate(&mut self.desired);
-        consolidation::consolidate(&mut self.to_write);
-
-        // Reset the interval which is used to periodically bump the uppers
-        // because the uppers will get bumped with the following update.
-        // This makes it such that we will write at most once every
-        // `interval`.
-        //
-        // For example, let's say our `DEFAULT_TICK` interval is 10, so at
-        // `t + 10`, `t + 20`, ... we'll bump the uppers. If we receive an
-        // update at `t + 3` we want to shift this window so we bump the
-        // uppers at `t + 13`, `t + 23`, ... which resetting the interval
-        // accomplishes.
-        self.upper_tick_interval.reset();
-
-        self.write_to_persist(responders).await?;
-
-        // Wait until our artificial latency has completed.
-        //
-        // Note: if writing to persist took longer than `DEFAULT_TICK` this
-        // await will resolve immediately.
-        tokio::time::sleep_until(min_time_to_complete).await;
-
-        ControlFlow::Continue(())
-    }
-
-    /// Apply the given write operation to the `desired`/`to_write` state.
-    fn apply_write_op(&mut self, op: StorageWriteOp) {
+    async fn apply_write_op(&mut self, op: StorageWriteOp) {
         match op {
             StorageWriteOp::Append { updates } => {
-                self.desired.extend_from_slice(&updates);
-                self.to_write.extend(updates);
+                for (index, (row, diff)) in updates.into_iter().enumerate() {
+                    assert!(
+                        (self.owned)(&row),
+                        "appended row outside differential writer partition"
+                    );
+                    Self::update_state(&mut self.desired, self.row_scope.encode(row), diff);
+                    if index % 1024 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
             }
             StorageWriteOp::Delete { filter } => {
-                let to_delete = self.desired.extract_if(.., |(row, _)| filter(row));
-                let retractions = to_delete.map(|(row, diff)| (row, -diff));
-                self.to_write.extend(retractions);
-            }
-        }
-    }
-
-    /// Attempt to write what is currently in [Self::to_write] to persist,
-    /// retrying and re-syncing to persist when necessary, that is when the
-    /// upper was not what we expected.
-    async fn write_to_persist(
-        &mut self,
-        responders: Vec<oneshot::Sender<Result<(), StorageError>>>,
-    ) -> ControlFlow<String> {
-        if self.read_only {
-            tracing::debug!(%self.id, "not writing to differential collection: read-only");
-            // Not attempting to write while in read-only mode.
-            return ControlFlow::Continue(());
-        }
-
-        // We'll try really hard to succeed, but eventually stop.
-        //
-        // Note: it's very rare we should ever need to retry, and if we need to
-        // retry it should only take 1 or 2 attempts. We set `max_tries` to be
-        // high though because if we hit some edge case we want to try hard to
-        // commit the data.
-        let retries = Retry::default()
-            .initial_backoff(Duration::from_secs(1))
-            .clamp_backoff(Duration::from_secs(3))
-            .factor(1.25)
-            .max_tries(20)
-            .into_retry_stream();
-        let mut retries = Box::pin(retries);
-
-        loop {
-            // Append updates to persist!
-            let now = Timestamp::from((self.now)());
-            let new_upper = std::cmp::max(now, self.current_upper.step_forward());
-
-            let updates_to_write = self
-                .to_write
-                .iter()
-                .map(|(row, diff)| {
-                    (
-                        (SourceData(Ok(row.clone())), ()),
-                        self.current_upper,
-                        diff.into_inner(),
-                    )
-                })
-                .collect::<Vec<_>>();
-
-            assert!(!self.read_only);
-            let res = self
-                .write_handle
-                .compare_and_append(
-                    updates_to_write,
-                    Antichain::from_elem(self.current_upper),
-                    Antichain::from_elem(new_upper),
-                )
-                .await
-                .expect("valid usage");
-            match res {
-                // Everything was successful!
-                Ok(()) => {
-                    // Notify all of our listeners.
-                    notify_listeners(responders, || Ok(()));
-
-                    self.current_upper = new_upper;
-
-                    // Very important! This is empty at steady state, while
-                    // desired keeps an in-memory copy of desired state.
-                    self.to_write.clear();
-
-                    tracing::debug!(%self.id, "appended to differential collection");
-
-                    // Break out of the retry loop so we can wait for more data.
-                    break;
-                }
-                // Failed to write to some collections,
-                Err(err) => {
-                    // Someone else wrote to the collection. We need to read
-                    // from persist and update to_write based on that and the
-                    // desired state.
-                    let actual_upper = if let Some(ts) = err.current.as_option() {
-                        *ts
-                    } else {
-                        return ControlFlow::Break("upper is the empty antichain".to_string());
-                    };
-
-                    tracing::info!(%self.id, ?actual_upper, expected_upper = ?self.current_upper, "retrying append for differential collection");
-
-                    // We've exhausted all of our retries, notify listeners and
-                    // break out of the retry loop so we can wait for more data.
-                    if retries.next().await.is_none() {
-                        let invalid_upper = InvalidUpper {
-                            id: self.id,
-                            current_upper: err.current,
-                        };
-                        notify_listeners(responders, || {
-                            Err(StorageError::InvalidUppers(vec![invalid_upper.clone()]))
-                        });
-                        error!(
-                            "exhausted retries when appending to managed collection {}",
-                            self.id
-                        );
-                        break;
+                // Walk all entries cooperatively, including rows the filter
+                // does not match. Producers still see their unencoded rows.
+                let desired = std::mem::take(&mut self.desired);
+                for (index, (row, diff)) in desired.into_iter().enumerate() {
+                    if !filter(&self.row_scope.producer_row(&row)) {
+                        self.desired.insert(row, diff);
                     }
-
-                    self.current_upper = actual_upper;
-
-                    self.sync_to_persist().await;
-
-                    debug!(
-                        "Retrying invalid-uppers error while appending to differential collection {}",
-                        self.id
-                    );
+                    if index % 1024 == 0 {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
         }
-
-        ControlFlow::Continue(())
     }
 
-    /// Re-derives [Self::to_write] by looking at [Self::desired] and the
-    /// current state in persist. We want to insert everything in desired and
-    /// retract everything in persist. But ideally most of that cancels out in
-    /// consolidation.
-    ///
-    /// To be called when a `compare_and_append` failed because the upper didn't
-    /// match what we expected.
-    async fn sync_to_persist(&mut self) {
-        let mut read_handle = (self.read_handle_fn)().await;
-        let as_of = self.current_upper.step_back().unwrap_or(Timestamp::MIN);
-        let as_of = Antichain::from_elem(as_of);
-        let snapshot = read_handle.snapshot_and_fetch(as_of).await;
-
-        let mut negated_oks = match snapshot {
-            Ok(contents) => {
-                let mut snapshot = Vec::with_capacity(contents.len());
-                for ((data, _), _, diff) in contents {
-                    let row = data.0.unwrap();
-                    snapshot.push((row, -Diff::from(diff)));
+    fn update_state(state: &mut BTreeMap<Row, Diff>, row: Row, diff: Diff) {
+        use std::collections::btree_map::Entry;
+        match state.entry(row) {
+            Entry::Vacant(entry) => {
+                if diff != Diff::ZERO {
+                    entry.insert(diff);
                 }
-                snapshot
             }
-            Err(e) => panic!("read before since: {e:?}"),
-        };
+            Entry::Occupied(mut entry) => {
+                *entry.get_mut() += diff;
+                if *entry.get() == Diff::ZERO {
+                    entry.remove();
+                }
+            }
+        }
+    }
 
-        self.to_write.clear();
-        self.to_write.extend(self.desired.iter().cloned());
-        self.to_write.append(&mut negated_oks);
-        consolidation::consolidate(&mut self.to_write);
+    /// Submit one attempt. Once submitted, an append is never selected against
+    /// commands or shutdown: its definitive result determines acknowledgements.
+    async fn write_to_persist(&mut self) -> Result<(), Antichain<Timestamp>> {
+        assert!(!self.read_only);
+        let mut updates = Vec::new();
+        // Both states are ordered. Merge rather than doing a tree lookup for
+        // every row on each retry, including large frontier collections.
+        let mut desired = self.desired.iter().peekable();
+        let mut observed = self.observed.iter().peekable();
+        let mut processed = 0usize;
+        loop {
+            let (row, diff) = match (desired.peek(), observed.peek()) {
+                (Some((left, _)), Some((right, _))) if left == right => {
+                    let (row, want) = desired.next().expect("peeked desired row");
+                    let (_, have) = observed.next().expect("peeked observed row");
+                    (row, *want - *have)
+                }
+                (Some((left, _)), Some((right, _))) if left > right => {
+                    let (row, diff) = observed.next().expect("peeked observed row");
+                    (row, -*diff)
+                }
+                (Some(_), _) => {
+                    let (row, diff) = desired.next().expect("peeked desired row");
+                    (row, *diff)
+                }
+                (None, Some(_)) => {
+                    let (row, diff) = observed.next().expect("peeked observed row");
+                    (row, -*diff)
+                }
+                (None, None) => break,
+            };
+            if diff != Diff::ZERO {
+                updates.push((
+                    (SourceData(Ok(row.clone())), ()),
+                    self.current_upper,
+                    diff.into_inner(),
+                ));
+            }
+            processed += 1;
+            if processed % 1024 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let new_upper = std::cmp::max(
+            Timestamp::from((self.now)()),
+            self.current_upper.step_forward(),
+        );
+        self.write_handle
+            .compare_and_append(
+                updates,
+                Antichain::from_elem(self.current_upper),
+                Antichain::from_elem(new_upper),
+            )
+            .await
+            .expect("valid usage")
+            .map_err(|err| err.current)?;
+        self.current_upper = new_upper;
+        Ok(())
+    }
+
+    /// Retain a single snapshot plus listen across attempts. Read all events
+    /// through a progress frontier before using the observed state for a write.
+    /// Callers must retain this future across command selection, or drop the
+    /// whole task, because Persist reads are not cancellation safe.
+    async fn sync_to_persist(
+        read_handle_fn: &mut R,
+        subscription: &mut Option<Subscribe<SourceData, (), Timestamp, StorageDiff>>,
+        observed: &mut BTreeMap<Row, Diff>,
+        observed_upper: &mut Timestamp,
+        target: Timestamp,
+        row_scope: RowScope,
+        owned: fn(&Row) -> bool,
+    ) -> bool {
+        if target <= *observed_upper {
+            return true;
+        }
+        if subscription.is_none() {
+            let reader = read_handle_fn().await;
+            let as_of = target.step_back().expect("non-minimum target");
+            *subscription = Some(
+                reader
+                    .subscribe(Antichain::from_elem(as_of))
+                    .await
+                    .expect("read before since"),
+            );
+        }
+        let subscription = subscription.as_mut().expect("initialized above");
+        while *observed_upper < target {
+            for event in subscription.next(None).await {
+                match event {
+                    ListenEvent::Updates(parts) => {
+                        for part in parts {
+                            let fetched = subscription.fetch_batch_part(part).await;
+                            for (index, ((data, ()), _, diff)) in fetched.enumerate() {
+                                let row = data.0.expect("valid introspection row");
+                                if row_scope.owns(&row) && owned(&row_scope.producer_row(&row)) {
+                                    Self::update_state(observed, row, Diff::from(diff));
+                                }
+                                if index % 1024 == 0 {
+                                    tokio::task::yield_now().await;
+                                }
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    ListenEvent::Progress(upper) => {
+                        let Some(upper) = upper.as_option() else {
+                            return false;
+                        };
+                        *observed_upper = *upper;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        true
     }
 }
 
@@ -1047,6 +1185,7 @@ struct AppendOnlyWriteTask {
     shutdown_rx: oneshot::Receiver<()>,
     /// If this collection deduplicates statuses, this map is used to track the previous status.
     previous_statuses: Option<BTreeMap<(GlobalId, Option<ReplicaId>), Status>>,
+    row_scope: RowScope,
 }
 
 impl AppendOnlyWriteTask {
@@ -1063,10 +1202,28 @@ impl AppendOnlyWriteTask {
         read_only: bool,
         now: NowFn,
         user_batch_duration_ms: Arc<AtomicU64>,
+        native_deployment: Option<u64>,
         introspection_config: Option<AppendOnlyIntrospectionConfig>,
     ) -> (AppendOnlyWriteChannel, WriteTask, ShutdownSender) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let row_scope = match introspection_config.as_ref().map(|c| c.introspection_type) {
+            Some(IntrospectionType::SourceStatusHistory | IntrospectionType::SinkStatusHistory) => {
+                RowScope::NullableReplica {
+                    generation: native_deployment,
+                    replica_column: 5,
+                }
+            }
+            Some(
+                IntrospectionType::ReplicaStatusHistory | IntrospectionType::ReplicaMetricsHistory,
+            ) => RowScope::Deployment(native_deployment),
+            Some(IntrospectionType::WallclockLagHistory) => RowScope::NullableReplica {
+                generation: native_deployment,
+                replica_column: 1,
+            },
+            _ => RowScope::Unscoped,
+        };
 
         let previous_statuses: Option<BTreeMap<(GlobalId, Option<ReplicaId>), Status>> =
             match introspection_config
@@ -1086,11 +1243,12 @@ impl AppendOnlyWriteTask {
                 | Some(IntrospectionType::SessionHistory)
                 | Some(IntrospectionType::StatementLifecycleHistory)
                 | Some(IntrospectionType::SqlText)
+                | Some(IntrospectionType::StorageFrontierObservations)
+                | Some(IntrospectionType::ReplicaFrontierObservations)
+                | Some(IntrospectionType::StorageStatuses)
                 | None => None,
 
                 Some(introspection_type @ IntrospectionType::ShardMapping)
-                | Some(introspection_type @ IntrospectionType::Frontiers)
-                | Some(introspection_type @ IntrospectionType::ReplicaFrontiers)
                 | Some(introspection_type @ IntrospectionType::StorageSourceStatistics)
                 | Some(introspection_type @ IntrospectionType::StorageSinkStatistics)
                 | Some(introspection_type @ IntrospectionType::ComputeDependencies)
@@ -1112,6 +1270,7 @@ impl AppendOnlyWriteTask {
             now,
             user_batch_duration_ms,
             previous_statuses,
+            row_scope,
         };
 
         let handle = mz_ore::task::spawn(
@@ -1201,6 +1360,10 @@ impl AppendOnlyWriteTask {
                 Vec::new()
             }
 
+            // Current rows belong to executions, not historical-event retention.
+            IntrospectionType::StorageStatuses
+            | IntrospectionType::ReplicaFrontierObservations
+            | IntrospectionType::StorageFrontierObservations => Vec::new(),
             IntrospectionType::SourceStatusHistory => {
                 let last_status_per_id = partially_truncate_status_history(
                     self.id,
@@ -1219,9 +1382,10 @@ impl AppendOnlyWriteTask {
 
                 last_status_per_id
                     .into_iter()
-                    .map(|(id, row)| {
+                    .filter(|(_, row)| self.row_scope.owns(row))
+                    .map(|((id, replica_id, _generation), row)| {
                         (
-                            id,
+                            (id, replica_id),
                             Status::from_str(
                                 row.iter()
                                     .nth(status_col)
@@ -1251,9 +1415,10 @@ impl AppendOnlyWriteTask {
 
                 last_status_per_id
                     .into_iter()
-                    .map(|(id, row)| {
+                    .filter(|(_, row)| self.row_scope.owns(row))
+                    .map(|((id, replica_id, _generation), row)| {
                         (
-                            id,
+                            (id, replica_id),
                             Status::from_str(
                                 row.iter()
                                     .nth(status_col)
@@ -1267,8 +1432,6 @@ impl AppendOnlyWriteTask {
             }
 
             introspection_type @ IntrospectionType::ShardMapping
-            | introspection_type @ IntrospectionType::Frontiers
-            | introspection_type @ IntrospectionType::ReplicaFrontiers
             | introspection_type @ IntrospectionType::StorageSourceStatistics
             | introspection_type @ IntrospectionType::StorageSinkStatistics
             | introspection_type @ IntrospectionType::ComputeDependencies
@@ -1453,7 +1616,13 @@ impl AppendOnlyWriteTask {
             updates
         };
 
-        updates.into_iter().map(AppendOnlyUpdate::into_row)
+        // Producers and deduplication use unqualified rows. Retention writes its
+        // complete persisted retractions directly, without passing this seam.
+        let row_scope = self.row_scope;
+        updates
+            .into_iter()
+            .map(AppendOnlyUpdate::into_row)
+            .map(move |(row, diff)| (row_scope.encode(row), diff))
     }
 }
 
@@ -1542,18 +1711,36 @@ async fn partially_truncate_metrics_history(
     }
 
     let mut updates = builder.finish(Antichain::from_elem(new_upper_ts)).await?;
-    let mut batches = vec![&mut updates];
+    append_metrics_retractions(id, write_handle, &mut updates, old_upper_ts).await;
+    Ok(())
+}
 
-    write_handle
+/// Apply snapshot-derived retractions only if that snapshot is still current.
+/// A competing writer makes this retention pass obsolete, not erroneous.
+async fn append_metrics_retractions(
+    id: GlobalId,
+    write_handle: &mut WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+    updates: &mut Batch<SourceData, (), Timestamp, StorageDiff>,
+    expected_upper: Timestamp,
+) {
+    let result = write_handle
         .compare_and_append_batch(
-            batches.as_mut_slice(),
-            Antichain::from_elem(old_upper_ts),
-            Antichain::from_elem(new_upper_ts),
+            &mut [updates],
+            Antichain::from_elem(expected_upper),
+            Antichain::from_elem(expected_upper.step_forward()),
             true,
         )
         .await
-        .expect("valid usage")
-        .map_err(|e| anyhow!("appending retractions: {e:?}"))
+        .expect("valid usage");
+    if let Err(error) = result {
+        // Like status-history retention, skip this pass if another adapter
+        // appended or advanced the upper. Never rebase these retractions onto
+        // newer contents: another collector may already have removed the rows.
+        info!(
+            %id, ?expected_upper, current_upper = ?error.current,
+            "failed to append partial metrics truncation",
+        );
+    }
 }
 
 /// Effectively truncates the status history shard based on its retention policy.
@@ -1737,50 +1924,6 @@ where
         .collect()
 }
 
-async fn monotonic_append(
-    write_handle: &mut WriteHandle<SourceData, (), Timestamp, StorageDiff>,
-    updates: Vec<TimestamplessUpdate>,
-    at_least: Timestamp,
-) {
-    let mut expected_upper = write_handle.shared_upper();
-    loop {
-        if updates.is_empty() && expected_upper.is_empty() {
-            // Ignore timestamp advancement for
-            // closed collections. TODO? Make this a
-            // correctable error
-            return;
-        }
-
-        let upper = expected_upper
-            .into_option()
-            .expect("cannot append data to closed collection");
-
-        let lower = std::cmp::max(upper, at_least);
-        let new_upper = lower.step_forward();
-        let updates = updates
-            .iter()
-            .map(|TimestamplessUpdate { row, diff }| {
-                ((SourceData(Ok(row.clone())), ()), lower, diff.into_inner())
-            })
-            .collect::<Vec<_>>();
-        let res = write_handle
-            .compare_and_append(
-                updates,
-                Antichain::from_elem(upper),
-                Antichain::from_elem(new_upper),
-            )
-            .await
-            .expect("valid usage");
-        match res {
-            Ok(()) => return,
-            Err(err) => {
-                expected_upper = err.current;
-                continue;
-            }
-        }
-    }
-}
-
 // Helper method for notifying listeners.
 fn notify_listeners<T>(
     responders: impl IntoIterator<Item = oneshot::Sender<T>>,
@@ -1837,8 +1980,767 @@ mod tests {
         MZ_SINK_STATUS_HISTORY_DESC, MZ_SOURCE_STATUS_HISTORY_DESC,
     };
 
+    type TestReadFactory = Box<
+        dyn FnMut() -> BoxFuture<'static, ReadHandle<SourceData, (), Timestamp, StorageDiff>>
+            + Send
+            + Sync,
+    >;
+
+    struct DifferentialFixture {
+        task: DifferentialWriteTask<TestReadFactory>,
+        commands: DifferentialWriteChannel,
+        shutdown: ShutdownSender,
+        peer: WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+        reader: ReadHandle<SourceData, (), Timestamp, StorageDiff>,
+        readers_opened: Arc<AtomicU64>,
+        registry: mz_ore::metrics::MetricsRegistry,
+    }
+
+    impl DifferentialFixture {
+        async fn new(read_gate: Option<Arc<tokio::sync::Notify>>) -> Self {
+            use mz_persist_client::{Diagnostics, ShardId};
+            use mz_persist_types::codec_impls::UnitSchema;
+            use mz_repr::{RelationDesc, SqlScalarType};
+
+            let registry = mz_ore::metrics::MetricsRegistry::new();
+            let client = mz_persist_client::cache::PersistClientCache::new(
+                mz_persist_client::cfg::PersistConfig::new_for_tests(),
+                &registry,
+                |_, _| mz_persist_client::rpc::PubSubClientConnection::noop(),
+            )
+            .open(mz_persist_client::PersistLocation::new_in_mem())
+            .await
+            .unwrap();
+            let shard = ShardId::new();
+            let schema = Arc::new(
+                RelationDesc::builder()
+                    .with_column("v", SqlScalarType::Int64.nullable(false))
+                    .finish(),
+            );
+            let (peer, reader) = client
+                .open::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    Arc::clone(&schema),
+                    Arc::new(UnitSchema),
+                    Diagnostics::for_tests(),
+                    false,
+                )
+                .await
+                .unwrap();
+            let write_handle = client
+                .open_writer(
+                    shard,
+                    Arc::clone(&schema),
+                    Arc::new(UnitSchema),
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .unwrap();
+            let readers_opened = Arc::new(AtomicU64::new(0));
+            let opened = Arc::clone(&readers_opened);
+            let read_handle_fn: TestReadFactory = Box::new(move || {
+                let client = client.clone();
+                let schema = Arc::clone(&schema);
+                let read_gate = read_gate.clone();
+                opened.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if let Some(gate) = read_gate {
+                        gate.notified().await;
+                    }
+                    client
+                        .open_leased_reader(
+                            shard,
+                            schema,
+                            Arc::new(UnitSchema),
+                            Diagnostics::for_tests(),
+                            false,
+                        )
+                        .await
+                        .unwrap()
+                }
+                .boxed()
+            });
+            let (commands, cmd_rx) = mpsc::unbounded_channel();
+            let (shutdown, shutdown_rx) = oneshot::channel();
+            let task = DifferentialWriteTask {
+                id: GlobalId::System(1),
+                write_handle,
+                read_handle_fn,
+                owned: |_| true,
+                row_scope: RowScope::Unscoped,
+                read_only: false,
+                now: NowFn::from(|| 100),
+                upper_tick_interval: tokio::time::interval(Duration::from_millis(DEFAULT_TICK_MS)),
+                cmd_rx,
+                shutdown_rx,
+                desired: BTreeMap::new(),
+                observed: BTreeMap::new(),
+                observed_upper: Timestamp::MIN,
+                subscription: None,
+                current_upper: Timestamp::MIN,
+            };
+            Self {
+                task,
+                commands,
+                shutdown,
+                peer,
+                reader,
+                readers_opened,
+                registry,
+            }
+        }
+    }
+
+    async fn refresh_test_writer(task: &mut DifferentialWriteTask<TestReadFactory>) {
+        let target = *task
+            .write_handle
+            .fetch_recent_upper()
+            .await
+            .as_option()
+            .unwrap();
+        assert!(
+            DifferentialWriteTask::<TestReadFactory>::sync_to_persist(
+                &mut task.read_handle_fn,
+                &mut task.subscription,
+                &mut task.observed,
+                &mut task.observed_upper,
+                target,
+                task.row_scope,
+                task.owned,
+            )
+            .await
+        );
+        task.current_upper = std::cmp::max(target, task.observed_upper);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn differential_contention_retains_incremental_observation() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut fixture = DifferentialFixture::new(None).await;
+            let row = |value| Row::pack_slice(&[Datum::Int64(value)]);
+            fixture
+                .task
+                .apply_write_op(StorageWriteOp::Append {
+                    updates: vec![(row(1), Diff::ONE)],
+                })
+                .await;
+            fixture
+                .peer
+                .compare_and_append(
+                    vec![((SourceData(Ok(row(2))), ()), Timestamp::MIN, 1)],
+                    Antichain::from_elem(Timestamp::MIN),
+                    Antichain::from_elem(Timestamp::from(10)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fixture.task.write_to_persist().await,
+                Err(Antichain::from_elem(Timestamp::from(10)))
+            );
+
+            // A peer advances again during the retry delay. Refresh must use
+            // that new upper, rather than the mismatch's upper of 10.
+            fixture
+                .peer
+                .compare_and_append(
+                    vec![
+                        ((SourceData(Ok(row(2))), ()), Timestamp::from(10), -1),
+                        ((SourceData(Ok(row(3))), ()), Timestamp::from(10), 1),
+                    ],
+                    Antichain::from_elem(Timestamp::from(10)),
+                    Antichain::from_elem(Timestamp::from(20)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            refresh_test_writer(&mut fixture.task).await;
+            assert_eq!(fixture.task.current_upper, Timestamp::from(20));
+            assert_eq!(fixture.task.observed, BTreeMap::from([(row(3), Diff::ONE)]));
+            fixture.task.write_to_persist().await.unwrap();
+
+            // Listening must include our own successful write as well as the
+            // peer's next write, without reopening a reader or duplicating rows.
+            fixture
+                .peer
+                .compare_and_append(
+                    vec![((SourceData(Ok(row(4))), ()), Timestamp::from(100), 1)],
+                    Antichain::from_elem(Timestamp::from(100)),
+                    Antichain::from_elem(Timestamp::from(110)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            refresh_test_writer(&mut fixture.task).await;
+            assert_eq!(
+                fixture.task.observed,
+                BTreeMap::from([(row(1), Diff::ONE), (row(4), Diff::ONE)])
+            );
+            fixture.task.write_to_persist().await.unwrap();
+            let actual = fixture
+                .reader
+                .snapshot_and_fetch(Antichain::from_elem(Timestamp::from(110)))
+                .await
+                .unwrap();
+            assert_eq!(
+                actual
+                    .into_iter()
+                    .map(|((data, ()), _, diff)| (data.0.unwrap(), diff))
+                    .collect::<Vec<_>>(),
+                vec![(row(1), 1)]
+            );
+            assert_eq!(fixture.readers_opened.load(Ordering::Relaxed), 1);
+        })
+        .await
+        .expect("bounded incremental reconciliation");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn differential_peer_tick_does_not_ack_pending_data() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut fixture = DifferentialFixture::new(None).await;
+            let registry = fixture.registry.clone();
+            let upper_reads = || {
+                registry
+                    .gather()
+                    .into_iter()
+                    .find(|family| family.name() == "mz_persist_cmd_fetch_upper_count")
+                    .expect("upper read metric")
+                    .get_metric()[0]
+                    .get_counter()
+                    .value()
+            };
+            // Establish the retained snapshot/listen before measuring warm
+            // attempts. Initial acquisition is still allowed to refresh.
+            fixture
+                .peer
+                .compare_and_append(
+                    Vec::<((SourceData, ()), Timestamp, StorageDiff)>::new(),
+                    Antichain::from_elem(Timestamp::MIN),
+                    Antichain::from_elem(Timestamp::from(10)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            refresh_test_writer(&mut fixture.task).await;
+            fixture
+                .peer
+                .compare_and_append(
+                    Vec::<((SourceData, ()), Timestamp, StorageDiff)>::new(),
+                    Antichain::from_elem(Timestamp::from(10)),
+                    Antichain::from_elem(Timestamp::from(100)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let refreshed = Arc::new(tokio::sync::Notify::new());
+            let signal = Arc::clone(&refreshed);
+            let calls = AtomicU64::new(0);
+            fixture.task.now = NowFn::from(move || {
+                if calls.fetch_add(1, Ordering::Relaxed) > 0 {
+                    signal.notify_one();
+                }
+                100
+            });
+            let before_tick = upper_reads();
+            let task = mz_ore::task::spawn(|| "differential-writer-test", fixture.task.run());
+            refreshed.notified().await;
+            assert_eq!(
+                upper_reads(),
+                before_tick,
+                "peer-supplied empty advancement needs no refresh"
+            );
+            assert_eq!(
+                fixture.peer.fetch_recent_upper().await,
+                &Antichain::from_elem(Timestamp::from(100))
+            );
+
+            let row = Row::pack_slice(&[Datum::Int64(1)]);
+            let before_append = upper_reads();
+            let (tx, rx) = oneshot::channel();
+            fixture
+                .commands
+                .send((
+                    StorageWriteOp::Append {
+                        updates: vec![(row.clone(), Diff::ONE)],
+                    },
+                    tx,
+                ))
+                .unwrap();
+            rx.await.unwrap().unwrap();
+            assert_eq!(
+                upper_reads(),
+                before_append,
+                "uncontended data append needs no refresh"
+            );
+            let upper = *fixture.peer.fetch_recent_upper().await.as_option().unwrap();
+            assert!(upper > Timestamp::from(100));
+            let actual = fixture
+                .reader
+                .snapshot_and_fetch(Antichain::from_elem(upper.step_back().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(
+                actual
+                    .into_iter()
+                    .map(|((data, ()), _, diff)| (data.0.unwrap(), diff))
+                    .collect::<Vec<_>>(),
+                vec![(row, 1)]
+            );
+            fixture.shutdown.send(()).unwrap();
+            assert!(task.await.is_break());
+        })
+        .await
+        .expect("peer advancement is not a data acknowledgement");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn differential_shutdown_during_refresh_rejects_all_commands() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let mut fixture = DifferentialFixture::new(Some(gate)).await;
+            fixture
+                .peer
+                .compare_and_append(
+                    Vec::<((SourceData, ()), Timestamp, StorageDiff)>::new(),
+                    Antichain::from_elem(Timestamp::MIN),
+                    Antichain::from_elem(Timestamp::from(100)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let send = || {
+                let (tx, rx) = oneshot::channel();
+                fixture
+                    .commands
+                    .send((
+                        StorageWriteOp::Append {
+                            updates: vec![(Row::pack_slice(&[Datum::Int64(1)]), Diff::ONE)],
+                        },
+                        tx,
+                    ))
+                    .unwrap();
+                rx
+            };
+            let mut first = send();
+            let task = mz_ore::task::spawn(|| "differential-writer-test", fixture.task.run());
+            while fixture.readers_opened.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let second = send();
+            assert!(matches!(
+                first.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            fixture.shutdown.send(()).unwrap();
+            for response in [first, second] {
+                assert!(matches!(
+                    response.await.unwrap(),
+                    Err(StorageError::IdentifierInvalid(_))
+                ));
+            }
+            assert!(task.await.is_break());
+            assert_eq!(
+                fixture.peer.fetch_recent_upper().await,
+                &Antichain::from_elem(Timestamp::from(100))
+            );
+        })
+        .await
+        .expect("shutdown does not wait for a blocked Persist read");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn metrics_retention_does_not_rebase_after_competing_writes() {
+        use mz_persist_client::{Diagnostics, PersistClient, ShardId};
+        use mz_persist_types::codec_impls::UnitSchema;
+        use mz_repr::{RelationDesc, SqlScalarType};
+
+        // A fresh pass removes its row. A competing append or another collector
+        // invalidates the snapshot, so the stale pass must leave contents alone.
+        for competing_diff in [None, Some(1i64), Some(-1i64)] {
+            let client = PersistClient::new_for_tests().await;
+            let shard = ShardId::new();
+            let schema = Arc::new(
+                RelationDesc::builder()
+                    .with_column("v", SqlScalarType::Int64.nullable(false))
+                    .finish(),
+            );
+            let (mut writer, mut reader) = client
+                .open::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    Arc::clone(&schema),
+                    Arc::new(UnitSchema),
+                    Diagnostics::for_tests(),
+                    false,
+                )
+                .await
+                .unwrap();
+            let old = SourceData(Ok(Row::pack_slice(&[Datum::Int64(1)])));
+            let new = SourceData(Ok(Row::pack_slice(&[Datum::Int64(2)])));
+            writer
+                .compare_and_append(
+                    vec![((old.clone(), ()), Timestamp::MIN, 1)],
+                    Antichain::from_elem(Timestamp::MIN),
+                    Antichain::from_elem(Timestamp::from(1)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+
+            let upper = Timestamp::from(1);
+            let mut builder = writer.builder(Antichain::from_elem(upper));
+            builder.add(&old, &(), &upper, &-1).await.unwrap();
+            let mut retractions = builder
+                .finish(Antichain::from_elem(upper.step_forward()))
+                .await
+                .unwrap();
+            if let Some(diff) = competing_diff {
+                let mut peer = client
+                    .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                        shard,
+                        Arc::clone(&schema),
+                        Arc::new(UnitSchema),
+                        Diagnostics::for_tests(),
+                    )
+                    .await
+                    .unwrap();
+                let data = if diff > 0 { new.clone() } else { old.clone() };
+                peer.compare_and_append(
+                    vec![((data, ()), upper, diff)],
+                    Antichain::from_elem(upper),
+                    Antichain::from_elem(upper.step_forward()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            }
+            append_metrics_retractions(GlobalId::System(1), &mut writer, &mut retractions, upper)
+                .await;
+            let snapshot = reader
+                .snapshot_and_fetch(Antichain::from_elem(upper))
+                .await
+                .unwrap();
+            let mut actual: Vec<_> = snapshot
+                .into_iter()
+                .map(|((data, ()), _, diff)| (data.0.unwrap(), diff))
+                .collect();
+            actual.sort();
+            let expected = if competing_diff == Some(1) {
+                vec![(old.0.unwrap(), 1), (new.0.unwrap(), 1)]
+            } else {
+                vec![]
+            };
+            assert_eq!(actual, expected, "competing write: {competing_diff:?}");
+        }
+    }
+
+    /// Each manager has its own task and Persist handles, as independent
+    /// controllers do. The reader factory counts full reconciliation snapshots.
+    async fn register_partition(
+        manager: &CollectionManager,
+        client: &mz_persist_client::PersistClient,
+        shard: mz_persist_client::ShardId,
+        schema: &Arc<mz_repr::RelationDesc>,
+        owned: fn(&Row) -> bool,
+        row_scope: RowScope,
+        initialize: BoxFuture<'static, ()>,
+        snapshots: &Arc<AtomicU64>,
+    ) {
+        use mz_persist_client::Diagnostics;
+        use mz_persist_types::codec_impls::UnitSchema;
+
+        let writer = client
+            .open_writer(
+                shard,
+                Arc::clone(schema),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        let client = client.clone();
+        let schema = Arc::clone(schema);
+        let snapshots = Arc::clone(snapshots);
+        manager.register_differential_writer(
+            GlobalId::System(1),
+            writer,
+            move || {
+                snapshots.fetch_add(1, Ordering::Relaxed);
+                let client = client.clone();
+                let schema = Arc::clone(&schema);
+                async move {
+                    client
+                        .open_leased_reader(
+                            shard,
+                            schema,
+                            Arc::new(UnitSchema),
+                            Diagnostics::for_tests(),
+                            false,
+                        )
+                        .await
+                        .unwrap()
+                }
+                .boxed()
+            },
+            false,
+            owned,
+            row_scope,
+            initialize,
+        );
+    }
+
+    async fn partition_write(manager: &CollectionManager, op: StorageWriteOp) {
+        let (tx, rx) = oneshot::channel();
+        manager
+            .differential_write_sender(GlobalId::System(1))
+            .unwrap()
+            .send((op, tx))
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn independent_differential_partitions() {
+        use mz_persist_client::{Diagnostics, PersistClient, ShardId};
+        use mz_persist_types::codec_impls::UnitSchema;
+        use mz_repr::{RelationDesc, SqlScalarType};
+
+        for deployment_scoped in [false, true] {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                let start = Instant::now();
+                let client = PersistClient::new_for_tests().await;
+                let shard = ShardId::new();
+                let schema = RelationDesc::builder()
+                    .with_column("id", SqlScalarType::Int64.nullable(false))
+                    .with_column("replica_id", SqlScalarType::String.nullable(true))
+                    .with_column(
+                        "deployment_generation",
+                        SqlScalarType::UInt64.nullable(true),
+                    );
+                let schema = Arc::new(schema.finish());
+                let scopes = if deployment_scoped {
+                    [RowScope::Deployment(Some(0)), RowScope::Deployment(Some(1))]
+                } else {
+                    [RowScope::Deployment(None); 2]
+                };
+                let (mut observer, mut reader) = client
+                    .open::<SourceData, (), Timestamp, StorageDiff>(
+                        shard,
+                        Arc::clone(&schema),
+                        Arc::new(UnitSchema),
+                        Diagnostics::for_tests(),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                let managers = [
+                    CollectionManager::new(false, NowFn::from(|| 100), None),
+                    CollectionManager::new(false, NowFn::from(|| 100), None),
+                ];
+                let predicates: [fn(&Row) -> bool; 2] = if deployment_scoped {
+                    [owns_replicated_source_statistics; 2]
+                } else {
+                    [owns_replicated_source_statistics, |row| {
+                        !owns_replicated_source_statistics(row)
+                    }]
+                };
+                let snapshots = Arc::new(AtomicU64::new(0));
+                let row = |round, partition| {
+                    Row::pack_slice(&[
+                        Datum::Int64(round),
+                        if deployment_scoped || partition == 0 {
+                            Datum::String("r1")
+                        } else {
+                            Datum::Null
+                        },
+                    ])
+                };
+                for partition in 0..2 {
+                    register_partition(
+                        &managers[partition],
+                        &client,
+                        shard,
+                        &schema,
+                        predicates[partition],
+                        scopes[partition],
+                        async {}.boxed(),
+                        &snapshots,
+                    )
+                    .await;
+                }
+
+                let mut expected = Vec::new();
+                for round in 0..8 {
+                    // Both tasks race on the same upper. The loser must reconcile
+                    // without retracting the winner's partition.
+                    let updates = |partition| {
+                        let mut updates = vec![(row(round, partition), Diff::ONE)];
+                        if round > 0 {
+                            updates.push((row(round - 1, partition), -Diff::ONE));
+                        }
+                        StorageWriteOp::Append { updates }
+                    };
+                    futures::join!(
+                        partition_write(&managers[0], updates(0)),
+                        partition_write(&managers[1], updates(1)),
+                    );
+                    expected = (0..2)
+                        .map(|partition| {
+                            let row = row(round, partition);
+                            let generation = if deployment_scoped {
+                                Datum::UInt64(u64::try_from(partition).unwrap())
+                            } else {
+                                Datum::Null
+                            };
+                            let persisted =
+                                Row::pack(row.iter().chain(std::iter::once(generation)));
+                            (persisted, 1)
+                        })
+                        .collect();
+
+                    if round % 2 == 1 {
+                        let partition = (usize::try_from(round).unwrap() / 2) % 2;
+                        let manager = &managers[partition];
+                        manager.unregister_collection(GlobalId::System(1)).await;
+                        let seed_manager = manager.clone();
+                        let seed = row(round, partition);
+                        register_partition(
+                            manager,
+                            &client,
+                            shard,
+                            &schema,
+                            predicates[partition],
+                            scopes[partition],
+                            async move {
+                                seed_manager.differential_write(
+                                    GlobalId::System(1),
+                                    StorageWriteOp::Append {
+                                        updates: vec![(seed, Diff::ONE)],
+                                    },
+                                );
+                            }
+                            .boxed(),
+                            &snapshots,
+                        )
+                        .await;
+                        // This acknowledgement also waits for initialization's seed.
+                        partition_write(manager, StorageWriteOp::Append { updates: vec![] }).await;
+                    }
+
+                    let upper = *observer.fetch_recent_upper().await.as_option().unwrap();
+                    let contents = reader
+                        .snapshot_and_fetch(Antichain::from_elem(upper.step_back().unwrap()))
+                        .await
+                        .unwrap();
+                    let mut actual: Vec<_> = contents
+                        .into_iter()
+                        .map(|((data, ()), _, diff)| (data.0.unwrap(), diff))
+                        .collect();
+                    actual.sort();
+                    expected.sort();
+                    assert_eq!(actual, expected, "round {round}");
+                }
+                // An unrestricted delete still only deletes this writer's desired
+                // rows. A subsequent other-partition write forces reconciliation.
+                partition_write(
+                    &managers[0],
+                    StorageWriteOp::Delete {
+                        filter: Box::new(|row| {
+                            assert_eq!(row.iter().count(), 2);
+                            true
+                        }),
+                    },
+                )
+                .await;
+                partition_write(&managers[1], StorageWriteOp::Append { updates: vec![] }).await;
+                let upper = *observer.fetch_recent_upper().await.as_option().unwrap();
+                let contents = reader
+                    .snapshot_and_fetch(Antichain::from_elem(upper.step_back().unwrap()))
+                    .await
+                    .unwrap();
+                let actual: Vec<_> = contents
+                    .into_iter()
+                    .map(|((data, ()), _, diff)| (data.0.unwrap(), diff))
+                    .collect();
+                expected.retain(|(row, _)| {
+                    if deployment_scoped {
+                        row.iter().last() == Some(Datum::UInt64(1))
+                    } else {
+                        !owns_replicated_source_statistics(row)
+                    }
+                });
+                assert_eq!(actual, expected);
+                assert!(
+                    snapshots.load(Ordering::Relaxed) > 0,
+                    "must exercise conflicts"
+                );
+                for manager in managers {
+                    manager.unregister_collection(GlobalId::System(1)).await;
+                }
+                eprintln!(
+                    "8 concurrent update rounds, 4 restarts: {:?}, {} reconciliation snapshots",
+                    start.elapsed(),
+                    snapshots.load(Ordering::Relaxed)
+                );
+            })
+            .await
+            .expect("bounded partition workload");
+        }
+    }
+
     #[mz_ore::test]
     fn test_row() {
+        let timestamp = Datum::TimestampTz(chrono::Utc::now().try_into().unwrap());
+        for generation in [None, Some(0), Some(1)] {
+            let metrics = Row::pack_slice(&[
+                Datum::String("r1"),
+                Datum::UInt64(0),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                timestamp,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+            ]);
+            for replica in [Datum::Null, Datum::String("r1")] {
+                let lag = Row::pack_slice(&[Datum::String("u1"), replica, Datum::Null, timestamp]);
+                for (producer, scope, desc, expected) in [
+                    (
+                        &metrics,
+                        RowScope::Deployment(generation),
+                        &*REPLICA_METRICS_HISTORY_DESC,
+                        generation,
+                    ),
+                    (
+                        &lag,
+                        RowScope::NullableReplica {
+                            generation,
+                            replica_column: 1,
+                        },
+                        &*WALLCLOCK_LAG_HISTORY_DESC,
+                        if replica == Datum::Null {
+                            None
+                        } else {
+                            generation
+                        },
+                    ),
+                ] {
+                    let persisted = scope.encode(producer.clone());
+                    for (datum, column_type) in persisted.iter().zip_eq(desc.iter_types()) {
+                        assert!(datum.is_instance_of_sql(column_type));
+                    }
+                    assert_eq!(
+                        persisted.iter().last(),
+                        Some(expected.map_or(Datum::Null, Datum::UInt64))
+                    );
+                    assert_eq!(scope.producer_row(&persisted).as_ref(), producer);
+                    assert!(scope.owns(&persisted));
+                    assert!(!RowScope::Deployment(Some(2)).owns(&persisted));
+                }
+            }
+        }
+
         let error_message = "error message";
         let hint = "hint message";
         let id = GlobalId::User(1);
@@ -1852,6 +2754,13 @@ mod tests {
             namespaced_errors: Default::default(),
             replica_id: None,
         });
+
+        let row = RowScope::NullableReplica {
+            generation: Some(1),
+            replica_column: 5,
+        }
+        .encode(row);
+        assert_eq!(row.iter().last(), Some(Datum::Null));
 
         for (datum, column_type) in row.iter().zip_eq(MZ_SINK_STATUS_HISTORY_DESC.iter_types()) {
             assert!(datum.is_instance_of_sql(column_type));
@@ -1901,6 +2810,12 @@ mod tests {
             replica_id: None,
         });
 
+        let row = RowScope::NullableReplica {
+            generation: None,
+            replica_column: 5,
+        }
+        .encode(row);
+
         for (datum, column_type) in row.iter().zip_eq(MZ_SINK_STATUS_HISTORY_DESC.iter_types()) {
             assert!(datum.is_instance_of_sql(column_type));
         }
@@ -1932,6 +2847,12 @@ mod tests {
             namespaced_errors: Default::default(),
             replica_id: None,
         });
+
+        let row = RowScope::NullableReplica {
+            generation: None,
+            replica_column: 5,
+        }
+        .encode(row);
 
         for (datum, column_type) in row.iter().zip_eq(MZ_SINK_STATUS_HISTORY_DESC.iter_types()) {
             assert!(datum.is_instance_of_sql(column_type));
@@ -1981,6 +2902,12 @@ mod tests {
             replica_id: None,
         });
 
+        let row = RowScope::NullableReplica {
+            generation: None,
+            replica_column: 5,
+        }
+        .encode(row);
+
         for (datum, column_type) in row.iter().zip_eq(MZ_SINK_STATUS_HISTORY_DESC.iter_types()) {
             assert!(datum.is_instance_of_sql(column_type));
         }
@@ -2029,6 +2956,12 @@ mod tests {
             namespaced_errors: BTreeMap::from([("thing".to_string(), "error".to_string())]),
             replica_id: None,
         });
+
+        let row = RowScope::NullableReplica {
+            generation: None,
+            replica_column: 5,
+        }
+        .encode(row);
 
         for (datum, column_type) in row.iter().zip_eq(MZ_SINK_STATUS_HISTORY_DESC.iter_types()) {
             assert!(datum.is_instance_of_sql(column_type));
