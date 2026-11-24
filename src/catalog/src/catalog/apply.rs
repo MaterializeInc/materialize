@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Logic related to applying updates from a [`mz_catalog::durable::DurableCatalogState`] to a
+//! Logic related to applying updates from a [`crate::durable::DurableCatalogState`] to a
 //! [`CatalogState`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -16,30 +16,30 @@ use std::iter;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use differential_dataflow::consolidation::consolidate_updates;
-use futures::future;
-use itertools::{Either, Itertools};
-use mz_adapter_types::connection::ConnectionId;
-use mz_catalog::SYSTEM_CONN_ID;
-use mz_catalog::builtin::{
+use crate::SYSTEM_CONN_ID;
+use crate::builtin::{
     BUILTIN_LOG_LOOKUP, BUILTIN_LOOKUP, Builtin, BuiltinLog, BuiltinTable, BuiltinView,
 };
-use mz_catalog::durable::objects::{
+use crate::durable::objects::{
     ClusterKey, DatabaseKey, DurableType, ItemKey, NetworkPolicyKey, RoleAuthKey, RoleKey,
     SchemaKey,
 };
-use mz_catalog::durable::{CatalogError, SystemObjectMapping};
-use mz_catalog::memory::error::{Error, ErrorKind};
-use mz_catalog::memory::objects::{
+use crate::durable::{CatalogError, SystemObjectMapping};
+use crate::memory::error::{Error, ErrorKind};
+use crate::memory::objects::{
     CatalogEntry, CatalogItem, Cluster, ClusterReplica, Database, Func, Index, Log, NetworkPolicy,
     Role, RoleAuth, Schema, Source, StateDiff, StateUpdate, StateUpdateKind, Table,
     TableDataSource, Type, UpdateFrom,
 };
+use differential_dataflow::consolidation::consolidate_updates;
+use futures::future;
+use itertools::{Either, Itertools};
+use mz_adapter_types::connection::ConnectionId;
 use mz_compute_types::config::ComputeReplicaConfig;
 use mz_compute_types::dataflows::DataflowDescription;
-use mz_controller::clusters::{ReplicaConfig, ReplicaLogging};
 use mz_controller_types::ClusterId;
-use mz_expr::MirScalarExpr;
+use mz_controller_types::clusters::{ReplicaConfig, ReplicaLogging};
+use mz_expr::{CollectionPlan, MirScalarExpr};
 use mz_ore::collections::CollectionExt;
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{
@@ -55,6 +55,7 @@ use mz_sql::names::{
     FullItemName, ItemQualifiers, QualifiedItemName, RawDatabaseSpecifier,
     ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier,
 };
+use mz_sql::plan::{CreateMaterializedViewPlan, CreateViewPlan, Plan, PlanContext};
 use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
 use mz_sql::session::vars::{VarError, VarInput};
 use mz_sql::{plan, rbac};
@@ -64,11 +65,14 @@ use mz_transform::dataflow::DataflowMetainfo;
 use mz_transform::notice::OptimizerNotice;
 use tracing::{info_span, warn};
 
-use crate::AdapterError;
 use crate::catalog::state::LocalExpressionCache;
 use crate::catalog::{BuiltinTableUpdate, CatalogState};
-use crate::coord::catalog_implications::parsed_state_updates::{self, ParsedStateUpdate};
-use crate::util::{index_sql, sort_topological};
+use crate::catalog::{index_sql, sort_topological};
+use crate::memory::error::ItemError;
+use crate::memory::implications::ParsedStateUpdate;
+
+mod parsed_state_updates;
+pub(super) use parsed_state_updates::parse_state_update;
 
 /// Maintains the state of retractions while applying catalog state updates for a single timestamp.
 /// [`CatalogState`] maintains denormalized state for certain catalog objects. Updating an object
@@ -95,9 +99,78 @@ struct InProgressRetractions {
 }
 
 impl CatalogState {
+    /// Restores exact view descriptions before planning a schema-dependent item.
+    /// This is local reconstruction, not a catalog mutation or plan selection.
+    fn ensure_optimized_view_dependencies(
+        &mut self,
+        create_sql: &str,
+        local_expression_cache: &mut LocalExpressionCache,
+    ) -> Result<(), ItemError> {
+        if !self.defer_builtin_view_optimization {
+            return Ok(());
+        }
+        let (plan, resolved_ids) = Self::parse_plan(create_sql, None, &self.for_system_session())?;
+        let mut roots: BTreeSet<_> = resolved_ids.items().copied().collect();
+        // SQL-implemented functions can introduce reads absent from name resolution.
+        let inputs = match plan {
+            Plan::CreateView(CreateViewPlan { view, .. }) => view.expr.depends_on(),
+            Plan::CreateMaterializedView(CreateMaterializedViewPlan {
+                materialized_view, ..
+            }) => materialized_view.expr.depends_on(),
+            _ => BTreeSet::new(),
+        };
+        roots.extend(inputs.iter().map(|id| self.get_entry_by_global_id(id).id()));
+        let mut pending: Vec<_> = roots.into_iter().map(|id| (id, false)).collect();
+        let mut seen = BTreeSet::new();
+        // Dependency chains are user-controlled. Use a postorder worklist rather
+        // than recursion, and replan each deferred view only once.
+        while let Some((id, ready)) = pending.pop() {
+            let entry = self.get_entry(&id);
+            let CatalogItem::View(view) = entry.item() else {
+                continue;
+            };
+            if view.locally_optimized_expr.is_optimized() {
+                continue;
+            }
+            if !ready {
+                if !seen.insert(id) {
+                    continue;
+                }
+                pending.push((id, true));
+                pending.extend(entry.uses().into_iter().map(|id| (id, false)));
+                continue;
+            }
+            let previous = entry.item().clone();
+            let previous_uses = entry.uses();
+            let global_id = view.global_id;
+            let sql = view.create_sql.clone();
+            // The definition already occupies its name. This only permits
+            // reconstructing that existing definition, not admitting new DDL.
+            let pcx = PlanContext::zero().with_ignore_if_exists_errors(true);
+            let item = self.parse_item(
+                global_id,
+                &sql,
+                &BTreeMap::new(),
+                Some(&pcx),
+                false,
+                None,
+                local_expression_cache,
+                Some(previous),
+            )?;
+            assert_eq!(
+                item.uses(),
+                previous_uses,
+                "view reconstruction changed dependencies"
+            );
+            self.entry_by_id.get_mut(&id).expect("existing view").item = item;
+        }
+        Ok(())
+    }
+
     /// Update in-memory catalog state from a list of updates made to the durable catalog state.
     ///
-    /// Returns builtin table updates corresponding to the changes to catalog state.
+    /// Returns builtin table updates for initialization or an originating commit.
+    /// A transaction candidate must not publish them unless its commit succeeds.
     #[must_use]
     #[instrument]
     pub(crate) async fn apply_updates(
@@ -113,9 +186,15 @@ impl CatalogState {
 
         // First, consolidate updates. The code that applies parsed state
         // updates _requires_ that the given updates are consolidated. There
-        // must be at most one addition and/or one retraction for a given item,
-        // as identified by that items ID type.
-        let updates = Self::consolidate_updates(updates);
+        // must be at most one addition and/or one retraction per timestamp for
+        // a given item, as identified by that item's ID type.
+        let mut updates = Self::consolidate_updates(updates);
+
+        // Consolidation sorts by value before timestamp. A subscriber can receive
+        // several transactions touching the same item, so restore timestamp order
+        // before grouping. Each complete transaction then gets its own retractions
+        // and pseudo-topological application order.
+        updates.sort_by_key(|update| update.ts);
 
         // Apply updates in groups, according to their timestamps.
         let mut groups: Vec<Vec<_>> = Vec::new();
@@ -130,6 +209,66 @@ impl CatalogState {
         for updates in groups {
             let mut apply_state = ApplyState::Updates(Vec::new());
             let mut retractions = InProgressRetractions::default();
+            let mut retention_candidates = BTreeSet::new();
+            let mut temporary_owners = BTreeSet::new();
+            for update in &updates {
+                match &update.kind {
+                    StateUpdateKind::ClientIncarnation(incarnation) => {
+                        temporary_owners.insert(incarnation.id);
+                    }
+                    StateUpdateKind::StorageCollectionMetadata(metadata) => {
+                        retention_candidates.insert(metadata.id);
+                    }
+                    StateUpdateKind::Item(item) => {
+                        if let Some(owner) = item.ephemeral_owner_incarnation {
+                            temporary_owners.insert(owner);
+                            match update.diff {
+                                StateDiff::Addition => {
+                                    self.ephemeral_items_by_incarnation
+                                        .entry(owner)
+                                        .or_default()
+                                        .insert(item.id);
+                                }
+                                StateDiff::Retraction => {
+                                    let items = self
+                                        .ephemeral_items_by_incarnation
+                                        .get_mut(&owner)
+                                        .expect("temporary item's execution must be indexed");
+                                    items.remove(&item.id);
+                                    if items.is_empty() {
+                                        self.ephemeral_items_by_incarnation.remove(&owner);
+                                    }
+                                }
+                            }
+                        }
+                        retention_candidates.insert(item.global_id);
+                        retention_candidates.extend(item.extra_versions.values().copied());
+                        // Observe durable membership before filtering session-local
+                        // SQL visibility. Retractions precede additions at this timestamp.
+                        for id in std::iter::once(item.global_id)
+                            .chain(item.extra_versions.values().copied())
+                            .unique()
+                        {
+                            match update.diff {
+                                StateDiff::Addition => {
+                                    self.durable_item_ids.entry(id).or_default().insert(item.id);
+                                }
+                                StateDiff::Retraction => {
+                                    let owners = self
+                                        .durable_item_ids
+                                        .get_mut(&id)
+                                        .expect("retracted item must own its durable IDs");
+                                    owners.remove(&item.id);
+                                    if owners.is_empty() {
+                                        self.durable_item_ids.remove(&id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
 
             for update in updates {
                 let (next_apply_state, (builtin_table_update, catalog_update)) = apply_state
@@ -165,6 +304,30 @@ impl CatalogState {
                     );
                 }
             }
+
+            // SQL lifetime and storage metadata lifetime need not end together.
+            // Derive this projection only after the whole timestamp is applied.
+            for owner in temporary_owners {
+                if self.ephemeral_items_by_incarnation.contains_key(&owner)
+                    && !self.client_incarnations.contains_key(&owner)
+                {
+                    self.temporary_item_cleanup_candidates.insert(owner);
+                } else {
+                    self.temporary_item_cleanup_candidates.remove(&owner);
+                }
+            }
+            for id in retention_candidates {
+                let retained = self.storage_metadata.collection_metadata.contains_key(&id)
+                    && !self.contains_live_collection(&id);
+                if retained != self.storage_metadata.retained_collections.contains(&id) {
+                    let metadata = Arc::make_mut(&mut self.storage_metadata);
+                    if retained {
+                        metadata.retained_collections.insert(id);
+                    } else {
+                        metadata.retained_collections.remove(&id);
+                    }
+                }
+            }
         }
 
         (builtin_table_updates, catalog_updates)
@@ -177,7 +340,7 @@ impl CatalogState {
     /// and access things, and then a retraction for that intermediate table
     /// state. By consolidating, the intermediate state addition/retraction will
     /// cancel out and we'll only see the retraction for the original state.
-    fn consolidate_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
+    pub(super) fn consolidate_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
         let mut updates: Vec<(StateUpdateKind, Timestamp, mz_repr::Diff)> = updates
             .into_iter()
             .map(|update| (update.kind, update.ts, update.diff.into()))
@@ -224,10 +387,10 @@ impl CatalogState {
             // Do not apply temporary item updates from other processes, since
             // temporary items are scoped per session, which must be in the
             // same process.
-            if self.is_nonlocal_ephemeral_item_update(&state_update) {
+            if self.skip_nonlocal_ephemeral_update(&state_update) {
                 tracing::debug!(
                     ?state_update,
-                    "skipping ephemeral item update for non-local session"
+                    "skipping ephemeral metadata for non-local session"
                 );
                 continue;
             }
@@ -293,6 +456,23 @@ impl CatalogState {
         Ok((builtin_table_updates, catalog_updates))
     }
 
+    pub(super) fn mark_protection_record_changed(&mut self, kind: &StateUpdateKind) {
+        match kind {
+            StateUpdateKind::CollectionCompactionBound(bound) => {
+                self.read_protection_changes.insert(bound.id);
+            }
+            StateUpdateKind::MaintainedReadRequirement(requirement) => {
+                self.read_protection_changes.insert(requirement.id);
+                self.read_protection_changes
+                    .extend(requirement.inputs.iter().copied());
+            }
+            StateUpdateKind::ClientReadRequirement(requirement) => {
+                self.read_protection_changes.insert(requirement.id);
+            }
+            _ => (),
+        }
+    }
+
     #[instrument(level = "debug")]
     fn apply_update(
         &mut self,
@@ -301,6 +481,7 @@ impl CatalogState {
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
     ) -> Result<(), CatalogError> {
+        self.mark_protection_record_changed(&kind);
         match kind {
             StateUpdateKind::Role(role) => {
                 self.apply_role_update(role, diff, retractions);
@@ -333,13 +514,15 @@ impl CatalogState {
                 );
             }
             StateUpdateKind::ReplicaSystemConfiguration(cfg) => {
-                Self::apply_scoped_system_configuration_update(
-                    &mut self.scoped_system_parameters.replica,
-                    cfg.replica_id,
-                    cfg.name,
-                    cfg.value,
-                    diff,
-                );
+                if cfg.deployment_generation == self.deployment_generation {
+                    Self::apply_scoped_system_configuration_update(
+                        &mut self.scoped_system_parameters.replica,
+                        cfg.replica_id,
+                        cfg.name,
+                        cfg.value,
+                        diff,
+                    );
+                }
             }
             StateUpdateKind::Cluster(cluster) => {
                 self.apply_cluster_update(cluster, diff, retractions);
@@ -354,6 +537,38 @@ impl CatalogState {
                     retractions,
                 );
             }
+            StateUpdateKind::AdapterDeclaration(declaration) => {
+                apply_inverted_lookup(
+                    &mut self.adapter_declarations,
+                    &declaration.id,
+                    declaration.clone(),
+                    diff,
+                );
+            }
+            StateUpdateKind::ClusterReplicaDeclaration(declaration) => {
+                apply_inverted_lookup(
+                    &mut self.cluster_replica_declarations,
+                    &declaration.replica_id,
+                    declaration.clone(),
+                    diff,
+                );
+            }
+            StateUpdateKind::ClusterRuntime(runtime) => {
+                apply_inverted_lookup(
+                    &mut self.cluster_runtimes,
+                    &(runtime.cluster_id, runtime.deployment_generation),
+                    runtime,
+                    diff,
+                );
+            }
+            StateUpdateKind::AdapterRuntime(runtime) => {
+                apply_inverted_lookup(
+                    &mut self.adapter_runtimes,
+                    &(runtime.adapter_id, runtime.deployment_generation),
+                    runtime,
+                    diff,
+                );
+            }
             StateUpdateKind::ClusterReplica(cluster_replica) => {
                 self.apply_cluster_replica_update(cluster_replica, diff, retractions);
             }
@@ -366,6 +581,9 @@ impl CatalogState {
                 );
             }
             StateUpdateKind::Item(item) => {
+                self.read_protection_changes.insert(item.global_id);
+                self.read_protection_changes
+                    .extend(item.extra_versions.values().copied());
                 self.apply_item_update(item, diff, retractions, local_expression_cache)?;
             }
             StateUpdateKind::Comment(comment) => {
@@ -377,11 +595,114 @@ impl CatalogState {
             StateUpdateKind::AuditLog(_audit_log) => {
                 // Audit logs are not stored in-memory.
             }
+            StateUpdateKind::ActiveDeploymentGeneration(generation) => match diff {
+                StateDiff::Addition => {
+                    assert_eq!(self.active_deployment_generation.replace(generation), None);
+                }
+                StateDiff::Retraction => {
+                    assert_eq!(self.active_deployment_generation.take(), Some(generation));
+                }
+            },
             StateUpdateKind::StorageCollectionMetadata(storage_collection_metadata) => {
                 self.apply_storage_collection_metadata_update(
                     storage_collection_metadata,
                     diff,
                     retractions,
+                );
+            }
+            StateUpdateKind::CollectionCompactionBound(bound) => {
+                apply_inverted_lookup(
+                    &mut self.collection_compaction_bounds,
+                    &bound.id,
+                    bound.frontier.into_iter().collect(),
+                    diff,
+                );
+                self.update_storage_compaction_bound(bound.id);
+            }
+            StateUpdateKind::MaintainedReadRequirement(requirement) => {
+                let id = requirement.id;
+                if let Some(frontier) = requirement.frontier {
+                    for input in &requirement.inputs {
+                        let edge = (*input, frontier, id);
+                        match diff {
+                            StateDiff::Addition => {
+                                let prev = self.maintained_input_requirements.insert(edge);
+                                assert!(prev.is_none(), "requirement edge already exists");
+                            }
+                            StateDiff::Retraction => {
+                                let prev = self.maintained_input_requirements.remove(&edge);
+                                assert!(prev.is_some(), "requirement edge does not exist");
+                            }
+                        }
+                    }
+                }
+                apply_inverted_lookup(
+                    &mut self.maintained_read_requirements,
+                    &id,
+                    requirement,
+                    diff,
+                );
+            }
+            StateUpdateKind::WrittenPlan(plan) => {
+                // sort_updates applies retractions before additions. Each owner/build has
+                // one selection, so a set suffices even when a replacement shares imports.
+                for input in &plan.imports {
+                    let edge = (*input, plan.id, plan.build_version.clone());
+                    match diff {
+                        StateDiff::Addition => {
+                            let prev = self.written_plan_importers.insert(edge);
+                            assert!(prev.is_none(), "written plan import edge already exists");
+                        }
+                        StateDiff::Retraction => {
+                            let prev = self.written_plan_importers.remove(&edge);
+                            assert!(prev.is_some(), "written plan import edge does not exist");
+                        }
+                    }
+                }
+                apply_inverted_lookup(
+                    &mut self.written_plans,
+                    &(plan.id, plan.build_version),
+                    crate::durable::objects::WrittenPlanValue {
+                        revision: plan.revision,
+                        replica_owner: plan.replica_owner,
+                        imports: plan.imports,
+                        introspection: plan.introspection,
+                    },
+                    diff,
+                );
+            }
+            StateUpdateKind::ClientIncarnation(incarnation) => {
+                apply_inverted_lookup(
+                    &mut self.client_incarnations,
+                    &incarnation.id,
+                    crate::durable::objects::ClientIncarnationValue {
+                        deployment_generation: incarnation.deployment_generation,
+                        realization: incarnation.realization,
+                    },
+                    diff,
+                );
+            }
+            StateUpdateKind::ClientReadRequirement(requirement) => {
+                let edge = (
+                    requirement.id,
+                    requirement.frontier,
+                    requirement.incarnation,
+                );
+                match diff {
+                    StateDiff::Addition => {
+                        let prev = self.client_collection_requirements.insert(edge);
+                        assert!(prev.is_none(), "client requirement edge already exists");
+                    }
+                    StateDiff::Retraction => {
+                        let prev = self.client_collection_requirements.remove(&edge);
+                        assert!(prev.is_some(), "client requirement edge does not exist");
+                    }
+                }
+                apply_inverted_lookup(
+                    &mut self.client_read_requirements,
+                    &(requirement.incarnation, requirement.id),
+                    requirement.frontier,
+                    diff,
                 );
             }
             StateUpdateKind::UnfinalizedShard(unfinalized_shard) => {
@@ -395,7 +716,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_role_auth_update(
         &mut self,
-        role_auth: mz_catalog::durable::RoleAuth,
+        role_auth: crate::durable::RoleAuth,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
     ) {
@@ -411,7 +732,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_role_update(
         &mut self,
-        role: mz_catalog::durable::Role,
+        role: crate::durable::Role,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
     ) {
@@ -428,7 +749,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_database_update(
         &mut self,
-        database: mz_catalog::durable::Database,
+        database: crate::durable::Database,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
     ) {
@@ -450,7 +771,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_schema_update(
         &mut self,
-        schema: mz_catalog::durable::Schema,
+        schema: crate::durable::Schema,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
     ) {
@@ -490,7 +811,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_default_privilege_update(
         &mut self,
-        default_privilege: mz_catalog::durable::DefaultPrivilege,
+        default_privilege: crate::durable::DefaultPrivilege,
         diff: StateDiff,
         _retractions: &mut InProgressRetractions,
     ) {
@@ -522,7 +843,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_system_configuration_update(
         &mut self,
-        system_configuration: mz_catalog::durable::SystemConfiguration,
+        system_configuration: crate::durable::SystemConfiguration,
         diff: StateDiff,
         _retractions: &mut InProgressRetractions,
     ) {
@@ -587,7 +908,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_cluster_update(
         &mut self,
-        cluster: mz_catalog::durable::Cluster,
+        cluster: crate::durable::Cluster,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
     ) {
@@ -598,7 +919,7 @@ impl CatalogState {
         // A managed cluster with at least one running replica still panics
         // via `concretize_replica_location` in `apply_cluster_replica_update`.
         if matches!(diff, StateDiff::Addition) {
-            if let mz_catalog::durable::ClusterVariant::Managed(managed) = &cluster.config.variant {
+            if let crate::durable::ClusterVariant::Managed(managed) = &cluster.config.variant {
                 if !self.cluster_replica_sizes.0.contains_key(&managed.size) {
                     soft_panic_or_log!(
                         "managed cluster {} ({}) references unknown replica size {:?}; \
@@ -623,7 +944,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_network_policy_update(
         &mut self,
-        policy: mz_catalog::durable::NetworkPolicy,
+        policy: crate::durable::NetworkPolicy,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
     ) {
@@ -645,7 +966,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_introspection_source_index_update(
         &mut self,
-        introspection_source_index: mz_catalog::durable::IntrospectionSourceIndex,
+        introspection_source_index: crate::durable::IntrospectionSourceIndex,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
     ) {
@@ -703,10 +1024,25 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_cluster_replica_update(
         &mut self,
-        cluster_replica: mz_catalog::durable::ClusterReplica,
+        cluster_replica: crate::durable::ClusterReplica,
         diff: StateDiff,
         _retractions: &mut InProgressRetractions,
     ) {
+        // Output admission needs shared membership even when SQL routing is local.
+        apply_inverted_lookup(
+            &mut self.replica_membership,
+            &(
+                cluster_replica.deployment_generation,
+                cluster_replica.replica_id,
+            ),
+            cluster_replica.cluster_id,
+            diff,
+        );
+        // Public visibility is derived independently from the raw catalog.
+        // Names and execution routing in this projection belong to our deployment.
+        if cluster_replica.deployment_generation != self.deployment_generation {
+            return;
+        }
         let cluster = self
             .clusters_by_id
             .get(&cluster_replica.cluster_id)
@@ -720,7 +1056,7 @@ impl CatalogState {
         // results. We tolerate disabled sizes here (allow_disabled=true)
         // because an existing replica must remain queryable even if the
         // operator has since disabled its size.
-        if let mz_catalog::durable::ReplicaLocation::Managed { size, .. } =
+        if let crate::durable::ReplicaLocation::Managed { size, .. } =
             &cluster_replica.config.location
         {
             if !self.cluster_replica_sizes.0.contains_key(size) {
@@ -781,6 +1117,7 @@ impl CatalogState {
                     replica_id: cluster_replica.replica_id,
                     config,
                     owner_id: cluster_replica.owner_id,
+                    deployment_generation: cluster_replica.deployment_generation,
                 };
                 let prev = cluster
                     .replicas_by_id_
@@ -797,7 +1134,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_system_object_mapping_update(
         &mut self,
-        system_object_mapping: mz_catalog::durable::SystemObjectMapping,
+        system_object_mapping: crate::durable::SystemObjectMapping,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
@@ -907,6 +1244,14 @@ impl CatalogState {
                     });
                 // Indexes can't be versioned.
                 let versions = BTreeMap::new();
+
+                self.ensure_optimized_view_dependencies(
+                    &index.create_sql(),
+                    local_expression_cache,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("cannot reconstruct builtin dependencies: {error:?}")
+                });
 
                 let item = self
                     .parse_item(
@@ -1055,6 +1400,11 @@ impl CatalogState {
                 // Builtin materialized views can't be versioned.
                 let versions = BTreeMap::new();
 
+                self.ensure_optimized_view_dependencies(&mv.create_sql(), local_expression_cache)
+                    .unwrap_or_else(|error| {
+                        panic!("cannot reconstruct builtin dependencies: {error:?}")
+                    });
+
                 let mut item = self
                     .parse_item(
                         global_id,
@@ -1152,9 +1502,14 @@ impl CatalogState {
         }
     }
 
-    /// Whether `update` concerns an ephemeral item whose owning session is not
-    /// connected to this process, in which case applying it must be a no-op.
-    fn is_nonlocal_ephemeral_item_update(&self, update: &StateUpdate) -> bool {
+    /// Tracks skipped Item additions so their comments have the same local
+    /// visibility. Sorting applies comment retractions before Item retractions
+    /// and comment additions after Items. Unknown targets remain consistency errors.
+    fn skip_nonlocal_ephemeral_update(&mut self, update: &StateUpdate) -> bool {
+        if let StateUpdateKind::Comment(comment) = &update.kind {
+            return matches!(mz_sql::names::ObjectId::from(comment.object_id),
+                mz_sql::names::ObjectId::Item(id) if self.nonlocal_ephemeral_items.contains(&id));
+        }
         let StateUpdateKind::Item(item) = &update.kind else {
             return false;
         };
@@ -1162,19 +1517,30 @@ impl CatalogState {
         let Some(owner) = item.ephemeral_owner_session else {
             return false;
         };
-        match update.diff {
+        let nonlocal = match update.diff {
             // An addition is local when the owning session is connected here.
             StateDiff::Addition => !self.temporary_namespaces.contains_uuid(&owner),
             // A retraction must be applied iff the matching addition above
             // was applied here, and entry presence records exactly that.
             StateDiff::Retraction => !self.entry_by_id.contains_key(&item.id),
+        };
+        if nonlocal {
+            match update.diff {
+                StateDiff::Addition => {
+                    self.nonlocal_ephemeral_items.insert(item.id);
+                }
+                StateDiff::Retraction => {
+                    self.nonlocal_ephemeral_items.remove(&item.id);
+                }
+            }
         }
+        nonlocal
     }
 
     #[instrument(level = "debug")]
     fn apply_item_update(
         &mut self,
-        item: mz_catalog::durable::Item,
+        item: crate::durable::Item,
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
@@ -1182,7 +1548,7 @@ impl CatalogState {
         match diff {
             StateDiff::Addition => {
                 let key = item.key();
-                let mz_catalog::durable::Item {
+                let crate::durable::Item {
                     id,
                     oid,
                     global_id,
@@ -1193,6 +1559,7 @@ impl CatalogState {
                     privileges,
                     extra_versions,
                     ephemeral_owner_session,
+                    ephemeral_owner_incarnation,
                 } = item;
 
                 // Temporary items live in the temporary schema of the owning
@@ -1237,6 +1604,13 @@ impl CatalogState {
                         // This makes it difficult to use the `UpdateFrom` trait, but the structure
                         // is still the same as the trait.
                         if retraction.create_sql() != create_sql {
+                            self.ensure_optimized_view_dependencies(
+                                &create_sql,
+                                local_expression_cache,
+                            )
+                            .unwrap_or_else(|error| {
+                                panic!("cannot reconstruct item dependencies: {error:?}")
+                            });
                             let mut catalog_item = self
                                 .deserialize_item(
                                     global_id,
@@ -1278,9 +1652,17 @@ impl CatalogState {
                         retraction.name = name;
                         retraction.owner_id = owner_id;
                         retraction.privileges = PrivilegeMap::from_mz_acl_items(privileges);
+                        retraction.ephemeral_owner_incarnation = ephemeral_owner_incarnation;
                         retraction
                     }
                     None => {
+                        self.ensure_optimized_view_dependencies(
+                            &create_sql,
+                            local_expression_cache,
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("cannot reconstruct item dependencies: {error:?}")
+                        });
                         let mut catalog_item = self
                             .deserialize_item(
                                 global_id,
@@ -1308,6 +1690,7 @@ impl CatalogState {
                             name,
                             owner_id,
                             privileges: PrivilegeMap::from_mz_acl_items(privileges),
+                            ephemeral_owner_incarnation,
                         }
                     }
                 };
@@ -1326,7 +1709,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_comment_update(
         &mut self,
-        comment: mz_catalog::durable::Comment,
+        comment: crate::durable::Comment,
         diff: StateDiff,
         _retractions: &mut InProgressRetractions,
     ) {
@@ -1362,7 +1745,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_source_references_update(
         &mut self,
-        source_references: mz_catalog::durable::SourceReferences,
+        source_references: crate::durable::SourceReferences,
         diff: StateDiff,
         _retractions: &mut InProgressRetractions,
     ) {
@@ -1389,7 +1772,7 @@ impl CatalogState {
     #[instrument(level = "debug")]
     fn apply_storage_collection_metadata_update(
         &mut self,
-        storage_collection_metadata: mz_catalog::durable::StorageCollectionMetadata,
+        storage_collection_metadata: crate::durable::StorageCollectionMetadata,
         diff: StateDiff,
         _retractions: &mut InProgressRetractions,
     ) {
@@ -1399,12 +1782,38 @@ impl CatalogState {
             storage_collection_metadata.shard,
             diff,
         );
+        self.read_protection_changes
+            .insert(storage_collection_metadata.id);
+        self.update_storage_compaction_bound(storage_collection_metadata.id);
+    }
+
+    fn update_storage_compaction_bound(&mut self, id: GlobalId) {
+        // Bounds and shard mappings can arrive in either order. Storage receives
+        // only the shard-backed projection, never permissions for compute traces.
+        let bound = self
+            .storage_metadata
+            .collection_metadata
+            .contains_key(&id)
+            .then(|| self.collection_compaction_bounds.get(&id))
+            .flatten();
+        if self.storage_metadata.compaction_bounds.get(&id) == bound {
+            return;
+        }
+        let metadata = Arc::make_mut(&mut self.storage_metadata);
+        match bound {
+            Some(bound) => {
+                metadata.compaction_bounds.insert(id, bound.clone());
+            }
+            None => {
+                metadata.compaction_bounds.remove(&id);
+            }
+        }
     }
 
     #[instrument(level = "debug")]
     fn apply_unfinalized_shard_update(
         &mut self,
-        unfinalized_shard: mz_catalog::durable::UnfinalizedShard,
+        unfinalized_shard: crate::durable::UnfinalizedShard,
         diff: StateDiff,
         _retractions: &mut InProgressRetractions,
     ) {
@@ -1414,7 +1823,7 @@ impl CatalogState {
                     .unfinalized_shards
                     .insert(unfinalized_shard.shard);
                 assert!(
-                    newly_inserted,
+                    newly_inserted.is_none(),
                     "values must be explicitly retracted before inserting a new value: {unfinalized_shard:?}",
                 );
             }
@@ -1423,7 +1832,7 @@ impl CatalogState {
                     .unfinalized_shards
                     .remove(&unfinalized_shard.shard);
                 assert!(
-                    removed,
+                    removed.is_some(),
                     "retraction does not match existing value: {unfinalized_shard:?}"
                 );
             }
@@ -1469,7 +1878,11 @@ impl CatalogState {
             }
             // mz_cluster_replicas is a MaterializedView backed by
             // mz_internal.mz_catalog_raw.
-            StateUpdateKind::ClusterReplica(_) => Vec::new(),
+            StateUpdateKind::ClusterReplica(_)
+            | StateUpdateKind::AdapterDeclaration(_)
+            | StateUpdateKind::ClusterReplicaDeclaration(_)
+            | StateUpdateKind::AdapterRuntime(_)
+            | StateUpdateKind::ClusterRuntime(_) => Vec::new(),
             StateUpdateKind::SystemObjectMapping(system_object_mapping) => {
                 // Runtime-alterable system objects have real entries in the
                 // items collection and so get handled through the normal
@@ -1489,7 +1902,13 @@ impl CatalogState {
             StateUpdateKind::AuditLog(_) => Vec::new(),
             StateUpdateKind::Database(_)
             | StateUpdateKind::Schema(_)
+            | StateUpdateKind::ActiveDeploymentGeneration(_)
             | StateUpdateKind::NetworkPolicy(_)
+            | StateUpdateKind::CollectionCompactionBound(_)
+            | StateUpdateKind::MaintainedReadRequirement(_)
+            | StateUpdateKind::ClientIncarnation(_)
+            | StateUpdateKind::WrittenPlan(_)
+            | StateUpdateKind::ClientReadRequirement(_)
             | StateUpdateKind::StorageCollectionMetadata(_)
             | StateUpdateKind::UnfinalizedShard(_) => Vec::new(),
         }
@@ -1548,6 +1967,24 @@ impl CatalogState {
         id: GlobalId,
         metainfo: DataflowMetainfo<Arc<OptimizerNotice>>,
     ) {
+        // A selected-plan rewrite replaces the notices even while the dataflow
+        // keeps running. Remove its reverse entries before indexing the replacement.
+        let previous = self
+            .get_entry_by_global_id(&id)
+            .item()
+            .dataflow_metainfo()
+            .map(|meta| meta.optimizer_notices.clone())
+            .unwrap_or_default();
+        for notice in previous {
+            for dependency in &notice.dependencies {
+                if let Some(notices) = self.notices_by_dep_id.get_mut(dependency) {
+                    notices.retain(|candidate| candidate != &notice);
+                    if notices.is_empty() {
+                        self.notices_by_dep_id.remove(dependency);
+                    }
+                }
+            }
+        }
         // Add entries to the `notices_by_dep_id` lookup map.
         for notice in metainfo.optimizer_notices.iter() {
             for dep_id in notice.dependencies.iter() {
@@ -1766,11 +2203,22 @@ impl CatalogState {
                     let span = info_span!(parent: None, "parse builtin view", name = view.name);
                     OpenTelemetryContext::obtain().attach_as_parent_to(&span);
                     let task_state = Arc::clone(&spawn_state);
-                    let cached_expr = local_expression_cache.remove_cached_expression(&global_id);
+                    let cached_expr = if state.defer_builtin_view_optimization {
+                        None
+                    } else {
+                        local_expression_cache.remove_cached_expression(&global_id)
+                    };
                     let handle = mz_ore::task::spawn_blocking(
                         || "parse view",
                         move || {
                             span.in_scope(|| {
+                                if task_state.defer_builtin_view_optimization {
+                                    let res = task_state
+                                        .parse_builtin_view_metadata(global_id, &create_sql)
+                                        .map(|item| (item, None))
+                                        .map_err(|err| (err, None));
+                                    return (id, global_id, res);
+                                }
                                 let res = task_state.parse_item_inner(
                                     global_id,
                                     &create_sql,
@@ -1853,7 +2301,7 @@ impl CatalogState {
                 }
                 // If we were missing a dependency, wait for it to be added.
                 Err((
-                    AdapterError::PlanError(plan::PlanError::InvalidId(missing_dep)),
+                    ItemError::PlanError(plan::PlanError::InvalidId(missing_dep)),
                     cached_expr,
                 )) => {
                     insert_cached_expr(cached_expr);
@@ -1868,9 +2316,9 @@ impl CatalogState {
                 }
                 // If we were missing a dependency, wait for it to be added.
                 Err((
-                    AdapterError::PlanError(plan::PlanError::Catalog(
-                        SqlCatalogError::UnknownItem(missing_dep),
-                    )),
+                    ItemError::PlanError(plan::PlanError::Catalog(SqlCatalogError::UnknownItem(
+                        missing_dep,
+                    ))),
                     cached_expr,
                 )) => {
                     insert_cached_expr(cached_expr);
@@ -1897,10 +2345,7 @@ impl CatalogState {
                         }
                     }
                 }
-                Err((
-                    AdapterError::PlanError(plan::PlanError::InvalidCast { .. }),
-                    cached_expr,
-                )) => {
+                Err((ItemError::PlanError(plan::PlanError::InvalidCast { .. }), cached_expr)) => {
                     insert_cached_expr(cached_expr);
                     awaiting_all.push(id);
                 }
@@ -2026,6 +2471,7 @@ impl CatalogState {
             referenced_by: Vec::new(),
             owner_id,
             privileges,
+            ephemeral_owner_incarnation: None,
         };
 
         self.insert_entry(entry);
@@ -2234,6 +2680,10 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
             StateUpdateKind::Cluster(_)
             | StateUpdateKind::ClusterSystemConfiguration(_)
             | StateUpdateKind::IntrospectionSourceIndex(_)
+            | StateUpdateKind::AdapterDeclaration(_)
+            | StateUpdateKind::ClusterReplicaDeclaration(_)
+            | StateUpdateKind::AdapterRuntime(_)
+            | StateUpdateKind::ClusterRuntime(_)
             | StateUpdateKind::ClusterReplica(_)
             | StateUpdateKind::ReplicaSystemConfiguration(_) => push_update(
                 update,
@@ -2250,9 +2700,15 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
                 &mut item_retractions,
                 &mut item_additions,
             ),
-            StateUpdateKind::Comment(_)
+            StateUpdateKind::ActiveDeploymentGeneration(_)
+            | StateUpdateKind::Comment(_)
             | StateUpdateKind::SourceReferences(_)
             | StateUpdateKind::AuditLog(_)
+            | StateUpdateKind::CollectionCompactionBound(_)
+            | StateUpdateKind::MaintainedReadRequirement(_)
+            | StateUpdateKind::ClientIncarnation(_)
+            | StateUpdateKind::WrittenPlan(_)
+            | StateUpdateKind::ClientReadRequirement(_)
             | StateUpdateKind::StorageCollectionMetadata(_)
             | StateUpdateKind::UnfinalizedShard(_) => push_update(
                 update,
@@ -2313,11 +2769,14 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
     /// # Panics
     ///
     /// This function requires that all provided items have unique item IDs.
-    fn sort_items_topological(items: &mut Vec<(mz_catalog::durable::Item, Timestamp, StateDiff)>) {
+    fn sort_items_topological(items: &mut Vec<(crate::durable::Item, Timestamp, StateDiff)>) {
+        if items.len() < 2 {
+            return;
+        }
         tracing::debug!(?items, "sorting items by dependencies");
 
-        let key_fn = |item: &(mz_catalog::durable::Item, _, _)| item.0.id;
-        let dependencies_fn = |item: &(mz_catalog::durable::Item, _, _)| {
+        let key_fn = |item: &(crate::durable::Item, _, _)| item.0.id;
+        let dependencies_fn = |item: &(crate::durable::Item, _, _)| {
             let statement = mz_sql::parse::parse(&item.0.create_sql)
                 .expect("valid create_sql")
                 .into_element()
@@ -2343,8 +2802,8 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
     ///
     /// The logic of this function should match [`sort_temp_item_updates`].
     fn sort_item_updates(
-        item_updates: Vec<(mz_catalog::durable::Item, Timestamp, StateDiff)>,
-    ) -> VecDeque<(mz_catalog::durable::Item, Timestamp, StateDiff)> {
+        item_updates: Vec<(crate::durable::Item, Timestamp, StateDiff)>,
+    ) -> VecDeque<(crate::durable::Item, Timestamp, StateDiff)> {
         // Partition items into groups s.t. each item in one group has a predefined order with all
         // items in other groups. For example, all sinks are ordered greater than all tables.
         let mut types = Vec::new();
@@ -2407,7 +2866,7 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
     // cross-type dependencies and the topological sorts order dependencies
     // within a group, regardless of which items are temporary.
     fn into_state_updates(
-        item_updates: VecDeque<(mz_catalog::durable::Item, Timestamp, StateDiff)>,
+        item_updates: VecDeque<(crate::durable::Item, Timestamp, StateDiff)>,
     ) -> Vec<StateUpdate> {
         item_updates
             .into_iter()
@@ -2472,7 +2931,8 @@ impl ApplyState {
                 Self::Items(vec![update])
             }
 
-            Role(_)
+            ActiveDeploymentGeneration(_)
+            | Role(_)
             | RoleAuth(_)
             | Database(_)
             | Schema(_)
@@ -2483,10 +2943,19 @@ impl ApplyState {
             | ReplicaSystemConfiguration(_)
             | Cluster(_)
             | NetworkPolicy(_)
+            | AdapterDeclaration(_)
+            | ClusterReplicaDeclaration(_)
+            | AdapterRuntime(_)
+            | ClusterRuntime(_)
             | ClusterReplica(_)
             | SourceReferences(_)
             | Comment(_)
             | AuditLog(_)
+            | CollectionCompactionBound(_)
+            | MaintainedReadRequirement(_)
+            | ClientIncarnation(_)
+            | WrittenPlan(_)
+            | ClientReadRequirement(_)
             | StorageCollectionMetadata(_)
             | UnfinalizedShard(_) => Self::Updates(vec![update]),
         }

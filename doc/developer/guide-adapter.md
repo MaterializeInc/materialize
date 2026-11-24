@@ -61,6 +61,13 @@ Two contracts on the implications phase:
   this contract. Netting its endpoints also loses intermediate table versions and
   replacement transitions. See the `apply_catalog_implications` doc comment.
 
+Written-plan preparation may also yield while acquiring protection. Retain the
+candidate, selected plans, current optimized replacement and earlier input holds
+across metadata contention. Resume the same fixed-timestamp acquisition against
+fresh permissions. Only an actual change of usable imports requires optimizing
+that replacement again. Validate the planning revision and incarnation before
+reuse, and keep preparation separate from permission to commit or execute.
+
 
 #### Legacy paths being migrated away from
 

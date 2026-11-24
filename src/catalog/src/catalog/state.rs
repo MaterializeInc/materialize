@@ -16,26 +16,26 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Instant;
 
+use crate::SYSTEM_CONN_ID;
+use crate::builtin::{
+    BUILTINS, Builtin, BuiltinCluster, BuiltinLog, BuiltinSource, BuiltinTable, BuiltinType,
+};
+use crate::config::{AwsPrincipalContext, ClusterReplicaSizeMap};
+use crate::durable::objects::MaintainedReadRequirement;
+use crate::expr_cache::{LocalExpressions, latest_item_version};
+use crate::memory::error::{Error, ErrorKind};
+use crate::memory::objects::{
+    CatalogCollectionEntry, CatalogEntry, CatalogItem, Cluster, ClusterReplica, CommentsMap,
+    Connection, DataSourceDesc, Database, DefaultPrivileges, Index, MaterializedView, MetricSink,
+    NetworkPolicy, Role, RoleAuth, Schema, Secret, Sink, Source, SourceReferences, Table,
+    TableDataSource, Type, View, ViewLocalExpression,
+};
 use ipnet::IpNet;
 use itertools::Itertools;
 use mz_adapter_types::compaction::CompactionWindow;
 use mz_adapter_types::connection::ConnectionId;
-use mz_audit_log::{EventDetails, EventType, ObjectType, VersionedEvent};
 use mz_build_info::DUMMY_BUILD_INFO;
-use mz_catalog::SYSTEM_CONN_ID;
-use mz_catalog::builtin::{
-    BUILTINS, Builtin, BuiltinCluster, BuiltinLog, BuiltinSource, BuiltinTable, BuiltinType,
-};
-use mz_catalog::config::{AwsPrincipalContext, ClusterReplicaSizeMap};
-use mz_catalog::expr_cache::{LocalExpressions, latest_item_version};
-use mz_catalog::memory::error::{Error, ErrorKind};
-use mz_catalog::memory::objects::{
-    CatalogCollectionEntry, CatalogEntry, CatalogItem, Cluster, ClusterReplica, CommentsMap,
-    Connection, DataSourceDesc, Database, DefaultPrivileges, Index, MaterializedView, MetricSink,
-    NetworkPolicy, Role, RoleAuth, Schema, Secret, Sink, Source, SourceReferences, Table,
-    TableDataSource, Type, View,
-};
-use mz_controller::clusters::{
+use mz_controller_types::clusters::{
     ManagedReplicaLocation, ReplicaAllocation, ReplicaLocation, UnmanagedReplicaLocation,
 };
 use mz_controller_types::{ClusterId, ReplicaId};
@@ -56,7 +56,7 @@ use mz_repr::network_policy_id::NetworkPolicyId;
 use mz_repr::optimize::{OptimizerFeatureOverrides, OptimizerFeatures, OverrideFrom};
 use mz_repr::role_id::RoleId;
 use mz_repr::{
-    CatalogItemId, GlobalId, RelationDesc, RelationVersion, RelationVersionSelector,
+    CatalogItemId, GlobalId, RelationDesc, RelationVersion, RelationVersionSelector, Timestamp,
     VersionedRelationDesc,
 };
 use mz_secrets::InMemorySecretsController;
@@ -91,26 +91,26 @@ use mz_storage_types::connections::inline::{
 use mz_transform::notice::OptimizerNotice;
 use serde::Serialize;
 use timely::progress::Antichain;
-use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-// DO NOT add any more imports from `crate` outside of `crate::catalog`.
-use crate::AdapterError;
-use crate::catalog::{Catalog, ConnCatalog};
+use crate::catalog::{Catalog, CatalogStateView};
 use crate::config::ScopedParameters;
-use crate::coord::{ConnMeta, infer_sql_type_for_catalog};
-use crate::optimize::{self, Optimize, OptimizerCatalog};
-use crate::session::Session;
+use crate::memory::error::ItemError;
+use crate::optimize::{self, Optimize, infer_sql_type_for_catalog};
 
 /// The in-memory representation of the Catalog. This struct is not directly used to persist
 /// metadata to persistent storage. For persistent metadata see
-/// [`mz_catalog::durable::DurableCatalogState`].
+/// [`crate::durable::DurableCatalogState`].
 ///
 /// [`Serialize`] is implemented to create human readable dumps of the in-memory state, not for
 /// storing the contents of this struct on disk.
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogState {
+    /// Only replica replay may defer builtin-view optimization. Before planning
+    /// any other item, its view dependencies must have exact descriptions.
+    #[serde(skip)]
+    pub(super) defer_builtin_view_optimization: bool,
     // State derived from the durable catalog. These fields should only be mutated in `open.rs` or
     // `apply.rs`. Some of these fields are not 100% derived from the durable catalog. Those
     // include:
@@ -129,6 +129,21 @@ pub struct CatalogState {
     pub(super) clusters_by_name: imbl::OrdMap<String, ClusterId>,
     #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
     pub(super) clusters_by_id: imbl::OrdMap<ClusterId, Cluster>,
+    /// Unfiltered durable membership for cross-deployment ownership admission.
+    /// Cluster replica routing maps contain only this deployment's realizations.
+    #[serde(serialize_with = "serialize_replica_membership")]
+    pub(super) replica_membership: imbl::OrdMap<(u64, ReplicaId), ClusterId>,
+    #[serde(serialize_with = "serialize_adapter_declarations")]
+    pub(super) adapter_declarations:
+        imbl::OrdMap<mz_repr::AdapterId, crate::durable::objects::AdapterDeclaration>,
+    #[serde(serialize_with = "serialize_replica_declarations")]
+    pub(super) cluster_replica_declarations:
+        imbl::OrdMap<ReplicaId, crate::durable::ClusterReplicaDeclaration>,
+    #[serde(serialize_with = "serialize_cluster_runtimes")]
+    pub(super) cluster_runtimes: imbl::OrdMap<(ClusterId, u64), crate::durable::ClusterRuntime>,
+    #[serde(serialize_with = "serialize_adapter_runtimes")]
+    pub(super) adapter_runtimes:
+        imbl::OrdMap<(mz_repr::AdapterId, u64), crate::durable::AdapterRuntime>,
     pub(super) roles_by_name: imbl::OrdMap<String, RoleId>,
     #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
     pub(super) roles_by_id: imbl::OrdMap<RoleId, Role>,
@@ -137,6 +152,9 @@ pub struct CatalogState {
     pub(super) network_policies_by_id: imbl::OrdMap<NetworkPolicyId, NetworkPolicy>,
     #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
     pub(super) role_auth_by_id: imbl::OrdMap<RoleId, RoleAuth>,
+    /// Process-local authentication only, never a shared catalog projection.
+    #[serde(skip)]
+    pub(super) mz_system_role_auth_override: Option<RoleAuth>,
 
     #[serde(skip)]
     pub(super) system_configuration: Arc<SystemVars>,
@@ -155,6 +173,49 @@ pub struct CatalogState {
     #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
     pub(super) source_references: imbl::OrdMap<CatalogItemId, SourceReferences>,
     pub(super) storage_metadata: Arc<StorageMetadata>,
+    /// Durable Item membership, including versions and foreign temporary items
+    /// omitted from the session-visible entries. Multiple items can alias an ID.
+    #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
+    pub(super) durable_item_ids: imbl::OrdMap<GlobalId, imbl::OrdSet<CatalogItemId>>,
+    /// All temporary definitions, independent of this adapter's SQL visibility.
+    #[serde(skip)]
+    pub(super) ephemeral_items_by_incarnation: imbl::OrdMap<u64, imbl::OrdSet<CatalogItemId>>,
+    /// Possible retired owners. The cleanup transaction must certify retirement.
+    #[serde(skip)]
+    pub(super) temporary_item_cleanup_candidates: imbl::OrdSet<u64>,
+    /// Items whose additions were omitted from this process's SQL projection.
+    /// Their comments follow the same visibility, including later retractions.
+    #[serde(skip)]
+    pub(super) nonlocal_ephemeral_items: imbl::OrdSet<CatalogItemId>,
+    #[serde(serialize_with = "serialize_collection_compaction_bounds")]
+    pub(super) collection_compaction_bounds: imbl::OrdMap<GlobalId, Antichain<Timestamp>>,
+    #[serde(serialize_with = "serialize_maintained_read_requirements")]
+    pub(super) maintained_read_requirements: imbl::OrdMap<GlobalId, MaintainedReadRequirement>,
+    #[serde(serialize_with = "serialize_written_plans")]
+    pub(super) written_plans:
+        imbl::OrdMap<(GlobalId, String), crate::durable::objects::WrittenPlanValue>,
+    /// Selected-plan dependencies ordered by import, owner, and build, independent of frontiers.
+    #[serde(skip)]
+    pub(super) written_plan_importers: imbl::OrdSet<(GlobalId, GlobalId, String)>,
+    pub(super) client_incarnations:
+        imbl::OrdMap<u64, crate::durable::objects::ClientIncarnationValue>,
+    /// The deployment whose internal inventory this catalog projects.
+    #[serde(skip)]
+    pub(super) deployment_generation: u64,
+    /// Output-write authority from the committed catalog fence, not local membership.
+    pub(super) active_deployment_generation: Option<u64>,
+    #[serde(serialize_with = "serialize_client_read_requirements")]
+    pub(super) client_read_requirements: imbl::OrdMap<(u64, GlobalId), Timestamp>,
+    /// Client requirements ordered by collection, frontier, and incarnation.
+    #[serde(skip)]
+    pub(super) client_collection_requirements: imbl::OrdSet<(GlobalId, Timestamp, u64)>,
+    /// Non-completed requirement edges, ordered by input, frontier, and owner.
+    #[serde(skip)]
+    pub(super) maintained_input_requirements: imbl::OrdSet<(GlobalId, Timestamp, GlobalId)>,
+    /// IDs whose read protection must be reconsidered after applied catalog changes.
+    #[serde(skip)]
+    pub(super) read_protection_changes: imbl::OrdSet<GlobalId>,
+    pub(super) catalog_read_protection_enabled: bool,
     pub(super) mock_authentication_nonce: Option<String>,
 
     // Mutable state not derived from the durable catalog. Populated
@@ -338,6 +399,9 @@ pub(crate) enum LocalExpressionCache {
         cached_exprs: BTreeMap<GlobalId, LocalExpressions>,
         /// The local expressions that were NOT cached in the expression cache.
         uncached_exprs: BTreeMap<GlobalId, LocalExpressions>,
+        /// Transaction-local definitions whose planning context was validated by
+        /// the caller. Durable replay and bootstrap do not populate this map.
+        prepared_materialized_views: Arc<BTreeMap<GlobalId, MaterializedView>>,
     },
     /// The cache is not being used.
     Closed,
@@ -345,10 +409,44 @@ pub(crate) enum LocalExpressionCache {
 
 impl LocalExpressionCache {
     pub(super) fn new(cached_exprs: BTreeMap<GlobalId, LocalExpressions>) -> Self {
+        Self::for_transaction(cached_exprs, Arc::new(BTreeMap::new()))
+    }
+
+    pub(super) fn for_transaction(
+        cached_exprs: BTreeMap<GlobalId, LocalExpressions>,
+        prepared_materialized_views: Arc<BTreeMap<GlobalId, MaterializedView>>,
+    ) -> Self {
         Self::Open {
             cached_exprs,
             uncached_exprs: BTreeMap::new(),
+            prepared_materialized_views,
         }
+    }
+
+    fn prepared_materialized_view(
+        &self,
+        global_id: GlobalId,
+        create_sql: &str,
+        extra_versions: &BTreeMap<RelationVersion, GlobalId>,
+    ) -> Option<MaterializedView> {
+        let Self::Open {
+            prepared_materialized_views,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mv = prepared_materialized_views.get(&global_id)?;
+        // Same-batch definition changes must take the ordinary parsing path.
+        // Matching only the collection identity would silently discard them.
+        (mv.create_sql == create_sql
+            && mv.collections.get(&RelationVersion::root()) == Some(&global_id)
+            && mv
+                .collections
+                .iter()
+                .filter(|(version, _)| **version != RelationVersion::root())
+                .eq(extra_versions.iter()))
+        .then(|| mv.clone())
     }
 
     pub(super) fn remove_cached_expression(&mut self, id: &GlobalId) -> Option<LocalExpressions> {
@@ -432,6 +530,13 @@ where
 }
 
 impl CatalogState {
+    /// Committed shared adapter intent, including declarations without a running process.
+    pub fn adapter_declarations(
+        &self,
+    ) -> &imbl::OrdMap<mz_repr::AdapterId, crate::durable::objects::AdapterDeclaration> {
+        &self.adapter_declarations
+    }
+
     /// Returns an empty [`CatalogState`] that can be used in tests.
     // TODO: Ideally we'd mark this as `#[cfg(test)]`, but that doesn't work with the way
     // tests are structured in this repository.
@@ -441,17 +546,27 @@ impl CatalogState {
             database_by_id: Default::default(),
             entry_by_id: Default::default(),
             entry_by_global_id: Default::default(),
+            durable_item_ids: Default::default(),
+            ephemeral_items_by_incarnation: Default::default(),
+            temporary_item_cleanup_candidates: Default::default(),
+            nonlocal_ephemeral_items: Default::default(),
             notices_by_dep_id: Default::default(),
             ambient_schemas_by_name: Default::default(),
             ambient_schemas_by_id: Default::default(),
             temporary_namespaces: Default::default(),
             clusters_by_id: Default::default(),
+            replica_membership: Default::default(),
+            adapter_declarations: Default::default(),
+            cluster_replica_declarations: Default::default(),
+            cluster_runtimes: Default::default(),
+            adapter_runtimes: Default::default(),
             clusters_by_name: Default::default(),
             network_policies_by_name: Default::default(),
             roles_by_name: Default::default(),
             roles_by_id: Default::default(),
             network_policies_by_id: Default::default(),
             role_auth_by_id: Default::default(),
+            mz_system_role_auth_override: None,
             config: CatalogConfig {
                 start_time: Default::default(),
                 start_instant: Instant::now(),
@@ -479,41 +594,28 @@ impl CatalogState {
             comments: Arc::new(CommentsMap::default()),
             source_references: Default::default(),
             storage_metadata: Arc::new(StorageMetadata::default()),
+            collection_compaction_bounds: Default::default(),
+            maintained_read_requirements: Default::default(),
+            written_plans: Default::default(),
+            written_plan_importers: Default::default(),
+            client_incarnations: Default::default(),
+            deployment_generation: 0,
+            active_deployment_generation: None,
+            client_read_requirements: Default::default(),
+            client_collection_requirements: Default::default(),
+            maintained_input_requirements: Default::default(),
+            read_protection_changes: Default::default(),
+            catalog_read_protection_enabled: false,
+            defer_builtin_view_optimization: false,
             license_key: ValidatedLicenseKey::for_tests(),
             mock_authentication_nonce: Default::default(),
         }
     }
 
-    pub fn for_session<'a>(&'a self, session: &'a Session) -> ConnCatalog<'a> {
-        let search_path = self.resolve_search_path(session);
-        let database = self
-            .database_by_name
-            .get(session.vars().database())
-            .map(|id| id.clone());
-        let state = match session.transaction().catalog_state() {
-            Some(txn_catalog_state) => Cow::Borrowed(txn_catalog_state),
-            None => Cow::Borrowed(self),
-        };
-        ConnCatalog {
-            state,
-            unresolvable_ids: BTreeSet::new(),
-            conn_id: session.conn_id().clone(),
-            cluster: session.vars().cluster().into(),
-            database,
-            search_path,
-            role_id: session.current_role_id().clone(),
-            prepared_statements: Some(session.prepared_statements()),
-            portals: Some(session.portals()),
-            notices_tx: session.retain_notice_transmitter(),
-            restrict_to_user_objects: session.vars().restrict_to_user_objects(),
-        }
-    }
-
-    pub fn for_sessionless_user(&self, role_id: RoleId) -> ConnCatalog<'_> {
-        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
+    pub fn for_sessionless_user(&self, role_id: RoleId) -> CatalogStateView<'_> {
         let cluster = self.system_configuration.default_cluster();
 
-        ConnCatalog {
+        CatalogStateView {
             state: Cow::Borrowed(self),
             unresolvable_ids: BTreeSet::new(),
             conn_id: SYSTEM_CONN_ID.clone(),
@@ -526,14 +628,11 @@ impl CatalogState {
             // where catalog object names have not been normalized correctly.
             search_path: Vec::new(),
             role_id,
-            prepared_statements: None,
-            portals: None,
-            notices_tx,
             restrict_to_user_objects: false,
         }
     }
 
-    pub fn for_system_session(&self) -> ConnCatalog<'_> {
+    pub fn for_system_session(&self) -> CatalogStateView<'_> {
         self.for_sessionless_user(MZ_SYSTEM_ROLE_ID)
     }
 
@@ -569,6 +668,74 @@ impl CatalogState {
             seen: [id].into_iter().collect(),
             this: self,
         }
+    }
+
+    /// Returns the logical collection inputs reachable through unmaterialized views.
+    ///
+    /// Tables, sources, materialized views, and logs are leaves. Collection versions
+    /// are preserved, and index availability does not affect the result. This only
+    /// discovers dependencies, it does not acquire read protection.
+    ///
+    /// Panics if an ID is absent or does not identify a queryable collection.
+    pub fn logical_collection_inputs(
+        &self,
+        ids: impl IntoIterator<Item = GlobalId>,
+    ) -> BTreeSet<GlobalId> {
+        self.logical_collection_inputs_with_seen(ids, &mut BTreeSet::new())
+    }
+
+    /// Returns inputs not reached by preceding traversals. Every node in `seen`
+    /// must already have its transitive inputs accounted for by the caller.
+    pub(super) fn logical_collection_inputs_with_seen(
+        &self,
+        ids: impl IntoIterator<Item = GlobalId>,
+        seen: &mut BTreeSet<GlobalId>,
+    ) -> BTreeSet<GlobalId> {
+        let mut pending: Vec<_> = ids.into_iter().collect();
+        let mut inputs = BTreeSet::new();
+        // Only item definitions are needed, not versioned descriptors. Borrow
+        // entries rather than cloning their SQL and dependency sets on each visit.
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self
+                .try_get_entry_by_global_id(&id)
+                .expect("catalog collection exists")
+                .item()
+            {
+                CatalogItem::View(view) => {
+                    // Name resolution retains references eliminated by planning.
+                    // Its IDs also include non-relations such as functions.
+                    // Raw HIR also includes collection reads introduced by planning.
+                    pending.extend(
+                        view.resolved_ids
+                            .collections()
+                            .filter(|id| {
+                                self.try_get_entry_by_global_id(id)
+                                    .expect("catalog collection exists")
+                                    .is_relation()
+                            })
+                            .copied(),
+                    );
+                    pending.extend(view.raw_dependencies.iter().copied());
+                }
+                CatalogItem::Table(_)
+                | CatalogItem::Source(_)
+                | CatalogItem::MaterializedView(_)
+                | CatalogItem::Log(_) => {
+                    inputs.insert(id);
+                }
+                CatalogItem::Index(_)
+                | CatalogItem::Sink(_)
+                | CatalogItem::Type(_)
+                | CatalogItem::Func(_)
+                | CatalogItem::Secret(_)
+                | CatalogItem::Connection(_)
+                | CatalogItem::MetricSink(_) => panic!("not a queryable collection: {id}"),
+            }
+        }
+        inputs
     }
 
     /// Computes the IDs of any log sources this catalog entry transitively
@@ -723,7 +890,8 @@ impl CatalogState {
             let cluster = self.get_cluster(cluster_id);
             for item_id in cluster.bound_objects() {
                 if let CatalogItem::MaterializedView(mv) = self.get_entry(item_id).item()
-                    && mv.target_replica == Some(replica_id)
+                    && mv.target_replica.is_some()
+                    && self.replica_matches_target(cluster_id, replica_id, mv.target_replica)
                 {
                     dependents.extend_from_slice(&self.item_dependents(*item_id, seen));
                 }
@@ -731,6 +899,131 @@ impl CatalogState {
             dependents.push(object_id);
         }
         dependents
+    }
+
+    /// Resolves an MV pin against shared intent, without requiring installation.
+    pub fn resolve_materialized_view_replica(
+        &self,
+        cluster_id: ClusterId,
+        name: &str,
+    ) -> Result<ReplicaId, SqlCatalogError> {
+        let cluster = self.get_cluster(cluster_id);
+        if cluster.is_managed() {
+            cluster.replica_id(name)
+        } else {
+            self.cluster_replica_declarations
+                .values()
+                .find(|declaration| {
+                    declaration.cluster_id == cluster_id && declaration.name == name
+                })
+                .map(|declaration| declaration.replica_id)
+        }
+        .ok_or_else(|| SqlCatalogError::UnknownClusterReplica(name.to_string()))
+    }
+
+    /// Rejects a staged MV whose stored target name no longer denotes its planned
+    /// identity. A concurrent rename can leave the identity live while making the
+    /// SQL invalid, or binding it to a different declaration that reused the name.
+    pub(super) fn validate_materialized_view_target(
+        &self,
+        mv: &MaterializedView,
+    ) -> Result<(), crate::catalog::CatalogError> {
+        let Some(expected) = mv.target_replica else {
+            return Ok(());
+        };
+        let statement = mz_sql::parse::parse(&mv.create_sql)
+            .expect("valid planned materialized view SQL")
+            .into_element()
+            .ast;
+        let mz_sql_parser::ast::Statement::CreateMaterializedView(definition) = statement else {
+            unreachable!("MV definition is CREATE MATERIALIZED VIEW");
+        };
+        let actual = definition.in_cluster_replica.as_ref().and_then(|name| {
+            self.try_get_cluster(mv.cluster_id)?;
+            self.resolve_materialized_view_replica(mv.cluster_id, name.as_str())
+                .ok()
+        });
+        if actual != Some(expected) {
+            return Err(crate::catalog::CatalogError::DDLTransactionRace);
+        }
+        Ok(())
+    }
+
+    /// This catalog's immutable deployment identity, independent of promotion.
+    pub fn deployment_generation(&self) -> u64 {
+        self.deployment_generation
+    }
+
+    /// Shared membership of the active deployment, independent of local routing.
+    pub fn active_replica_ids(&self) -> impl Iterator<Item = ReplicaId> {
+        let active = self.active_deployment_generation();
+        self.replica_membership
+            .iter()
+            .filter_map(move |((generation, id), _)| (Some(*generation) == active).then_some(*id))
+    }
+
+    /// Returns the last observation for this adapter and deployment, if any.
+    pub fn get_adapter_runtime(
+        &self,
+        id: mz_repr::AdapterId,
+        generation: u64,
+    ) -> Option<&crate::durable::AdapterRuntime> {
+        self.adapter_runtimes.get(&(id, generation))
+    }
+
+    /// The managed realization owned by this deployment, if initialized.
+    pub fn cluster_runtime(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Option<&crate::durable::ClusterRuntime> {
+        self.cluster_runtimes
+            .get(&(cluster_id, self.deployment_generation))
+    }
+
+    /// Shared explicit replica intent, independent of this deployment's inventory.
+    pub fn replica_declarations(
+        &self,
+    ) -> impl Iterator<Item = &crate::durable::ClusterReplicaDeclaration> {
+        self.cluster_replica_declarations.values()
+    }
+
+    /// Tests whether a target's catalog identity still exists in the given cluster.
+    /// Declaration validity does not depend on a physical realization.
+    pub fn replica_target_exists(&self, cluster_id: ClusterId, target: ReplicaId) -> bool {
+        self.cluster_replica_declarations
+            .get(&target)
+            .is_some_and(|declaration| declaration.cluster_id == cluster_id)
+            || self
+                .replica_membership
+                .iter()
+                .any(|((_, replica_id), cluster)| *replica_id == target && *cluster == cluster_id)
+    }
+
+    /// Tests a concrete local replica against an optional maintained-object pin.
+    /// An unrealized declaration matches no replica, rather than all replicas.
+    pub fn replica_matches_target(
+        &self,
+        cluster_id: ClusterId,
+        replica_id: ReplicaId,
+        target: Option<ReplicaId>,
+    ) -> bool {
+        self.clusters_by_id
+            .get(&cluster_id)
+            .and_then(|cluster| cluster.replica(replica_id))
+            .is_some_and(|replica| target.is_none_or(|id| replica.replica_id == id))
+    }
+
+    /// Returns the target ID if this deployment realizes it.
+    /// `None` means unavailable, not untargeted.
+    pub fn physical_replica_for_target(
+        &self,
+        cluster_id: ClusterId,
+        target: ReplicaId,
+    ) -> Option<ReplicaId> {
+        self.clusters_by_id
+            .get(&cluster_id)?
+            .replica(target)
+            .map(|replica| replica.replica_id)
     }
 
     /// Returns all the IDs of all objects that depend on `database_id`, including `database_id`
@@ -992,27 +1285,26 @@ impl CatalogState {
 
     /// Converts an in-memory catalog entry into its durable representation.
     ///
-    /// The durable owner of a temporary entry is the session whose connection
-    /// currently holds it, resolved from the temporary namespace
-    /// registered at the session's first temporary-item creation.
+    /// The session UUID comes from the temporary namespace. Execution ownership
+    /// comes from the committed entry, never from the adapter performing an update.
     pub(super) fn durable_item(
         &self,
         entry: CatalogEntry,
-    ) -> Result<mz_catalog::durable::Item, AdapterError> {
+    ) -> Result<crate::durable::Item, ItemError> {
         let ephemeral_owner_session = entry
             .conn_id()
             .map(|conn_id| {
                 self.temporary_namespaces
                     .uuid_for_conn(conn_id)
                     .ok_or_else(|| {
-                        AdapterError::Internal(format!(
+                        ItemError::Internal(format!(
                             "no session record for connection {conn_id} owning temporary item"
                         ))
                     })
             })
             .transpose()?;
         let (create_sql, global_id, extra_versions) = entry.item.into_serialized();
-        Ok(mz_catalog::durable::Item {
+        Ok(crate::durable::Item {
             id: entry.id,
             oid: entry.oid,
             global_id,
@@ -1023,6 +1315,7 @@ impl CatalogState {
             privileges: entry.privileges.into_all_values().collect(),
             extra_versions,
             ephemeral_owner_session,
+            ephemeral_owner_incarnation: entry.ephemeral_owner_incarnation,
         })
     }
 
@@ -1096,6 +1389,11 @@ impl CatalogState {
         self.entry_by_id.get(id)
     }
 
+    /// Whether SQL still owns this ID, including nonlocal items and local builtins.
+    pub(super) fn contains_live_collection(&self, id: &GlobalId) -> bool {
+        self.durable_item_ids.contains_key(id) || self.entry_by_global_id.contains_key(id)
+    }
+
     pub fn try_get_entry_by_global_id(&self, id: &GlobalId) -> Option<&CatalogEntry> {
         let item_id = self.entry_by_global_id.get(id)?;
         self.try_get_entry(item_id)
@@ -1113,7 +1411,7 @@ impl CatalogState {
         Some(desc)
     }
 
-    pub(crate) fn get_cluster(&self, cluster_id: ClusterId) -> &Cluster {
+    pub fn get_cluster(&self, cluster_id: ClusterId) -> &Cluster {
         self.try_get_cluster(cluster_id)
             .unwrap_or_else(|| panic!("unknown cluster {cluster_id}"))
     }
@@ -1140,14 +1438,19 @@ impl CatalogState {
             .map(|id| &self.roles_by_id[id])
     }
 
-    pub(super) fn get_role_auth(&self, id: &RoleId) -> &RoleAuth {
+    /// Returns durable credentials for shared catalog projections.
+    pub(super) fn get_durable_role_auth(&self, id: &RoleId) -> &RoleAuth {
         self.role_auth_by_id
             .get(id)
             .unwrap_or_else(|| panic!("catalog out of sync, missing role auth for {id}"))
     }
 
+    /// Returns effective authentication credentials, including process-local overrides.
     pub(super) fn try_get_role_auth_by_id(&self, id: &RoleId) -> Option<&RoleAuth> {
-        self.role_auth_by_id.get(id)
+        self.mz_system_role_auth_override
+            .as_ref()
+            .filter(|auth| auth.role_id == *id)
+            .or_else(|| self.role_auth_by_id.get(id))
     }
 
     pub(super) fn try_get_network_policy_by_name(
@@ -1228,7 +1531,7 @@ impl CatalogState {
         &mut self,
         create_sql: &str,
         force_if_exists_skip: bool,
-    ) -> Result<(Plan, ResolvedIds), AdapterError> {
+    ) -> Result<(Plan, ResolvedIds), ItemError> {
         self.with_enable_for_item_parsing(|state| {
             let pcx = PlanContext::zero().with_ignore_if_exists_errors(force_if_exists_skip);
             let pcx = Some(&pcx);
@@ -1248,8 +1551,8 @@ impl CatalogState {
     pub(crate) fn parse_plan(
         create_sql: &str,
         pcx: Option<&PlanContext>,
-        catalog: &ConnCatalog,
-    ) -> Result<(Plan, ResolvedIds), AdapterError> {
+        catalog: &CatalogStateView,
+    ) -> Result<(Plan, ResolvedIds), ItemError> {
         let stmt = mz_sql::parse::parse(create_sql)?.into_element().ast;
         let (stmt, resolved_ids) = mz_sql::names::resolve(catalog, stmt)?;
         let (plan, _sql_impl_ids) =
@@ -1258,7 +1561,39 @@ impl CatalogState {
         Ok((plan, resolved_ids))
     }
 
-    /// Parses the given SQL string into a pair of [`CatalogItem`].
+    /// Reconstructs a builtin view's logical metadata without inventing MIR.
+    /// Its description is not suitable for planning schema-dependent items.
+    pub(super) fn parse_builtin_view_metadata(
+        &self,
+        global_id: GlobalId,
+        create_sql: &str,
+    ) -> Result<CatalogItem, ItemError> {
+        let (plan, resolved_ids) = Self::parse_plan(create_sql, None, &self.for_system_session())?;
+        let Plan::CreateView(CreateViewPlan { view, .. }) = plan else {
+            panic!("builtin view definition must create a view");
+        };
+        let raw_dependencies = view.expr.depends_on();
+        let dependencies = raw_dependencies
+            .iter()
+            .map(|id| self.get_entry_by_global_id(id).id())
+            .collect();
+        Ok(CatalogItem::View(View {
+            create_sql: view.create_sql,
+            global_id,
+            desc: RelationDesc::new(view.expr.top_level_typ(), view.column_names),
+            raw_expr: Arc::new(view.expr),
+            raw_dependencies,
+            locally_optimized_expr: ViewLocalExpression::Deferred(
+                optimize::OptimizerConfig::from(self.system_config()).features,
+            ),
+            conn_id: None,
+            resolved_ids,
+            dependencies: DependencyIds(dependencies),
+        }))
+    }
+
+    /// Restores an item from durable SQL, reusing validated transaction-local
+    /// preparation only when its serialized definition matches exactly.
     pub(crate) fn deserialize_item(
         &self,
         global_id: GlobalId,
@@ -1266,7 +1601,17 @@ impl CatalogState {
         extra_versions: &BTreeMap<RelationVersion, GlobalId>,
         local_expression_cache: &mut LocalExpressionCache,
         previous_item: Option<CatalogItem>,
-    ) -> Result<CatalogItem, AdapterError> {
+    ) -> Result<CatalogItem, ItemError> {
+        if let Some(mut mv) =
+            local_expression_cache.prepared_materialized_view(global_id, create_sql, extra_versions)
+        {
+            if let Some(previous) = previous_item {
+                mv.optimized_plan = previous.optimized_plan().cloned();
+                mv.physical_plan = previous.physical_plan().cloned();
+                mv.dataflow_metainfo = previous.dataflow_metainfo().cloned();
+            }
+            return Ok(CatalogItem::MaterializedView(mv));
+        }
         self.parse_item(
             global_id,
             create_sql,
@@ -1291,7 +1636,7 @@ impl CatalogState {
         custom_logical_compaction_window: Option<CompactionWindow>,
         local_expression_cache: &mut LocalExpressionCache,
         previous_item: Option<CatalogItem>,
-    ) -> Result<CatalogItem, AdapterError> {
+    ) -> Result<CatalogItem, ItemError> {
         let cached_expr = local_expression_cache.remove_cached_expression(&global_id);
         match self.parse_item_inner(
             global_id,
@@ -1345,7 +1690,7 @@ impl CatalogState {
             CatalogItem,
             Option<(OptimizedMirRelationExpr, OptimizerFeatures)>,
         ),
-        (AdapterError, Option<LocalExpressions>),
+        (ItemError, Option<LocalExpressions>),
     > {
         let session_catalog = self.for_system_session();
 
@@ -1429,7 +1774,7 @@ impl CatalogState {
                             },
                             _ => {
                                 return Err((
-                                    AdapterError::Unstructured(anyhow::anyhow!(
+                                    ItemError::Unstructured(anyhow::anyhow!(
                                         "unsupported data source for table"
                                     )),
                                     cached_expr,
@@ -1453,7 +1798,7 @@ impl CatalogState {
                             Some(id) => id,
                             None => {
                                 return Err((
-                                    AdapterError::Unstructured(anyhow::anyhow!(
+                                    ItemError::Unstructured(anyhow::anyhow!(
                                         "ingestion-based sources must have cluster specified"
                                     )),
                                     cached_expr,
@@ -1475,7 +1820,7 @@ impl CatalogState {
                             Some(id) => id,
                             None => {
                                 return Err((
-                                    AdapterError::Unstructured(anyhow::anyhow!(
+                                    ItemError::Unstructured(anyhow::anyhow!(
                                         "ingestion-based sources must have cluster specified"
                                     )),
                                     cached_expr,
@@ -1525,10 +1870,22 @@ impl CatalogState {
             }),
             Plan::CreateView(CreateViewPlan { view, .. }) => {
                 // Collect optimizer parameters.
-                let optimizer_config =
+                let mut optimizer_config =
                     optimize::OptimizerConfig::from(session_catalog.system_vars());
+                if let Some(CatalogItem::View(previous)) = &previous_item
+                    && previous.create_sql == create_sql
+                    && let ViewLocalExpression::Deferred(features) =
+                        &previous.locally_optimized_expr
+                {
+                    // Complete the original reconstruction, rather than changing
+                    // a retained definition's schema at its first use.
+                    optimizer_config.features = features.clone();
+                }
                 let previous_exprs = previous_item.map(|item| match item {
-                    CatalogItem::View(view) => Some((view.raw_expr, view.locally_optimized_expr)),
+                    CatalogItem::View(view) => match view.locally_optimized_expr {
+                        ViewLocalExpression::Optimized(expr) => Some((view.raw_expr, expr)),
+                        ViewLocalExpression::Deferred(_) => None,
+                    },
                     _ => None,
                 });
 
@@ -1562,10 +1919,10 @@ impl CatalogState {
                 };
 
                 // Resolve all item dependencies from the HIR expression.
-                let dependencies: BTreeSet<_> = raw_expr
-                    .depends_on()
-                    .into_iter()
-                    .map(|gid| self.get_entry_by_global_id(&gid).id())
+                let raw_dependencies = raw_expr.depends_on();
+                let dependencies: BTreeSet<_> = raw_dependencies
+                    .iter()
+                    .map(|gid| self.get_entry_by_global_id(gid).id())
                     .collect();
 
                 let typ = infer_sql_type_for_catalog(&raw_expr, &optimized_expr);
@@ -1573,8 +1930,9 @@ impl CatalogState {
                     create_sql: view.create_sql,
                     global_id,
                     raw_expr,
+                    raw_dependencies,
                     desc: RelationDesc::new(typ, view.column_names),
-                    locally_optimized_expr: optimized_expr,
+                    locally_optimized_expr: ViewLocalExpression::Optimized(optimized_expr),
                     conn_id: None,
                     resolved_ids,
                     dependencies: DependencyIds(dependencies),
@@ -1647,21 +2005,18 @@ impl CatalogState {
 
                 let initial_as_of = materialized_view.as_of.map(Antichain::from_elem);
 
-                // Resolve all item dependencies from the HIR expression.
-                let dependencies = raw_expr
-                    .depends_on()
-                    .into_iter()
-                    .map(|gid| self.get_entry_by_global_id(&gid).id())
-                    .collect();
-
                 CatalogItem::MaterializedView(MaterializedView {
                     create_sql: materialized_view.create_sql,
                     collections,
+                    raw_dependencies: raw_expr.depends_on(),
                     raw_expr,
                     locally_optimized_expr: optimized_expr,
                     desc,
                     resolved_ids,
-                    dependencies,
+                    query_ids: materialized_view.query_ids,
+                    // The replacement target is a lifecycle dependency even
+                    // when the query does not read it.
+                    dependencies: materialized_view.dependencies,
                     replacement_target: materialized_view.replacement_target,
                     cluster_id: materialized_view.cluster_id,
                     target_replica: materialized_view.target_replica,
@@ -2023,25 +2378,6 @@ impl CatalogState {
             SchemaSpecifier::Temporary => false,
             SchemaSpecifier::Id(id) => self.is_unstable_schema_id(id),
         }
-    }
-
-    /// Return all OIDs that are allocated to temporary objects.
-    pub(crate) fn get_temporary_oids(&self) -> impl Iterator<Item = u32> + '_ {
-        std::iter::empty()
-            .chain(self.ambient_schemas_by_id.values().filter_map(|schema| {
-                if schema.id.is_temporary() {
-                    Some(schema.oid)
-                } else {
-                    None
-                }
-            }))
-            .chain(self.entry_by_id.values().filter_map(|entry| {
-                if entry.item().is_temporary() {
-                    Some(entry.oid)
-                } else {
-                    None
-                }
-            }))
     }
 
     /// Optimized lookup for a builtin table.
@@ -2575,8 +2911,8 @@ impl CatalogState {
         }
         // Remove GlobalIds for temporary objects from the mapping.
         //
-        // Post-test consistency checks with the durable catalog don't know about temporary items
-        // since they're kept entirely in memory.
+        // Durable reconstruction has no local sessions, so temporary SQL entries
+        // are omitted. Their durable membership remains in durable_item_ids.
         let temporary_gids: Vec<_> = self
             .entry_by_global_id
             .iter()
@@ -2592,6 +2928,30 @@ impl CatalogState {
             for gid in temporary_gids {
                 gids.remove(&gid.to_string());
             }
+        }
+        // A session-free reconstruction omits temporary entries and their
+        // comments. Keep ordinary and genuinely orphaned comments comparable.
+        let temporary_comments = self
+            .comments
+            .iter()
+            .filter_map(|(object, _, _)| match ObjectId::from(object) {
+                ObjectId::Item(id)
+                    if self
+                        .try_get_entry(&id)
+                        .is_some_and(|entry| entry.conn_id().is_some()) =>
+                {
+                    Some(object)
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        if !temporary_comments.is_empty() {
+            let mut comments = self.comments.as_ref().clone();
+            comments.drop_comments(&temporary_comments);
+            dump_obj.insert(
+                "comments".into(),
+                serde_json::to_value(comments).expect("comments can be serialized"),
+            );
         }
         // We exclude role_auth_by_id because it contains password information
         // which should not be included in the dump.
@@ -2612,13 +2972,13 @@ impl CatalogState {
 
     pub fn concretize_replica_location(
         &self,
-        location: mz_catalog::durable::ReplicaLocation,
+        location: crate::durable::ReplicaLocation,
         allowed_sizes: &Vec<String>,
         allowed_availability_zones: Option<&[String]>,
         allow_disabled: bool,
     ) -> Result<ReplicaLocation, Error> {
         let location = match location {
-            mz_catalog::durable::ReplicaLocation::Unmanaged {
+            crate::durable::ReplicaLocation::Unmanaged {
                 storagectl_addrs,
                 computectl_addrs,
             } => {
@@ -2635,7 +2995,7 @@ impl CatalogState {
                     computectl_addrs,
                 })
             }
-            mz_catalog::durable::ReplicaLocation::Managed {
+            crate::durable::ReplicaLocation::Managed {
                 size,
                 // The AZ list the replica was provisioned under: provisioning
                 // paths pass the cluster's pool as `allowed_availability_zones`
@@ -2770,33 +3130,6 @@ impl CatalogState {
         }
     }
 
-    // TODO(mjibson): Is there a way to make this a closure to avoid explicitly
-    // passing tx, and session?
-    pub(crate) fn add_to_audit_log(
-        system_configuration: &SystemVars,
-        oracle_write_ts: mz_repr::Timestamp,
-        session: Option<&ConnMeta>,
-        tx: &mut mz_catalog::durable::Transaction,
-        audit_events: &mut Vec<VersionedEvent>,
-        event_type: EventType,
-        object_type: ObjectType,
-        details: EventDetails,
-    ) -> Result<(), Error> {
-        let user = session.map(|session| session.user().name.to_string());
-
-        // unsafe_mock_audit_event_timestamp can only be set to Some when running in unsafe mode.
-
-        let occurred_at = match system_configuration.unsafe_mock_audit_event_timestamp() {
-            Some(ts) => ts.into(),
-            _ => oracle_write_ts.into(),
-        };
-        let id = tx.allocate_audit_log_id()?;
-        let event = VersionedEvent::new(id, event_type, object_type, details, user, occurred_at);
-        audit_events.push(event.clone());
-        tx.insert_audit_log_event(event);
-        Ok(())
-    }
-
     pub(super) fn get_owner_id(&self, id: &ObjectId, conn_id: &ConnectionId) -> Option<RoleId> {
         match id {
             ObjectId::Cluster(id) => Some(self.get_cluster(*id).owner_id()),
@@ -2844,6 +3177,176 @@ impl CatalogState {
     /// To write to this struct, you must use a catalog transaction.
     pub fn storage_metadata(&self) -> &StorageMetadata {
         &self.storage_metadata
+    }
+
+    /// Returns committed compaction permission for maintained storage and compute collections.
+    pub fn collection_compaction_bounds(&self) -> &imbl::OrdMap<GlobalId, Antichain<Timestamp>> {
+        &self.collection_compaction_bounds
+    }
+
+    /// Returns the durable maintained read requirements, keyed by output ID.
+    pub fn maintained_read_requirements(
+        &self,
+    ) -> &imbl::OrdMap<GlobalId, MaintainedReadRequirement> {
+        &self.maintained_read_requirements
+    }
+
+    /// The namespace for maintained plans, not a deployment identity. The
+    /// prototype assumes both builds understand the full current encoding,
+    /// including MIR. Replace this assertion with upstream pinned-plan format
+    /// compatibility once available. Best-effort expression caches remain keyed
+    /// by the exact writer build, including for paired replicas reading them.
+    /// Admission always uses the real build identity.
+    pub fn written_plan_namespace_for_build(&self, build: &str) -> String {
+        if self.catalog_read_protection_enabled() {
+            crate::expr_cache::PROTOTYPE_SHARED_PLAN_NAMESPACE.to_owned()
+        } else {
+            build.to_owned()
+        }
+    }
+
+    pub fn written_plan_namespace(&self) -> String {
+        self.written_plan_namespace_for_build(
+            &crate::expr_cache::expression_build_version(self.config().build_info).to_string(),
+        )
+    }
+
+    /// The selected immutable plan revision for this object and namespace.
+    pub fn written_plan(&self, id: GlobalId, build_version: &str) -> Option<uuid::Uuid> {
+        self.written_plans
+            .get(&(id, build_version.to_owned()))
+            .map(|selection| selection.revision)
+    }
+
+    /// Replica ownership is distinct from SQL catalog membership.
+    pub fn written_plan_replica_owner(
+        &self,
+        id: GlobalId,
+        build_version: &str,
+    ) -> Option<&crate::durable::objects::ReplicaPlanOwner> {
+        self.written_plans
+            .get(&(id, build_version.to_owned()))?
+            .replica_owner
+            .as_ref()
+    }
+
+    /// All durable plan selections and their imports, including other builds.
+    pub fn written_plans(
+        &self,
+    ) -> &imbl::OrdMap<(GlobalId, String), crate::durable::objects::WrittenPlanValue> {
+        &self.written_plans
+    }
+
+    /// Selected builds and their plan metadata for an owner, without checking its lifetime.
+    pub fn written_plans_for_owner(
+        &self,
+        owner: GlobalId,
+    ) -> impl Iterator<Item = (&str, &crate::durable::objects::WrittenPlanValue)> + '_ {
+        self.written_plans
+            .range((owner, String::new())..)
+            .take_while(move |((id, _), _)| *id == owner)
+            .map(|((_, build), selection)| (build.as_str(), selection))
+    }
+
+    /// Selected owners and builds importing `input`, including stale foreign selections.
+    /// Callers determine whether each selection is valid and its owner is live.
+    pub fn written_plan_importers(
+        &self,
+        input: GlobalId,
+    ) -> impl Iterator<Item = (GlobalId, &str)> + '_ {
+        // System(0) is the minimum GlobalId, so the range includes every owner.
+        self.written_plan_importers
+            .range((input, GlobalId::System(0), String::new())..)
+            .take_while(move |(id, _, _)| *id == input)
+            .map(|(_, owner, build)| (*owner, build.as_str()))
+    }
+
+    /// Returns the deployment with committed output-write authority at this prefix.
+    pub fn active_deployment_generation(&self) -> Option<u64> {
+        self.active_deployment_generation
+    }
+
+    /// Returns current execution nonces and their deployment/replica identities.
+    pub fn client_incarnations(
+        &self,
+    ) -> &imbl::OrdMap<u64, crate::durable::objects::ClientIncarnationValue> {
+        &self.client_incarnations
+    }
+
+    /// Selects whole retired-owner candidates without consuming them. Committed
+    /// item retractions remove completed work, including cleanup by another adapter.
+    pub fn temporary_item_cleanup_batch(&self, limit: usize) -> BTreeSet<u64> {
+        self.temporary_item_cleanup_candidates
+            .iter()
+            .take(limit)
+            .copied()
+            .collect()
+    }
+
+    /// Returns durable client requirements, keyed by incarnation and collection.
+    pub fn client_read_requirements(&self) -> &imbl::OrdMap<(u64, GlobalId), Timestamp> {
+        &self.client_read_requirements
+    }
+
+    /// Returns the earliest committed client requirement for a collection.
+    pub fn client_read_frontier(&self, id: GlobalId) -> Option<Timestamp> {
+        self.client_collection_requirements
+            .range((id, Timestamp::MIN, 0)..)
+            .next()
+            .and_then(|(collection, frontier, _)| (*collection == id).then_some(*frontier))
+    }
+
+    /// Returns the candidate client frontier after one realization's sparse update.
+    ///
+    /// Bounds derived from this projection must commit with the update against
+    /// this catalog prefix. Transaction validation and CAS enforce that boundary.
+    /// Unmentioned grants and every other realization's protection remain intact.
+    pub fn client_read_frontier_after_update(
+        &self,
+        id: GlobalId,
+        update: Option<(u64, &BTreeMap<GlobalId, Option<Timestamp>>)>,
+    ) -> Option<Timestamp> {
+        let Some((incarnation, updates)) = update else {
+            return self.client_read_frontier(id);
+        };
+        let Some(proposed) = updates.get(&id) else {
+            return self.client_read_frontier(id);
+        };
+        // There is at most one entry for this realization and collection, so
+        // finding the first peer examines at most two indexed requirements.
+        self.client_collection_requirements
+            .range((id, Timestamp::MIN, 0)..)
+            .take_while(|(collection, _, _)| *collection == id)
+            .find_map(|(_, frontier, owner)| (*owner != incarnation).then_some(*frontier))
+            .into_iter()
+            .chain(*proposed)
+            .min()
+    }
+
+    /// Iterates over distinct collections with committed client requirements.
+    pub fn client_required_collections(&self) -> impl Iterator<Item = GlobalId> + '_ {
+        self.client_collection_requirements
+            .iter()
+            .map(|(id, _, _)| *id)
+            .dedup()
+    }
+
+    /// Returns the earliest committed requirement for an input, excluding the given owners.
+    pub fn maintained_read_frontier(
+        &self,
+        input: GlobalId,
+        excluding: &BTreeSet<GlobalId>,
+    ) -> Option<Timestamp> {
+        // System(0) is the minimum GlobalId, so the range includes every owner.
+        self.maintained_input_requirements
+            .range((input, Timestamp::MIN, GlobalId::System(0))..)
+            .take_while(|(id, _, _)| *id == input)
+            .find_map(|(_, frontier, owner)| (!excluding.contains(owner)).then_some(*frontier))
+    }
+
+    /// Whether this environment was initialized with catalog-backed recovery protection.
+    pub fn catalog_read_protection_enabled(&self) -> bool {
+        self.catalog_read_protection_enabled
     }
 
     /// For the Sources ids in `ids`, return their compaction windows.
@@ -3003,64 +3506,1417 @@ impl ConnectionResolver for CatalogState {
     }
 }
 
-impl OptimizerCatalog for CatalogState {
-    fn get_entry(&self, id: &GlobalId) -> CatalogCollectionEntry {
-        CatalogState::get_entry_by_global_id(self, id)
-    }
-    fn get_entry_by_item_id(&self, id: &CatalogItemId) -> &CatalogEntry {
-        CatalogState::get_entry(self, id)
-    }
-    fn resolve_full_name(
-        &self,
-        name: &QualifiedItemName,
-        conn_id: Option<&ConnectionId>,
-    ) -> FullItemName {
-        CatalogState::resolve_full_name(self, name, conn_id)
-    }
-    fn get_indexes_on(
-        &self,
-        id: GlobalId,
-        cluster: ClusterId,
-    ) -> Box<dyn Iterator<Item = (GlobalId, &Index)> + '_> {
-        Box::new(CatalogState::get_indexes_on(self, id, cluster))
-    }
-}
-
-impl OptimizerCatalog for Catalog {
-    fn get_entry(&self, id: &GlobalId) -> CatalogCollectionEntry {
-        self.state.get_entry_by_global_id(id)
-    }
-
-    fn get_entry_by_item_id(&self, id: &CatalogItemId) -> &CatalogEntry {
-        self.state.get_entry(id)
-    }
-
-    fn resolve_full_name(
-        &self,
-        name: &QualifiedItemName,
-        conn_id: Option<&ConnectionId>,
-    ) -> FullItemName {
-        self.state.resolve_full_name(name, conn_id)
-    }
-
-    fn get_indexes_on(
-        &self,
-        id: GlobalId,
-        cluster: ClusterId,
-    ) -> Box<dyn Iterator<Item = (GlobalId, &Index)> + '_> {
-        Box::new(self.state.get_indexes_on(id, cluster))
-    }
-}
-
 impl Catalog {
-    pub fn as_optimizer_catalog(self: Arc<Self>) -> Arc<dyn OptimizerCatalog> {
-        self
+    /// Drains IDs whose read protection may have changed since the last drain.
+    pub fn take_read_protection_changes(&mut self) -> BTreeSet<GlobalId> {
+        std::mem::take(&mut self.state.read_protection_changes)
+            .into_iter()
+            .collect()
     }
+}
+
+fn serialize_collection_compaction_bounds<S: serde::Serializer>(
+    bounds: &imbl::OrdMap<GlobalId, Antichain<Timestamp>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    mz_ore::serde::map_key_to_string(bounds, serializer)
+}
+
+fn serialize_maintained_read_requirements<S: serde::Serializer>(
+    requirements: &imbl::OrdMap<GlobalId, MaintainedReadRequirement>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let entries = requirements
+        .iter()
+        .map(|(id, requirement)| (id.to_string(), (&requirement.inputs, requirement.frontier)));
+    serializer.collect_map(entries)
+}
+
+fn serialize_adapter_declarations<S: serde::Serializer>(
+    declarations: &imbl::OrdMap<mz_repr::AdapterId, crate::durable::objects::AdapterDeclaration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::durable::objects::DurableType;
+    use crate::durable::objects::serialization::RustType;
+    serializer.collect_seq(declarations.values().map(|record| {
+        let (key, value) = record.clone().into_key_value();
+        mz_catalog_protos::objects::AdapterDeclaration {
+            key: key.into_proto(),
+            value: value.into_proto(),
+        }
+    }))
+}
+
+fn serialize_replica_declarations<S: serde::Serializer>(
+    declarations: &imbl::OrdMap<ReplicaId, crate::durable::ClusterReplicaDeclaration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::durable::objects::DurableType;
+    use crate::durable::objects::serialization::RustType;
+    serializer.collect_seq(declarations.values().map(|record| {
+        let (key, value) = record.clone().into_key_value();
+        mz_catalog_protos::objects::ClusterReplicaDeclaration {
+            key: key.into_proto(),
+            value: value.into_proto(),
+        }
+    }))
+}
+
+fn serialize_replica_membership<S: serde::Serializer>(
+    membership: &imbl::OrdMap<(u64, ReplicaId), ClusterId>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(membership.iter())
+}
+
+fn serialize_cluster_runtimes<S: serde::Serializer>(
+    runtimes: &imbl::OrdMap<(ClusterId, u64), crate::durable::ClusterRuntime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::durable::objects::DurableType;
+    use crate::durable::objects::serialization::RustType;
+    serializer.collect_seq(runtimes.values().map(|record| {
+        let (key, value) = record.clone().into_key_value();
+        mz_catalog_protos::objects::ClusterRuntime {
+            key: key.into_proto(),
+            value: value.into_proto(),
+        }
+    }))
+}
+
+fn serialize_adapter_runtimes<S: serde::Serializer>(
+    runtimes: &imbl::OrdMap<(mz_repr::AdapterId, u64), crate::durable::AdapterRuntime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::durable::objects::DurableType;
+    use crate::durable::objects::serialization::RustType;
+    serializer.collect_seq(runtimes.values().map(|record| {
+        let (key, value) = record.clone().into_key_value();
+        mz_catalog_protos::objects::AdapterRuntime {
+            key: key.into_proto(),
+            value: value.into_proto(),
+        }
+    }))
+}
+
+fn serialize_written_plans<S: serde::Serializer>(
+    plans: &imbl::OrdMap<(GlobalId, String), crate::durable::objects::WrittenPlanValue>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(plans.iter().map(|((id, build), selection)| {
+        (
+            id,
+            build,
+            selection.revision,
+            &selection.replica_owner,
+            &selection.imports,
+        )
+    }))
+}
+
+fn serialize_client_read_requirements<S: serde::Serializer>(
+    requirements: &imbl::OrdMap<(u64, GlobalId), Timestamp>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(
+        requirements
+            .iter()
+            .map(|((incarnation, id), frontier)| (incarnation, id, frontier)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[mz_ore::test(tokio::test)]
+    async fn replica_inventory_is_deployment_local_across_promotion() {
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+
+        let cluster_id = ClusterId::User(1);
+        let owner_id = RoleId::System(1);
+        let cluster = crate::durable::Cluster {
+            id: cluster_id,
+            name: "c".into(),
+            owner_id,
+            privileges: Vec::new(),
+            config: crate::durable::ClusterConfig {
+                variant: crate::durable::ClusterVariant::Unmanaged,
+                workload_class: None,
+            },
+        };
+        let replica = |generation| crate::durable::ClusterReplica {
+            cluster_id,
+            replica_id: ReplicaId::User(1),
+            name: "r1".into(),
+            owner_id,
+            config: crate::durable::ReplicaConfig {
+                location: crate::durable::ReplicaLocation::Unmanaged {
+                    storagectl_addrs: Vec::new(),
+                    computectl_addrs: Vec::new(),
+                },
+                logging: mz_controller_types::clusters::ReplicaLogging {
+                    log_logging: false,
+                    interval: None,
+                },
+                arrangement_compression: false,
+            },
+            deployment_generation: generation,
+        };
+        let update = |kind, diff, ts| StateUpdate {
+            kind,
+            diff,
+            ts: Timestamp::new(ts),
+        };
+        let mut state = CatalogState::empty_test();
+        state.deployment_generation = 8;
+        let _ = state
+            .apply_updates(
+                vec![
+                    update(StateUpdateKind::Cluster(cluster), StateDiff::Addition, 0),
+                    update(
+                        StateUpdateKind::ClusterReplicaDeclaration(
+                            crate::durable::ClusterReplicaDeclaration {
+                                cluster_id,
+                                replica_id: ReplicaId::User(1),
+                                name: "r1".into(),
+                                config: replica(8).config,
+                                owner_id,
+                            },
+                        ),
+                        StateDiff::Addition,
+                        0,
+                    ),
+                ],
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        let target = state
+            .resolve_materialized_view_replica(cluster_id, "r1")
+            .expect("declaration resolves before physical realization");
+        assert_eq!(target, ReplicaId::User(1));
+        assert!(state.replica_target_exists(cluster_id, target));
+        assert_eq!(state.physical_replica_for_target(cluster_id, target), None);
+        assert_eq!(state.get_cluster(cluster_id).replica_id("r1"), None);
+        assert!(!state.replica_matches_target(cluster_id, ReplicaId::User(1), Some(target)));
+        let (_, implications) = state
+            .apply_updates(
+                vec![
+                    update(
+                        StateUpdateKind::ActiveDeploymentGeneration(7),
+                        StateDiff::Addition,
+                        1,
+                    ),
+                    update(
+                        StateUpdateKind::ClusterReplica(replica(7)),
+                        StateDiff::Addition,
+                        1,
+                    ),
+                    update(
+                        StateUpdateKind::ClusterReplica(replica(8)),
+                        StateDiff::Addition,
+                        1,
+                    ),
+                ],
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        let physical_updates: Vec<_> = implications
+            .iter()
+            .filter_map(|update| match &update.kind {
+                crate::memory::implications::ParsedStateUpdateKind::ClusterReplica {
+                    durable_cluster_replica,
+                    ..
+                } => Some(durable_cluster_replica.replica_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(physical_updates, [ReplicaId::User(1)]);
+        assert_eq!(
+            state.physical_replica_for_target(cluster_id, target),
+            Some(ReplicaId::User(1))
+        );
+        assert!(state.replica_matches_target(cluster_id, ReplicaId::User(1), Some(target)));
+        assert!(!state.replica_matches_target(cluster_id, ReplicaId::User(2), Some(target)));
+        assert!(!state.replica_matches_target(
+            cluster_id,
+            ReplicaId::User(1),
+            Some(ReplicaId::User(2))
+        ));
+        assert_eq!(
+            state
+                .get_cluster(cluster_id)
+                .replicas()
+                .map(|r| r.replica_id)
+                .collect::<Vec<_>>(),
+            [ReplicaId::User(1)]
+        );
+        assert_eq!(state.active_deployment_generation(), Some(7));
+        assert_eq!(
+            state.active_replica_ids().collect::<Vec<_>>(),
+            [ReplicaId::User(1)]
+        );
+
+        let (_, implications) = state
+            .apply_updates(
+                vec![
+                    update(
+                        StateUpdateKind::ActiveDeploymentGeneration(7),
+                        StateDiff::Retraction,
+                        2,
+                    ),
+                    update(
+                        StateUpdateKind::ActiveDeploymentGeneration(8),
+                        StateDiff::Addition,
+                        2,
+                    ),
+                ],
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        assert!(
+            implications.is_empty(),
+            "promotion and foreign retirement must not replace warmed execution"
+        );
+        assert_eq!(
+            state
+                .get_cluster(cluster_id)
+                .replicas()
+                .map(|r| r.replica_id)
+                .collect::<Vec<_>>(),
+            [ReplicaId::User(1)]
+        );
+        assert_eq!(state.active_deployment_generation(), Some(8));
+        assert_eq!(
+            state.active_replica_ids().collect::<Vec<_>>(),
+            [ReplicaId::User(1)]
+        );
+        let (_, implications) = state
+            .apply_updates(
+                vec![update(
+                    StateUpdateKind::ClusterReplica(replica(7)),
+                    StateDiff::Retraction,
+                    3,
+                )],
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        assert!(implications.is_empty());
+        assert_eq!(
+            state
+                .resolve_materialized_view_replica(cluster_id, "r1")
+                .expect("pin survives promotion"),
+            target
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn committed_updates_apply_in_timestamp_order() {
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+
+        let mut state = CatalogState::empty_test();
+        let original = crate::durable::Database {
+            id: DatabaseId::User(1),
+            oid: 1,
+            name: "materialize".into(),
+            owner_id: RoleId::System(1),
+            privileges: Vec::new(),
+        };
+        let mut changed = original.clone();
+        changed.owner_id = RoleId::System(2);
+        let updates = [
+            (original.clone(), 1, StateDiff::Addition),
+            (original.clone(), 2, StateDiff::Retraction),
+            (changed.clone(), 2, StateDiff::Addition),
+            (changed, 3, StateDiff::Retraction),
+            (original.clone(), 3, StateDiff::Addition),
+        ]
+        .into_iter()
+        .map(|(database, ts, diff)| StateUpdate {
+            kind: StateUpdateKind::Database(database),
+            ts: Timestamp::new(ts),
+            diff,
+        })
+        .collect();
+        let _ = state
+            .apply_updates(updates, &mut LocalExpressionCache::Closed)
+            .await;
+        assert_eq!(
+            state
+                .resolve_database("materialize")
+                .expect("database")
+                .owner_id,
+            original.owner_id
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn written_plan_selection_emits_notice_implications_without_installation() {
+        use crate::durable::objects::WrittenPlan;
+        use crate::memory::implications::ParsedStateUpdateKind;
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+
+        let id = GlobalId::User(42);
+        let imports = BTreeSet::from([GlobalId::User(41)]);
+        let revision = uuid::Uuid::new_v4();
+        let replacement = uuid::Uuid::new_v4();
+        let mut state = CatalogState::empty_test();
+        for changes in [
+            vec![(revision, StateDiff::Addition)],
+            vec![
+                (revision, StateDiff::Retraction),
+                (replacement, StateDiff::Addition),
+            ],
+        ] {
+            let expected = changes.last().expect("selection update is nonempty").0;
+            let updates = changes
+                .clone()
+                .into_iter()
+                .map(|(revision, diff)| StateUpdate {
+                    kind: StateUpdateKind::WrittenPlan(WrittenPlan {
+                        introspection: Default::default(),
+                        id,
+                        build_version: "build-a".into(),
+                        revision,
+                        replica_owner: None,
+                        imports: imports.clone(),
+                    }),
+                    ts: Timestamp::MIN,
+                    diff,
+                })
+                .collect();
+            let (builtin_updates, implications) = state
+                .apply_updates(updates, &mut LocalExpressionCache::Closed)
+                .await;
+            assert!(builtin_updates.is_empty());
+            let observed: Vec<_> = implications
+                .into_iter()
+                .map(|update| {
+                    let ParsedStateUpdateKind::WrittenPlan(plan) = update.kind else {
+                        panic!("selection changes must not install dataflows");
+                    };
+                    assert_eq!(plan.id, id);
+                    assert_eq!(plan.build_version, "build-a");
+                    assert_eq!(plan.imports, imports);
+                    assert_eq!(update.ts, Timestamp::MIN);
+                    (plan.revision, update.diff)
+                })
+                .collect();
+            assert_eq!(observed, changes);
+            assert_eq!(state.written_plan(id, "build-a"), Some(expected));
+            assert_eq!(state.written_plan(id, "build-b"), None);
+            assert_eq!(
+                state.written_plans()[&(id, "build-a".into())].imports,
+                imports
+            );
+        }
+        let dump = serde_json::to_value(&state).expect("serialize catalog with written selections");
+        assert_eq!(
+            dump["written_plans"],
+            serde_json::json!([[id, "build-a", replacement, null, imports]])
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn written_plan_dependencies_follow_committed_selections() {
+        use crate::durable::objects::WrittenPlan;
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+
+        let input = GlobalId::User(10);
+        let retained_input = GlobalId::User(11);
+        let new_input = GlobalId::User(12);
+        let owner = GlobalId::User(20);
+        let other_owner = GlobalId::User(21);
+        let initial = WrittenPlan {
+            introspection: Default::default(),
+            id: owner,
+            build_version: "build-a".into(),
+            revision: uuid::Uuid::new_v4(),
+            replica_owner: None,
+            imports: BTreeSet::from([input, retained_input]),
+        };
+        let other_build = WrittenPlan {
+            build_version: "build-b".into(),
+            ..initial.clone()
+        };
+        let other_plan = WrittenPlan {
+            id: other_owner,
+            ..initial.clone()
+        };
+        let replacement = WrittenPlan {
+            revision: uuid::Uuid::new_v4(),
+            imports: BTreeSet::from([retained_input, new_input]),
+            ..initial.clone()
+        };
+        let mut state = CatalogState::empty_test();
+        let mut snapshot = None;
+        for (retractions, additions, expected) in [
+            (
+                vec![],
+                vec![initial.clone(), other_build.clone(), other_plan.clone()],
+                vec![
+                    (owner, "build-a"),
+                    (owner, "build-b"),
+                    (other_owner, "build-a"),
+                ],
+            ),
+            (
+                vec![initial],
+                vec![replacement.clone()],
+                vec![(owner, "build-b"), (other_owner, "build-a")],
+            ),
+            (vec![other_build, other_plan, replacement], vec![], vec![]),
+        ] {
+            // Additions deliberately precede retractions in the incoming batch.
+            let updates = additions
+                .into_iter()
+                .map(|plan| (plan, StateDiff::Addition))
+                .chain(
+                    retractions
+                        .into_iter()
+                        .map(|plan| (plan, StateDiff::Retraction)),
+                )
+                .map(|(plan, diff)| StateUpdate {
+                    kind: StateUpdateKind::WrittenPlan(plan),
+                    ts: Timestamp::MIN,
+                    diff,
+                })
+                .collect();
+            let _ = state
+                .apply_updates(updates, &mut LocalExpressionCache::Closed)
+                .await;
+            assert_eq!(
+                state.written_plan_importers(input).collect::<Vec<_>>(),
+                expected
+            );
+            for id in [input, retained_input, new_input, GlobalId::User(13)] {
+                assert_eq!(
+                    state.written_plan_importers(id).collect::<Vec<_>>(),
+                    state
+                        .written_plans()
+                        .iter()
+                        .filter(|(_, selection)| selection.imports.contains(&id))
+                        .map(|((owner, build), _)| (*owner, build.as_str()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            for id in [owner, other_owner, GlobalId::User(19), GlobalId::User(22)] {
+                assert_eq!(
+                    state.written_plans_for_owner(id).collect::<Vec<_>>(),
+                    state
+                        .written_plans()
+                        .iter()
+                        .filter(|((owner, _), _)| *owner == id)
+                        .map(|((_, build), selection)| (build.as_str(), selection))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if snapshot.is_none() {
+                snapshot = Some(state.clone());
+                for (old, new) in [(None, 5u64), (Some(5), 6)] {
+                    let updates = old
+                        .into_iter()
+                        .map(|frontier| (frontier, StateDiff::Retraction))
+                        .chain([(new, StateDiff::Addition)])
+                        .map(|(frontier, diff)| StateUpdate {
+                            kind: StateUpdateKind::MaintainedReadRequirement(
+                                MaintainedReadRequirement {
+                                    id: owner,
+                                    inputs: BTreeSet::from([input, retained_input]),
+                                    frontier: Some(Timestamp::from(frontier)),
+                                },
+                            ),
+                            ts: Timestamp::MIN,
+                            diff,
+                        })
+                        .collect();
+                    let _ = state
+                        .apply_updates(updates, &mut LocalExpressionCache::Closed)
+                        .await;
+                    assert_eq!(
+                        state.written_plan_importers,
+                        snapshot
+                            .as_ref()
+                            .expect("snapshot captured")
+                            .written_plan_importers
+                    );
+                }
+            }
+        }
+        assert!(state.written_plan_importers.is_empty());
+        let snapshot = snapshot.expect("snapshot captured");
+        assert_eq!(
+            snapshot.written_plan_importers(input).collect::<Vec<_>>(),
+            vec![
+                (owner, "build-a"),
+                (owner, "build-b"),
+                (other_owner, "build-a")
+            ]
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn client_requirements_replay_preserves_other_clients() {
+        use crate::durable::objects::{ClientIncarnation, ClientReadRequirement};
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+
+        let id = GlobalId::User(2);
+        let other = GlobalId::User(4);
+        let incarnation = |id, deployment_generation| {
+            StateUpdateKind::ClientIncarnation(ClientIncarnation {
+                id,
+                deployment_generation,
+                realization: crate::durable::ClientRealization::Adapter(
+                    crate::durable::DEFAULT_ADAPTER_ID,
+                ),
+            })
+        };
+        let requirement = |incarnation, id, frontier| {
+            StateUpdateKind::ClientReadRequirement(ClientReadRequirement {
+                incarnation,
+                id,
+                frontier: Timestamp::from(frontier),
+            })
+        };
+        let mut state = CatalogState::empty_test();
+        let mut snapshot = None;
+        let batches = [
+            (
+                vec![],
+                vec![
+                    incarnation(1, 0),
+                    incarnation(2, 1),
+                    requirement(1, id, 10),
+                    requirement(2, id, 10),
+                    requirement(2, other, 30),
+                ],
+                Some(10),
+            ),
+            (
+                vec![requirement(1, id, 10)],
+                vec![requirement(1, id, 20)],
+                Some(10),
+            ),
+            (
+                vec![
+                    incarnation(2, 1),
+                    requirement(2, id, 10),
+                    requirement(2, other, 30),
+                ],
+                vec![],
+                Some(20),
+            ),
+            (
+                vec![incarnation(1, 0), requirement(1, id, 20)],
+                vec![],
+                None,
+            ),
+        ];
+        for (retractions, additions, expected) in batches {
+            let updates = additions
+                .into_iter()
+                .map(|kind| (kind, StateDiff::Addition))
+                .chain(
+                    retractions
+                        .into_iter()
+                        .map(|kind| (kind, StateDiff::Retraction)),
+                )
+                .map(|(kind, diff)| StateUpdate {
+                    kind,
+                    ts: Timestamp::MIN,
+                    diff,
+                })
+                .collect();
+            let (builtin_updates, implications) = state
+                .apply_updates(updates, &mut LocalExpressionCache::Closed)
+                .await;
+            assert!(builtin_updates.is_empty());
+            assert!(implications.is_empty());
+            assert_eq!(
+                state.client_read_frontier(id),
+                expected.map(Timestamp::from)
+            );
+            // Sparse projection must agree with applying the update to the
+            // logical requirements, including tied peers and unmentioned grants.
+            for incarnation in state.client_incarnations().keys() {
+                for frontier in [None, Some(Timestamp::from(40))] {
+                    let updates = BTreeMap::from([(id, frontier)]);
+                    let mut candidate = state.client_read_requirements().clone();
+                    match frontier {
+                        Some(frontier) => {
+                            candidate.insert((*incarnation, id), frontier);
+                        }
+                        None => {
+                            candidate.remove(&(*incarnation, id));
+                        }
+                    }
+                    for collection in [id, other, GlobalId::User(3)] {
+                        let expected = candidate
+                            .iter()
+                            .filter_map(|((_, id), time)| (*id == collection).then_some(*time))
+                            .min();
+                        assert_eq!(
+                            state.client_read_frontier_after_update(
+                                collection,
+                                Some((*incarnation, &updates)),
+                            ),
+                            expected,
+                        );
+                    }
+                }
+            }
+            assert_eq!(state.client_read_frontier(GlobalId::User(1)), None);
+            assert_eq!(state.client_read_frontier(GlobalId::User(3)), None);
+            assert_eq!(state.client_read_frontier(GlobalId::User(5)), None);
+            assert_eq!(
+                state.client_required_collections().collect::<Vec<_>>(),
+                state
+                    .client_read_requirements()
+                    .keys()
+                    .map(|(_, id)| *id)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+            if snapshot.is_none() {
+                snapshot = Some(state.clone());
+            }
+        }
+        assert!(state.client_incarnations().is_empty());
+        assert!(state.client_read_requirements().is_empty());
+        let snapshot = snapshot.expect("initial state captured");
+        assert_eq!(snapshot.client_read_frontier(id), Some(Timestamp::from(10)));
+        assert_eq!(
+            snapshot.client_read_frontier(other),
+            Some(Timestamp::from(30))
+        );
+        assert_eq!(
+            snapshot.client_incarnations(),
+            &imbl::OrdMap::from_iter([1u64, 2u64].map(|id| (
+                id,
+                crate::durable::objects::ClientIncarnationValue {
+                    deployment_generation: id - 1,
+                    realization: crate::durable::ClientRealization::Adapter(
+                        crate::durable::DEFAULT_ADAPTER_ID
+                    )
+                }
+            )))
+        );
+        let dump = serde_json::to_value(&snapshot).expect("can serialize catalog state");
+        assert_eq!(
+            dump["client_incarnations"],
+            serde_json::json!({
+                "1": {"deployment_generation": 0, "realization": {"Adapter": 1}},
+                "2": {"deployment_generation": 1, "realization": {"Adapter": 1}}
+            })
+        );
+        assert_eq!(
+            dump["client_read_requirements"],
+            serde_json::to_value([
+                (1, id, Timestamp::from(10)),
+                (2, id, Timestamp::from(10)),
+                (2, other, Timestamp::from(30)),
+            ])
+            .expect("can serialize client requirements")
+        );
+        assert!(dump.get("client_collection_requirements").is_none());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn storage_permission_projects_only_shard_backed_bounds() {
+        use crate::durable::objects::{CollectionCompactionBound, StorageCollectionMetadata};
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+        use mz_ore::cast::CastFrom;
+        use mz_persist_client::ShardId;
+
+        let storage = GlobalId::User(1);
+        let compute = GlobalId::User(2);
+        let mapping = StorageCollectionMetadata {
+            id: storage,
+            shard: ShardId::new(),
+        };
+        let permission = |id| {
+            StateUpdateKind::CollectionCompactionBound(CollectionCompactionBound {
+                id,
+                frontier: Some(Timestamp::from(10)),
+            })
+        };
+        for mapping_first in [false, true] {
+            let mut state = CatalogState::empty_test();
+            let mut updates = vec![
+                permission(storage),
+                StateUpdateKind::StorageCollectionMetadata(mapping.clone()),
+            ];
+            if mapping_first {
+                updates.reverse();
+            }
+            updates.push(permission(compute));
+            for (i, kind) in updates.into_iter().enumerate() {
+                let _ = state
+                    .apply_updates(
+                        vec![StateUpdate {
+                            kind,
+                            ts: Timestamp::from(u64::cast_from(i) + 1),
+                            diff: StateDiff::Addition,
+                        }],
+                        &mut LocalExpressionCache::Closed,
+                    )
+                    .await;
+            }
+            assert_eq!(state.collection_compaction_bounds().len(), 2);
+            assert_eq!(
+                state.storage_metadata().compaction_bounds,
+                imbl::OrdMap::from_iter([(storage, Antichain::from_elem(Timestamp::from(10)))])
+            );
+            assert_eq!(
+                std::mem::take(&mut state.read_protection_changes),
+                imbl::OrdSet::from_iter([storage, compute])
+            );
+            assert_eq!(
+                serialize_collection_compaction_bounds(
+                    state.collection_compaction_bounds(),
+                    serde_json::value::Serializer,
+                )
+                .expect("can serialize collection compaction bounds"),
+                serde_json::to_value(BTreeMap::from([
+                    (
+                        storage.to_string(),
+                        Antichain::from_elem(Timestamp::from(10))
+                    ),
+                    (
+                        compute.to_string(),
+                        Antichain::from_elem(Timestamp::from(10))
+                    ),
+                ]))
+                .expect("can serialize expected collection compaction bounds")
+            );
+            let snapshot = state.clone();
+            let _ = state
+                .apply_updates(
+                    vec![StateUpdate {
+                        kind: StateUpdateKind::StorageCollectionMetadata(mapping.clone()),
+                        ts: Timestamp::from(4),
+                        diff: StateDiff::Retraction,
+                    }],
+                    &mut LocalExpressionCache::Closed,
+                )
+                .await;
+            assert!(state.storage_metadata().compaction_bounds.is_empty());
+            assert_eq!(state.collection_compaction_bounds().len(), 2);
+            assert_eq!(
+                std::mem::take(&mut state.read_protection_changes),
+                imbl::OrdSet::from_iter([storage])
+            );
+            assert!(
+                snapshot
+                    .storage_metadata()
+                    .compaction_bounds
+                    .contains_key(&storage)
+            );
+            let mut old = permission(compute);
+            for frontier in [Some(Timestamp::from(20)), None] {
+                let new = StateUpdateKind::CollectionCompactionBound(CollectionCompactionBound {
+                    id: compute,
+                    frontier,
+                });
+                let _ = state
+                    .apply_updates(
+                        vec![
+                            StateUpdate {
+                                kind: old,
+                                ts: Timestamp::from(5),
+                                diff: StateDiff::Retraction,
+                            },
+                            StateUpdate {
+                                kind: new.clone(),
+                                ts: Timestamp::from(5),
+                                diff: StateDiff::Addition,
+                            },
+                        ],
+                        &mut LocalExpressionCache::Closed,
+                    )
+                    .await;
+                assert_eq!(
+                    state.collection_compaction_bounds().get(&compute),
+                    Some(&frontier.into_iter().collect())
+                );
+                assert_eq!(
+                    snapshot.collection_compaction_bounds().get(&compute),
+                    Some(&Antichain::from_elem(Timestamp::from(10)))
+                );
+                assert!(state.storage_metadata().compaction_bounds.is_empty());
+                old = new;
+            }
+            let _ = state
+                .apply_updates(
+                    vec![StateUpdate {
+                        kind: old,
+                        ts: Timestamp::from(6),
+                        diff: StateDiff::Retraction,
+                    }],
+                    &mut LocalExpressionCache::Closed,
+                )
+                .await;
+            assert!(!state.collection_compaction_bounds().contains_key(&compute));
+            assert!(
+                snapshot
+                    .collection_compaction_bounds()
+                    .contains_key(&compute)
+            );
+            assert_eq!(
+                state.read_protection_changes,
+                imbl::OrdSet::from_iter([compute])
+            );
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn maintained_read_requirements_apply_snapshot_update_drop() {
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+        use mz_repr::Timestamp;
+
+        let mut state = CatalogState::empty_test();
+        let initial = MaintainedReadRequirement {
+            id: GlobalId::User(1),
+            inputs: BTreeSet::from([GlobalId::User(2), GlobalId::User(3)]),
+            frontier: Some(Timestamp::from(10)),
+        };
+        let intermediate = MaintainedReadRequirement {
+            frontier: Some(Timestamp::from(20)),
+            ..initial.clone()
+        };
+        let completed = MaintainedReadRequirement {
+            frontier: None,
+            ..initial.clone()
+        };
+        let update = |requirement, ts, diff| StateUpdate {
+            kind: StateUpdateKind::MaintainedReadRequirement(requirement),
+            ts: Timestamp::from(ts),
+            diff,
+        };
+        let _ = state
+            .apply_updates(
+                vec![update(initial.clone(), 1, StateDiff::Addition)],
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        assert_eq!(
+            state.maintained_read_requirements(),
+            &imbl::OrdMap::from_iter([(initial.id, initial.clone())])
+        );
+        assert_eq!(
+            serialize_maintained_read_requirements(
+                state.maintained_read_requirements(),
+                serde_json::value::Serializer,
+            )
+            .expect("can serialize maintained read requirements"),
+            serde_json::to_value(BTreeMap::from([(
+                initial.id.to_string(),
+                (&initial.inputs, initial.frontier),
+            )]))
+            .expect("can serialize expected maintained read requirements")
+        );
+        let serialized = serde_json::to_value(&state).expect("can serialize catalog state");
+        assert!(serialized.get("maintained_input_requirements").is_none());
+        assert!(serialized.get("read_protection_changes").is_none());
+        let snapshot = state.clone();
+
+        let _ = state
+            .apply_updates(
+                vec![
+                    update(completed.clone(), 2, StateDiff::Addition),
+                    update(intermediate.clone(), 2, StateDiff::Retraction),
+                    update(initial.clone(), 2, StateDiff::Retraction),
+                    update(intermediate, 2, StateDiff::Addition),
+                ],
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        assert_eq!(
+            state.maintained_read_requirements(),
+            &imbl::OrdMap::from_iter([(completed.id, completed.clone())])
+        );
+        assert_eq!(
+            snapshot.maintained_read_requirements(),
+            &imbl::OrdMap::from_iter([(initial.id, initial.clone())])
+        );
+        for input in &initial.inputs {
+            assert_eq!(
+                state.maintained_read_frontier(*input, &BTreeSet::new()),
+                None
+            );
+            assert_eq!(
+                snapshot.maintained_read_frontier(*input, &BTreeSet::new()),
+                initial.frontier
+            );
+        }
+
+        let _ = state
+            .apply_updates(
+                vec![update(completed, 3, StateDiff::Retraction)],
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        assert!(state.maintained_read_requirements().is_empty());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn read_protection_changes_and_requirement_projection() {
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+
+        Catalog::with_debug(|mut catalog| async move {
+            catalog.take_read_protection_changes();
+            let input = GlobalId::User(100);
+            let other_input = GlobalId::User(101);
+            let first = MaintainedReadRequirement {
+                id: GlobalId::User(102),
+                inputs: BTreeSet::from([input]),
+                frontier: Some(Timestamp::from(10)),
+            };
+            let second = MaintainedReadRequirement {
+                id: GlobalId::User(103),
+                ..first.clone()
+            };
+            let later = MaintainedReadRequirement {
+                id: GlobalId::User(104),
+                frontier: Some(Timestamp::from(20)),
+                ..first.clone()
+            };
+            let update = |requirement, diff| StateUpdate {
+                kind: StateUpdateKind::MaintainedReadRequirement(requirement),
+                ts: Timestamp::MIN,
+                diff,
+            };
+            let _ = catalog
+                .state
+                .apply_updates(
+                    vec![
+                        update(first.clone(), StateDiff::Addition),
+                        update(second.clone(), StateDiff::Addition),
+                        update(later.clone(), StateDiff::Addition),
+                    ],
+                    &mut LocalExpressionCache::Closed,
+                )
+                .await;
+            let snapshot = catalog.state.clone();
+            assert_eq!(
+                catalog.take_read_protection_changes(),
+                BTreeSet::from([input, first.id, second.id, later.id])
+            );
+            assert!(catalog.take_read_protection_changes().is_empty());
+            for (excluding, expected) in [
+                (BTreeSet::new(), first.frontier),
+                (BTreeSet::from([first.id]), second.frontier),
+                (BTreeSet::from([first.id, second.id]), later.frontier),
+                (BTreeSet::from([first.id, second.id, later.id]), None),
+            ] {
+                assert_eq!(
+                    catalog.state.maintained_read_frontier(input, &excluding),
+                    expected
+                );
+            }
+            assert_eq!(
+                catalog
+                    .state
+                    .maintained_read_frontier(other_input, &BTreeSet::new()),
+                None
+            );
+
+            let moved = MaintainedReadRequirement {
+                inputs: BTreeSet::from([other_input]),
+                frontier: Some(Timestamp::from(30)),
+                ..first.clone()
+            };
+            let _ = catalog
+                .state
+                .apply_updates(
+                    vec![
+                        update(first.clone(), StateDiff::Retraction),
+                        update(moved.clone(), StateDiff::Addition),
+                    ],
+                    &mut LocalExpressionCache::Closed,
+                )
+                .await;
+            assert_eq!(
+                catalog.take_read_protection_changes(),
+                BTreeSet::from([input, other_input, first.id])
+            );
+            assert_eq!(
+                catalog
+                    .state
+                    .maintained_read_frontier(input, &BTreeSet::new()),
+                second.frontier
+            );
+            assert_eq!(
+                catalog
+                    .state
+                    .maintained_read_frontier(other_input, &BTreeSet::new()),
+                moved.frontier
+            );
+            assert_eq!(
+                snapshot.maintained_read_requirements().get(&first.id),
+                Some(&first)
+            );
+            assert_eq!(
+                snapshot.maintained_read_frontier(other_input, &BTreeSet::new()),
+                None
+            );
+            assert_eq!(
+                snapshot.read_protection_changes.len(),
+                4,
+                "draining does not mutate snapshots"
+            );
+
+            let completed = MaintainedReadRequirement {
+                frontier: None,
+                ..moved.clone()
+            };
+            for (old, new) in [(moved, Some(completed.clone())), (completed, None)] {
+                let mut updates = vec![update(old, StateDiff::Retraction)];
+                if let Some(new) = new {
+                    updates.push(update(new, StateDiff::Addition));
+                }
+                let _ = catalog
+                    .state
+                    .apply_updates(updates, &mut LocalExpressionCache::Closed)
+                    .await;
+                assert_eq!(
+                    catalog.take_read_protection_changes(),
+                    BTreeSet::from([other_input, first.id])
+                );
+                assert_eq!(
+                    catalog
+                        .state
+                        .maintained_read_frontier(other_input, &BTreeSet::new()),
+                    None
+                );
+            }
+            let _ = catalog
+                .state
+                .apply_updates(
+                    vec![update(second.clone(), StateDiff::Retraction)],
+                    &mut LocalExpressionCache::Closed,
+                )
+                .await;
+            assert_eq!(
+                catalog
+                    .state
+                    .maintained_read_frontier(input, &BTreeSet::new()),
+                later.frontier
+            );
+            assert_eq!(
+                catalog.take_read_protection_changes(),
+                BTreeSet::from([input, second.id])
+            );
+
+            let _ = catalog
+                .state
+                .apply_updates(
+                    vec![
+                        update(later.clone(), StateDiff::Retraction),
+                        update(later, StateDiff::Addition),
+                    ],
+                    &mut LocalExpressionCache::Closed,
+                )
+                .await;
+            assert!(
+                catalog.take_read_protection_changes().is_empty(),
+                "consolidated no-op is unchanged"
+            );
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    async fn create_collection_input_item(
+        catalog: &mut Catalog,
+        name: &str,
+        create_sql: &str,
+    ) -> GlobalId {
+        let (id, global_id) = catalog
+            .allocate_user_id_for_test()
+            .await
+            .expect("can allocate test item IDs");
+        let item = catalog
+            .state()
+            .parse_item(
+                global_id,
+                create_sql,
+                &BTreeMap::new(),
+                None,
+                false,
+                None,
+                &mut LocalExpressionCache::Closed,
+                None,
+            )
+            .expect("can parse test item");
+        let commit_ts = catalog.current_upper().await;
+        catalog
+            .transact(
+                None,
+                None,
+                commit_ts,
+                None,
+                vec![crate::catalog::Op::CreateItem {
+                    item,
+                    name: QualifiedItemName {
+                        qualifiers: mz_sql::names::ItemQualifiers {
+                            database_spec: ResolvedDatabaseSpecifier::Id(DatabaseId::User(1)),
+                            schema_spec: SchemaSpecifier::Id(SchemaId::User(3)),
+                        },
+                        item: name.to_string(),
+                    },
+                    id,
+                    owner_id: MZ_SYSTEM_ROLE_ID,
+                }],
+            )
+            .await
+            .expect("can create test item");
+        global_id
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn read_protection_changes_include_item_versions() {
+        use crate::memory::objects::{StateDiff, StateUpdate, StateUpdateKind};
+
+        Catalog::with_debug(|mut catalog| async move {
+            catalog.take_read_protection_changes();
+            let id = create_collection_input_item(
+                &mut catalog,
+                "t",
+                "CREATE TABLE materialize.public.t (a int)",
+            )
+            .await;
+            assert_eq!(catalog.take_read_protection_changes(), BTreeSet::from([id]));
+            let original = catalog
+                .state
+                .durable_item(catalog.state.get_entry_by_global_id(&id).entry)
+                .expect("can convert test table to durable item");
+            let (_, extra_id) = catalog
+                .allocate_user_id_for_test()
+                .await
+                .expect("can allocate test table version ID");
+            let mut versioned = original.clone();
+            versioned.create_sql =
+                "CREATE TABLE materialize.public.t (a int, b int VERSION ADDED 1)".into();
+            versioned
+                .extra_versions
+                .insert(RelationVersion::root().bump(), extra_id);
+            for (old, new, expected) in [
+                (
+                    original.clone(),
+                    Some(versioned.clone()),
+                    BTreeSet::from([id, extra_id]),
+                ),
+                (
+                    versioned,
+                    Some(original.clone()),
+                    BTreeSet::from([id, extra_id]),
+                ),
+                (original, None, BTreeSet::from([id])),
+            ] {
+                let mut updates = vec![StateUpdate {
+                    kind: StateUpdateKind::Item(old),
+                    ts: Timestamp::MIN,
+                    diff: StateDiff::Retraction,
+                }];
+                if let Some(new) = new {
+                    updates.push(StateUpdate {
+                        kind: StateUpdateKind::Item(new),
+                        ts: Timestamp::MIN,
+                        diff: StateDiff::Addition,
+                    });
+                }
+                let _ = catalog
+                    .state
+                    .apply_updates(updates, &mut LocalExpressionCache::Closed)
+                    .await;
+                assert_eq!(catalog.take_read_protection_changes(), expected);
+                assert!(catalog.take_read_protection_changes().is_empty());
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn logical_collection_inputs_follow_names_not_plans() {
+        Catalog::with_debug(|mut catalog| async move {
+            let mut ids = Vec::new();
+            for (name, sql) in [
+                ("t", "CREATE TABLE materialize.public.t (a int)"),
+                ("v", "CREATE VIEW materialize.public.v AS SELECT * FROM materialize.public.t"),
+                ("typed", "CREATE VIEW materialize.public.typed AS SELECT pg_catalog.pg_typeof((SELECT a FROM materialize.public.v))"),
+                ("implicit", "CREATE VIEW materialize.public.implicit AS SELECT pg_catalog.pg_get_userbyid(1::oid)"),
+                ("nested", "CREATE VIEW materialize.public.nested AS SELECT (SELECT count(*) FROM materialize.public.t) FROM materialize.public.v WHERE EXISTS (SELECT 1 FROM materialize.public.t)"),
+                ("empty", "CREATE VIEW materialize.public.empty AS SELECT 1 AS a"),
+            ] {
+                ids.push(create_collection_input_item(&mut catalog, name, sql).await);
+            }
+            let [table, view, typed, implicit, nested, empty] = ids[..] else {
+                unreachable!()
+            };
+            for id in &ids[1..] {
+                let entry = catalog.state.get_entry_by_global_id(id);
+                let CatalogItem::View(view) = entry.item() else {
+                    panic!("expected view")
+                };
+                assert_eq!(view.raw_dependencies, view.raw_expr.depends_on());
+            }
+            assert_eq!(catalog.state.logical_collection_inputs([nested]), BTreeSet::from([table]));
+            assert!(catalog.state.logical_collection_inputs([empty]).is_empty());
+
+            // pg_typeof discards its argument during planning, so the read of `v`
+            // survives only in name resolution.
+            let entry = catalog.state.get_entry_by_global_id(&typed);
+            let CatalogItem::View(typed_view) = entry.item() else {
+                panic!("expected view")
+            };
+            assert!(typed_view.raw_expr.depends_on().is_empty());
+            assert_eq!(
+                catalog.state.logical_collection_inputs([typed]),
+                BTreeSet::from([table]),
+                "name-resolution references survive elimination during planning"
+            );
+
+            // The SQL function body reads mz_roles without the view naming it.
+            let roles_id = catalog
+                .state
+                .entry_by_id
+                .values()
+                .find(|entry| entry.name().item == "mz_roles")
+                .and_then(|entry| entry.global_ids().next())
+                .expect("debug catalog has mz_roles");
+            assert_eq!(
+                catalog.state.logical_collection_inputs([implicit]),
+                BTreeSet::from([roles_id]),
+                "collection reads introduced by planning are included"
+            );
+
+            for (name, sql) in [
+                ("t_idx", "CREATE INDEX t_idx IN CLUSTER quickstart ON materialize.public.t (a)"),
+                ("v_idx", "CREATE INDEX v_idx IN CLUSTER quickstart ON materialize.public.v (a)"),
+            ] {
+                create_collection_input_item(&mut catalog, name, sql).await;
+            }
+            assert_eq!(
+                catalog.state.logical_collection_inputs([view, typed]),
+                BTreeSet::from([table]),
+                "indexes are not inputs and do not change traversal"
+            );
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn client_read_requirements_preserve_strongest_overlapping_input() {
+        use crate::durable::{ClientRealization, DEFAULT_ADAPTER_ID};
+
+        Catalog::with_debug(|mut catalog| async move {
+            let mut ids = Vec::new();
+            for (name, sql) in [
+                ("t", "CREATE TABLE materialize.public.t (a int)"),
+                ("other", "CREATE TABLE materialize.public.other (a int)"),
+                ("v", "CREATE VIEW materialize.public.v AS SELECT * FROM materialize.public.t"),
+                ("w", "CREATE VIEW materialize.public.w AS SELECT * FROM materialize.public.v UNION ALL SELECT * FROM materialize.public.other"),
+                ("t_idx", "CREATE INDEX t_idx IN CLUSTER quickstart ON materialize.public.t (a)"),
+                ("v_idx", "CREATE INDEX v_idx IN CLUSTER quickstart ON materialize.public.v (a)"),
+                ("w_idx", "CREATE INDEX w_idx IN CLUSTER quickstart ON materialize.public.w (a)"),
+            ] {
+                ids.push(create_collection_input_item(&mut catalog, name, sql).await);
+            }
+            let [table, other, _, _, table_index, view_index, nested_index] = ids[..] else {
+                unreachable!()
+            };
+            catalog.state.client_incarnations.insert(
+                1,
+                crate::durable::objects::ClientIncarnationValue {
+                    deployment_generation: 0,
+                    realization: ClientRealization::Adapter(DEFAULT_ADAPTER_ID),
+                },
+            );
+            for direct in [5, 50] {
+                let requested = BTreeMap::from([
+                    (table_index, Timestamp::from(30)),
+                    (view_index, Timestamp::from(20)),
+                    (nested_index, Timestamp::from(10)),
+                    (other, Timestamp::from(direct)),
+                ]);
+                let mut expected = requested.clone();
+                expected.insert(table, Timestamp::from(10));
+                expected.insert(other, Timestamp::from(direct.min(10)));
+                assert_eq!(
+                    catalog
+                        .state
+                        .expand_client_read_requirements(1, requested)
+                        .expect("live index and storage inputs"),
+                    expected,
+                );
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn retained_metrics_do_not_retain_catalog_history() {
+        Catalog::with_debug(|catalog| async move {
+            let raw = catalog.resolve_builtin_storage_collection(&crate::builtin::MZ_CATALOG_RAW);
+            let raw = catalog.get_entry(&raw).latest_global_id();
+            let mut violations = Vec::new();
+            for entry in catalog.entries() {
+                if let CatalogItem::Index(index) = entry.item()
+                    && index.is_retained_metrics_object
+                    && catalog
+                        .state
+                        .logical_collection_inputs([index.on])
+                        .contains(&raw)
+                {
+                    violations.push(entry.name().item.clone());
+                }
+            }
+            // Retained metrics may keep authority history, but must do so through
+            // a durable output whose recovery frontier can advance independently.
+            assert!(
+                violations.is_empty(),
+                "retained metrics pin raw catalog history: {violations:?}"
+            );
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+    async fn logical_collection_inputs_stop_at_materialized_views() {
+        Catalog::with_debug(|mut catalog| async move {
+            let mut ids = Vec::new();
+            for (name, sql) in [
+                ("t", "CREATE TABLE materialize.public.t (a int)"),
+                ("v", "CREATE VIEW materialize.public.v AS SELECT * FROM materialize.public.t"),
+                ("mv", "CREATE MATERIALIZED VIEW materialize.public.mv IN CLUSTER quickstart AS SELECT * FROM materialize.public.v"),
+                ("over_mv", "CREATE VIEW materialize.public.over_mv AS SELECT * FROM materialize.public.mv"),
+            ] {
+                ids.push(create_collection_input_item(&mut catalog, name, sql).await);
+            }
+            let [_table, _view, mv, over_mv] = ids[..] else {
+                unreachable!()
+            };
+            assert_eq!(
+                catalog.state.logical_collection_inputs([over_mv]),
+                BTreeSet::from([mv]),
+                "an upstream MV output is a leaf, its definition is not traversed"
+            );
+            catalog.expire().await;
+        })
+        .await;
+    }
 
     /// A deep dependency chain (a long chain of stacked views) must not
     /// overflow the stack when computing its dependents, and the dependents
@@ -3121,129 +4977,5 @@ mod tests {
             catalog.expire().await;
         })
         .await
-    }
-
-    /// Read-then-write dependency validation walks the transitive `uses()` of
-    /// the read set. A deep chain of stacked views (user controlled, arbitrarily
-    /// deep) must be validated without overflowing the coordinator thread's
-    /// stack, so the traversal must not recurse.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
-    async fn validate_read_then_write_deep_chain_no_stack_overflow() {
-        use crate::coord::read_then_write::{
-            DependencyPolicy, validate_read_then_write_dependencies,
-        };
-
-        Catalog::with_debug(|mut catalog| async move {
-            // Deep enough that the previous recursive implementation overflowed
-            // the stack.
-            const DEPTH: usize = 100_000;
-            const BASE: u64 = 1 << 40;
-            insert_synthetic_view_chain(&mut catalog, BASE, DEPTH);
-
-            // A generous bound so this test isolates the no-overflow property
-            // rather than the dependency limit.
-            validate_read_then_write_dependencies(
-                &catalog,
-                [CatalogItemId::User(BASE)],
-                usize::MAX,
-                DependencyPolicy::UserDml,
-            )
-            .expect("deep chain of user views is valid for read-then-write");
-
-            catalog.expire().await;
-        })
-        .await
-    }
-
-    /// Read-then-write dependency validation is bounded: a read set with more
-    /// transitive dependencies than the limit is rejected with a clean error
-    /// rather than walking an unbounded graph.
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
-    async fn validate_read_then_write_dependency_limit() {
-        use crate::coord::read_then_write::{
-            DependencyPolicy, validate_read_then_write_dependencies,
-        };
-        use crate::error::AdapterError;
-
-        Catalog::with_debug(|mut catalog| async move {
-            const DEPTH: usize = 100;
-            const BASE: u64 = 1 << 40;
-            insert_synthetic_view_chain(&mut catalog, BASE, DEPTH);
-
-            // The chain has DEPTH + 1 distinct objects (root plus DEPTH links).
-            const OBJECTS: usize = DEPTH + 1;
-
-            // Exactly at the limit is allowed.
-            validate_read_then_write_dependencies(
-                &catalog,
-                [CatalogItemId::User(BASE)],
-                OBJECTS,
-                DependencyPolicy::UserDml,
-            )
-            .expect("chain at the limit is valid");
-
-            // One below the limit is rejected with a clean error.
-            let err = validate_read_then_write_dependencies(
-                &catalog,
-                [CatalogItemId::User(BASE)],
-                OBJECTS - 1,
-                DependencyPolicy::UserDml,
-            )
-            .expect_err("chain over the limit is rejected");
-            assert!(matches!(
-                err,
-                AdapterError::ReadThenWriteDependencyLimitExceeded {
-                    max_rw_dependencies
-                } if max_rw_dependencies == OBJECTS - 1
-            ));
-
-            catalog.expire().await;
-        })
-        .await
-    }
-
-    /// Inserts a synthetic chain of `depth + 1` user views into `catalog` where
-    /// view `base + i` reads from `base + i + 1`. Ids start well above any id
-    /// the debug catalog assigns so they do not collide with real entries.
-    ///
-    /// Clones a builtin view as a template rather than constructing a `View` by
-    /// hand. Read-then-write validation only reads the item type, `uses()`, and
-    /// the optimized expression's temporal-ness, all of which a builtin view
-    /// satisfies (user id + non-temporal).
-    fn insert_synthetic_view_chain(catalog: &mut Catalog, base: u64, depth: usize) {
-        use mz_ore::cast::CastFrom;
-        use mz_sql::names::{DependencyIds, ResolvedIds};
-
-        let template = catalog
-            .state
-            .entry_by_id
-            .values()
-            .find(|entry| matches!(entry.item(), CatalogItem::View(_)))
-            .expect("debug catalog has builtin views")
-            .clone();
-
-        // `uses()` for a view unions `resolved_ids` and `dependencies`, so clear
-        // both and point only at the next link.
-        for i in 0..=depth {
-            let id = CatalogItemId::User(base + u64::cast_from(i));
-            let mut entry = template.clone();
-            entry.id = id;
-            entry.referenced_by = Vec::new();
-            entry.used_by = Vec::new();
-            let mut resolved_ids = ResolvedIds::empty();
-            if i < depth {
-                resolved_ids.add_item(CatalogItemId::User(base + u64::cast_from(i + 1)));
-            }
-            match &mut entry.item {
-                CatalogItem::View(view) => {
-                    view.resolved_ids = resolved_ids;
-                    view.dependencies = DependencyIds(BTreeSet::new());
-                }
-                _ => unreachable!("template is a view"),
-            }
-            catalog.state.entry_by_id.insert(id, entry);
-        }
     }
 }
