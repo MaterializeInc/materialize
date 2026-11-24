@@ -264,6 +264,67 @@ fn test_read_many_rows() {
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[allow(clippy::disallowed_methods)]
+async fn test_namespace_create_if_not_exists() {
+    let server = test_util::TestHarness::default().start().await;
+    let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
+    let client = server
+        .connect()
+        .options("--current_object_missing_warnings=off --welcome_message=off")
+        .notice_callback(move |notice| notice_tx.send(notice).unwrap())
+        .await
+        .unwrap();
+
+    for (create, repeat, code, message, error_message) in [
+        (
+            "CREATE DATABASE namespace_notice_db",
+            "CREATE DATABASE IF NOT EXISTS namespace_notice_db",
+            SqlState::DUPLICATE_DATABASE,
+            "database \"namespace_notice_db\" already exists, skipping",
+            "database 'namespace_notice_db' already exists",
+        ),
+        (
+            "CREATE SCHEMA namespace_notice_schema",
+            "CREATE SCHEMA IF NOT EXISTS namespace_notice_schema",
+            SqlState::DUPLICATE_SCHEMA,
+            "schema \"namespace_notice_schema\" already exists, skipping",
+            "schema 'namespace_notice_schema' already exists",
+        ),
+    ] {
+        client.batch_execute(create).await.unwrap();
+        assert!(notice_rx.try_recv().is_err());
+        client.batch_execute(repeat).await.unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(5), notice_rx.recv())
+            .await
+            .expect("terminal namespace notice")
+            .expect("notice channel remains open");
+        assert_eq!(notice.code(), &code);
+        assert_eq!(notice.message(), message);
+        assert!(notice_rx.try_recv().is_err(), "emit the notice only once");
+        let error = client.batch_execute(create).await.unwrap_err();
+        // Catalog errors use the generic SQLSTATE, unlike duplicate notices.
+        assert_eq!(
+            error.as_db_error().unwrap().code(),
+            &SqlState::INTERNAL_ERROR
+        );
+        assert_eq!(error.as_db_error().unwrap().message(), error_message);
+        assert!(
+            notice_rx.try_recv().is_err(),
+            "ordinary errors are not notices"
+        );
+    }
+    for query in [
+        "SELECT count(*) FROM mz_catalog.mz_databases WHERE name = 'namespace_notice_db'",
+        "SELECT count(*) FROM mz_catalog.mz_schemas WHERE name = 'namespace_notice_schema'",
+    ] {
+        assert_eq!(
+            client.query_one(query, &[]).await.unwrap().get::<_, i64>(0),
+            1
+        );
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[allow(clippy::disallowed_methods)]
 async fn test_conn_startup() {
     let server = test_util::TestHarness::default().start().await;
     let client = server.connect().await.unwrap();
@@ -802,6 +863,7 @@ fn pg_test_inner(path: &Path, mz_flags: bool) {
 fn pg_test_harness(path: &Path, mz_flags: bool, harness: fn() -> test_util::TestHarness) {
     datadriven::walk(path.to_str().unwrap(), |tf| {
         let server = harness().unsafe_mode().start_blocking();
+        server.wait_for_replica_statuses().unwrap();
         if mz_flags {
             server.enable_feature_flags(&[
                 "enable_create_table_from_source",
@@ -981,7 +1043,11 @@ fn test_pgtest_mz_discard() {
 
 #[mz_ore::test]
 fn test_pgtest_mz_notice() {
-    pg_test_inner(Path::new("../../test/pgtest-mz/notice.pt"), true);
+    pg_test_harness(Path::new("../../test/pgtest-mz/notice.pt"), true, || {
+        test_util::TestHarness::default()
+            .with_system_parameter_default("enable_index_options".into(), "true".into())
+            .with_system_parameter_default("enable_logical_compaction_window".into(), "true".into())
+    });
 }
 
 #[mz_ore::test]

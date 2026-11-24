@@ -11,7 +11,6 @@
 
 #![recursion_limit = "256"]
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::io::{Read as _, Write as _};
@@ -71,6 +70,240 @@ use tracing::info;
 use tungstenite::error::ProtocolError;
 use tungstenite::{Error, Message, Utf8Bytes};
 use uuid::Uuid;
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // requires a subprocess
+fn test_monolithic_binary_is_unsupported_before_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let blob = directory.path().join("blob");
+    for args in [vec![], vec!["--version"], vec!["--help"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_environmentd"))
+            .args(args)
+            .env("MZ_PERSIST_BLOB_URL", format!("file://{}", blob.display()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_contains!(
+            String::from_utf8(output.stderr).unwrap(),
+            "environmentd is unsupported: use controllerd"
+        );
+        assert!(!blob.exists());
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+#[cfg_attr(miri, ignore)] // requires replica processes
+#[allow(clippy::disallowed_methods)]
+async fn test_adapter_restart_preserves_native_execution() {
+    let harness = test_util::TestHarness::default();
+    let server = harness.clone().start().await;
+    let deployment = server.deployment();
+    let client = server.connect().internal().await.unwrap();
+    for statement in [
+        "CREATE TABLE restart_input (n int)",
+        "INSERT INTO restart_input VALUES (1)",
+        "CREATE MATERIALIZED VIEW restart_output AS SELECT * FROM restart_input",
+    ] {
+        client.batch_execute(statement).await.unwrap();
+    }
+    assert_eq!(
+        client
+            .query_one("SELECT n FROM restart_output", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        1
+    );
+    let executions = "SELECT mz_internal.parse_catalog_id(data->'value'->'realization'->'Replica'), \
+        data::text FROM mz_internal.mz_catalog_shared \
+        WHERE data->>'kind' = 'ClientIncarnation' \
+          AND data->'value'->'realization'->'Replica' IS NOT NULL ORDER BY 1";
+    let expected: Vec<String> = client
+        .query(
+            "SELECT id FROM mz_catalog.mz_cluster_replicas ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(!expected.is_empty());
+    let before = Retry::default()
+        .max_duration(Duration::from_secs(30))
+        .retry_async(|_| async {
+            let rows: Vec<(String, String)> = client
+                .query(executions, &[])
+                .await?
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+            anyhow::ensure!(
+                rows.iter().map(|(id, _)| id).eq(expected.iter()),
+                "not every declared replica has registered its execution"
+            );
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await
+        .unwrap();
+    drop(client);
+    drop(server);
+
+    // Keep the controller, relay and replicas alive while the adapter alone is
+    // absent. A new adapter must join, not initialize or reinstall maintained work.
+    let server = harness.start_in(deployment).await;
+    let client = server.connect().internal().await.unwrap();
+    let after: Vec<(String, String)> = client
+        .query(executions, &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        before, after,
+        "adapter restart replaced a replica execution"
+    );
+    client
+        .execute("INSERT INTO restart_input VALUES (2)", &[])
+        .await
+        .unwrap();
+    let rows: Vec<i32> = client
+        .query("SELECT n FROM restart_output ORDER BY n", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(rows, [1, 2]);
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+async fn test_builtin_bootstrap_ready_on_startup() {
+    let data_dir = tempfile::tempdir().expect("temporary data directory");
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+    let sizes = mz_catalog::config::ClusterReplicaSizeMap::for_tests();
+    let mut changed_sizes = sizes.clone();
+    changed_sizes
+        .0
+        .remove("scale=32,workers=32")
+        .expect("test size exists");
+    // Exercise initial contents, a changed configuration, then an unchanged restart.
+    for sizes in [sizes, changed_sizes.clone(), changed_sizes] {
+        let mut expected: Vec<_> = sizes
+            .0
+            .iter()
+            .filter(|(_, allocation)| !allocation.disabled)
+            .map(|(name, allocation)| {
+                (
+                    name.clone(),
+                    allocation.scale.to_string(),
+                    allocation.workers.to_string(),
+                )
+            })
+            .collect();
+        expected.sort();
+        let mut expected_internal: Vec<_> = sizes.0.keys().cloned().collect();
+        expected_internal.sort();
+        let server = harness
+            .clone()
+            .with_cluster_replica_sizes(sizes)
+            .start()
+            .await;
+        let client = server.connect().await.expect("connect after readiness");
+        // Readiness must include configuration publication, not just a promise
+        // that a later maintenance tick will eventually populate these tables.
+        let rows = client
+            .query(
+                "SELECT size, processes::text, workers::text \
+                 FROM mz_catalog.mz_cluster_replica_sizes ORDER BY size",
+                &[],
+            )
+            .await
+            .expect("read public replica configuration");
+        let actual: Vec<(String, String, String)> = rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect();
+        assert_eq!(actual, expected);
+        let internal_client = server
+            .connect()
+            .internal()
+            .await
+            .expect("internal connection");
+        let rows = internal_client
+            .query(
+                "SELECT size FROM mz_internal.mz_cluster_replica_size_internal ORDER BY size",
+                &[],
+            )
+            .await
+            .expect("read internal replica configuration");
+        let actual: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(actual, expected_internal);
+        let seeded_columns = client
+            .query_one(
+                "SELECT count(*) FROM mz_catalog.mz_columns c \
+                 JOIN mz_catalog.mz_tables t ON c.id = t.id \
+                 JOIN mz_catalog.mz_schemas s ON t.schema_id = s.id \
+                 WHERE s.name = 'mz_catalog' AND t.name = 'mz_columns'",
+                &[],
+            )
+            .await
+            .expect("read seeded builtin columns")
+            .get::<_, i64>(0);
+        assert_eq!(
+            usize::try_from(seeded_columns).expect("nonnegative column count"),
+            mz_catalog::builtin::MZ_COLUMNS.desc.arity()
+        );
+        drop(internal_client);
+        drop(client);
+        drop(server);
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+async fn test_bootstrap_snapshots_with_independent_oracle_progress() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+    let server = harness.clone().start().await;
+    let oracle = server.timestamp_oracle().await;
+    drop(server);
+
+    // Catalog writers can complete timestamps without advancing the table WAL.
+    // Keep doing so across restart, including the system-table reset fence.
+    let (started_tx, started_rx) = oneshot::channel();
+    let _publisher = task::spawn(|| "independent bootstrap oracle progress", async move {
+        let mut started_tx = Some(started_tx);
+        loop {
+            let timestamp = oracle.write_ts().await;
+            oracle.apply_write(timestamp.timestamp).await;
+            if let Some(tx) = started_tx.take() {
+                tx.send(()).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .abort_on_drop();
+    started_rx.await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let server = harness.start().await;
+        let client = server.connect().await.unwrap();
+        let readable: bool = client
+            .query_one("SELECT count(*) > 0 FROM mz_internal.mz_sessions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(readable, "system tables must be readable after bootstrap");
+    })
+    .await
+    .expect("bootstrap must not wait for unrelated oracle progress");
+}
 
 // Allow the use of banned rdkafka methods, because we are just in tests.
 #[mz_ore::test]
@@ -1227,6 +1460,7 @@ fn test_mz_system_user_admin() {
 #[cfg_attr(miri, ignore)] // too slow
 fn test_ws_passes_options() {
     let server = test_util::TestHarness::default().start_blocking();
+    server.wait_for_replica_statuses().unwrap();
 
     // Create our WebSocket.
     let ws_url = server.ws_addr();
@@ -1306,6 +1540,7 @@ fn test_ws_notifies_for_bad_options() {
 #[cfg_attr(miri, ignore)] // too slow
 fn test_ws_select_row_message_shape() {
     let server = test_util::TestHarness::default().start_blocking();
+    server.wait_for_replica_statuses().unwrap();
     let ws_url = server.ws_addr();
     let (mut ws, _resp) = tungstenite::connect(ws_url).unwrap();
     test_util::auth_with_ws(&mut ws, BTreeMap::default()).unwrap();
@@ -1624,6 +1859,7 @@ struct Notice {
 #[cfg_attr(miri, ignore)] // too slow
 fn test_http_options_param() {
     let server = test_util::TestHarness::default().start_blocking();
+    server.wait_for_replica_statuses().unwrap();
 
     #[derive(Debug, Serialize)]
     struct Params {
@@ -2497,12 +2733,66 @@ fn test_internal_http_auth() {
 
     // invalid header returns an error
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{:?}", res.text());
+
+    let retirement_url = format!(
+        "http://{}/api/leader/retire",
+        server.internal_http_local_addr()
+    );
+    let retire = |body: serde_json::Value| {
+        Client::new()
+            .post(&retirement_url)
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    // Leadership routes on this unauthenticated internal listener use the
+    // listener boundary, not the SQL route's proxy-user header.
+    assert_eq!(
+        Client::new()
+            .post(format!(
+                "http://{}/api/leader/retire",
+                server.http_local_addr()
+            ))
+            .json(&serde_json::json!({"generation": 1}))
+            .send()
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        retire(serde_json::json!({})).status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        retire(serde_json::json!({"generation": 0})).status(),
+        StatusCode::CONFLICT,
+        "the serving generation cannot be retired"
+    );
+    // Cancelling before the prewarmer joins must exclude that identity too.
+    Retry::default()
+        .max_duration(Duration::from_secs(10))
+        .retry(|_| {
+            let response = retire(serde_json::json!({"generation": 1}));
+            if response.status() == StatusCode::OK {
+                Ok(())
+            } else {
+                Err(response.text().unwrap())
+            }
+        })
+        .unwrap();
+    let response = retire(serde_json::json!({"generation": 1}));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<serde_json::Value>().unwrap(),
+        serde_json::json!({"retired": 1})
+    );
 }
 
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 fn test_internal_ws_auth() {
     let server = test_util::TestHarness::default().start_blocking();
+    server.wait_for_replica_statuses().unwrap();
 
     // Create our WebSocket.
     let ws_url = server.internal_ws_addr();
@@ -2649,6 +2939,17 @@ async fn test_leader_promotion_mixed_code_version() {
     let server_this = harness.clone().start().await;
     let client_this = server_this.connect().await.unwrap();
     client_this.simple_query("SELECT 1").await.unwrap();
+    for statement in [
+        "CREATE TABLE peer_input (n int)",
+        "INSERT INTO peer_input VALUES (1)",
+        "CREATE MATERIALIZED VIEW peer_output AS SELECT * FROM peer_input",
+    ] {
+        client_this.batch_execute(statement).await.unwrap();
+    }
+    client_this
+        .query_one("SELECT n FROM peer_output", &[])
+        .await
+        .unwrap();
 
     // Simulate a rolling upgrade and wait for the preflight checks.
     let listeners_next = test_util::Listeners::new(&harness).await.unwrap();
@@ -2657,7 +2958,7 @@ async fn test_leader_promotion_mixed_code_version() {
         .clone()
         .with_deploy_generation(2)
         .with_code_version(next_version.clone());
-    let _server_next = mz_ore::task::spawn(|| "next version", async move {
+    let server_next = mz_ore::task::spawn(|| "next version", async move {
         listeners_next.serve(config_next).await.unwrap()
     })
     .abort_on_drop();
@@ -2688,188 +2989,230 @@ async fn test_leader_promotion_mixed_code_version() {
         })
         .await
         .unwrap();
-    // The next_version preflight checks shouldn't fence out the this_version
-    // server.
-    client_this.simple_query("SELECT 1").await.unwrap();
+    // Both admitted deployments remain full writers during prewarming.
+    let server_next = server_next.await;
+    let client_next = server_next.connect().await.unwrap();
+    client_this
+        .execute("INSERT INTO peer_input VALUES (2)", &[])
+        .await
+        .unwrap();
+    client_next
+        .execute("INSERT INTO peer_input VALUES (3)", &[])
+        .await
+        .unwrap();
+    let rows = client_next
+        .query("SELECT n FROM peer_output ORDER BY n", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, i32>(0))
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+
+    // Candidate readiness does not prove that every incumbent replica has
+    // registered. Compare a complete baseline so late registration is not
+    // mistaken for replacement during teardown.
+    let executions = "SELECT mz_internal.parse_catalog_id(data->'value'->'realization'->'Replica'), \
+        data::text FROM mz_internal.mz_catalog_shared \
+        WHERE data->>'kind' = 'ClientIncarnation' \
+          AND data->'value'->'realization'->'Replica' IS NOT NULL \
+          AND data->'value'->>'deployment_generation' = '1' ORDER BY 1";
+    let observer = server_this.connect().internal().await.unwrap();
+    let expected: Vec<String> = observer
+        .query(
+            "SELECT id FROM mz_catalog.mz_cluster_replicas ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(!expected.is_empty());
+    let before = Retry::default()
+        .max_duration(Duration::from_secs(30))
+        .retry_async(|_| async {
+            let rows: Vec<(String, String)> = observer
+                .query(executions, &[])
+                .await?
+                .iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+            anyhow::ensure!(
+                rows.iter().map(|(id, _)| id).eq(expected.iter()),
+                "not every incumbent replica has registered its execution"
+            );
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await
+        .unwrap();
+    drop(client_next);
+    drop(server_next);
+    client_this
+        .execute("INSERT INTO peer_input VALUES (4)", &[])
+        .await
+        .unwrap();
+    let rows = tokio::time::timeout(
+        Duration::from_secs(30),
+        client_this.query("SELECT n FROM peer_output ORDER BY n", &[]),
+    )
+    .await
+    .expect("surviving deployment stopped making progress")
+    .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, i32>(0))
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    let after: Vec<(String, String)> = observer
+        .query(executions, &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        before, after,
+        "stopping a candidate replaced a peer execution"
+    );
 }
 
-/// The migrated builtin MVs that the 0dt hydration tests read.
-///
-/// `mz_clusters` is the interesting one: it joins the `mz_cluster_replica_size_internal` builtin
-/// table, whose replacement shard is written once at bootstrap and thereafter only kept moving by
-/// `read_only_mode_table_worker`.
-const FORCED_BUILTIN_MIGRATION_MVS: &[&str] =
-    &["mz_catalog.mz_databases", "mz_catalog.mz_clusters"];
-
-/// How long a single read of a migrated builtin MV may take before it counts as unreadable.
-const MIGRATED_BUILTIN_MV_READ_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Reads every MV in [`FORCED_BUILTIN_MIGRATION_MVS`], reporting whether all of them returned rows.
-///
-/// Each read gets its own connection, dropped on timeout so the session ends and takes the peek
-/// with it. `statement_timeout` bounds INSERT/UPDATE/DELETE, not a `SELECT` waiting on a frontier,
-/// so it would leave the poll loop hanging on an unwritten replacement shard.
+#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
+#[cfg_attr(miri, ignore)]
 #[allow(clippy::disallowed_methods)]
-async fn migrated_builtin_mvs_readable(server: &test_util::TestServer) -> bool {
-    for relation in FORCED_BUILTIN_MIGRATION_MVS {
-        let client = server.connect().await.unwrap();
-        let query = format!("SELECT count(*) FROM {relation}");
-        let read = tokio::time::timeout(
-            MIGRATED_BUILTIN_MV_READ_TIMEOUT,
-            client.query_one(&query, &[]),
-        );
-        match read.await {
-            Ok(Ok(row)) => {
-                let count: i64 = row.get(0);
-                if count == 0 {
-                    tracing::info!("`{query}` returned 0 rows");
-                    return false;
-                }
-            }
-            Ok(Err(err)) => {
-                tracing::info!("`{query}` errored: {err}");
-                return false;
-            }
-            Err(_) => {
-                tracing::info!(
-                    "`{query}` did not return within {MIGRATED_BUILTIN_MV_READ_TIMEOUT:?}"
-                );
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Boots a leader deployment plus a read-only deployment whose builtins were force-migrated by
-/// shard replacement, and reports whether the migrated builtin MVs had become readable by the time
-/// the read-only deployment first said `ReadyToPromote`.
-///
-/// Status and readability are polled in the same loop on purpose. Reading the MVs only *after*
-/// observing `ReadyToPromote` proves nothing about ordering: a peek against an unwritten
-/// replacement shard blocks, but so does a peek against an MV that is merely late.
-#[allow(clippy::disallowed_methods)]
-async fn migrated_builtin_mvs_readable_at_ready_to_promote(hydrate_migrated_mvs: bool) -> bool {
+async fn test_caught_up_reads_do_not_block_coordinator() {
     let tmpdir = TempDir::new().unwrap();
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .data_directory(tmpdir.path())
-        .with_deploy_generation(1)
-        // Tick often, and tolerate far less lag than production, so the test finishes quickly and
-        // actually exercises the gate. The allowed lag has to stay *below* the stability period: a
-        // frozen collection looks caught up for as long as the tolerance lasts, so it must fall
-        // out of tolerance before an uninterrupted streak can complete.
-        .with_system_parameter_default(
-            "0dt_deployment_hydration_check_interval".to_string(),
-            "1s".to_string(),
-        )
-        .with_system_parameter_default(
-            "with_0dt_caught_up_check_allowed_lag".to_string(),
-            "5s".to_string(),
-        )
-        .with_system_parameter_default(
-            "with_0dt_caught_up_check_stability_period".to_string(),
-            "10s".to_string(),
-        )
-        .with_system_parameter_default(
-            "enable_0dt_hydrate_migrated_builtin_mvs".to_string(),
-            hydrate_migrated_mvs.to_string(),
-        );
+        .with_deploy_generation(1);
+    let _leader = harness.clone().start().await;
 
-    // The leader deployment.
-    let server_leader = harness.clone().start().await;
-    let client_leader = server_leader.connect().await.unwrap();
-    client_leader.simple_query("SELECT 1").await.unwrap();
-
-    // The new deployment, booting read-only. Forcing the `replacement` mechanism gives every
-    // builtin storage collection a fresh shard, which is what a release carrying a
-    // `MigrationStep::replacement` does for the collections it names.
-    let server_new = harness
-        .clone()
-        .with_deploy_generation(2)
-        .with_force_builtin_schema_migration("replacement")
-        .start()
-        .await;
-
-    let status_url = Url::parse(&format!(
-        "http://{}/api/leader/status",
-        server_new.internal_http_local_addr()
-    ))
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let resume_rx = Mutex::new(resume_rx);
+    fail::cfg_callback("0dt_caught_up_read", move || {
+        let tx = entered_tx.lock().unwrap().take();
+        if let Some(tx) = tx {
+            // Leave runtime workers available while the catch-up read is held.
+            tokio::task::block_in_place(|| {
+                let _ = tx.send(());
+                let _ = resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(120));
+            });
+        }
+    })
     .unwrap();
-
-    // Readability is monotonic, so latching the first `true` can only understate how early the MVs
-    // hydrated, never overstate it, and a readable-mid-tick race can't fail the test spuriously.
-    // The budget stays inside nextest's 240s kill for this package, so a gate that never opens
-    // fails the assertion rather than timing the test out.
-    let mvs_readable = Cell::new(false);
-    Retry::default()
-        .max_duration(Duration::from_secs(120))
-        .retry_async(|_state| {
-            let status_url = status_url.clone();
-            let server_new = &server_new;
-            let mvs_readable = &mvs_readable;
-            async move {
-                if !mvs_readable.get() {
-                    mvs_readable.set(migrated_builtin_mvs_readable(server_new).await);
-                }
-
-                let res = reqwest::Client::new().get(status_url).send().await.unwrap();
-                assert_eq!(res.status(), StatusCode::OK);
-                let response = res.text().await.unwrap();
-                tracing::info!(
-                    mvs_readable = mvs_readable.get(),
-                    "leader status of the new deployment: {response}"
-                );
-                assert_ne!(response, r#"{"status":"IsLeader"}"#);
-                if response == r#"{"status":"ReadyToPromote"}"# {
-                    Ok(())
-                } else {
-                    Err(())
-                }
-            }
-        })
+    let follower = harness.with_deploy_generation(2).start().await;
+    tokio::time::timeout(Duration::from_secs(60), entered_rx)
         .await
-        .expect("new deployment never reported ReadyToPromote");
+        .unwrap()
+        .unwrap();
 
-    // NOTE: we never promote. Cut-over `halt!`s the process, taking the test with it.
-    mvs_readable.get()
-}
-
-/// Regression test for builtin MVs migrated by shard replacement: they must be hydrated by the
-/// time the read-only deployment reports `ReadyToPromote`.
-///
-/// A replacement migration hands the new deployment a fresh shard that no other environment
-/// writes. Leave the MV's dataflow read-only and that shard stays empty, so the MV and everything
-/// downstream of it drop out of the 0dt caught-up gate and then all hydrate at once at cut-over.
-///
-/// Reaching `ReadyToPromote` at all is the other half of the assertion. Write-enabling puts these
-/// MVs back *into* the gate, so anything they cannot catch up to now blocks promotion instead of
-/// being waved through.
-///
-/// NOTE: this covers the ordering, not the gate's lag comparison. Forcing `replacement` replaces
-/// `mz_cluster_replica_frontiers` too, and the gate reads its "live" frontiers out of that
-/// collection, so here it compares this deployment against itself.
-#[mz_ore::test(tokio::test(flavor = "multi_thread"))]
-#[cfg_attr(miri, ignore)] // too slow
-async fn test_0dt_migrated_builtin_mv_hydrates_before_promotion() {
-    assert!(
-        migrated_builtin_mvs_readable_at_ready_to_promote(true).await,
-        "migrated builtin MVs were not readable when the new deployment reported ReadyToPromote"
+    let query = tokio::time::timeout(Duration::from_secs(10), async {
+        // This check targets the coordinator loop, not replica availability
+        // while the incoming deployment is still prewarming.
+        let client = follower
+            .connect()
+            .options("-c application_name=readiness-probe")
+            .await?;
+        client.query_one("SHOW application_name", &[]).await
+    })
+    .await;
+    // Release the read before asserting, including on a timeout, so teardown
+    // never leaves a runtime worker parked at the rendezvous.
+    fail::remove("0dt_caught_up_read");
+    let _ = resume_tx.send(());
+    assert_eq!(
+        query
+            .expect("coordinator blocked behind the caught-up read")
+            .expect("coordinator SQL command failed")
+            .get::<_, String>(0),
+        "readiness-probe"
     );
 }
 
-/// The break-glass half of [`test_0dt_migrated_builtin_mv_hydrates_before_promotion`]: with
-/// `enable_0dt_hydrate_migrated_builtin_mvs` off, the migrated MVs are excluded from the caught-up
-/// gate again, so the deployment reports `ReadyToPromote` with them still unhydrated.
-///
-/// The two tests differ only in the flag, so a change that reaches `ReadyToPromote` without
-/// hydrating cannot pass both.
+/// Native deployments share builtin identities and reject forced replacement
+/// rather than prewarming private replacement shards. Test rejection both before
+/// initialization and alongside a serving deployment. Compatible candidate
+/// readiness is covered by `test_leader_promotion_mixed_code_version`.
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
-#[cfg_attr(miri, ignore)] // too slow
-async fn test_0dt_migrated_builtin_mv_flag_off_promotes_unhydrated() {
-    assert!(
-        !migrated_builtin_mvs_readable_at_ready_to_promote(false).await,
-        "migrated builtin MVs hydrated even with enable_0dt_hydrate_migrated_builtin_mvs off"
+#[cfg_attr(miri, ignore)] // requires replica processes
+#[allow(clippy::disallowed_methods)]
+async fn test_native_deployments_reject_forced_builtin_migrations() {
+    let tmpdir = TempDir::new().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(tmpdir.path())
+        .with_deploy_generation(1);
+    let error = harness
+        .clone()
+        .with_force_builtin_schema_migration("replacement")
+        .try_start()
+        .await
+        .err()
+        .expect("forced initialization must fail");
+    assert!(format!("{error:#}").contains("controller startup does not support forced migrations"));
+
+    // Rejection must not leave a partial initialization that prevents startup.
+    let server = harness.clone().start().await;
+    let client = server.connect().await.unwrap();
+    client
+        .batch_execute("CREATE TABLE migration_input (n int)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO migration_input VALUES (1)")
+        .await
+        .unwrap();
+    let before: String = client
+        .query_one(
+            "SELECT id FROM mz_catalog.mz_clusters WHERE name = 'quickstart'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let error = harness
+        .with_deploy_generation(2)
+        .with_force_builtin_schema_migration("replacement")
+        .try_start()
+        .await
+        .err()
+        .expect("forced candidate migration must fail");
+    assert!(format!("{error:#}").contains("controller startup does not support forced migrations"));
+    client
+        .batch_execute("INSERT INTO migration_input VALUES (2)")
+        .await
+        .unwrap();
+    let rows = client
+        .query("SELECT n FROM migration_input ORDER BY n", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get::<_, i32>(0))
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let after: String = client
+        .query_one(
+            "SELECT id FROM mz_catalog.mz_clusters WHERE name = 'quickstart'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        before, after,
+        "rejected candidate changed the quickstart cluster identity"
     );
 }
 
@@ -2996,16 +3339,23 @@ async fn smoketest_webhook_source() {
         .into_iter()
         .find(|metric| metric.name() == "mz_http_requests_total")
         .unwrap();
-    let total_requests_metric = &total_requests_metric.get_metric()[0];
+    let total_requests_metric = total_requests_metric
+        .get_metric()
+        .iter()
+        .find(|metric| {
+            metric.get_label().iter().any(|label| {
+                label.name() == "path"
+                    && label.value() == "/api/webhook/{:database}/{:schema}/{:id}"
+            })
+        })
+        .expect("webhook request metric");
     assert_eq!(total_requests_metric.get_counter().value(), 100.0);
 
-    let path_label = &total_requests_metric.get_label()[0];
-    assert_eq!(
-        path_label.value(),
-        "/api/webhook/{:database}/{:schema}/{:id}"
-    );
-
-    let status_label = &total_requests_metric.get_label()[2];
+    let status_label = total_requests_metric
+        .get_label()
+        .iter()
+        .find(|label| label.name() == "status")
+        .expect("HTTP status label");
     assert_eq!(status_label.value(), "200");
 
     // Wait for the events to be persisted.
@@ -3874,6 +4224,7 @@ fn webhook_validation_memory_budget() {
 #[allow(clippy::disallowed_methods)]
 fn test_webhook_url_notice() {
     let server = test_util::TestHarness::default().start_blocking();
+    server.wait_for_replica_statuses().unwrap();
     let (tx, mut rx) = futures::channel::mpsc::unbounded();
 
     let mut client = server
@@ -4189,6 +4540,29 @@ async fn test_connection_id() {
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
 async fn test_github_25388() {
+    async fn wait_for_index(client: &tokio_postgres::Client) {
+        // The DROP race needs an index in the planning snapshot, not merely a
+        // committed index definition. Storage fallback does not depend on idx.
+        Retry::default()
+            .max_duration(Duration::from_secs(10))
+            .retry_async(|_| async {
+                let ready: bool = client
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM mz_internal.mz_frontiers f \
+                         JOIN mz_internal.mz_object_global_ids g ON g.global_id = f.object_id \
+                         JOIN mz_indexes i ON i.id = g.id \
+                         WHERE i.name = 'idx' AND f.read_frontier IS NOT NULL)",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                ready.then_some(()).ok_or("Index not readable")
+            })
+            .await
+            .unwrap();
+    }
+
     let server = test_util::TestHarness::default()
         .unsafe_mode()
         .start()
@@ -4226,6 +4600,7 @@ async fn test_github_25388() {
                 .batch_execute("CREATE INDEX idx ON t(a)")
                 .await
                 .unwrap();
+            wait_for_index(&client1).await;
 
             let client2 = server.connect().await.unwrap();
             mz_ore::task::spawn(|| "test", async move {
@@ -4255,6 +4630,7 @@ async fn test_github_25388() {
                 .batch_execute("CREATE INDEX idx ON t(a)")
                 .await
                 .unwrap();
+            wait_for_index(&client1).await;
 
             let client2 = server.connect().await.unwrap();
             mz_ore::task::spawn(|| "test", async move {
@@ -4434,6 +4810,8 @@ async fn test_startup_cluster_notice_with_http_options() {
 #[allow(clippy::disallowed_methods)]
 async fn test_startup_cluster_notice() {
     let server = test_util::TestHarness::default().start().await;
+    // Observe connection notices after the fixture's replica startup notifications.
+    server.wait_for_replica_statuses().await.unwrap();
 
     let notices = Arc::new(Mutex::new(Vec::new()));
     let notices_ = Arc::clone(&notices);
@@ -4443,7 +4821,10 @@ async fn test_startup_cluster_notice() {
         .await
         .expect("success");
     let notices = { notices.lock().expect("not poisoned").clone() };
-    assert!(notices.is_empty());
+    assert!(
+        notices.is_empty(),
+        "unexpected startup notices: {notices:?}"
+    );
     drop(client);
 
     let sys_client = server
@@ -4605,6 +4986,20 @@ fn create_replacement_fixture(client: &mut postgres::Client) {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
+fn wait_for_replacement_output(client: &mut postgres::Client) {
+    // Replacement application is asynchronous in the dataflow layer, even
+    // under strict serializable isolation.
+    Retry::default()
+        .max_duration(Duration::from_secs(60))
+        .retry(|_| {
+            let row = client.query_one("SELECT a FROM mv", &[]).unwrap();
+            let value = row.get::<_, i32>(0);
+            if value == 2 { Ok(()) } else { Err(value) }
+        })
+        .expect("replacement must converge to 2");
+}
+
 // Applying a materialized view replacement changes the definition behind the
 // target's retained GlobalIds (see `mz_catalog::expr_cache::ExpressionCache::open`).
 // If the next bootstrap installs the expressions cached before the apply, and
@@ -4634,15 +5029,13 @@ fn test_replacement_materialized_view_invalidates_expression_cache() {
             .batch_execute("ALTER MATERIALIZED VIEW mv APPLY REPLACEMENT rp")
             .unwrap();
         client.batch_execute("DROP VIEW v1").unwrap();
-        let row = client.query_one("SELECT a FROM mv", &[]).unwrap();
-        assert_eq!(row.get::<_, i32>(0), 2, "pre-restart");
+        wait_for_replacement_output(&mut client);
     }
 
     {
         let server = harness.start_blocking();
         let mut client = server.connect(postgres::NoTls).unwrap();
-        let row = client.query_one("SELECT a FROM mv", &[]).unwrap();
-        assert_eq!(row.get::<_, i32>(0), 2);
+        wait_for_replacement_output(&mut client);
     }
 }
 
@@ -4686,15 +5079,13 @@ fn test_replacement_materialized_view_stale_expression_cache_entry_dropped_on_op
             .batch_execute("ALTER MATERIALIZED VIEW mv APPLY REPLACEMENT rp")
             .unwrap();
         client.batch_execute("DROP VIEW v1").unwrap();
-        let row = client.query_one("SELECT a FROM mv", &[]).unwrap();
-        assert_eq!(row.get::<_, i32>(0), 2, "pre-restart");
+        wait_for_replacement_output(&mut client);
     }
 
     {
         let server = harness.start_blocking();
         let mut client = server.connect(postgres::NoTls).unwrap();
-        let row = client.query_one("SELECT a FROM mv", &[]).unwrap();
-        assert_eq!(row.get::<_, i32>(0), 2);
+        wait_for_replacement_output(&mut client);
     }
 }
 
