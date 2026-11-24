@@ -6708,6 +6708,8 @@ dependencies = [
  "anyhow",
  "mz-cluster-client",
  "mz-ore",
+ "mz-persist-types",
+ "mz-repr",
  "prometheus",
  "proptest",
  "serde",
@@ -6955,8 +6957,15 @@ dependencies = [
 name = "mz-controller-types"
 version = "0.0.0"
 dependencies = [
+ "bytesize",
  "mz-cluster-client",
+ "mz-compute-types",
  "mz-dyncfg",
+ "mz-orchestrator",
+ "mz-ore",
+ "mz-repr",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
