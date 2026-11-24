@@ -445,15 +445,101 @@ append / register / detach / forget -> FIFO group committer -> table-write worke
 FIFO ordering prevents an append from overtaking table registration or forgetting. Bootstrap is
 the only local exception because it runs before the process serves.
 
-Each runtime command uses this protocol:
+Ordinary group commits encode rows into timestampless batches before allocating
+their oracle timestamp. Preparation uses locally adopted schemas and grants no
+shared write authority. Every commit attempt still validates WAL membership at
+its CAS prefix and follows the catalog/WAL/oracle ordering below. Retain the
+original prepared batches across definitive upper conflicts, not rewritten
+attempt-local batches. A missing target invalidates that preparation: rebuild
+from the surviving transactions' original contributions.
+
+Peer contention backs off in the existing committer task without releasing its
+FIFO slot. Re-enqueueing could let a queued Forget or compensating builtin update
+overtake the pending write. Only a definitive rejection permits shutdown or
+backoff between attempts. Do not cancel a submitted write or its completion.
+Fixed-timestamp OCC retains its single-attempt path and returns conflicts to the
+session owner rather than reusing its diffs at a new timestamp.
+
+Runtime registration adopts schemas before allocating its timestamp, but installs
+local routes only after the WAL write completes. Retain preparation across
+definitive conflicts and certify catalog bindings after every fresh allocation.
+Preparation can encounter a target already finalized by a peer. Such a handle is
+not authority to restore membership and must not fail before certification can
+exclude it. After completion, release prepared commit handles without surviving
+routes, preserving aliases and independently owned application handles. An empty
+or already-registered request still completes WAL progress before the oracle and
+the CREATE/ALTER acknowledgement.
+
+Detaching local handles does not retire shared txn-WAL membership. Physical
+finalization requires definitive shard-addressed Forget, including applying prior
+transactions, through the writer's fenced path. Install that path only after
+bootstrap registration completes. Missing or lost completion keeps finalization
+restricted. Other actors may use the same tables and WAL.
+
+A peer can finish that retirement while an old data-shard application is in
+flight. Discovering a closed data upper during its CAS is completed application,
+just as when closure is cached on entry. This does not permit a closed WAL or a
+new write to a forgotten table. Missing membership rejects the whole transaction.
+Group commits retain each transaction's contributions until success. Reject
+transactions touching a missing target atomically, including their writes to
+surviving tables. Rebuild the batch from unaffected transactions and builtin
+diffs, preserving their completion notifications.
+
+Txn-WAL mutations use this protocol. Ordinary writes allocate T from the shared
+oracle, while OCC writes supply a target chosen by the session task:
 
 ```text
-shared oracle write timestamp -> advance catalog upper -> compare-and-append txns shard
-                                                       | conflict -> retry
-                                                       ` success  -> apply write to oracle
+target T -> advance catalog upper to T+1 -> compare-and-append txns shard at T
+                                          | conflict -> report actual txns upper, retry
+                                          ` success  -> apply_write(T) -> acknowledge
 ```
 
-The successful timestamp is applied to the oracle only after the txns write is durable.
+OCC chooses `T = max(retry_lower_bound, min(F, W+1))`, where F is the subscribe
+frontier and W the shared oracle write timestamp. Below, R is the oracle read
+timestamp and U the txns-shard upper. The initial lower bound is
+`as_of+1`. A conflict raises it to the actual txns upper. Each attempt waits for
+`F >= T` and refolds all diffs strictly below the new T. The cap `T <= W+1`
+holds at choice time unless a reported txns upper raises the lower bound above
+it. Oracle allocations alone are not conflicts and must not reject an otherwise
+valid target. Persist's compare-and-append decides whether T is still writable.
+
+The successful timestamp is applied only after the txns write is durable.
+`apply_write(T)` sets `R' = max(R, T)`, not necessarily `R' = T`. Advancing the
+catalog upper to `T+1` preserves its bound above R because runtime paths that
+raise R already make the catalog upper exceed their argument. Bootstrap's
+`apply_write(catalog_upper)` can temporarily leave R equal to the catalog upper.
+
+#### OCC real-time ordering and completion before acknowledgement
+
+Txns writes and catalog content commits apply their timestamps to the shared
+oracle before acknowledging, and strict serializable reads wait for R to reach
+their chosen timestamp. Catalog content commits follow durability, completion
+(including `apply_write`), then acknowledgement. Heartbeats carry no user-visible
+DDL and do not need to apply a timestamp.
+
+An oracle allocation taken after an operation starts orders it after reads and
+writes completed before that start. Its internal catalog reads are instead ordered
+by Persist's expected-upper CAS. `CatalogCommitTimestamp` retains a genuine
+allocation through bounded frontier rebuilds and empty-progress rebasing.
+Plain timestamps, including read-only peeks, remain lower bounds requiring durable
+allocation. Do not cache an allocation across operations or staged retry rounds.
+Actual commit timestamps still pass the future-jump check and complete through the
+oracle before acknowledgement.
+
+OCC selects `as_of >= R_s`, where `R_s` is read from the shared oracle after the
+statement begins, and writes at `T > as_of`. Thus every operation acknowledged
+before the statement began has timestamp `<= R_s < T`. This is the real-time
+ordering proof, not an assumption that T exceeds the current R or W. Without
+catalog completion before acknowledgement, an UPDATE following an acknowledged
+ALTER could be ordered before that ALTER.
+
+Concurrent reads may have `X >= T`. Reads depending on the txns write wait for
+`U > X >= T`, so Persist decides the write before those reads are served. Reads
+below T exclude it. Reads not gated by U have content independent of the write,
+including a REFRESH view between refreshes whose last refresh is below T.
+Linearizing `as_of` before the loop still matters for zero-row answers and for
+the initial bound `as_of+1 <= W+1`. This does not eliminate waits for lagging
+inputs or for the initial snapshot after catalog progress outpaces the txns WAL.
 
 #### Generation barrier
 

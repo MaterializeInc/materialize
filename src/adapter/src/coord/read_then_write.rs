@@ -66,14 +66,15 @@ impl Coordinator {
     /// The dataflow is otherwise ordinary and shows up in replica
     /// introspection like any other.
     ///
-    /// Takes ownership of `read_holds` and drops them only once the dataflow is
-    /// shipped, so the `since` cannot advance past `as_of` in between.
+    /// Takes ownership of `read_holds` through installation. Query-owned execution
+    /// retains them until replica admission acknowledges its own protection.
     ///
     /// Answers through `response_tx`, with an error if the owning connection
     /// went away or if a dependency was dropped since the plan was optimized.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_create_internal_subscribe(
         &mut self,
+        catalog: std::sync::Arc<crate::catalog::Catalog>,
         df_desc: crate::optimize::LirDataflowDescription,
         cluster_id: mz_compute_types::ComputeInstanceId,
         replica_id: Option<mz_cluster_client::ReplicaId>,
@@ -100,9 +101,26 @@ impl Coordinator {
             ActiveSubscribeOwner::Background => {}
         }
 
+        if let Some(id) = df_desc
+            .import_ids()
+            .find(|id| self.catalog().try_get_entry_by_global_id(id).is_none())
+        {
+            let _ = response_tx.send(Err(
+                AdapterError::concurrent_dependency_drop_from_collection_missing(
+                    mz_storage_types::errors::CollectionMissing(id),
+                ),
+            ));
+            return;
+        }
+
         let (tx, rx) = mpsc::unbounded_channel();
 
         let active_subscribe = ActiveSubscribe {
+            physical_dependencies: df_desc.import_ids().collect(),
+            published_frontiers: Default::default(),
+            replica_frontiers: Default::default(),
+            merged_frontier: None,
+            query_execution: None,
             owner,
             channel: tx,
             backlog_accounting: std::sync::Arc::new(std::sync::Mutex::new(
@@ -126,25 +144,17 @@ impl Coordinator {
         };
         active_subscribe.initialize();
 
-        // Ship the dataflow before registering the sink, so a failure has
-        // nothing to unwind.
-        //
-        // Creation can fail here: the plan was optimized against a catalog
-        // snapshot taken off the coordinator loop, so a dependency can be
-        // dropped before this message is handled. That makes it a conflict to
-        // report rather than an invariant violation, hence `try_ship_dataflow`.
-        if let Err(err) = self
-            .try_ship_dataflow(df_desc, cluster_id, replica_id)
-            .await
-        {
-            let _ = response_tx.send(Err(
-                AdapterError::concurrent_dependency_drop_from_dataflow_creation_error(err),
-            ));
-            return;
-        }
-
+        // Register before spawning execution so early rows and progress have
+        // an owner. Admission must not block the coordinator event loop.
         self.add_active_compute_sink(sink_id, ActiveComputeSink::Subscribe(active_subscribe))
             .await;
+        if let Err(error) =
+            self.start_query_sink(catalog, df_desc, cluster_id, replica_id, read_holds)
+        {
+            self.remove_active_compute_sink(sink_id).await;
+            let _ = response_tx.send(Err(error));
+            return;
+        }
 
         if response_tx.send(Ok(rx)).is_err() {
             // The receiver is gone, so cancellation or a statement timeout
@@ -154,12 +164,7 @@ impl Coordinator {
             // retires it too, but only because its command is queued behind
             // ours, and that ordering is not ours to depend on.
             self.drop_internal_subscribe(sink_id).await;
-            return;
         }
-
-        // Drop read holds only after `ship_dataflow` returns, so the since
-        // can't advance past `as_of` before the dataflow is running.
-        drop(read_holds);
     }
 
     /// Enqueues a write attempt, answering through `result_tx`.
@@ -176,6 +181,11 @@ impl Coordinator {
         diffs: Vec<(Row, Diff)>,
         result_tx: tokio::sync::oneshot::Sender<WriteResult>,
     ) {
+        tracing::debug!(
+            target: "mz_adapter::frontend_read_then_write",
+            ?attempt, %target_global_id,
+            "write attempt received by coordinator"
+        );
         let result = InternalWriteResponder::new(result_tx);
         match &attempt {
             WriteAttemptKind::Session { conn_id, .. } => {
@@ -185,10 +195,6 @@ impl Coordinator {
                 }
             }
             WriteAttemptKind::Background { .. } => {}
-        }
-        if self.controller.read_only() {
-            result.send(WriteResult::ReadOnly);
-            return;
         }
 
         let current_global_id = self
@@ -299,15 +305,12 @@ pub(crate) fn validate_read_then_write_dependencies(
             });
         };
 
-        if let CatalogItem::View(objects::View {
-            locally_optimized_expr: optimized_expr,
-            ..
-        })
-        | CatalogItem::MaterializedView(objects::MaterializedView {
-            locally_optimized_expr: optimized_expr,
-            ..
-        }) = entry.item()
-        {
+        let optimized_expr = match entry.item() {
+            CatalogItem::View(view) => Some(view.optimized_expr()),
+            CatalogItem::MaterializedView(view) => Some(&view.locally_optimized_expr),
+            _ => None,
+        };
+        if let Some(optimized_expr) = optimized_expr {
             if optimized_expr.contains_temporal() {
                 return Err(AdapterError::Unsupported(
                     "calls to mz_now in write statements",

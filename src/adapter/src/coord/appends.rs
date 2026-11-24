@@ -9,11 +9,11 @@
 
 //! Logic and types for all appends executed by the [`Coordinator`].
 //!
-//! Runtime table appends, registrations, and forgets are serialized by the
+//! Runtime table appends, registrations, detachments, and forgets are serialized by the
 //! [`GroupCommitter`]. FIFO order is required so appends cannot overtake registration or
 //! forgetting.
 //!
-//! For each command, the committer:
+//! For txn-WAL mutations without a supplied timestamp, the committer:
 //!
 //! 1. allocates a write timestamp from the shared oracle,
 //! 2. advances the catalog upper to [`WriteTimestamp::advance_to`],
@@ -24,6 +24,12 @@
 //! a post-fence retry: the fresh oracle timestamp's advance frontier is above the stale process's
 //! cached catalog upper, so the advance reaches Persist and observes the fence before another txns
 //! write.
+//!
+//! OCC commands supply a subscribe-certified timestamp and return conflicts to
+//! the caller to refold the payload. The catalog advance still precedes the txns
+//! CAS. A target that could land after a new generation's bootstrap barrier must
+//! exceed that barrier and the stale handle's cached catalog upper, forcing the
+//! advance to observe the fence. Oracle allocation alone is not a conflict.
 //!
 //! On `environmentd` bootstrap in read/write mode, system-table snapshots cannot complete until a
 //! txns-shard write has advanced the table uppers. A stale write either linearizes before this
@@ -39,12 +45,11 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use crate::table_writer::{TableRegistration, TableWriteHandle};
 use derivative::Derivative;
 use futures::future::{BoxFuture, FutureExt};
 use mz_adapter_types::connection::ConnectionId;
-use mz_adapter_types::dyncfgs::GROUP_COMMIT_MAX_ATTEMPTS;
-use mz_catalog::builtin::{BuiltinTable, MZ_SESSIONS};
-use mz_dyncfg::{ConfigSet, ConfigValHandle};
+use mz_catalog::builtin::{Builtin, BuiltinTable, MZ_SESSIONS, MZ_SESSIONS_RAW};
 use mz_expr::CollectionPlan;
 use mz_ore::halt;
 use mz_ore::instrument;
@@ -55,9 +60,9 @@ use mz_sql::names::ResolvedIds;
 use mz_sql::plan::{ExplainPlanPlan, ExplainTimestampPlan, Explainee, ExplaineeStatement, Plan};
 use mz_sql::session::metadata::SessionMetadata;
 use mz_storage_client::client::TableData;
-use mz_storage_client::controller::{TableRegistration, TableWriteHandle};
 use mz_storage_types::controller::StorageError;
 use mz_timestamp_oracle::{TimestampOracle, WriteTimestamp};
+use rand::RngExt;
 use smallvec::SmallVec;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::{Instrument, Span, info, warn};
@@ -72,7 +77,7 @@ use crate::util::{CompletedClientTransmitter, ResultExt};
 use crate::{AdapterError, ExecuteContext};
 
 /// Tables that we emit updates for when starting a new session.
-pub(crate) static REQUIRED_BUILTIN_TABLES: &[&LazyLock<BuiltinTable>] = &[&MZ_SESSIONS];
+pub(crate) static REQUIRED_BUILTIN_TABLES: &[&LazyLock<BuiltinTable>] = &[&MZ_SESSIONS_RAW];
 
 /// A plan awaiting session-startup builtin table appends.
 #[derive(Derivative)]
@@ -113,8 +118,6 @@ pub enum WriteResult {
     },
     /// The write was canceled before it entered the committer.
     Canceled,
-    /// The coordinator cannot accept writes.
-    ReadOnly,
     /// The target table was dropped or changed after planning.
     TargetChanged,
     /// The committer shut down with the write's outcome unknown.
@@ -214,8 +217,11 @@ pub(crate) enum TableWriteCmd {
         tables: Vec<TableRegistration>,
         result: oneshot::Sender<Timestamp>,
     },
-    Forget {
+    Detach {
         ids: Vec<GlobalId>,
+    },
+    Forget {
+        shards: BTreeSet<mz_persist_client::ShardId>,
         result: oneshot::Sender<Timestamp>,
     },
 }
@@ -224,10 +230,9 @@ pub(crate) enum TableWriteCmd {
 ///
 /// The `GlobalId`s reach the table write worker unvalidated, so a submitter
 /// must resolve them against the current catalog on the coordinator loop and
-/// send with no await in between. Channel order then keeps the append ahead of
-/// any `Forget` for the same table. A non-empty append for a table whose write
-/// handle is already gone trips an assert in the storage controller and takes
-/// the process down.
+/// send with no await in between. Channel order keeps the append ahead of local
+/// detachment. A peer can still retire the target, which rejects the whole write
+/// with `TargetChanged`.
 pub(crate) struct TimestampedWriteRequest {
     pub(crate) appends: Vec<(GlobalId, Vec<TableData>)>,
     pub(crate) target_timestamp: Timestamp,
@@ -235,14 +240,53 @@ pub(crate) struct TimestampedWriteRequest {
     pub(crate) span: Span,
 }
 
+/// A transaction resolved to physical table IDs, retaining its completion owner.
+/// Keep contributions separate until commit so a retired target rejects only
+/// its transactions, including their writes to other tables.
+enum StagedWriteTxn {
+    Session {
+        appends: Vec<(GlobalId, Vec<TableData>)>,
+        /// SQL diagnostics name catalog items, not physical table versions.
+        item_ids: BTreeMap<GlobalId, CatalogItemId>,
+        response: CompletedClientTransmitter,
+        statement_logging_id: Option<StatementLoggingId>,
+    },
+    Internal {
+        appends: Vec<(GlobalId, Vec<TableData>)>,
+        result: InternalWriteResponder,
+    },
+    System {
+        appends: Vec<(GlobalId, Vec<TableData>)>,
+        notify: oneshot::Sender<()>,
+    },
+}
+
+impl StagedWriteTxn {
+    fn appends(&self) -> &[(GlobalId, Vec<TableData>)] {
+        match self {
+            Self::Session { appends, .. }
+            | Self::Internal { appends, .. }
+            | Self::System { appends, .. } => appends,
+        }
+    }
+
+    fn reject(self, id: GlobalId) {
+        match self {
+            Self::Session {
+                response, item_ids, ..
+            } => response.fail(AdapterError::ConcurrentDependencyMutation {
+                dependency_id: item_ids[&id].to_string(),
+            }),
+            Self::Internal { result, .. } => result.send(WriteResult::TargetChanged),
+            Self::System { .. } => panic!("builtin table {id} unexpectedly retired"),
+        }
+    }
+}
+
 /// A group commit staged on the coordinator loop for the [`GroupCommitter`].
 pub(crate) struct GroupCommitRequest {
-    /// Appends resolved to their latest [`GlobalId`]. Empty for a keepalive.
-    appends: Vec<(GlobalId, Vec<TableData>)>,
-    responses: Vec<CompletedClientTransmitter>,
-    statement_logging_ids: Vec<StatementLoggingId>,
-    notifies: Vec<oneshot::Sender<()>>,
-    internal_results: Vec<InternalWriteResponder>,
+    /// Empty for a keepalive. Table IDs are resolved on the coordinator loop.
+    txns: Vec<StagedWriteTxn>,
     /// In-progress permits held until the commit is applied.
     permits: Vec<GroupCommitPermit>,
     contains_internal_system_write: bool,
@@ -251,30 +295,17 @@ pub(crate) struct GroupCommitRequest {
 
 impl GroupCommitRequest {
     fn merge(&mut self, other: GroupCommitRequest) {
-        let GroupCommitRequest {
-            appends,
-            responses,
-            statement_logging_ids,
-            notifies,
-            internal_results,
-            permits,
-            contains_internal_system_write,
-            span: _,
-        } = other;
-        self.appends.extend(appends);
-        self.responses.extend(responses);
-        self.statement_logging_ids.extend(statement_logging_ids);
-        self.notifies.extend(notifies);
-        self.internal_results.extend(internal_results);
-        self.permits.extend(permits);
-        self.contains_internal_system_write |= contains_internal_system_write;
+        self.txns.extend(other.txns);
+        self.permits.extend(other.permits);
+        self.contains_internal_system_write |= other.contains_internal_system_write;
     }
 }
 
 /// Serializes runtime txns-shard writes off the coordinator loop.
 ///
 /// Dropped group-commit requests retire their clients through [`ExecuteContext`]. Dropped
-/// registration or forget replies cause their coordinator waiters to halt.
+/// registration replies cause their waiters to halt. A lost retirement reply
+/// leaves physical finalization restricted.
 pub(crate) struct GroupCommitter {
     rx: mpsc::UnboundedReceiver<TableWriteCmd>,
     oracle: Arc<dyn TimestampOracle<Timestamp> + Send + Sync>,
@@ -282,19 +313,50 @@ pub(crate) struct GroupCommitter {
     catalog_upper: CatalogUpperHandle,
     internal_cmd_tx: mpsc::UnboundedSender<Message>,
     now: NowFn,
+    /// Timestamp policy can use the shared fixture clock without changing throttling.
+    timestamp_oracle_now: NowFn,
     metrics: Metrics,
-    max_attempts: ConfigValHandle<usize>,
 }
 
 /// Outcome of one txns-shard write attempt.
 enum TxnsWriteAttempt {
     /// The write landed and the oracle has applied its timestamp.
     Applied,
-    /// Another writer holds the upper at or past the attempted timestamp. The
+    /// Another writer moved the upper past the attempted timestamp. The
     /// write did not land.
-    UpperConflict,
+    UpperConflict { next_eligible_timestamp: Timestamp },
+    /// A target disappeared before the transaction committed. No writes landed.
+    TargetMissing(GlobalId),
     /// The table write worker is gone, so the outcome is unknown.
     WorkerGone,
+}
+
+#[derive(Debug)]
+struct ShardRetirement {
+    commands: mpsc::UnboundedSender<TableWriteCmd>,
+}
+
+impl mz_storage_client::shard_finalization::ShardRetirement for ShardRetirement {
+    fn forget(
+        &self,
+        shards: BTreeSet<mz_persist_client::ShardId>,
+    ) -> BoxFuture<'static, anyhow::Result<()>> {
+        let (result, completion) = oneshot::channel();
+        let submitted = self.commands.send(TableWriteCmd::Forget { shards, result });
+        Box::pin(async move {
+            submitted.map_err(|_| anyhow::anyhow!("group committer unavailable for retirement"))?;
+            completion
+                .await
+                .map_err(|_| anyhow::anyhow!("retirement acknowledgement lost"))?;
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn shard_retirement(
+    commands: mpsc::UnboundedSender<TableWriteCmd>,
+) -> Arc<dyn mz_storage_client::shard_finalization::ShardRetirement> {
+    Arc::new(ShardRetirement { commands })
 }
 
 impl GroupCommitter {
@@ -324,22 +386,63 @@ impl GroupCommitter {
                         }
                     }
                     TableWriteCmd::Register { tables, result } => {
+                        let Ok(prepared) = self
+                            .table_write_handle
+                            .prepare_registration(tables.clone())
+                            .await
+                        else {
+                            return;
+                        };
+                        prepared.unwrap_or_terminate("cannot fail to prepare table registration");
+                        let ids = tables.iter().map(|table| table.id).collect();
+                        let catalog_upper = &self.catalog_upper;
+                        let table_write_handle = &self.table_write_handle;
                         let Some(write_ts) = self
-                            .write_to_txns(None, |ts, _advance_to| {
-                                self.table_write_handle.register(ts, tables.clone())
+                            .write_to_txns(|ts, _advance_to| {
+                                let tables = &tables;
+                                let ids = &ids;
+                                async move {
+                                    // The fence may be a cached no-op. Fetch a fresh prefix
+                                    // after allocation so a peer's DROP/Forget cannot be
+                                    // followed by registration from stale preparation.
+                                    let mappings = catalog_upper
+                                        .collection_shards_at_current(ids)
+                                        .await
+                                        .unwrap_or_terminate(
+                                            "unable to certify table registration",
+                                        );
+                                    let admitted = tables
+                                        .iter()
+                                        .filter(|table| {
+                                            mappings.get(&table.id) == Some(&table.data_shard)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    // Even an empty registration must complete WAL time
+                                    // before the oracle and the CREATE/ALTER reply.
+                                    table_write_handle.register(ts, admitted).await
+                                }
                             })
                             .await
+                            .expect("WAL membership operations cannot reject a write target")
                         else {
                             return;
                         };
                         let _ = result.send(write_ts.timestamp);
                     }
-                    TableWriteCmd::Forget { ids, result } => {
+                    TableWriteCmd::Detach { ids } => {
+                        let Ok(result) = self.table_write_handle.detach(ids).await else {
+                            return;
+                        };
+                        result.unwrap_or_terminate("cannot fail to detach local table handles");
+                    }
+                    TableWriteCmd::Forget { shards, result } => {
                         let Some(write_ts) = self
-                            .write_to_txns(None, |ts, _advance_to| {
-                                self.table_write_handle.forget(ts, ids.clone())
+                            .write_to_txns(|ts, _advance_to| {
+                                self.table_write_handle.forget(ts, shards.clone())
                             })
                             .await
+                            .expect("WAL membership operations cannot reject a write target")
                         else {
                             return;
                         };
@@ -355,6 +458,10 @@ impl GroupCommitter {
     /// A conflict is reported as `TimestampPassed` and is the caller's to
     /// resolve with a new snapshot. Retrying the same diffs at a fresh
     /// timestamp would apply a mutation to state it was not computed from.
+    ///
+    /// Persist arbitrates timestamp availability. An oracle allocation may be
+    /// for an unrelated catalog publication and does not establish a table
+    /// conflict. The caller certifies the payload and its freshness lower bound.
     ///
     /// What [`Self::commit`] does that this skips, and why that is safe:
     ///
@@ -378,18 +485,15 @@ impl GroupCommitter {
             span: _,
         } = request;
 
-        let oracle_write_ts = self.oracle.peek_write_ts().await;
-        if target_timestamp <= oracle_write_ts {
-            result.send(WriteResult::TimestampPassed {
-                target_timestamp,
-                next_eligible_timestamp: oracle_write_ts.step_forward(),
-            });
-            return ControlFlow::Continue(());
-        }
-
+        tracing::debug!(
+            target: "mz_adapter::frontend_read_then_write",
+            %target_timestamp,
+            ids = ?appends.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            "timestamped write received by committer"
+        );
         // Committing here would apply the target to the oracle below, which is what makes
         // it stick. See `write_ts_upper_bound`.
-        let now: Timestamp = (self.now)().into();
+        let now: Timestamp = (self.timestamp_oracle_now)().into();
         let limit = write_ts_upper_bound(&now);
         if target_timestamp > limit {
             result.send(WriteResult::TimestampTooFarAhead {
@@ -412,11 +516,17 @@ impl GroupCommitter {
             .await
         {
             TxnsWriteAttempt::Applied => {}
-            TxnsWriteAttempt::UpperConflict => {
+            TxnsWriteAttempt::UpperConflict {
+                next_eligible_timestamp,
+            } => {
                 result.send(WriteResult::TimestampPassed {
                     target_timestamp,
-                    next_eligible_timestamp: write_ts.advance_to,
+                    next_eligible_timestamp,
                 });
+                return ControlFlow::Continue(());
+            }
+            TxnsWriteAttempt::TargetMissing(_) => {
+                result.send(WriteResult::TargetChanged);
                 return ControlFlow::Continue(());
             }
             TxnsWriteAttempt::WorkerGone => {
@@ -443,45 +553,46 @@ impl GroupCommitter {
     /// Writes at a fresh oracle timestamp, retrying an upper conflict at a new
     /// timestamp, and applies a successful write to the oracle.
     ///
-    /// Returns `None` when the table write worker shuts down.
-    async fn write_to_txns(
+    /// Returns `Ok(None)` when the worker is lost or the coordinator shuts down
+    /// between definitively rejected attempts. A missing target rejects the
+    /// whole write and is not retried.
+    async fn write_to_txns<F>(
         &self,
-        op_duration_metric: Option<&prometheus::Histogram>,
-        mut op: impl FnMut(Timestamp, Timestamp) -> oneshot::Receiver<Result<(), StorageError>>,
-    ) -> Option<WriteTimestamp> {
-        // Persistent conflicts indicate an unexpected writer. Halt instead of spinning forever.
-        let mut attempt = 0;
+        mut op: impl FnMut(Timestamp, Timestamp) -> F,
+    ) -> Result<Option<WriteTimestamp>, GlobalId>
+    where
+        F: Future<Output = Result<Result<(), StorageError>, oneshot::error::RecvError>>,
+    {
+        let mut attempt: u64 = 0;
         loop {
-            let max_attempts = self.max_attempts.get().max(1);
-            if attempt >= max_attempts {
-                halt!(
-                    "txns-shard write reached attempt limit {max_attempts} after {attempt} conflicts, rebuilding"
-                );
-            }
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
             let write_ts = self.oracle.write_ts().await;
 
             // A post-fence retry has an advance frontier above this handle's stale upper, so the
             // advance inside reaches Persist and observes the fence.
-            match self
-                .attempt_write_to_txns(&write_ts, op_duration_metric, |ts, advance_to| {
-                    op(ts, advance_to)
-                })
-                .await
-            {
-                TxnsWriteAttempt::Applied => return Some(write_ts),
-                TxnsWriteAttempt::UpperConflict => {
+            match self.attempt_write_to_txns(&write_ts, None, &mut op).await {
+                TxnsWriteAttempt::Applied => return Ok(Some(write_ts)),
+                TxnsWriteAttempt::UpperConflict { .. } => {
                     warn!(
                         write_ts = %write_ts.timestamp,
                         attempt,
                         "txns-shard write conflicted with another writer, retrying at a fresh timestamp"
                     );
+                    // Retain the FIFO slot: re-enqueueing could let a Forget or
+                    // a compensating builtin update overtake this write. Only a
+                    // definitive rejection may yield to shutdown or retry backoff.
+                    let delay = Duration::from_millis(rand::rng().random_range(1..=10));
+                    tokio::select! {
+                        _ = self.internal_cmd_tx.closed() => return Ok(None),
+                        _ = tokio::time::sleep(delay) => {},
+                    }
                     continue;
                 }
+                TxnsWriteAttempt::TargetMissing(id) => return Err(id),
                 TxnsWriteAttempt::WorkerGone => {
                     // The outcome is indeterminate. Stop before processing more writes.
                     warn!("table write worker gone (process shutting down), winding down");
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -492,12 +603,15 @@ impl GroupCommitter {
     /// Advancing the catalog upper first keeps the catalog readable at the
     /// oracle read timestamp. A write that lands is applied to the oracle
     /// before this returns.
-    async fn attempt_write_to_txns(
+    async fn attempt_write_to_txns<F>(
         &self,
         write_ts: &WriteTimestamp,
         op_duration_metric: Option<&prometheus::Histogram>,
-        op: impl FnOnce(Timestamp, Timestamp) -> oneshot::Receiver<Result<(), StorageError>>,
-    ) -> TxnsWriteAttempt {
+        op: impl FnOnce(Timestamp, Timestamp) -> F,
+    ) -> TxnsWriteAttempt
+    where
+        F: Future<Output = Result<Result<(), StorageError>, oneshot::error::RecvError>>,
+    {
         let catalog_upper_start = Instant::now();
         self.catalog_upper
             .advance_upper(write_ts.advance_to)
@@ -506,16 +620,44 @@ impl GroupCommitter {
         self.metrics
             .group_commit_catalog_upper_seconds
             .observe(catalog_upper_start.elapsed().as_secs_f64());
+        tracing::debug!(
+            target: "mz_adapter::frontend_read_then_write",
+            write_ts = %write_ts.timestamp,
+            elapsed = ?catalog_upper_start.elapsed(),
+            "txns write catalog upper advanced"
+        );
 
         let op_start = Instant::now();
         let op_res = op(write_ts.timestamp, write_ts.advance_to).await;
+        tracing::debug!(
+            target: "mz_adapter::frontend_read_then_write",
+            write_ts = %write_ts.timestamp,
+            elapsed = ?op_start.elapsed(),
+            "txns write worker replied"
+        );
         if let Some(metric) = op_duration_metric {
             metric.observe(op_start.elapsed().as_secs_f64());
         }
 
         match op_res {
             Ok(Ok(())) => {}
-            Ok(Err(StorageError::InvalidUppers(_))) => return TxnsWriteAttempt::UpperConflict,
+            Ok(Err(StorageError::InvalidUppers(uppers))) => {
+                // The worker reports the shared txns upper for every registered
+                // table. OCC appends require a registered handle. Other commands
+                // may have none, but a failed CAS still establishes the one-step
+                // lower bound used when there is no reported frontier.
+                let next_eligible_timestamp = uppers
+                    .iter()
+                    .flat_map(|upper| upper.current_upper.elements().iter().copied())
+                    .max()
+                    .unwrap_or(write_ts.advance_to);
+                return TxnsWriteAttempt::UpperConflict {
+                    next_eligible_timestamp,
+                };
+            }
+            Ok(Err(StorageError::IdentifierMissing(id))) => {
+                return TxnsWriteAttempt::TargetMissing(id);
+            }
             Ok(Err(other)) => {
                 Err::<(), _>(other).unwrap_or_terminate("cannot fail to write to txns shard");
                 unreachable!("unwrap_or_terminate does not return on Err");
@@ -523,17 +665,16 @@ impl GroupCommitter {
             Err(_recv) => return TxnsWriteAttempt::WorkerGone,
         }
 
-        let now: Timestamp = (self.now)().into();
+        let now: Timestamp = (self.timestamp_oracle_now)().into();
         crate::coord::timeline::check_runaway_write_ts(&now, write_ts.timestamp);
 
         // The append above is already readable in Persist and has advanced the
-        // table's upper, while no oracle-timestamped read can reach it until
-        // the line below. Anything concluding from a read that follows Persist
-        // rather than the oracle has to cope with this window, so a test can
-        // hold it open here. Every txns-shard write parks here while armed,
-        // including the keepalives that advance table uppers, so arm it with a
-        // bounded `sleep` rather than a `pause`. Used by
-        // workflow_test_occ_zero_row_write_linearization.
+        // table's upper, but its completion has not yet been applied to the
+        // oracle. Concurrent catalog commits may already have advanced the oracle
+        // beyond this timestamp. Reads following Persist can observe the write
+        // before its acknowledgement. This hook delays this writer's completion,
+        // not independent catalog completion. It applies to every txns-shard write,
+        // including keepalives that advance table uppers.
         fail::fail_point!("group_commit_before_apply_write");
 
         self.oracle.apply_write(write_ts.timestamp).await;
@@ -597,27 +738,128 @@ impl GroupCommitter {
         }
 
         let GroupCommitRequest {
-            appends,
-            responses,
-            statement_logging_ids,
-            notifies,
-            internal_results,
+            mut txns,
             permits,
             contains_internal_system_write: _,
             span: _,
         } = request;
 
         let append_metric = self.metrics.append_table_duration_seconds.clone();
-        let Some(write_ts) = self
-            .write_to_txns(Some(&append_metric), |ts, advance_to| {
-                self.table_write_handle
-                    .append(ts, advance_to, appends.clone())
-            })
-            .await
-        else {
-            // Dropping the batch retires its clients through `ExecuteContext`.
-            return ControlFlow::Break(());
+        let (write_ts, appends) = loop {
+            // Consolidate once per rejection round, not per upper-conflict retry.
+            // Retain the
+            // original contributions until the WAL definitively accepts them.
+            let mut by_table: BTreeMap<GlobalId, Vec<TableData>> = BTreeMap::new();
+            for txn in &txns {
+                for (id, data) in txn.appends() {
+                    by_table
+                        .entry(*id)
+                        .or_default()
+                        .extend(data.iter().cloned());
+                }
+            }
+            let appends: Vec<_> = by_table
+                .into_iter()
+                .map(|(id, data)| {
+                    let mut rows = Vec::new();
+                    let mut batches = Vec::new();
+                    for data in data {
+                        match data {
+                            TableData::Rows(updates) => rows.extend(updates),
+                            TableData::Batches(_) => batches.push(data),
+                        }
+                    }
+                    differential_dataflow::consolidation::consolidate(&mut rows);
+                    batches.push(TableData::Rows(rows));
+                    (id, batches)
+                })
+                .collect();
+            let preparation_started = Instant::now();
+            let prepared = if appends.iter().any(|(_, data)| {
+                data.iter()
+                    .any(|d| matches!(d, TableData::Rows(rows) if !rows.is_empty()))
+            }) {
+                self.table_write_handle.prepare(appends).await
+            } else {
+                Ok(Ok(appends))
+            };
+            let mut preparation_duration = preparation_started.elapsed();
+            let (result, appends) = match prepared {
+                Ok(Ok(appends)) => {
+                    let result = self
+                        .write_to_txns(|ts, advance_to| {
+                            let started = Instant::now();
+                            let pending =
+                                self.table_write_handle
+                                    .append(ts, advance_to, appends.clone());
+                            // Encoding moved before allocation, but remains part
+                            // of append latency. Charge it once, not on each retry.
+                            let preparation = std::mem::take(&mut preparation_duration);
+                            let metric = append_metric.clone();
+                            async move {
+                                let result = pending.await;
+                                metric.observe((preparation + started.elapsed()).as_secs_f64());
+                                result
+                            }
+                        })
+                        .await;
+                    (result, appends)
+                }
+                Ok(Err(StorageError::IdentifierMissing(id))) => {
+                    append_metric.observe(preparation_duration.as_secs_f64());
+                    (Err(id), Vec::new())
+                }
+                Ok(Err(error)) => panic!("unexpected table preparation error: {error}"),
+                Err(_) => {
+                    append_metric.observe(preparation_duration.as_secs_f64());
+                    return ControlFlow::Break(());
+                }
+            };
+            match result {
+                Ok(Some(write_ts)) => break (write_ts, appends),
+                Ok(None) => return ControlFlow::Break(()),
+                Err(id) => {
+                    info!(target_global_id = %id, "rejecting writes to an unavailable table");
+                    // No writes landed. Reject every transaction touching this
+                    // target, not just its dropped-table rows. Rebuild from the
+                    // survivors so unrelated clients and builtin diffs proceed.
+                    let before = txns.len();
+                    txns = txns
+                        .into_iter()
+                        .filter_map(|txn| {
+                            if txn.appends().iter().any(|(target, _)| *target == id) {
+                                txn.reject(id);
+                                None
+                            } else {
+                                Some(txn)
+                            }
+                        })
+                        .collect();
+                    assert!(
+                        txns.len() < before,
+                        "rejected target {id} must belong to the batch"
+                    );
+                }
+            }
         };
+        let mut responses = Vec::new();
+        let mut statement_logging_ids = Vec::new();
+        let mut internal_results = Vec::new();
+        let mut notifies = Vec::new();
+        for txn in txns {
+            match txn {
+                StagedWriteTxn::Session {
+                    response,
+                    statement_logging_id,
+                    ..
+                } => {
+                    responses.push(response);
+                    statement_logging_ids.extend(statement_logging_id);
+                }
+                StagedWriteTxn::Internal { result, .. } => internal_results.push(result),
+                StagedWriteTxn::System { notify, .. } => notifies.push(notify),
+            }
+        }
         let timestamp = write_ts.timestamp;
 
         let modified_tables: Vec<_> = appends
@@ -666,8 +908,8 @@ pub(crate) fn spawn_group_committer(
     catalog_upper: CatalogUpperHandle,
     internal_cmd_tx: mpsc::UnboundedSender<Message>,
     now: NowFn,
+    timestamp_oracle_now: NowFn,
     metrics: Metrics,
-    dyncfgs: &ConfigSet,
 ) {
     let committer = GroupCommitter {
         rx,
@@ -676,8 +918,8 @@ pub(crate) fn spawn_group_committer(
         catalog_upper,
         internal_cmd_tx,
         now,
+        timestamp_oracle_now,
         metrics,
-        max_attempts: GROUP_COMMIT_MAX_ATTEMPTS.handle(dyncfgs),
     };
     task::spawn(|| "group_committer", committer.run());
 }
@@ -721,11 +963,7 @@ impl Coordinator {
             .iter()
             .any(|write| write.is_internal_system());
 
-        let mut appends: BTreeMap<CatalogItemId, SmallVec<[TableData; 1]>> = BTreeMap::new();
-        let mut responses = Vec::with_capacity(pending_writes.len());
-        let mut statement_logging_ids = Vec::new();
-        let mut notifies = Vec::new();
-        let mut internal_results = Vec::new();
+        let mut txns = Vec::with_capacity(pending_writes.len());
 
         for pending_write in pending_writes {
             match pending_write {
@@ -759,21 +997,26 @@ impl Coordinator {
                         continue;
                     }
 
-                    for (id, table_data) in writes {
-                        // If the table that some write was targeting has been deleted while the
-                        // write was waiting, then the write will be ignored and we respond to the
-                        // client that the write was successful. This is only possible if the write
-                        // and the delete were concurrent. Therefore, we are free to order the
-                        // write before the delete without violating any consistency guarantees.
-                        if self.catalog().try_get_entry(&id).is_some() {
-                            appends.entry(id).or_default().extend(table_data);
-                        }
-                    }
-                    if let Some(id) = ctx.extra().contents() {
-                        statement_logging_ids.push(id);
-                    }
-
-                    responses.push(CompletedClientTransmitter::new(ctx, response, action));
+                    // DROP and this queued write are concurrent, so omitting
+                    // dropped-table rows can serialize the write before DROP.
+                    let mut item_ids = BTreeMap::new();
+                    let appends = writes
+                        .into_iter()
+                        .filter_map(|(id, data)| {
+                            self.catalog().try_get_entry(&id).map(|entry| {
+                                let global_id = entry.latest_global_id();
+                                item_ids.insert(global_id, id);
+                                (global_id, data.into_vec())
+                            })
+                        })
+                        .collect();
+                    let statement_logging_id = ctx.extra().contents();
+                    txns.push(StagedWriteTxn::Session {
+                        appends,
+                        item_ids,
+                        response: CompletedClientTransmitter::new(ctx, response, action),
+                        statement_logging_id,
+                    });
                 }
                 PendingWriteTxn::User {
                     span: _,
@@ -799,59 +1042,31 @@ impl Coordinator {
                         target.item_id,
                         writes.keys().collect::<Vec<_>>(),
                     );
-                    appends
-                        .entry(target.item_id)
-                        .or_default()
-                        .extend(writes.into_values().flatten());
-                    internal_results.push(result);
+                    txns.push(StagedWriteTxn::Internal {
+                        appends: vec![(target.global_id, writes.into_values().flatten().collect())],
+                        result,
+                    });
                 }
                 PendingWriteTxn::System { updates, source } => {
-                    for update in updates {
-                        appends.entry(update.id).or_default().push(update.data);
-                    }
-                    // Once the write completes we notify any waiters.
-                    match source {
-                        BuiltinTableUpdateSource::Internal(tx)
-                        | BuiltinTableUpdateSource::Background(tx) => notifies.push(tx),
-                    }
+                    let appends = updates
+                        .into_iter()
+                        .map(|update| {
+                            (
+                                self.catalog().get_entry(&update.id).latest_global_id(),
+                                vec![update.data],
+                            )
+                        })
+                        .collect();
+                    let (BuiltinTableUpdateSource::Internal(notify)
+                    | BuiltinTableUpdateSource::Background(notify)) = source;
+                    txns.push(StagedWriteTxn::System { appends, notify });
                 }
             }
         }
-
-        // Consolidate all Rows for a given table. We do not consolidate the
-        // staged batches, that's up to whoever staged them.
-        let mut all_appends = Vec::with_capacity(appends.len());
-        for (item_id, table_data) in appends.into_iter() {
-            let mut all_rows = Vec::new();
-            let mut all_data = Vec::new();
-            for data in table_data {
-                match data {
-                    TableData::Rows(rows) => all_rows.extend(rows),
-                    TableData::Batches(_) => all_data.push(data),
-                }
-            }
-            differential_dataflow::consolidation::consolidate(&mut all_rows);
-            all_data.push(TableData::Rows(all_rows));
-
-            // TODO(parkmycar): Use SmallVec throughout.
-            all_appends.push((item_id, all_data));
-        }
-
-        let appends: Vec<_> = all_appends
-            .into_iter()
-            .map(|(id, updates)| {
-                let gid = self.catalog().get_entry(&id).latest_global_id();
-                (gid, updates)
-            })
-            .collect();
 
         // Always enqueue keepalives so registered tables remain readable at the oracle read ts.
         let request = GroupCommitRequest {
-            appends,
-            responses,
-            statement_logging_ids,
-            notifies,
-            internal_results,
+            txns,
             permits: permit.into_iter().collect(),
             contains_internal_system_write,
             span: Span::current(),
@@ -896,11 +1111,14 @@ impl Coordinator {
         })
     }
 
-    /// Registers `tables` in FIFO order and returns the applied timestamp.
-    pub(crate) async fn register_tables_via_committer(
+    /// Submits registration in FIFO order and returns its completion.
+    ///
+    /// Submission precedes returning the future, so a subsequent append cannot
+    /// overtake registration even when the caller defers waiting for completion.
+    pub(crate) fn register_tables_via_committer(
         &self,
         tables: Vec<TableRegistration>,
-    ) -> Timestamp {
+    ) -> impl Future<Output = Timestamp> + Send + 'static + use<> {
         let (tx, rx) = oneshot::channel();
         if self
             .group_committer_tx
@@ -909,36 +1127,27 @@ impl Coordinator {
         {
             halt!("group committer terminated before a table registration could be submitted");
         }
-        match rx.await {
-            Ok(ts) => ts,
-            Err(_) => halt!("group committer terminated with a table registration outstanding"),
+        async move {
+            match rx.await {
+                Ok(ts) => ts,
+                Err(_) => halt!("group committer terminated with a table registration outstanding"),
+            }
         }
     }
 
-    /// Forgets `ids` in FIFO order and returns the applied timestamp.
-    pub(crate) async fn forget_tables_via_committer(&self, ids: Vec<GlobalId>) -> Timestamp {
-        let (tx, rx) = oneshot::channel();
+    /// Detaches local routes after earlier writes, without retiring shared shards.
+    pub(crate) fn detach_tables_via_committer(&self, ids: Vec<GlobalId>) {
         if self
             .group_committer_tx
-            .send(TableWriteCmd::Forget { ids, result: tx })
+            .send(TableWriteCmd::Detach { ids })
             .is_err()
         {
-            halt!("group committer terminated before a table forget could be submitted");
-        }
-        match rx.await {
-            Ok(ts) => ts,
-            Err(_) => halt!("group committer terminated with a table forget outstanding"),
+            halt!("group committer terminated before local table detachment");
         }
     }
 
     /// Submit a write to be executed during the next group commit and trigger a group commit.
     pub(crate) fn submit_write(&mut self, pending_write_txn: PendingWriteTxn) {
-        if self.controller.read_only() {
-            panic!(
-                "attempting table write in read-only mode: {:?}",
-                pending_write_txn
-            );
-        }
         self.pending_writes.push(pending_write_txn);
         self.trigger_group_commit();
     }
@@ -1007,20 +1216,7 @@ impl<'a> BuiltinTableAppend<'a> {
     /// back off the next group commit instead of triggering a potentially expensive group commit.
     ///
     /// Note: __do not__ call this for DDL which needs the system tables updated immediately.
-    ///
-    /// Note: When in read-only mode, this will buffer the update and return
-    /// immediately.
-    pub fn background(self, mut updates: Vec<BuiltinTableUpdate>) -> BuiltinTableAppendNotify {
-        if self.coord.controller.read_only() {
-            self.coord
-                .buffered_builtin_table_updates
-                .as_mut()
-                .expect("in read-only mode")
-                .append(&mut updates);
-
-            return Box::pin(futures::future::ready(()));
-        }
-
+    pub fn background(self, updates: Vec<BuiltinTableUpdate>) -> BuiltinTableAppendNotify {
         let (tx, rx) = oneshot::channel();
         self.coord.pending_writes.push(PendingWriteTxn::System {
             updates,
@@ -1034,21 +1230,7 @@ impl<'a> BuiltinTableAppend<'a> {
     ///
     /// Returns a `Future` that resolves when the write has completed, does not block the
     /// Coordinator.
-    ///
-    /// Note: When in read-only mode, this will buffer the update and the
-    /// returned future will resolve immediately, without the update actually
-    /// having been written.
-    pub fn defer(self, mut updates: Vec<BuiltinTableUpdate>) -> BuiltinTableAppendNotify {
-        if self.coord.controller.read_only() {
-            self.coord
-                .buffered_builtin_table_updates
-                .as_mut()
-                .expect("in read-only mode")
-                .append(&mut updates);
-
-            return Box::pin(futures::future::ready(()));
-        }
-
+    pub fn defer(self, updates: Vec<BuiltinTableUpdate>) -> BuiltinTableAppendNotify {
         let (tx, rx) = oneshot::channel();
         self.coord.pending_writes.push(PendingWriteTxn::System {
             updates,
@@ -1060,19 +1242,7 @@ impl<'a> BuiltinTableAppend<'a> {
     }
 
     /// Submits a system-table write immediately and returns its completion future.
-    ///
-    /// In read-only mode, buffers the update and returns a ready future.
-    pub fn execute(self, mut updates: Vec<BuiltinTableUpdate>) -> BuiltinTableAppendNotify {
-        if self.coord.controller.read_only() {
-            self.coord
-                .buffered_builtin_table_updates
-                .as_mut()
-                .expect("in read-only mode")
-                .append(&mut updates);
-
-            return Box::pin(futures::future::ready(()));
-        }
-
+    pub fn execute(self, updates: Vec<BuiltinTableUpdate>) -> BuiltinTableAppendNotify {
         let (tx, rx) = oneshot::channel();
 
         // DDL system writes bypass the periodic wait. Extremely fast DDL can advance the global
@@ -1207,6 +1377,9 @@ pub(crate) fn waiting_on_startup_appends(
         Plan::CreateConnection(_)
         | Plan::CreateDatabase(_)
         | Plan::CreateSchema(_)
+        | Plan::CreateAdapter(_)
+        | Plan::DropAdapter(_)
+        | Plan::AlterAdapterRename(_)
         | Plan::CreateRole(_)
         | Plan::CreateNetworkPolicy(_)
         | Plan::CreateCluster(_)
@@ -1285,6 +1458,9 @@ pub(crate) fn waiting_on_startup_appends(
     let depends_on_required_id = REQUIRED_BUILTIN_TABLES
         .iter()
         .map(|table| catalog.resolve_builtin_table(&**table))
+        .chain(std::iter::once(catalog.state().resolve_builtin_object(
+            &Builtin::<mz_sql::catalog::IdReference>::View(&MZ_SESSIONS),
+        )))
         .any(|id| {
             catalog
                 .get_global_ids(&id)
@@ -1337,15 +1513,19 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct MemTimestampOracle {
+        events: Arc<Mutex<Vec<&'static str>>>,
         read_write_ts: Mutex<(Timestamp, Timestamp)>,
         apply_writes: AtomicUsize,
+        applied_timestamps: Mutex<Vec<Timestamp>>,
     }
 
     impl MemTimestampOracle {
         fn starting_at(ts: Timestamp) -> Self {
             Self {
+                events: Arc::default(),
                 read_write_ts: Mutex::new((ts, ts)),
                 apply_writes: AtomicUsize::new(0),
+                applied_timestamps: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1353,6 +1533,7 @@ mod tests {
     #[async_trait]
     impl TimestampOracle<Timestamp> for MemTimestampOracle {
         async fn write_ts(&self) -> WriteTimestamp {
+            self.events.lock().expect("events").push("allocate");
             let (read_ts, write_ts) = &mut *self.read_write_ts.lock().expect("lock poisoned");
             let new_write_ts = std::cmp::max(*read_ts, *write_ts).step_forward();
             *write_ts = new_write_ts;
@@ -1373,7 +1554,12 @@ mod tests {
         }
 
         async fn apply_write(&self, lower_bound: Timestamp) {
+            self.events.lock().expect("events").push("apply");
             self.apply_writes.fetch_add(1, Ordering::SeqCst);
+            self.applied_timestamps
+                .lock()
+                .expect("lock poisoned")
+                .push(lower_bound);
             let (read_ts, write_ts) = &mut *self.read_write_ts.lock().expect("lock poisoned");
             *read_ts = std::cmp::max(*read_ts, lower_bound);
             *write_ts = std::cmp::max(*read_ts, *write_ts);
@@ -1382,7 +1568,11 @@ mod tests {
 
     #[derive(Debug)]
     struct ConflictingTableWriteHandle {
+        events: Arc<Mutex<Vec<&'static str>>>,
         conflicts: usize,
+        conflict_upper: Option<Timestamp>,
+        missing_target: Option<GlobalId>,
+        appends: Mutex<Vec<Vec<(GlobalId, Vec<TableData>)>>>,
         calls: AtomicUsize,
         write_timestamps: Mutex<Vec<Timestamp>>,
     }
@@ -1390,7 +1580,11 @@ mod tests {
     impl ConflictingTableWriteHandle {
         fn new(conflicts: usize) -> Self {
             Self {
+                events: Arc::default(),
                 conflicts,
+                conflict_upper: None,
+                missing_target: None,
+                appends: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
                 write_timestamps: Mutex::new(Vec::new()),
             }
@@ -1403,11 +1597,16 @@ mod tests {
                 .expect("lock poisoned")
                 .push(write_ts);
             let (tx, rx) = oneshot::channel();
-            let result = if call < self.conflicts {
+            let result = if let Some(id) = self.missing_target.filter(|_| call == 0) {
+                Err(StorageError::IdentifierMissing(id))
+            } else if call < self.conflicts {
                 Err(StorageError::InvalidUppers(vec![
                     mz_storage_types::controller::InvalidUpper {
                         id: GlobalId::User(1),
-                        current_upper: Antichain::from_elem(write_ts.step_forward()),
+                        current_upper: Antichain::from_elem(
+                            self.conflict_upper
+                                .unwrap_or_else(|| write_ts.step_forward()),
+                        ),
                     },
                 ]))
             } else {
@@ -1419,12 +1618,37 @@ mod tests {
     }
 
     impl TableWriteHandle for ConflictingTableWriteHandle {
+        fn prepare_registration(
+            &self,
+            _tables: Vec<TableRegistration>,
+        ) -> oneshot::Receiver<Result<(), StorageError>> {
+            self.events
+                .lock()
+                .expect("events")
+                .push("prepare_registration");
+            let (tx, rx) = oneshot::channel();
+            tx.send(Ok(())).expect("receiver still in scope");
+            rx
+        }
+
+        fn prepare(
+            &self,
+            commands: Vec<(GlobalId, Vec<TableData>)>,
+        ) -> oneshot::Receiver<Result<Vec<(GlobalId, Vec<TableData>)>, StorageError>> {
+            self.events.lock().expect("events").push("prepare");
+            let (tx, rx) = oneshot::channel();
+            tx.send(Ok(commands)).expect("receiver still in scope");
+            rx
+        }
+
         fn append(
             &self,
             write_ts: Timestamp,
             _advance_to: Timestamp,
-            _commands: Vec<(GlobalId, Vec<TableData>)>,
+            commands: Vec<(GlobalId, Vec<TableData>)>,
         ) -> oneshot::Receiver<Result<(), StorageError>> {
+            self.events.lock().expect("events").push("append");
+            self.appends.lock().expect("lock poisoned").push(commands);
             self.respond(write_ts)
         }
 
@@ -1433,16 +1657,803 @@ mod tests {
             register_ts: Timestamp,
             _tables: Vec<TableRegistration>,
         ) -> oneshot::Receiver<Result<(), StorageError>> {
+            self.events.lock().expect("events").push("register");
             self.respond(register_ts)
+        }
+
+        fn detach(&self, _ids: Vec<GlobalId>) -> oneshot::Receiver<Result<(), StorageError>> {
+            self.events.lock().expect("events").push("detach");
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(()));
+            rx
         }
 
         fn forget(
             &self,
             forget_ts: Timestamp,
-            _ids: Vec<GlobalId>,
+            _shards: BTreeSet<mz_persist_client::ShardId>,
         ) -> oneshot::Receiver<Result<(), StorageError>> {
+            self.events.lock().expect("events").push("forget");
             self.respond(forget_ts)
         }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn registration_retry_refreshes_catalog_certificate() {
+        use mz_catalog::durable::{
+            CatalogTimestampOracle, TestCatalogStateBuilder, test_bootstrap_args,
+        };
+        use mz_persist_client::ShardId;
+        use mz_persist_client::critical::Opaque;
+        use mz_repr::{Diff, RelationDesc, Row};
+        use mz_storage_client::controller::{PersistEpoch, StorageTxn};
+        use mz_storage_types::StorageDiff;
+        use mz_storage_types::controller::TxnsCodecRow;
+        use mz_storage_types::sources::SourceData;
+        use mz_txn_wal::txns::TxnsHandle;
+
+        // Forward every operation to the real worker. Only the first register
+        // pauses, after the committer has obtained its actual catalog certificate.
+        #[derive(Debug)]
+        struct GatedRegistration {
+            inner: Arc<dyn TableWriteHandle>,
+            prepared: AtomicUsize,
+            attempts: Mutex<Vec<(Timestamp, BTreeMap<GlobalId, ShardId>)>>,
+            gate: Mutex<Option<(oneshot::Sender<Timestamp>, oneshot::Receiver<()>)>>,
+            conflict:
+                Mutex<Option<oneshot::Sender<Vec<mz_storage_types::controller::InvalidUpper>>>>,
+        }
+
+        impl TableWriteHandle for GatedRegistration {
+            fn prepare_registration(
+                &self,
+                tables: Vec<TableRegistration>,
+            ) -> oneshot::Receiver<Result<(), StorageError>> {
+                self.prepared.fetch_add(1, Ordering::SeqCst);
+                self.inner.prepare_registration(tables)
+            }
+
+            fn register(
+                &self,
+                ts: Timestamp,
+                tables: Vec<TableRegistration>,
+            ) -> oneshot::Receiver<Result<(), StorageError>> {
+                self.attempts.lock().expect("attempts").push((
+                    ts,
+                    tables
+                        .iter()
+                        .map(|table| (table.id, table.data_shard))
+                        .collect(),
+                ));
+                let Some((entered, release)) = self.gate.lock().expect("gate").take() else {
+                    return self.inner.register(ts, tables);
+                };
+                let conflict = self
+                    .conflict
+                    .lock()
+                    .expect("conflict")
+                    .take()
+                    .expect("first attempt");
+                let inner = Arc::clone(&self.inner);
+                let (tx, rx) = oneshot::channel();
+                task::spawn(|| "gated-registration", async move {
+                    entered.send(ts).expect("test awaits certificate");
+                    release.await.expect("test releases registration");
+                    let result = inner.register(ts, tables).await.expect("worker responds");
+                    let Err(StorageError::InvalidUppers(uppers)) = &result else {
+                        panic!("stale registration must conflict: {result:?}");
+                    };
+                    conflict.send(uppers.clone()).expect("test awaits conflict");
+                    tx.send(result).expect("committer awaits real result");
+                });
+                rx
+            }
+
+            fn prepare(
+                &self,
+                commands: Vec<(GlobalId, Vec<TableData>)>,
+            ) -> oneshot::Receiver<Result<Vec<(GlobalId, Vec<TableData>)>, StorageError>>
+            {
+                self.inner.prepare(commands)
+            }
+
+            fn append(
+                &self,
+                ts: Timestamp,
+                advance_to: Timestamp,
+                commands: Vec<(GlobalId, Vec<TableData>)>,
+            ) -> oneshot::Receiver<Result<(), StorageError>> {
+                self.inner.append(ts, advance_to, commands)
+            }
+
+            fn detach(&self, ids: Vec<GlobalId>) -> oneshot::Receiver<Result<(), StorageError>> {
+                self.inner.detach(ids)
+            }
+
+            fn forget(
+                &self,
+                ts: Timestamp,
+                shards: BTreeSet<ShardId>,
+            ) -> oneshot::Receiver<Result<(), StorageError>> {
+                self.inner.forget(ts, shards)
+            }
+        }
+
+        let mut config = mz_persist_client::cfg::PersistConfig::new_for_tests();
+        config.configs = Arc::new(mz_txn_wal::all_dyncfgs((*config.configs).clone()));
+        let clients = mz_persist_client::cache::PersistClientCache::new(
+            config,
+            &MetricsRegistry::new(),
+            |_, _| mz_persist_client::rpc::PubSubClientConnection::noop(),
+        );
+        let persist = clients
+            .open(mz_persist_types::PersistLocation::new_in_mem())
+            .await
+            .expect("in-memory Persist");
+        let organization = uuid::Uuid::new_v4();
+        let bootstrap = test_bootstrap_args();
+        let builder = TestCatalogStateBuilder::new(persist.clone())
+            .with_organization_id(organization)
+            .with_default_deploy_generation();
+        let mut seed = builder
+            .clone()
+            .build()
+            .await
+            .expect("seed builder")
+            .open(SYSTEM_TIME().into(), &bootstrap)
+            .await
+            .expect("seed catalog");
+        seed.sync_to_current_updates()
+            .await
+            .expect("drain bootstrap");
+        let mut txn = seed
+            .transaction()
+            .await
+            .expect("enable same-deployment joins");
+        txn.set_config("catalog_read_protection_enabled".into(), Some(2))
+            .expect("native mode");
+        let _ = txn.get_and_commit_op_updates();
+        let ts = txn.upper();
+        txn.commit(ts).await.expect("commit native mode");
+        seed.expire().await;
+
+        let catalog = Catalog::open_debug_catalog(persist.clone(), organization, &bootstrap)
+            .await
+            .expect("debug catalog");
+        let oracle = Arc::new(MemTimestampOracle::starting_at(
+            catalog.current_upper().await,
+        ));
+        let mut peer_catalog = builder
+            .with_timestamp_oracle(CatalogTimestampOracle::new(
+                Arc::<MemTimestampOracle>::clone(&oracle),
+                SYSTEM_TIME.clone(),
+            ))
+            .build()
+            .await
+            .expect("peer builder")
+            .join()
+            .await
+            .expect("same-deployment peer");
+        peer_catalog
+            .sync_to_current_updates()
+            .await
+            .expect("drain join");
+        let retired = GlobalId::User(100_000);
+        let live = GlobalId::User(100_001);
+        let mappings = BTreeMap::from([(retired, ShardId::new()), (live, ShardId::new())]);
+        // No SQL item is needed: the certified durable binding is the authority
+        // boundary for runtime registration, including its removal by a peer.
+        let mut txn = peer_catalog.transaction().await.expect("insert bindings");
+        txn.insert_collection_metadata(mappings.clone())
+            .expect("real collection metadata");
+        let _ = txn.get_and_commit_op_updates();
+        let ts = txn.upper();
+        txn.commit(ts).await.expect("commit bindings");
+        let tables: Vec<_> = mappings
+            .iter()
+            .map(|(id, shard)| TableRegistration {
+                id: *id,
+                data_shard: *shard,
+                relation_desc: RelationDesc::empty(),
+            })
+            .collect();
+        let wal = ShardId::new();
+        let metrics = Arc::new(mz_txn_wal::metrics::Metrics::new(&MetricsRegistry::new()));
+        let writer = crate::table_writer::open(persist.clone(), wal, Arc::clone(&metrics)).await;
+        let peer = crate::table_writer::open(persist.clone(), wal, Arc::clone(&metrics)).await;
+        peer.prepare_registration(tables.clone())
+            .await
+            .expect("peer responds")
+            .expect("peer prepares");
+        let initial = oracle.write_ts().await;
+        peer_catalog
+            .advance_upper(initial.advance_to)
+            .await
+            .expect("fence peer registration");
+        peer.register(initial.timestamp, tables.clone())
+            .await
+            .expect("peer responds")
+            .expect("peer registers");
+        oracle.apply_write(initial.timestamp).await;
+
+        let (entered_tx, entered) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let (conflict_tx, conflict) = oneshot::channel();
+        let handle = Arc::new(GatedRegistration {
+            inner: writer,
+            prepared: AtomicUsize::new(0),
+            attempts: Mutex::new(Vec::new()),
+            gate: Mutex::new(Some((entered_tx, release_rx))),
+            conflict: Mutex::new(Some(conflict_tx)),
+        });
+        let (commands, rx) = mpsc::unbounded_channel();
+        // Keep this receiver alive through the retry, which also watches shutdown.
+        let (internal_cmd_tx, internal_cmd_rx) = mpsc::unbounded_channel();
+        let committer = GroupCommitter {
+            rx,
+            oracle: Arc::<MemTimestampOracle>::clone(&oracle),
+            table_write_handle: Arc::<GatedRegistration>::clone(&handle),
+            catalog_upper: catalog.upper_handle(),
+            internal_cmd_tx,
+            now: SYSTEM_TIME.clone(),
+            timestamp_oracle_now: SYSTEM_TIME.clone(),
+            metrics: Metrics::register_into(&MetricsRegistry::new()),
+        };
+        let (result, registered) = oneshot::channel();
+        commands
+            .send(TableWriteCmd::Register { tables, result })
+            .expect("submit registration");
+        let task = task::spawn(|| "certificate-refresh-committer", committer.run());
+        let stale_ts = entered.await.expect("first certificate acquired");
+        assert_eq!(
+            *handle.attempts.lock().expect("attempts"),
+            vec![(stale_ts, mappings.clone())]
+        );
+        assert_eq!(handle.prepared.load(Ordering::SeqCst), 1);
+
+        peer_catalog
+            .sync_to_current_updates()
+            .await
+            .expect("catch up peer");
+        let mut txn = peer_catalog.transaction().await.expect("retire binding");
+        assert_eq!(
+            txn.delete_collection_metadata(BTreeSet::from([retired])),
+            vec![(retired, mappings[&retired])]
+        );
+        let _ = txn.get_and_commit_op_updates();
+        let ts = txn.upper();
+        txn.commit(ts).await.expect("commit binding removal");
+        let forget = oracle.write_ts().await;
+        assert!(forget.timestamp > stale_ts);
+        peer_catalog
+            .advance_upper(forget.advance_to)
+            .await
+            .expect("fence peer Forget");
+        peer.forget(forget.timestamp, BTreeSet::from([mappings[&retired]]))
+            .await
+            .expect("peer responds")
+            .expect("real WAL Forget");
+        oracle.apply_write(forget.timestamp).await;
+        assert_eq!(oracle.read_ts().await, forget.timestamp);
+        release.send(()).expect("release stale certificate");
+        let uppers = conflict.await.expect("actual WAL conflict");
+        assert_eq!(
+            uppers.iter().map(|upper| upper.id).collect::<BTreeSet<_>>(),
+            BTreeSet::from([retired, live])
+        );
+        assert!(
+            uppers
+                .iter()
+                .all(|upper| upper.current_upper == Antichain::from_elem(forget.advance_to))
+        );
+        let completed = registered
+            .await
+            .expect("registration completes after retry");
+        assert!(completed > forget.timestamp);
+        assert_eq!(
+            *handle.attempts.lock().expect("attempts"),
+            vec![
+                (stale_ts, mappings.clone()),
+                (completed, BTreeMap::from([(live, mappings[&live])])),
+            ]
+        );
+        assert_eq!(handle.prepared.load(Ordering::SeqCst), 1);
+        assert_eq!(oracle.read_ts().await, completed);
+        assert!(
+            !oracle
+                .applied_timestamps
+                .lock()
+                .expect("applied timestamps")
+                .contains(&stale_ts)
+        );
+        assert!(catalog.current_upper().await >= completed.step_forward());
+
+        let mut observer =
+            TxnsHandle::<SourceData, (), Timestamp, StorageDiff, TxnsCodecRow>::open(
+                Timestamp::MIN,
+                persist.clone(),
+                persist.dyncfgs().clone(),
+                metrics,
+                wal,
+                Opaque::encode(&PersistEpoch::default()),
+            )
+            .await;
+        let (upper, membership) = observer
+            .registration_status(mappings.values().copied())
+            .await;
+        assert_eq!(upper, completed.step_forward());
+        assert_eq!(membership, BTreeSet::from([mappings[&live]]));
+        let updates = |id| vec![(id, vec![TableData::Rows(vec![(Row::default(), Diff::ONE)])])];
+        let appended = oracle.write_ts().await;
+        catalog
+            .upper_handle()
+            .advance_upper(appended.advance_to)
+            .await
+            .expect("fence live append");
+        handle
+            .append(appended.timestamp, appended.advance_to, updates(live))
+            .await
+            .expect("worker responds")
+            .expect("live route appends");
+        oracle.apply_write(appended.timestamp).await;
+        assert!(
+            matches!(
+                handle.prepare(updates(retired)).await.expect("worker responds"),
+                Err(StorageError::IdentifierMissing(id)) if id == retired
+            ),
+            "retired local route must not be installed"
+        );
+        let (upper, membership) = observer
+            .registration_status(mappings.values().copied())
+            .await;
+        assert_eq!(upper, appended.advance_to);
+        assert_eq!(oracle.read_ts().await, appended.timestamp);
+        assert_eq!(
+            membership,
+            BTreeSet::from([mappings[&live]]),
+            "retired WAL membership must not be resurrected"
+        );
+        drop(commands);
+        task.await;
+        drop(internal_cmd_rx);
+        peer_catalog.expire().await;
+        catalog.expire().await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn group_commit_prepares_once_before_allocation_and_preserves_fifo() {
+        Catalog::with_debug(|catalog| async move {
+            let oracle = Arc::new(MemTimestampOracle::starting_at(
+                catalog.current_upper().await,
+            ));
+            let handle = Arc::new(ConflictingTableWriteHandle {
+                events: Arc::clone(&oracle.events),
+                ..ConflictingTableWriteHandle::new(2)
+            });
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (internal_cmd_tx, mut internal_cmd_rx) = mpsc::unbounded_channel();
+            let committer = GroupCommitter {
+                rx,
+                oracle: Arc::<MemTimestampOracle>::clone(&oracle),
+                table_write_handle: Arc::<ConflictingTableWriteHandle>::clone(&handle),
+                catalog_upper: catalog.upper_handle(),
+                internal_cmd_tx,
+                now: SYSTEM_TIME.clone(),
+                timestamp_oracle_now: SYSTEM_TIME.clone(),
+                metrics: Metrics::register_into(&MetricsRegistry::new()),
+            };
+            let (notify, completion) = oneshot::channel();
+            tx.send(TableWriteCmd::GroupCommit(GroupCommitRequest {
+                txns: vec![StagedWriteTxn::System {
+                    appends: vec![(
+                        GlobalId::System(1),
+                        vec![TableData::Rows(vec![(
+                            mz_repr::Row::default(),
+                            mz_repr::Diff::ONE,
+                        )])],
+                    )],
+                    notify,
+                }],
+                permits: Vec::new(),
+                contains_internal_system_write: true,
+                span: Span::none(),
+            }))
+            .expect("queue append");
+            let (registered, registration) = oneshot::channel();
+            tx.send(TableWriteCmd::Register {
+                tables: Vec::new(),
+                result: registered,
+            })
+            .expect("queue registration");
+            tx.send(TableWriteCmd::Detach { ids: Vec::new() })
+                .expect("queue detachment");
+            let (forgotten, retirement) = oneshot::channel();
+            tx.send(TableWriteCmd::Forget {
+                shards: BTreeSet::new(),
+                result: forgotten,
+            })
+            .expect("queue retirement");
+            drop(tx);
+            committer.run().await;
+            completion.await.expect("append completed");
+            let registration = registration.await.expect("registration completed");
+            let retirement = retirement.await.expect("retirement completed");
+            assert!(retirement > registration);
+            assert!(matches!(
+                internal_cmd_rx.recv().await,
+                Some(Message::GroupCommitApplied { .. })
+            ));
+            assert_eq!(
+                *oracle.events.lock().expect("events"),
+                vec![
+                    "prepare",
+                    "allocate",
+                    "append",
+                    "allocate",
+                    "append",
+                    "allocate",
+                    "append",
+                    "apply",
+                    "prepare_registration",
+                    "allocate",
+                    "register",
+                    "apply",
+                    "detach",
+                    "allocate",
+                    "forget",
+                    "apply",
+                ]
+            );
+            {
+                let appends = handle.appends.lock().expect("appends");
+                assert_eq!(appends.len(), 3);
+                for append in appends.iter() {
+                    let TableData::Rows(rows) = &append[0].1[0] else {
+                        panic!("mock retains rows")
+                    };
+                    assert_eq!(rows, &vec![(mz_repr::Row::default(), mz_repr::Diff::ONE)]);
+                }
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn retired_group_target_preserves_builtin_updates() {
+        use crate::coord::PendingTxnResponse;
+
+        Catalog::with_debug(|catalog| async move {
+            let initial_upper = catalog.current_upper().await;
+            let oracle = Arc::new(MemTimestampOracle::starting_at(initial_upper));
+            let handle = Arc::new(ConflictingTableWriteHandle {
+                missing_target: Some(GlobalId::User(1)),
+                ..ConflictingTableWriteHandle::new(0)
+            });
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let (internal_cmd_tx, mut internal_cmd_rx) = mpsc::unbounded_channel();
+            let mut committer = GroupCommitter {
+                rx,
+                oracle: Arc::<MemTimestampOracle>::clone(&oracle),
+                table_write_handle: Arc::<ConflictingTableWriteHandle>::clone(&handle),
+                catalog_upper: catalog.upper_handle(),
+                internal_cmd_tx,
+                now: SYSTEM_TIME.clone(),
+                timestamp_oracle_now: SYSTEM_TIME.clone(),
+                metrics: Metrics::register_into(&MetricsRegistry::new()),
+
+            };
+            let (user1, result1) = oneshot::channel();
+            let (user2, result2) = oneshot::channel();
+            let (notify, completion) = oneshot::channel();
+            let (session_tx, session_rx) = oneshot::channel();
+            let mut session = Session::dummy();
+            let original_application_name = session.vars().application_name().to_owned();
+            session
+                .vars_mut()
+                .set(
+                    catalog.system_config(),
+                    "application_name",
+                    mz_sql::session::vars::VarInput::Flat("rejected-transaction"),
+                    false,
+                )
+                .expect("can set transactional session variable");
+            let ctx = ExecuteContext::from_parts(
+                crate::util::ClientTransmitter::new(session_tx, committer.internal_cmd_tx.clone()),
+                committer.internal_cmd_tx.clone(),
+                session,
+                crate::coord::ExecuteContextGuard::new(None, committer.internal_cmd_tx.clone()),
+            );
+            let row = mz_repr::Row::default();
+            let update = || vec![TableData::Rows(vec![(row.clone(), mz_repr::Diff::ONE)])];
+            let request = GroupCommitRequest {
+                txns: vec![
+                    StagedWriteTxn::Session {
+                        appends: vec![(GlobalId::User(1), update()), (GlobalId::User(2), update())],
+                        item_ids: BTreeMap::from([
+                            (GlobalId::User(1), CatalogItemId::User(101)),
+                            (GlobalId::User(2), CatalogItemId::User(102)),
+                        ]),
+                        response: CompletedClientTransmitter::new(ctx,
+                            Ok(PendingTxnResponse::Committed { params: BTreeMap::new() }),
+                            EndTransactionAction::Commit),
+                        statement_logging_id: None,
+                    },
+                    StagedWriteTxn::Internal {
+                        appends: vec![(GlobalId::User(1), update())],
+                        result: InternalWriteResponder::new(user1),
+                    },
+                    StagedWriteTxn::Internal {
+                        appends: vec![(GlobalId::User(2), update())],
+                        result: InternalWriteResponder::new(user2),
+                    },
+                    StagedWriteTxn::System {
+                        appends: vec![(GlobalId::System(1), update())], notify,
+                    },
+                ],
+                permits: Vec::new(), contains_internal_system_write: true, span: Span::none(),
+            };
+            assert!(matches!(
+                committer.commit(request).await,
+                ControlFlow::Continue(None)
+            ));
+            assert!(matches!(result1.await.expect("affected frontend receives rejection"), WriteResult::TargetChanged));
+            let response = session_rx.await.expect("SQL client receives rejection");
+            assert!(matches!(
+                response.result,
+                Err(AdapterError::ConcurrentDependencyMutation { dependency_id }) if dependency_id == "u101"
+            ));
+            assert_eq!(
+                response.session.vars().application_name(),
+                original_application_name
+            );
+            completion.await.expect("builtin update completed");
+            let Message::GroupCommitApplied {
+                responses,
+                internal_results,
+                write_ts,
+                ..
+            } = internal_cmd_rx.recv().await.expect("committer reports surviving writes")
+            else {
+                panic!("expected applied builtin write")
+            };
+            assert!(responses.is_empty());
+            assert_eq!(internal_results.len(), 1);
+            for result in internal_results {
+                result.send(WriteResult::Success { timestamp: write_ts });
+            }
+            assert!(matches!(result2.await.expect("unrelated frontend receives success"), WriteResult::Success { timestamp } if timestamp == write_ts));
+            assert_eq!(oracle.apply_writes.load(Ordering::SeqCst), 1);
+            assert_eq!(oracle.read_ts().await, write_ts);
+            assert_eq!(
+                handle.events.lock().expect("events").iter().filter(|event| **event == "prepare").count(),
+                2,
+                "a missing target must discard preparation and rebuild surviving contributions"
+            );
+            {
+            let appends = handle.appends.lock().expect("lock poisoned");
+            assert_eq!(appends.len(), 2);
+            assert_eq!(appends[0].len(), 3);
+            assert_eq!(appends[1].len(), 2);
+            assert_eq!(appends[1][0].0, GlobalId::System(1));
+            let TableData::Rows(rows) = &appends[1][0].1[0] else {
+                panic!("expected builtin rows")
+            };
+            assert_eq!(rows, &vec![(row.clone(), mz_repr::Diff::ONE)]);
+            assert_eq!(appends[1][1].0, GlobalId::User(2));
+            let TableData::Rows(rows) = &appends[1][1].1[0] else { panic!("expected live user rows") };
+            // The rejected multi-table transaction also wrote this table. Its
+            // contribution must not be included in the surviving client's write.
+            assert_eq!(rows, &vec![(row, mz_repr::Diff::ONE)]);
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn retired_timestamped_target_does_not_complete_oracle_time() {
+        Catalog::with_debug(|catalog| async move {
+            let initial_upper = catalog.current_upper().await;
+            let oracle = Arc::new(MemTimestampOracle::starting_at(initial_upper));
+            let handle = Arc::new(ConflictingTableWriteHandle {
+                missing_target: Some(GlobalId::User(1)),
+                ..ConflictingTableWriteHandle::new(0)
+            });
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let (internal_cmd_tx, mut internal_cmd_rx) = mpsc::unbounded_channel();
+            let committer = GroupCommitter {
+                rx,
+                oracle: Arc::<MemTimestampOracle>::clone(&oracle),
+                table_write_handle: Arc::<ConflictingTableWriteHandle>::clone(&handle),
+                catalog_upper: catalog.upper_handle(),
+                internal_cmd_tx,
+                now: SYSTEM_TIME.clone(),
+                timestamp_oracle_now: SYSTEM_TIME.clone(),
+                metrics: Metrics::register_into(&MetricsRegistry::new()),
+            };
+            let (tx, result) = oneshot::channel();
+            assert!(
+                committer
+                    .commit_timestamped(TimestampedWriteRequest {
+                        appends: vec![(GlobalId::User(1), Vec::new())],
+                        target_timestamp: initial_upper.step_forward(),
+                        result: InternalWriteResponder::new(tx),
+                        span: Span::none(),
+                    })
+                    .await
+                    .is_continue()
+            );
+            assert!(matches!(
+                result.await.expect("OCC caller receives rejection"),
+                WriteResult::TargetChanged
+            ));
+            assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(oracle.apply_writes.load(Ordering::SeqCst), 0);
+            assert!(internal_cmd_rx.try_recv().is_err());
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn test_commit_timestamped_at_or_below_oracle_timestamps() {
+        Catalog::with_debug(|catalog| async move {
+            let initial_upper = catalog.current_upper().await;
+            let target = initial_upper.step_forward();
+            // Oracle progress can come from catalog operations without sealing the txns shard.
+            for (read_ts, write_ts) in [
+                (initial_upper, target),
+                (target, target.step_forward()),
+                (target.step_forward(), target.step_forward()),
+            ] {
+                let oracle = Arc::new(MemTimestampOracle {
+                    read_write_ts: Mutex::new((read_ts, write_ts)),
+                    ..Default::default()
+                });
+                let handle = Arc::new(ConflictingTableWriteHandle::new(0));
+                let (_tx, rx) = mpsc::unbounded_channel();
+                let (internal_cmd_tx, mut internal_cmd_rx) = mpsc::unbounded_channel();
+                let committer = GroupCommitter {
+                    rx,
+                    oracle: Arc::<MemTimestampOracle>::clone(&oracle),
+                    table_write_handle: Arc::<ConflictingTableWriteHandle>::clone(&handle),
+                    catalog_upper: catalog.upper_handle(),
+                    internal_cmd_tx,
+                    now: SYSTEM_TIME.clone(),
+                    timestamp_oracle_now: SYSTEM_TIME.clone(),
+                    metrics: Metrics::register_into(&MetricsRegistry::new()),
+                };
+                let (result_tx, mut result_rx) = oneshot::channel();
+                assert_eq!(
+                    committer
+                        .commit_timestamped(TimestampedWriteRequest {
+                            appends: Vec::new(),
+                            target_timestamp: target,
+                            result: InternalWriteResponder::new(result_tx),
+                            span: Span::none(),
+                        })
+                        .await,
+                    ControlFlow::Continue(())
+                );
+
+                assert_eq!(
+                    *handle.write_timestamps.lock().expect("lock poisoned"),
+                    vec![target]
+                );
+                assert_eq!(
+                    *oracle.applied_timestamps.lock().expect("lock poisoned"),
+                    vec![target]
+                );
+                assert_eq!(oracle.read_ts().await, std::cmp::max(read_ts, target));
+                assert_eq!(oracle.peek_write_ts().await, write_ts);
+                assert!(catalog.current_upper().await >= target.step_forward());
+                assert!(matches!(
+                    result_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                let Message::GroupCommitApplied {
+                    responses,
+                    statement_logging_ids,
+                    internal_results,
+                    write_ts,
+                } = internal_cmd_rx
+                    .try_recv()
+                    .expect("successful write applied")
+                else {
+                    panic!("expected GroupCommitApplied");
+                };
+                assert_eq!(write_ts, target);
+                assert!(responses.is_empty());
+                assert!(statement_logging_ids.is_empty());
+                assert_eq!(internal_results.len(), 1);
+                assert!(matches!(
+                    internal_cmd_rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+                for result in internal_results {
+                    result.send(WriteResult::Success {
+                        timestamp: write_ts,
+                    });
+                }
+                assert!(matches!(
+                    result_rx.await,
+                    Ok(WriteResult::Success { timestamp }) if timestamp == target
+                ));
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn test_commit_timestamped_reports_actual_upper_without_retry() {
+        Catalog::with_debug(|catalog| async move {
+            let initial_upper = catalog.current_upper().await;
+            let target = initial_upper.step_forward();
+            let conflict_upper = target.step_forward().step_forward();
+            let oracle = Arc::new(MemTimestampOracle::starting_at(initial_upper));
+            // A second attempt would succeed, but only the caller may recompute the payload.
+            let handle = Arc::new(ConflictingTableWriteHandle {
+                conflict_upper: Some(conflict_upper),
+                ..ConflictingTableWriteHandle::new(1)
+            });
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let (internal_cmd_tx, mut internal_cmd_rx) = mpsc::unbounded_channel();
+            let committer = GroupCommitter {
+                rx,
+                oracle: Arc::<MemTimestampOracle>::clone(&oracle),
+                table_write_handle: Arc::<ConflictingTableWriteHandle>::clone(&handle),
+                catalog_upper: catalog.upper_handle(),
+                internal_cmd_tx,
+                now: SYSTEM_TIME.clone(),
+                timestamp_oracle_now: SYSTEM_TIME.clone(),
+                metrics: Metrics::register_into(&MetricsRegistry::new()),
+            };
+            let (result_tx, mut result_rx) = oneshot::channel();
+            assert_eq!(
+                committer
+                    .commit_timestamped(TimestampedWriteRequest {
+                        appends: Vec::new(),
+                        target_timestamp: target,
+                        result: InternalWriteResponder::new(result_tx),
+                        span: Span::none(),
+                    })
+                    .await,
+                ControlFlow::Continue(())
+            );
+
+            assert!(matches!(
+                result_rx.try_recv(),
+                Ok(WriteResult::TimestampPassed { target_timestamp, next_eligible_timestamp })
+                    if target_timestamp == target && next_eligible_timestamp == conflict_upper
+            ));
+            assert_eq!(
+                *handle.write_timestamps.lock().expect("lock poisoned"),
+                vec![target]
+            );
+            assert!(
+                oracle
+                    .applied_timestamps
+                    .lock()
+                    .expect("lock poisoned")
+                    .is_empty()
+            );
+            assert_eq!(oracle.read_ts().await, initial_upper);
+            assert_eq!(oracle.peek_write_ts().await, initial_upper);
+            assert!(matches!(
+                internal_cmd_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            catalog.expire().await;
+        })
+        .await;
     }
 
     #[mz_ore::test(tokio::test)]
@@ -1452,7 +2463,7 @@ mod tests {
             // Start beyond the catalog upper to exercise the durable advance path.
             let initial_upper = catalog.current_upper().await;
             let oracle = Arc::new(MemTimestampOracle::starting_at(initial_upper));
-            let handle = Arc::new(ConflictingTableWriteHandle::new(1));
+            let handle = Arc::new(ConflictingTableWriteHandle::new(101));
             let oracle_dyn: Arc<dyn TimestampOracle<Timestamp> + Send + Sync> =
                 Arc::<MemTimestampOracle>::clone(&oracle);
             let handle_dyn: Arc<dyn TableWriteHandle> =
@@ -1466,16 +2477,17 @@ mod tests {
                 catalog_upper: catalog.upper_handle(),
                 internal_cmd_tx,
                 now: SYSTEM_TIME.clone(),
+                timestamp_oracle_now: SYSTEM_TIME.clone(),
                 metrics: Metrics::register_into(&MetricsRegistry::new()),
-                max_attempts: ConfigValHandle::disconnected(2),
             };
 
             let write_ts = committer
-                .write_to_txns(None, |ts, advance_to| {
+                .write_to_txns(|ts, advance_to| {
                     assert_eq!(advance_to, ts.step_forward());
                     handle.append(ts, advance_to, Vec::new())
                 })
                 .await
+                .expect("targets stay registered in this test")
                 .expect("worker stays alive in this test");
 
             let attempts = handle
@@ -1483,16 +2495,20 @@ mod tests {
                 .lock()
                 .expect("lock poisoned")
                 .clone();
-            assert_eq!(attempts.len(), 2, "one conflict, one success");
+            assert_eq!(
+                attempts.len(),
+                102,
+                "peer contention must not exhaust retries"
+            );
             assert!(
                 attempts[0] > initial_upper,
                 "attempts start past the initial catalog upper: {attempts:?} vs {initial_upper}"
             );
             assert!(
-                attempts[0] < attempts[1],
+                attempts.windows(2).all(|pair| pair[0] < pair[1]),
                 "retry must use a fresh, larger timestamp: {attempts:?}"
             );
-            assert_eq!(write_ts.timestamp, attempts[1]);
+            assert_eq!(Some(&write_ts.timestamp), attempts.last());
 
             assert_eq!(oracle.apply_writes.load(Ordering::SeqCst), 1);
             assert_eq!(oracle.read_ts().await, write_ts.timestamp);
@@ -1511,17 +2527,17 @@ mod tests {
 
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] // too slow
-    async fn test_write_to_txns_zero_limit_allows_one_attempt() {
+    async fn test_write_to_txns_stops_after_coordinator_shutdown() {
         Catalog::with_debug(|catalog| async move {
             let initial_upper = catalog.current_upper().await;
             let oracle = Arc::new(MemTimestampOracle::starting_at(initial_upper));
-            let handle = Arc::new(ConflictingTableWriteHandle::new(0));
+            let handle = Arc::new(ConflictingTableWriteHandle::new(usize::MAX));
             let oracle_dyn: Arc<dyn TimestampOracle<Timestamp> + Send + Sync> =
                 Arc::<MemTimestampOracle>::clone(&oracle);
             let handle_dyn: Arc<dyn TableWriteHandle> =
                 Arc::<ConflictingTableWriteHandle>::clone(&handle);
             let (_tx, rx) = mpsc::unbounded_channel();
-            let (internal_cmd_tx, _internal_cmd_rx) = mpsc::unbounded_channel();
+            let (internal_cmd_tx, internal_cmd_rx) = mpsc::unbounded_channel();
             let committer = GroupCommitter {
                 rx,
                 oracle: oracle_dyn,
@@ -1529,24 +2545,24 @@ mod tests {
                 catalog_upper: catalog.upper_handle(),
                 internal_cmd_tx,
                 now: SYSTEM_TIME.clone(),
+                timestamp_oracle_now: SYSTEM_TIME.clone(),
                 metrics: Metrics::register_into(&MetricsRegistry::new()),
-                max_attempts: ConfigValHandle::disconnected(0),
             };
 
+            drop(internal_cmd_rx);
             let write_ts = committer
-                .write_to_txns(None, |ts, advance_to| {
-                    handle.append(ts, advance_to, Vec::new())
-                })
+                .write_to_txns(|ts, advance_to| handle.append(ts, advance_to, Vec::new()))
                 .await
-                .expect("zero limit permits one successful attempt");
+                .expect("targets stay registered in this test");
 
             let attempts = handle
                 .write_timestamps
                 .lock()
                 .expect("lock poisoned")
                 .clone();
-            assert_eq!(attempts, vec![write_ts.timestamp]);
-            assert_eq!(oracle.apply_writes.load(Ordering::SeqCst), 1);
+            assert!(write_ts.is_none());
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(oracle.apply_writes.load(Ordering::SeqCst), 0);
 
             catalog.expire().await;
         })
