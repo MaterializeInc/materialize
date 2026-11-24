@@ -20,164 +20,97 @@ use std::time::Duration;
 use crate::collection_mgmt::{
     AppendOnlyIntrospectionConfig, CollectionManagerKind, DifferentialIntrospectionConfig,
 };
-use crate::instance::{Instance, ReplicaConfig};
+use crate::instance::Instance;
 use async_trait::async_trait;
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use derivative::Derivative;
-use differential_dataflow::lattice::Lattice;
 use futures::FutureExt;
 use futures::StreamExt;
 use itertools::Itertools;
-use mz_build_info::BuildInfo;
-use mz_cluster_client::client::ClusterReplicaLocation;
 use mz_cluster_client::metrics::{ControllerMetrics, WallclockLagMetrics};
 use mz_cluster_client::{ReplicaId, WallclockLagFn};
-use mz_controller_types::dyncfgs::{
-    ENABLE_0DT_DEPLOYMENT_SOURCES, WALLCLOCK_LAG_RECORDING_INTERVAL,
-};
-use mz_dyncfg::ConfigUpdates;
-use mz_ore::collections::CollectionExt;
+use mz_controller_types::dyncfgs::WALLCLOCK_LAG_RECORDING_INTERVAL;
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::NowFn;
 use mz_ore::task::AbortOnDropHandle;
-use mz_ore::{assert_none, halt, instrument, soft_panic_or_log};
-use mz_persist_client::batch::ProtoBatch;
+use mz_ore::{assert_none, instrument, soft_panic_or_log};
 use mz_persist_client::cache::PersistClientCache;
 use mz_persist_client::cfg::USE_CRITICAL_SINCE_SNAPSHOT;
-use mz_persist_client::critical::Opaque;
-use mz_persist_client::read::ReadHandle;
 use mz_persist_client::schema::CaESchema;
 use mz_persist_client::write::WriteHandle;
 use mz_persist_client::{Diagnostics, PersistClient, PersistLocation, ShardId};
 use mz_persist_types::codec_impls::UnitSchema;
 use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::{Datum, Diff, GlobalId, RelationDesc, RelationVersion, Row, Timestamp};
-use mz_storage_client::client::{
-    AppendOnlyUpdate, RunIngestionCommand, RunOneshotIngestion, RunSinkCommand, Status,
-    StatusUpdate, StorageCommand, StorageResponse, TableData,
-};
+use mz_storage_client::client::{AppendOnlyUpdate, Status, StatusUpdate, StorageResponse};
 use mz_storage_client::controller::{
-    BoxFuture, CollectionDescription, DataSource, ExportDescription, ExportState,
-    IntrospectionType, MonotonicAppender, PersistEpoch, Response, StorageController,
-    StorageMetadata, StorageTxn, StorageWriteOp, TableRegistration, WallclockLag,
-    WallclockLagHistogramPeriod,
+    CollectionDescription, DataSource, ExportDescription, IntrospectionType, StorageController,
+    StorageMetadata, StorageTxn, StorageWriteOp, WallclockLag, WallclockLagHistogramPeriod,
 };
 use mz_storage_client::healthcheck::{
     MZ_AWS_PRIVATELINK_CONNECTION_STATUS_HISTORY_DESC, MZ_SINK_STATUS_HISTORY_DESC,
     MZ_SOURCE_STATUS_HISTORY_DESC, REPLICA_STATUS_HISTORY_DESC,
 };
 use mz_storage_client::metrics::StorageControllerMetrics;
-use mz_storage_client::statistics::{
-    ControllerSinkStatistics, ControllerSourceStatistics, WebhookStatistics,
-};
+use mz_storage_client::statistics::{ControllerSinkStatistics, ControllerSourceStatistics};
 use mz_storage_client::storage_collections::StorageCollections;
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::connections::inline::InlinedConnection;
-use mz_storage_types::controller::{AlterError, CollectionMetadata, StorageError, TxnsCodecRow};
+use mz_storage_types::controller::{CollectionMetadata, StorageError, TxnsCodecRow};
 use mz_storage_types::errors::CollectionMissing;
 use mz_storage_types::instances::StorageInstanceId;
-use mz_storage_types::oneshot_sources::{OneshotIngestionRequest, OneshotResultCallback};
 use mz_storage_types::parameters::StorageParameters;
-use mz_storage_types::read_holds::ReadHold;
-use mz_storage_types::read_policy::ReadPolicy;
-use mz_storage_types::sinks::{StorageSinkConnection, StorageSinkDesc};
+use mz_storage_types::sinks::StorageSinkConnection;
 use mz_storage_types::sources::{
-    GenericSourceConnection, IngestionDescription, SourceConnection, SourceData, SourceDesc,
-    SourceExport, SourceExportDataConfig,
+    GenericSourceConnection, SourceConnection, SourceData, SourceDesc, SourceExport,
+    SourceExportDataConfig,
 };
 use mz_storage_types::{AlterCompatible, StorageDiff, dyncfgs};
 use mz_txn_wal::metrics::Metrics as TxnMetrics;
 use mz_txn_wal::txn_read::TxnsRead;
-use mz_txn_wal::txns::TxnsHandle;
 use timely::order::PartialOrder;
-use timely::progress::frontier::MutableAntichain;
-use timely::progress::{Antichain, ChangeBatch};
+use timely::progress::Antichain;
 use tokio::sync::watch::{Sender, channel};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
-use tokio::time::error::Elapsed;
 use tracing::{debug, info, warn};
 
+pub mod adapter_storage;
 mod collection_mgmt;
-mod history;
+mod frontier_observations;
 mod instance;
-mod persist_handles;
-mod rtr;
+pub mod rtr;
 mod statistics;
-
-#[derive(Derivative)]
-#[derivative(Debug)]
-struct PendingOneshotIngestion {
-    /// Callback used to provide results of the ingestion.
-    #[derivative(Debug = "ignore")]
-    result_tx: OneshotResultCallback<ProtoBatch>,
-    /// Cluster currently running this ingestion
-    cluster_id: StorageInstanceId,
-}
-
-impl PendingOneshotIngestion {
-    /// Consume the pending ingestion, responding with a cancelation message.
-    ///
-    /// TODO(cf2): Refine these error messages so they're not stringly typed.
-    pub(crate) fn cancel(self) {
-        (self.result_tx)(vec![Err("canceled".to_string())])
-    }
-}
 
 /// A storage controller for a storage instance.
 #[derive(Derivative)]
 #[derivative(Debug)]
 pub struct Controller {
-    /// The build information for this process.
-    build_info: &'static BuildInfo,
     /// A function that returns the current time.
     now: NowFn,
 
     /// Whether or not this controller is in read-only mode.
     ///
-    /// When in read-only mode, neither this controller nor the instances
-    /// controlled by it are allowed to affect changes to external systems
-    /// (largely persist).
+    /// Restricts adapter-owned writes without changing replica execution authority.
     read_only: bool,
 
-    /// Collections maintained by the storage controller.
-    ///
-    /// This collection only grows, although individual collections may be rendered unusable.
-    /// This is to prevent the re-binding of identifiers to other descriptions.
+    /// Committed collection inventory and passive observations.
     pub(crate) collections: BTreeMap<GlobalId, CollectionState>,
 
-    /// Map from IDs of objects that have been dropped to replicas we are still
-    /// expecting DroppedId messages from. This is cleared out once all replicas
-    /// have responded.
-    ///
-    /// We use this only to catch problems in the protocol between controller
-    /// and replicas, for example we can differentiate between late messages for
-    /// objects that have already been dropped and unexpected (read erroneous)
-    /// messages from the replica.
-    dropped_objects: BTreeMap<GlobalId, BTreeSet<ReplicaId>>,
-
-    /// Write handle for table shards.
-    pub(crate) persist_table_worker: persist_handles::PersistTableWriteWorker,
     /// A shared TxnsCache running in a task and communicated with over a channel.
     txns_read: TxnsRead<Timestamp>,
     txns_metrics: Arc<TxnMetrics>,
     stashed_responses: Vec<(Option<ReplicaId>, StorageResponse)>,
-    /// Channel for sending table handle drops.
-    #[derivative(Debug = "ignore")]
-    pending_table_handle_drops_tx: mpsc::UnboundedSender<GlobalId>,
-    /// Channel for receiving table handle drops.
-    #[derivative(Debug = "ignore")]
-    pending_table_handle_drops_rx: mpsc::UnboundedReceiver<GlobalId>,
-    /// Closures that can be used to send responses from oneshot ingestions.
-    #[derivative(Debug = "ignore")]
-    pending_oneshot_ingestions: BTreeMap<uuid::Uuid, PendingOneshotIngestion>,
 
     /// Interface for managed collections
     pub(crate) collection_manager: collection_mgmt::CollectionManager,
 
     /// Tracks which collection is responsible for which [`IntrospectionType`].
     pub(crate) introspection_ids: BTreeMap<IntrospectionType, GlobalId>,
+    storage_frontier_observations: Option<frontier_observations::StorageFrontierObservations>,
+    collection_metadata_certifier:
+        Option<Arc<dyn mz_storage_client::controller::CollectionMetadataCertifier>>,
     /// Tokens for tasks that drive updating introspection collections. Dropping
     /// this will make sure that any tasks (or other resources) will stop when
     /// needed.
@@ -186,20 +119,18 @@ pub struct Controller {
 
     // The following two fields must always be locked in order.
     /// Consolidated metrics updates to periodically write. We do not eagerly initialize this,
-    /// and its contents are entirely driven by `StorageResponse::StatisticsUpdates`'s, as well
-    /// as webhook statistics.
-    source_statistics: Arc<Mutex<statistics::SourceStatistics>>,
+    /// and its contents are entirely driven by `StorageResponse::StatisticsUpdates`.
+    source_statistics:
+        Arc<Mutex<BTreeMap<(GlobalId, Option<ReplicaId>), ControllerSourceStatistics>>>,
     /// Consolidated metrics updates to periodically write. We do not eagerly initialize this,
     /// and its contents are entirely driven by `StorageResponse::StatisticsUpdates`'s.
     sink_statistics: Arc<Mutex<BTreeMap<(GlobalId, Option<ReplicaId>), ControllerSinkStatistics>>>,
     /// A way to update the statistics interval in the statistics tasks.
     statistics_interval_sender: Sender<Duration>,
 
-    /// Clients for all known storage instances.
+    /// Membership and workload class for known storage instances.
     instances: BTreeMap<StorageInstanceId, Instance>,
-    /// Set to `true` once `initialization_complete` has been called.
-    initialized: bool,
-    /// Storage configuration to apply to newly provisioned instances, and use during purification.
+    /// Configuration for local collection management and purification.
     config: StorageConfiguration,
     /// The persist location where all storage collections are being written to
     persist_location: PersistLocation,
@@ -207,12 +138,6 @@ pub struct Controller {
     persist: Arc<PersistClientCache>,
     /// Metrics of the Storage controller
     metrics: StorageControllerMetrics,
-    /// `(read, write)` frontiers that have been recorded in the `Frontiers` collection, kept to be
-    /// able to retract old rows.
-    recorded_frontiers: BTreeMap<GlobalId, (Antichain<Timestamp>, Antichain<Timestamp>)>,
-    /// Write frontiers that have been recorded in the `ReplicaFrontiers` collection, kept to be
-    /// able to retract old rows.
-    recorded_replica_frontiers: BTreeMap<(GlobalId, ReplicaId), Antichain<Timestamp>>,
 
     /// A function that computes the lag between the given time and wallclock time.
     #[derivative(Debug = "ignore")]
@@ -243,33 +168,6 @@ pub struct Controller {
 ///
 /// With better parallelism during startup this would likely be unnecessary, but empirically we see
 /// some nice speedups with this relatively simple function.
-/// What `create_collections_for_bootstrap` opens per collection: a write handle for collections
-/// the controller writes directly, or just a recent, linearized upper for txns-managed tables,
-/// whose writes go through the table-write worker (which opens its own handles per
-/// registration).
-enum WriteHandleOrUpper {
-    Handle(WriteHandle<SourceData, (), Timestamp, StorageDiff>),
-    Upper(Antichain<Timestamp>),
-}
-
-impl WriteHandleOrUpper {
-    fn upper(&self) -> Antichain<Timestamp> {
-        match self {
-            Self::Handle(handle) => handle.upper().clone(),
-            Self::Upper(upper) => upper.clone(),
-        }
-    }
-
-    /// Returns the write handle, panicking for the `Upper` variant. Only call for data sources
-    /// that are never tables.
-    fn expect_handle(self, context: &str) -> WriteHandle<SourceData, (), Timestamp, StorageDiff> {
-        match self {
-            Self::Handle(handle) => handle,
-            Self::Upper(_) => panic!("write handle required: {context}"),
-        }
-    }
-}
-
 fn warm_persist_state_in_background(
     client: PersistClient,
     shard_ids: impl Iterator<Item = ShardId> + Send + 'static,
@@ -303,13 +201,16 @@ fn warm_persist_state_in_background(
 
 #[async_trait(?Send)]
 impl StorageController for Controller {
+    fn set_collection_metadata_certifier(
+        &mut self,
+        certifier: Arc<dyn mz_storage_client::controller::CollectionMetadataCertifier>,
+    ) {
+        assert!(self.storage_frontier_observations.is_none());
+        self.collection_metadata_certifier = Some(certifier);
+    }
+
     fn initialization_complete(&mut self) {
         self.reconcile_dangling_statistics();
-        self.initialized = true;
-
-        for instance in self.instances.values_mut() {
-            instance.send(StorageCommand::InitializationComplete);
-        }
     }
 
     fn update_parameters(&mut self, config_params: StorageParameters) {
@@ -320,10 +221,6 @@ impl StorageController for Controller {
         // persist separately.
         self.persist.cfg().apply_from(&config_params.dyncfg_updates);
 
-        for instance in self.instances.values_mut() {
-            let params = Box::new(config_params.clone());
-            instance.send(StorageCommand::UpdateConfiguration(params));
-        }
         self.config.update(config_params);
         self.statistics_interval_sender
             .send_replace(self.config.parameters.statistics_interval);
@@ -332,16 +229,6 @@ impl StorageController for Controller {
                 .parameters
                 .user_storage_managed_collections_batch_duration,
         );
-    }
-
-    fn update_replica_dyncfg_overrides(
-        &mut self,
-        mut overrides: BTreeMap<StorageInstanceId, BTreeMap<ReplicaId, ConfigUpdates>>,
-    ) {
-        for (id, instance) in self.instances.iter_mut() {
-            let instance_overrides = overrides.remove(id).unwrap_or_default();
-            instance.update_replica_dyncfg_overrides(instance_overrides);
-        }
     }
 
     /// Get the current configuration
@@ -356,20 +243,14 @@ impl StorageController for Controller {
     fn collection_hydrated(&self, collection_id: GlobalId) -> Result<bool, StorageError> {
         let collection = self.collection(collection_id)?;
 
-        let instance_id = match &collection.data_source {
-            DataSource::Ingestion(ingestion_description) => ingestion_description.instance_id,
-            DataSource::IngestionExport { ingestion_id, .. } => {
-                let ingestion_state = self.collections.get(ingestion_id).expect("known to exist");
-
-                let instance_id = match &ingestion_state.data_source {
-                    DataSource::Ingestion(ingestion_desc) => ingestion_desc.instance_id,
-                    _ => unreachable!("SourceExport must only refer to primary source"),
-                };
-
-                instance_id
-            }
+        match &collection.data_source {
+            DataSource::Ingestion(_) | DataSource::IngestionExport { .. } => (),
             _ => return Ok(true),
         };
+        let instance_id = collection
+            .extra_state
+            .instance_id()
+            .expect("source cluster");
 
         let instance = self.instances.get(&instance_id).ok_or_else(|| {
             StorageError::IngestionInstanceMissing {
@@ -384,25 +265,11 @@ impl StorageController for Controller {
             return Ok(true);
         }
 
-        match &collection.extra_state {
-            CollectionStateExtra::Ingestion(ingestion_state) => {
-                // An ingestion is hydrated if it is hydrated on at least one replica.
-                Ok(ingestion_state.hydrated_on.len() >= 1)
-            }
-            CollectionStateExtra::Export(_) => {
-                // For now, sinks are always considered hydrated. We rely on
-                // them starting up "instantly" and don't wait for them when
-                // checking hydration status of a replica.  TODO(sinks): base
-                // this off of the sink shard's frontier?
-                Ok(true)
-            }
-            CollectionStateExtra::None => {
-                // For now, objects that are not ingestions are always
-                // considered hydrated. This is tables and webhooks, as of
-                // today.
-                Ok(true)
-            }
-        }
+        let scheduled = self.source_replicas(collection_id);
+        Ok(collection
+            .extra_state
+            .hydrated_on()
+            .is_some_and(|hydrated| !hydrated.is_disjoint(&scheduled)))
     }
 
     #[mz_ore::instrument(level = "debug")]
@@ -423,62 +290,37 @@ impl StorageController for Controller {
         let target_replicas: Option<BTreeSet<ReplicaId>> =
             target_replica_ids.map(|ids| ids.into_iter().collect());
 
-        let instance = self.instances.get(target_cluster_id);
-
         let mut all_hydrated = true;
-        for (collection_id, collection_state) in self.collections.iter() {
-            if collection_id.is_transient() || exclude_collections.contains(collection_id) {
+        for (collection_id, collection_state) in &self.collections {
+            if collection_id.is_transient()
+                || exclude_collections.contains(collection_id)
+                || collection_state.extra_state.instance_id().as_ref() != Some(target_cluster_id)
+                || !matches!(
+                    collection_state.data_source,
+                    DataSource::Ingestion(_) | DataSource::IngestionExport { .. }
+                )
+            {
                 continue;
             }
-            let hydrated = match &collection_state.extra_state {
-                CollectionStateExtra::Ingestion(state) => {
-                    if &state.instance_id != target_cluster_id {
-                        continue;
-                    }
-                    match &target_replicas {
-                        Some(target_replicas) => {
-                            // Not scheduled on any target replica means it can
-                            // never hydrate there, so it does not count (see
-                            // the trait docs). If the instance is unknown (the
-                            // cluster is being dropped concurrently) the
-                            // scheduled set is empty and every ingestion is
-                            // skipped. Readiness callers gate on replica health
-                            // separately, which covers that window.
-                            let scheduled_on = instance
-                                .map(|i| i.get_active_replicas_for_object(collection_id))
-                                .unwrap_or_default();
-                            if scheduled_on.is_disjoint(target_replicas) {
-                                true
-                            } else {
-                                !state.hydrated_on.is_disjoint(target_replicas)
-                            }
-                        }
-                        None => {
-                            // Not target replicas, so check that it's hydrated
-                            // on at least one replica.
-                            state.hydrated_on.len() >= 1
-                        }
-                    }
-                }
-                CollectionStateExtra::Export(_) => {
-                    // For now, sinks are always considered hydrated. We rely on
-                    // them starting up "instantly" and don't wait for them when
-                    // checking hydration status of a replica.  TODO(sinks):
-                    // base this off of the sink shard's frontier?
-                    true
-                }
-                CollectionStateExtra::None => {
-                    // For now, objects that are not ingestions are always
-                    // considered hydrated. This is tables and webhooks, as of
-                    // today.
-                    true
-                }
+            let scheduled = self.source_replicas(*collection_id);
+            let hydrated_on = collection_state
+                .extra_state
+                .hydrated_on()
+                .expect("source hydration state");
+            let hydrated = {
+                let targets: BTreeSet<_> = scheduled
+                    .into_iter()
+                    .filter(|id| {
+                        target_replicas
+                            .as_ref()
+                            .is_none_or(|targets| targets.contains(id))
+                    })
+                    .collect();
+                targets.is_empty() || !hydrated_on.is_disjoint(&targets)
             };
             if !hydrated {
                 tracing::info!(%collection_id, "collection is not hydrated on any replica");
                 all_hydrated = false;
-                // We continue with our loop instead of breaking out early, so
-                // that we log all non-hydrated replicas.
             }
         }
         Ok(all_hydrated)
@@ -494,39 +336,21 @@ impl StorageController for Controller {
 
     fn collections_frontiers(
         &self,
-        mut ids: Vec<GlobalId>,
+        ids: Vec<GlobalId>,
     ) -> Result<Vec<(GlobalId, Antichain<Timestamp>, Antichain<Timestamp>)>, CollectionMissing>
     {
-        let mut result = vec![];
-        // In theory, we could pull all our frontiers from storage collections...
-        // but in practice those frontiers may not be identical. For historical reasons, we use the
-        // locally-tracked frontier for sinks but the storage-collections-maintained frontier for
-        // sources.
-        ids.retain(|&id| match self.export(id) {
-            Ok(export) => {
-                result.push((
-                    id,
-                    export.input_hold().since().clone(),
-                    export.write_frontier.clone(),
-                ));
-                false
-            }
-            Err(_) => true,
-        });
-        result.extend(
-            self.storage_collections
-                .collections_frontiers(ids)?
-                .into_iter()
-                .map(|frontiers| {
-                    (
-                        frontiers.id,
-                        frontiers.implied_capability,
-                        frontiers.write_frontier,
-                    )
-                }),
-        );
-
-        Ok(result)
+        Ok(self
+            .storage_collections
+            .collections_frontiers(ids)?
+            .into_iter()
+            .map(|frontiers| {
+                (
+                    frontiers.id,
+                    frontiers.implied_capability,
+                    frontiers.write_frontier,
+                )
+            })
+            .collect())
     }
 
     fn active_collection_metadatas(&self) -> Vec<(GlobalId, CollectionMetadata)> {
@@ -544,20 +368,22 @@ impl StorageController for Controller {
             .map(|c| (c.id, c))
             .collect();
 
-        let active_exports = self.instances[&instance_id]
-            .active_ingestion_exports()
-            .filter(move |id| {
-                let frontiers = active_storage_collections.get(id);
-                match frontiers {
-                    Some(frontiers) => !frontiers.write_frontier.is_empty(),
-                    None => {
-                        // Not "active", so we don't care here.
-                        false
-                    }
-                }
-            });
-
-        Box::new(active_exports)
+        let exports: Box<dyn Iterator<Item = &GlobalId> + '_> = {
+            Box::new(self.collections.iter().filter_map(move |(id, collection)| {
+                (collection.extra_state.instance_id() == Some(instance_id)
+                    && matches!(
+                        collection.data_source,
+                        DataSource::Ingestion(_) | DataSource::IngestionExport { .. }
+                    )
+                    && !self.source_replicas(*id).is_empty())
+                .then_some(id)
+            }))
+        };
+        Box::new(exports.filter(move |id| {
+            active_storage_collections
+                .get(id)
+                .is_some_and(|frontiers| !frontiers.write_frontier.is_empty())
+        }))
     }
 
     fn check_exists(&self, id: GlobalId) -> Result<(), StorageError> {
@@ -565,22 +391,7 @@ impl StorageController for Controller {
     }
 
     fn create_instance(&mut self, id: StorageInstanceId, workload_class: Option<String>) {
-        let metrics = self.metrics.for_instance(id);
-        let mut instance = Instance::new(
-            workload_class,
-            metrics,
-            self.now.clone(),
-            self.instance_response_tx.clone(),
-        );
-        if self.initialized {
-            instance.send(StorageCommand::InitializationComplete);
-        }
-        if !self.read_only {
-            instance.send(StorageCommand::AllowWrites);
-        }
-
-        let params = Box::new(self.config.parameters.clone());
-        instance.send(StorageCommand::UpdateConfiguration(params));
+        let instance = Instance::new(workload_class);
 
         let old_instance = self.instances.insert(id, instance);
         assert_none!(old_instance, "storage instance {id} already exists");
@@ -604,26 +415,47 @@ impl StorageController for Controller {
         instance.workload_class = workload_class;
     }
 
-    fn connect_replica(
+    fn register_replica(&mut self, instance_id: StorageInstanceId, replica_id: ReplicaId) {
+        self.instances
+            .get_mut(&instance_id)
+            .expect("instance exists")
+            .register_replica(replica_id);
+    }
+
+    fn replica_observations(&self) -> mz_storage_client::controller::ReplicaObservationSender {
+        mz_storage_client::controller::ReplicaObservationSender::new(
+            self.instance_response_tx.clone(),
+        )
+    }
+
+    fn drop_replica(
         &mut self,
         instance_id: StorageInstanceId,
         replica_id: ReplicaId,
-        location: ClusterReplicaLocation,
+        publish_status_history: bool,
     ) {
-        let instance = self
-            .instances
-            .get_mut(&instance_id)
-            .unwrap_or_else(|| panic!("instance {instance_id} does not exist"));
-
-        let config = ReplicaConfig {
-            build_info: self.build_info,
-            location,
-            grpc_client: self.config.parameters.grpc_client.clone(),
+        let (ingestions, exports) = {
+            let mut ingestions = Vec::new();
+            let mut exports = Vec::new();
+            for (id, collection) in &self.collections {
+                if collection.extra_state.instance_id() != Some(instance_id) {
+                    continue;
+                }
+                match collection.data_source {
+                    DataSource::Ingestion(_) => ingestions.push(*id),
+                    DataSource::Sink { .. } => exports.push(*id),
+                    _ => (),
+                }
+            }
+            (ingestions, exports)
         };
-        instance.add_replica(replica_id, config);
-    }
-
-    fn drop_replica(&mut self, instance_id: StorageInstanceId, replica_id: ReplicaId) {
+        for collection in self.collections.values_mut() {
+            if collection.extra_state.instance_id() == Some(instance_id) {
+                if let Some(hydrated) = collection.extra_state.hydrated_on_mut() {
+                    hydrated.remove(&replica_id);
+                }
+            }
+        }
         let instance = self
             .instances
             .get_mut(&instance_id)
@@ -647,14 +479,7 @@ impl StorageController for Controller {
             replica_id: Some(replica_id),
         };
 
-        for ingestion_id in instance.active_ingestions() {
-            if let Some(active_replicas) = self.dropped_objects.get_mut(ingestion_id) {
-                active_replicas.remove(&replica_id);
-                if active_replicas.is_empty() {
-                    self.dropped_objects.remove(ingestion_id);
-                }
-            }
-
+        for ingestion_id in &ingestions {
             let ingestion = self
                 .collections
                 .get_mut(ingestion_id)
@@ -683,20 +508,23 @@ impl StorageController for Controller {
             }
         }
 
-        for id in instance.active_exports() {
-            if let Some(active_replicas) = self.dropped_objects.get_mut(id) {
-                active_replicas.remove(&replica_id);
-                if active_replicas.is_empty() {
-                    self.dropped_objects.remove(id);
-                }
-            }
-
+        for id in &exports {
             sink_status_updates.push(make_update(*id, "sink"));
         }
 
         instance.drop_replica(replica_id);
+        if publish_status_history {
+            let ids = self
+                .collections
+                .iter()
+                .filter_map(|(id, c)| {
+                    (c.extra_state.instance_id() == Some(instance_id)).then_some(*id)
+                })
+                .collect::<Vec<_>>();
+            self.queue_native_paused_statuses(ids);
+        }
 
-        if !self.read_only {
+        if publish_status_history && !self.read_only {
             if !source_status_updates.is_empty() {
                 self.append_status_introspection_updates(
                     IntrospectionType::SourceStatusHistory,
@@ -785,18 +613,8 @@ impl StorageController for Controller {
     /// varies widely based on the type of collection you're creating.
     ///
     /// The general process creating a collection undergoes is:
-    /// 1. Enrich the description we get from the user with the metadata only
-    ///    the storage controller's metadata. This is mostly a matter of
-    ///    separating concerns.
-    /// 2. Generate write and read persist handles for the collection.
-    /// 3. Store the collection's metadata in the appropriate field.
-    /// 4. "Execute" the collection. What that means is contingent on the type of
-    ///    collection. so consult the code for more details.
-    ///
-    // TODO(aljoscha): It would be swell if we could refactor this Leviathan of
-    // a method/move individual parts to their own methods. @guswynn observes
-    // that a number of these operations could be moved into fns on
-    // `DataSource`.
+    /// Registers shared collection metadata, local observation state and writers
+    /// for adapter-owned introspection. Replicas own maintained execution.
     #[instrument(name = "storage::create_collections")]
     async fn create_collections_for_bootstrap(
         &mut self,
@@ -804,6 +622,7 @@ impl StorageController for Controller {
         register_ts: Option<Timestamp>,
         mut collections: Vec<(GlobalId, CollectionDescription)>,
         migrated_storage_collections: &BTreeSet<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError> {
         self.migrated_storage_collections
             .extend(migrated_storage_collections.iter().cloned());
@@ -878,33 +697,22 @@ impl StorageController for Controller {
                     // but for now, it's helpful to have this mapping written down somewhere
                     debug!("mapping GlobalId={} to shard ({})", id, metadata.data_shard);
 
-                    // Tables are written through the txns table-write worker, which opens its
-                    // own write handles per registration, so opening one here would be pure
-                    // overhead (an extra persist open per table on the startup path). The
-                    // controller only needs a recent upper for them.
-                    let write = if matches!(description.data_source, DataSource::Table) {
-                        let diagnostics = Diagnostics {
-                            shard_name: id.to_string(),
-                            handle_purpose: format!("controller data for {}", id),
-                        };
-                        let upper = persist_client
-                            .recent_upper::<SourceData, (), Timestamp, StorageDiff>(
-                                metadata.data_shard,
-                                diagnostics,
-                            )
-                            .await
-                            .expect("invalid persist usage");
-                        WriteHandleOrUpper::Upper(upper)
-                    } else {
-                        let write = this
-                            .open_data_handles(
+                    // Execution writers belong to replicas and the table worker.
+                    // StorageCollections already established the shared shard metadata.
+                    let write = if matches!(description.data_source,
+                        DataSource::Introspection(typ) if !typ.is_statement_history())
+                    {
+                        Some(
+                            this.open_data_handles(
                                 &id,
                                 metadata.data_shard,
                                 metadata.relation_desc.clone(),
                                 persist_client,
                             )
-                            .await;
-                        WriteHandleOrUpper::Handle(write)
+                            .await,
+                        )
+                    } else {
+                        None
                     };
 
                     Ok::<_, StorageError>((id, description, write, metadata))
@@ -927,13 +735,7 @@ impl StorageController for Controller {
             .try_collect()
             .await?;
 
-        // The set of collections that we should render at the end of this
-        // function.
-        let mut to_execute = BTreeSet::new();
-        // New collections that are being created; this is distinct from the set
-        // of collections we plan to execute because
-        // `DataSource::IngestionExport` is added as a new collection, but is
-        // not executed directly.
+        // New inventory entries whose mappings and synthetic history are published below.
         let mut new_collections = BTreeSet::new();
 
         // Reorder in dependency order.
@@ -952,109 +754,15 @@ impl StorageController for Controller {
             .rev()
             .chain(collections_to_register.into_iter());
 
-        // Statistics need a level of indirection so we can mutably borrow
-        // `self` when registering collections and when we are inserting
-        // statistics.
-        let mut new_webhook_statistic_entries = BTreeSet::new();
-
         for (id, description, write, metadata) in to_register {
-            let is_in_txns = |id, metadata: &CollectionMetadata| {
-                metadata.txns_shard.is_some()
-                    && !(self.read_only && migrated_storage_collections.contains(&id))
-            };
-
-            to_execute.insert(id);
             new_collections.insert(id);
-
-            let write_frontier = write.upper();
-
-            // Determine if this collection has another dependency.
-            let storage_dependencies = self.determine_collection_dependencies(id, &description)?;
-
-            let dependency_read_holds = self
-                .storage_collections
-                .acquire_read_holds(storage_dependencies)
-                .expect("can acquire read holds");
-
-            let mut dependency_since = Antichain::from_elem(Timestamp::MIN);
-            for read_hold in dependency_read_holds.iter() {
-                dependency_since.join_assign(read_hold.since());
-            }
-
             let data_source = description.data_source;
-
-            // Assert some invariants.
-            //
-            // TODO(alter_table): Include Tables (is_in_txns) in this check. After
-            // supporting ALTER TABLE, it's now possible for a table to have a dependency
-            // and thus run this check. But tables are managed by txn-wal and thus the
-            // upper of the shard's `write_handle` generally isn't the logical upper of
-            // the shard. Instead we need to thread through the upper of the `txn` shard
-            // here so we can check this invariant.
-            if !dependency_read_holds.is_empty()
-                && !is_in_txns(id, &metadata)
-                && !matches!(&data_source, DataSource::Sink { .. })
-            {
-                // As the halt message says, this can happen when trying to come
-                // up in read-only mode and the current read-write
-                // environmentd/controller deletes a collection. We exit
-                // gracefully, which means we'll get restarted and get to try
-                // again.
-                //
-                // We only do this when our own upper is not empty. An empty
-                // upper means the collection is sealed and no-one can write to
-                // it anymore, so an empty dependency since cannot hurt us. And
-                // a sealed collection is durable state rather than a race, so
-                // halting on it would wedge bootstrap forever instead of
-                // resolving on the next attempt.
-                if dependency_since.is_empty() && !write_frontier.is_empty() {
-                    halt!(
-                        "dependency since frontier is empty while dependent upper \
-                        is not empty (dependent id={id}, write_frontier={:?}, dependency_read_holds={:?}), \
-                        this indicates concurrent deletion of a collection",
-                        write_frontier,
-                        dependency_read_holds,
-                    );
-                }
-
-                // If the dependency is between a remap shard and a source (and
-                // not a "primary" dependency), the dependency since cannot be
-                // beyond the dependent (our) upper unless the collection is
-                // new. If the since is allowed to "catch up" to the upper, that
-                // is `upper <= since`, a restarting ingestion cannot
-                // differentiate between updates that have already been written
-                // out to the backing persist shard and updates that have yet to
-                // be written. We would write duplicate updates.
-                //
-                // If this check fails, it means that the read hold installed on
-                // the dependency was probably not upheld –– if it were, the
-                // dependency's since could not have advanced as far the
-                // dependent's upper.
-                //
-                // We don't care about the dependency since when the write
-                // frontier is empty. In that case, no-one can write down any
-                // more updates.
-                if description.primary.is_none() {
-                    mz_ore::soft_assert_or_log!(
-                        write_frontier.elements() == &[Timestamp::MIN]
-                            || write_frontier.is_empty()
-                            || PartialOrder::less_than(&dependency_since, &write_frontier),
-                        "dependency since has advanced past dependent ({id}) upper \n
-                            dependent ({id}): upper {:?} \n
-                            dependency since {:?} \n
-                            dependency read holds: {:?}",
-                        write_frontier,
-                        dependency_since,
-                        dependency_read_holds,
-                    );
-                }
-            }
 
             // Perform data source-specific setup.
             let mut extra_state = CollectionStateExtra::None;
             let mut maybe_instance_id = None;
             match &data_source {
-                DataSource::Introspection(typ) => {
+                DataSource::Introspection(typ) if !typ.is_statement_history() => {
                     debug!(
                         ?data_source, meta = ?metadata,
                         "registering {id} with persist monotonic worker",
@@ -1067,30 +775,11 @@ impl StorageController for Controller {
                     self.register_introspection_collection(
                         id,
                         *typ,
-                        write.expect_handle("introspection collections are not tables"),
+                        write.expect("introspection writer"),
                         persist_client.clone(),
                     )?;
                 }
-                DataSource::Webhook => {
-                    debug!(
-                        ?data_source, meta = ?metadata,
-                        "registering {id} with persist monotonic worker",
-                    );
-                    // This collection of statistics is periodically aggregated into
-                    // `source_statistics`.
-                    new_webhook_statistic_entries.insert(id);
-                    // Register the collection so our manager knows about it.
-                    //
-                    // NOTE: Maybe this shouldn't be in the collection manager,
-                    // and collection manager should only be responsible for
-                    // built-in introspection collections?
-                    self.collection_manager.register_append_only_collection(
-                        id,
-                        write.expect_handle("webhook collections are not tables"),
-                        false,
-                        None,
-                    );
-                }
+                DataSource::Webhook | DataSource::Introspection(_) => {}
                 DataSource::IngestionExport {
                     ingestion_id,
                     details,
@@ -1128,21 +817,10 @@ impl StorageController for Controller {
                         ),
                     };
 
-                    // Executing the source export doesn't do anything, ensure we execute the source instead.
-                    to_execute.remove(&id);
-                    to_execute.insert(*ingestion_id);
-
-                    let ingestion_state = IngestionState {
-                        read_capabilities: MutableAntichain::from(dependency_since.clone()),
-                        dependency_read_holds,
-                        derived_since: dependency_since,
-                        write_frontier: Antichain::from_elem(Timestamp::MIN),
-                        hold_policy: ReadPolicy::step_back(),
+                    extra_state = CollectionStateExtra::Native {
                         instance_id,
                         hydrated_on: BTreeSet::new(),
                     };
-
-                    extra_state = CollectionStateExtra::Ingestion(ingestion_state);
                     maybe_instance_id = Some(instance_id);
                 }
                 DataSource::Table => {
@@ -1164,42 +842,18 @@ impl StorageController for Controller {
                         "not registering {id} with a controller persist worker",
                     );
 
-                    let mut dependency_since = Antichain::from_elem(Timestamp::MIN);
-                    for read_hold in dependency_read_holds.iter() {
-                        dependency_since.join_assign(read_hold.since());
-                    }
-
-                    let ingestion_state = IngestionState {
-                        read_capabilities: MutableAntichain::from(dependency_since.clone()),
-                        dependency_read_holds,
-                        derived_since: dependency_since,
-                        write_frontier: Antichain::from_elem(Timestamp::MIN),
-                        hold_policy: ReadPolicy::step_back(),
+                    extra_state = CollectionStateExtra::Native {
                         instance_id: ingestion_desc.instance_id,
                         hydrated_on: BTreeSet::new(),
                     };
-
-                    extra_state = CollectionStateExtra::Ingestion(ingestion_state);
                     maybe_instance_id = Some(ingestion_desc.instance_id);
                 }
                 DataSource::Sink { desc } => {
-                    let mut dependency_since = Antichain::from_elem(Timestamp::MIN);
-                    for read_hold in dependency_read_holds.iter() {
-                        dependency_since.join_assign(read_hold.since());
-                    }
-
-                    let [self_hold, read_hold] =
-                        dependency_read_holds.try_into().expect("two holds");
-
-                    let state = ExportState::new(
-                        desc.instance_id,
-                        read_hold,
-                        self_hold,
-                        write_frontier.clone(),
-                        ReadPolicy::step_back(),
-                    );
-                    maybe_instance_id = Some(state.cluster_id);
-                    extra_state = CollectionStateExtra::Export(state);
+                    maybe_instance_id = Some(desc.instance_id);
+                    extra_state = CollectionStateExtra::Native {
+                        instance_id: desc.instance_id,
+                        hydrated_on: BTreeSet::new(),
+                    };
                 }
             }
 
@@ -1207,75 +861,14 @@ impl StorageController for Controller {
             let collection_state =
                 CollectionState::new(data_source, metadata, extra_state, wallclock_lag_metrics);
 
+            if let Some(sampler) = &self.storage_frontier_observations {
+                sampler.upsert(id, collection_state.collection_metadata.data_shard);
+            }
             self.collections.insert(id, collection_state);
         }
 
-        {
-            let mut source_statistics = self.source_statistics.lock().expect("poisoned");
-
-            // Webhooks don't run on clusters/replicas, so we initialize their
-            // statistics collection here.
-            for id in new_webhook_statistic_entries {
-                source_statistics.webhook_statistics.entry(id).or_default();
-            }
-
-            // Sources and sinks only have statistics in the collection when
-            // there is a replica that is reporting them. No need to initialize
-            // here.
-        }
-
-        self.append_shard_mappings(new_collections.into_iter(), Diff::ONE);
-
-        // TODO(guswynn): perform the io in this final section concurrently.
-        for id in to_execute {
-            match &self.collection(id)?.data_source {
-                DataSource::Ingestion(ingestion) => {
-                    if !self.read_only
-                        || (ENABLE_0DT_DEPLOYMENT_SOURCES.get(self.config.config_set())
-                            && ingestion.desc.connection.supports_read_only())
-                    {
-                        self.run_ingestion(id)?;
-                    }
-                }
-                DataSource::IngestionExport { .. } => unreachable!(
-                    "ingestion exports do not execute directly, but instead schedule their source to be re-executed"
-                ),
-                DataSource::Introspection(_)
-                | DataSource::Webhook
-                | DataSource::Table
-                | DataSource::Progress
-                | DataSource::Other => {}
-                DataSource::Sink { .. } => {
-                    if !self.read_only {
-                        self.run_export(id)?;
-                    }
-                }
-            };
-        }
-
-        Ok(())
-    }
-
-    fn check_alter_ingestion_source_desc(
-        &mut self,
-        ingestion_id: GlobalId,
-        source_desc: &SourceDesc,
-    ) -> Result<(), StorageError> {
-        let source_collection = self.collection(ingestion_id)?;
-        let data_source = &source_collection.data_source;
-        match &data_source {
-            DataSource::Ingestion(cur_ingestion) => {
-                cur_ingestion
-                    .desc
-                    .alter_compatible(ingestion_id, source_desc)?;
-            }
-            o => {
-                tracing::info!(
-                    "{ingestion_id} inalterable because its data source is {:?} and not an ingestion",
-                    o
-                );
-                Err(AlterError { id: ingestion_id })?
-            }
+        if publish_status_history {
+            self.queue_native_paused_statuses(new_collections.iter().copied());
         }
 
         Ok(())
@@ -1285,8 +878,6 @@ impl StorageController for Controller {
         &mut self,
         ingestion_ids: BTreeMap<GlobalId, SourceDesc>,
     ) -> Result<(), StorageError> {
-        let mut ingestions_to_run = BTreeSet::new();
-
         for (id, new_desc) in ingestion_ids {
             let collection = self
                 .collections
@@ -1302,7 +893,6 @@ impl StorageController for Controller {
                             "alter_ingestion_source_desc, updating"
                         );
                         ingestion.desc = new_desc;
-                        ingestions_to_run.insert(id);
                     }
                 }
                 o => {
@@ -1312,9 +902,6 @@ impl StorageController for Controller {
             }
         }
 
-        for id in ingestions_to_run {
-            self.run_ingestion(id)?;
-        }
         Ok(())
     }
 
@@ -1322,8 +909,6 @@ impl StorageController for Controller {
         &mut self,
         source_connections: BTreeMap<GlobalId, GenericSourceConnection<InlinedConnection>>,
     ) -> Result<(), StorageError> {
-        let mut ingestions_to_run = BTreeSet::new();
-
         for (id, conn) in source_connections {
             let collection = self
                 .collections
@@ -1332,12 +917,10 @@ impl StorageController for Controller {
 
             match &mut collection.data_source {
                 DataSource::Ingestion(ingestion) => {
-                    // If the connection hasn't changed, there's no sense in
-                    // re-rendering the dataflow.
+                    // Keep the local committed description current.
                     if ingestion.desc.connection != conn {
                         tracing::info!(from = ?ingestion.desc.connection, to = ?conn, "alter_ingestion_connections, updating");
                         ingestion.desc.connection = conn;
-                        ingestions_to_run.insert(id);
                     } else {
                         tracing::warn!(
                             "update_source_connection called on {id} but the \
@@ -1352,9 +935,6 @@ impl StorageController for Controller {
             }
         }
 
-        for id in ingestions_to_run {
-            self.run_ingestion(id)?;
-        }
         Ok(())
     }
 
@@ -1362,8 +942,6 @@ impl StorageController for Controller {
         &mut self,
         source_exports: BTreeMap<GlobalId, SourceExportDataConfig>,
     ) -> Result<(), StorageError> {
-        let mut ingestions_to_run = BTreeSet::new();
-
         for (source_export_id, new_data_config) in source_exports {
             // We need to adjust the data config on the CollectionState for
             // the source export collection directly
@@ -1399,13 +977,10 @@ impl StorageController for Controller {
                         .get_mut(&source_export_id)
                         .ok_or_else(|| StorageError::IdentifierMissing(source_export_id))?;
 
-                    // If the data config hasn't changed, there's no sense in
-                    // re-rendering the dataflow.
+                    // Keep the ingestion's export metadata current too.
                     if source_export.data_config != new_data_config {
                         tracing::info!(?source_export_id, from = ?source_export.data_config, to = ?new_data_config, "alter_ingestion_export_data_configs, updating");
                         source_export.data_config = new_data_config;
-
-                        ingestions_to_run.insert(ingestion_id);
                     } else {
                         tracing::warn!(
                             "alter_ingestion_export_data_configs called on \
@@ -1421,14 +996,12 @@ impl StorageController for Controller {
             }
         }
 
-        for id in ingestions_to_run {
-            self.run_ingestion(id)?;
-        }
         Ok(())
     }
 
     async fn alter_table_desc(
         &mut self,
+        storage_metadata: &StorageMetadata,
         existing_collection: GlobalId,
         new_collection: GlobalId,
         new_desc: RelationDesc,
@@ -1451,6 +1024,7 @@ impl StorageController for Controller {
             // Let StorageCollections know!
             storage_collections
                 .alter_table_desc(
+                    storage_metadata,
                     existing_collection,
                     new_collection,
                     new_desc.clone(),
@@ -1479,158 +1053,13 @@ impl StorageController for Controller {
 
         // Great! We have successfully evolved the schema of our Table, now we need to update our
         // in-memory data structures.
+        if let Some(sampler) = &self.storage_frontier_observations {
+            sampler.upsert(
+                new_collection,
+                collection_state.collection_metadata.data_shard,
+            );
+        }
         self.collections.insert(new_collection, collection_state);
-
-        self.append_shard_mappings([new_collection].into_iter(), Diff::ONE);
-
-        Ok(())
-    }
-
-    async fn register_table_collections(
-        &mut self,
-        register_ts: Timestamp,
-        ids: Vec<GlobalId>,
-    ) -> Result<(), StorageError> {
-        let mut tables = self.table_registrations(ids)?;
-
-        // A read-only deployment only writes its migrated builtin tables.
-        if self.read_only {
-            tables.retain(|table| self.migrated_storage_collections.contains(&table.id));
-        }
-        if tables.is_empty() {
-            return Ok(());
-        }
-
-        match self
-            .persist_table_worker
-            .register(register_ts, tables)
-            .await
-        {
-            Ok(res) => res,
-            Err(_recv) => Err(StorageError::ShuttingDown("persist_table_worker")),
-        }
-    }
-
-    fn table_registrations(
-        &self,
-        ids: Vec<GlobalId>,
-    ) -> Result<Vec<TableRegistration>, StorageError> {
-        // The storage data source decides which table catalog items use txn-wal.
-        let mut tables = Vec::with_capacity(ids.len());
-        for id in ids {
-            let collection = self.collection(id)?;
-            if matches!(collection.data_source, DataSource::Table) {
-                let metadata = &collection.collection_metadata;
-                tables.push(TableRegistration {
-                    id,
-                    data_shard: metadata.data_shard,
-                    relation_desc: metadata.relation_desc.clone(),
-                });
-            }
-        }
-        Ok(tables)
-    }
-
-    fn txns_table_ids(&self, ids: Vec<GlobalId>) -> Result<Vec<GlobalId>, StorageError> {
-        let mut tables = Vec::with_capacity(ids.len());
-        for id in ids {
-            let collection = self.collection(id)?;
-            if matches!(collection.data_source, DataSource::Table) {
-                tables.push(id);
-            }
-        }
-        Ok(tables)
-    }
-
-    fn export(&self, id: GlobalId) -> Result<&ExportState, StorageError> {
-        self.collections
-            .get(&id)
-            .and_then(|c| match &c.extra_state {
-                CollectionStateExtra::Export(state) => Some(state),
-                _ => None,
-            })
-            .ok_or(StorageError::IdentifierMissing(id))
-    }
-
-    fn export_mut(&mut self, id: GlobalId) -> Result<&mut ExportState, StorageError> {
-        self.collections
-            .get_mut(&id)
-            .and_then(|c| match &mut c.extra_state {
-                CollectionStateExtra::Export(state) => Some(state),
-                _ => None,
-            })
-            .ok_or(StorageError::IdentifierMissing(id))
-    }
-
-    /// Create a oneshot ingestion.
-    async fn create_oneshot_ingestion(
-        &mut self,
-        ingestion_id: uuid::Uuid,
-        collection_id: GlobalId,
-        instance_id: StorageInstanceId,
-        request: OneshotIngestionRequest,
-        result_tx: OneshotResultCallback<ProtoBatch>,
-    ) -> Result<(), StorageError> {
-        let collection_meta = self
-            .collections
-            .get(&collection_id)
-            .ok_or_else(|| StorageError::IdentifierMissing(collection_id))?
-            .collection_metadata
-            .clone();
-        let instance = self.instances.get_mut(&instance_id).ok_or_else(|| {
-            // TODO(cf2): Refine this error.
-            StorageError::Generic(anyhow::anyhow!("missing cluster {instance_id}"))
-        })?;
-        let oneshot_cmd = RunOneshotIngestion {
-            ingestion_id,
-            collection_id,
-            collection_meta,
-            request,
-        };
-
-        if !self.read_only {
-            instance.send(StorageCommand::RunOneshotIngestion(Box::new(oneshot_cmd)));
-            let pending = PendingOneshotIngestion {
-                result_tx,
-                cluster_id: instance_id,
-            };
-            let novel = self
-                .pending_oneshot_ingestions
-                .insert(ingestion_id, pending);
-            assert_none!(novel);
-            Ok(())
-        } else {
-            Err(StorageError::ReadOnly)
-        }
-    }
-
-    fn cancel_oneshot_ingestion(&mut self, ingestion_id: uuid::Uuid) -> Result<(), StorageError> {
-        if self.read_only {
-            return Err(StorageError::ReadOnly);
-        }
-
-        let pending = self
-            .pending_oneshot_ingestions
-            .remove(&ingestion_id)
-            .ok_or_else(|| {
-                // TODO(cf2): Refine this error.
-                StorageError::Generic(anyhow::anyhow!("missing oneshot ingestion {ingestion_id}"))
-            })?;
-
-        match self.instances.get_mut(&pending.cluster_id) {
-            Some(instance) => {
-                instance.send(StorageCommand::CancelOneshotIngestion(ingestion_id));
-            }
-            None => {
-                mz_ore::soft_panic_or_log!(
-                    "canceling oneshot ingestion on non-existent cluster, ingestion {:?}, instance {}",
-                    ingestion_id,
-                    pending.cluster_id,
-                );
-            }
-        }
-        // Respond to the user that the request has been canceled.
-        pending.cancel();
 
         Ok(())
     }
@@ -1639,76 +1068,23 @@ impl StorageController for Controller {
         &mut self,
         id: GlobalId,
         new_description: ExportDescription,
+        publish_status_history: bool,
     ) -> Result<(), StorageError> {
-        let from_id = new_description.sink.from;
-
-        // Acquire read holds at StorageCollections to ensure that the
-        // sinked collection is not dropped while we're sinking it.
-        let desired_read_holds = vec![from_id.clone(), id.clone()];
-        let [input_hold, self_hold] = self
-            .storage_collections
-            .acquire_read_holds(desired_read_holds)
-            .expect("missing dependency")
-            .try_into()
-            .expect("expected number of holds");
-        let from_storage_metadata = self.storage_collections.collection_metadata(from_id)?;
-        let to_storage_metadata = self.storage_collections.collection_metadata(id)?;
-
-        // Check whether the sink's write frontier is beyond the read hold we got
-        let cur_export = self.export_mut(id)?;
-        let input_readable = cur_export
-            .write_frontier
-            .iter()
-            .all(|t| input_hold.since().less_than(t));
-        if !input_readable {
-            return Err(StorageError::ReadBeforeSince(from_id));
+        let collection = self
+            .collections
+            .get_mut(&id)
+            .ok_or(StorageError::IdentifierMissing(id))?;
+        let DataSource::Sink { desc } = &mut collection.data_source else {
+            return Err(StorageError::IdentifierInvalid(id));
+        };
+        let CollectionStateExtra::Native { instance_id, .. } = &mut collection.extra_state else {
+            unreachable!("native sink has observation state");
+        };
+        *instance_id = new_description.instance_id;
+        *desc = new_description;
+        if publish_status_history {
+            self.queue_native_paused_statuses([id]);
         }
-
-        let new_export = ExportState {
-            read_capabilities: cur_export.read_capabilities.clone(),
-            cluster_id: new_description.instance_id,
-            derived_since: cur_export.derived_since.clone(),
-            read_holds: [input_hold, self_hold],
-            read_policy: cur_export.read_policy.clone(),
-            write_frontier: cur_export.write_frontier.clone(),
-        };
-        *cur_export = new_export;
-
-        // For `ALTER SINK`, the snapshot should only occur if the sink has not made any progress.
-        // This prevents unnecessary decoding in the sink.
-        // If the write frontier of the sink is strictly larger than its read hold, it must have at
-        // least written out its snapshot, and we can skip reading it; otherwise assume we may have
-        // to replay from the beginning.
-        // TODO(STG-26): unify this with run_export, if possible
-        let with_snapshot = new_description.sink.with_snapshot
-            && !PartialOrder::less_than(&new_description.sink.as_of, &cur_export.write_frontier);
-
-        let cmd = RunSinkCommand {
-            id,
-            description: StorageSinkDesc {
-                from: from_id,
-                from_desc: new_description.sink.from_desc,
-                connection: new_description.sink.connection,
-                envelope: new_description.sink.envelope,
-                as_of: new_description.sink.as_of,
-                version: new_description.sink.version,
-                from_storage_metadata,
-                with_snapshot,
-                to_storage_metadata,
-                commit_interval: new_description.sink.commit_interval,
-            },
-        };
-
-        // Fetch the client for this export's cluster.
-        let instance = self
-            .instances
-            .get_mut(&new_description.instance_id)
-            .ok_or_else(|| StorageError::ExportInstanceMissing {
-                storage_instance_id: new_description.instance_id,
-                export_id: id,
-            })?;
-
-        instance.send(StorageCommand::RunSink(Box::new(cmd)));
         Ok(())
     }
 
@@ -1717,110 +1093,22 @@ impl StorageController for Controller {
         &mut self,
         exports: BTreeMap<GlobalId, StorageSinkConnection>,
     ) -> Result<(), StorageError> {
-        let mut updates_by_instance =
-            BTreeMap::<StorageInstanceId, Vec<(RunSinkCommand, ExportDescription)>>::new();
-
+        let mut descriptions = Vec::new();
         for (id, connection) in exports {
-            // We stage changes in new_export_description and then apply all
-            // updates to exports at the end.
-            //
-            // We don't just go ahead and clone the `ExportState` itself and
-            // update that because `ExportState` is not clone, because it holds
-            // a `ReadHandle` and cloning that would cause additional work for
-            // whoever guarantees those read holds.
-            let (mut new_export_description, as_of): (ExportDescription, _) = {
-                let export = &self.collections[&id];
-                let DataSource::Sink { desc } = &export.data_source else {
-                    panic!("export exists")
-                };
-                let CollectionStateExtra::Export(state) = &export.extra_state else {
-                    panic!("export exists")
-                };
-                let export_description = desc.clone();
-                let as_of = state.input_hold().since().clone();
-
-                (export_description, as_of)
+            let DataSource::Sink { desc } = &self.collection(id)?.data_source else {
+                return Err(StorageError::IdentifierInvalid(id));
             };
-            let current_sink = new_export_description.sink.clone();
-
-            new_export_description.sink.connection = connection;
-
-            // Ensure compatibility
-            current_sink.alter_compatible(id, &new_export_description.sink)?;
-
-            let from_storage_metadata = self
-                .storage_collections
-                .collection_metadata(new_export_description.sink.from)?;
-            let to_storage_metadata = self.storage_collections.collection_metadata(id)?;
-
-            let cmd = RunSinkCommand {
-                id,
-                description: StorageSinkDesc {
-                    from: new_export_description.sink.from,
-                    from_desc: new_export_description.sink.from_desc.clone(),
-                    connection: new_export_description.sink.connection.clone(),
-                    envelope: new_export_description.sink.envelope,
-                    with_snapshot: new_export_description.sink.with_snapshot,
-                    version: new_export_description.sink.version,
-                    // Here we are about to send a RunSinkCommand with the current read capaibility
-                    // held by this sink. However, clusters are already running a version of the
-                    // sink and nothing guarantees that by the time this command arrives at the
-                    // clusters they won't have made additional progress such that this read
-                    // capability is invalidated.
-                    // The solution to this problem is for the controller to track specific
-                    // executions of dataflows such that it can track the shutdown of the current
-                    // instance and the initialization of the new instance separately and ensure
-                    // read holds are held for the correct amount of time.
-                    // TODO(petrosagg): change the controller to explicitly track dataflow executions
-                    as_of: as_of.to_owned(),
-                    from_storage_metadata,
-                    to_storage_metadata,
-                    commit_interval: new_export_description.sink.commit_interval,
-                },
-            };
-
-            let update = updates_by_instance
-                .entry(new_export_description.instance_id)
-                .or_default();
-            update.push((cmd, new_export_description));
+            let mut updated = desc.clone();
+            updated.sink.connection = connection;
+            desc.sink.alter_compatible(id, &updated.sink)?;
+            descriptions.push((id, updated));
         }
-
-        for (instance_id, updates) in updates_by_instance {
-            let mut export_updates = BTreeMap::new();
-            let mut cmds = Vec::with_capacity(updates.len());
-
-            for (cmd, export_state) in updates {
-                export_updates.insert(cmd.id, export_state);
-                cmds.push(cmd);
-            }
-
-            // Fetch the client for this exports's cluster.
-            let instance = self.instances.get_mut(&instance_id).ok_or_else(|| {
-                StorageError::ExportInstanceMissing {
-                    storage_instance_id: instance_id,
-                    export_id: *export_updates
-                        .keys()
-                        .next()
-                        .expect("set of exports not empty"),
-                }
-            })?;
-
-            for cmd in cmds {
-                instance.send(StorageCommand::RunSink(Box::new(cmd)));
-            }
-
-            // Update state only after all possible errors have occurred.
-            for (id, new_export_description) in export_updates {
-                let Some(state) = self.collections.get_mut(&id) else {
-                    panic!("export known to exist")
-                };
-                let DataSource::Sink { desc } = &mut state.data_source else {
-                    panic!("export known to exist")
-                };
-                *desc = new_export_description;
-            }
+        for (id, desc) in descriptions {
+            self.collections
+                .get_mut(&id)
+                .expect("validated")
+                .data_source = DataSource::Sink { desc };
         }
-
         Ok(())
     }
 
@@ -1828,25 +1116,19 @@ impl StorageController for Controller {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError> {
-        let (table_write_ids, data_source_ids): (Vec<_>, Vec<_>) = identifiers
-            .into_iter()
-            .partition(|id| match self.collections[id].data_source {
-                DataSource::Table => true,
-                DataSource::IngestionExport { .. } | DataSource::Webhook => false,
+        for id in &identifiers {
+            match self.collection(*id)?.data_source {
+                DataSource::Table | DataSource::IngestionExport { .. } | DataSource::Webhook => {}
                 _ => panic!("identifier is not a table: {}", id),
-            });
-
-        if table_write_ids.len() > 0 {
-            let tx = self.pending_table_handle_drops_tx.clone();
-            for identifier in table_write_ids {
-                let _ = tx.send(identifier);
             }
         }
 
-        if data_source_ids.len() > 0 {
-            self.validate_collection_ids(data_source_ids.iter().cloned())?;
-            self.drop_sources_unvalidated(storage_metadata, data_source_ids)?;
+        // Physical finalization separately requires shared txn-WAL retirement. Read
+        // accounting may already be retired, but execution cleanup is ours.
+        if !identifiers.is_empty() {
+            self.drop_sources_unvalidated(storage_metadata, identifiers, publish_status_history)?;
         }
 
         Ok(())
@@ -1856,19 +1138,20 @@ impl StorageController for Controller {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError> {
         self.validate_collection_ids(identifiers.iter().cloned())?;
-        self.drop_sources_unvalidated(storage_metadata, identifiers)
+        self.drop_sources_unvalidated(storage_metadata, identifiers, publish_status_history)
     }
 
     fn drop_sources_unvalidated(
         &mut self,
         storage_metadata: &StorageMetadata,
         ids: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError> {
         // Keep track of which ingestions we have to execute still, and which we
         // have to change because of dropped subsources.
-        let mut ingestions_to_execute = BTreeSet::new();
         let mut ingestions_to_drop = BTreeSet::new();
         let mut source_statistics_to_drop = Vec::new();
 
@@ -1883,11 +1166,6 @@ impl StorageController for Controller {
             if let Some(collection_state) = collection_state {
                 match collection_state.data_source {
                     DataSource::Webhook => {
-                        // TODO(parkmycar): The Collection Manager and PersistMonotonicWriter
-                        // could probably use some love and maybe get merged together?
-                        let fut = self.collection_manager.unregister_collection(*id);
-                        mz_ore::task::spawn(|| format!("storage-webhook-cleanup-{id}"), fut);
-
                         collections_to_drop.push(*id);
                         source_statistics_to_drop.push(*id);
                     }
@@ -1902,7 +1180,6 @@ impl StorageController for Controller {
                         // If we remove this export, we need to stop producing data to
                         // it, so plan to re-execute the ingestion with the amended
                         // description.
-                        ingestions_to_execute.insert(ingestion_id);
 
                         // Adjust the source to remove this export.
                         let ingestion_state = match self.collections.get_mut(&ingestion_id) {
@@ -1929,9 +1206,6 @@ impl StorageController for Controller {
                             ),
                         };
 
-                        // Ingestion exports also have ReadHolds that we need to
-                        // downgrade, and much of their drop machinery is the
-                        // same as for the "main" ingestion.
                         ingestions_to_drop.insert(*id);
                         source_statistics_to_drop.push(*id);
                     }
@@ -1950,44 +1224,13 @@ impl StorageController for Controller {
             }
         }
 
-        // Do not bother re-executing ingestions we know we plan to drop.
-        ingestions_to_execute.retain(|id| !ingestions_to_drop.contains(id));
-        for ingestion_id in ingestions_to_execute {
-            self.run_ingestion(ingestion_id)?;
-        }
-
-        // For ingestions, we fabricate a new hold that will propagate through
-        // the cluster and then back to us.
-
-        // We don't explicitly remove read capabilities! Downgrading the
-        // frontier of the source to `[]` (the empty Antichain), will propagate
-        // to the storage dependencies.
-        let ingestion_policies = ingestions_to_drop
-            .iter()
-            .map(|id| (*id, ReadPolicy::ValidFrom(Antichain::new())))
-            .collect();
-
-        tracing::debug!(
-            ?ingestion_policies,
-            "dropping sources by setting read hold policies"
-        );
-        self.set_hold_policies(ingestion_policies);
-
-        // Delete all collection->shard mappings
-        let shards_to_update: BTreeSet<_> = ingestions_to_drop
-            .iter()
-            .chain(collections_to_drop.iter())
-            .cloned()
-            .collect();
-        self.append_shard_mappings(shards_to_update.into_iter(), Diff::MINUS_ONE);
-
         let status_now = mz_ore::now::to_datetime((self.now)());
         let mut status_updates = vec![];
         for id in ingestions_to_drop.iter() {
             status_updates.push(StatusUpdate::new(*id, status_now, Status::Dropped));
         }
 
-        if !self.read_only {
+        if publish_status_history && !self.read_only {
             self.append_status_introspection_updates(
                 IntrospectionType::SourceStatusHistory,
                 status_updates,
@@ -1997,57 +1240,19 @@ impl StorageController for Controller {
         {
             let mut source_statistics = self.source_statistics.lock().expect("poisoned");
             for id in source_statistics_to_drop {
-                source_statistics
-                    .source_statistics
-                    .retain(|(stats_id, _), _| stats_id != &id);
-                source_statistics
-                    .webhook_statistics
-                    .retain(|stats_id, _| stats_id != &id);
+                source_statistics.retain(|(stats_id, _), _| stats_id != &id);
             }
         }
 
         // Remove collection state
         for id in ingestions_to_drop.iter().chain(collections_to_drop.iter()) {
             tracing::info!(%id, "dropping collection state");
-            let collection = self
-                .collections
+            if let Some(sampler) = &self.storage_frontier_observations {
+                sampler.remove(*id);
+            }
+            self.collections
                 .remove(id)
                 .expect("list populated after checking that self.collections contains it");
-
-            let instance = match &collection.extra_state {
-                CollectionStateExtra::Ingestion(ingestion) => Some(ingestion.instance_id),
-                CollectionStateExtra::Export(export) => Some(export.cluster_id()),
-                CollectionStateExtra::None => None,
-            }
-            .and_then(|i| self.instances.get(&i));
-
-            // Record which replicas were running a collection, so that we can
-            // match DroppedId messages against them and eventually remove state
-            // from self.dropped_objects
-            if let Some(instance) = instance {
-                let active_replicas = instance.get_active_replicas_for_object(id);
-                if !active_replicas.is_empty() {
-                    // The remap collection of an ingestion doesn't have extra
-                    // state and doesn't have an instance_id, but we still get
-                    // upper updates for them, so want to make sure to populate
-                    // dropped_ids.
-                    // TODO(aljoscha): All this is a bit icky. But here we are
-                    // for now...
-                    match &collection.data_source {
-                        DataSource::Ingestion(ingestion_desc) => {
-                            if *id != ingestion_desc.remap_collection_id {
-                                self.dropped_objects.insert(
-                                    ingestion_desc.remap_collection_id,
-                                    active_replicas.clone(),
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-
-                    self.dropped_objects.insert(*id, active_replicas);
-                }
-            }
         }
 
         // Also let StorageCollections know!
@@ -2062,9 +1267,10 @@ impl StorageController for Controller {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError> {
         self.validate_export_ids(identifiers.iter().cloned())?;
-        self.drop_sinks_unvalidated(storage_metadata, identifiers);
+        self.drop_sinks_unvalidated(storage_metadata, identifiers, publish_status_history);
         Ok(())
     }
 
@@ -2072,26 +1278,10 @@ impl StorageController for Controller {
         &mut self,
         storage_metadata: &StorageMetadata,
         mut sinks_to_drop: Vec<GlobalId>,
+        publish_status_history: bool,
     ) {
         // Ignore exports that have already been removed.
-        sinks_to_drop.retain(|id| self.export(*id).is_ok());
-
-        // TODO: ideally we'd advance the write frontier ourselves here, but this function's
-        // not yet marked async.
-
-        // We don't explicitly remove read capabilities! Downgrading the
-        // frontier of the source to `[]` (the empty Antichain), will propagate
-        // to the storage dependencies.
-        let drop_policy = sinks_to_drop
-            .iter()
-            .map(|id| (*id, ReadPolicy::ValidFrom(Antichain::new())))
-            .collect();
-
-        tracing::debug!(
-            ?drop_policy,
-            "dropping sources by setting read hold policies"
-        );
-        self.set_hold_policies(drop_policy);
+        sinks_to_drop.retain(|id| self.is_sink(*id));
 
         // Record the drop status for all sink drops.
         //
@@ -2111,7 +1301,7 @@ impl StorageController for Controller {
             }
         }
 
-        if !self.read_only {
+        if publish_status_history && !self.read_only {
             self.append_status_introspection_updates(
                 IntrospectionType::SinkStatusHistory,
                 status_updates,
@@ -2121,27 +1311,12 @@ impl StorageController for Controller {
         // Remove collection/export state
         for id in sinks_to_drop.iter() {
             tracing::info!(%id, "dropping export state");
-            let collection = self
-                .collections
+            if let Some(sampler) = &self.storage_frontier_observations {
+                sampler.remove(*id);
+            }
+            self.collections
                 .remove(id)
                 .expect("list populated after checking that self.collections contains it");
-
-            let instance = match &collection.extra_state {
-                CollectionStateExtra::Ingestion(ingestion) => Some(ingestion.instance_id),
-                CollectionStateExtra::Export(export) => Some(export.cluster_id()),
-                CollectionStateExtra::None => None,
-            }
-            .and_then(|i| self.instances.get(&i));
-
-            // Record how many replicas were running an export, so that we can
-            // match `DroppedId` messages against it and eventually remove state
-            // from `self.dropped_objects`.
-            if let Some(instance) = instance {
-                let active_replicas = instance.get_active_replicas_for_object(id);
-                if !active_replicas.is_empty() {
-                    self.dropped_objects.insert(*id, active_replicas);
-                }
-            }
         }
 
         // Also let StorageCollections know!
@@ -2149,64 +1324,8 @@ impl StorageController for Controller {
             .drop_collections_unvalidated(storage_metadata, sinks_to_drop);
     }
 
-    #[instrument(level = "debug")]
-    fn append_table(
-        &mut self,
-        write_ts: Timestamp,
-        advance_to: Timestamp,
-        commands: Vec<(GlobalId, Vec<TableData>)>,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), StorageError>>, StorageError> {
-        if self.read_only {
-            // While in read only mode, ONLY collections that have been migrated
-            // and need to be re-hydrated in read only mode can be written to.
-            if !commands
-                .iter()
-                .all(|(id, _)| id.is_system() && self.migrated_storage_collections.contains(id))
-            {
-                return Err(StorageError::ReadOnly);
-            }
-        }
-
-        // TODO(petrosagg): validate appends against the expected RelationDesc of the collection
-        for (id, updates) in commands.iter() {
-            if !updates.is_empty() {
-                if !write_ts.less_than(&advance_to) {
-                    return Err(StorageError::UpdateBeyondUpper(*id));
-                }
-            }
-        }
-
-        Ok(self
-            .persist_table_worker
-            .append(write_ts, advance_to, commands))
-    }
-
-    fn table_write_handle(&self) -> Arc<dyn mz_storage_client::controller::TableWriteHandle> {
-        Arc::new(persist_handles::TableWriteWorkerHandle(
-            self.persist_table_worker.clone(),
-        ))
-    }
-
-    fn monotonic_appender(&self, id: GlobalId) -> Result<MonotonicAppender, StorageError> {
-        self.collection_manager.monotonic_appender(id)
-    }
-
-    fn webhook_statistics(&self, id: GlobalId) -> Result<Arc<WebhookStatistics>, StorageError> {
-        // Call to this method are usually cached so the lock is not in the critical path.
-        let source_statistics = self.source_statistics.lock().expect("poisoned");
-        source_statistics
-            .webhook_statistics
-            .get(&id)
-            .cloned()
-            .ok_or(StorageError::IdentifierMissing(id))
-    }
-
     async fn ready(&mut self) {
-        if self.maintenance_scheduled {
-            return;
-        }
-
-        if !self.pending_table_handle_drops_rx.is_empty() {
+        if self.maintenance_scheduled || !self.stashed_responses.is_empty() {
             return;
         }
 
@@ -2224,42 +1343,19 @@ impl StorageController for Controller {
     }
 
     #[instrument(level = "debug")]
-    fn process(
-        &mut self,
-        storage_metadata: &StorageMetadata,
-    ) -> Result<Option<Response>, anyhow::Error> {
+    fn process(&mut self) -> Result<(), anyhow::Error> {
         // Perform periodic maintenance work.
         if self.maintenance_scheduled {
             self.maintain();
             self.maintenance_scheduled = false;
         }
 
-        for instance in self.instances.values_mut() {
-            instance.rehydrate_failed_replicas();
-        }
-
         let mut status_updates = vec![];
-        let mut updated_frontiers = BTreeMap::new();
 
         // Take the currently stashed responses so that we can call mut receiver functions in the loop.
         let stashed_responses = std::mem::take(&mut self.stashed_responses);
         for resp in stashed_responses {
             match resp {
-                (_replica_id, StorageResponse::FrontierUpper(id, upper)) => {
-                    self.update_write_frontier(id, &upper);
-                    updated_frontiers.insert(id, upper);
-                }
-                (replica_id, StorageResponse::DroppedId(id)) => {
-                    let replica_id = replica_id.expect("DroppedId from unknown replica");
-                    if let Some(remaining_replicas) = self.dropped_objects.get_mut(&id) {
-                        remaining_replicas.remove(&replica_id);
-                        if remaining_replicas.is_empty() {
-                            self.dropped_objects.remove(&id);
-                        }
-                    } else {
-                        soft_panic_or_log!("unexpected DroppedId for {id}");
-                    }
-                }
                 (replica_id, StorageResponse::StatisticsUpdates(source_stats, sink_stats)) => {
                     // Note we only hold the locks while moving some plain-old-data around here.
                     {
@@ -2284,15 +1380,15 @@ impl StorageController for Controller {
                         for stat in source_stats {
                             let collection_id = stat.id.clone();
 
-                            if self.collection(collection_id).is_err() {
+                            if self.collection(collection_id).is_err()
+                                || !self.accepts_observation(collection_id, Some(replica_id))
+                            {
                                 // We can get updates for collections that have
                                 // already been deleted, ignore those.
                                 continue;
                             }
 
-                            let entry = shared_stats
-                                .source_statistics
-                                .entry((stat.id, Some(replica_id)));
+                            let entry = shared_stats.entry((stat.id, Some(replica_id)));
 
                             match entry {
                                 btree_map::Entry::Vacant(vacant_entry) => {
@@ -2336,7 +1432,9 @@ impl StorageController for Controller {
                         for stat in sink_stats {
                             let collection_id = stat.id.clone();
 
-                            if self.collection(collection_id).is_err() {
+                            if self.collection(collection_id).is_err()
+                                || !self.accepts_observation(collection_id, Some(replica_id))
+                            {
                                 // We can get updates for collections that have
                                 // already been deleted, ignore those.
                                 continue;
@@ -2374,130 +1472,71 @@ impl StorageController for Controller {
                     //
                     // I wouldn't say it's ideal, but it's workable until we
                     // find something better.
-                    match status_update.status {
-                        Status::Running => {
-                            let collection = self.collections.get_mut(&status_update.id);
-                            match collection {
-                                Some(collection) => {
-                                    match collection.extra_state {
-                                        CollectionStateExtra::Ingestion(
-                                            ref mut ingestion_state,
-                                        ) => {
-                                            if ingestion_state.hydrated_on.is_empty() {
-                                                tracing::debug!(ingestion_id = %status_update.id, "ingestion is hydrated");
-                                            }
-                                            ingestion_state.hydrated_on.insert(replica_id.expect(
-                                                "replica id should be present for status running",
-                                            ));
-                                        }
-                                        CollectionStateExtra::Export(_) => {
-                                            // TODO(sinks): track sink hydration?
-                                        }
-                                        CollectionStateExtra::None => {
-                                            // Nothing to do
-                                        }
-                                    }
+                    let observation_replica = replica_id.or(status_update.replica_id);
+                    // Native observations can race a committed drop or replica removal.
+                    // Ignore those rather than resurrecting status or hydration metadata.
+                    if !self.accepts_observation(status_update.id, observation_replica) {
+                        continue;
+                    }
+                    if let Some(collection) = self.collections.get_mut(&status_update.id) {
+                        if let Some(hydrated) = collection.extra_state.hydrated_on_mut() {
+                            // A health stall does not undo hydration. A new
+                            // attempt's Starting status must establish it anew.
+                            if status_update.status == Status::Running {
+                                hydrated.insert(
+                                    observation_replica
+                                        .expect("replica id should be present for status running"),
+                                );
+                            } else if status_update.status != Status::Stalled {
+                                if let Some(replica) = observation_replica {
+                                    hydrated.remove(&replica);
+                                } else {
+                                    hydrated.clear();
                                 }
-                                None => (), // no collection, let's say that's fine
-                                            // here
                             }
                         }
-                        Status::Paused => {
-                            let collection = self.collections.get_mut(&status_update.id);
-                            match collection {
-                                Some(collection) => {
-                                    match collection.extra_state {
-                                        CollectionStateExtra::Ingestion(
-                                            ref mut ingestion_state,
-                                        ) => {
-                                            // TODO: Paused gets send when there
-                                            // are no active replicas. We should
-                                            // change this to send a targeted
-                                            // Pause for each replica, and do
-                                            // more fine-grained hydration
-                                            // tracking here.
-                                            tracing::debug!(ingestion_id = %status_update.id, "ingestion is now paused");
-                                            ingestion_state.hydrated_on.clear();
-                                        }
-                                        CollectionStateExtra::Export(_) => {
-                                            // TODO(sinks): track sink hydration?
-                                        }
-                                        CollectionStateExtra::None => {
-                                            // Nothing to do
-                                        }
-                                    }
-                                }
-                                None => (), // no collection, let's say that's fine
-                                            // here
-                            }
-                        }
-                        _ => (),
                     }
 
                     // Set replica_id in the status update if available
                     if let Some(id) = replica_id {
                         status_update.replica_id = Some(id);
                     }
-                    status_updates.push(status_update);
+                    // Native replicas publish original transitions themselves.
+                    // Observation snapshots establish hydration, not history.
+                    // Shared zero-replica events have no producer and remain here.
+                    if observation_replica.is_none() {
+                        status_updates.push(status_update);
+                    }
                 }
-                (_replica_id, StorageResponse::StagedBatches(batches)) => {
-                    for (ingestion_id, batches) in batches {
-                        match self.pending_oneshot_ingestions.remove(&ingestion_id) {
-                            Some(pending) => {
-                                // Send a cancel command so our command history is correct. And to
-                                // avoid duplicate work once we have active replication.
-                                if let Some(instance) = self.instances.get_mut(&pending.cluster_id)
-                                {
-                                    instance
-                                        .send(StorageCommand::CancelOneshotIngestion(ingestion_id));
-                                }
-                                // Send the results down our channel.
-                                (pending.result_tx)(batches)
-                            }
-                            None => {
-                                // We might not be tracking this oneshot ingestion anymore because
-                                // it was canceled.
-                            }
+                (Some(replica), StorageResponse::QueryReady) => {
+                    // A connection's fresh snapshot, not a cached status from
+                    // its predecessor, must establish hydration after recovery.
+                    for collection in self.collections.values_mut() {
+                        if let Some(hydrated) = collection.extra_state.hydrated_on_mut() {
+                            hydrated.remove(&replica);
                         }
                     }
                 }
+                (_, StorageResponse::QueryReady) => {
+                    panic!("query response on lifecycle connection")
+                }
+                (_, StorageResponse::CatalogCatchup(_)) => {
+                    panic!("replica catalog catchup on controller connection")
+                }
+                // Execution progress belongs to the replica and COPY results
+                // to request-owned query connections, not observation streams.
+                (
+                    _,
+                    StorageResponse::StagedBatches(_)
+                    | StorageResponse::FrontierUpper(..)
+                    | StorageResponse::DroppedId(_),
+                ) => {}
             }
         }
 
         self.record_status_updates(status_updates);
 
-        // Process dropped tables in a single batch.
-        let mut dropped_table_ids = Vec::new();
-        while let Ok(dropped_id) = self.pending_table_handle_drops_rx.try_recv() {
-            dropped_table_ids.push(dropped_id);
-        }
-        if !dropped_table_ids.is_empty() {
-            self.drop_sources(storage_metadata, dropped_table_ids)?;
-        }
-
-        if updated_frontiers.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Response::FrontierUpdates(
-                updated_frontiers.into_iter().collect(),
-            )))
-        }
-    }
-
-    async fn inspect_persist_state(
-        &self,
-        id: GlobalId,
-    ) -> Result<serde_json::Value, anyhow::Error> {
-        let collection = &self.storage_collections.collection_metadata(id)?;
-        let client = self
-            .persist
-            .open(collection.persist_location.clone())
-            .await?;
-        let shard_state = client
-            .inspect_shard::<Timestamp>(&collection.data_shard)
-            .await?;
-        let json_state = serde_json::to_value(shard_state)?;
-        Ok(json_state)
+        Ok(())
     }
 
     fn append_introspection_updates(
@@ -2543,140 +1582,22 @@ impl StorageController for Controller {
         type_: IntrospectionType,
     ) -> mpsc::UnboundedSender<(StorageWriteOp, oneshot::Sender<Result<(), StorageError>>)> {
         let id = self.introspection_ids[&type_];
-        self.collection_manager.differential_write_sender(id)
-    }
-
-    async fn real_time_recent_timestamp(
-        &self,
-        timestamp_objects: BTreeSet<GlobalId>,
-        timeout: Duration,
-    ) -> Result<BoxFuture<Result<Timestamp, StorageError>>, StorageError> {
-        use mz_storage_types::sources::GenericSourceConnection;
-
-        let mut rtr_futures = BTreeMap::new();
-
-        // Only user sources can be read from w/ RTR.
-        for id in timestamp_objects.into_iter().filter(GlobalId::is_user) {
-            let collection = match self.collection(id) {
-                Ok(c) => c,
-                // Not a storage item, which we accept.
-                Err(_) => continue,
-            };
-
-            let (source_conn, remap_id) = match &collection.data_source {
-                DataSource::Ingestion(IngestionDescription {
-                    desc: SourceDesc { connection, .. },
-                    remap_collection_id,
-                    ..
-                }) => match connection {
-                    GenericSourceConnection::Kafka(_)
-                    | GenericSourceConnection::Postgres(_)
-                    | GenericSourceConnection::MySql(_)
-                    | GenericSourceConnection::SqlServer(_) => {
-                        (connection.clone(), *remap_collection_id)
-                    }
-
-                    // These internal sources do not yet (and might never)
-                    // support RTR. However, erroring if they're selected from
-                    // poses an annoying user experience, so instead just skip
-                    // over them.
-                    GenericSourceConnection::LoadGenerator(_) => continue,
-                },
-                // Skip over all other objects
-                _ => {
-                    continue;
-                }
-            };
-
-            // Prepare for getting the external system's frontier.
-            let config = self.config().clone();
-
-            // Determine the remap collection we plan to read from.
-            //
-            // Note that the process of reading from the remap shard is the same
-            // as other areas in this code that do the same thing, but we inline
-            // it here because we must prove that we have not taken ownership of
-            // `self` to move the stream of data from the remap shard into a
-            // future.
-            let read_handle = self.read_handle_for_snapshot(remap_id).await?;
-
-            // Have to acquire a read hold to prevent the since from advancing
-            // while we read.
-            let remap_read_hold = self
-                .storage_collections
-                .acquire_read_holds(vec![remap_id])
-                .map_err(|_e| StorageError::ReadBeforeSince(remap_id))?
-                .expect_element(|| "known to be exactly one");
-
-            let remap_as_of = remap_read_hold
-                .since()
-                .to_owned()
-                .into_option()
-                .ok_or(StorageError::ReadBeforeSince(remap_id))?;
-
-            rtr_futures.insert(
-                id,
-                tokio::time::timeout(timeout, async move {
-                    use mz_storage_types::sources::SourceConnection as _;
-
-                    // Fetch the remap shard's contents; we must do this first so
-                    // that the `as_of` doesn't change.
-                    let as_of = Antichain::from_elem(remap_as_of);
-                    let remap_subscribe = read_handle
-                        .subscribe(as_of.clone())
-                        .await
-                        .map_err(|_| StorageError::ReadBeforeSince(remap_id))?;
-
-                    tracing::debug!(?id, type_ = source_conn.name(), upstream = ?source_conn.external_reference(), "fetching real time recency");
-
-                    let result = rtr::real_time_recency_ts(
-                        source_conn,
-                        id,
-                        config,
-                        as_of,
-                        remap_subscribe,
-                    )
-                    .await
-                    .map_err(|e| {
-                            tracing::debug!(?id, "real time recency error: {:?}", e);
-                            e
-                        });
-
-                    // Drop once we have read succesfully.
-                    drop(remap_read_hold);
-
-                    result
-                }),
-            );
-        }
-
-        Ok(Box::pin(async move {
-            let (ids, futs): (Vec<_>, Vec<_>) = rtr_futures.into_iter().unzip();
-            ids.into_iter()
-                .zip_eq(futures::future::join_all(futs).await)
-                .try_fold(Timestamp::MIN, |curr, (id, per_source_res)| {
-                    let new =
-                        per_source_res.map_err(|_e: Elapsed| StorageError::RtrTimeout(id))??;
-                    Ok::<_, StorageError>(std::cmp::max(curr, new))
-                })
-        }))
+        self.collection_manager
+            .differential_write_sender(id)
+            .expect("introspection collection is registered")
     }
 
     fn dump(&self) -> Result<serde_json::Value, anyhow::Error> {
         // Destructure `self` here so we don't forget to consider dumping newly added fields.
         let Self {
-            build_info: _,
             now: _,
+            storage_frontier_observations: _,
+            collection_metadata_certifier: _,
             read_only,
             collections,
-            dropped_objects,
-            persist_table_worker: _,
             txns_read: _,
             txns_metrics: _,
             stashed_responses,
-            pending_table_handle_drops_tx: _,
-            pending_table_handle_drops_rx: _,
-            pending_oneshot_ingestions,
             collection_manager: _,
             introspection_ids,
             introspection_tokens: _,
@@ -2684,13 +1605,10 @@ impl StorageController for Controller {
             sink_statistics: _,
             statistics_interval_sender: _,
             instances,
-            initialized,
             config,
             persist_location,
             persist: _,
             metrics: _,
-            recorded_frontiers,
-            recorded_replica_frontiers,
             wallclock_lag: _,
             wallclock_lag_last_recorded,
             storage_collections: _,
@@ -2706,16 +1624,8 @@ impl StorageController for Controller {
             .iter()
             .map(|(id, c)| (id.to_string(), format!("{c:?}")))
             .collect();
-        let dropped_objects: BTreeMap<_, _> = dropped_objects
-            .iter()
-            .map(|(id, rs)| (id.to_string(), format!("{rs:?}")))
-            .collect();
         let stashed_responses: Vec<_> =
             stashed_responses.iter().map(|r| format!("{r:?}")).collect();
-        let pending_oneshot_ingestions: BTreeMap<_, _> = pending_oneshot_ingestions
-            .iter()
-            .map(|(uuid, i)| (uuid.to_string(), format!("{i:?}")))
-            .collect();
         let introspection_ids: BTreeMap<_, _> = introspection_ids
             .iter()
             .map(|(typ, id)| (format!("{typ:?}"), id.to_string()))
@@ -2723,14 +1633,6 @@ impl StorageController for Controller {
         let instances: BTreeMap<_, _> = instances
             .iter()
             .map(|(id, i)| (id.to_string(), format!("{i:?}")))
-            .collect();
-        let recorded_frontiers: BTreeMap<_, _> = recorded_frontiers
-            .iter()
-            .map(|(id, fs)| (id.to_string(), format!("{fs:?}")))
-            .collect();
-        let recorded_replica_frontiers: Vec<_> = recorded_replica_frontiers
-            .iter()
-            .map(|((gid, rid), f)| (gid.to_string(), rid.to_string(), format!("{f:?}")))
             .collect();
         let migrated_storage_collections: Vec<_> = migrated_storage_collections
             .iter()
@@ -2740,16 +1642,11 @@ impl StorageController for Controller {
         Ok(serde_json::json!({
             "read_only": read_only,
             "collections": collections,
-            "dropped_objects": dropped_objects,
             "stashed_responses": stashed_responses,
-            "pending_oneshot_ingestions": pending_oneshot_ingestions,
             "introspection_ids": introspection_ids,
             "instances": instances,
-            "initialized": initialized,
             "config": format!("{config:?}"),
             "persist_location": format!("{persist_location:?}"),
-            "recorded_frontiers": recorded_frontiers,
-            "recorded_replica_frontiers": recorded_replica_frontiers,
             "wallclock_lag_last_recorded": format!("{wallclock_lag_last_recorded:?}"),
             "migrated_storage_collections": migrated_storage_collections,
             "maintenance_scheduled": maintenance_scheduled,
@@ -2757,40 +1654,26 @@ impl StorageController for Controller {
     }
 }
 
-/// Seed [`StorageTxn`] with any state required to instantiate a
-/// [`StorageController`].
-///
-/// This cannot be a member of [`StorageController`] because it cannot take a
-/// `self` parameter.
-///
-pub fn prepare_initialization(txn: &mut dyn StorageTxn) -> Result<(), StorageError> {
-    if txn.get_txn_wal_shard().is_none() {
-        let txns_id = ShardId::new();
-        txn.write_txn_wal_shard(txns_id)?;
-    }
-
-    Ok(())
-}
-
 impl Controller
 where
     Self: StorageController,
 {
-    /// Create a new storage controller from a client it should wrap.
+    /// Creates passive storage inventory and adapter-owned collection writers.
     ///
-    /// Note that when creating a new storage controller, you must also
-    /// reconcile it with the previous state.
+    /// The caller must supply a protected native deployment. `deployment` qualifies
+    /// persisted observations. Read-only mode restricts adapter-owned writes, not
+    /// replica execution, which follows durable catalog authority.
     ///
     /// # Panics
-    /// If this function is called before [`prepare_initialization`].
+    /// If `txn` is missing the durably initialized transaction WAL identity.
     pub async fn new(
-        build_info: &'static BuildInfo,
         persist_location: PersistLocation,
         persist_clients: Arc<PersistClientCache>,
         now: NowFn,
         wallclock_lag: WallclockLagFn<Timestamp>,
         txns_metrics: Arc<TxnMetrics>,
         read_only: bool,
+        deployment: u64,
         metrics_registry: &MetricsRegistry,
         controller_metrics: ControllerMetrics,
         connection_context: ConnectionContext,
@@ -2813,50 +1696,18 @@ where
         // state.
         let txns_id = txn
             .get_txn_wal_shard()
-            .expect("must call prepare initialization before creating storage controller");
+            .expect("catalog bootstrap must initialize the transaction WAL identity");
 
-        let persist_table_worker = if read_only {
-            let txns_write = txns_client
-                .open_writer(
-                    txns_id,
-                    Arc::new(TxnsCodecRow::desc()),
-                    Arc::new(UnitSchema),
-                    Diagnostics {
-                        shard_name: "txns".to_owned(),
-                        handle_purpose: "follow txns upper".to_owned(),
-                    },
-                )
-                .await
-                .expect("txns schema shouldn't change");
-            persist_handles::PersistTableWriteWorker::new_read_only_mode(
-                txns_write,
-                txns_client.clone(),
-            )
-        } else {
-            let mut txns = TxnsHandle::open(
-                Timestamp::MIN,
-                txns_client.clone(),
-                txns_client.dyncfgs().clone(),
-                Arc::clone(&txns_metrics),
-                txns_id,
-                Opaque::encode(&PersistEpoch::default()),
-            )
-            .await;
-            txns.upgrade_version().await;
-            persist_handles::PersistTableWriteWorker::new_txns(txns, txns_client.clone())
-        };
         let txns_read = TxnsRead::start::<TxnsCodecRow>(txns_client.clone(), txns_id).await;
 
-        let collection_manager = collection_mgmt::CollectionManager::new(read_only, now.clone());
+        let collection_manager =
+            collection_mgmt::CollectionManager::new(read_only, now.clone(), Some(deployment));
 
         let introspection_ids = BTreeMap::new();
         let introspection_tokens = Arc::new(Mutex::new(BTreeMap::new()));
 
         let (statistics_interval_sender, _) =
             channel(mz_storage_types::parameters::STATISTICS_INTERVAL_DEFAULT);
-
-        let (pending_table_handle_drops_tx, pending_table_handle_drops_rx) =
-            tokio::sync::mpsc::unbounded_channel();
 
         let mut maintenance_ticker = tokio::time::interval(Duration::from_secs(1));
         maintenance_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -2868,35 +1719,25 @@ where
         let now_dt = mz_ore::now::to_datetime(now());
 
         Self {
-            build_info,
             collections: BTreeMap::default(),
-            dropped_objects: Default::default(),
-            persist_table_worker,
             txns_read,
             txns_metrics,
             stashed_responses: vec![],
-            pending_table_handle_drops_tx,
-            pending_table_handle_drops_rx,
-            pending_oneshot_ingestions: BTreeMap::default(),
             collection_manager,
             introspection_ids,
             introspection_tokens,
             now,
             read_only,
-            source_statistics: Arc::new(Mutex::new(statistics::SourceStatistics {
-                source_statistics: BTreeMap::new(),
-                webhook_statistics: BTreeMap::new(),
-            })),
+            source_statistics: Arc::new(Mutex::new(BTreeMap::new())),
             sink_statistics: Arc::new(Mutex::new(BTreeMap::new())),
             statistics_interval_sender,
             instances: BTreeMap::new(),
-            initialized: false,
             config: StorageConfiguration::new(connection_context, mz_dyncfgs::all_dyncfgs()),
             persist_location,
             persist: persist_clients,
             metrics,
-            recorded_frontiers: BTreeMap::new(),
-            recorded_replica_frontiers: BTreeMap::new(),
+            storage_frontier_observations: None,
+            collection_metadata_certifier: None,
             wallclock_lag,
             wallclock_lag_last_recorded: now_dt,
             storage_collections,
@@ -2909,221 +1750,14 @@ where
         }
     }
 
-    // This is different from `set_read_policies`, which is for external users.
-    // This method is for setting the policy that the controller uses when
-    // maintaining the read holds that it has for collections/exports at the
-    // StorageCollections.
-    //
-    // This is really only used when dropping things, where we set the
-    // ReadPolicy to the empty Antichain.
-    #[instrument(level = "debug")]
-    fn set_hold_policies(&mut self, policies: Vec<(GlobalId, ReadPolicy)>) {
-        let mut read_capability_changes = BTreeMap::default();
-
-        for (id, policy) in policies.into_iter() {
-            if let Some(collection) = self.collections.get_mut(&id) {
-                let (write_frontier, derived_since, hold_policy) = match &mut collection.extra_state
-                {
-                    CollectionStateExtra::Ingestion(ingestion) => (
-                        ingestion.write_frontier.borrow(),
-                        &mut ingestion.derived_since,
-                        &mut ingestion.hold_policy,
-                    ),
-                    CollectionStateExtra::None => {
-                        unreachable!("set_hold_policies is only called for ingestions");
-                    }
-                    CollectionStateExtra::Export(export) => (
-                        export.write_frontier.borrow(),
-                        &mut export.derived_since,
-                        &mut export.read_policy,
-                    ),
-                };
-
-                let new_derived_since = policy.frontier(write_frontier);
-                let mut update = swap_updates(derived_since, new_derived_since);
-                if !update.is_empty() {
-                    read_capability_changes.insert(id, update);
-                }
-
-                *hold_policy = policy;
-            }
-        }
-
-        if !read_capability_changes.is_empty() {
-            self.update_hold_capabilities(&mut read_capability_changes);
-        }
-    }
-
-    #[instrument(level = "debug", fields(updates))]
-    fn update_write_frontier(&mut self, id: GlobalId, new_upper: &Antichain<Timestamp>) {
-        let mut read_capability_changes = BTreeMap::default();
-
-        if let Some(collection) = self.collections.get_mut(&id) {
-            let (write_frontier, derived_since, hold_policy) = match &mut collection.extra_state {
-                CollectionStateExtra::Ingestion(ingestion) => (
-                    &mut ingestion.write_frontier,
-                    &mut ingestion.derived_since,
-                    &ingestion.hold_policy,
-                ),
-                CollectionStateExtra::None => {
-                    if matches!(collection.data_source, DataSource::Progress) {
-                        // We do get these, but can't do anything with it!
-                    } else {
-                        tracing::error!(
-                            ?collection,
-                            ?new_upper,
-                            "updated write frontier for collection which is not an ingestion"
-                        );
-                    }
-                    return;
-                }
-                CollectionStateExtra::Export(export) => (
-                    &mut export.write_frontier,
-                    &mut export.derived_since,
-                    &export.read_policy,
-                ),
-            };
-
-            if PartialOrder::less_than(write_frontier, new_upper) {
-                write_frontier.clone_from(new_upper);
-            }
-
-            let new_derived_since = hold_policy.frontier(write_frontier.borrow());
-            let mut update = swap_updates(derived_since, new_derived_since);
-            if !update.is_empty() {
-                read_capability_changes.insert(id, update);
-            }
-        } else if self.dropped_objects.contains_key(&id) {
-            // We dropped an object but might still get updates from cluster
-            // side, before it notices the drop. This is expected and fine.
-        } else {
-            soft_panic_or_log!("spurious upper update for {id}: {new_upper:?}");
-        }
-
-        if !read_capability_changes.is_empty() {
-            self.update_hold_capabilities(&mut read_capability_changes);
-        }
-    }
-
-    // This is different from `update_read_capabilities`, which is for external users.
-    // This method is for maintaining the read holds that the controller has at
-    // the StorageCollections, for storage dependencies.
-    #[instrument(level = "debug", fields(updates))]
-    fn update_hold_capabilities(
-        &mut self,
-        updates: &mut BTreeMap<GlobalId, ChangeBatch<Timestamp>>,
-    ) {
-        // Location to record consequences that we need to act on.
-        let mut collections_net = BTreeMap::new();
-
-        // We must not rely on any specific relative ordering of `GlobalId`s.
-        // That said, it is reasonable to assume that collections generally have
-        // greater IDs than their dependencies, so starting with the largest is
-        // a useful optimization.
-        while let Some(key) = updates.keys().rev().next().cloned() {
-            let mut update = updates.remove(&key).unwrap();
-
-            if key.is_user() {
-                debug!(id = %key, ?update, "update_hold_capability");
-            }
-
-            if let Some(collection) = self.collections.get_mut(&key) {
-                match &mut collection.extra_state {
-                    CollectionStateExtra::Ingestion(ingestion) => {
-                        let changes = ingestion.read_capabilities.update_iter(update.drain());
-                        update.extend(changes);
-
-                        let (changes, frontier, _cluster_id) =
-                            collections_net.entry(key).or_insert_with(|| {
-                                (
-                                    <ChangeBatch<_>>::new(),
-                                    Antichain::new(),
-                                    ingestion.instance_id,
-                                )
-                            });
-
-                        changes.extend(update.drain());
-                        *frontier = ingestion.read_capabilities.frontier().to_owned();
-                    }
-                    CollectionStateExtra::None => {
-                        // WIP: See if this ever panics in ci.
-                        soft_panic_or_log!(
-                            "trying to update holds for collection {collection:?} which is not \
-                             an ingestion: {update:?}"
-                        );
-                        continue;
-                    }
-                    CollectionStateExtra::Export(export) => {
-                        let changes = export.read_capabilities.update_iter(update.drain());
-                        update.extend(changes);
-
-                        let (changes, frontier, _cluster_id) =
-                            collections_net.entry(key).or_insert_with(|| {
-                                (<ChangeBatch<_>>::new(), Antichain::new(), export.cluster_id)
-                            });
-
-                        changes.extend(update.drain());
-                        *frontier = export.read_capabilities.frontier().to_owned();
-                    }
-                }
-            } else {
-                // This is confusing and we should probably error.
-                tracing::warn!(id = ?key, ?update, "update_hold_capabilities for unknown object");
-            }
-        }
-
-        // Translate our net compute actions into `AllowCompaction` commands and
-        // downgrade persist sinces.
-        for (key, (mut changes, frontier, cluster_id)) in collections_net {
-            if !changes.is_empty() {
-                if key.is_user() {
-                    debug!(id = %key, ?frontier, "downgrading ingestion read holds!");
-                }
-
-                let collection = self
-                    .collections
-                    .get_mut(&key)
-                    .expect("missing collection state");
-
-                let read_holds = match &mut collection.extra_state {
-                    CollectionStateExtra::Ingestion(ingestion) => {
-                        ingestion.dependency_read_holds.as_mut_slice()
-                    }
-                    CollectionStateExtra::Export(export) => export.read_holds.as_mut_slice(),
-                    CollectionStateExtra::None => {
-                        soft_panic_or_log!(
-                            "trying to downgrade read holds for collection which is not an \
-                             ingestion: {collection:?}"
-                        );
-                        continue;
-                    }
-                };
-
-                for read_hold in read_holds.iter_mut() {
-                    read_hold
-                        .try_downgrade(frontier.clone())
-                        .expect("we only advance the frontier");
-                }
-
-                // Send AllowCompaction command directly to the instance
-                if let Some(instance) = self.instances.get_mut(&cluster_id) {
-                    instance.send(StorageCommand::AllowCompaction(key, frontier.clone()));
-                } else {
-                    soft_panic_or_log!(
-                        "missing instance client for cluster {cluster_id} while we still have outstanding AllowCompaction command {frontier:?} for {key}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// Validate that a collection exists for all identifiers, and error if any do not.
+    /// Validates inventory membership even if StorageCollections read accounting
+    /// has already been retired.
     fn validate_collection_ids(
         &self,
         ids: impl Iterator<Item = GlobalId>,
     ) -> Result<(), StorageError> {
         for id in ids {
-            self.storage_collections.check_exists(id)?;
+            self.collection(id)?;
         }
         Ok(())
     }
@@ -3131,7 +1765,9 @@ where
     /// Validate that a collection exists for all identifiers, and error if any do not.
     fn validate_export_ids(&self, ids: impl Iterator<Item = GlobalId>) -> Result<(), StorageError> {
         for id in ids {
-            self.export(id)?;
+            if !self.is_sink(id) {
+                return Err(StorageError::IdentifierMissing(id));
+            }
         }
         Ok(())
     }
@@ -3198,6 +1834,25 @@ where
         );
 
         let metadata = self.storage_collections.collection_metadata(id)?.clone();
+        if introspection_type == IntrospectionType::StorageFrontierObservations {
+            let sampler = frontier_observations::StorageFrontierObservations::new(
+                persist_client.clone(),
+                (id, metadata.data_shard, metadata.relation_desc.clone()),
+                self.now.clone(),
+                Arc::clone(
+                    self.collection_metadata_certifier
+                        .as_ref()
+                        .expect("native sampler requires catalog certification"),
+                ),
+                Arc::clone(&self.storage_collections),
+            );
+            // Initial inventory only. Subsequent catalog changes update the
+            // sampler at collection creation, schema evolution and removal.
+            for (id, collection) in &self.collections {
+                sampler.upsert(*id, collection.collection_metadata.data_shard);
+            }
+            self.storage_frontier_observations = Some(sampler);
+        }
 
         let read_handle_fn = move || {
             let persist_client = persist_client.clone();
@@ -3288,121 +1943,12 @@ where
         self.source_statistics
             .lock()
             .expect("poisoned")
-            .source_statistics
             // collections should also contain subsources.
             .retain(|(k, _replica_id), _| self.storage_collections.check_exists(*k).is_ok());
         self.sink_statistics
             .lock()
             .expect("poisoned")
-            .retain(|(k, _replica_id), _| self.export(*k).is_ok());
-    }
-
-    /// Appends a new global ID, shard ID pair to the appropriate collection.
-    /// Use a `diff` of 1 to append a new entry; -1 to retract an existing
-    /// entry.
-    ///
-    /// # Panics
-    /// - If `self.collections` does not have an entry for `global_id`.
-    /// - If `IntrospectionType::ShardMapping`'s `GlobalId` is not registered as
-    ///   a managed collection.
-    /// - If diff is any value other than `1` or `-1`.
-    #[instrument(level = "debug")]
-    fn append_shard_mappings<I>(&self, global_ids: I, diff: Diff)
-    where
-        I: Iterator<Item = GlobalId>,
-    {
-        mz_ore::soft_assert_or_log!(
-            diff == Diff::MINUS_ONE || diff == Diff::ONE,
-            "use 1 for insert or -1 for delete"
-        );
-
-        let id = *self
-            .introspection_ids
-            .get(&IntrospectionType::ShardMapping)
-            .expect("should be registered before this call");
-
-        let mut updates = vec![];
-        // Pack updates into rows
-        let mut row_buf = Row::default();
-
-        for global_id in global_ids {
-            let shard_id = if let Some(collection) = self.collections.get(&global_id) {
-                collection.collection_metadata.data_shard.clone()
-            } else {
-                panic!("unknown global id: {}", global_id);
-            };
-
-            let mut packer = row_buf.packer();
-            packer.push(Datum::from(global_id.to_string().as_str()));
-            packer.push(Datum::from(shard_id.to_string().as_str()));
-            updates.push((row_buf.clone(), diff));
-        }
-
-        self.collection_manager.differential_append(id, updates);
-    }
-
-    /// Determines and returns this collection's dependencies, if any.
-    fn determine_collection_dependencies(
-        &self,
-        self_id: GlobalId,
-        collection_desc: &CollectionDescription,
-    ) -> Result<Vec<GlobalId>, StorageError> {
-        let mut dependencies = Vec::new();
-
-        if let Some(id) = collection_desc.primary {
-            dependencies.push(id);
-        }
-
-        match &collection_desc.data_source {
-            DataSource::Introspection(_)
-            | DataSource::Webhook
-            | DataSource::Table
-            | DataSource::Progress
-            | DataSource::Other => (),
-            DataSource::IngestionExport { ingestion_id, .. } => {
-                // Ingestion exports depend on their primary source's remap
-                // collection.
-                let source_collection = self.collection(*ingestion_id)?;
-                let ingestion_remap_collection_id = match &source_collection.data_source {
-                    DataSource::Ingestion(ingestion) => ingestion.remap_collection_id,
-                    _ => unreachable!(
-                        "SourceExport must only refer to primary sources that already exist"
-                    ),
-                };
-
-                // Ingestion exports (aka. subsources) must make sure that 1)
-                // their own collection's since stays one step behind the upper,
-                // and, 2) that the remap shard's since stays one step behind
-                // their upper. Hence they track themselves and the remap shard
-                // as dependencies.
-                dependencies.extend([self_id, ingestion_remap_collection_id]);
-            }
-            // Ingestions depend on their remap collection.
-            DataSource::Ingestion(ingestion) => {
-                // Ingestions must make sure that 1) their own collection's
-                // since stays one step behind the upper, and, 2) that the remap
-                // shard's since stays one step behind their upper. Hence they
-                // track themselves and the remap shard as dependencies.
-                dependencies.push(self_id);
-                if self_id != ingestion.remap_collection_id {
-                    dependencies.push(ingestion.remap_collection_id);
-                }
-            }
-            DataSource::Sink { desc } => {
-                // Sinks hold back their own frontier and the frontier of their input.
-                dependencies.extend([self_id, desc.sink.from]);
-            }
-        };
-
-        Ok(dependencies)
-    }
-
-    async fn read_handle_for_snapshot(
-        &self,
-        id: GlobalId,
-    ) -> Result<ReadHandle<SourceData, (), Timestamp, StorageDiff>, StorageError> {
-        let metadata = self.storage_collections.collection_metadata(id)?;
-        read_handle_for_snapshot(&self.persist, id, &metadata).await
+            .retain(|(k, _replica_id), _| self.is_sink(*k));
     }
 
     /// Handles writing of status updates for sources/sinks to the appropriate
@@ -3417,7 +1963,7 @@ where
 
         for update in updates {
             let id = update.id;
-            if self.export(id).is_ok() {
+            if self.is_sink(id) {
                 sink_status_updates.push(update);
             } else if self.storage_collections.check_exists(id).is_ok() {
                 source_status_updates.push(update);
@@ -3434,227 +1980,92 @@ where
         );
     }
 
+    fn is_sink(&self, id: GlobalId) -> bool {
+        self.collections
+            .get(&id)
+            .is_some_and(|c| matches!(c.data_source, DataSource::Sink { .. }))
+    }
+
+    /// Source placement follows the committed definition and current membership.
+    /// Sink execution and output authority are checked by the replica.
+    fn source_replicas(&self, id: GlobalId) -> BTreeSet<ReplicaId> {
+        let Some(collection) = self.collections.get(&id) else {
+            return BTreeSet::new();
+        };
+        let Some(instance) = collection
+            .extra_state
+            .instance_id()
+            .and_then(|id| self.instances.get(&id))
+        else {
+            return BTreeSet::new();
+        };
+        let ingestion = match &collection.data_source {
+            DataSource::Ingestion(desc) => Some(desc),
+            DataSource::IngestionExport { ingestion_id, .. } => self
+                .collections
+                .get(ingestion_id)
+                .and_then(|c| match &c.data_source {
+                    DataSource::Ingestion(desc) => Some(desc),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        let Some(ingestion) = ingestion else {
+            return BTreeSet::new();
+        };
+        let replicas = instance.replica_ids();
+        if ingestion.desc.connection.prefers_single_replica() {
+            replicas.take(1).collect()
+        } else {
+            replicas.collect()
+        }
+    }
+
+    fn accepts_observation(&self, id: GlobalId, replica: Option<ReplicaId>) -> bool {
+        let Some(collection) = self.collections.get(&id) else {
+            return false;
+        };
+        let Some(instance) = collection
+            .extra_state
+            .instance_id()
+            .and_then(|id| self.instances.get(&id))
+        else {
+            return false;
+        };
+        match replica {
+            Some(replica) => instance.replica_ids().any(|id| id == replica),
+            None => instance.replica_ids().next().is_none(),
+        }
+    }
+
+    /// Queues zero-replica history for an originating committed effect.
+    /// Callers must check publication authority before enqueueing because response
+    /// processing cannot recover which catalog effect produced the event.
+    fn queue_native_paused_statuses(&mut self, ids: impl IntoIterator<Item = GlobalId>) {
+        let now = mz_ore::now::to_datetime((self.now)());
+        for id in ids {
+            if !self.accepts_observation(id, None) {
+                continue;
+            }
+            let collection = &self.collections[&id];
+            let object_type = match &collection.data_source {
+                DataSource::Ingestion(_) | DataSource::IngestionExport { .. } => "source",
+                DataSource::Sink { .. } => "sink",
+                _ => continue,
+            };
+            let mut update = StatusUpdate::new(id, now, Status::Paused);
+            update.hints.insert(format!(
+                "There is currently no replica running this {object_type}"
+            ));
+            self.stashed_responses
+                .push((None, StorageResponse::StatusUpdate(update)));
+        }
+    }
+
     fn collection(&self, id: GlobalId) -> Result<&CollectionState, StorageError> {
         self.collections
             .get(&id)
             .ok_or(StorageError::IdentifierMissing(id))
-    }
-
-    /// Runs the identified ingestion using the current definition of the
-    /// ingestion in-memory.
-    fn run_ingestion(&mut self, id: GlobalId) -> Result<(), StorageError> {
-        tracing::info!(%id, "starting ingestion");
-
-        let collection = self.collection(id)?;
-        let ingestion_description = match &collection.data_source {
-            DataSource::Ingestion(i) => i.clone(),
-            _ => {
-                tracing::warn!("run_ingestion called on non-ingestion ID {}", id);
-                Err(StorageError::IdentifierInvalid(id))?
-            }
-        };
-
-        // Enrich all of the exports with their metadata
-        let mut source_exports = BTreeMap::new();
-        for (export_id, export) in ingestion_description.source_exports.clone() {
-            let export_storage_metadata = self.collection(export_id)?.collection_metadata.clone();
-            source_exports.insert(
-                export_id,
-                SourceExport {
-                    storage_metadata: export_storage_metadata,
-                    details: export.details,
-                    data_config: export.data_config,
-                },
-            );
-        }
-
-        let remap_collection = self.collection(ingestion_description.remap_collection_id)?;
-
-        let description = IngestionDescription::<CollectionMetadata> {
-            source_exports,
-            remap_metadata: remap_collection.collection_metadata.clone(),
-            // The rest of the fields are identical
-            desc: ingestion_description.desc.clone(),
-            instance_id: ingestion_description.instance_id,
-            remap_collection_id: ingestion_description.remap_collection_id,
-        };
-
-        let storage_instance_id = description.instance_id;
-        // Fetch the client for this ingestion's instance.
-        let instance = self
-            .instances
-            .get_mut(&storage_instance_id)
-            .ok_or_else(|| StorageError::IngestionInstanceMissing {
-                storage_instance_id,
-                ingestion_id: id,
-            })?;
-
-        let augmented_ingestion = Box::new(RunIngestionCommand { id, description });
-        instance.send(StorageCommand::RunIngestion(augmented_ingestion));
-
-        Ok(())
-    }
-
-    /// Runs the identified export using the current definition of the export
-    /// that we have in memory.
-    fn run_export(&mut self, id: GlobalId) -> Result<(), StorageError> {
-        let DataSource::Sink { desc: description } = &self.collections[&id].data_source else {
-            return Err(StorageError::IdentifierMissing(id));
-        };
-
-        let from_storage_metadata = self
-            .storage_collections
-            .collection_metadata(description.sink.from)?;
-        let to_storage_metadata = self.storage_collections.collection_metadata(id)?;
-
-        // Choose an as-of frontier for this execution of the sink. If the write frontier of the sink
-        // is strictly larger than its read hold, it must have at least written out its snapshot, and we can skip
-        // reading it; otherwise assume we may have to replay from the beginning.
-        let export_state = self.storage_collections.collection_frontiers(id)?;
-        let mut as_of = description.sink.as_of.clone();
-        as_of.join_assign(&export_state.implied_capability);
-        let with_snapshot = description.sink.with_snapshot
-            && !PartialOrder::less_than(&as_of, &export_state.write_frontier);
-
-        info!(
-            sink_id = %id,
-            from_id = %description.sink.from,
-            write_frontier = ?export_state.write_frontier,
-            ?as_of,
-            ?with_snapshot,
-            "run_export"
-        );
-
-        let cmd = RunSinkCommand {
-            id,
-            description: StorageSinkDesc {
-                from: description.sink.from,
-                from_desc: description.sink.from_desc.clone(),
-                connection: description.sink.connection.clone(),
-                envelope: description.sink.envelope,
-                as_of,
-                version: description.sink.version,
-                from_storage_metadata,
-                with_snapshot,
-                to_storage_metadata,
-                commit_interval: description.sink.commit_interval,
-            },
-        };
-
-        let storage_instance_id = description.instance_id.clone();
-
-        let instance = self
-            .instances
-            .get_mut(&storage_instance_id)
-            .ok_or_else(|| StorageError::ExportInstanceMissing {
-                storage_instance_id,
-                export_id: id,
-            })?;
-
-        instance.send(StorageCommand::RunSink(Box::new(cmd)));
-
-        Ok(())
-    }
-
-    /// Update introspection with the current frontiers of storage objects.
-    ///
-    /// This method is invoked by `Controller::maintain`, which we expect to be called once per
-    /// second during normal operation.
-    fn update_frontier_introspection(&mut self) {
-        let mut global_frontiers = BTreeMap::new();
-        let mut replica_frontiers = BTreeMap::new();
-
-        for collection_frontiers in self.storage_collections.active_collection_frontiers() {
-            let id = collection_frontiers.id;
-            let since = collection_frontiers.read_capabilities;
-            let upper = collection_frontiers.write_frontier;
-
-            let instance = self
-                .collections
-                .get(&id)
-                .and_then(|collection_state| match &collection_state.extra_state {
-                    CollectionStateExtra::Ingestion(ingestion) => Some(ingestion.instance_id),
-                    CollectionStateExtra::Export(export) => Some(export.cluster_id()),
-                    CollectionStateExtra::None => None,
-                })
-                .and_then(|i| self.instances.get(&i));
-
-            if let Some(instance) = instance {
-                for replica_id in instance.replica_ids() {
-                    replica_frontiers.insert((id, replica_id), upper.clone());
-                }
-            }
-
-            global_frontiers.insert(id, (since, upper));
-        }
-
-        let mut global_updates = Vec::new();
-        let mut replica_updates = Vec::new();
-
-        let mut push_global_update =
-            |id: GlobalId,
-             (since, upper): (Antichain<Timestamp>, Antichain<Timestamp>),
-             diff: Diff| {
-                let read_frontier = since.into_option().map_or(Datum::Null, |t| t.into());
-                let write_frontier = upper.into_option().map_or(Datum::Null, |t| t.into());
-                let row = Row::pack_slice(&[
-                    Datum::String(&id.to_string()),
-                    read_frontier,
-                    write_frontier,
-                ]);
-                global_updates.push((row, diff));
-            };
-
-        let mut push_replica_update =
-            |(id, replica_id): (GlobalId, ReplicaId), upper: Antichain<Timestamp>, diff: Diff| {
-                let write_frontier = upper.into_option().map_or(Datum::Null, |t| t.into());
-                let row = Row::pack_slice(&[
-                    Datum::String(&id.to_string()),
-                    Datum::String(&replica_id.to_string()),
-                    write_frontier,
-                ]);
-                replica_updates.push((row, diff));
-            };
-
-        let mut old_global_frontiers =
-            std::mem::replace(&mut self.recorded_frontiers, global_frontiers);
-        for (&id, new) in &self.recorded_frontiers {
-            match old_global_frontiers.remove(&id) {
-                Some(old) if &old != new => {
-                    push_global_update(id, new.clone(), Diff::ONE);
-                    push_global_update(id, old, Diff::MINUS_ONE);
-                }
-                Some(_) => (),
-                None => push_global_update(id, new.clone(), Diff::ONE),
-            }
-        }
-        for (id, old) in old_global_frontiers {
-            push_global_update(id, old, Diff::MINUS_ONE);
-        }
-
-        let mut old_replica_frontiers =
-            std::mem::replace(&mut self.recorded_replica_frontiers, replica_frontiers);
-        for (&key, new) in &self.recorded_replica_frontiers {
-            match old_replica_frontiers.remove(&key) {
-                Some(old) if &old != new => {
-                    push_replica_update(key, new.clone(), Diff::ONE);
-                    push_replica_update(key, old, Diff::MINUS_ONE);
-                }
-                Some(_) => (),
-                None => push_replica_update(key, new.clone(), Diff::ONE),
-            }
-        }
-        for (key, old) in old_replica_frontiers {
-            push_replica_update(key, old, Diff::MINUS_ONE);
-        }
-
-        let id = self.introspection_ids[&IntrospectionType::Frontiers];
-        self.collection_manager
-            .differential_append(id, global_updates);
-
-        let id = self.introspection_ids[&IntrospectionType::ReplicaFrontiers];
-        self.collection_manager
-            .differential_append(id, replica_updates);
     }
 
     /// Refresh the wallclock lag introspection and metrics with the current lag values.
@@ -3710,11 +2121,7 @@ where
             if let Some(stash) = &mut collection.wallclock_lag_histogram_stash {
                 let bucket = lag.map_seconds(|secs| secs.next_power_of_two());
 
-                let instance_id = match &collection.extra_state {
-                    CollectionStateExtra::Ingestion(i) => Some(i.instance_id),
-                    CollectionStateExtra::Export(e) => Some(e.cluster_id()),
-                    CollectionStateExtra::None => None,
-                };
+                let instance_id = collection.extra_state.instance_id();
                 let workload_class = instance_id
                     .and_then(|id| self.instances.get(&id))
                     .and_then(|i| i.workload_class.clone());
@@ -3820,13 +2227,10 @@ where
     /// This method is invoked roughly once per second during normal operation. It is a good place
     /// for tasks that need to run periodically, such as state cleanup or updating of metrics.
     fn maintain(&mut self) {
-        self.update_frontier_introspection();
-        self.refresh_wallclock_lag();
-
-        // Perform instance maintenance work.
-        for instance in self.instances.values_mut() {
-            instance.refresh_state_metrics();
+        if let Some(sampler) = &self.storage_frontier_observations {
+            sampler.sample();
         }
+        self.refresh_wallclock_lag();
     }
 }
 
@@ -3834,8 +2238,6 @@ impl From<&IntrospectionType> for CollectionManagerKind {
     fn from(value: &IntrospectionType) -> Self {
         match value {
             IntrospectionType::ShardMapping
-            | IntrospectionType::Frontiers
-            | IntrospectionType::ReplicaFrontiers
             | IntrospectionType::StorageSourceStatistics
             | IntrospectionType::StorageSinkStatistics
             | IntrospectionType::ComputeDependencies
@@ -3858,7 +2260,10 @@ impl From<&IntrospectionType> for CollectionManagerKind {
             | IntrospectionType::StatementExecutionHistory
             | IntrospectionType::SessionHistory
             | IntrospectionType::StatementLifecycleHistory
-            | IntrospectionType::SqlText => CollectionManagerKind::AppendOnly,
+            | IntrospectionType::SqlText
+            | IntrospectionType::StorageStatuses
+            | IntrospectionType::ReplicaFrontierObservations
+            | IntrospectionType::StorageFrontierObservations => CollectionManagerKind::AppendOnly,
         }
     }
 }
@@ -3890,36 +2295,6 @@ async fn snapshot_statistics(
         // or don't need to truncate (respectively).
         _ => Vec::new(),
     }
-}
-
-async fn read_handle_for_snapshot(
-    persist: &PersistClientCache,
-    id: GlobalId,
-    metadata: &CollectionMetadata,
-) -> Result<ReadHandle<SourceData, (), Timestamp, StorageDiff>, StorageError> {
-    let persist_client = persist
-        .open(metadata.persist_location.clone())
-        .await
-        .unwrap();
-
-    // We create a new read handle every time someone requests a snapshot and then immediately
-    // expire it instead of keeping a read handle permanently in our state to avoid having it
-    // heartbeat continously. The assumption is that calls to snapshot are rare and therefore
-    // worth it to always create a new handle.
-    let read_handle = persist_client
-        .open_leased_reader::<SourceData, (), _, _>(
-            metadata.data_shard,
-            Arc::new(metadata.relation_desc.clone()),
-            Arc::new(UnitSchema),
-            Diagnostics {
-                shard_name: id.to_string(),
-                handle_purpose: format!("snapshot {}", id),
-            },
-            USE_CRITICAL_SINCE_SNAPSHOT.get(persist_client.dyncfgs()),
-        )
-        .await
-        .expect("invalid persist usage");
-    Ok(read_handle)
 }
 
 /// State maintained about individual collections.
@@ -3983,40 +2358,35 @@ impl CollectionState {
 /// Additional state that the controller maintains for select collection types.
 #[derive(Debug)]
 enum CollectionStateExtra {
-    Ingestion(IngestionState),
-    Export(ExportState),
+    /// Observation state only, without installation holds or capability policy.
+    Native {
+        instance_id: StorageInstanceId,
+        hydrated_on: BTreeSet<ReplicaId>,
+    },
     None,
 }
 
-/// State maintained about ingestions and ingestion exports
-#[derive(Debug)]
-struct IngestionState {
-    /// Really only for keeping track of changes to the `derived_since`.
-    pub read_capabilities: MutableAntichain<Timestamp>,
+impl CollectionStateExtra {
+    fn instance_id(&self) -> Option<StorageInstanceId> {
+        match self {
+            Self::Native { instance_id, .. } => Some(*instance_id),
+            Self::None => None,
+        }
+    }
 
-    /// The current since frontier, derived from `write_frontier` using
-    /// `hold_policy`.
-    pub derived_since: Antichain<Timestamp>,
+    fn hydrated_on(&self) -> Option<&BTreeSet<ReplicaId>> {
+        match self {
+            Self::Native { hydrated_on, .. } => Some(hydrated_on),
+            Self::None => None,
+        }
+    }
 
-    /// Holds that this ingestion (or ingestion export) has on its dependencies.
-    pub dependency_read_holds: Vec<ReadHold>,
-
-    /// Reported write frontier.
-    pub write_frontier: Antichain<Timestamp>,
-
-    /// The policy that drives how we downgrade our read hold. That is how we
-    /// derive our since from our upper.
-    ///
-    /// This is a _storage-controller-internal_ policy used to derive its
-    /// personal read hold on the collection. It should not be confused with any
-    /// read policies that the adapter might install at [StorageCollections].
-    pub hold_policy: ReadPolicy,
-
-    /// The ID of the instance in which the ingestion is running.
-    pub instance_id: StorageInstanceId,
-
-    /// Set of replica IDs on which this ingestion is hydrated.
-    pub hydrated_on: BTreeSet<ReplicaId>,
+    fn hydrated_on_mut(&mut self) -> Option<&mut BTreeSet<ReplicaId>> {
+        match self {
+            Self::Native { hydrated_on, .. } => Some(hydrated_on),
+            Self::None => None,
+        }
+    }
 }
 
 /// A description of a status history collection.
@@ -4037,11 +2407,15 @@ enum StatusHistoryRetentionPolicy {
 
 fn source_status_history_desc(
     params: &StorageParameters,
-) -> StatusHistoryDesc<(GlobalId, Option<ReplicaId>)> {
+) -> StatusHistoryDesc<(GlobalId, Option<ReplicaId>, Option<u64>)> {
     let desc = &MZ_SOURCE_STATUS_HISTORY_DESC;
     let (source_id_idx, _) = desc.get_by_name(&"source_id".into()).expect("exists");
     let (replica_id_idx, _) = desc.get_by_name(&"replica_id".into()).expect("exists");
     let (time_idx, _) = desc.get_by_name(&"occurred_at".into()).expect("exists");
+
+    let (generation_idx, _) = desc
+        .get_by_name(&"deployment_generation".into())
+        .expect("exists");
 
     StatusHistoryDesc {
         retention_policy: StatusHistoryRetentionPolicy::LastN(
@@ -4058,6 +2432,7 @@ fn source_status_history_desc(
                             .expect("ReplicaId column"),
                     )
                 },
+                (!datums[generation_idx].is_null()).then(|| datums[generation_idx].unwrap_uint64()),
             )
         }),
         extract_time: Box::new(move |datums| datums[time_idx].unwrap_timestamptz()),
@@ -4066,11 +2441,15 @@ fn source_status_history_desc(
 
 fn sink_status_history_desc(
     params: &StorageParameters,
-) -> StatusHistoryDesc<(GlobalId, Option<ReplicaId>)> {
+) -> StatusHistoryDesc<(GlobalId, Option<ReplicaId>, Option<u64>)> {
     let desc = &MZ_SINK_STATUS_HISTORY_DESC;
     let (sink_id_idx, _) = desc.get_by_name(&"sink_id".into()).expect("exists");
     let (replica_id_idx, _) = desc.get_by_name(&"replica_id".into()).expect("exists");
     let (time_idx, _) = desc.get_by_name(&"occurred_at".into()).expect("exists");
+
+    let (generation_idx, _) = desc
+        .get_by_name(&"deployment_generation".into())
+        .expect("exists");
 
     StatusHistoryDesc {
         retention_policy: StatusHistoryRetentionPolicy::LastN(
@@ -4087,6 +2466,7 @@ fn sink_status_history_desc(
                             .expect("ReplicaId column"),
                     )
                 },
+                (!datums[generation_idx].is_null()).then(|| datums[generation_idx].unwrap_uint64()),
             )
         }),
         extract_time: Box::new(move |datums| datums[time_idx].unwrap_timestamptz()),
@@ -4109,11 +2489,17 @@ fn privatelink_status_history_desc(params: &StorageParameters) -> StatusHistoryD
     }
 }
 
-fn replica_status_history_desc(params: &StorageParameters) -> StatusHistoryDesc<(GlobalId, u64)> {
+fn replica_status_history_desc(
+    params: &StorageParameters,
+) -> StatusHistoryDesc<(GlobalId, u64, Option<u64>)> {
     let desc = &REPLICA_STATUS_HISTORY_DESC;
     let (replica_idx, _) = desc.get_by_name(&"replica_id".into()).expect("exists");
     let (process_idx, _) = desc.get_by_name(&"process_id".into()).expect("exists");
     let (time_idx, _) = desc.get_by_name(&"occurred_at".into()).expect("exists");
+
+    let (generation_idx, _) = desc
+        .get_by_name(&"deployment_generation".into())
+        .expect("exists");
 
     StatusHistoryDesc {
         retention_policy: StatusHistoryRetentionPolicy::TimeWindow(
@@ -4123,22 +2509,516 @@ fn replica_status_history_desc(params: &StorageParameters) -> StatusHistoryDesc<
             (
                 GlobalId::from_str(datums[replica_idx].unwrap_str()).expect("GlobalId column"),
                 datums[process_idx].unwrap_uint64(),
+                (!datums[generation_idx].is_null()).then(|| datums[generation_idx].unwrap_uint64()),
             )
         }),
         extract_time: Box::new(move |datums| datums[time_idx].unwrap_timestamptz()),
     }
 }
 
-/// Replace one antichain with another, tracking the overall changes in the returned `ChangeBatch`.
-fn swap_updates(
-    from: &mut Antichain<Timestamp>,
-    mut replace_with: Antichain<Timestamp>,
-) -> ChangeBatch<Timestamp> {
-    let mut update = ChangeBatch::new();
-    if PartialOrder::less_equal(from, &replace_with) {
-        update.extend(replace_with.iter().map(|time| (*time, 1)));
-        std::mem::swap(from, &mut replace_with);
-        update.extend(replace_with.iter().map(|time| (*time, -1)));
+#[cfg(test)]
+mod tests {
+    use mz_build_info::DUMMY_BUILD_INFO;
+    use mz_ore::now::SYSTEM_TIME;
+    use mz_persist_client::cfg::PersistConfig;
+    use mz_persist_client::rpc::PubSubClientConnection;
+    use mz_secrets::InMemorySecretsController;
+    use mz_storage_client::storage_collections::StorageCollectionsImpl;
+    use mz_storage_types::connections::{KafkaConnection, Tunnel};
+    use mz_storage_types::sinks::{
+        KafkaIdStyle, KafkaSinkCompressionType, KafkaSinkConnection, KafkaSinkFormat,
+        KafkaSinkFormatType, SinkEnvelope, StorageSinkDesc,
+    };
+
+    use super::*;
+
+    struct TestTxn(ShardId);
+
+    #[async_trait]
+    impl StorageTxn for TestTxn {
+        fn get_collection_metadata(&self) -> BTreeMap<GlobalId, ShardId> {
+            BTreeMap::new()
+        }
+        fn insert_collection_metadata(
+            &mut self,
+            _: BTreeMap<GlobalId, ShardId>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        fn delete_collection_metadata(
+            &mut self,
+            _: BTreeSet<GlobalId>,
+        ) -> Vec<(GlobalId, ShardId)> {
+            unimplemented!()
+        }
+        fn get_unfinalized_shards(&self) -> BTreeSet<ShardId> {
+            BTreeSet::new()
+        }
+        fn insert_unfinalized_shards(&mut self, _: BTreeSet<ShardId>) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        fn remove_unfinalized_shards(&mut self, _: BTreeSet<ShardId>) {
+            unimplemented!()
+        }
+        fn get_txn_wal_shard(&self) -> Option<ShardId> {
+            Some(self.0)
+        }
+        fn write_txn_wal_shard(&mut self, _: ShardId) -> Result<(), StorageError> {
+            unimplemented!()
+        }
     }
-    update
+
+    fn frontier(ts: u64) -> Antichain<Timestamp> {
+        Antichain::from_elem(ts.into())
+    }
+
+    mod native;
+
+    pub(super) async fn test_controller(
+        read_only: bool,
+    ) -> (Controller, Arc<StorageCollectionsImpl>, PersistClient) {
+        let registry = MetricsRegistry::new();
+        let (controller, collections, persist, _peer) =
+            test_controller_with_peer(read_only, registry).await;
+        (controller, collections, persist)
+    }
+
+    pub(super) async fn test_controller_with_peer(
+        read_only: bool,
+        registry: MetricsRegistry,
+    ) -> (
+        Controller,
+        Arc<StorageCollectionsImpl>,
+        PersistClient,
+        PersistClient,
+    ) {
+        let location = PersistLocation {
+            blob_uri: "mem://".parse().unwrap(),
+            consensus_uri: "mem://".parse().unwrap(),
+        };
+        let mut config = PersistConfig::new_default_configs(&DUMMY_BUILD_INFO, SYSTEM_TIME.clone());
+        config.critical_downgrade_interval = Duration::ZERO;
+        let mut cache =
+            PersistClientCache::new(config, &registry, |_, _| PubSubClientConnection::noop());
+        let peer = cache.open(location.clone()).await.unwrap();
+        cache.clear_state_cache();
+        let cache = Arc::new(cache);
+        let persist = cache.open(location.clone()).await.unwrap();
+        let secrets_reader = Arc::new(InMemorySecretsController::new());
+        let context = ConnectionContext::for_tests(secrets_reader);
+        let txns_metrics = Arc::new(TxnMetrics::new(&registry));
+        let txn = TestTxn(ShardId::new());
+        let collections = Arc::new(
+            StorageCollectionsImpl::new(
+                location.clone(),
+                Arc::clone(&cache),
+                &registry,
+                SYSTEM_TIME.clone(),
+                Arc::clone(&txns_metrics),
+                read_only,
+                context.clone(),
+                &txn,
+            )
+            .await,
+        );
+        let controller = Controller::new(
+            location,
+            cache,
+            SYSTEM_TIME.clone(),
+            WallclockLagFn::new(SYSTEM_TIME.clone()),
+            txns_metrics,
+            read_only,
+            0,
+            &registry,
+            ControllerMetrics::new(&registry),
+            context,
+            &txn,
+            Arc::<StorageCollectionsImpl>::clone(&collections),
+        )
+        .await;
+        (controller, collections, persist, peer)
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn history_retention_preserves_replica_owned_current_statuses() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (controller, collections, persist) = test_controller(false).await;
+            let status_row = |seconds, incarnation, status| {
+                Row::pack_slice(&[
+                    Datum::TimestampTz(
+                        DateTime::from_timestamp(seconds, 0)
+                            .unwrap()
+                            .try_into()
+                            .unwrap(),
+                    ),
+                    Datum::String("u1"),
+                    Datum::String(status),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::String("u1"),
+                    Datum::UInt64(0),
+                    Datum::UInt64(incarnation),
+                ])
+            };
+            // Wall clocks can move backwards between client incarnations.
+            // History retention orders by time, not by execution provenance.
+            let predecessor = status_row(20, 1, "stalled");
+            let successor = status_row(10, 2, "running");
+            for (id, introspection_type, desc, expected) in [
+                (
+                    GlobalId::System(1),
+                    IntrospectionType::SourceStatusHistory,
+                    MZ_SOURCE_STATUS_HISTORY_DESC.clone(),
+                    vec![Row::pack(predecessor.iter().take(7))],
+                ),
+                (
+                    GlobalId::System(2),
+                    IntrospectionType::StorageStatuses,
+                    mz_storage_client::healthcheck::MZ_STORAGE_STATUSES_RAW_DESC.clone(),
+                    vec![predecessor.clone(), successor.clone()],
+                ),
+            ] {
+                let shard = ShardId::new();
+                let metadata = StorageMetadata {
+                    collection_metadata: [(id, shard)].into_iter().collect(),
+                    compaction_bounds: [(id, frontier(0))].into_iter().collect(),
+                    ..Default::default()
+                };
+                let mut description = CollectionDescription::for_other(desc.clone(), None);
+                description.data_source = DataSource::Introspection(introspection_type);
+                collections
+                    .create_collections_for_bootstrap(
+                        &metadata,
+                        None,
+                        vec![(id, description)],
+                        &BTreeSet::new(),
+                    )
+                    .await
+                    .unwrap();
+                let mut writer = persist
+                    .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                        shard,
+                        Arc::new(desc.clone()),
+                        Arc::new(UnitSchema),
+                        Diagnostics::for_tests(),
+                    )
+                    .await
+                    .unwrap();
+                writer
+                    .compare_and_append(
+                        [predecessor.clone(), successor.clone()].map(|row| {
+                            let row =
+                                if introspection_type == IntrospectionType::SourceStatusHistory {
+                                    Row::pack(row.iter().take(7))
+                                } else {
+                                    row
+                                };
+                            ((SourceData(Ok(row)), ()), Timestamp::MIN, 1)
+                        }),
+                        frontier(0),
+                        frontier(1),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                // Exercise both startup and joining a shard already prepared by
+                // another collection-manager task.
+                for _ in 0..2 {
+                    let mut parameters = controller.config.parameters.clone();
+                    parameters.keep_n_source_status_history_entries = 1;
+                    controller
+                        .collection_manager
+                        .register_append_only_collection(
+                            id,
+                            writer,
+                            false,
+                            Some(AppendOnlyIntrospectionConfig {
+                                introspection_type,
+                                config_set: Arc::clone(controller.config.config_set()),
+                                parameters,
+                                storage_collections: Arc::clone(&controller.storage_collections),
+                            }),
+                        );
+                    // The task prepares before servicing append requests. An
+                    // empty acknowledged append is a barrier without adding rows.
+                    controller
+                        .collection_manager
+                        .monotonic_appender(id)
+                        .unwrap()
+                        .append(Vec::new())
+                        .await
+                        .unwrap();
+                    let mut actual = collections.snapshot_latest(id).await.unwrap();
+                    let mut expected = expected.clone();
+                    actual.sort();
+                    expected.sort();
+                    assert_eq!(actual, expected, "{introspection_type:?}");
+                    controller
+                        .collection_manager
+                        .unregister_collection(id)
+                        .await;
+                    writer = persist
+                        .open_writer(
+                            shard,
+                            Arc::new(desc.clone()),
+                            Arc::new(UnitSchema),
+                            Diagnostics::for_tests(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                writer.expire().await;
+            }
+        })
+        .await
+        .expect("status preparation must complete");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn status_history_retention_keeps_latest_five_per_key() {
+        let (controller, collections, persist) = test_controller(false).await;
+        let mut parameters = controller.config.parameters.clone();
+        parameters.keep_n_source_status_history_entries = 5;
+        parameters.keep_n_sink_status_history_entries = 5;
+        for (id, introspection_type, desc, history_desc) in [
+            (
+                GlobalId::System(1),
+                IntrospectionType::SourceStatusHistory,
+                MZ_SOURCE_STATUS_HISTORY_DESC.clone(),
+                source_status_history_desc(&parameters),
+            ),
+            (
+                GlobalId::System(2),
+                IntrospectionType::SinkStatusHistory,
+                MZ_SINK_STATUS_HISTORY_DESC.clone(),
+                sink_status_history_desc(&parameters),
+            ),
+        ] {
+            let shard = ShardId::new();
+            let metadata = StorageMetadata {
+                collection_metadata: [(id, shard)].into_iter().collect(),
+                compaction_bounds: [(id, frontier(0))].into_iter().collect(),
+                ..Default::default()
+            };
+            let mut description = CollectionDescription::for_other(desc.clone(), None);
+            description.data_source = DataSource::Introspection(introspection_type);
+            collections
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(id, description)],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+            let mut writer = persist
+                .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    Arc::new(desc),
+                    Arc::new(UnitSchema),
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .unwrap();
+            let mut rows = Vec::new();
+            let mut expected = Vec::new();
+            // Vary each key dimension independently, including shared provenance.
+            // Insert out of timestamp order so retaining any five rows is insufficient.
+            for object in ["u1", "u2"] {
+                for replica in [Datum::Null, Datum::String("u1"), Datum::String("u2")] {
+                    for generation in [Datum::Null, Datum::UInt64(0), Datum::UInt64(1)] {
+                        for seconds in [7, 1, 6, 2, 5, 3, 4] {
+                            let row = Row::pack_slice(&[
+                                Datum::TimestampTz(
+                                    DateTime::from_timestamp(seconds, 0)
+                                        .unwrap()
+                                        .try_into()
+                                        .unwrap(),
+                                ),
+                                Datum::String(object),
+                                Datum::String("running"),
+                                Datum::Null,
+                                Datum::Null,
+                                replica,
+                                generation,
+                            ]);
+                            if seconds >= 3 {
+                                expected.push(row.clone());
+                            }
+                            rows.push(((SourceData(Ok(row)), ()), Timestamp::MIN, 1));
+                        }
+                    }
+                }
+            }
+            writer
+                .compare_and_append(rows, frontier(0), frontier(1))
+                .await
+                .unwrap()
+                .unwrap();
+            // No publishers race this explicit prune. Advancing the upper proves
+            // the pass committed, rather than skipping a stale snapshot.
+            collection_mgmt::partially_truncate_status_history(
+                id,
+                introspection_type,
+                &mut writer,
+                history_desc,
+                SYSTEM_TIME.clone(),
+                &controller.storage_collections,
+            )
+            .await;
+            assert_eq!(writer.fetch_recent_upper().await, &frontier(2));
+            let mut actual = collections.snapshot_latest(id).await.unwrap();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "{introspection_type:?}");
+            writer.expire().await;
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn drop_tables_after_read_state_retired() {
+        let (mut controller, collections, _) = test_controller(false).await;
+        let table = GlobalId::User(1);
+        let source = GlobalId::User(2);
+        let unknown = GlobalId::User(99);
+        let mut descriptions = vec![
+            (
+                table,
+                CollectionDescription::for_table(RelationDesc::empty()),
+            ),
+            (
+                source,
+                CollectionDescription::for_other(RelationDesc::empty(), None),
+            ),
+        ];
+        for (id, typ, desc) in [
+            (
+                GlobalId::System(2),
+                IntrospectionType::SourceStatusHistory,
+                MZ_SOURCE_STATUS_HISTORY_DESC.clone(),
+            ),
+            (
+                GlobalId::System(3),
+                IntrospectionType::SinkStatusHistory,
+                MZ_SINK_STATUS_HISTORY_DESC.clone(),
+            ),
+        ] {
+            let mut description = CollectionDescription::for_other(desc, None);
+            description.data_source = DataSource::Introspection(typ);
+            descriptions.push((id, description));
+        }
+        let mut metadata = StorageMetadata {
+            collection_metadata: descriptions
+                .iter()
+                .map(|(id, _)| (*id, ShardId::new()))
+                .collect(),
+            compaction_bounds: descriptions
+                .iter()
+                .map(|(id, _)| (*id, frontier(0)))
+                .collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                descriptions,
+                &BTreeSet::new(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Committed catalog removal and table forgetting can retire read accounting
+        // before the controller is asked to clean up execution state.
+        for id in [table, source] {
+            metadata.collection_metadata.remove(&id);
+            metadata.compaction_bounds.remove(&id);
+        }
+        collections.drop_collections_unvalidated(&metadata, vec![table, source]);
+        for retired in [table, source] {
+            assert!(matches!(
+                collections.check_exists(retired),
+                Err(StorageError::IdentifierMissing(id)) if id == retired
+            ));
+            assert!(controller.collection(retired).is_ok());
+        }
+        assert!(matches!(
+            controller.collection(table).unwrap().data_source,
+            DataSource::Table
+        ));
+
+        // Validate the whole batch before performing any execution cleanup.
+        assert!(matches!(
+            controller.drop_tables(&metadata, vec![table, unknown], true),
+            Err(StorageError::IdentifierMissing(id)) if id == unknown
+        ));
+        assert!(matches!(
+            controller.drop_sources(&metadata, vec![source, unknown], true),
+            Err(StorageError::IdentifierMissing(id)) if id == unknown
+        ));
+        assert!(controller.collection(table).is_ok());
+        assert!(controller.collection(source).is_ok());
+
+        controller
+            .drop_tables(&metadata, vec![table], true)
+            .unwrap();
+        assert!(matches!(
+            controller.collection(table),
+            Err(StorageError::IdentifierMissing(id)) if id == table
+        ));
+        controller
+            .drop_sources(&metadata, vec![source], true)
+            .unwrap();
+        assert!(matches!(
+            controller.collection(source),
+            Err(StorageError::IdentifierMissing(id)) if id == source
+        ));
+        controller.process().unwrap();
+    }
+
+    fn export_description(from: GlobalId) -> ExportDescription {
+        ExportDescription {
+            sink: StorageSinkDesc {
+                from,
+                from_desc: RelationDesc::empty(),
+                connection: StorageSinkConnection::Kafka(KafkaSinkConnection {
+                    connection_id: mz_repr::CatalogItemId::System(1),
+                    connection: KafkaConnection {
+                        brokers: Default::default(),
+                        default_tunnel: Tunnel::Direct,
+                        progress_topic: Default::default(),
+                        progress_topic_options: Default::default(),
+                        options: Default::default(),
+                        tls: Default::default(),
+                        sasl: Default::default(),
+                    },
+                    format: KafkaSinkFormat {
+                        key_format: None,
+                        value_format: KafkaSinkFormatType::Text,
+                    },
+                    relation_key_indices: None,
+                    key_desc_and_indices: None,
+                    headers_index: None,
+                    value_desc: RelationDesc::empty(),
+                    partition_by: Default::default(),
+                    topic: Default::default(),
+                    topic_options: Default::default(),
+                    compression_type: KafkaSinkCompressionType::None,
+                    progress_group_id: KafkaIdStyle::Legacy,
+                    transactional_id: KafkaIdStyle::Legacy,
+                    topic_metadata_refresh_interval: Default::default(),
+                }),
+                with_snapshot: true,
+                version: 0,
+                envelope: SinkEnvelope::Upsert,
+                as_of: frontier(5),
+                from_storage_metadata: (),
+                to_storage_metadata: (),
+                commit_interval: Default::default(),
+            },
+            instance_id: StorageInstanceId::system(1).unwrap(),
+        }
+    }
 }
