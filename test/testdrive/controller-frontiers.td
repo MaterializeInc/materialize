@@ -13,6 +13,10 @@
 # These tests rely on testdrive's retry feature, as they query introspection
 # sources whose data might not be immediately available.
 
+# Observe advancement within the existing introspection retry budget.
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM SET catalog_read_protection_publish_interval = '1s'
+
 > DROP CLUSTER IF EXISTS test
 > DROP CLUSTER IF EXISTS test_source
 
@@ -58,6 +62,66 @@ mv1 r2
     frontiers.write_frontier > 0
 mv1
 
+# The unindexed path can push the ID predicate into the heterogeneous catalog
+# input. It must return the same frontier without decoding other record kinds.
+> SET auto_route_catalog_queries = false
+
+> SELECT
+    mvs.name
+  FROM mz_internal.mz_frontiers frontiers
+  JOIN mz_materialized_views mvs
+    ON frontiers.object_id = mvs.id
+  WHERE
+    frontiers.object_id LIKE 'u%' AND
+    frontiers.read_frontier > 0 AND
+    frontiers.write_frontier > 0
+mv1
+
+> RESET auto_route_catalog_queries
+
+
+# A targeted MV reports its actual replica, not every replica that shares the
+# persisted output. Replacement keeps the predecessor alias, but that alias
+# must not acquire a current replica frontier from the successor's storage upper.
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM SET enable_replica_targeted_materialized_views = true
+
+> CREATE MATERIALIZED VIEW frontier_pinned IN CLUSTER test REPLICA r1 AS SELECT * FROM t1
+
+> SELECT replicas.name
+  FROM mz_cluster_replica_frontiers frontiers
+  JOIN mz_internal.mz_object_global_ids ids ON ids.global_id = frontiers.object_id
+  JOIN mz_objects objects ON objects.id = ids.id
+  JOIN mz_cluster_replicas replicas ON replicas.id = frontiers.replica_id
+  WHERE objects.name = 'frontier_pinned'
+r1
+
+> CREATE REPLACEMENT MATERIALIZED VIEW frontier_replacement FOR frontier_pinned
+  IN CLUSTER test REPLICA r2 AS SELECT * FROM t1
+> ALTER MATERIALIZED VIEW frontier_pinned APPLY REPLACEMENT frontier_replacement
+
+> SELECT count(*)
+  FROM mz_internal.mz_object_global_ids ids
+  JOIN mz_objects objects ON objects.id = ids.id
+  WHERE objects.name = 'frontier_pinned'
+2
+
+> SELECT replicas.name
+  FROM mz_cluster_replica_frontiers frontiers
+  JOIN mz_internal.mz_object_global_ids ids ON ids.global_id = frontiers.object_id
+  JOIN mz_objects objects ON objects.id = ids.id
+  JOIN mz_cluster_replicas replicas ON replicas.id = frontiers.replica_id
+  WHERE objects.name = 'frontier_pinned'
+r2
+
+> SELECT * FROM frontier_pinned
+1
+
+> DROP MATERIALIZED VIEW frontier_pinned
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM RESET enable_replica_targeted_materialized_views
 
 # Test that frontiers of indexes are reported.
 
@@ -206,7 +270,8 @@ r2
 source1_tbl
 t1
 
-# Test that the frontiers of storage-managed collections are reported.
+# Test that storage-managed observation collections have frontiers. The public
+# mz_frontiers relation is a view, not a storage collection of its own.
 
 > SELECT
     sources.name
@@ -214,10 +279,10 @@ t1
   JOIN mz_sources sources
     ON frontiers.object_id = sources.id
   WHERE
-    sources.name = 'mz_frontiers' AND
+    sources.name = 'mz_storage_frontier_observations' AND
     frontiers.read_frontier > 0 AND
     frontiers.write_frontier > 0
-mz_frontiers
+mz_storage_frontier_observations
 
 # Test that frontiers are added when replicas are created.
 
@@ -330,15 +395,17 @@ r3 <null>
   FROM mz_internal.mz_frontiers frontiers
   WHERE object_id LIKE 'u%'
 
-# Test that frontiers are correctly initialized for collections on clusters
-# with zero replicas.
+# An index on a cluster that has never had a replica has no observed frontiers.
+# Missing observations are not empty frontiers (which would be reported as NULL).
 
 > CREATE CLUSTER empty SIZE 'scale=1,workers=1', REPLICATION FACTOR 0
 > CREATE TABLE t2 (a int)
 > CREATE INDEX idx2 IN CLUSTER empty ON t2 (a)
 
-> SELECT read_frontier > 0, read_frontier = write_frontier
+> SELECT read_frontier, write_frontier
   FROM mz_internal.mz_frontiers
   JOIN mz_indexes ON (id = object_id)
   WHERE name = 'idx2'
-true true
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM RESET catalog_read_protection_publish_interval

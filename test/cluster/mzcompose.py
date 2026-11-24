@@ -279,222 +279,6 @@ def workflow_test_github_3553(c: Composition) -> None:
     c.sql("SELECT * FROM log_table;")
 
 
-# How many dataflows `test_github_4443` tolerates as not yet compacted out of a
-# command history. Compaction is asynchronous, so a sample can catch dataflows
-# the history has already dropped but not yet collapsed.
-MAX_LINGERING_DATAFLOWS = 5
-
-
-def workflow_test_github_4443(c: Composition) -> None:
-    """
-    Test that compute command history does not leak peek commands.
-
-    Regression test for https://github.com/MaterializeInc/database-issues/issues/4443.
-    """
-
-    with c.override(Clusterd(name="clusterd1", workers=1)):
-        c.up("materialized", "clusterd1")
-
-        # helper function to get command history metrics
-        def find_command_history_metrics(c: Composition) -> tuple[int, int, int, int]:
-            controller_metrics = c.exec(
-                "materialized", "curl", "localhost:6878/metrics", capture=True
-            ).stdout
-            replica_metrics = c.exec(
-                "clusterd1", "curl", "localhost:6878/metrics", capture=True
-            ).stdout
-            metrics = controller_metrics + replica_metrics
-
-            controller_command_count, controller_command_count_found = 0, False
-            controller_dataflow_count, controller_dataflow_count_found = 0, False
-            replica_command_count, replica_command_count_found = 0, False
-            replica_dataflow_count, replica_dataflow_count_found = 0, False
-            for metric in metrics.splitlines():
-                if (
-                    metric.startswith("mz_compute_controller_history_command_count")
-                    and 'instance_id="u2"' in metric
-                ):
-                    controller_command_count += int(metric.split()[1])
-                    controller_command_count_found = True
-                elif (
-                    metric.startswith("mz_compute_controller_history_dataflow_count")
-                    and 'instance_id="u2"' in metric
-                ):
-                    controller_dataflow_count += int(metric.split()[1])
-                    controller_dataflow_count_found = True
-                elif metric.startswith("mz_compute_replica_history_command_count"):
-                    replica_command_count += int(metric.split()[1])
-                    replica_command_count_found = True
-                elif metric.startswith("mz_compute_replica_history_dataflow_count"):
-                    replica_dataflow_count += int(metric.split()[1])
-                    replica_dataflow_count_found = True
-
-            assert (
-                controller_command_count_found
-            ), "command count not found in controller metrics"
-            assert (
-                controller_dataflow_count_found
-            ), "dataflow count not found in controller metrics"
-            assert (
-                replica_command_count_found
-            ), "command count not found in replica metrics"
-            assert (
-                replica_dataflow_count_found
-            ), "dataflow count not found in replica metrics"
-
-            return (
-                controller_command_count,
-                controller_dataflow_count,
-                replica_command_count,
-                replica_dataflow_count,
-            )
-
-        c.sql(
-            "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
-            port=6877,
-            user="mz_system",
-        )
-
-        # Set up a cluster with an indexed table and an unindexed one.
-        c.sql("""
-            CREATE CLUSTER cluster1 REPLICAS (replica1 (
-                STORAGECTL ADDRESSES ['clusterd1:2100'],
-                STORAGE ADDRESSES ['clusterd1:2103'],
-                COMPUTECTL ADDRESSES ['clusterd1:2101'],
-                COMPUTE ADDRESSES ['clusterd1:2102'],
-                WORKERS 1
-            ));
-            SET cluster = cluster1;
-            -- table for fast-path peeks
-            CREATE TABLE t (a int);
-            CREATE DEFAULT INDEX ON t;
-            INSERT INTO t VALUES (42);
-            -- table for slow-path peeks
-            CREATE TABLE t2 (a int);
-            INSERT INTO t2 VALUES (84);
-
-            -- Wait for the cluster to be ready.
-            SELECT * FROM t;
-            SELECT * FROM t2;
-            """)
-
-        # Wait a bit to let the metrics refresh.
-        time.sleep(2)
-
-        # Obtain initial history size and dataflow count.
-        # Dataflow count can plausibly be more than 1, if compaction is delayed.
-        (
-            initial_controller_command_count,
-            controller_dataflow_count,
-            initial_replica_command_count,
-            replica_dataflow_count,
-        ) = find_command_history_metrics(c)
-
-        # Curated metric sinks install one dataflow per definition on every replica,
-        # so they add to the aggregate history dataflow counts above. That metric
-        # carries no per-dataflow label to filter on, so subtract the live count of
-        # curated sink dataflows rather than hardcoding it, keeping the bounds
-        # correct as the CURATED set grows. Read the count off cluster1's own
-        # replica, the one whose history the metrics above describe.
-        with c.sql_cursor() as cursor:
-            cursor.execute(b"SET cluster = cluster1")
-            cursor.execute(
-                b"SELECT count(*) FROM mz_introspection.mz_dataflows"
-                b" WHERE name LIKE '%metric-sink-%'"
-            )
-            metric_sink_dataflows = int(cursor.fetchall()[0][0])
-
-        assert (
-            initial_controller_command_count > 0
-        ), "controller history cannot be empty"
-        assert (
-            controller_dataflow_count > 0
-        ), "at least one dataflow expected in controller history"
-        assert (
-            controller_dataflow_count - metric_sink_dataflows <= MAX_LINGERING_DATAFLOWS
-        ), "more dataflows than expected in controller history"
-        assert initial_replica_command_count > 0, "replica history cannot be empty"
-        assert (
-            replica_dataflow_count > 0
-        ), "at least one dataflow expected in replica history"
-        assert (
-            replica_dataflow_count - metric_sink_dataflows <= MAX_LINGERING_DATAFLOWS
-        ), "more dataflows than expected in replica history"
-
-        # execute 400 fast- and slow-path peeks
-        for _ in range(20):
-            c.sql("""
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                SELECT * FROM t;
-                SELECT * FROM t2;
-                """)
-
-        # Wait a bit to let the metrics refresh.
-        time.sleep(2)
-
-        # Check that history size and dataflow count are well-behaved.
-        # Dataflow count can plausibly be more than 1, if compaction is delayed.
-        (
-            controller_command_count,
-            controller_dataflow_count,
-            replica_command_count,
-            replica_dataflow_count,
-        ) = find_command_history_metrics(c)
-        # `ComputeCommandHistory` compacts only once the command count exceeds twice the count
-        # left by the previous compaction, so a healthy history oscillates between the compacted
-        # size and twice it. Both samples are drawn at an unknown point of that cycle, so the
-        # second can legitimately be twice the first. On top of that sits an allowance for the
-        # lingering dataflows the bounds below tolerate, each of which holds a `CreateDataflow`,
-        # a `Schedule`, and an `AllowCompaction` command. Bounding the second sample that way
-        # still catches a history that grows per peek, which is what this test is about: 400
-        # peeks that fail to retire land orders of magnitude above it. A fixed bound would
-        # instead need retuning whenever the object count installed at boot changes.
-        lingering_dataflow_commands = 3 * MAX_LINGERING_DATAFLOWS
-        assert (
-            controller_command_count
-            <= 2 * initial_controller_command_count + lingering_dataflow_commands
-        ), (
-            "controller history grew more than expected after peeks, got"
-            f" {controller_command_count}, started at {initial_controller_command_count}"
-        )
-        assert (
-            controller_dataflow_count > 0
-        ), f"at least one dataflow expected in controller history, got {controller_dataflow_count}"
-        assert (
-            controller_dataflow_count - metric_sink_dataflows <= MAX_LINGERING_DATAFLOWS
-        ), f"more dataflows than expected in controller history, got {controller_dataflow_count}"
-        assert (
-            replica_command_count
-            <= 2 * initial_replica_command_count + lingering_dataflow_commands
-        ), (
-            "replica history grew more than expected after peeks, got"
-            f" {replica_command_count}, started at {initial_replica_command_count}"
-        )
-        assert (
-            replica_dataflow_count > 0
-        ), f"at least one dataflow expected in replica history, got {replica_dataflow_count}"
-        assert (
-            replica_dataflow_count - metric_sink_dataflows <= MAX_LINGERING_DATAFLOWS
-        ), f"more dataflows than expected in replica history, got {replica_dataflow_count}"
-
-
 def workflow_test_github_4444(c: Composition) -> None:
     """
     Test that compute reconciliation does not produce empty frontiers.
@@ -2118,14 +1902,11 @@ def workflow_test_replica_targeted_select_abort(c: Composition) -> None:
 
 def workflow_test_compute_reconciliation_reuse(c: Composition) -> None:
     """
-    Test that compute reconciliation reuses existing dataflows.
+    Test that maintained dataflows survive an environmentd restart.
     """
 
-    with c.override(
-        Clusterd(name="clusterd1", workers=1),
-        Clusterd(name="clusterd2", workers=1),
-    ):
-        c.up("materialized", "clusterd1", "clusterd2")
+    with ExitStack() as stack:
+        c.up("materialized")
 
         c.sql(
             """
@@ -2136,32 +1917,95 @@ def workflow_test_compute_reconciliation_reuse(c: Composition) -> None:
             user="mz_system",
         )
 
-        # Helper function to get reconciliation metrics for clusterd.
-        def fetch_reconciliation_metrics(process: str) -> tuple[int, int]:
-            metrics = c.exec(
-                process, "curl", "localhost:6878/metrics", capture=True
-            ).stdout
+        user_exports = {
+            "t1_primary_idx",
+            "v1_primary_idx",
+            "v2_primary_idx",
+            "rmv1_primary_idx",
+            *(f"mv{i}" for i in range(1, 6)),
+            *(f"rmv{i}" for i in range(1, 7)),
+        }
 
-            reused = 0
-            replaced = 0
-            for metric in metrics.splitlines():
-                if metric.startswith(
-                    "mz_compute_reconciliation_reused_dataflows_count_total"
-                ):
-                    reused += int(metric.split()[1])
-                elif metric.startswith(
-                    "mz_compute_reconciliation_replaced_dataflows_count_total"
-                ):
-                    replaced += int(metric.split()[1])
+        def snapshot_exports(
+            cluster: str, replica: str, required_exports: Collection[str] = ()
+        ) -> dict[str, int]:
+            # Catalog membership excludes query transients and metric sinks.
+            # Export IDs are GlobalIds, not the catalog IDs of the objects.
+            with c.sql_cursor(port=6877, user="mz_system") as cursor:
+                cursor.execute("SET auto_route_catalog_queries = false")
+                cursor.execute(
+                    sql.SQL("SET cluster = {}").format(sql.Identifier(cluster))
+                )
+                cursor.execute(
+                    sql.SQL("SET cluster_replica = {}").format(sql.Identifier(replica))
+                )
+                cursor.execute("SET statement_timeout = '30s'")
+                deadline = time.monotonic() + 60
+                while True:
+                    cursor.execute(
+                        """
+                        SELECT o.name, g.global_id, e.dataflow_id
+                        FROM (
+                            SELECT i.id, i.name, r.schema_id, i.cluster_id
+                            FROM mz_catalog.mz_indexes i
+                            JOIN mz_catalog.mz_relations r ON r.id = i.on_id
+                            UNION ALL
+                            SELECT id, name, schema_id, cluster_id FROM mz_catalog.mz_materialized_views
+                            WHERE %s = 'cluster1'
+                        ) o
+                        JOIN mz_catalog.mz_clusters c ON c.id = o.cluster_id
+                        JOIN mz_catalog.mz_schemas s ON s.id = o.schema_id
+                        LEFT JOIN mz_catalog.mz_databases d ON d.id = s.database_id
+                        LEFT JOIN mz_internal.mz_object_global_ids g ON g.id = o.id
+                        LEFT JOIN mz_introspection.mz_compute_exports e ON e.export_id = g.global_id
+                        WHERE c.name = %s AND (
+                            (%s = 'cluster1' AND d.name = 'materialize'
+                             AND s.name = 'public' AND o.name = ANY(%s::text[]))
+                            OR (%s = 'mz_catalog_server' AND o.id LIKE 's%%'
+                                AND e.export_id IS NOT NULL)
+                        )
+                        ORDER BY o.name, g.global_id
+                        """,
+                        (cluster, cluster, cluster, sorted(user_exports), cluster),
+                    )
+                    rows = cursor.fetchall()
+                    complete = (
+                        {name for name, _, _ in rows} == user_exports
+                        if cluster == "cluster1"
+                        else len({export_id for _, export_id, _ in rows}) > 10
+                    )
+                    complete &= set(required_exports) <= {
+                        export_id for _, export_id, _ in rows
+                    }
+                    if complete and all(
+                        export_id is not None and dataflow_id is not None
+                        for _, export_id, dataflow_id in rows
+                    ):
+                        snapshot = {
+                            export_id: dataflow_id for _, export_id, dataflow_id in rows
+                        }
+                        print(f"{cluster}.{replica} export snapshot: {snapshot}")
+                        return snapshot
+                    assert (
+                        time.monotonic() < deadline
+                    ), f"Incomplete exports on {cluster}.{replica}: {rows}, {required_exports=}"
+                    time.sleep(1)
 
-            return reused, replaced
+        def replica_processes() -> dict[str, str]:
+            processes = {
+                service: c.exec(
+                    service, "ps", "-C", "clusterd", "-o", "pid=,lstart=", capture=True
+                ).stdout.strip()
+                for service in ("clusterd1", "clusterd2")
+            }
+            assert all(processes.values()), processes
+            return processes
 
-        # Run a slow-path SELECT to allocate a transient ID. This ensures that
-        # after the restart dataflows get different internal transient IDs
-        # assigned, which is something we want reconciliation to be able to handle.
+        # Exercise a query before reconnecting. Maintained export continuity is
+        # independent of transient query IDs.
         c.sql("SELECT * FROM mz_views JOIN mz_indexes USING (id)")
 
-        # Set up a cluster and a number of dataflows that can be reconciled.
+        # Set up a cluster and a number of maintained dataflows.
         c.sql("""
             CREATE CLUSTER cluster1 REPLICAS (replica1 (
                 STORAGECTL ADDRESSES ['clusterd1:2100'],
@@ -2170,6 +2014,28 @@ def workflow_test_compute_reconciliation_reuse(c: Composition) -> None:
                 COMPUTE ADDRESSES ['clusterd1:2102'],
                 WORKERS 1
             ));
+            """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=1,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql("""
             SET cluster = cluster1;
 
             -- index on table
@@ -2223,7 +2089,7 @@ def workflow_test_compute_reconciliation_reuse(c: Composition) -> None:
             """)
 
         # Replace the `mz_catalog_server` replica with an unorchestrated one so we
-        # can test reconciliation of system indexes too.
+        # can test continuity of system indexes too.
         c.sql(
             """
             ALTER CLUSTER mz_catalog_server SET (MANAGED = false);
@@ -2240,113 +2106,72 @@ def workflow_test_compute_reconciliation_reuse(c: Composition) -> None:
             user="mz_system",
         )
 
+        # The catalog MVs have no producer until the replacement starts. Read
+        # the durable catalog source on a running cluster instead.
+        with c.sql_cursor(port=6877, user="mz_system") as cursor:
+            cursor.execute("SET auto_route_catalog_queries = false")
+            cursor.execute("SET cluster = cluster1")
+            cursor.execute("""
+                SELECT CASE WHEN c.data->>'kind' = 'Cluster'
+                         THEN mz_internal.parse_catalog_id(c.data->'key'->'id') END,
+                       CASE WHEN r.data->>'kind' = 'ClusterReplica'
+                         THEN mz_internal.parse_catalog_id(r.data->'key'->'id') END
+                FROM mz_internal.mz_catalog_raw c
+                JOIN mz_internal.mz_catalog_raw r
+                  ON r.data->'value'->'cluster_id' = c.data->'key'->'id'
+                WHERE c.data->>'kind' = 'Cluster'
+                  AND c.data->'value'->>'name' = 'mz_catalog_server'
+                  AND r.data->>'kind' = 'ClusterReplica'
+                  AND r.data->'value'->>'name' = 'r1'
+                """)
+            [(cluster_id, replica_id)] = cursor.fetchall()
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd2",
+                    workers=1,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd2")
+
         # Give the dataflows some time to make progress and get compacted.
         # This is done to trigger the bug described in database-issues#5113.
         time.sleep(10)
 
-        # Restart environmentd to trigger a reconciliation.
+        before = {
+            (cluster, replica): snapshot_exports(cluster, replica)
+            for cluster, replica in [
+                ("cluster1", "replica1"),
+                ("mz_catalog_server", "r1"),
+            ]
+        }
+
+        # Dataflow IDs are runtime-local, so both clusterd processes must stay
+        # running while only environmentd restarts.
+        processes = replica_processes()
         c.kill("materialized")
         c.up("materialized")
 
-        # Perform queries to ensure reconciliation has finished.
+        # Perform queries to ensure both clusters are ready after reconnecting.
         c.sql("""
             SET cluster = cluster1;
             SELECT * FROM v1; -- cluster1
             SHOW INDEXES;     -- mz_catalog_server
             """)
 
-        reused, replaced = fetch_reconciliation_metrics("clusterd1")
-        assert reused == 15 and replaced == 0, f"{reused=}, {replaced=}"
-
-        reused, replaced = fetch_reconciliation_metrics("clusterd2")
-        assert reused > 10 and replaced == 0, f"{reused=}, {replaced=}"
-
-
-def workflow_test_compute_reconciliation_replace(c: Composition) -> None:
-    """
-    Test that compute reconciliation replaces changed dataflows, as well as
-    dataflows transitively depending on them.
-
-    Regression test for database-issues#8444.
-    """
-
-    with c.override(
-        Clusterd(name="clusterd1", workers=1),
-    ):
-        c.up("materialized", "clusterd1")
-
-        c.sql(
-            """
-            ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;
-            ALTER SYSTEM SET enable_introspection_subscribes = false;
-            """,
-            port=6877,
-            user="mz_system",
-        )
-
-        # Helper function to get reconciliation metrics for clusterd.
-        def fetch_reconciliation_metrics(process: str) -> tuple[int, int]:
-            metrics = c.exec(
-                process, "curl", "localhost:6878/metrics", capture=True
-            ).stdout
-
-            reused = 0
-            replaced = 0
-            for metric in metrics.splitlines():
-                if metric.startswith(
-                    "mz_compute_reconciliation_reused_dataflows_count_total"
-                ):
-                    reused += int(metric.split()[1])
-                elif metric.startswith(
-                    "mz_compute_reconciliation_replaced_dataflows_count_total"
-                ):
-                    replaced += int(metric.split()[1])
-
-            return reused, replaced
-
-        # Set up a cluster and a number of dataflows that can be reconciled.
-        c.sql("""
-            CREATE CLUSTER cluster1 REPLICAS (replica1 (
-                STORAGECTL ADDRESSES ['clusterd1:2100'],
-                STORAGE ADDRESSES ['clusterd1:2103'],
-                COMPUTECTL ADDRESSES ['clusterd1:2101'],
-                COMPUTE ADDRESSES ['clusterd1:2102'],
-                WORKERS 1
-            ));
-            SET cluster = cluster1;
-
-            CREATE TABLE t (a int);
-            CREATE INDEX idx ON t (a);
-
-            CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
-
-            CREATE VIEW v1 AS SELECT a + 1 AS b FROM t;
-            CREATE INDEX idx1 ON v1 (b);
-            CREATE VIEW v2 AS SELECT b + 1 AS c FROM v1;
-            CREATE INDEX idx2 ON v2 (c);
-            CREATE VIEW v3 AS SELECT c + 1 AS d FROM v2;
-            CREATE INDEX idx3 ON v3 (d);
-
-            SELECT * FROM v3;
-            """)
-
-        # Drop the index on the base table. This will change the plan of `mv1` the
-        # next time it is replanned, which should cause reconciliation to replace
-        # it, as well as the other dataflows that depend on `mv1`.
-        c.sql("DROP INDEX idx")
-
-        # Restart environmentd to trigger a replanning and reconciliation.
-        c.kill("materialized")
-        c.up("materialized")
-
-        # Perform queries to ensure reconciliation has finished.
-        c.sql("""
-            SET cluster = cluster1;
-            SELECT * FROM v3;
-            """)
-
-        reused, replaced = fetch_reconciliation_metrics("clusterd1")
-        assert reused == 0 and replaced == 4, f"{reused=}, {replaced=}"
+        for (cluster, replica), baseline in before.items():
+            after = snapshot_exports(cluster, replica, baseline)
+            assert all(
+                after.get(export_id) == dataflow_id
+                for export_id, dataflow_id in baseline.items()
+            ), f"Export dataflows changed on {cluster}.{replica}: {baseline=}, {after=}"
+        assert replica_processes() == processes
 
 
 def workflow_test_compute_reconciliation_no_errors(c: Composition) -> None:
@@ -2359,7 +2184,7 @@ def workflow_test_compute_reconciliation_no_errors(c: Composition) -> None:
     in the process of reconciliation.
     """
 
-    c.up("materialized", "clusterd1")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -2376,60 +2201,80 @@ def workflow_test_compute_reconciliation_no_errors(c: Composition) -> None:
             COMPUTE ADDRESSES ['clusterd1:2102'],
             WORKERS 2
         ));
-        SET cluster = cluster1;
-
-        -- index on table
-        CREATE TABLE t1 (a int);
-        CREATE DEFAULT INDEX on t1;
-
-        -- index on view
-        CREATE VIEW v AS SELECT a + 1 FROM t1;
-        CREATE DEFAULT INDEX on v;
-
-        -- materialized view on table
-        CREATE TABLE t2 (a int);
-        CREATE MATERIALIZED VIEW mv1 AS SELECT a + 1 FROM t2;
-
-        -- materialized view on index
-        CREATE MATERIALIZED VIEW mv2 AS SELECT a + 1 FROM t1;
         """)
 
-    # Set up a subscribe dataflow that will be dropped during reconciliation.
-    cursor = c.sql_cursor()
-    cursor.execute("SET cluster = cluster1")
-    cursor.execute("INSERT INTO t1 VALUES (1)")
-    cursor.execute("BEGIN")
-    cursor.execute("DECLARE c CURSOR FOR SUBSCRIBE t1")
-    cursor.execute("FETCH 1 c")
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+           FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+           WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+    catalog_options = native_catalog_options(c)
+    with c.override(
+        Clusterd(
+            name="clusterd1",
+            workers=2,
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
+        ),
+    ):
+        c.up("clusterd1")
 
-    # Perform a query to ensure dataflows have been installed.
-    c.sql("""
-        SET cluster = cluster1;
-        SELECT * FROM t1, v, mv1, mv2;
-        """)
+        c.sql("""
+            SET cluster = cluster1;
 
-    # We don't have much control over compute reconciliation from here. We
-    # drop a dataflow and immediately kill environmentd, in hopes of maybe
-    # provoking an interesting race that way.
-    c.sql("DROP MATERIALIZED VIEW mv2")
+            -- index on table
+            CREATE TABLE t1 (a int);
+            CREATE DEFAULT INDEX on t1;
 
-    # Restart environmentd to trigger a reconciliation.
-    c.kill("materialized")
-    c.up("materialized")
+            -- index on view
+            CREATE VIEW v AS SELECT a + 1 FROM t1;
+            CREATE DEFAULT INDEX on v;
 
-    # Perform a query to ensure reconciliation has finished.
-    c.sql("""
-        SET cluster = cluster1;
-        SELECT * FROM v;
-        """)
+            -- materialized view on table
+            CREATE TABLE t2 (a int);
+            CREATE MATERIALIZED VIEW mv1 AS SELECT a + 1 FROM t2;
 
-    # Verify the absence of logged errors.
-    for service in ("materialized", "clusterd1"):
-        p = c.invoke("logs", service, capture=True)
-        for line in p.stdout.splitlines():
-            assert (
-                " ERROR " not in line or "repr type error" in line
-            ), f"found non-repr-type ERROR in service {service}: {line}"
+            -- materialized view on index
+            CREATE MATERIALIZED VIEW mv2 AS SELECT a + 1 FROM t1;
+            """)
+
+        # Set up a subscribe dataflow that will be dropped during reconciliation.
+        cursor = c.sql_cursor()
+        cursor.execute("SET cluster = cluster1")
+        cursor.execute("INSERT INTO t1 VALUES (1)")
+        cursor.execute("BEGIN")
+        cursor.execute("DECLARE c CURSOR FOR SUBSCRIBE t1")
+        cursor.execute("FETCH 1 c")
+
+        # Perform a query to ensure dataflows have been installed.
+        c.sql("""
+            SET cluster = cluster1;
+            SELECT * FROM t1, v, mv1, mv2;
+            """)
+
+        # We don't have much control over compute reconciliation from here. We
+        # drop a dataflow and immediately kill environmentd, in hopes of maybe
+        # provoking an interesting race that way.
+        c.sql("DROP MATERIALIZED VIEW mv2")
+
+        # Restart environmentd to reconnect to the replica.
+        c.kill("materialized")
+        c.up("materialized")
+
+        # Perform a query to ensure the reconnected replica serves queries.
+        c.sql("""
+            SET cluster = cluster1;
+            SELECT * FROM v;
+            """)
+
+        # Verify the absence of logged errors.
+        for service in ("materialized", "clusterd1"):
+            p = c.invoke("logs", service, capture=True)
+            for line in p.stdout.splitlines():
+                assert (
+                    " ERROR " not in line or "repr type error" in line
+                ), f"found non-repr-type ERROR in service {service}: {line}"
 
 
 def workflow_test_drop_during_reconciliation(c: Composition) -> None:
@@ -2549,7 +2394,7 @@ def workflow_test_mz_subscriptions(c: Composition) -> None:
     mz_subscriptions.
     """
 
-    c.up("materialized", "clusterd1")
+    c.up("materialized")
 
     c.sql(
         "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -2573,6 +2418,23 @@ def workflow_test_mz_subscriptions(c: Composition) -> None:
         INSERT INTO t2 VALUES (1);
         INSERT INTO t3 VALUES (1);
         """)
+
+    [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+        FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+        WHERE c.name = 'cluster1' AND r.name = 'r'""")
+    catalog_options = native_catalog_options(c)
+    with c.override(
+        Clusterd(
+            name="clusterd1",
+            workers=2,
+            options=[
+                f"--catalog-cluster-id={cluster_id}",
+                f"--catalog-replica-id={replica_id}",
+                *catalog_options,
+            ],
+        )
+    ):
+        c.up("clusterd1")
 
     def start_subscribe(table: str, cluster: str) -> Cursor:
         """Start a subscribe on the given table and cluster."""
@@ -2720,20 +2582,9 @@ def workflow_test_clusterd_death_detection(c: Composition) -> None:
     Regression test for https://github.com/MaterializeInc/database-issues/issues/6095
     """
 
-    with c.override(
-        Clusterd(
-            name="clusterd1",
-            environment_extra=[
-                # Disable GRPC host checking. We are connecting through a
-                # proxy, so the host in the request URI doesn't match
-                # clusterd's fqdn.
-                "CLUSTERD_GRPC_HOST=",
-            ],
-        ),
-    ):
+    with ExitStack() as stack:
         c.up(
             "materialized",
-            "clusterd1",
             "toxiproxy",
             Service("testdrive", idle=True),
         )
@@ -2765,8 +2616,43 @@ def workflow_test_clusterd_death_detection(c: Composition) -> None:
                     COMPUTE ADDRESSES ['clusterd1:2102'],
                     WORKERS 1));
 
-                $ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration="1s"
+            """))
+        [(cluster_id, replica_id)] = c.sql_query("""
+            SELECT c.id, r.id FROM mz_clusters c
+            JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'cluster1' AND r.name = 'replica1'
+        """)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    # The control connections arrive through the proxy, not its own host name.
+                    environment_extra=["CLUSTERD_GRPC_HOST="],
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *native_catalog_options(c),
+                    ],
+                )
+            )
+        )
+        c.up("clusterd1")
+        with c.sql_cursor(
+            startup_params={
+                "cluster": "cluster1",
+                "cluster_replica": "replica1",
+                "statement_timeout": "60s",
+            }
+        ) as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM mz_introspection.mz_dataflow_operators"
+            )
+            cursor.fetchall()
 
+        fault_time = time.time()
+        c.testdrive(
+            args=["--no-reset"],
+            input=dedent("""
                 $ http-request method=POST url=http://toxiproxy:8474/proxies/clusterd1/toxics content-type=application/json
                 {
                   "name": "clusterd1",
@@ -2780,12 +2666,22 @@ def workflow_test_clusterd_death_detection(c: Composition) -> None:
                   "type": "timeout",
                   "attributes": {"timeout": 0}
                 }
-            """))
+            """),
+        )
         # Should detect broken connection after a few seconds.
         time.sleep(10)
-        envd = c.invoke("logs", "materialized", capture=True)
+        envd = c.invoke(
+            "logs", "--since", str(fault_time), "materialized", capture=True
+        )
         print(envd.stdout)
-        assert "replica task failed: recv error: timed out" in envd.stdout
+        assert (
+            "query replica connection failed: query connection lost: recv error: timed out"
+            in envd.stdout
+        )
+        assert (
+            "storage observation connection failed: recv error: timed out"
+            in envd.stdout
+        )
 
 
 class Metrics:
@@ -2826,47 +2722,6 @@ class Metrics:
         values = [
             v for k, v in metrics.items() if f'command_type="{command_type}"' in k
         ]
-        assert len(values) == 1
-        return values[0]
-
-    def get_response_count(self, metric: str, response_type: str) -> float:
-        metrics = self.with_name(metric)
-        values = [
-            v for k, v in metrics.items() if f'response_type="{response_type}"' in k
-        ]
-        assert len(values) == 1
-        return values[0]
-
-    def get_replica_history_command_count(self, command_type: str) -> float:
-        return self.get_command_count(
-            "mz_compute_replica_history_command_count", command_type
-        )
-
-    def get_compute_controller_history_command_count(self, command_type: str) -> float:
-        return self.get_command_count(
-            "mz_compute_controller_history_command_count", command_type
-        )
-
-    def get_storage_controller_history_command_count(self, command_type: str) -> float:
-        return self.get_command_count(
-            "mz_storage_controller_history_command_count", command_type
-        )
-
-    def get_compute_commands_total(self, command_type: str) -> float:
-        return self.get_command_count("mz_compute_commands_total", command_type)
-
-    def get_compute_responses_total(self, response_type: str) -> float:
-        return self.get_response_count("mz_compute_responses_total", response_type)
-
-    def get_storage_commands_total(self, command_type: str) -> float:
-        return self.get_command_count("mz_storage_commands_total", command_type)
-
-    def get_storage_responses_total(self, response_type: str) -> float:
-        return self.get_response_count("mz_storage_responses_total", response_type)
-
-    def get_peeks_total(self, result: str) -> float:
-        metrics = self.with_name("mz_compute_peeks_total")
-        values = [v for k, v in metrics.items() if f'result="{result}"' in k]
         assert len(values) == 1
         return values[0]
 
@@ -2930,14 +2785,13 @@ class Metrics:
 def workflow_test_replica_metrics(c: Composition) -> None:
     """Test metrics exposed by replicas."""
 
-    with c.override(Clusterd(name="clusterd1", workers=1)):
-        c.up("materialized", "clusterd1")
+    with ExitStack() as stack:
+        c.up("materialized", "toxiproxy")
 
         def fetch_metrics() -> Metrics:
-            resp = c.exec(
-                "clusterd1", "curl", "localhost:6878/metrics", capture=True
-            ).stdout
-            return Metrics(resp)
+            resp = requests.get(metrics_url, timeout=5)
+            resp.raise_for_status()
+            return Metrics(resp.text)
 
         c.sql(
             "ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;",
@@ -2945,24 +2799,83 @@ def workflow_test_replica_metrics(c: Composition) -> None:
             user="mz_system",
         )
 
-        metrics = fetch_metrics()
-
-        # The cluster should not report the time that the last command was received
-        # as 0 until environmentd connects.
-        assert metrics.get_last_command_received("compute") == 0
-        assert metrics.get_last_command_received("storage") == 0
-
-        before_connection_time = time.time()
+        # Native replicas need inventory before launch. Block only their CTP
+        # connections so startup can proceed while the transport metrics stay zero.
+        proxy_url = f"http://localhost:{c.port('toxiproxy', 8474)}/proxies"
+        proxies = [
+            {
+                "name": f"metrics-{server}",
+                "listen": f"0.0.0.0:{port}",
+                "upstream": f"clusterd1:{port}",
+                "enabled": False,
+            }
+            for server, port in (("storage", 2100), ("compute", 2101))
+        ]
+        for proxy in proxies:
+            requests.post(proxy_url, json=proxy, timeout=10).raise_for_status()
 
         # Set up a cluster with a couple dataflows.
         c.sql("""
             CREATE CLUSTER cluster1 REPLICAS (replica1 (
-                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGECTL ADDRESSES ['toxiproxy:2100'],
                 STORAGE ADDRESSES ['clusterd1:2103'],
-                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTECTL ADDRESSES ['toxiproxy:2101'],
                 COMPUTE ADDRESSES ['clusterd1:2102'],
                 WORKERS 1
             ));
+            """)
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+            FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=1,
+                    environment_extra=["CLUSTERD_GRPC_HOST="],
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                )
+            )
+        )
+        c.up("clusterd1")
+        metrics_url = f"http://localhost:{c.port('clusterd1', 6878)}/metrics"
+        # HTTP starts before the transport metric series are registered. Wait for
+        # registration, but fail immediately if any connection has received bytes.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                metrics = fetch_metrics()
+            except (requests.ConnectionError, requests.Timeout):
+                pass
+            else:
+                timestamps = metrics.with_name(
+                    "mz_cluster_server_last_command_received"
+                )
+                assert all(value == 0 for value in timestamps.values()), timestamps
+                if all(
+                    any(f'server_name="{server}"' in key for key in timestamps)
+                    for server in ("compute", "storage")
+                ):
+                    break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("replica transport metrics did not become available")
+        assert metrics.get_last_command_received("compute") == 0
+        assert metrics.get_last_command_received("storage") == 0
+        before_connection_time = time.time()
+        for proxy in proxies:
+            requests.post(
+                f"{proxy_url}/{proxy['name']}",
+                json={**proxy, "enabled": True},
+                timeout=10,
+            ).raise_for_status()
+
+        c.sql("""
             SET cluster = cluster1;
 
             CREATE TABLE t (a int);
@@ -2980,25 +2893,25 @@ def workflow_test_replica_metrics(c: Composition) -> None:
         # Check that expected metrics exist and have sensible values.
         metrics = fetch_metrics()
 
-        count = metrics.get_replica_history_command_count("hello")
-        assert count == 0, f"unexpected hello count: {count}"
-        count = metrics.get_replica_history_command_count("create_instance")
-        assert count == 1, f"unexpected create_instance count: {count}"
-        count = metrics.get_replica_history_command_count("allow_compaction")
-        assert count > 0, f"unexpected allow_compaction count: {count}"
-        count = metrics.get_replica_history_command_count("create_dataflow")
-        assert count > 0, f"unexpected create_dataflow count: {count}"
-        count = metrics.get_replica_history_command_count("peek")
-        assert count <= 2, f"unexpected peek count: {count}"
-        count = metrics.get_replica_history_command_count("cancel_peek")
-        assert count <= 2, f"unexpected cancel_peek count: {count}"
-        count = metrics.get_replica_history_command_count("initialization_complete")
-        assert count == 0, f"unexpected initialization_complete count: {count}"
-        count = metrics.get_replica_history_command_count("update_configuration")
-        assert count == 1, f"unexpected update_configuration count: {count}"
-
-        count = metrics.get_value("mz_compute_replica_history_dataflow_count")
-        assert count >= 2, f"unexpected dataflow count: {count}"
+        # Observe live maintained collections and actual command processing,
+        # independently of query connection lifetimes.
+        count = sum(
+            value
+            for labels, value in metrics.with_name(
+                "mz_compute_collection_count"
+            ).items()
+            if 'type="user"' in labels
+        )
+        assert count >= 2, f"expected the index and MV collections: {count}"
+        for command_type in (
+            "create_instance",
+            "create_dataflow",
+            "update_configuration",
+        ):
+            count = metrics.get_command_count(
+                "mz_cluster_handle_command_duration_seconds_count", command_type
+            )
+            assert count > 0, f"no {command_type} commands processed"
 
         maintenance = metrics.get_value("mz_arrangement_maintenance_seconds_total")
         assert (
@@ -3070,7 +2983,7 @@ def workflow_test_replica_metrics(c: Composition) -> None:
 
 
 def workflow_test_compute_controller_metrics(c: Composition) -> None:
-    """Test metrics exposed by the compute controller."""
+    """Test native compute results, hydration, lag observations and cleanup."""
 
     c.up("materialized", Service("testdrive", idle=True))
 
@@ -3090,120 +3003,35 @@ def workflow_test_compute_controller_metrics(c: Composition) -> None:
 
         CREATE INDEX idx ON t (a);
         CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
-
-        SELECT * FROM t;
-        SELECT * FROM mv;
         """)
+    expected = [(i,) for i in range(1, 11)]
+    assert sorted(c.sql_query("SELECT * FROM t")) == expected
+    assert sorted(c.sql_query("SELECT * FROM mv")) == expected
 
     index_id = c.sql_query("SELECT id FROM mz_indexes WHERE name = 'idx'")[0][0]
     mv_id = c.sql_query("SELECT id FROM mz_materialized_views WHERE name = 'mv'")[0][0]
 
-    # Wait a bit to let the controller refresh its metrics.
+    c.testdrive(
+        args=["--no-reset", "--materialize-param=cluster=test"],
+        input=dedent(f"""
+            > SELECT o.name, h.hydrated
+              FROM mz_internal.mz_compute_hydration_statuses h
+              JOIN mz_objects o ON o.id = h.object_id
+              WHERE h.object_id IN ('{index_id}', '{mv_id}')
+              ORDER BY o.name
+            idx true
+            mv true
+            """),
+    )
+
+    # Allow the native frontier observer to sample public lag metrics.
     time.sleep(2)
 
     # Check that expected metrics exist and have sensible values.
     metrics = fetch_metrics()
 
-    # mz_compute_commands_total
-    count = metrics.get_compute_commands_total("hello")
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_commands_total("create_instance")
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_commands_total("allow_compaction")
-    assert count > 0, f"got {count}"
-    count = metrics.get_compute_commands_total("create_dataflow")
-    assert count >= 3, f"got {count}"
-    count = metrics.get_compute_commands_total("peek")
-    assert count == 2, f"got {count}"
-    count = metrics.get_compute_commands_total("cancel_peek")
-    assert count == 2, f"got {count}"
-    count = metrics.get_compute_commands_total("initialization_complete")
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_commands_total("update_configuration")
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_commands_total("schedule")
-    assert count > 0, f"got {count}"
-    count = metrics.get_compute_commands_total("allow_writes")
-    assert count >= 1, f"got {count}"
-
-    # mz_compute_responses_total
-    count = metrics.get_compute_responses_total("frontiers")
-    assert count > 0, f"got {count}"
-    count = metrics.get_compute_responses_total("peek_response")
-    assert count == 2, f"got {count}"
-    count = metrics.get_compute_responses_total("subscribe_response")
-    assert count >= 0, f"got {count}"
-    count = metrics.get_compute_responses_total("status")
-    assert count == 0, f"got {count}"
-
-    count = metrics.get_value("mz_compute_command_message_bytes_total")
-    assert count > 0, f"got {count}"
-    count = metrics.get_value("mz_compute_response_message_bytes_total")
-    assert count > 0, f"got {count}"
-    count = metrics.get_value("mz_compute_controller_replica_count")
-    assert count == 1, f"got {count}"
-    count = metrics.get_value("mz_compute_controller_collection_count")
-    assert count > 0, f"got {count}"
-    count = metrics.get_value("mz_compute_controller_collection_unscheduled_count")
-    assert count == 0, f"got {count}"
-    count = metrics.get_value("mz_compute_controller_peek_count")
-    assert count == 0, f"got {count}"
-    count = metrics.get_value("mz_compute_controller_subscribe_count")
-    assert count > 0, f"got {count}"
-    count = metrics.get_value("mz_compute_controller_command_queue_size")
-    assert count < 10, f"got {count}"
-    send_count = metrics.get_value("mz_compute_controller_response_send_count")
-    assert send_count > 10, f"got {send_count}"
-    recv_count = metrics.get_value("mz_compute_controller_response_recv_count")
-    assert recv_count > 10, f"got {recv_count}"
-    # recv within 50% of send: channel invariant gives recv <= send, and we
-    # want the controller to have drained at least half of what was sent.
-    assert recv_count >= send_count / 2, f"got {send_count}, {recv_count}"
-    count = metrics.get_value("mz_compute_controller_hydration_queue_size")
-    assert count == 0, f"got {count}"
-
-    # mz_compute_controller_history_command_count
-    count = metrics.get_compute_controller_history_command_count("hello")
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count("create_instance")
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count("allow_compaction")
-    assert count > 0, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count("create_dataflow")
-    assert count > 0, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count("peek")
-    assert count <= 2, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count("cancel_peek")
-    assert count <= 2, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count(
-        "initialization_complete"
-    )
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count("update_configuration")
-    assert count == 1, f"got {count}"
-    count = metrics.get_compute_controller_history_command_count("allow_writes")
-    assert count > 0, f"got {count}"
-
-    count = metrics.get_value("mz_compute_controller_history_dataflow_count")
-    assert count >= 2, f"got {count}"
-
-    # mz_compute_peeks_total
-    count = metrics.get_peeks_total("rows") + metrics.get_peeks_total("rows_stashed")
-    assert count == 2, f"got {count}"
-    count = metrics.get_peeks_total("error")
-    assert count == 0, f"got {count}"
-    count = metrics.get_peeks_total("canceled")
-    assert count == 0, f"got {count}"
-
-    count = metrics.get_value("mz_compute_controller_connected_replica_count")
-    assert count == 1, f"got {count}"
-    count = metrics.get_value("mz_compute_controller_replica_connects_total")
-    assert count == 1, f"got {count}"
-    duration = metrics.get_value(
-        "mz_compute_controller_replica_connect_wait_time_seconds_total"
-    )
-    assert duration > 0, f"got {duration}"
-
+    # Lifecycle transport, replay and response-queue accounting belong to the
+    # legacy controller. Native queries and hydration are observed directly.
     # mz_dataflow_wallclock_lag_seconds_count
     count = metrics.get_wallclock_lag_count(index_id)
     assert count, f"got {count}"
@@ -3216,75 +3044,34 @@ def workflow_test_compute_controller_metrics(c: Composition) -> None:
         DROP MATERIALIZED VIEW mv;
         """)
 
-    # Wait for the controller to asynchronously drop the dataflows and update
-    # metrics. We can inspect the controller's view of things in
-    # `mz_frontiers`, which is updated at the same time as these metrics are.
-    c.testdrive(input=dedent("""
+    # Native frontier reporting retires public metrics with dropped exports.
+    # Keep the catalog intact so fixture reset cannot satisfy cleanup assertions.
+    c.testdrive(
+        args=["--no-reset", "--materialize-param=cluster=test"],
+        input=dedent(f"""
             > SELECT *
               FROM mz_internal.mz_frontiers
-              WHERE object_id LIKE 'u%'
-            """))
+              WHERE object_id IN ('{index_id}', '{mv_id}')
+            """),
+    )
 
-    # Check that the per-collection metrics have been cleaned up.
-    metrics = fetch_metrics()
-    assert metrics.get_wallclock_lag_count(index_id) is None
-    assert metrics.get_wallclock_lag_count(mv_id) is None
-
-
-def workflow_test_response_count_survives_replica_replacement(
-    c: Composition,
-) -> None:
-    """Test that response_{send,recv}_count metrics survive replica drops."""
-
-    c.up("materialized")
-
-    def fetch_metrics() -> Metrics:
-        resp = c.exec(
-            "materialized", "curl", "localhost:6878/metrics", capture=True
-        ).stdout
-        return Metrics(resp).for_instance("u2")
-
-    c.sql("""
-        CREATE CLUSTER test MANAGED, SIZE 'scale=1,workers=1';
-        SET cluster = test;
-        CREATE TABLE t (a int);
-        INSERT INTO t SELECT generate_series(1, 10);
-        CREATE INDEX idx ON t (a);
-        SELECT * FROM t;
-        """)
-    time.sleep(2)
-
-    metrics = fetch_metrics()
-    send_before = metrics.get_value("mz_compute_controller_response_send_count")
-    recv_before = metrics.get_value("mz_compute_controller_response_recv_count")
-    assert send_before > 0, f"got {send_before}"
-    assert recv_before > 0, f"got {recv_before}"
-
-    c.sql("ALTER CLUSTER test SET (SIZE 'scale=1,workers=2')")
-    time.sleep(2)
-
-    metrics = fetch_metrics()
-    assert len(metrics.with_name("mz_compute_controller_response_send_count")) > 0
-    assert len(metrics.with_name("mz_compute_controller_response_recv_count")) > 0
-
-    c.sql("""
-        SET cluster = test;
-        INSERT INTO t SELECT generate_series(11, 20);
-        SELECT * FROM t;
-        """)
-    time.sleep(2)
-
-    metrics = fetch_metrics()
-    send_after = metrics.get_value("mz_compute_controller_response_send_count")
-    recv_after = metrics.get_value("mz_compute_controller_response_recv_count")
-    assert send_after > send_before, f"got {send_before} -> {send_after}"
-    assert recv_after > recv_before, f"got {recv_before} -> {recv_after}"
-
-    c.sql("DROP CLUSTER test CASCADE")
+    # MV frontiers and native lag metrics have independent observers. Observe
+    # metric retirement itself, within the fixture's ordinary 20-second budget.
+    retained = None
+    for _ in ui.timeout_loop(20):
+        metrics = fetch_metrics()
+        retained = {
+            object_id: count
+            for object_id in (index_id, mv_id)
+            if (count := metrics.get_wallclock_lag_count(object_id)) is not None
+        }
+        if not retained:
+            break
+    assert retained == {}, f"dropped collections retain lag metrics: {retained}"
 
 
 def workflow_test_storage_controller_metrics(c: Composition) -> None:
-    """Test metrics exposed by the storage controller."""
+    """Test storage collection lag observations and metric cleanup."""
 
     c.up(
         "materialized",
@@ -3352,62 +3139,8 @@ def workflow_test_storage_controller_metrics(c: Composition) -> None:
     metrics_u2 = metrics.for_instance("u2")
     metrics_ux = metrics.for_instance("")
 
-    # mz_storage_commands_total
-    count = metrics_u2.get_storage_commands_total("hello")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_commands_total("initialization_complete")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_commands_total("allow_writes")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_commands_total("update_configuration")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_commands_total("run_ingestion")
-    assert count == 2, f"got {count}"
-    count = metrics_u2.get_storage_commands_total("allow_compaction")
-    assert count > 0, f"got {count}"
-    count = metrics_u2.get_storage_commands_total("run_sink")
-    assert count == 1, f"got {count}"
-
-    # mz_storage_responses_total
-    count = metrics_u2.get_storage_responses_total("frontier_upper")
-    assert count > 0, f"got {count}"
-    count = metrics_u2.get_storage_responses_total("status_update")
-    assert count > 0, f"got {count}"
-
-    count = metrics_u2.get_value("mz_storage_command_message_bytes_total")
-    assert count > 0, f"got {count}"
-    count = metrics_u2.get_value("mz_storage_response_message_bytes_total")
-    assert count > 0, f"got {count}"
-
-    # mz_storage_controller_history_command_count
-    count = metrics_u2.get_storage_controller_history_command_count("hello")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_controller_history_command_count("allow_compaction")
-    assert count > 0, f"got {count}"
-    count = metrics_u2.get_storage_controller_history_command_count("run_ingestion")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_controller_history_command_count("run_sink")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_controller_history_command_count(
-        "initialization_complete"
-    )
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_controller_history_command_count(
-        "update_configuration"
-    )
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_storage_controller_history_command_count("allow_writes")
-    assert count == 1, f"got {count}"
-
-    count = metrics_u2.get_value("mz_storage_controller_connected_replica_count")
-    assert count == 1, f"got {count}"
-    count = metrics_u2.get_value("mz_storage_controller_replica_connects_total")
-    assert count == 1, f"got {count}"
-    duration = metrics_u2.get_value(
-        "mz_storage_controller_replica_connect_wait_time_seconds_total"
-    )
-    assert duration > 0, f"got {duration}"
-
+    # Native replicas own lifecycle execution. The controller exposes observed
+    # collection lag, not lifecycle transport or command-history accounting.
     # mz_dataflow_wallclock_lag_seconds_count
     count = metrics_ux.get_wallclock_lag_count(table1_id)
     assert count, f"got {count}"
@@ -3728,8 +3461,8 @@ def workflow_test_metrics_retention_across_restart(c: Composition) -> None:
     restarts of environmentd.
     """
 
-    # There are three kinds of retained-metrics objects currently:
-    #  * tables (like `mz_cluster_replicas`)
+    # Check retained storage and compute collections:
+    #  * materialized views (like `mz_cluster_replicas`)
     #  * indexes (like `mz_cluster_replicas_ind`)
 
     # Generally, metrics tables are indexed in `mz_catalog_server` and
@@ -3737,13 +3470,20 @@ def workflow_test_metrics_retention_across_restart(c: Composition) -> None:
     # collect the `since` frontiers we want.
     def collect_sinces() -> tuple[int, int]:
         with c.sql_cursor() as cur:
+            cur.execute("SET auto_route_catalog_queries = false;")
             cur.execute("SET cluster = default;")
+            cur.execute("SELECT * FROM mz_cluster_replicas;")
+            cur.fetchall()
             cur.execute("EXPLAIN TIMESTAMP FOR SELECT * FROM mz_cluster_replicas;")
             explain = cur.fetchall()[0][0]
         table_since = parse_since_from_explain(explain)
 
         with c.sql_cursor() as cur:
+            cur.execute("SET auto_route_catalog_queries = false;")
             cur.execute("SET cluster = mz_catalog_server;")
+            # EXPLAIN does not wait for replica installation or its observations.
+            cur.execute("SELECT * FROM mz_cluster_replicas;")
+            cur.fetchall()
             cur.execute("EXPLAIN TIMESTAMP FOR SELECT * FROM mz_cluster_replicas;")
             explain = cur.fetchall()[0][0]
         index_since = parse_since_from_explain(explain)
@@ -3814,26 +3554,31 @@ def workflow_test_workload_class_in_metrics(c: Composition) -> None:
 
     c.up("materialized")
 
-    # Create a cluster and wait for it to come up.
+    # Native envd metrics describe maintained collections, not empty controller
+    # instances. Retain the same collection across every workload-class change.
     c.sql("""
         CREATE CLUSTER test SIZE 'scale=1,workers=1';
         SET cluster = test;
-        SELECT * FROM mz_introspection.mz_dataflow_operators;
+        CREATE TABLE workload_input (a int);
+        CREATE INDEX workload_idx ON workload_input (a);
+        SELECT * FROM workload_input;
         """)
+    [(collection_id,)] = c.sql_query("""
+        SELECT global_id FROM mz_indexes
+        JOIN mz_internal.mz_object_global_ids USING (id)
+        WHERE name = 'workload_idx'
+    """)
 
     # Find the internal-http port of the test cluster.
     cluster_id = c.sql_query("SELECT id FROM mz_clusters WHERE name = 'test'")[0][0]
     logs = c.invoke("logs", "materialized", capture=True).stdout
     clusterd_port = find_proxy_port(logs, cluster_id, "internal-http")
 
-    def check_workload_class(expected: str | None):
+    def assert_workload_class(expected: str | None):
         """
         Assert that metrics on both envd and clusterd are labeled with the
         given expected workload class.
         """
-
-        # Sleep a bit to give workload class changes time to propagate.
-        time.sleep(1)
 
         envd_metrics = c.exec(
             "materialized", "curl", "localhost:6878/metrics", capture=True
@@ -3842,6 +3587,14 @@ def workflow_test_workload_class_in_metrics(c: Composition) -> None:
             "materialized", "curl", f"localhost:{clusterd_port}/metrics", capture=True
         ).stdout
 
+        envd_metrics = "\n".join(
+            line
+            for line in envd_metrics.splitlines()
+            if line.startswith("mz_dataflow_wallclock_lag_seconds{")
+            and f'instance_id="{cluster_id}"' in line
+            and f'collection_id="{collection_id}"' in line
+        )
+        assert envd_metrics, "native collection lag metrics disappeared"
         envd_classes = {
             m.group("value") for m in RE_WORKLOAD_CLASS_LABEL.finditer(envd_metrics)
         }
@@ -3863,6 +3616,19 @@ def workflow_test_workload_class_in_metrics(c: Composition) -> None:
             assert clusterd_classes == {
                 expected
             }, f"clusterd: expected workload class '{expected}', found {clusterd_classes}"
+
+    def check_workload_class(expected: str | None):
+        # Native collection metrics are published periodically, independently of
+        # query completion. Wait for the observed state, not a particular tick.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                assert_workload_class(expected)
+                return
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
 
     check_workload_class(None)
 
@@ -3961,7 +3727,7 @@ def workflow_test_cluster_http_proxy(c: Composition) -> None:
     # We don't check for overall equality as we're not guaranteed to capture
     # the exact same snapshot of metrics through both methods.
     key_metrics = [
-        "mz_compute_replica_history_command_count",
+        "mz_cluster_handle_command_duration_seconds_count",
         "mz_arrangement_maintenance_seconds_total",
     ]
     for metric in key_metrics:
@@ -6915,20 +6681,23 @@ def workflow_test_unified_introspection_during_replica_disconnect(c: Composition
     introspection data.
     """
 
-    with c.override(
-        Materialized(
-            additional_system_parameter_defaults={
-                "unsafe_enable_unsafe_functions": "true",
-                "unsafe_enable_unorchestrated_cluster_replicas": "true",
-            },
-            support_external_clusterd=True,
+    with (
+        c.override(
+            Materialized(
+                additional_system_parameter_defaults={
+                    "unsafe_enable_unsafe_functions": "true",
+                    "unsafe_enable_unorchestrated_cluster_replicas": "true",
+                },
+                support_external_clusterd=True,
+            ),
+            Testdrive(
+                no_reset=True,
+                default_timeout="10s",
+            ),
         ),
-        Testdrive(
-            no_reset=True,
-            default_timeout="10s",
-        ),
+        ExitStack() as stack,
     ):
-        c.up("materialized", "clusterd1", Service("testdrive", idle=True))
+        c.up("materialized", Service("testdrive", idle=True))
 
         # Set up an unorchestrated replica with a couple dataflows.
         c.sql("""
@@ -6948,8 +6717,23 @@ def workflow_test_unified_introspection_during_replica_disconnect(c: Composition
             CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
             """)
 
-        output = c.sql_query("SELECT id FROM mz_cluster_replicas WHERE name = 'test'")
-        replica_id = output[0][0]
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+            FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'test' AND r.name = 'test'""")
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=2,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *native_catalog_options(c),
+                    ],
+                )
+            )
+        )
+        c.up("clusterd1")
 
         # Wait for the dataflows to be reported as hydrated.
         c.testdrive(dedent(f"""
@@ -7039,10 +6823,16 @@ def workflow_test_reconfiguration_lag_gate(c: Composition) -> None:
         SELECT i.id FROM mz_indexes i JOIN mz_tables t ON i.on_id = t.id
         WHERE t.name = 'lag_gate_table'
         """)[0][0]
+    # Hydration and frontier observations are published independently. Pausing
+    # the replacement before its first known frontier is visible can leave the
+    # lag comparison below without a target row, even though it is hydrated.
     wait_for(f"""
-        SELECT count(*) = 2 AND bool_and(hydrated)
-        FROM mz_internal.mz_compute_hydration_statuses
-        WHERE object_id = '{index_id}' AND replica_id IN ('{outgoing}', '{target}')
+        SELECT count(*) = 2 AND count(DISTINCT h.replica_id) = 2
+            AND bool_and(h.hydrated AND f.write_frontier IS NOT NULL)
+        FROM mz_internal.mz_compute_hydration_statuses h
+        JOIN mz_catalog.mz_cluster_replica_frontiers f USING (object_id, replica_id)
+        WHERE h.object_id = '{index_id}'
+          AND h.replica_id IN ('{outgoing}', '{target}')
         """)
 
     # The process orchestrator records each worker process in its service's

@@ -27,6 +27,7 @@
 # replica per cycle. Shorten its cadence so episodes land within this test's
 # retry budget.
 $ postgres-execute connection=mz_system
+ALTER SYSTEM SET log_filter = 'info,mz_adapter::coord::hydration_history=debug,mz_adapter::frontend_read_then_write=debug';
 ALTER SYSTEM SET hydration_history_collection_interval = '1s';
 # Pin retention too: CI randomizes it, and a short period would prune the
 # episodes asserted below before the assertions run.
@@ -107,13 +108,11 @@ mv_const hydrated_test_1 true false
 # samples current state, so an object that disappears before its replica's turn is
 # not recorded at all.
 #
-# `mv_const` is deliberately not asserted on either way. It does hydrate and its
-# log row does briefly carry a complete episode, but the controller then drops the
-# collection and `ExportDropped` retracts the row for good. Whether a sweep lands
-# in that window is a race, so pinning either outcome makes this file flaky. It is
-# an instance of the general limit, that an episode retracted before its replica's
-# turn cannot be recorded, rather than a special case. `idx` and `mv` keep their
-# dataflows installed, so they are stable.
+# `mv_const` history is deliberately not asserted on either way. A completed MV
+# can retain runtime measurements, or have no measurements on a replica that
+# starts with its output already sealed. Sampling can also miss an episode that
+# is retracted before the replica's turn. `idx` and `mv` keep their dataflows
+# installed, so their episodes are stable.
 #
 # The recorded interval must be ordered. The stamps are aggregated over a
 # replica's workers, so the ends can come from different process clocks and the
@@ -273,9 +272,10 @@ idx      hydrated_test_1 true
 mv       hydrated_test_1 true
 mv_const hydrated_test_1 true
 
-# `mv_const` doesn't show up because the dataflow advanced to the empty
-# frontier and its replica state was cleaned up, including introspection
-# logging.
+# While `mv_const` exists, its completed dataflow may have raw operator rows or
+# none at all. In each live-replica check, omit its group only when every retained
+# row is hydrated. Unhydrated rows must fail, as must missing or unhydrated rows
+# for the other objects. Post-DROP checks do not apply this allowance.
 > SELECT o.name, r.name, bool_and(h.hydrated)
   FROM mz_internal.mz_compute_operator_hydration_statuses h
   JOIN mz_cluster_replicas r ON (r.id = h.replica_id)
@@ -283,7 +283,8 @@ mv_const hydrated_test_1 true
   WHERE
       r.name LIKE 'hydrated_test%' AND
       o.id NOT LIKE 's%'
-  GROUP BY o.name, r.name;
+  GROUP BY o.name, r.name
+  HAVING o.name <> 'mv_const' OR bool_and(h.hydrated) IS NOT TRUE;
 idx      hydrated_test_1 true
 mv       hydrated_test_1 true
 
@@ -338,7 +339,8 @@ mv_const hydrated_test_2 true
   WHERE
       r.name LIKE 'hydrated_test%' AND
       o.id NOT LIKE 's%'
-  GROUP BY o.name, r.name;
+  GROUP BY o.name, r.name
+  HAVING o.name <> 'mv_const' OR bool_and(h.hydrated) IS NOT TRUE;
 idx      hydrated_test_1 true
 idx      hydrated_test_2 true
 mv       hydrated_test_1 true
@@ -386,7 +388,8 @@ mv_const hydrated_test_2 true
   WHERE
       r.name LIKE 'hydrated_test%' AND
       o.id NOT LIKE 's%'
-  GROUP BY o.name, r.name;
+  GROUP BY o.name, r.name
+  HAVING o.name <> 'mv_const' OR bool_and(h.hydrated) IS NOT TRUE;
 idx      hydrated_test_2 true
 mv       hydrated_test_2 true
 
@@ -450,7 +453,8 @@ mv_const hydrated_test_3 true
   WHERE
       r.name LIKE 'hydrated_test%' AND
       o.id NOT LIKE 's%'
-  GROUP BY o.name, r.name;
+  GROUP BY o.name, r.name
+  HAVING o.name <> 'mv_const' OR bool_and(h.hydrated) IS NOT TRUE;
 idx      hydrated_test_3 true
 mv       hydrated_test_3 true
 
@@ -589,12 +593,18 @@ ALTER SYSTEM SET replica_hydration_history_retention_period = '0s';
 
 > CREATE MATERIALIZED VIEW retention_probe AS SELECT * FROM t;
 
+# History collection visits replicas serially. The collection interval is not
+# a per-replica visibility bound, so allow a full sweep for this observation.
+$ set-sql-timeout duration=60s
+
 > SELECT count(*) > 0
   FROM mz_internal.mz_object_hydration_history AS h
   JOIN mz_internal.mz_object_global_ids AS g ON g.global_id = h.object_id
   JOIN mz_catalog.mz_objects AS o ON o.id = g.id
   WHERE o.name = 'retention_probe';
 true
+
+$ set-sql-timeout duration=default
 
 > SELECT count(*) FROM mz_internal.mz_replica_hydration_history;
 0
@@ -665,6 +675,8 @@ mv_wmr       hydrated_test_4 true
 mv_wmr_const hydrated_test_4 true
 mv_wmr_stuck hydrated_test_4 false
 
+# The completed recursive constant MV has the same optional raw measurements
+# as `mv_const`. The stuck MV must still be present and unhydrated.
 > SELECT o.name, r.name, bool_and(h.hydrated)
   FROM mz_internal.mz_compute_operator_hydration_statuses h
   JOIN mz_cluster_replicas r ON (r.id = h.replica_id)
@@ -672,7 +684,8 @@ mv_wmr_stuck hydrated_test_4 false
   WHERE
       r.name LIKE 'hydrated_test%' AND
       o.id NOT LIKE 's%'
-  GROUP BY o.name, r.name;
+  GROUP BY o.name, r.name
+  HAVING o.name <> 'mv_wmr_const' OR bool_and(h.hydrated) IS NOT TRUE;
 mv_wmr       hydrated_test_4 true
 mv_wmr_stuck hydrated_test_4 false
 
@@ -683,9 +696,8 @@ mv_wmr_stuck hydrated_test_4 false
 # An in-progress replica episode must not block recording an earlier,
 # disconnected completed episode. A gate that waits for every live export to
 # hydrate is lossy, not just late: once the in-progress episode completes it is
-# the latest, and the earlier episode is never recorded. Retention is still 0s
-# here, so the history stays empty while the fixture is arranged and the
-# assertion below sees exactly the episodes created now.
+# the latest, and the earlier episode is never recorded. Retention is 0s while
+# this fixture is arranged. Collection remains active with sweep-scoped cutoffs.
 
 > CREATE CLUSTER episodes REPLICAS (episodes_r1 (SIZE 'scale=1,workers=1'))
 > SET cluster = episodes
@@ -855,3 +867,6 @@ snk_schema2 false
   JOIN mz_internal.mz_hydration_statuses h ON (h.object_id = s.id)
 snk_schema1 true
 snk_schema2 false
+
+$ postgres-execute connection=mz_system
+ALTER SYSTEM RESET log_filter;

@@ -15,6 +15,10 @@ ALTER SYSTEM SET enable_index_options = true
 ALTER SYSTEM SET enable_logical_compaction_window = true
 ALTER SYSTEM SET enable_unlimited_retain_history = true
 
+# Exercise exact compaction frontiers within the existing retry budget.
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM SET catalog_read_protection_publish_interval = '1s'
+
 # Test consolidation and compaction behavior.
 #
 # The various tests in this file use the following Debezium-formatted Kafka
@@ -206,8 +210,14 @@ $ kafka-ingest format=avro topic=nums schema=${nums-schema}
 {"array":[{"data":{"num":6},"time":4,"diff":1}]}
 {"com.materialize.cdc.progress":{"lower":[4],"upper":[5],"counts":[{"time":4,"count":2}]}}
 
-# Data from older transactions should be immediately compacted to the timestamp
-# of the latest transaction (i.e., 4).
+# Wait for compaction to the latest transaction without acquiring historical
+# read protection. Retrying AS OF reads can keep that history admissible.
+> SELECT f.read_frontier = 4
+  FROM mz_internal.mz_frontiers AS f
+  JOIN mz_internal.mz_object_global_ids AS g ON g.global_id = f.object_id
+  JOIN mz_catalog.mz_indexes AS i ON i.id = g.id
+  WHERE i.name = 'nums_tbl_primary_idx';
+true
 
 # (The error msg's details are tested in `test_subscribe_basic`.)
 ! SELECT * FROM nums_tbl AS OF 2
@@ -243,6 +253,14 @@ $ kafka-ingest format=avro topic=nums schema=${nums-schema}
 > SELECT * FROM nums_tbl AS OF 6
 8
 
+# Observe the shorter-retention index without protecting its older timestamps.
+> SELECT f.read_frontier = 6
+  FROM mz_internal.mz_frontiers AS f
+  JOIN mz_internal.mz_object_global_ids AS g ON g.global_id = f.object_id
+  JOIN mz_catalog.mz_indexes AS i ON i.id = g.id
+  WHERE i.name = 'nums_compacted_primary_idx';
+true
+
 # (The error msg's details are tested in `test_subscribe_basic`.)
 ! SELECT * FROM nums_compacted AS OF 4
 contains:imestamp
@@ -266,3 +284,6 @@ $ kafka-verify-data headers=materialize-timestamp format=avro sink=materialize.p
 $ kafka-verify-data headers=materialize-timestamp format=avro sink=materialize.public.nums_sink sort-messages=true
 6	{"before": null, "after": {"row": {"num": 8}}}
 6	{"before": {"row": {"num": 7}}, "after": null}
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM RESET catalog_read_protection_publish_interval

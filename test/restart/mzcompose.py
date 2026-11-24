@@ -739,20 +739,34 @@ def workflow_bound_size_mz_status_history(c: Composition) -> None:
               INTO KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-kafka-sink-${testdrive.seed}')
               FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
               ENVELOPE DEBEZIUM
-
+            """),
+    )
+    c.testdrive(
+        service="testdrive_no_reset",
+        input=dedent("""
             $ kafka-verify-topic sink=materialize.public.kafka_sink
             """),
     )
 
     # Fill mz_source_status_history and mz_sink_status_history up with enough events
-    for i in range(5):
-        c.testdrive(
-            service="testdrive_no_reset",
-            input=dedent("""
-                > ALTER CONNECTION kafka_conn SET (BROKER = 'kafka:9093') WITH (VALIDATE = false);
-                > ALTER CONNECTION kafka_conn SET (BROKER = 'kafka:9092') WITH (VALIDATE = true);
-                """),
-        )
+    for _ in range(5):
+        for broker, validate in (("kafka:9093", "false"), ("kafka:9092", "true")):
+            [(source_rows, sink_rows)] = c.sql_query("""
+                SELECT (SELECT COUNT(*) FROM mz_internal.mz_source_status_history),
+                       (SELECT COUNT(*) FROM mz_internal.mz_sink_status_history)
+            """)
+            # Observe enactment before replacing the configuration again. Both
+            # endpoints are healthy, so coalescing changes need not add history.
+            c.testdrive(
+                service="testdrive_no_reset",
+                input=dedent(f"""
+                    > ALTER CONNECTION kafka_conn SET (BROKER = '{broker}') WITH (VALIDATE = {validate});
+                    > SELECT COUNT(*) > {source_rows} FROM mz_internal.mz_source_status_history;
+                    true
+                    > SELECT COUNT(*) > {sink_rows} FROM mz_internal.mz_sink_status_history;
+                    true
+                    """),
+            )
 
     # Verify that we have enough events so that they can be truncated
     c.testdrive(
@@ -766,21 +780,38 @@ def workflow_bound_size_mz_status_history(c: Composition) -> None:
             """),
     )
 
-    # Restart mz.
+    # Retention is checked without concurrent publishers by
+    # status_history_retention_keeps_latest_five_per_key in storage-controller.
+    # Here pruning may run before or after replica publication. Require the
+    # genuine restart transitions, not a total that depends on that ordering.
     c.kill("materialized")
+    # Containers share the host clock. Capture after shutdown so delayed events
+    # from the old execution cannot satisfy the restart assertions.
+    restart_after = datetime.now().astimezone().isoformat()
     c.up("materialized")
 
-    # Verify that we have fewer events now
-    # 14 resp. because the truncation default is 5, and the restarted
-    # objects produce a new starting and running event.
     c.testdrive(
         service="testdrive_no_reset",
-        input=dedent("""
-            > SELECT COUNT(*) FROM mz_internal.mz_source_status_history
-            14
+        input=dedent(f"""
+            > SELECT DISTINCT o.name, h.status
+              FROM mz_internal.mz_source_status_history h
+              JOIN mz_objects o ON o.id = h.source_id
+              WHERE o.name IN ('kafka_source', 'kafka_source_tbl')
+                AND h.occurred_at > '{restart_after}'::timestamptz
+                AND h.status IN ('starting', 'running')
+            kafka_source running
+            kafka_source starting
+            kafka_source_tbl running
+            kafka_source_tbl starting
 
-            > SELECT COUNT(*) FROM mz_internal.mz_sink_status_history
-            7
+            > SELECT DISTINCT o.name, h.status
+              FROM mz_internal.mz_sink_status_history h
+              JOIN mz_objects o ON o.id = h.sink_id
+              WHERE o.name = 'kafka_sink'
+                AND h.occurred_at > '{restart_after}'::timestamptz
+                AND h.status IN ('starting', 'running')
+            kafka_sink running
+            kafka_sink starting
             """),
     )
 

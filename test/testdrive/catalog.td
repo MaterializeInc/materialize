@@ -505,7 +505,6 @@ name    comment
 > SHOW SOURCES FROM mz_catalog
 name                                         type    cluster  comment
 ---------------------------------------------------------------------
-mz_cluster_replica_frontiers                 source  <null>   ""
 
 > SHOW TABLES FROM mz_catalog
 name                           comment
@@ -527,6 +526,7 @@ mz_types                       ""
 > SHOW VIEWS FROM mz_catalog
 name                       comment
 -----------------------------------
+mz_cluster_replica_frontiers ""
 mz_objects                 ""
 mz_relations               ""
 mz_recent_storage_usage    ""
@@ -537,6 +537,7 @@ mz_timezone_names          ""
 > SHOW MATERIALIZED VIEWS FROM mz_catalog
 name                  cluster             comment
 --------------------------------------------------
+mz_adapters           mz_catalog_server   ""
 mz_audit_events       mz_catalog_server   ""
 mz_aws_privatelink_connections mz_catalog_server ""
 mz_clusters           mz_catalog_server   ""
@@ -573,31 +574,30 @@ mz_views              mz_catalog_server   ""
 # Check default sources, tables, and views in mz_internal.
 
 > SHOW SOURCES FROM mz_internal
-name                                         type    cluster    comment
------------------------------------------------------------------------
-mz_aws_privatelink_connection_status_history source  <null>     ""
-mz_catalog_raw                               source  <null>     ""
-mz_cluster_replica_metrics_history           source  <null>     ""
-mz_cluster_replica_status_history            source  <null>     ""
-mz_compute_dependencies                      source  <null>     ""
-mz_compute_error_counts_raw_unified          source  <null>     ""
-mz_compute_hydration_times                   source  <null>     ""
-mz_compute_operator_hydration_statuses       source  <null>     ""
-mz_frontiers                                 source  <null>     ""
-mz_materialized_view_refreshes               source  <null>     ""
-mz_object_arrangement_sizes                  source  <null>     ""
-mz_prepared_statement_history                source  <null>     ""
-mz_session_history                           source  <null>     ""
-mz_sink_statistics_raw                       source  <null>     ""
-mz_sink_status_history                       source  <null>     ""
-mz_source_statistics_raw                     source  <null>     ""
-mz_source_status_history                     source  <null>     ""
-mz_sql_text                                  source  <null>     ""
-mz_statement_execution_history               source  <null>     ""
-mz_statement_lifecycle_history               source  <null>     ""
-mz_storage_shards                            source  <null>     ""
-mz_wallclock_global_lag_histogram_raw        source  <null>     ""
-mz_wallclock_lag_history                     source  <null>     ""
+name type cluster comment
+----
+mz_aws_privatelink_connection_status_history source <null> ""
+mz_catalog_raw source <null> ""
+mz_cluster_replica_metrics_history source <null> ""
+mz_cluster_replica_status_history source <null> ""
+mz_compute_error_counts_by_deployment source <null> ""
+mz_compute_hydration_times_raw source <null> ""
+mz_compute_operator_hydration_statuses_raw source <null> ""
+mz_object_arrangement_sizes_raw source <null> ""
+mz_prepared_statement_history source <null> ""
+mz_replica_frontier_observations source <null> ""
+mz_session_history source <null> ""
+mz_sink_statistics_raw source <null> ""
+mz_sink_status_history source <null> ""
+mz_source_statistics_raw source <null> ""
+mz_source_status_history source <null> ""
+mz_sql_text source <null> ""
+mz_statement_execution_history source <null> ""
+mz_statement_lifecycle_history source <null> ""
+mz_storage_frontier_observations source <null> ""
+mz_storage_statuses_raw source <null> ""
+mz_wallclock_global_lag_histogram_raw source <null> ""
+mz_wallclock_lag_history source <null> ""
 
 > SHOW TABLES FROM mz_internal
 name                                     comment
@@ -611,9 +611,10 @@ mz_object_arrangement_size_history       ""
 mz_object_hydration_history              ""
 mz_optimizer_notices                     ""
 mz_replica_hydration_history             ""
-mz_sessions                              ""
+mz_sessions_raw                          ""
 mz_storage_usage_by_shard                ""
-mz_subscriptions                         ""
+mz_subscription_frontiers_raw            ""
+mz_subscriptions_raw                     ""
 mz_type_pg_metadata                      ""
 mz_webhook_sources                       ""
 
@@ -625,6 +626,7 @@ mz_builtin_materialized_views            ""
 mz_builtin_sources                       ""
 mz_builtin_tables                        ""
 mz_builtin_views                         ""
+mz_catalog_shared                        ""
 mz_cluster_deployment_lineage            ""
 mz_cluster_replica_history               ""
 mz_cluster_replica_metrics               ""
@@ -632,19 +634,30 @@ mz_cluster_replica_name_history          ""
 mz_cluster_replica_statuses              ""
 mz_cluster_replica_utilization           ""
 mz_cluster_replica_utilization_history   ""
+mz_compute_dependencies                 ""
+mz_compute_error_counts_raw_unified      ""
 mz_compute_hydration_statuses            ""
+mz_compute_hydration_times               ""
+mz_compute_operator_hydration_statuses   ""
 mz_console_cluster_utilization_overview  ""
 mz_console_cluster_utilization_overview_24h  ""
 mz_console_cluster_utilization_overview_3h  ""
+mz_current_replica_frontiers            ""
+mz_current_storage_frontiers            ""
+mz_frontier_object_placement            ""
+mz_frontiers                            ""
 mz_global_frontiers                      ""
 mz_hydration_statuses                    ""
 mz_index_advice                          ""
+mz_maintained_compute_dependencies      ""
 mz_materialization_dependencies          ""
 mz_materialization_lag                   ""
+mz_materialized_view_refreshes          ""
 mz_mcp_data_product_details              ""
 mz_mcp_data_products                     ""
 mz_notices                               ""
 mz_notices_redacted                      ""
+mz_object_arrangement_sizes              ""
 mz_object_dependencies_raw               ""
 mz_object_fully_qualified_names          ""
 mz_object_graph_edges                    ""
@@ -662,6 +675,7 @@ mz_recent_activity_log_thinned           ""
 mz_recent_activity_log_redacted          ""
 mz_recent_sql_text                       ""
 mz_recent_sql_text_redacted              ""
+mz_sessions                              ""
 mz_show_all_my_privileges                ""
 mz_show_all_objects                      ""
 mz_show_all_privileges                   ""
@@ -703,6 +717,9 @@ mz_source_statuses                       ""
 mz_sql_text_redacted                     ""
 mz_aws_privatelink_connection_statuses   ""
 mz_statement_execution_history_redacted  ""
+mz_storage_shards                       ""
+mz_subscription_frontiers               ""
+mz_subscriptions                         ""
 mz_wallclock_global_lag                  ""
 mz_wallclock_global_lag_histogram        ""
 mz_wallclock_global_lag_history          ""
@@ -718,7 +735,10 @@ pg_authid_core                           ""
 > SHOW MATERIALIZED VIEWS FROM mz_internal
 name                   cluster             comment
 ----------------------------------------------------
+mz_adapter_endpoints mz_catalog_server ""
+mz_adapter_statuses mz_catalog_server ""
 mz_aws_connections             mz_catalog_server   ""
+mz_catalog_deployment_authority mz_catalog_server  ""
 mz_cluster_auto_scaling_strategies    mz_catalog_server   ""
 mz_cluster_reconfigurations    mz_catalog_server   ""
 mz_cluster_schedules           mz_catalog_server   ""
@@ -838,11 +858,11 @@ test_table ""
 
 # `SHOW TABLES` and `mz_tables` should agree.
 > SELECT COUNT(*) FROM mz_tables WHERE id LIKE 's%'
-27
+28
 
 # There is one entry in mz_indexes for each field_number/expression of the index.
 > SELECT COUNT(id) FROM mz_indexes WHERE id LIKE 's%'
-280
+283
 
 # Create a second schema with the same table name as above
 > CREATE SCHEMA tester2
