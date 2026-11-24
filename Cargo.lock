@@ -6597,6 +6597,7 @@ dependencies = [
  "mz-secrets-loader",
  "mz-sql",
  "mz-storage-types",
+ "mz-timestamp-oracle",
  "serde",
  "serde_json",
  "tokio",
