@@ -125,7 +125,7 @@ use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, NamespaceIdent, TableCommit, TableCreation, TableIdent};
 use itertools::Itertools;
-use mz_arrow_util::builder::{ARROW_EXTENSION_NAME_KEY, ArrowBuilder};
+use mz_arrow_util::builder::{ARROW_EXTENSION_NAME_KEY, ArrowBuilder, JsonbStringEncoding};
 use mz_interchange::avro::DiffPair;
 use mz_interchange::envelopes::for_each_diff_pair_async;
 use mz_ore::cast::CastFrom;
@@ -196,6 +196,7 @@ struct WriterContext {
     /// Generates unique file names with a per-worker UUID suffix.
     file_name_generator: DefaultFileNameGenerator,
     writer_properties: WriterProperties,
+    jsonb_string_encoding: JsonbStringEncoding,
 }
 
 /// Envelope-specific logic for writing Iceberg data files.
@@ -240,10 +241,12 @@ impl RowBatchBuilder {
         batch_schema: Arc<ArrowSchema>,
         with_timestamps: bool,
         retractions_first: bool,
+        jsonb_string_encoding: JsonbStringEncoding,
     ) -> Self {
         let batch = || RowBatch {
             row_schema: Arc::clone(&row_schema),
             batch_schema: Arc::clone(&batch_schema),
+            jsonb_string_encoding,
             rows: None,
             diffs: Vec::new(),
             timestamps: with_timestamps.then(Vec::new),
@@ -310,6 +313,7 @@ struct RowBatch {
     /// Schema of the produced batch: the row columns, then a diff column, then a timestamp
     /// column if `timestamps` is tracked.
     batch_schema: Arc<ArrowSchema>,
+    jsonb_string_encoding: JsonbStringEncoding,
     /// `None` while no rows are buffered, so that an idle sink holds no column buffers.
     rows: Option<ArrowBuilder>,
     /// Per buffered row, -1 for a retraction and +1 for an insertion.
@@ -331,6 +335,7 @@ impl RowBatch {
                     Arc::clone(&self.row_schema),
                     0,
                     DEFAULT_ARRAY_BUILDER_DATA_CAPACITY,
+                    self.jsonb_string_encoding,
                 )
                 .context("Failed to create builder")?,
             ),
@@ -527,6 +532,7 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
             // all of them into the file's metrics, once per slice. Updates alternate ops,
             // so only a batch of their own gives the retractions runs longer than a row.
             true,
+            self.ctx.jsonb_string_encoding,
         )
     }
 }
@@ -586,6 +592,7 @@ impl EnvelopeHandler for AppendEnvelopeHandler {
             Arc::clone(&self.ctx.arrow_schema),
             true,
             false,
+            self.ctx.jsonb_string_encoding,
         )
     }
 }
@@ -1899,6 +1906,7 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
     from_id: GlobalId,
     key_is_synthetic: bool,
     as_of: Antichain<Timestamp>,
+    jsonb_string_encoding: JsonbStringEncoding,
     connection: IcebergSinkConnection,
     storage_configuration: StorageConfiguration,
     materialize_arrow_schema: Arc<ArrowSchema>,
@@ -2004,6 +2012,7 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                     location_generator,
                     file_name_generator,
                     writer_properties,
+                    jsonb_string_encoding,
                 };
                 let handler = H::new(ctx, &connection, &materialize_arrow_schema)?;
                 // Empty between `write_rows` calls.
@@ -3647,6 +3656,15 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
             .expect("statistics initialized")
             .clone();
 
+        // A sink that has written bare jsonb strings must keep doing so. Its
+        // retractions and equality deletes are matched against those rows by
+        // value, and would miss them in the JSON encoding.
+        let jsonb_string_encoding = if sink.creation_version.iceberg_jsonb_strings_as_json() {
+            JsonbStringEncoding::Json
+        } else {
+            JsonbStringEncoding::Raw
+        };
+
         let connection_for_minter = self.clone();
         let (batch_descriptions, table_ready, mint_status, mint_button) = mint_batch_descriptions(
             format!("{sink_id}-iceberg-mint"),
@@ -3669,6 +3687,7 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
                 sink.from,
                 key_is_synthetic,
                 sink.as_of.clone(),
+                jsonb_string_encoding,
                 connection_for_writer,
                 storage_state.storage_configuration.clone(),
                 Arc::new(arrow_schema_with_ids.clone()),
@@ -3684,6 +3703,7 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
                 sink.from,
                 key_is_synthetic,
                 sink.as_of.clone(),
+                jsonb_string_encoding,
                 connection_for_writer,
                 storage_state.storage_configuration.clone(),
                 Arc::new(arrow_schema_with_ids.clone()),
