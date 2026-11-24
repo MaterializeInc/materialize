@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use mz_compute_client::metrics::{CommandMetrics, HistoryMetrics};
+use mz_compute_client::metrics::CommandMetrics;
 use mz_ore::cast::CastFrom;
 use mz_ore::metric;
 use mz_ore::metrics::{
@@ -33,14 +33,6 @@ use prometheus::{Histogram, HistogramVec, IntCounter};
 pub struct ComputeMetrics {
     // Optional workload class label to apply to all metrics in registry.
     workload_class: Arc<Mutex<Option<String>>>,
-
-    // command history
-    history_command_count: raw::UIntGaugeVec,
-    history_dataflow_count: raw::UIntGaugeVec,
-
-    // reconciliation
-    reconciliation_reused_dataflows_count_total: raw::IntCounterVec,
-    reconciliation_replaced_dataflows_count_total: raw::IntCounterVec,
 
     // arrangements
     arrangement_maintenance_seconds_total: raw::CounterVec,
@@ -161,28 +153,6 @@ impl ComputeMetrics {
 
         Self {
             workload_class,
-            history_command_count: registry.register(with_role(metric!(
-                name: "mz_compute_replica_history_command_count",
-                help: "The number of commands in the replica's command history.",
-                var_labels: ["worker_id", "command_type"],
-            ), role)),
-            history_dataflow_count: registry.register(with_role(metric!(
-                name: "mz_compute_replica_history_dataflow_count",
-                help: "The number of dataflows in the replica's command history.",
-                var_labels: ["worker_id"],
-                visibility: MetricVisibility::Public,
-                tags: [MetricTag::Compute],
-            ), role)),
-            reconciliation_reused_dataflows_count_total: registry.register(with_role(metric!(
-                name: "mz_compute_reconciliation_reused_dataflows_count_total",
-                help: "The total number of dataflows that were reused during compute reconciliation.",
-                var_labels: ["worker_id"],
-            ), role)),
-            reconciliation_replaced_dataflows_count_total: registry.register(with_role(metric!(
-                name: "mz_compute_reconciliation_replaced_dataflows_count_total",
-                help: "The total number of dataflows that were replaced during compute reconciliation.",
-                var_labels: ["worker_id", "reason"],
-            ), role)),
             arrangement_maintenance_seconds_total: registry.register(with_role(metric!(
                 name: "mz_arrangement_maintenance_seconds_total",
                 help: "The total time spent maintaining arrangements.",
@@ -505,77 +475,6 @@ impl WorkerMetrics {
                 .metrics
                 .logging_step_duration_seconds
                 .with_label_values(&[&self.worker_label]),
-        }
-    }
-
-    pub fn for_history(&self) -> HistoryMetrics<UIntGauge> {
-        let command_counts = CommandMetrics::build(|typ| {
-            self.metrics
-                .history_command_count
-                .with_label_values(&[self.worker_label.as_ref(), typ])
-        });
-        let dataflow_count = self
-            .metrics
-            .history_dataflow_count
-            .with_label_values(&[&self.worker_label]);
-
-        HistoryMetrics {
-            command_counts,
-            dataflow_count,
-        }
-    }
-
-    /// Record the reconciliation result for a single dataflow.
-    ///
-    /// Reconciliation is recorded as successful if the given properties all hold. Otherwise it is
-    /// recorded as unsuccessful, with a reason based on the first property that does not hold.
-    ///
-    /// The properties are:
-    ///  * compatible: The old and new dataflow descriptions are compatible.
-    ///  * uncompacted: Collections currently installed for the dataflow exports have not been
-    ///                 allowed to compact beyond that new dataflow as-of.
-    ///  * subscribe_free: The dataflow does not export a subscribe sink.
-    ///  * copy_to_free: The dataflow does not export a copy-to sink.
-    ///  * dependencies_retained: All local inputs to the dataflow were retained by compute
-    ///                           reconciliation.
-    pub fn record_dataflow_reconciliation(
-        &self,
-        compatible: bool,
-        uncompacted: bool,
-        subscribe_free: bool,
-        copy_to_free: bool,
-        dependencies_retained: bool,
-    ) {
-        if !compatible {
-            self.metrics
-                .reconciliation_replaced_dataflows_count_total
-                .with_label_values(&[self.worker_label.as_ref(), "incompatible"])
-                .inc();
-        } else if !uncompacted {
-            self.metrics
-                .reconciliation_replaced_dataflows_count_total
-                .with_label_values(&[self.worker_label.as_ref(), "compacted"])
-                .inc();
-        } else if !subscribe_free {
-            self.metrics
-                .reconciliation_replaced_dataflows_count_total
-                .with_label_values(&[self.worker_label.as_ref(), "subscribe"])
-                .inc();
-        } else if !copy_to_free {
-            self.metrics
-                .reconciliation_replaced_dataflows_count_total
-                .with_label_values(&[self.worker_label.as_ref(), "copy-to"])
-                .inc();
-        } else if !dependencies_retained {
-            self.metrics
-                .reconciliation_replaced_dataflows_count_total
-                .with_label_values(&[self.worker_label.as_ref(), "dependency"])
-                .inc();
-        } else {
-            self.metrics
-                .reconciliation_reused_dataflows_count_total
-                .with_label_values(&[&self.worker_label])
-                .inc();
         }
     }
 
