@@ -23,7 +23,7 @@ use differential_dataflow::trace::{BatchReader, Cursor, Navigable};
 use mz_compute_types::plan::LirId;
 use mz_ore::cast::CastFrom;
 use mz_repr::adt::timestamp::CheckedTimestamp;
-use mz_repr::{Datum, Diff, GlobalId, Row, RowRef, Timestamp};
+use mz_repr::{Datum, Diff, GlobalId, Row, RowRef, SubscriptionId, Timestamp};
 use mz_timely_util::columnar::batcher;
 use mz_timely_util::columnar::builder::ColumnBuilder;
 use mz_timely_util::columnar::{Col2ValBatcher, Column, columnar_exchange};
@@ -50,20 +50,44 @@ use mz_row_spine::RowRowBuilder;
 pub type Logger = timely::logging_core::Logger<ComputeEventBuilder>;
 pub type ComputeEventBuilder = ColumnBuilder<(Duration, ComputeEvent)>;
 
+/// Public identity in compute logging, independent of execution and routing IDs.
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq, Columnar)]
+pub enum CollectionId {
+    Global(GlobalId),
+    Subscription(SubscriptionId),
+}
+
+impl From<GlobalId> for CollectionId {
+    fn from(id: GlobalId) -> Self {
+        Self::Global(id)
+    }
+}
+
+impl Display for CollectionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Global(id) => Display::fmt(id, f),
+            Self::Subscription(id) => Display::fmt(id, f),
+        }
+    }
+}
+
 /// A dataflow exports a global ID.
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct Export {
     /// Identifier of the export.
-    pub export_id: GlobalId,
-    /// Timely worker index of the exporting dataflow.
+    pub export_id: CollectionId,
+    /// Worker-local index of the exporting dataflow.
     pub dataflow_index: usize,
 }
 
 /// The export for a global id was dropped.
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct ExportDropped {
+    /// Worker-local index of the exporting dataflow.
+    pub dataflow_index: usize,
     /// Identifier of the export.
-    pub export_id: GlobalId,
+    pub export_id: CollectionId,
 }
 
 /// A peek event with a [`PeekType`], and an installation status.
@@ -85,7 +109,7 @@ pub struct PeekEvent {
 /// Frontier change event.
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct Frontier {
-    pub export_id: GlobalId,
+    pub export_id: CollectionId,
     pub time: Timestamp,
     pub diff: i8,
 }
@@ -94,7 +118,7 @@ pub struct Frontier {
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct ImportFrontier {
     pub import_id: GlobalId,
-    pub export_id: GlobalId,
+    pub export_id: CollectionId,
     pub time: Timestamp,
     pub diff: i8,
 }
@@ -152,6 +176,8 @@ pub struct DataflowShutdown {
 /// Error count update event.
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct ErrorCount {
+    /// Worker-local index of the exporting dataflow.
+    pub dataflow_index: usize,
     /// Identifier of the export.
     pub export_id: GlobalId,
     /// The change in error count.
@@ -161,20 +187,26 @@ pub struct ErrorCount {
 /// An export started hydrating.
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct HydrationStart {
+    /// Worker-local index of the exporting dataflow.
+    pub dataflow_index: usize,
     /// Identifier of the export.
-    pub export_id: GlobalId,
+    pub export_id: CollectionId,
 }
 
 /// An export is hydrated.
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct Hydration {
+    /// Worker-local index of the exporting dataflow.
+    pub dataflow_index: usize,
     /// Identifier of the export.
-    pub export_id: GlobalId,
+    pub export_id: CollectionId,
 }
 
 /// An operator's hydration status changed.
 #[derive(Debug, Clone, PartialOrd, PartialEq, Columnar)]
 pub struct OperatorHydration {
+    /// Worker-local index of the exporting dataflow.
+    pub dataflow_index: usize,
     /// Identifier of the export.
     pub export_id: GlobalId,
     /// Identifier of the operator's LIR node.
@@ -504,8 +536,10 @@ struct DemuxState {
     scratch_string_a: String,
     /// A reusable scratch string for formatting IDs.
     scratch_string_b: String,
-    /// State tracked per dataflow export.
-    exports: BTreeMap<GlobalId, ExportState>,
+    /// State tracked per export instance. Transient global IDs can repeat across
+    /// query scopes and maintained dataflows. The worker-unique dataflow index
+    /// distinguishes their lifetimes, including events arriving after a drop.
+    exports: BTreeMap<(usize, CollectionId), ExportState>,
     /// Maps pending peeks to their installation time.
     peek_stash: BTreeMap<Uuid, Duration>,
     /// Arrangement size stash.
@@ -617,7 +651,11 @@ impl DemuxState {
     }
 
     /// Pack an error count update key-value for the given export ID and count.
-    fn pack_error_count_update(&mut self, export_id: GlobalId, count: Diff) -> (&RowRef, &RowRef) {
+    fn pack_error_count_update(
+        &mut self,
+        export_id: CollectionId,
+        count: Diff,
+    ) -> (&RowRef, &RowRef) {
         // Normally we would use DD's diff field to encode counts, but in this case we can't: The total
         // per-worker error count might be negative and at the SQL level having negative multiplicities
         // is treated as an error.
@@ -631,7 +669,7 @@ impl DemuxState {
     /// Pack an export update key-value for the given export ID and dataflow index.
     fn pack_export_update(
         &mut self,
-        export_id: GlobalId,
+        export_id: CollectionId,
         dataflow_index: usize,
     ) -> (&RowRef, &RowRef) {
         self.export_packer.pack_slice(&[
@@ -645,7 +683,7 @@ impl DemuxState {
     /// hydration lifecycle timestamps.
     fn pack_hydration_time_update(
         &mut self,
-        export_id: GlobalId,
+        export_id: CollectionId,
         time_ns: Option<u64>,
         timestamps: &HydrationTimestamps,
     ) -> (&RowRef, &RowRef) {
@@ -666,7 +704,7 @@ impl DemuxState {
     /// Pack an import frontier update key-value for the given export ID and dataflow index.
     fn pack_import_frontier_update(
         &mut self,
-        export_id: GlobalId,
+        export_id: CollectionId,
         import_id: GlobalId,
         time: Timestamp,
     ) -> (&RowRef, &RowRef) {
@@ -704,7 +742,7 @@ impl DemuxState {
     /// hydration status.
     fn pack_operator_hydration_status_update(
         &mut self,
-        export_id: GlobalId,
+        export_id: CollectionId,
         lir_id: LirId,
         hydrated: bool,
     ) -> (&RowRef, &RowRef) {
@@ -747,7 +785,11 @@ impl DemuxState {
     }
 
     /// Pack a frontier update key-value for the given export ID and time.
-    fn pack_frontier_update(&mut self, export_id: GlobalId, time: Timestamp) -> (&RowRef, &RowRef) {
+    fn pack_frontier_update(
+        &mut self,
+        export_id: CollectionId,
+        time: Timestamp,
+    ) -> (&RowRef, &RowRef) {
         self.frontier_packer.pack_slice(&[
             make_string_datum(export_id, &mut self.scratch_string_a),
             Datum::UInt64(u64::cast_from(self.worker_id)),
@@ -780,8 +822,6 @@ struct HydrationTimestamps {
 
 /// State tracked for each dataflow export.
 struct ExportState {
-    /// The ID of the dataflow maintaining this export.
-    dataflow_index: usize,
     /// Number of errors in this export.
     ///
     /// This must be a signed integer, since per-worker error counts can be negative, only the
@@ -802,9 +842,8 @@ struct ExportState {
 }
 
 impl ExportState {
-    fn new(dataflow_index: usize, installed_at: Duration) -> Self {
+    fn new(installed_at: Duration) -> Self {
         Self {
-            dataflow_index,
             error_count: Diff::ZERO,
             created_at: Instant::now(),
             hydration_time_ns: None,
@@ -913,9 +952,9 @@ impl DemuxHandler<'_, '_, '_> {
         let existing = self
             .state
             .exports
-            .insert(export_id, ExportState::new(dataflow_index, installed_at));
+            .insert((dataflow_index, export_id), ExportState::new(installed_at));
         if existing.is_some() {
-            error!(%export_id, "export already registered");
+            error!(%export_id, %dataflow_index, "export already registered");
         }
 
         // Insert hydration time logging for this export.
@@ -932,16 +971,18 @@ impl DemuxHandler<'_, '_, '_> {
 
     fn handle_export_dropped(
         &mut self,
-        ExportDroppedReference { export_id }: Ref<'_, ExportDropped>,
+        ExportDroppedReference {
+            export_id,
+            dataflow_index,
+        }: Ref<'_, ExportDropped>,
     ) {
         let export_id = Columnar::into_owned(export_id);
-        let Some(export) = self.state.exports.remove(&export_id) else {
-            error!(%export_id, "missing exports entry at time of export drop");
+        let Some(export) = self.state.exports.remove(&(dataflow_index, export_id)) else {
+            error!(%export_id, %dataflow_index, "missing exports entry at time of export drop");
             return;
         };
 
         let ts = self.ts();
-        let dataflow_index = export.dataflow_index;
 
         let datum = self.state.pack_export_update(export_id, dataflow_index);
         self.output.export.give((datum, ts, Diff::MINUS_ONE));
@@ -1019,11 +1060,18 @@ impl DemuxHandler<'_, '_, '_> {
         }
     }
 
-    fn handle_error_count(&mut self, ErrorCountReference { export_id, diff }: Ref<'_, ErrorCount>) {
+    fn handle_error_count(
+        &mut self,
+        ErrorCountReference {
+            export_id,
+            dataflow_index,
+            diff,
+        }: Ref<'_, ErrorCount>,
+    ) {
         let ts = self.ts();
-        let export_id = Columnar::into_owned(export_id);
+        let export_id = CollectionId::Global(Columnar::into_owned(export_id));
 
-        let Some(export) = self.state.exports.get_mut(&export_id) else {
+        let Some(export) = self.state.exports.get_mut(&(dataflow_index, export_id)) else {
             // The export might have already been dropped, in which case we are no longer
             // interested in its errors.
             return;
@@ -1045,15 +1093,18 @@ impl DemuxHandler<'_, '_, '_> {
 
     fn handle_hydration_start(
         &mut self,
-        HydrationStartReference { export_id }: Ref<'_, HydrationStart>,
+        HydrationStartReference {
+            export_id,
+            dataflow_index,
+        }: Ref<'_, HydrationStart>,
     ) {
         let ts = self.ts();
         // Stamp the event time rather than `ts`, as in `handle_export`.
         let started_at = self.time;
         let export_id = Columnar::into_owned(export_id);
 
-        let Some(export) = self.state.exports.get_mut(&export_id) else {
-            error!(%export_id, "hydration start event for unknown export");
+        let Some(export) = self.state.exports.get_mut(&(dataflow_index, export_id)) else {
+            error!(%export_id, %dataflow_index, "hydration start event for unknown export");
             return;
         };
         if export.hydration_timestamps.started_at.is_some() {
@@ -1080,14 +1131,20 @@ impl DemuxHandler<'_, '_, '_> {
         self.output.hydration_time.give((insertion, ts, Diff::ONE));
     }
 
-    fn handle_hydration(&mut self, HydrationReference { export_id }: Ref<'_, Hydration>) {
+    fn handle_hydration(
+        &mut self,
+        HydrationReference {
+            export_id,
+            dataflow_index,
+        }: Ref<'_, Hydration>,
+    ) {
         let ts = self.ts();
         // Stamp the event time rather than `ts`, as in `handle_export`.
         let hydrated_at = self.time;
         let export_id = Columnar::into_owned(export_id);
 
-        let Some(export) = self.state.exports.get_mut(&export_id) else {
-            error!(%export_id, "hydration event for unknown export");
+        let Some(export) = self.state.exports.get_mut(&(dataflow_index, export_id)) else {
+            error!(%export_id, %dataflow_index, "hydration event for unknown export");
             return;
         };
         if export.hydration_time_ns.is_some() {
@@ -1132,16 +1189,17 @@ impl DemuxHandler<'_, '_, '_> {
         &mut self,
         OperatorHydrationReference {
             export_id,
+            dataflow_index,
             lir_id,
             hydrated,
         }: Ref<'_, OperatorHydration>,
     ) {
         let ts = self.ts();
-        let export_id = Columnar::into_owned(export_id);
+        let export_id = CollectionId::Global(Columnar::into_owned(export_id));
         let lir_id = Columnar::into_owned(lir_id);
         let hydrated = Columnar::into_owned(hydrated);
 
-        let Some(export) = self.state.exports.get_mut(&export_id) else {
+        let Some(export) = self.state.exports.get_mut(&(dataflow_index, export_id)) else {
             // The export might have already been dropped, in which case we are no longer
             // interested in its operator hydration events.
             return;
@@ -1441,7 +1499,8 @@ impl DemuxHandler<'_, '_, '_> {
 /// This type is used to produce appropriate log events in response to changes of logged collection
 /// state, e.g. frontiers, and to produce cleanup events when a collection is dropped.
 pub struct CollectionLogging {
-    export_id: GlobalId,
+    export_id: CollectionId,
+    dataflow_index: usize,
     logger: Logger,
 
     logged_frontier: Option<Timestamp>,
@@ -1451,7 +1510,7 @@ pub struct CollectionLogging {
 impl CollectionLogging {
     /// Create new logging state for the identified collection and emit initial logging events.
     pub fn new(
-        export_id: GlobalId,
+        export_id: CollectionId,
         logger: Logger,
         dataflow_index: usize,
         import_ids: impl Iterator<Item = GlobalId>,
@@ -1463,6 +1522,7 @@ impl CollectionLogging {
 
         let mut self_ = Self {
             export_id,
+            dataflow_index,
             logger,
             logged_frontier: None,
             logged_import_frontiers: Default::default(),
@@ -1541,6 +1601,7 @@ impl CollectionLogging {
         self.logger
             .log(&ComputeEvent::HydrationStart(HydrationStart {
                 export_id: self.export_id,
+                dataflow_index: self.dataflow_index,
             }));
     }
 
@@ -1548,11 +1609,12 @@ impl CollectionLogging {
     pub fn set_hydrated(&self) {
         self.logger.log(&ComputeEvent::Hydration(Hydration {
             export_id: self.export_id,
+            dataflow_index: self.dataflow_index,
         }));
     }
 
-    /// The export global ID of this collection.
-    pub fn export_id(&self) -> GlobalId {
+    /// The public logging identity of this collection.
+    pub fn export_id(&self) -> CollectionId {
         self.export_id
     }
 }
@@ -1569,6 +1631,7 @@ impl Drop for CollectionLogging {
 
         self.logger.log(&ComputeEvent::ExportDropped(ExportDropped {
             export_id: self.export_id,
+            dataflow_index: self.dataflow_index,
         }));
     }
 }
@@ -1576,7 +1639,12 @@ impl Drop for CollectionLogging {
 /// Extension trait to attach `ComputeEvent::DataflowError` logging operators to collections and
 /// batch streams.
 pub(crate) trait LogDataflowErrors {
-    fn log_dataflow_errors(self, logger: Logger, export_id: GlobalId) -> Self;
+    fn log_dataflow_errors(
+        self,
+        logger: Logger,
+        export_id: GlobalId,
+        dataflow_index: usize,
+    ) -> Self;
 }
 
 impl<'scope, T, D> LogDataflowErrors for VecCollection<'scope, T, D, Diff>
@@ -1584,13 +1652,22 @@ where
     T: timely::progress::Timestamp,
     D: Clone + 'static,
 {
-    fn log_dataflow_errors(self, logger: Logger, export_id: GlobalId) -> Self {
+    fn log_dataflow_errors(
+        self,
+        logger: Logger,
+        export_id: GlobalId,
+        dataflow_index: usize,
+    ) -> Self {
         self.inner
             .unary(Pipeline, "LogDataflowErrorsCollection", |_cap, _info| {
                 move |input, output| {
                     input.for_each(|cap, data| {
                         let diff = data.iter().map(|(_d, _t, r)| *r).sum::<Diff>();
-                        logger.log(&ComputeEvent::ErrorCount(ErrorCount { export_id, diff }));
+                        logger.log(&ComputeEvent::ErrorCount(ErrorCount {
+                            export_id,
+                            dataflow_index,
+                            diff,
+                        }));
 
                         output.session(&cap).give_container(data);
                     });
@@ -1606,12 +1683,21 @@ where
     B: BatchReader + Navigable + Clone + 'static,
     for<'a> B::Cursor: Cursor<DiffGat<'a> = &'a Diff>,
 {
-    fn log_dataflow_errors(self, logger: Logger, export_id: GlobalId) -> Self {
+    fn log_dataflow_errors(
+        self,
+        logger: Logger,
+        export_id: GlobalId,
+        dataflow_index: usize,
+    ) -> Self {
         self.unary(Pipeline, "LogDataflowErrorsStream", |_cap, _info| {
             move |input, output| {
                 input.for_each(|cap, data| {
                     let diff = data.iter().map(sum_batch_diffs).sum::<Diff>();
-                    logger.log(&ComputeEvent::ErrorCount(ErrorCount { export_id, diff }));
+                    logger.log(&ComputeEvent::ErrorCount(ErrorCount {
+                        export_id,
+                        dataflow_index,
+                        diff,
+                    }));
 
                     output.session(&cap).give_container(data);
                 });
