@@ -75,8 +75,9 @@ pub(crate) fn render<'scope>(
     let op_name = format!("SqlServerReplicationReader({})", config.id);
     let mut builder = AsyncOperatorBuilder::new(op_name, scope);
 
-    // One data output port per source export, in output index order. All ports advance in
-    // lockstep. Every export observes the same frontier.
+    // One data output port per source export, in output index order. With concurrent
+    // replication a port is held at the minimum only while its export has a pending rewind.
+    // Without it all ports advance together once no rewind is pending.
     let export_count = config.source_exports.len();
     let mut data_outputs = Vec::with_capacity(export_count);
     let mut data_streams = Vec::with_capacity(export_count);
