@@ -12,8 +12,6 @@
 > SELECT COUNT(*) FROM sink_table
 3
 
-
-
 $ kafka-verify-data format=avro sink=materialize.public.sink_sink sort-messages=true
 {"before":null, "after":{"row":{"f1":{"int":1}}}}
 {"before":null, "after":{"row":{"f1":{"int":2}}}}

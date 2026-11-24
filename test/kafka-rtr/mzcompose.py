@@ -33,7 +33,12 @@ SERVICES = [
     Kafka(),
     SchemaRegistry(),
     Mz(app_password=""),
-    Materialized(default_replication_factor=2),
+    Materialized(
+        default_replication_factor=2,
+        additional_system_parameter_defaults={
+            "log_filter": "info,mz_catalog::planning_revision=debug,mz_adapter::ddl_revision=debug",
+        },
+    ),
     Toxiproxy(),
     Testdrive(no_reset=True, seed=1),
 ]

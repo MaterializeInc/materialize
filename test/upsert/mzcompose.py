@@ -14,6 +14,7 @@
 Test Kafka Upsert sources using Testdrive.
 """
 
+from contextlib import ExitStack
 from textwrap import dedent
 
 from materialize import MZ_ROOT, ci_util
@@ -22,7 +23,7 @@ from materialize.mzcompose.composition import (
     Service,
     WorkflowArgumentParser,
 )
-from materialize.mzcompose.services.clusterd import Clusterd
+from materialize.mzcompose.services.clusterd import Clusterd, native_catalog_options
 from materialize.mzcompose.services.kafka import Kafka
 from materialize.mzcompose.services.materialized import Materialized
 from materialize.mzcompose.services.mz import Mz
@@ -162,7 +163,6 @@ def workflow_rehydration(c: Composition) -> None:
         "materialized",
         "kafka",
         "schema-registry",
-        "clusterd1",
     ]
 
     for style, mz, clusterd in [
@@ -285,7 +285,6 @@ def workflow_rehydration(c: Composition) -> None:
     ]:
         with c.override(
             mz,
-            clusterd,
             Testdrive(no_reset=True, consistent_seed=True),
         ):
             c.rm("testdrive")
@@ -294,14 +293,30 @@ def workflow_rehydration(c: Composition) -> None:
 
             c.up(*dependencies)
             c.run_testdrive_files("rehydration/01-setup.td")
-            c.run_testdrive_files("rehydration/02-source-setup.td")
+            [(cluster_id, replica_id)] = c.sql_query("""
+                SELECT c.id, r.id FROM mz_clusters c
+                JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+                WHERE c.name = 'storage_cluster' AND r.name = 'r1'
+            """)
+            command = clusterd.config["command"]
+            assert isinstance(command, list)
+            command.extend(
+                [
+                    f"--catalog-cluster-id={cluster_id}",
+                    f"--catalog-replica-id={replica_id}",
+                    *native_catalog_options(c),
+                ]
+            )
+            with c.override(clusterd):
+                c.up("clusterd1")
+                c.run_testdrive_files("rehydration/02-source-setup.td")
 
-            c.kill("materialized")
-            c.kill("clusterd1")
-            c.up("materialized")
-            c.up("clusterd1")
+                c.kill("materialized")
+                c.kill("clusterd1")
+                c.up("materialized")
+                c.up("clusterd1")
 
-            c.run_testdrive_files("rehydration/03-after-rehydration.td")
+                c.run_testdrive_files("rehydration/03-after-rehydration.td")
 
         c.run_testdrive_files("rehydration/04-reset.td")
 
@@ -335,31 +350,42 @@ def run_one_failpoint(c: Composition, failpoint: str, error_message: str) -> Non
     c.run_testdrive_files("failpoint/00-reset.td")
     with c.override(
         Testdrive(no_reset=True, consistent_seed=True),
-        Clusterd(name="clusterd1", workers=4),
     ):
         c.rm("testdrive")
         c.run_testdrive_files("failpoint/01-setup.td")
-        c.up("clusterd1")
-        c.run_testdrive_files("failpoint/02-source.td")
-        c.kill("clusterd1")
-
-        with c.override(
-            # Start clusterd with failpoint
-            Clusterd(
-                name="clusterd1",
-                environment_extra=[f"FAILPOINTS={failpoint}=return"],
-                workers=4,
-            ),
-        ):
+        [(cluster_id, replica_id)] = c.sql_query("""
+            SELECT c.id, r.id FROM mz_clusters c
+            JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'storage_cluster' AND r.name = 'r1'
+        """)
+        catalog_options = [
+            f"--catalog-cluster-id={cluster_id}",
+            f"--catalog-replica-id={replica_id}",
+            *native_catalog_options(c),
+        ]
+        with c.override(Clusterd(name="clusterd1", workers=4, options=catalog_options)):
             c.up("clusterd1")
-            c.run_testdrive_files(
-                f"--var=error={error_message}", "failpoint/03-failpoint.td"
-            )
+            c.run_testdrive_files("failpoint/02-source.td")
             c.kill("clusterd1")
 
-        # Running without set failpoint
-        c.up("clusterd1")
-        c.run_testdrive_files("failpoint/04-recover.td")
+            with c.override(
+                # Start clusterd with failpoint
+                Clusterd(
+                    name="clusterd1",
+                    environment_extra=[f"FAILPOINTS={failpoint}=return"],
+                    workers=4,
+                    options=catalog_options,
+                ),
+            ):
+                c.up("clusterd1")
+                c.run_testdrive_files(
+                    f"--var=error={error_message}", "failpoint/03-failpoint.td"
+                )
+                c.kill("clusterd1")
+
+            # Running without set failpoint
+            c.up("clusterd1")
+            c.run_testdrive_files("failpoint/04-recover.td")
 
 
 def workflow_incident_49(c: Composition) -> None:
@@ -512,30 +538,52 @@ def workflow_load_test(c: Composition, parser: WorkflowArgumentParser) -> None:
     backpressure_bytes = 50 * 1024 * 1024  # 50MB
 
     c.down(destroy_volumes=True)
-    c.up("redpanda", "materialized", "clusterd1")
+    c.up("redpanda", "materialized")
     # initial hydration
-    with c.override(
-        Testdrive(no_reset=True, consistent_seed=True, default_timeout=f"{5 * 60}s"),
-        Materialized(
-            options=[
-                "--orchestrator-process-scratch-directory=/scratch",
-            ],
-            additional_system_parameter_defaults={
-                # Force backpressure to be enabled.
-                "storage_dataflow_max_inflight_bytes": f"{backpressure_bytes}",
-                "storage_dataflow_max_inflight_bytes_disk_only": "true",
-            },
-            environment_extra=materialized_environment_extra,
-            default_replication_factor=2,
-            support_external_clusterd=True,
+    with (
+        c.override(
+            Testdrive(
+                no_reset=True, consistent_seed=True, default_timeout=f"{5 * 60}s"
+            ),
+            Materialized(
+                options=[
+                    "--orchestrator-process-scratch-directory=/scratch",
+                ],
+                additional_system_parameter_defaults={
+                    # Force backpressure to be enabled.
+                    "storage_dataflow_max_inflight_bytes": f"{backpressure_bytes}",
+                    "storage_dataflow_max_inflight_bytes_disk_only": "true",
+                },
+                environment_extra=materialized_environment_extra,
+                default_replication_factor=2,
+                support_external_clusterd=True,
+            ),
         ),
-        Clusterd(
-            name="clusterd1",
-        ),
+        ExitStack() as replica,
     ):
+
         c.rm("testdrive")
         c.up(Service("testdrive", idle=True))
         c.exec("testdrive", "load-test/setup.td")
+        [(cluster_id, replica_id)] = c.sql_query("""
+            SELECT c.id, r.id FROM mz_clusters c
+            JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+            WHERE c.name = 'c1' AND r.name = 'r1'
+        """)
+        replica.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *native_catalog_options(c),
+                    ],
+                )
+            )
+        )
+        c.up("clusterd1")
+        c.exec("testdrive", "load-test/source.td")
         c.testdrive(dedent("""
                 $ kafka-ingest format=bytes topic=topic1 key-format=bytes key-terminator=:
                 "AAA":"START MARKER"
@@ -595,6 +643,8 @@ def workflow_load_test(c: Composition, parser: WorkflowArgumentParser) -> None:
                     "upsert_rocksdb_write_buffer_manager_memory_bytes": f"{5 * 1024 * 1024}",
                     "upsert_rocksdb_write_buffer_manager_allow_stall": "true",
                 },
+            ),
+            (
                 "with upsert v2 enabled",
                 {
                     # Force backpressure to be enabled.
