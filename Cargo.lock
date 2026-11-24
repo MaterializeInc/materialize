@@ -8995,6 +8995,7 @@ dependencies = [
  "regex",
  "reqsign-core",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
