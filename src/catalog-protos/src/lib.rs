@@ -29,6 +29,7 @@ pub mod objects_v89;
 pub mod objects_v90;
 pub mod objects_v91;
 pub mod objects_v92;
+pub mod objects_v93;
 
 impl From<String> for objects::StringWrapper {
     fn from(value: String) -> Self {
@@ -41,11 +42,11 @@ impl From<String> for objects::StringWrapper {
 /// We will initialize new `Catalog`s with this version, and migrate existing `Catalog`s to this
 /// version. Whenever the `Catalog` changes, e.g. the types we serialize in the `Catalog`
 /// change, we need to bump this version.
-pub const CATALOG_VERSION: u64 = 92;
+pub const CATALOG_VERSION: u64 = 93;
 
-/// The minimum `Catalog` version number that we support migrating from.
+/// The oldest catalog format retained for decoding and migration tests.
 ///
-/// After bumping this we can delete the old migrations.
+/// Opening a catalog can require a newer version than this format floor.
 pub const MIN_CATALOG_VERSION: u64 = 74;
 
 #[cfg(test)]
@@ -79,7 +80,7 @@ mod tests {
 
         // Common case. Check to make sure the user bumped the CATALOG_VERSION.
         if !filenames.is_empty()
-            && filenames.remove(&format!("objects_v{}.proto", CATALOG_VERSION + 1))
+            && filenames.remove(&format!("objects_v{}.rs", CATALOG_VERSION + 1))
         {
             panic!(
                 "Found snapshot for v{}, please also bump `CATALOG_VERSION`.",

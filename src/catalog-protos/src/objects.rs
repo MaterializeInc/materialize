@@ -156,6 +156,52 @@ pub struct ClusterIntrospectionSourceIndexValue {
 #[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
 pub struct ClusterReplicaKey {
     pub id: ReplicaId,
+    pub deployment_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClusterReplicaDeclarationKey {
+    pub id: ReplicaId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClusterReplicaDeclarationValue {
+    pub cluster_id: ClusterId,
+    pub name: String,
+    pub config: ReplicaConfig,
+    pub owner_id: RoleId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct AdapterDeclarationKey {
+    pub id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct AdapterDeclarationValue {
+    pub name: String,
+    pub size: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClusterRuntimeKey {
+    pub cluster_id: ClusterId,
+    pub deployment_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClusterRuntimeValue {
+    pub realized_config: ReconfigurationTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconfiguration: Option<ReconfigurationState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<BurstState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -252,6 +298,8 @@ pub struct ItemValue {
         proptest(strategy = "proptest::option::of(any_uuid())")
     )]
     pub ephemeral_owner_session: Option<Uuid>,
+    /// The creating adapter execution. Present exactly when the session UUID is present.
+    pub ephemeral_owner_incarnation: Option<u64>,
 }
 
 #[derive(
@@ -375,6 +423,7 @@ pub struct ClusterSystemConfigurationValue {
 #[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
 pub struct ReplicaSystemConfigurationKey {
     pub replica_id: ReplicaId,
+    pub deployment_generation: u64,
     pub name: String,
 }
 
@@ -518,6 +567,31 @@ pub struct StorageCollectionMetadataKey {
 #[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
 pub struct StorageCollectionMetadataValue {
     pub shard: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct CollectionCompactionBoundKey {
+    pub id: GlobalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct CollectionCompactionBoundValue {
+    pub frontier: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct MaintainedReadRequirementKey {
+    pub id: GlobalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct MaintainedReadRequirementValue {
+    pub inputs: Vec<GlobalId>,
+    pub frontier: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1996,14 +2070,19 @@ pub mod audit_log_event_v1 {
 // persist pushdown statistics for success.
 #[serde(tag = "kind")]
 pub enum StateUpdateKind {
+    AdapterDeclaration(AdapterDeclaration),
     AuditLog(AuditLog),
     Cluster(Cluster),
     ClusterIntrospectionSourceIndex(ClusterIntrospectionSourceIndex),
     ClusterReplica(ClusterReplica),
+    ClusterReplicaDeclaration(ClusterReplicaDeclaration),
+    ClusterRuntime(ClusterRuntime),
+    AdapterRuntime(AdapterRuntime),
     Comment(Comment),
     Config(Config),
     Database(Database),
     DefaultPrivileges(DefaultPrivileges),
+    DeploymentAdmission(DeploymentAdmission),
     FenceToken(FenceToken),
     GidMapping(GidMapping),
     IdAlloc(IdAlloc),
@@ -2017,10 +2096,22 @@ pub enum StateUpdateKind {
     ReplicaSystemConfiguration(ReplicaSystemConfiguration),
     Setting(Setting),
     SourceReferences(SourceReferences),
+    CollectionCompactionBound(CollectionCompactionBound),
+    MaintainedReadRequirement(MaintainedReadRequirement),
+    ClientReadRequirement(ClientReadRequirement),
+    ClientIncarnation(ClientIncarnation),
+    WrittenPlan(WrittenPlan),
     StorageCollectionMetadata(StorageCollectionMetadata),
     SystemPrivileges(SystemPrivileges),
     TxnWalShard(TxnWalShard),
     UnfinalizedShard(UnfinalizedShard),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct AdapterDeclaration {
+    pub key: AdapterDeclarationKey,
+    pub value: AdapterDeclarationValue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2034,6 +2125,20 @@ pub struct AuditLog {
 pub struct Cluster {
     pub key: ClusterKey,
     pub value: ClusterValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClusterReplicaDeclaration {
+    pub key: ClusterReplicaDeclarationKey,
+    pub value: ClusterReplicaDeclarationValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClusterRuntime {
+    pub key: ClusterRuntimeKey,
+    pub value: ClusterRuntimeValue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2096,6 +2201,74 @@ pub struct DefaultPrivileges {
 pub struct FenceToken {
     pub deploy_generation: u64,
     pub epoch: i64,
+}
+
+/// Deployment membership and the authorized persist format in one singleton record.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct DeploymentAdmission {
+    // Keep numeric generations in fields rather than JSON object keys so the
+    // catalog's Jsonb deserializer receives numbers, not strings.
+    #[cfg_attr(
+        any(test, feature = "proptest"),
+        proptest(strategy = "any_deployment_members()")
+    )]
+    pub members: Vec<DeploymentMember>,
+    #[cfg_attr(
+        any(test, feature = "proptest"),
+        proptest(strategy = "any_semver_string()")
+    )]
+    pub persist_target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        any(test, feature = "proptest"),
+        proptest(strategy = "any_retired_deployments()")
+    )]
+    pub retired: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct DeploymentMember {
+    pub deployment_generation: u64,
+    #[cfg_attr(
+        any(test, feature = "proptest"),
+        proptest(strategy = "any_semver_string()")
+    )]
+    pub build_version: String,
+}
+
+#[cfg(any(test, feature = "proptest"))]
+fn any_deployment_members() -> impl proptest::strategy::Strategy<Value = Vec<DeploymentMember>> {
+    use proptest::prelude::*;
+    proptest::collection::btree_map(any::<u64>(), any_semver_string(), 0..10).prop_map(|members| {
+        members
+            .into_iter()
+            .map(|(deployment_generation, build_version)| DeploymentMember {
+                deployment_generation,
+                build_version,
+            })
+            .collect()
+    })
+}
+
+#[cfg(any(test, feature = "proptest"))]
+fn any_retired_deployments() -> impl proptest::strategy::Strategy<Value = Vec<u64>> {
+    use proptest::prelude::*;
+    proptest::collection::btree_set(any::<u64>(), 0..10)
+        .prop_map(|generations| generations.into_iter().collect())
+}
+
+#[cfg(any(test, feature = "proptest"))]
+fn any_semver_string() -> impl proptest::strategy::Strategy<Value = String> {
+    use proptest::prelude::*;
+    (
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        "(-[a-z][a-z0-9]{0,8})?(\\+[a-z0-9]{1,8})?",
+    )
+        .prop_map(|(major, minor, patch, suffix)| format!("{major}.{minor}.{patch}{suffix}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -2215,6 +2388,20 @@ pub struct StorageCollectionMetadata {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct CollectionCompactionBound {
+    pub key: CollectionCompactionBoundKey,
+    pub value: CollectionCompactionBoundValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct MaintainedReadRequirement {
+    pub key: MaintainedReadRequirementKey,
+    pub value: MaintainedReadRequirementValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
 pub struct UnfinalizedShard {
     pub key: UnfinalizedShardKey,
 }
@@ -2287,4 +2474,160 @@ pub enum ObjectType {
     Func = 15,
     NetworkPolicy = 17,
     MetricSink = 18,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClientIncarnationKey {
+    pub id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+#[serde(deny_unknown_fields)]
+pub struct ClientIncarnationValue {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deployment_generation: u64,
+    pub realization: ClientRealization,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub enum ClientRealization {
+    Adapter(u64),
+    Replica(ReplicaId),
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClientIncarnation {
+    pub key: ClientIncarnationKey,
+    pub value: ClientIncarnationValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClientReadRequirementKey {
+    pub incarnation: u64,
+    pub id: GlobalId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClientReadRequirementValue {
+    pub frontier: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ClientReadRequirement {
+    pub key: ClientReadRequirementKey,
+    pub value: ClientReadRequirementValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct WrittenPlanKey {
+    pub id: GlobalId,
+    pub build_version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct WrittenPlanValue {
+    #[cfg_attr(any(test, feature = "proptest"), proptest(strategy = "any_uuid()"))]
+    pub revision: Uuid,
+    #[serde(default)]
+    pub replica_owner: Option<ReplicaPlanOwner>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<GlobalId>,
+    #[serde(default)]
+    pub introspection: WrittenPlanIntrospection,
+}
+
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize
+)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct WrittenPlanIntrospection {
+    pub physical_imports: Vec<GlobalId>,
+    pub refresh_schedule: Option<RefreshSchedule>,
+    pub initial_storage_as_of: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct RefreshSchedule {
+    pub ats: Vec<u64>,
+    pub everies: Vec<RefreshEvery>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct RefreshEvery {
+    pub interval: Duration,
+    pub aligned_to: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct ReplicaPlanOwner {
+    pub replica_id: ReplicaId,
+    pub deployment_generation: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct WrittenPlan {
+    pub key: WrittenPlanKey,
+    pub value: WrittenPlanValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct AdapterEndpoint {
+    pub listener: String,
+    pub kind: String,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct AdapterRuntimeKey {
+    pub adapter_id: u64,
+    pub deployment_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct AdapterRuntimeValue {
+    pub endpoints: Vec<AdapterEndpoint>,
+    pub status: Option<String>,
+    pub reason: Option<String>,
+    pub restart_count: Option<u64>,
+    pub status_changed_at: Option<i64>,
+    pub ready: Option<bool>,
+    pub readiness_error: Option<String>,
+    pub readiness_changed_at: Option<i64>,
+    pub provisioning_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "proptest"), derive(Arbitrary))]
+pub struct AdapterRuntime {
+    pub key: AdapterRuntimeKey,
+    pub value: AdapterRuntimeValue,
 }
