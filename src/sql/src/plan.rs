@@ -133,6 +133,9 @@ use self::statement::ddl::ClusterAlterOptionExtracted;
 #[derive(Debug, EnumKind)]
 #[enum_kind(PlanKind)]
 pub enum Plan {
+    CreateAdapter(CreateAdapterPlan),
+    DropAdapter(DropAdapterPlan),
+    AlterAdapterRename(AlterAdapterRenamePlan),
     CreateConnection(CreateConnectionPlan),
     CreateDatabase(CreateDatabasePlan),
     CreateSchema(CreateSchemaPlan),
@@ -278,6 +281,9 @@ impl Plan {
             StatementKind::CreateIndex => &[PlanKind::CreateIndex],
             StatementKind::CreateNetworkPolicy => &[PlanKind::CreateNetworkPolicy],
             StatementKind::CreateMaterializedView => &[PlanKind::CreateMaterializedView],
+            StatementKind::CreateAdapter => &[PlanKind::CreateAdapter],
+            StatementKind::DropAdapter => &[PlanKind::DropAdapter],
+            StatementKind::AlterAdapterRename => &[PlanKind::AlterAdapterRename],
             StatementKind::CreateRole => &[PlanKind::CreateRole],
             StatementKind::CreateSchema => &[PlanKind::CreateSchema],
             StatementKind::CreateSecret => &[PlanKind::CreateSecret],
@@ -341,6 +347,9 @@ impl Plan {
             Plan::CreateConnection(_) => "create connection",
             Plan::CreateDatabase(_) => "create database",
             Plan::CreateSchema(_) => "create schema",
+            Plan::CreateAdapter(_) => "create adapter",
+            Plan::DropAdapter(_) => "drop adapter",
+            Plan::AlterAdapterRename(_) => "rename adapter",
             Plan::CreateRole(_) => "create role",
             Plan::CreateCluster(_) => "create cluster",
             Plan::CreateClusterReplica(_) => "create cluster replica",
@@ -482,39 +491,6 @@ impl Plan {
             Plan::AlterSourceTimestampInterval(_) => "alter source timestamp interval",
         }
     }
-
-    /// Returns `true` iff this `Plan` is allowed to be executed in read-only
-    /// mode.
-    ///
-    /// We use an explicit allow-list, to avoid future additions automatically
-    /// falling into the `true` category.
-    pub fn allowed_in_read_only(&self) -> bool {
-        match self {
-            // These two set non-durable session variables, so are okay in
-            // read-only mode.
-            Plan::SetVariable(_) => true,
-            Plan::ResetVariable(_) => true,
-            Plan::SetTransaction(_) => true,
-            Plan::StartTransaction(_) => true,
-            Plan::CommitTransaction(_) => true,
-            Plan::AbortTransaction(_) => true,
-            Plan::Select(_) => true,
-            Plan::EmptyQuery => true,
-            Plan::ShowAllVariables => true,
-            Plan::ShowCreate(_) => true,
-            Plan::ShowColumns(_) => true,
-            Plan::ShowVariable(_) => true,
-            Plan::InspectShard(_) => true,
-            Plan::Subscribe(_) => true,
-            Plan::CopyTo(_) => true,
-            Plan::ExplainPlan(_) => true,
-            Plan::ExplainPushdown(_) => true,
-            Plan::ExplainTimestamp(_) => true,
-            Plan::ExplainSinkSchema(_) => true,
-            Plan::ValidateConnection(_) => true,
-            _ => false,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -560,6 +536,25 @@ pub struct CreateSchemaPlan {
     pub database_spec: ResolvedDatabaseSpecifier,
     pub schema_name: String,
     pub if_not_exists: bool,
+}
+
+#[derive(Debug)]
+pub struct CreateAdapterPlan {
+    pub name: String,
+    pub size: String,
+}
+
+#[derive(Debug)]
+pub struct DropAdapterPlan {
+    pub id: mz_repr::AdapterId,
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub struct AlterAdapterRenamePlan {
+    pub id: mz_repr::AdapterId,
+    pub name: String,
+    pub to_name: String,
 }
 
 #[derive(Debug)]
@@ -1965,6 +1960,8 @@ pub struct View {
 pub struct MaterializedView {
     /// Parse-able SQL that is stored durably and defines this materialized view.
     pub create_sql: String,
+    /// Query name references, including those eliminated by planning, rather than all statement references.
+    pub query_ids: ResolvedIds,
     /// Unoptimized high-level expression from parsing the `create_sql`.
     pub expr: HirRelationExpr,
     /// All of the catalog objects that are referenced by this materialized view, according to the `expr`.
@@ -1974,7 +1971,8 @@ pub struct MaterializedView {
     pub replacement_target: Option<CatalogItemId>,
     /// Cluster this materialized view will get installed on.
     pub cluster_id: ClusterId,
-    /// If set, only install this materialized view's dataflow on the specified replica.
+    /// If set, install only on replicas matching this binding. Missing realization
+    /// does not make a bound materialized view untargeted.
     pub target_replica: Option<ReplicaId>,
     pub non_null_assertions: Vec<usize>,
     pub compaction_window: Option<CompactionWindow>,
