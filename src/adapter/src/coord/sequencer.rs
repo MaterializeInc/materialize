@@ -35,8 +35,8 @@ use mz_repr::{CatalogItemId, Datum, Diff, GlobalId, IntoRowIterator, Row, RowAre
 use mz_sql::catalog::{CatalogError, SessionCatalog};
 use mz_sql::names::ResolvedIds;
 use mz_sql::plan::{
-    self, AbortTransactionPlan, CommitTransactionPlan, CreateRolePlan, CreateSourcePlanBundle,
-    FetchPlan, HirScalarExpr, MutationKind, Params, Plan, PlanKind, RaisePlan, SideEffectingFunc,
+    self, AbortTransactionPlan, CommitTransactionPlan, CreateSourcePlanBundle, FetchPlan,
+    HirScalarExpr, MutationKind, Params, Plan, PlanKind, RaisePlan, SideEffectingFunc,
 };
 use mz_sql::rbac;
 use mz_sql::session::metadata::SessionMetadata;
@@ -44,7 +44,6 @@ use mz_sql::session::vars;
 use mz_sql::session::vars::SessionVars;
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_storage_client::client::TableData;
-use mz_storage_client::storage_collections::StorageCollections;
 use mz_storage_types::connections::inline::IntoInlineConnection;
 use mz_storage_types::controller::StorageError;
 use mz_storage_types::stats::RelationPartStats;
@@ -107,25 +106,39 @@ impl Coordinator {
         sql_impl_resolved_ids: ResolvedIds,
     ) -> LocalBoxFuture<'_, ()> {
         async move {
+            let query_catalog = match &plan {
+                Plan::Select(_)
+                | Plan::Subscribe(_)
+                | Plan::ShowColumns(_)
+                | Plan::ShowCreate(_)
+                | Plan::CopyFrom(_)
+                | Plan::ReadThenWrite(_)
+                | Plan::Insert(_)
+                | Plan::ExplainPlan(_)
+                | Plan::ExplainPushdown(_)
+                | Plan::ExplainTimestamp(_)
+                | Plan::Prepare(_)
+                | Plan::Declare(_)
+                | Plan::Execute(_) => ctx
+                    .query_catalog()
+                    .cloned()
+                    .unwrap_or_else(|| self.owned_catalog()),
+                _ => self.owned_catalog(),
+            };
             let responses = ExecuteResponse::generated_from(&PlanKind::from(&plan));
             ctx.tx_mut().set_allowed(responses);
-
-            if self.controller.read_only() && !plan.allowed_in_read_only() {
-                ctx.retire(Err(AdapterError::ReadOnly));
-                return;
-            }
 
             // Check if we're still waiting for any of the builtin table appends from when we
             // started the Session to complete.
             if let Some((dependencies, wait_future)) =
-                super::appends::waiting_on_startup_appends(self.catalog(), ctx.session_mut(), &plan)
+                super::appends::waiting_on_startup_appends(&query_catalog, ctx.session_mut(), &plan)
             {
                 let conn_id = ctx.session().conn_id();
                 tracing::debug!(%conn_id, "deferring plan for startup appends");
 
                 let role_metadata = ctx.session().role_metadata().clone();
                 let validity =
-                    PlanValidity::new(&self.catalog, dependencies, None, None, role_metadata);
+                    PlanValidity::new(&query_catalog, dependencies, None, None, role_metadata);
                 let deferred_plan = DeferredPlan {
                     ctx,
                     plan,
@@ -146,7 +159,7 @@ impl Coordinator {
                 Some(cluster_id) => TargetCluster::Transaction(cluster_id),
                 // If there isn't a current cluster set for a transaction, then try to auto route.
                 None => {
-                    let session_catalog = self.catalog.for_session(ctx.session());
+                    let session_catalog = query_catalog.for_session(ctx.session());
                     catalog_serving::auto_run_on_catalog_server(
                         &session_catalog,
                         ctx.session(),
@@ -154,13 +167,11 @@ impl Coordinator {
                     )
                 }
             };
-            let (target_cluster_id, target_cluster_name) = match self
-                .catalog()
-                .resolve_target_cluster(target_cluster, ctx.session())
-            {
-                Ok(cluster) => (Some(cluster.id), Some(cluster.name.clone())),
-                Err(_) => (None, None),
-            };
+            let (target_cluster_id, target_cluster_name) =
+                match query_catalog.resolve_target_cluster(target_cluster, ctx.session()) {
+                    Ok(cluster) => (Some(cluster.id), Some(cluster.name.clone())),
+                    Err(_) => (None, None),
+                };
 
             if let (Some(cluster_id), Some(cluster_name), Some(statement_id)) = (
                 target_cluster_id,
@@ -170,7 +181,7 @@ impl Coordinator {
                 self.set_statement_execution_cluster(statement_id, cluster_id, cluster_name);
             }
 
-            let session_catalog = self.catalog.for_session(ctx.session());
+            let session_catalog = query_catalog.for_session(ctx.session());
 
             if let Some(cluster_name) = &target_cluster_name {
                 if let Err(e) = catalog_serving::check_cluster_restrictions(
@@ -239,21 +250,55 @@ impl Coordinator {
                         .await;
                 }
                 Plan::CreateDatabase(plan) => {
-                    let result = self.sequence_create_database(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
+                    self.sequence_create_database(ctx, plan).await;
                 }
                 Plan::CreateSchema(plan) => {
-                    let result = self.sequence_create_schema(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
+                    self.sequence_create_schema(ctx, plan).await;
+                }
+                Plan::CreateAdapter(plan) => {
+                    if let Err(error) = mz_catalog::catalog::Catalog::validate_adapter_size(
+                        &plan.size,
+                        &self.adapter_size_names,
+                    ) {
+                        ctx.retire(Err(error.into()));
+                        return;
+                    }
+
+                    self.sequence_catalog_commit(
+                        ctx,
+                        vec![crate::catalog::Op::CreateAdapter {
+                            name: plan.name,
+                            size: plan.size,
+                        }],
+                        ExecuteResponse::CreatedAdapter,
+                    )
+                    .await;
+                }
+                Plan::DropAdapter(plan) => {
+                    self.sequence_catalog_commit(
+                        ctx,
+                        vec![crate::catalog::Op::DropAdapter {
+                            id: plan.id,
+                            name: plan.name,
+                        }],
+                        ExecuteResponse::DroppedAdapter,
+                    )
+                    .await;
+                }
+                Plan::AlterAdapterRename(plan) => {
+                    self.sequence_catalog_commit(
+                        ctx,
+                        vec![crate::catalog::Op::RenameAdapter {
+                            id: plan.id,
+                            name: plan.name,
+                            to_name: plan.to_name,
+                        }],
+                        ExecuteResponse::RenamedAdapter,
+                    )
+                    .await;
                 }
                 Plan::CreateRole(plan) => {
-                    let result = self
-                        .sequence_create_role(Some(ctx.session().conn_id()), plan)
-                        .await;
-                    if let Some(notice) = self.should_emit_rbac_notice(ctx.session()) {
-                        ctx.session().add_notice(notice);
-                    }
-                    ctx.retire(result);
+                    self.sequence_create_role_sql(ctx, plan).await;
                 }
                 Plan::CreateCluster(plan) => {
                     let result = self.sequence_create_cluster(ctx.session(), plan).await;
@@ -292,27 +337,19 @@ impl Coordinator {
                         .await;
                 }
                 Plan::CreateType(plan) => {
-                    let result = self
-                        .sequence_create_type(ctx.session(), plan, resolved_ids)
-                        .await;
-                    ctx.retire(result);
+                    self.sequence_create_type(ctx, plan, resolved_ids).await;
                 }
                 Plan::CreateNetworkPolicy(plan) => {
-                    let res = self
-                        .sequence_create_network_policy(ctx.session(), plan)
-                        .await;
-                    ctx.retire(res);
+                    self.sequence_create_network_policy(ctx, plan).await;
                 }
                 Plan::Comment(plan) => {
-                    let result = self.sequence_comment_on(ctx.session(), plan).await;
-                    ctx.retire(result);
+                    self.sequence_comment_on(ctx, plan).await;
                 }
                 Plan::CopyTo(plan) => {
                     self.sequence_copy_to(ctx, plan, target_cluster).await;
                 }
                 Plan::DropObjects(plan) => {
-                    let result = self.sequence_drop_objects(&mut ctx, plan).await;
-                    ctx.retire(result);
+                    self.sequence_drop_objects(ctx, plan).await;
                 }
                 Plan::DropOwned(plan) => {
                     let result = self.sequence_drop_owned(ctx.session_mut(), plan).await;
@@ -371,6 +408,11 @@ impl Coordinator {
                     // in `must_serialize_ddl()`.
                     if ctx.session().transaction().is_ddl() {
                         if let Ok(guard) = self.serialized_ddl.try_lock_owned() {
+                            let transaction_id = ctx.session().transaction().inner().map(|t| t.id);
+                            tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+                                session_id = %ctx.session().uuid(),
+                                conn_id = %ctx.session().conn_id(), ?transaction_id,
+                                "DDL lock acquired for transaction end");
                             let prev = self
                                 .active_conns
                                 .get_mut(ctx.session().conn_id())
@@ -430,7 +472,7 @@ impl Coordinator {
                         .await;
                 }
                 Plan::CopyFrom(plan) => {
-                    self.sequence_copy_from(ctx, plan, target_cluster).await;
+                    self.sequence_copy_from(ctx, plan, target_cluster, Arc::clone(&query_catalog));
                 }
                 Plan::ExplainPlan(plan) => {
                     self.sequence_explain_plan(ctx, plan, target_cluster).await;
@@ -490,8 +532,7 @@ impl Coordinator {
                     ctx.retire(result);
                 }
                 Plan::AlterItemRename(plan) => {
-                    let result = self.sequence_alter_item_rename(&mut ctx, plan).await;
-                    ctx.retire(result);
+                    self.sequence_alter_item_rename(ctx, plan).await;
                 }
                 Plan::AlterSchemaRename(plan) => {
                     let result = self.sequence_alter_schema_rename(&mut ctx, plan).await;
@@ -538,10 +579,7 @@ impl Coordinator {
                         .await;
                 }
                 Plan::AlterNetworkPolicy(plan) => {
-                    let res = self
-                        .sequence_alter_network_policy(ctx.session(), plan)
-                        .await;
-                    ctx.retire(res);
+                    self.sequence_alter_network_policy(ctx, plan).await;
                 }
                 Plan::DiscardTemp => {
                     self.drop_temp_items(ctx.session().conn_id()).await;
@@ -603,7 +641,7 @@ impl Coordinator {
                         ctx.retire(Err(AdapterError::PreparedStatementExists(plan.name)));
                     } else {
                         let state_revision = StateRevision {
-                            catalog_revision: self.catalog().transient_revision(),
+                            catalog_revision: query_catalog.transient_revision(),
                             session_state_revision: ctx.session().state_revision(),
                         };
                         ctx.session_mut().set_prepared_statement(
@@ -618,7 +656,7 @@ impl Coordinator {
                     }
                 }
                 Plan::Execute(plan) => {
-                    match self.sequence_execute(ctx.session_mut(), plan) {
+                    match self.sequence_execute(&query_catalog, ctx.session_mut(), plan) {
                         Ok(portal_name) => {
                             let (tx, _, session, extra, response_barriers) = ctx.into_parts();
                             // The obligation travels as data and
@@ -687,10 +725,17 @@ impl Coordinator {
                     ctx.retire(result);
                 }
                 Plan::AlterDefaultPrivileges(plan) => {
-                    let result = self
-                        .sequence_alter_default_privileges(ctx.session_mut(), plan)
-                        .await;
-                    ctx.retire(result);
+                    match self.prepare_alter_default_privileges(ctx.session(), plan) {
+                        Ok(ops) => {
+                            self.sequence_catalog_commit(
+                                ctx,
+                                ops,
+                                ExecuteResponse::AlteredDefaultPrivileges,
+                            )
+                            .await
+                        }
+                        Err(error) => ctx.retire(Err(error)),
+                    }
                 }
                 Plan::GrantRole(plan) => {
                     let result = self.sequence_grant_role(ctx.session_mut(), plan).await;
@@ -701,18 +746,24 @@ impl Coordinator {
                     ctx.retire(result);
                 }
                 Plan::AlterOwner(plan) => {
-                    let result = self.sequence_alter_owner(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
+                    let response = ExecuteResponse::AlteredObject(plan.object_type);
+                    match self.prepare_alter_owner(ctx.session(), plan) {
+                        Some(ops) => self.sequence_catalog_commit(ctx, ops, response).await,
+                        None => ctx.retire(Ok(response)),
+                    }
                 }
-                Plan::ReassignOwned(plan) => {
-                    let result = self.sequence_reassign_owned(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
-                }
+                Plan::ReassignOwned(plan) => match self.prepare_reassign_owned(plan) {
+                    Ok(ops) => {
+                        self.sequence_catalog_commit(ctx, ops, ExecuteResponse::ReassignOwned)
+                            .await
+                    }
+                    Err(error) => ctx.retire(Err(error)),
+                },
                 Plan::ValidateConnection(plan) => {
                     let connection = plan
                         .connection
                         .into_inline_connection(self.catalog().state());
-                    let current_storage_configuration = self.controller.storage.config().clone();
+                    let current_storage_configuration = self.storage_configuration.clone();
                     mz_ore::task::spawn(|| "coord::validate_connection", async move {
                         let res = match connection
                             .validate(plan.id, &current_storage_configuration)
@@ -803,23 +854,6 @@ impl Coordinator {
             }
             .instrument(Span::current()),
         );
-    }
-
-    /// Creates a role during connection startup.
-    ///
-    /// This should not be called from anywhere except connection startup.
-    #[mz_ore::instrument(level = "debug")]
-    pub(crate) async fn sequence_create_role_for_startup(
-        &mut self,
-        plan: CreateRolePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        // This does not set conn_id because it's not yet in active_conns. That is because we can't
-        // make a ConnMeta until we have a role id which we don't have until after the catalog txn
-        // is committed. Passing None here means the audit log won't have a user set in the event's
-        // user field. This seems fine because it is indeed the system that is creating this role,
-        // not a user request, and the user name is still recorded in the plan, so we aren't losing
-        // information.
-        self.sequence_create_role(None, plan).await
     }
 
     pub(crate) fn allocate_transient_id(&self) -> (CatalogItemId, GlobalId) {
@@ -1104,15 +1138,14 @@ pub fn eval_copy_to_uri(
 /// Returns a future that will execute EXPLAIN FILTER PUSHDOWN, i.e., compute the filter pushdown
 /// statistics for the given collections with the given MFPs.
 ///
-/// (Shared helper fn between the old and new sequencing. This doesn't take the Coordinator as a
-/// parameter, but instead just the specifically necessary things are passed in, so that the
-/// frontend peek sequencing can also call it.)
-pub(crate) async fn explain_pushdown_future_inner<
+/// Callers retain read protection until the returned future finishes.
+/// Coordinator callers must execute that future off the coordinator loop.
+pub(crate) fn explain_pushdown_future_inner<
     I: IntoIterator<Item = (GlobalId, MapFilterProject)>,
 >(
     session: &Session,
     catalog: &Catalog,
-    storage_collections: &Arc<dyn StorageCollections + Send + Sync>,
+    query_client: &Arc<crate::query_client::QueryClient>,
     as_of: Antichain<Timestamp>,
     mz_now: ResultSpec<'static>,
     imports: I,
@@ -1133,15 +1166,22 @@ pub(crate) async fn explain_pushdown_future_inner<
             .relation_desc()
             .expect("source should have a proper desc")
             .into_owned();
-        let stats_future = storage_collections
-            .snapshot_parts_stats(id, as_of.clone())
-            .await;
+        let metadata = query_client.collection_metadata(catalog, id);
+        let client = Arc::clone(query_client);
+        let as_of = as_of.clone();
+        let stats_future = async move {
+            let metadata = metadata?;
+            client
+                .collection_reader()
+                .await
+                .snapshot_parts_stats(id, metadata, as_of)
+                .await
+                .map_err(AdapterError::from)
+        };
 
         let mz_now = mz_now.clone();
         // These futures may block if the source is not yet readable at the as-of;
         // stash them in `futures` and only block on them in a separate task.
-        // TODO(peek-seq): This complication won't be needed once this function will only be called
-        // from the new peek sequencing, in which case it will be fine to block the current task.
         futures.push_back(async move {
             let snapshot_stats = match stats_future.await {
                 Ok(stats) => stats,
@@ -1200,7 +1240,7 @@ pub(crate) async fn explain_pushdown_future_inner<
             Ok(Ok(rows)) => Ok(ExecuteResponse::SendingRowsImmediate {
                 rows: Box::new(rows.into_row_iter()),
             }),
-            Ok(Err(err)) => Err(err.into()),
+            Ok(Err(err)) => Err(err),
             Err(_) => Err(AdapterError::StatementTimeout),
         }
     };
@@ -1276,7 +1316,7 @@ pub(crate) async fn statistics_oracle(
     query_as_of: &Antichain<Timestamp>,
     is_oneshot: bool,
     system_config: &vars::SystemVars,
-    storage_collections: &dyn StorageCollections,
+    query_client: (&crate::query_client::QueryClient, &Catalog),
 ) -> Result<Box<dyn StatisticsOracle>, AdapterError> {
     if !session.vars().enable_session_cardinality_estimates() {
         let stats: Box<dyn StatisticsOracle> = Box::new(EmptyStatisticsOracle);
@@ -1292,7 +1332,7 @@ pub(crate) async fn statistics_oracle(
 
     let cached_stats = mz_ore::future::timeout(
         timeout,
-        CachedStatisticsOracle::new(source_ids, query_as_of, storage_collections),
+        CachedStatisticsOracle::new(source_ids, query_as_of, query_client),
     )
     .await;
 
@@ -1307,7 +1347,7 @@ pub(crate) async fn statistics_oracle(
 
             Ok(Box::new(EmptyStatisticsOracle))
         }
-        Err(mz_ore::future::TimeoutError::Inner(e)) => Err(AdapterError::Storage(e)),
+        Err(mz_ore::future::TimeoutError::Inner(e)) => Err(e),
     }
 }
 
@@ -1320,18 +1360,31 @@ impl CachedStatisticsOracle {
     pub async fn new(
         ids: &BTreeSet<GlobalId>,
         as_of: &Antichain<Timestamp>,
-        storage_collections: &dyn StorageCollections,
-    ) -> Result<Self, StorageError> {
+        query_client: (&crate::query_client::QueryClient, &Catalog),
+    ) -> Result<Self, AdapterError> {
         let mut cache = BTreeMap::new();
 
         for id in ids {
-            let stats = storage_collections.snapshot_stats(*id, as_of.clone()).await;
+            let (client, catalog) = query_client;
+            let stats = match client.collection_metadata(catalog, *id) {
+                Ok(metadata) => client
+                    .collection_reader()
+                    .await
+                    .snapshot_stats(*id, metadata, as_of.clone())
+                    .await
+                    .map_err(AdapterError::from),
+                // Non-storage catalog items have no statistics.
+                Err(AdapterError::CollectionUnreadable { .. }) => {
+                    Err(AdapterError::Storage(StorageError::IdentifierMissing(*id)))
+                }
+                Err(error) => Err(error),
+            };
 
             match stats {
                 Ok(stats) => {
                     cache.insert(*id, stats.num_updates);
                 }
-                Err(StorageError::IdentifierMissing(id)) => {
+                Err(AdapterError::Storage(StorageError::IdentifierMissing(id))) => {
                     ::tracing::debug!("no statistics for {id}")
                 }
                 Err(e) => return Err(e),

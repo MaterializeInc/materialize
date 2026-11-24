@@ -238,6 +238,13 @@ SELECT count(*) FROM rt WHERE lower(r) IS NULL
 
 # EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW is also supported
 
+# MV explanations sample the earliest readable input snapshot. Publish
+# compaction within the three-second wait so that snapshot includes the inserts.
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET catalog_read_protection_publish_interval = '1s'
+----
+COMPLETE 0
+
 statement ok
 CREATE MATERIALIZED VIEW big_numbers AS SELECT * FROM numbers WHERE value > 10000;
 
@@ -249,11 +256,8 @@ EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW big_numbers
 ----
 materialize.public.numbers  1313  0  1  0
 
-# Regression test for a panic (SQL-519): EXPLAIN FILTER PUSHDOWN FOR
-# MATERIALIZED VIEW panicked with "missing compute collection" when the view's
-# plan imported an index that was dropped after the view was created. The
-# dropped index no longer has a compute collection, but the view's dataflow
-# keeps running and reading from it.
+# EXPLAIN FILTER PUSHDOWN must remain valid after an imported index is dropped.
+# It describes the written recovery plan, independently of the running dataflow.
 
 statement ok
 CREATE INDEX numbers_value_idx ON numbers (value);
@@ -264,11 +268,16 @@ CREATE MATERIALIZED VIEW indexed_numbers AS SELECT * FROM numbers WHERE value > 
 statement ok
 DROP INDEX numbers_value_idx;
 
-# The view's plan reads entirely from the (dropped) index, so there are no
-# storage imports to report stats for.
+# The written plan imports storage rather than the dropped index.
 query TIIII
 EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW indexed_numbers
 ----
+materialize.public.numbers  1313  0  1  0
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET catalog_read_protection_publish_interval
+----
+COMPLETE 0
 
 # EXPLAIN FILTER PUSHDOWN should work even if there are no replicas.
 statement ok

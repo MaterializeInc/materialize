@@ -69,6 +69,71 @@ extend committed protection without flushing unrelated advancement or release,
 which remain owned by aggregate publication. A retryable acquisition must not
 turn a committed statement's completion into a reason to replay that statement.
 
+Prepared DDL may retain selected plans and input holds across a definitive
+metadata conflict, but not an unfinished protection publication. Recheck the
+planning revision and protection incarnation before reuse, and rebuild creator
+protection for each commit attempt. A DROP cascade requires the full structural
+revision, not merely continued existence of its named dependencies. A retained
+continuation that discovers stale preparation immediately after reacquiring DDL
+admission may replan within that turn, using fresh catalog certification and full
+validation. Replanning after work in the turn releases its DDL guard and wakes
+queued statements before reacquiring it. Do not repeat planning loops within one
+turn.
+Queued continuations must reject terminated connections even after their cancel
+watches have been removed.
+
+Staged ID-pool refills attempt allocation once per turn. Adopt only definitively
+committed reservations, retaining them even if the requesting statement becomes
+invalid. Allocation can follow peer definitions without applying their SQL
+projection, so catch up after success as well as conflict. Validate the original
+planning revision before constructing a catalog candidate. Allocation does not
+recertify an old plan. Retain assigned IDs across final-write metadata retries.
+
+The staged catalog-commit, DROP, CREATE INDEX, CREATE VIEW and automatic-birth
+CREATE MATERIALIZED VIEW commit paths release DDL admission during definitive retry
+backoff. Their continuations retain preparation and input holds, then join the
+existing DDL queue and reacquire its
+guard before validation. Do not release admission for an unresolved submitted
+write, repeat transaction setup or statement logging on resumption, or apply this
+rule to legacy transaction-end cleanup. Fixed-birth acquisition and inline
+catalog retries retain their own admission paths. Concurrent structural DDL can
+invalidate retained preparation, requiring a replan rather than stale reuse.
+
+VIEW allocation retries also reacquire DDL admission before optimization. EXPLAIN
+shares allocation but must not acquire DDL admission on retry. Preserve its existing
+transaction context and keep replacement drop lists tied to their planning revision.
+
+INDEX allocation follows the same bounded path, but its EXPLAIN still allocates
+only transient IDs. Take the compute-instance snapshot after allocation catch-up.
+Optimization completion preserves the original planning revision through plan
+publication and commit. If asynchronous optimization is invalidated, release DDL
+admission before replanning so a queued statement can take its turn.
+
+MV allocation also retains purification's transaction-owned holds across backoff.
+Fixed REFRESH/AS OF births retain their timestamp and protection across unrelated
+catalog changes. Revalidate captured logical dependencies and selected physical
+imports, including their transitive definitions and collection bindings. A changed
+or dropped dependency rejects the statement. Also retain the target database and
+schema names: stored SQL names the target namespace, so its rename or removal
+invalidates preparation even if every input is unchanged. Capture validity against
+the catalog used to plan, not a newer state reached during protection acquisition.
+Recheck creation and dependency-usage privileges against the current catalog before
+commit, including current role memberships. Unchanged definitions do not imply
+unchanged authorization. Replacement/drop sets still require the full structural
+revision. Never repurify AT CREATION to obtain a new snapshot. Automatic births may
+replan, and EXPLAIN remains transient.
+
+Dequeuing serialized DDL reserves its existing guard before asynchronous catalog
+certification. Resume below transaction setup and lock acquisition, but recheck
+freshness and the live revision before name resolution. A wakeup is not an admission
+permit: a busy queue stays intact. This preserves the selected waiter's turn, not
+global FIFO ordering. Transaction-end plans retain their own acquisition and cleanup.
+
+Single-attempt client-protection writes catch up after oracle allocation, whose
+await can make an earlier refresh stale. A structural change invalidates preparation and yields
+before retry. Precomputed compaction proposals retain their prefix check. Runtime
+publication samples instead derive new proposals inside each transaction attempt.
+
 Creator admission also catches up after allocation and before preparing its grant.
 Recheck the revision, incarnation and resource limits after catch-up. A builtin
 index admitted by a peer already has a committed window, not a new creator birth.
@@ -158,6 +223,13 @@ across metadata contention. Resume the same fixed-timestamp acquisition against
 fresh permissions. Only an actual change of usable imports requires optimizing
 that replacement again. Validate the planning revision and incarnation before
 reuse, and keep preparation separate from permission to commit or execute.
+
+Explicit DDL COMMIT extracts the session transaction before its first attempt.
+Its continuation must own the extracted operations and completion effects, not
+run transaction cleanup again on retry. Structural invalidation fails that
+transaction rather than replanning already acknowledged statements. Finalize
+session variables on every terminal outcome, including cancellation, and run
+completion effects only after a definitive commit.
 
 
 #### Legacy paths being migrated away from
@@ -633,6 +705,18 @@ reader registered.
 Already-fixed query timestamps require their existing protection, not automatic
 advancement to a newer since. Unavailable readiness observations must remain not
 ready, rather than becoming an empty successful result.
+
+### Durable sink progress can precede frontier observations
+
+A sink commits external output before advancing its Persist progress shard.
+A query client can observe that durable upper before frontier observations catch
+up. Sink alteration must establish input overlap against durable progress, not
+reject committed desired state using a lagging observation. Native reconstruction
+uses the committed recovery frontier exactly and skips an enabled snapshot only
+when durable output progress is strictly beyond that frontier.
+
+This applies to the sink's output-progress shard, not a source remap shard. Remap
+progress alone does not establish completion of source output.
 
 ### Planning eligibility is not execution readability
 

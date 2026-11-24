@@ -169,12 +169,6 @@ pub struct GlobalLirPlan {
     df_meta: DataflowMetainfo,
 }
 
-impl GlobalLirPlan {
-    pub fn df_desc(&self) -> &LirDataflowDescription {
-        &self.df_desc
-    }
-}
-
 impl Optimize<MetricSink> for Optimizer {
     type To = GlobalMirPlan;
 
@@ -701,6 +695,7 @@ mod tests {
                 },
                 owner_id: RoleId::User(1),
                 privileges: PrivilegeMap::default(),
+                ephemeral_owner_incarnation: None,
             };
             Self { entry }
         }

@@ -9,10 +9,6 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
-use itertools::Itertools;
-use mz_adapter_types::connection::ConnectionId;
-use mz_controller_types::ClusterId;
 use mz_expr::CollectionPlan;
 use mz_ore::instrument;
 use mz_repr::explain::ExplainFormat;
@@ -22,7 +18,7 @@ use mz_sql::session::metadata::SessionMetadata;
 use tracing::{Instrument, Span};
 
 use crate::coord::sequencer::inner::{return_if_err, spawn_linearized_read_ts};
-use crate::coord::timestamp_selection::{TimestampDetermination, TimestampSource};
+use crate::coord::timestamp_selection::TimestampDetermination;
 use crate::coord::{
     Coordinator, ExplainTimestampFinish, ExplainTimestampLinearizeTimestamp,
     ExplainTimestampOptimize, ExplainTimestampRealTimeRecency, ExplainTimestampStage, Message,
@@ -53,9 +49,7 @@ impl Staged for ExplainTimestampStage {
         match self {
             ExplainTimestampStage::Optimize(stage) => coord.explain_timestamp_optimize(stage),
             ExplainTimestampStage::RealTimeRecency(stage) => {
-                coord
-                    .explain_timestamp_real_time_recency(ctx.session(), stage)
-                    .await
+                coord.explain_timestamp_real_time_recency(ctx.session(), stage)
             }
             ExplainTimestampStage::LinearizeTimestamp(stage) => {
                 coord
@@ -63,7 +57,10 @@ impl Staged for ExplainTimestampStage {
                     .await
             }
             ExplainTimestampStage::Finish(stage) => {
-                coord.explain_timestamp_finish(ctx.session_mut(), stage)
+                let deadline = ctx.statement_deadline();
+                coord
+                    .explain_timestamp_finish(ctx.session_mut(), stage, deadline)
+                    .await
             }
         }
     }
@@ -170,7 +167,7 @@ impl Coordinator {
     }
 
     #[instrument]
-    async fn explain_timestamp_real_time_recency(
+    fn explain_timestamp_real_time_recency(
         &self,
         session: &Session,
         ExplainTimestampRealTimeRecency {
@@ -183,8 +180,7 @@ impl Coordinator {
     ) -> Result<StageResult<Box<ExplainTimestampStage>>, AdapterError> {
         let source_ids = optimized_plan.depends_on();
         let fut = self
-            .determine_real_time_recent_timestamp_if_needed(session, source_ids.iter().copied())
-            .await?;
+            .determine_real_time_recent_timestamp_if_needed(session, source_ids.iter().copied())?;
 
         match fut {
             Some(fut) => {
@@ -275,74 +271,44 @@ impl Coordinator {
         ))
     }
 
-    pub(crate) fn explain_timestamp(
+    /// Build diagnostic work for a cancelable stage. The returned future must
+    /// run off the coordinator. Watch cancellation inside the work as well as
+    /// in `handle_spawn`, which retires the request but does not abort its task.
+    pub(crate) fn timestamp_explanation(
         &self,
-        conn_id: &ConnectionId,
-        session_wall_time: DateTime<Utc>,
-        cluster_id: ClusterId,
-        id_bundle: &CollectionIdBundle,
+        session: &Session,
+        id_bundle: CollectionIdBundle,
         determination: TimestampDetermination,
-    ) -> TimestampExplanation {
-        let mut sources = Vec::new();
-        {
-            let storage_ids = id_bundle.storage_ids.iter().cloned().collect_vec();
-            let frontiers = self
-                .controller
-                .storage
-                .collections_frontiers(storage_ids)
-                .expect("missing collection");
-
-            for (id, since, upper) in frontiers {
-                let name = self
-                    .catalog()
-                    .try_get_entry_by_global_id(&id)
-                    .map(|item| item.name())
-                    .map(|name| {
-                        self.catalog()
-                            .resolve_full_name(name, Some(conn_id))
-                            .to_string()
-                    })
-                    .unwrap_or_else(|| id.to_string());
-                sources.push(TimestampSource {
-                    name: format!("{name} ({id}, storage)"),
-                    read_frontier: since.elements().to_vec(),
-                    write_frontier: upper.elements().to_vec(),
-                });
-            }
-        }
-        {
-            if let Some(compute_ids) = id_bundle.compute_ids.get(&cluster_id) {
-                let catalog = self.catalog();
-                for id in compute_ids {
-                    let frontiers = self
-                        .controller
-                        .compute
-                        .collection_frontiers(*id, Some(cluster_id))
-                        .expect("id does not exist");
-                    let name = catalog
-                        .try_get_entry_by_global_id(id)
-                        .map(|item| item.name())
-                        .map(|name| catalog.resolve_full_name(name, Some(conn_id)).to_string())
-                        .unwrap_or_else(|| id.to_string());
-                    sources.push(TimestampSource {
-                        name: format!("{name} ({id}, compute)"),
-                        read_frontier: frontiers.read_frontier.to_vec(),
-                        write_frontier: frontiers.write_frontier.to_vec(),
-                    });
-                }
-            }
-        }
-        let respond_immediately = determination.respond_immediately();
-        TimestampExplanation {
-            determination,
-            sources,
-            session_wall_time,
-            respond_immediately,
-        }
+        expires: Option<std::time::Instant>,
+    ) -> futures::future::BoxFuture<'static, Result<TimestampExplanation, AdapterError>> {
+        let client = self
+            .query_client
+            .clone()
+            .expect("query client initialized before serving");
+        let catalog = self.owned_catalog();
+        let conn_id = session.conn_id().clone();
+        let wall_time = session.pcx().wall_time;
+        let mut cancel = self
+            .connection_cancel_watches
+            .get(&conn_id)
+            .expect("diagnostics run in a cancelable stage")
+            .1
+            .clone();
+        Box::pin(async move {
+            let canceled = async {
+                let _ = cancel.wait_for(|canceled| *canceled).await;
+            };
+            crate::util::run_cancellable(canceled, expires, async {
+                Ok(client
+                    .explain_timestamp(&catalog, &conn_id, wall_time, &id_bundle, determination)
+                    .await)
+            })
+            .await
+        })
     }
 
     #[instrument]
-    fn explain_timestamp_finish(
+    async fn explain_timestamp_finish(
         &mut self,
         session: &mut Session,
         ExplainTimestampFinish {
@@ -355,6 +321,7 @@ impl Coordinator {
             timeline_context,
             oracle_read_ts,
         }: ExplainTimestampFinish,
+        deadline: Option<std::time::Instant>,
     ) -> Result<StageResult<Box<ExplainTimestampStage>>, AdapterError> {
         let id_bundle = self
             .index_oracle(cluster_id)
@@ -368,31 +335,32 @@ impl Coordinator {
             }
         };
 
-        let determination = self.sequence_peek_timestamp(
-            session,
-            &when,
-            cluster_id,
-            timeline_context,
-            oracle_read_ts,
-            &id_bundle,
-            &source_ids,
-            real_time_recency_ts,
-            RequireLinearization::NotRequired,
-        )?;
-        let explanation = self.explain_timestamp(
-            session.conn_id(),
-            session.pcx().wall_time,
-            cluster_id,
-            &id_bundle,
-            determination,
-        );
-
-        let s = if is_json {
-            serde_json::to_string_pretty(&explanation).expect("failed to serialize explanation")
-        } else {
-            explanation.to_string()
+        let determination = self
+            .sequence_peek_timestamp(
+                session,
+                &when,
+                cluster_id,
+                timeline_context,
+                oracle_read_ts,
+                &id_bundle,
+                &source_ids,
+                real_time_recency_ts,
+                RequireLinearization::NotRequired,
+            )
+            .await?;
+        let explanation = self.timestamp_explanation(session, id_bundle, determination, deadline);
+        let respond = move |explanation: TimestampExplanation| {
+            let s = if is_json {
+                serde_json::to_string_pretty(&explanation).expect("failed to serialize explanation")
+            } else {
+                explanation.to_string()
+            };
+            let rows = vec![Row::pack_slice(&[Datum::from(s.as_str())])];
+            Self::send_immediate_rows(rows)
         };
-        let rows = vec![Row::pack_slice(&[Datum::from(s.as_str())])];
-        Ok(StageResult::Response(Self::send_immediate_rows(rows)))
+        Ok(StageResult::HandleRetire(mz_ore::task::spawn(
+            || "explain timestamp observations",
+            async move { Ok(respond(explanation.await?)) },
+        )))
     }
 }

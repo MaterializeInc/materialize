@@ -21,18 +21,19 @@ use mz_sql::catalog::CatalogError;
 use mz_sql::names::ResolvedIds;
 use mz_sql::plan;
 use mz_sql::session::metadata::SessionMetadata;
+use mz_transform::notice::OptimizerNoticeApi;
 use tracing::Span;
 
 use crate::command::ExecuteResponse;
 use crate::coord::sequencer::inner::return_if_err;
 use crate::coord::{
-    Coordinator, CreateIndexExplain, CreateIndexFinish, CreateIndexOptimize, CreateIndexStage,
-    ExplainContext, ExplainPlanContext, Message, PlanValidity, StageResult, Staged,
+    Coordinator, CreateIndexCommit, CreateIndexExplain, CreateIndexFinish, CreateIndexOptimize,
+    CreateIndexStage, ExplainContext, ExplainPlanContext, Message, PlanValidity, StageResult,
+    Staged,
 };
 use crate::error::AdapterError;
 use crate::explain::explain_dataflow;
 use crate::explain::optimizer_trace::OptimizerTrace;
-use crate::optimize::dataflows::dataflow_import_id_bundle;
 use crate::optimize::{self, Optimize};
 use crate::session::Session;
 use crate::{AdapterNotice, ExecuteContext, catalog};
@@ -44,6 +45,7 @@ impl Staged for CreateIndexStage {
         match self {
             Self::Optimize(stage) => &mut stage.validity,
             Self::Finish(stage) => &mut stage.validity,
+            Self::Commit(stage) => &mut stage.validity,
             Self::Explain(stage) => &mut stage.validity,
         }
     }
@@ -54,8 +56,9 @@ impl Staged for CreateIndexStage {
         ctx: &mut ExecuteContext,
     ) -> Result<StageResult<Box<Self>>, AdapterError> {
         match self {
-            CreateIndexStage::Optimize(stage) => coord.create_index_optimize(stage).await,
+            CreateIndexStage::Optimize(stage) => coord.create_index_optimize(ctx, stage).await,
             CreateIndexStage::Finish(stage) => coord.create_index_finish(ctx, stage).await,
+            CreateIndexStage::Commit(stage) => coord.create_index_commit(ctx, stage).await,
             CreateIndexStage::Explain(stage) => {
                 coord.create_index_explain(ctx.session(), stage).await
             }
@@ -189,8 +192,8 @@ impl Coordinator {
     }
 
     #[instrument]
-    pub(crate) fn explain_index(
-        &self,
+    pub(crate) async fn explain_index(
+        catalog: &catalog::Catalog,
         ctx: &ExecuteContext,
         plan::ExplainPlanPlan {
             stage,
@@ -202,23 +205,25 @@ impl Coordinator {
         let plan::Explainee::Index(id) = explainee else {
             unreachable!() // Asserted in `sequence_explain_plan`.
         };
-        let CatalogItem::Index(index) = self.catalog().get_entry(&id).item() else {
+        let CatalogItem::Index(index) = catalog.get_entry(&id).item() else {
             unreachable!() // Asserted in `plan_explain_plan`.
         };
 
-        let Some(dataflow_metainfo) = self.catalog().try_get_dataflow_metainfo(&index.global_id())
-        else {
-            if !id.is_system() {
-                tracing::error!("cannot find dataflow metainformation for index {id} in catalog");
-            }
-            coord_bail!("cannot find dataflow metainformation for index {id} in catalog");
-        };
+        let selected = catalog
+            .selected_plan(index.global_id())
+            .await?
+            .ok_or_else(|| AdapterError::internal("explain index", "selected plan is missing"))?;
+        let dataflow_metainfo = &selected.dataflow_metainfos;
 
-        let target_cluster = self.catalog().get_cluster(index.cluster_id);
+        let target_cluster = catalog.get_cluster(index.cluster_id);
 
-        let features = OptimizerFeatures::from(self.catalog().system_config())
+        let features = OptimizerFeatures::from(catalog.system_config())
             .override_from(&target_cluster.config.features())
-            .override_from(&self.cluster_scoped_optimizer_overrides(index.cluster_id))
+            .override_from(
+                &catalog
+                    .state()
+                    .cluster_scoped_optimizer_overrides(index.cluster_id),
+            )
             .override_from(&config.features);
 
         // TODO(mgree): calculate statistics (need a timestamp)
@@ -226,41 +231,26 @@ impl Coordinator {
 
         let explain = match stage {
             ExplainStage::GlobalPlan => {
-                let Some(plan) = self
-                    .catalog()
-                    .try_get_optimized_plan(&index.global_id())
-                    .cloned()
-                else {
-                    tracing::error!("cannot find {stage} for index {id} in catalog");
-                    coord_bail!("cannot find {stage} for index in catalog");
-                };
-
+                let plan = selected.global_mir.clone();
                 explain_dataflow(
                     plan,
                     format,
                     &config,
                     &features,
-                    &self.catalog().for_session(ctx.session()),
+                    &catalog.for_session(ctx.session()),
                     cardinality_stats,
                     Some(target_cluster.name.as_str()),
                     dataflow_metainfo,
                 )?
             }
             ExplainStage::PhysicalPlan => {
-                let Some(plan) = self
-                    .catalog()
-                    .try_get_physical_plan(&index.global_id())
-                    .cloned()
-                else {
-                    tracing::error!("cannot find {stage} for index {id} in catalog");
-                    coord_bail!("cannot find {stage} for index in catalog");
-                };
+                let plan = selected.physical_plan.clone();
                 explain_dataflow(
                     plan,
                     format,
                     &config,
                     &features,
-                    &self.catalog().for_session(ctx.session()),
+                    &catalog.for_session(ctx.session()),
                     cardinality_stats,
                     Some(target_cluster.name.as_str()),
                     dataflow_metainfo,
@@ -298,6 +288,7 @@ impl Coordinator {
         );
         Ok(CreateIndexStage::Optimize(CreateIndexOptimize {
             validity,
+            planning_revision: self.catalog().transient_revision(),
             plan,
             resolved_ids,
             explain_ctx,
@@ -307,28 +298,47 @@ impl Coordinator {
     #[instrument]
     async fn create_index_optimize(
         &mut self,
-        CreateIndexOptimize {
+        ctx: &ExecuteContext,
+        stage: CreateIndexOptimize,
+    ) -> Result<StageResult<Box<CreateIndexStage>>, AdapterError> {
+        if self.catalog().transient_revision() != stage.planning_revision {
+            return Err(AdapterError::CatalogSnapshotChanged);
+        }
+        let (item_id, global_id) = if matches!(stage.explain_ctx, ExplainContext::None) {
+            let ids = self.try_allocate_user_id().await?;
+            if self.catalog().transient_revision() != stage.planning_revision {
+                self.release_ddl_lock(ctx.session().conn_id());
+                return Err(AdapterError::CatalogSnapshotChanged);
+            }
+            let Some(ids) = ids else {
+                self.release_ddl_lock(ctx.session().conn_id());
+                let delay = self.read_protection_conflict_delay();
+                return Ok(StageResult::Await(Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(Box::new(CreateIndexStage::Optimize(stage)))
+                })));
+            };
+            ids
+        } else {
+            self.allocate_transient_id()
+        };
+        let CreateIndexOptimize {
             validity,
+            planning_revision,
             plan,
             resolved_ids,
             explain_ctx,
-        }: CreateIndexOptimize,
-    ) -> Result<StageResult<Box<CreateIndexStage>>, AdapterError> {
+        } = stage;
         let plan::CreateIndexPlan {
             index: plan::Index { cluster_id, .. },
             ..
         } = &plan;
 
-        // Collect optimizer parameters.
+        // Allocation can apply peer definitions. Collect execution and catalog
+        // snapshots only after revalidating the original plan against them.
         let compute_instance = self
-            .instance_snapshot(*cluster_id)
+            .candidate_instance_snapshot(*cluster_id)
             .expect("compute instance does not exist");
-        let (item_id, global_id) = if let ExplainContext::None = explain_ctx {
-            self.allocate_user_id().await?
-        } else {
-            self.allocate_transient_id()
-        };
-
         let optimizer_config = optimize::OptimizerConfig::from(self.catalog().system_config())
             .override_from(&self.catalog.get_cluster(*cluster_id).config.features())
             .override_from(&self.cluster_scoped_optimizer_overrides(*cluster_id))
@@ -382,6 +392,7 @@ impl Coordinator {
                             } else {
                                 CreateIndexStage::Finish(CreateIndexFinish {
                                     validity,
+                                    planning_revision,
                                     item_id,
                                     global_id,
                                     plan,
@@ -418,6 +429,7 @@ impl Coordinator {
                             }
                         }
                     };
+                    fail::fail_point!("create_index_optimization_complete");
                     Ok(Box::new(stage))
                 })
             },
@@ -427,10 +439,16 @@ impl Coordinator {
     #[instrument]
     async fn create_index_finish(
         &mut self,
-        ctx: &mut ExecuteContext,
+        ctx: &ExecuteContext,
         stage: CreateIndexFinish,
     ) -> Result<StageResult<Box<CreateIndexStage>>, AdapterError> {
+        if self.catalog().transient_revision() != stage.planning_revision {
+            self.release_ddl_lock(ctx.session().conn_id());
+            return Err(AdapterError::CatalogSnapshotChanged);
+        }
         let CreateIndexFinish {
+            validity,
+            planning_revision,
             item_id,
             global_id,
             plan:
@@ -450,14 +468,12 @@ impl Coordinator {
             global_mir_plan,
             global_lir_plan,
             optimizer_features,
-            ..
         } = stage;
-        let id_bundle = dataflow_import_id_bundle(global_lir_plan.df_desc(), cluster_id);
 
         let on_entry = self.catalog().get_entry_by_global_id(&on);
         let owner_id = *on_entry.owner_id();
 
-        let ops = vec![catalog::Op::CreateItem {
+        let mut ops = vec![catalog::Op::CreateItem {
             id: item_id,
             name: name.clone(),
             item: CatalogItem::Index(Index {
@@ -486,75 +502,85 @@ impl Coordinator {
             .expect("can only create indexes on items with a valid description");
         let df_meta = self.render_create_item_notices(&name, global_id, &on_desc, &raw_df_meta);
 
-        // Populate the durable expression cache before the catalog
-        // transaction and await the write. This way any other envd (or a
-        // subsequent bootstrap here) will observe the cached plans +
-        // rendered notices as soon as the item becomes visible.
-        self.catalog()
-            .cache_expressions(
+        // Write the plan before committing the object and its selection together.
+        // Publication does not recertify the original planning snapshot.
+        let selection = self
+            .catalog()
+            .prepare_item_plan(
                 global_id,
                 None,
                 global_mir_plan.df_desc().clone(),
-                df_desc.clone(),
-                df_meta.clone(),
+                df_desc,
+                df_meta,
                 optimizer_features,
             )
-            .await;
+            .await?;
+        ops.extend(selection);
 
+        Ok(StageResult::Immediate(Box::new(CreateIndexStage::Commit(
+            CreateIndexCommit {
+                validity,
+                planning_revision,
+                ops,
+                prepared: None,
+                raw_df_meta,
+                item_name: name.item,
+                if_not_exists,
+            },
+        ))))
+    }
+
+    #[instrument]
+    async fn create_index_commit(
+        &mut self,
+        ctx: &mut ExecuteContext,
+        mut stage: CreateIndexCommit,
+    ) -> Result<StageResult<Box<CreateIndexStage>>, AdapterError> {
+        if self.catalog().transient_revision() != stage.planning_revision {
+            // No attempt has run in this reacquired turn. Replan within it.
+            return Err(AdapterError::CatalogSnapshotChanged);
+        }
         let transact_result = self
-            .catalog_transact_with_side_effects(Some(ctx), ops, move |coord, _ctx| {
-                Box::pin(async move {
-                    // Save plan structures.
-                    coord
-                        .catalog_mut()
-                        .set_optimized_plan(global_id, global_mir_plan.df_desc().clone());
-                    coord
-                        .catalog_mut()
-                        .set_physical_plan(global_id, df_desc.clone());
-
-                    let notice_builtin_updates_fut =
-                        coord.persist_dataflow_metainfo(df_meta, global_id);
-
-                    // TODO: Maybe in the future, pass the read holds
-                    // `ship_new_dataflow` takes on to compute, to hold on to them
-                    // and downgrade when possible?
-                    coord
-                        .ship_new_dataflow(
-                            &id_bundle,
-                            df_desc,
-                            cluster_id,
-                            notice_builtin_updates_fut,
-                        )
-                        .await;
-                    // No `allow_writes` here because indexes do not modify external state.
-
-                    coord.update_compute_read_policy(
-                        cluster_id,
-                        item_id,
-                        compaction_window.unwrap_or_default().into(),
-                    );
-                })
-            })
+            .try_catalog_transact_with_context(ctx, &stage.ops, &mut stage.prepared)
             .await;
 
         match transact_result {
-            Ok(_) => {
+            Ok(false) => {
+                self.release_ddl_lock(ctx.session().conn_id());
+                let delay = self.read_protection_conflict_delay();
+                Ok(StageResult::Await(Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(Box::new(CreateIndexStage::Commit(stage)))
+                })))
+            }
+            Ok(true) => {
                 // Only emit optimizer notices to the user now that the
                 // catalog transaction has succeeded. If the transaction had
                 // failed, emitting notices would confuse the user with
                 // information about an item that wasn't actually created.
-                self.emit_raw_optimizer_notices_to_user(ctx, &raw_df_meta.optimizer_notices);
+                // Optimizer-only dependencies are not covered by SQL plan validity.
+                stage.raw_df_meta.optimizer_notices.retain(|notice| {
+                    notice
+                        .dependencies()
+                        .iter()
+                        .all(|id| self.catalog().try_get_entry_by_global_id(id).is_some())
+                });
+                self.emit_raw_optimizer_notices_to_user(ctx, &stage.raw_df_meta.optimizer_notices);
                 Ok(StageResult::Response(ExecuteResponse::CreatedIndex))
             }
             Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
                 kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if if_not_exists => {
+            })) if stage.if_not_exists => {
                 ctx.session()
                     .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: name.item,
+                        name: stage.item_name,
                         ty: "index",
                     });
                 Ok(StageResult::Response(ExecuteResponse::CreatedIndex))
+            }
+            Err(AdapterError::CatalogSnapshotChanged) => {
+                self.release_ddl_lock(ctx.session().conn_id());
+                Err(AdapterError::CatalogSnapshotChanged)
             }
             Err(err) => Err(err),
         }

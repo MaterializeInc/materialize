@@ -20,11 +20,10 @@ use chrono::{DateTime, Utc};
 use maplit::{btreemap, btreeset};
 use tracing::warn;
 
-use mz_catalog::memory::objects::{CatalogItem, DataSourceDesc, Index, TableDataSource, View};
-use mz_compute_client::controller::error::InstanceMissing;
+use mz_catalog::memory::objects::{CatalogItem, DataSourceDesc, Index, TableDataSource};
+pub use mz_catalog::optimize::ExprPrep;
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::{DataflowDesc, DataflowDescription, IndexDesc};
-use mz_controller::Controller;
 use mz_expr::visit::Visit;
 use mz_expr::{
     CollectionPlan, Id, MapFilterProject, MirRelationExpr, MirScalarExpr, OptimizedMirRelationExpr,
@@ -43,7 +42,7 @@ use mz_sql::session::metadata::SessionMetadata;
 use mz_transform::analysis::DerivedBuilder;
 use mz_transform::analysis::monotonic::Monotonic;
 
-use crate::catalog::CatalogState;
+use crate::catalog::{Catalog, CatalogState};
 use crate::coord::id_bundle::CollectionIdBundle;
 use crate::optimize::{Optimize, OptimizerCatalog, OptimizerConfig, OptimizerError, view};
 use crate::session::{SERVER_MAJOR_VERSION, SERVER_MINOR_VERSION};
@@ -62,21 +61,30 @@ pub struct ComputeInstanceSnapshot {
 }
 
 impl ComputeInstanceSnapshot {
-    pub fn new(controller: &Controller, id: ComputeInstanceId) -> Result<Self, InstanceMissing> {
-        controller
-            .compute
-            .collection_ids(id)
-            .map(|collection_ids| Self {
-                instance_id: id,
-                collections: Some(collection_ids.collect()),
-            })
-    }
-
     pub fn new_from_parts(instance_id: ComputeInstanceId, collections: BTreeSet<GlobalId>) -> Self {
         Self {
             instance_id,
             collections: Some(collections),
         }
+    }
+
+    /// Offers catalog-declared indexes without asserting execution readiness.
+    pub fn new_from_catalog(catalog: &Catalog, id: ComputeInstanceId) -> Self {
+        let mut indexes = BTreeSet::new();
+        if let Some(cluster) = catalog.try_get_cluster(id) {
+            indexes.extend(cluster.log_indexes.values().copied());
+        }
+        // Cluster bound objects exclude system entries, including builtin indexes.
+        indexes.extend(
+            catalog
+                .state()
+                .get_entries()
+                .filter_map(|(_, entry)| match entry.item() {
+                    CatalogItem::Index(index) if index.cluster_id == id => Some(index.global_id()),
+                    _ => None,
+                }),
+        );
+        Self::new_from_parts(id, indexes)
     }
 
     pub fn new_without_collections(instance_id: ComputeInstanceId) -> Self {
@@ -128,27 +136,6 @@ pub struct DataflowBuilder<'a> {
     pub replan: Option<GlobalId>,
     /// A guard for recursive operations in this [`DataflowBuilder`] instance.
     recursion_guard: RecursionGuard,
-}
-
-/// Behavior to prepare relation and scalar expressions for use in a dataflow.
-pub trait ExprPrep {
-    /// Prepare a relation expression.
-    fn prep_relation_expr(&self, expr: &mut OptimizedMirRelationExpr)
-    -> Result<(), OptimizerError>;
-
-    /// Prepare a scalar expression.
-    fn prep_scalar_expr(&self, expr: &mut MirScalarExpr) -> Result<(), OptimizerError>;
-}
-
-/// A no-op expression preparer.
-pub struct ExprPrepNoop;
-impl ExprPrep for ExprPrepNoop {
-    fn prep_relation_expr(&self, _: &mut OptimizedMirRelationExpr) -> Result<(), OptimizerError> {
-        Ok(())
-    }
-    fn prep_scalar_expr(&self, _expr: &mut MirScalarExpr) -> Result<(), OptimizerError> {
-        Ok(())
-    }
 }
 
 /// Preparing an expression for maintained dataflow, e.g., index, materialized view, or subscribe.
@@ -353,7 +340,7 @@ impl<'a> DataflowBuilder<'a> {
                         dataflow.import_source(*id, source.desc.typ().clone(), monotonic);
                     }
                     CatalogItem::View(view) => {
-                        let expr = view.locally_optimized_expr.as_ref();
+                        let expr = view.optimized_expr().as_ref();
                         self.import_view_into_dataflow(id, expr, dataflow, features)?;
                     }
                     CatalogItem::MaterializedView(mview) if mview.replacement_target.is_some() => {
@@ -507,11 +494,8 @@ impl<'a> DataflowBuilder<'a> {
                         Ok(self.monotonic_source(desc))
                     }
                 },
-                CatalogItem::View(View {
-                    locally_optimized_expr: optimized_expr,
-                    ..
-                }) => {
-                    let view_expr = optimized_expr.as_ref().clone().into_inner();
+                CatalogItem::View(view) => {
+                    let view_expr = view.optimized_expr().as_ref().clone().into_inner();
 
                     // Inspect global ids that occur in the Gets in view_expr, and collect the ids
                     // of monotonic dependees.

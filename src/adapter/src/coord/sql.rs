@@ -53,7 +53,10 @@ impl Coordinator {
         sql: String,
         params: Params,
     ) {
-        let catalog = self.owned_catalog();
+        let catalog = ctx
+            .query_catalog()
+            .cloned()
+            .unwrap_or_else(|| self.owned_catalog());
         let now = self.now();
         mz_ore::task::spawn(|| "coord::declare", async move {
             let result =
@@ -243,6 +246,13 @@ impl Coordinator {
             drop(txn_reads);
         }
 
+        self.release_ddl_lock(conn_id);
+
+        retire_notify
+    }
+
+    /// Releases this active connection's DDL guard and wakes queued statements.
+    pub(super) fn release_ddl_lock(&mut self, conn_id: &ConnectionId) {
         if let Some(_guard) = self
             .active_conns
             .get_mut(conn_id)
@@ -250,13 +260,13 @@ impl Coordinator {
             .deferred_lock
             .take()
         {
+            tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+                %conn_id, "DDL lock released");
             // If there are waiting deferred statements, process one.
             if !self.serialized_ddl.is_empty() {
                 let _ = self.internal_cmd_tx.send(Message::DeferredStatementReady);
             }
         }
-
-        retire_notify
     }
 
     /// Adds coordinator bookkeeping for an active compute sink.
@@ -300,10 +310,13 @@ impl Coordinator {
                         Box::pin(std::future::ready(()))
                     }
                     Some(session_uuid) => {
-                        let update = self.catalog().state().pack_subscribe_update(
+                        let update = crate::catalog::pack_subscribe_update(
                             id,
                             active_subscribe,
                             session_uuid,
+                            self.query_client
+                                .as_ref()
+                                .map(|client| client.protection.incarnation()),
                             Diff::ONE,
                         );
                         let update = self.catalog().state().resolve_builtin_table_update(update);
@@ -382,10 +395,13 @@ impl Coordinator {
                             Box::pin(std::future::ready(()))
                         }
                         Some(session_uuid) => {
-                            let update = self.catalog().state().pack_subscribe_update(
+                            let update = crate::catalog::pack_subscribe_update(
                                 id,
                                 active_subscribe,
                                 session_uuid,
+                                self.query_client
+                                    .as_ref()
+                                    .map(|client| client.protection.incarnation()),
                                 Diff::MINUS_ONE,
                             );
                             let update =
@@ -401,7 +417,19 @@ impl Coordinator {
                             // would block the coordinator loop. Callers that expose the
                             // retirement wait on the notify off the coordinator loop
                             // before responding.
-                            self.builtin_table_update().defer(vec![update])
+                            let mut updates = vec![update];
+                            updates.extend(active_subscribe.published_frontiers.iter().map(
+                                |row| {
+                                    self.catalog().state().resolve_builtin_table_update(
+                                        mz_catalog::catalog::BuiltinTableUpdate::row(
+                                            &*mz_catalog::builtin::MZ_SUBSCRIPTION_FRONTIERS_RAW,
+                                            row.clone(),
+                                            Diff::MINUS_ONE,
+                                        ),
+                                    )
+                                },
+                            ));
+                            self.builtin_table_update().defer(updates)
                         }
                     }
                 }

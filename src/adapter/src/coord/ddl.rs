@@ -16,8 +16,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fail::fail_point;
-use maplit::{btreemap, btreeset};
-use mz_adapter_types::compaction::SINCE_GRANULARITY;
 use mz_adapter_types::connection::ConnectionId;
 use mz_audit_log::VersionedEvent;
 use mz_catalog::SYSTEM_CONN_ID;
@@ -27,25 +25,22 @@ use mz_controller::clusters::ReplicaLocation;
 use mz_controller_types::ClusterId;
 use mz_ore::instrument;
 use mz_ore::metrics::MetricsFutureExt;
-use mz_ore::now::to_datetime;
 use mz_ore::retry::Retry;
 use mz_ore::task;
 use mz_repr::adt::numeric::Numeric;
-use mz_repr::{CatalogItemId, GlobalId, Timestamp};
-use mz_sql::catalog::{CatalogClusterReplica, CatalogSchema};
+use mz_repr::{CatalogItemId, GlobalId};
+use mz_sql::catalog::CatalogSchema;
 use mz_sql::names::ResolvedDatabaseSpecifier;
 use mz_sql::plan::ConnectionDetails;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{
-    self, DEFAULT_TIMESTAMP_INTERVAL, MAX_AWS_PRIVATELINK_CONNECTIONS, MAX_CLUSTERS,
-    MAX_CREDIT_CONSUMPTION_RATE, MAX_DATABASES, MAX_KAFKA_CONNECTIONS, MAX_MATERIALIZED_VIEWS,
-    MAX_MYSQL_CONNECTIONS, MAX_NETWORK_POLICIES, MAX_OBJECTS_PER_SCHEMA, MAX_POSTGRES_CONNECTIONS,
-    MAX_REPLICAS_PER_CLUSTER, MAX_ROLES, MAX_SCHEMAS_PER_DATABASE, MAX_SECRETS, MAX_SINKS,
-    MAX_SOURCES, MAX_SQL_SERVER_CONNECTIONS, MAX_TABLES, SystemVars, Var,
+    MAX_AWS_PRIVATELINK_CONNECTIONS, MAX_CLUSTERS, MAX_CREDIT_CONSUMPTION_RATE, MAX_DATABASES,
+    MAX_KAFKA_CONNECTIONS, MAX_MATERIALIZED_VIEWS, MAX_MYSQL_CONNECTIONS, MAX_NETWORK_POLICIES,
+    MAX_OBJECTS_PER_SCHEMA, MAX_POSTGRES_CONNECTIONS, MAX_REPLICAS_PER_CLUSTER, MAX_ROLES,
+    MAX_SCHEMAS_PER_DATABASE, MAX_SECRETS, MAX_SINKS, MAX_SOURCES, MAX_SQL_SERVER_CONNECTIONS,
+    MAX_TABLES, SystemVars, Var,
 };
 use mz_storage_client::controller::{CollectionDescription, DataSource, ExportDescription};
-use mz_storage_types::connections::inline::IntoInlineConnection;
-use mz_storage_types::read_policy::ReadPolicy;
 use mz_storage_types::sources::kafka::KAFKA_PROGRESS_DESC;
 use serde_json::json;
 use tracing::{Instrument, Level, event, info_span, warn};
@@ -54,11 +49,116 @@ use crate::active_compute_sink::{ActiveComputeSink, ActiveComputeSinkRetireReaso
 use crate::catalog::{DropObjectInfo, Op, TransactionResult};
 use crate::coord::Coordinator;
 use crate::coord::appends::{BuiltinTableAppendCompletion, BuiltinTableAppendNotify};
-use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
 use crate::session::{Session, Transaction, TransactionOps};
 use crate::telemetry::{EventDetails, SegmentClientExt};
 use crate::util::ResultExt;
-use crate::{AdapterError, ExecuteContext, catalog, flags};
+use crate::{AdapterError, ExecuteContext, catalog};
+use mz_catalog::memory::implications::ParsedStateUpdate;
+
+/// Exact client grants acknowledged by a completed catalog write.
+pub(crate) struct ClientProtectionResult {
+    pub(crate) grants: BTreeMap<u64, BTreeMap<GlobalId, mz_repr::Timestamp>>,
+}
+
+type CommittedCatalogTransaction = (
+    BuiltinTableAppendNotify,
+    Vec<ParsedStateUpdate>,
+    ClientProtectionResult,
+    crate::ReadHolds,
+);
+
+/// Retained DDL preparation and input holds, but no unfinished catalog publication.
+/// Reuse requires the same planning revision and protection incarnation. Each
+/// commit attempt rebuilds creator protection against the current catalog.
+pub(super) struct CatalogTransactionState {
+    preparation: CatalogPreparation,
+    ops: Vec<Op>,
+    _protection: Vec<crate::ReadHolds>,
+    revision: u64,
+    incarnation: Option<u64>,
+    initial_write_ts: Option<mz_catalog::durable::CatalogCommitTimestamp>,
+    rewritten_objects: Vec<String>,
+    webhook_sources_to_restart: BTreeSet<CatalogItemId>,
+    observer: Option<(
+        crate::test_util::Observer,
+        BTreeMap<GlobalId, mz_repr::Timestamp>,
+    )>,
+}
+
+// Preparation owns candidate plans, unselected immutable publication and granted
+// tokens, never an unfinished catalog publication. Only Complete may enter the commit path.
+enum CatalogPreparation {
+    Rewrites(Option<Box<WrittenPlanRewrites>>),
+    ReplicaMetrics(Option<super::metric_sink::ReplicaMetricPreparation>),
+    Complete,
+}
+
+struct WrittenPlanRewrites {
+    candidate: Arc<catalog::CatalogState>,
+    build: String,
+    revisions: BTreeMap<GlobalId, uuid::Uuid>,
+    plans: BTreeMap<GlobalId, mz_catalog::expr_cache::GlobalExpressions>,
+    replacements: BTreeMap<GlobalId, mz_catalog::expr_cache::GlobalExpressions>,
+    protection: Vec<crate::ReadHolds>,
+    current: Option<WrittenPlanRewrite>,
+}
+
+struct WrittenPlanRewrite {
+    id: GlobalId,
+    cluster: ClusterId,
+    required: Option<mz_repr::Timestamp>,
+    indexes: BTreeSet<GlobalId>,
+    config: crate::optimize::OptimizerConfig,
+    replacement: Option<mz_catalog::expr_cache::GlobalExpressions>,
+    request: Option<super::read_protection::ReadProtectionRequest>,
+}
+
+impl std::fmt::Debug for CatalogTransactionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogTransactionState")
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CatalogTransactionState {
+    pub(super) fn planning_revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_protection(
+        ops: Vec<Op>,
+        protection: crate::ReadHolds,
+        revision: u64,
+    ) -> Self {
+        Self {
+            preparation: CatalogPreparation::Complete,
+            ops,
+            _protection: vec![protection],
+            revision,
+            incarnation: None,
+            initial_write_ts: None,
+            rewritten_objects: Vec::new(),
+            webhook_sources_to_restart: BTreeSet::new(),
+            observer: None,
+        }
+    }
+}
+
+// Expand around the awaited expression instead of owning another future. Catalog
+// implications can reenter transactions, so inline async wrappers can amplify stack use.
+macro_rules! trace_catalog_await {
+    ($phase:literal, $operation:expr) => {{
+        let started = Instant::now();
+        tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+            phase = $phase, "coordinator catalog await started");
+        let result = $operation;
+        tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+            phase = $phase, elapsed = ?started.elapsed(), "coordinator catalog await completed");
+        result
+    }};
+}
 
 impl Coordinator {
     /// Same as [`Self::catalog_transact_with_context`] but takes a [`Session`].
@@ -90,7 +190,7 @@ impl Coordinator {
     #[instrument(name = "coord::catalog_transact_with_side_effects")]
     pub(crate) async fn catalog_transact_with_side_effects<F>(
         &mut self,
-        mut ctx: Option<&mut ExecuteContext>,
+        ctx: Option<&mut ExecuteContext>,
         ops: Vec<catalog::Op>,
         side_effect: F,
     ) -> Result<(), AdapterError>
@@ -103,20 +203,45 @@ impl Coordinator {
     {
         let start = Instant::now();
 
-        let (table_updates, catalog_updates) = self
+        let committed = self
             .catalog_transact_inner(ctx.as_ref().map(|ctx| ctx.session().conn_id()), ops)
             .await?;
+        Box::pin(self.complete_catalog_transaction_with_side_effects(
+            ctx,
+            committed,
+            start,
+            side_effect,
+        ))
+        .await
+    }
+
+    async fn complete_catalog_transaction_with_side_effects<F>(
+        &mut self,
+        mut ctx: Option<&mut ExecuteContext>,
+        committed: CommittedCatalogTransaction,
+        start: Instant,
+        side_effect: F,
+    ) -> Result<(), AdapterError>
+    where
+        F: for<'a> FnOnce(
+                &'a mut Coordinator,
+                Option<&'a mut ExecuteContext>,
+            ) -> Pin<Box<dyn Future<Output = ()> + 'a>>
+            + 'static,
+    {
+        let (table_updates, catalog_updates, _created_clients, admission_holds) = committed;
 
         // We can't run this concurrently with the explicit side effects,
         // because both want to borrow self mutably.
         let apply_implications_res = self
-            .apply_catalog_implications(ctx.as_deref_mut(), catalog_updates)
+            .apply_catalog_implications(ctx.as_deref_mut(), catalog_updates, true)
             .await;
 
         // We would get into an inconsistent state if we updated the catalog but
         // then failed to apply commands/updates to the controller. Easiest
         // thing to do is panic and let restart/bootstrap handle it.
         apply_implications_res.expect("cannot fail to apply catalog update implications");
+        self.adopt_admission_timeline_holds(admission_holds);
 
         // NOTE: `check_consistency` only runs with soft assertions enabled, so
         // this phase reads about zero in production. We time it because a local
@@ -192,36 +317,222 @@ impl Coordinator {
         ctx: Option<&mut ExecuteContext>,
         ops: Vec<catalog::Op>,
     ) -> Result<(), AdapterError> {
+        self.catalog_transact_with_results(conn_id, ctx, ops)
+            .await
+            .map(|_| ())
+    }
+
+    /// Commits and applies catalog effects, returning allocated client identities and exact grants.
+    pub(crate) async fn catalog_transact_with_results(
+        &mut self,
+        conn_id: Option<&ConnectionId>,
+        ctx: Option<&mut ExecuteContext>,
+        ops: Vec<catalog::Op>,
+    ) -> Result<ClientProtectionResult, AdapterError> {
         let start = Instant::now();
 
         let conn_id = conn_id.or_else(|| ctx.as_ref().map(|ctx| ctx.session().conn_id()));
 
-        let (table_updates, catalog_updates) = self.catalog_transact_inner(conn_id, ops).await?;
+        let committed = self.catalog_transact_inner(conn_id, ops).await?;
+        Box::pin(self.complete_catalog_transaction(ctx, committed, start)).await
+    }
+
+    /// Runs one bounded maintenance transaction turn and finishes committed effects.
+    /// Frontier-only catch-up may rederive runtime samples within that turn.
+    /// A remaining conflict refreshes the catalog and returns to the maintenance
+    /// owner for resampling and backoff. This must not be
+    /// used for DDL whose prepared plans and holds need a retained continuation.
+    pub(super) async fn catalog_transact_once(
+        &mut self,
+        ops: Vec<catalog::Op>,
+    ) -> Result<ClientProtectionResult, AdapterError> {
+        assert!(ops.iter().all(|op| matches!(
+            op,
+            Op::CreateClientIncarnation { .. }
+                | Op::UpdateClientReadRequirements { .. }
+                | Op::GrantClientReadRequirements { .. }
+                | Op::SetReadProtection { .. }
+                | Op::DeriveReadProtection { .. }
+                | Op::ReclaimRetiredTemporaryItems { .. }
+        )));
+        let start = Instant::now();
+        let committed = self.catalog_transact_attempt(None, ops, false).await?;
+        Box::pin(self.complete_catalog_transaction(None, committed, start)).await
+    }
+
+    /// Attempts DDL once, retaining prepared selections and holds on metadata
+    /// contention. `false` means no write committed and the owner must yield
+    /// before calling again. A submitted write always reaches a definitive outcome.
+    pub(super) async fn try_catalog_transact_with_context(
+        &mut self,
+        ctx: &mut ExecuteContext,
+        ops: &[Op],
+        prepared: &mut Option<CatalogTransactionState>,
+    ) -> Result<bool, AdapterError> {
+        let start = Instant::now();
+        let conn_id = ctx.session().conn_id().clone();
+        let Some(committed) = self
+            .try_catalog_transact_prepared(Some(&conn_id), ops, prepared)
+            .await?
+        else {
+            return Ok(false);
+        };
+        // Keep the selected plans' input holds through committed completion.
+        let _prepared = prepared.take();
+        Box::pin(self.complete_catalog_transaction(Some(ctx), committed, start)).await?;
+        Ok(true)
+    }
+
+    pub(super) async fn try_catalog_transact_with_side_effects(
+        &mut self,
+        ctx: &mut ExecuteContext,
+        ops: &[Op],
+        prepared: &mut Option<CatalogTransactionState>,
+        side_effects: &mut Vec<crate::session::DdlSideEffect>,
+    ) -> Result<bool, AdapterError> {
+        let start = Instant::now();
+        let conn_id = ctx.session().conn_id().clone();
+        let Some(committed) = self
+            .try_catalog_transact_prepared(Some(&conn_id), ops, prepared)
+            .await?
+        else {
+            return Ok(false);
+        };
+        // Effects are consumed only after a definitive commit. A retry retains
+        // both the closures and the prepared plans' input protection.
+        let _prepared = prepared.take();
+        let side_effects = std::mem::take(side_effects);
+        Box::pin(self.complete_catalog_transaction_with_side_effects(
+            Some(ctx),
+            committed,
+            start,
+            move |coord, mut ctx| {
+                Box::pin(async move {
+                    for side_effect in side_effects {
+                        side_effect(coord, ctx.as_deref_mut()).await;
+                    }
+                })
+            },
+        ))
+        .await?;
+        Ok(true)
+    }
+
+    /// Attempts a background owner's retained DDL without a SQL session. The owner
+    /// must reject stale structural preparation and schedule retry backoff itself.
+    pub(super) async fn try_catalog_transact_background(
+        &mut self,
+        ops: &[Op],
+        prepared: &mut Option<CatalogTransactionState>,
+    ) -> Result<bool, AdapterError> {
+        let start = Instant::now();
+        let Some(committed) = self
+            .try_catalog_transact_prepared(None, ops, prepared)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let _prepared = prepared.take();
+        Box::pin(self.complete_catalog_transaction(None, committed, start)).await?;
+        Ok(true)
+    }
+
+    async fn try_catalog_transact_prepared(
+        &mut self,
+        conn_id: Option<&ConnectionId>,
+        ops: &[Op],
+        prepared: &mut Option<CatalogTransactionState>,
+    ) -> Result<Option<CommittedCatalogTransaction>, AdapterError> {
+        if conn_id.is_some_and(|id| !self.active_conns.contains_key(id)) {
+            return Err(AdapterError::Canceled);
+        }
+        let revision = self.catalog().transient_revision();
+        let preparation = if prepared.is_none() {
+            Box::pin(self.begin_catalog_transaction(conn_id, ops.to_vec()))
+                .await
+                .map(|value| *prepared = Some(value))
+        } else {
+            Ok(())
+        };
+        let preparation = match preparation {
+            Ok(()) => {
+                Box::pin(self.resume_catalog_preparation(
+                    conn_id,
+                    prepared.as_mut().expect("initialized above"),
+                    false,
+                ))
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let result = match preparation {
+            Ok(false) => return Ok(None),
+            Ok(true) => {
+                Box::pin(self.commit_prepared_catalog_transaction(
+                    conn_id,
+                    prepared.as_mut().expect("prepared above"),
+                    false,
+                ))
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(committed) => Ok(Some(committed)),
+            Err(AdapterError::Catalog(error)) => {
+                let mz_catalog::memory::error::ErrorKind::Durable(
+                    mz_catalog::durable::DurableCatalogError::CatalogOutOfSync { upper, .. },
+                ) = &error.kind
+                else {
+                    return Err(AdapterError::Catalog(error));
+                };
+                self.refresh_catalog(Some(*upper)).await?;
+                if self.catalog().transient_revision() != revision {
+                    return Err(AdapterError::DDLTransactionRace);
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn complete_catalog_transaction(
+        &mut self,
+        ctx: Option<&mut ExecuteContext>,
+        committed: CommittedCatalogTransaction,
+        start: Instant,
+    ) -> Result<ClientProtectionResult, AdapterError> {
+        let (table_updates, catalog_updates, created_clients, admission_holds) = committed;
 
         let table_updates_wait = self
             .metrics
             .catalog_transact_phase_seconds
             .with_label_values(&["table_updates_wait"]);
-        let apply_catalog_implications_fut = self.apply_catalog_implications(ctx, catalog_updates);
+        let apply_catalog_implications_fut =
+            self.apply_catalog_implications(ctx, catalog_updates, true);
 
         // Apply catalog implications concurrently with the table updates.
-        let (combined_apply_res, ()) = futures::future::join(
-            apply_catalog_implications_fut.instrument(info_span!(
-                "coord::catalog_transact_with_context::side_effects_fut"
-            )),
-            table_updates
-                .wall_time()
-                .observe(table_updates_wait)
-                .instrument(info_span!(
-                    "coord::catalog_transact_with_context::table_updates"
+        let (combined_apply_res, ()) = trace_catalog_await!(
+            "catalog_completion",
+            futures::future::join(
+                apply_catalog_implications_fut.instrument(info_span!(
+                    "coord::catalog_transact_with_context::side_effects_fut"
                 )),
-        )
-        .await;
+                table_updates
+                    .wall_time()
+                    .observe(table_updates_wait)
+                    .instrument(info_span!(
+                        "coord::catalog_transact_with_context::table_updates"
+                    )),
+            )
+            .await
+        );
 
         // We would get into an inconsistent state if we updated the catalog but
         // then failed to apply implications. Easiest thing to do is panic and
         // let restart/bootstrap handle it.
         combined_apply_res.expect("cannot fail to apply catalog implications");
+        self.adopt_admission_timeline_holds(admission_holds);
 
         // See the note in `catalog_transact_with_side_effects` on why this is
         // timed outside the macro and reads about zero in production.
@@ -245,7 +556,7 @@ impl Coordinator {
             .with_label_values(&["catalog_transact_with_context"])
             .observe(start.elapsed().as_secs_f64());
 
-        Ok(())
+        Ok(created_clients)
     }
 
     /// Executes a Catalog transaction with handling if the provided [`Session`]
@@ -272,7 +583,7 @@ impl Coordinator {
             ops:
                 TransactionOps::DDL {
                     ops: txn_ops,
-                    revision: txn_revision,
+                    transient_revision: txn_revision,
                     state: txn_state,
                     snapshot: txn_snapshot,
                     side_effects: _,
@@ -290,7 +601,6 @@ impl Coordinator {
             return result;
         };
 
-        // Make sure our Catalog hasn't changed since openning the transaction.
         if self.catalog().transient_revision() != *txn_revision {
             self.metrics
                 .catalog_transact_seconds
@@ -307,12 +617,14 @@ impl Coordinator {
 
         // Clone what we need from the session before taking &mut below.
         let clone_start = Instant::now();
+        let txn_revision = *txn_revision;
         let txn_ops_clone = txn_ops.clone();
-        let txn_state_clone = txn_state.clone();
+        let mut txn_state_clone = txn_state.clone();
         // NOTE: `txn_snapshot` is a deep clone of the durable `Snapshot`, which is
         // O(catalog size) in allocations, once per statement. `txn_state` next to
         // it is cheap, `CatalogState` holds its large collections in `imbl` maps.
-        let prev_snapshot = txn_snapshot.clone();
+        let mut prev_snapshot = txn_snapshot.clone();
+        let first_statement = prev_snapshot.is_none();
         phase_seconds
             .with_label_values(&["ddl_txn_snapshot_clone"])
             .observe(clone_start.elapsed().as_secs_f64());
@@ -324,7 +636,9 @@ impl Coordinator {
         let creates_scoped_object = ops.iter().any(|op| {
             matches!(
                 op,
-                catalog::Op::CreateCluster { .. } | catalog::Op::CreateClusterReplica { .. }
+                catalog::Op::CreateCluster { .. }
+                    | catalog::Op::CreateClusterReplica { .. }
+                    | catalog::Op::CreateClusterReplicaRealization { .. }
             )
         });
         if creates_scoped_object {
@@ -351,26 +665,52 @@ impl Coordinator {
             .await
             .timestamp;
 
-        // Get ConnMeta for the session.
-        let conn = self.active_conns.get(ctx.session().conn_id());
-
         // Incremental dry run: process only NEW ops against accumulated state.
         // If we have a saved snapshot from a previous dry run, use it to
         // initialize the transaction so it starts in sync with the accumulated
-        // state. Otherwise (first statement), the fresh durable transaction is
-        // already in sync with the real catalog state.
-        let (new_state, new_snapshot) = self
-            .catalog()
-            .transact_incremental_dry_run(
-                &txn_state_clone,
-                ops.clone(),
-                conn,
-                prev_snapshot,
-                oracle_write_ts,
-            )
-            .wall_time()
-            .observe(phase_seconds.with_label_values(&["ddl_txn_dry_run"]))
-            .await?;
+        // state. A first statement may encounter peer metadata publication and
+        // must refresh before retrying, without merging a structural DDL race.
+        let (new_state, new_snapshot) = loop {
+            let conn = self.active_conns.get(ctx.session().conn_id());
+            let session = conn.map(|conn| {
+                catalog::transaction_context(
+                    conn,
+                    self.query_client
+                        .as_ref()
+                        .map(|client| client.protection.incarnation()),
+                )
+            });
+            let result = self
+                .catalog()
+                .transact_incremental_dry_run(
+                    &txn_state_clone,
+                    ops.clone(),
+                    session,
+                    prev_snapshot.take(),
+                    oracle_write_ts,
+                )
+                .wall_time()
+                .observe(phase_seconds.with_label_values(&["ddl_txn_dry_run"]))
+                .await;
+            match result {
+                Err(AdapterError::Catalog(error))
+                    if first_statement
+                        && matches!(
+                            &error.kind,
+                            mz_catalog::memory::error::ErrorKind::Durable(
+                                mz_catalog::durable::DurableCatalogError::CatalogOutOfSync { .. }
+                            )
+                        ) =>
+                {
+                    self.refresh_catalog(None).await?;
+                    if self.catalog().transient_revision() != txn_revision {
+                        return Err(AdapterError::DDLTransactionRace);
+                    }
+                    txn_state_clone = self.catalog().state().clone();
+                }
+                result => break result?,
+            }
+        };
 
         // Accumulate ops for eventual COMMIT.
         let result = ctx
@@ -380,7 +720,7 @@ impl Coordinator {
                 ops: combined_ops,
                 state: new_state,
                 side_effects: vec![Box::new(side_effect)],
-                revision: self.catalog().transient_revision(),
+                transient_revision: self.catalog().transient_revision(),
                 snapshot: Some(new_snapshot),
             });
 
@@ -392,19 +732,569 @@ impl Coordinator {
         result
     }
 
-    /// Perform a catalog transaction. [`Coordinator::ship_dataflow`] must be
-    /// called after this function successfully returns on any built
-    /// [`DataflowDesc`](mz_compute_types::dataflows::DataflowDesc).
+    /// Follows shared observed progress without an unconditional consensus read.
+    /// The native serving loop retains a Persist watch to repair missed notifications.
+    pub(super) async fn refresh_observed_catalog(&mut self) -> Result<(), AdapterError> {
+        let upper = self.catalog().storage().await.observed_upper();
+        self.refresh_catalog(Some(upper)).await
+    }
+
+    /// Apply a requested committed prefix, or fetch current progress after a conflict.
+    /// Structural changes are checked by the caller against its planning revision.
+    pub(super) async fn refresh_catalog(
+        &mut self,
+        upper: Option<mz_repr::Timestamp>,
+    ) -> Result<(), AdapterError> {
+        let result = trace_catalog_await!(
+            "catalog_refresh_sync",
+            self.catalog_mut().fetch_committed_prefix(upper).await
+        );
+        let mut prefix = match result {
+            Err(mz_catalog::durable::CatalogError::Durable(
+                mz_catalog::durable::DurableCatalogError::Fence(error),
+            )) => mz_ore::halt!("this deployment has been fenced out: {error}"),
+            result => result?,
+        };
+        while let Some(updates) = self
+            .catalog_mut()
+            .apply_next_committed_transaction(&mut prefix)
+            .await
+        {
+            self.validate_query_client_execution();
+            self.apply_caught_up_catalog_updates(updates).await;
+        }
+        self.catalog_mut().finish_committed_prefix(prefix);
+        self.validate_query_client_execution();
+        Ok(())
+    }
+
+    /// Enact already committed changes even when the operation that caught up fails.
+    async fn apply_caught_up_catalog_updates(&mut self, updates: Vec<ParsedStateUpdate>) {
+        match trace_catalog_await!(
+            "catalog_refresh_implications",
+            mz_ore::future::OreFutureExt::ore_catch_unwind(std::panic::AssertUnwindSafe(Box::pin(
+                self.apply_catalog_implications(None, updates, false)
+            )))
+            .await
+        ) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                mz_ore::halt!("cannot enact committed catalog changes, restart required: {error}")
+            }
+            Err(payload) => {
+                let cause = mz_ore::panic::downcast_panic_message(&*payload);
+                mz_ore::halt!("cannot enact committed catalog changes, restart required: {cause}")
+            }
+        }
+    }
+
+    /// Validate and commit catalog changes, then apply their local implications.
+    /// Replica followers install maintained plans selected by the transaction.
     #[instrument(name = "coord::catalog_transact_inner")]
     pub(crate) async fn catalog_transact_inner(
         &mut self,
         conn_id: Option<&ConnectionId>,
-        mut ops: Vec<catalog::Op>,
-    ) -> Result<(BuiltinTableAppendNotify, Vec<ParsedStateUpdate>), AdapterError> {
-        if self.controller.read_only() {
-            return Err(AdapterError::ReadOnly);
+        ops: Vec<catalog::Op>,
+    ) -> Result<
+        (
+            BuiltinTableAppendNotify,
+            Vec<ParsedStateUpdate>,
+            ClientProtectionResult,
+            crate::ReadHolds,
+        ),
+        AdapterError,
+    > {
+        // Client operations validate against current durable state. Prepared SQL
+        // operations must return to their producer when planning changes.
+        let retry_after_planning_change = ops.iter().all(|op| {
+            matches!(
+                op,
+                catalog::Op::CreateClientIncarnation { .. }
+                    | Op::UpdateClientReadRequirements { .. }
+                    | Op::GrantClientReadRequirements { .. }
+            )
+        });
+        loop {
+            let revision = self.catalog().transient_revision();
+            let result = trace_catalog_await!(
+                "catalog_outer_attempt",
+                self.catalog_transact_attempt(conn_id, ops.clone(), true)
+                    .await
+            );
+            tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+                failed = result.is_err(), retry_after_planning_change, "catalog outer attempt completed");
+            match result {
+                Err(AdapterError::Catalog(error)) => {
+                    let mz_catalog::memory::error::ErrorKind::Durable(
+                        mz_catalog::durable::DurableCatalogError::CatalogOutOfSync {
+                            upper, ..
+                        },
+                    ) = &error.kind
+                    else {
+                        return Err(AdapterError::Catalog(error));
+                    };
+                    trace_catalog_await!(
+                        "catalog_outer_conflict_refresh",
+                        self.refresh_catalog(Some(*upper)).await
+                    )?;
+                    if !retry_after_planning_change
+                        && self.catalog().transient_revision() != revision
+                    {
+                        return Err(AdapterError::DDLTransactionRace);
+                    }
+                    // Rebuild the transaction, including admission checks, against
+                    // the refreshed state. Never replay a stale durable batch.
+                }
+                result => return result,
+            }
         }
+    }
 
+    /// Prepare own-build replacements against the post-DDL catalog. These selections
+    /// change recovery and EXPLAIN state, not the running dataflows.
+    async fn begin_written_plan_rewrites(
+        &self,
+        conn_id: Option<&ConnectionId>,
+        ops: &[Op],
+        write_ts: mz_repr::Timestamp,
+    ) -> Result<Option<Box<WrittenPlanRewrites>>, AdapterError> {
+        if !self.catalog().state().catalog_read_protection_enabled()
+            || !ops.iter().any(|op| match op {
+                Op::DropObjects(objects) => objects.iter().any(|object| {
+                    // Written-plan and notice dependencies are indexes or items used by
+                    // a plan owner. An unused view cannot affect either, and
+                    // owns no selection itself. Roles and network policies cannot
+                    // remove dataflow inputs. Their validation remains in commit.
+                    match object {
+                        catalog::DropObjectInfo::Item(id) => {
+                            !self.catalog().try_get_entry(id).is_some_and(|entry| {
+                                matches!(entry.item(), CatalogItem::View(_))
+                                    && entry.used_by().is_empty()
+                            })
+                        }
+                        catalog::DropObjectInfo::Role(_)
+                        | catalog::DropObjectInfo::NetworkPolicy(_) => false,
+                        catalog::DropObjectInfo::Cluster(_)
+                        | catalog::DropObjectInfo::ClusterReplica(_)
+                        | catalog::DropObjectInfo::Database(_)
+                        | catalog::DropObjectInfo::Schema(_) => true,
+                    }
+                }),
+                Op::AlterMaterializedViewApplyReplacement { .. } => true,
+                _ => false,
+            })
+        {
+            return Ok(None);
+        }
+        // Selections are validated after their plans have been repaired. A new
+        // object's first candidate can itself import something removed by this DDL.
+        let candidate_ops = ops
+            .iter()
+            .filter(|op| !matches!(op, Op::SetWrittenPlan { .. }))
+            .cloned()
+            .collect();
+        let conn = conn_id.map(|id| self.active_conns.get(id).expect("connection exists"));
+        let session = conn.map(|conn| {
+            catalog::transaction_context(
+                conn,
+                self.query_client
+                    .as_ref()
+                    .map(|client| client.protection.incarnation()),
+            )
+        });
+        let (candidate, _) = self
+            .catalog()
+            .transact_incremental_dry_run(
+                self.catalog().state(),
+                candidate_ops,
+                session,
+                None,
+                write_ts,
+            )
+            .await?;
+        let candidate = Arc::new(candidate);
+        let build = candidate.written_plan_namespace();
+        let mut revisions: BTreeMap<_, _> = candidate
+            .written_plans()
+            .iter()
+            .filter(|((_, version), _)| version == &build)
+            .map(|((id, _), selection)| (*id, selection.revision))
+            .collect();
+        for op in ops.iter() {
+            if let Op::SetWrittenPlan {
+                id,
+                build_version,
+                revision,
+                ..
+            } = op
+                && build_version == &build
+            {
+                if let Some(revision) = revision {
+                    revisions.insert(*id, *revision);
+                } else {
+                    revisions.remove(id);
+                }
+            }
+        }
+        revisions.retain(|id, _| candidate.try_get_entry_by_global_id(id).is_some());
+        if revisions.is_empty() {
+            return Ok(None);
+        }
+        let plans = self
+            .catalog()
+            .read_written_plans(
+                revisions
+                    .iter()
+                    .map(|(&id, &revision)| (id, revision))
+                    .collect(),
+            )
+            .await?;
+        if plans.len() != revisions.len() {
+            return Err(AdapterError::internal(
+                "rewrite maintained plans",
+                "selected plan is missing",
+            ));
+        }
+        Ok(Some(Box::new(WrittenPlanRewrites {
+            candidate,
+            build,
+            revisions,
+            plans,
+            replacements: BTreeMap::new(),
+            protection: Vec::new(),
+            current: None,
+        })))
+    }
+
+    async fn resume_written_plan_rewrites(
+        &mut self,
+        ops: &mut Vec<Op>,
+        planning_revision: u64,
+        rewrites: &mut WrittenPlanRewrites,
+    ) -> Result<bool, AdapterError> {
+        use crate::optimize::{OptimizerConfig, dataflows::ComputeInstanceSnapshot};
+        use mz_repr::optimize::OverrideFrom;
+
+        let candidate = Arc::clone(&rewrites.candidate);
+        let build = &rewrites.build;
+        let revisions = &rewrites.revisions;
+        let replacements = &mut rewrites.replacements;
+        let protection = &mut rewrites.protection;
+        let client = self
+            .query_client
+            .clone()
+            .expect("protected writer has a query client");
+        loop {
+            let mut current = if let Some(current) = rewrites.current.take() {
+                current
+            } else {
+                let Some((id, mut plan)) = rewrites.plans.pop_first() else {
+                    return Ok(true);
+                };
+                let entry = candidate.get_entry_by_global_id(&id);
+                if let CatalogItem::MaterializedView(mv) = entry.item()
+                    && mv.global_id_writes() != id
+                {
+                    ops.push(Op::SetWrittenPlan {
+                        introspection: Default::default(),
+                        id,
+                        build_version: build.clone(),
+                        expected_revision: Some(revisions[&id]),
+                        revision: None,
+                        imports: BTreeSet::new(),
+                        replica_owner: None,
+                    });
+                    continue;
+                }
+                let version = match entry.item() {
+                    CatalogItem::MaterializedView(mv) => {
+                        mz_catalog::expr_cache::latest_item_version(&mv.collections)
+                    }
+                    _ => mz_repr::RelationVersion::root(),
+                };
+                let version_changed = plan.item_version != version;
+                plan.item_version = version;
+                if plan
+                    .collection_imports()
+                    .all(|input| candidate.try_get_entry_by_global_id(input).is_some())
+                {
+                    let previous = plan.dataflow_metainfos.optimizer_notices.len();
+                    plan.dataflow_metainfos.optimizer_notices.retain(|notice| {
+                        notice.dependencies.iter().all(|input| {
+                            candidate
+                                .try_get_entry_by_global_id(input)
+                                .is_some_and(|current| {
+                                    // Replacement can retain a GlobalId under another item.
+                                    // The writer has both catalog states and retracts the
+                                    // old item's notices while committing the replacement.
+                                    self.catalog()
+                                        .try_get_entry_by_global_id(input)
+                                        .is_none_or(|previous| previous.id() == current.id())
+                                })
+                        })
+                    });
+                    if version_changed
+                        || plan.dataflow_metainfos.optimizer_notices.len() != previous
+                    {
+                        replacements.insert(id, plan);
+                    }
+                    continue;
+                }
+                let (cluster, required) = match entry.item() {
+                    CatalogItem::Index(index) => {
+                        let bound = candidate.collection_compaction_bounds().get(&id);
+                        if bound.is_none()
+                            && self.catalog().try_get_entry_by_global_id(&id).is_some()
+                        {
+                            return Err(AdapterError::internal(
+                                "rewrite index plan",
+                                format!("index {id} has no admitted compaction bound"),
+                            ));
+                        }
+                        // A new index can lose an optimizer-only import before its
+                        // creation commits. Its replacement plan is admitted at birth.
+                        (
+                            index.cluster_id,
+                            bound.and_then(|bound| bound.as_option().copied()),
+                        )
+                    }
+                    CatalogItem::MaterializedView(mv) => (
+                        mv.cluster_id,
+                        candidate
+                            .maintained_read_requirements()
+                            .get(&id)
+                            .and_then(|r| r.frontier),
+                    ),
+                    CatalogItem::MetricSink(sink) => (sink.cluster_id, None),
+                    _ => continue,
+                };
+                let indexes = if let Some(required) = required {
+                    let target = match entry.item() {
+                        CatalogItem::MaterializedView(mv) => mv.target_replica,
+                        _ => None,
+                    };
+                    client.maintained_indexes_at(&candidate, cluster, target, required)
+                } else {
+                    let use_catalog_candidates = matches!(entry.item(), CatalogItem::Index(_));
+                    let observed = client.observed_instance_snapshot(self.catalog(), cluster);
+                    candidate
+                        .get_entries()
+                        .filter_map(|(_, entry)| match entry.item() {
+                            CatalogItem::Index(index) if index.cluster_id == cluster => {
+                                Some(index.global_id())
+                            }
+                            _ => None,
+                        })
+                        .filter(|id| use_catalog_candidates || observed.contains_collection(id))
+                        .collect()
+                };
+                let mut config = OptimizerConfig::from(candidate.system_config())
+                    .override_from(&candidate.get_cluster(cluster).config.features())
+                    .override_from(&candidate.cluster_scoped_optimizer_overrides(cluster));
+                if matches!(entry.item(), CatalogItem::Index(_)) {
+                    // A set of rewritten indexes must not select themselves or each
+                    // other cyclically. Reuse the optimizer's reconstruction ordering.
+                    config.replan = Some(id);
+                }
+                WrittenPlanRewrite {
+                    id,
+                    cluster,
+                    required,
+                    indexes,
+                    config,
+                    replacement: None,
+                    request: None,
+                }
+            };
+            let id = current.id;
+            let cluster = current.cluster;
+            let entry = candidate.get_entry_by_global_id(&id);
+            loop {
+                let mut required = current.required;
+                let indexes = &mut current.indexes;
+                if current.replacement.is_none() {
+                    let snapshot =
+                        ComputeInstanceSnapshot::new_from_parts(cluster, indexes.clone());
+                    let replacement = match entry.item() {
+                        CatalogItem::Index(index) => self.build_index_dataflow_plan(
+                            Arc::clone(&candidate),
+                            entry.name(),
+                            index,
+                            snapshot,
+                            current.config.clone(),
+                        )?,
+                        CatalogItem::MaterializedView(mv) => self
+                            .build_materialized_view_dataflow_plan(
+                                Arc::clone(&candidate),
+                                entry.name(),
+                                mv,
+                                snapshot,
+                                current.config.clone(),
+                            )?,
+                        CatalogItem::MetricSink(sink) => self.build_metric_sink_dataflow_plan(
+                            Arc::clone(&candidate),
+                            entry.name(),
+                            sink,
+                            snapshot,
+                            current.config.clone(),
+                        )?,
+                        _ => unreachable!("filtered maintained object"),
+                    };
+                    current.replacement = Some(replacement);
+                }
+                if let Some(required_ts) = required {
+                    if current.request.is_none() {
+                        let replacement = current.replacement.as_ref().expect("optimized above");
+                        let mut imports = crate::optimize::dataflows::dataflow_import_id_bundle(
+                            &replacement.physical_plan,
+                            cluster,
+                        );
+                        // Match the dependency metadata stored with the selection.
+                        imports.extend(&crate::optimize::dataflows::dataflow_import_id_bundle(
+                            &replacement.global_mir,
+                            cluster,
+                        ));
+                        // Collections born in this transaction cannot be opened through
+                        // the live catalog. Their birth permissions and the consumer's
+                        // requirement commit together. Only existing inputs need a
+                        // client grant across preparation and commit.
+                        imports
+                            .storage_ids
+                            .retain(|id| self.catalog().try_get_entry_by_global_id(id).is_some());
+                        if imports.is_empty() {
+                            replacements
+                                .insert(id, current.replacement.take().expect("optimized above"));
+                            break;
+                        }
+                        current.request = Some(super::read_protection::ReadProtectionRequest::new(
+                            client.protection.incarnation(),
+                            imports,
+                            Some(required_ts),
+                        ));
+                    }
+                    let request = current.request.as_mut().expect("request initialized above");
+                    let grant = self.try_client_read_protection(request, || false).await?;
+                    // Even a successful acquisition can refresh definitions. Never
+                    // use a candidate planned against a different structural prefix.
+                    if self.catalog().transient_revision() != planning_revision {
+                        return Err(AdapterError::DDLTransactionRace);
+                    }
+                    let Some((holds, _)) = grant else {
+                        rewrites.current = Some(current);
+                        return Ok(false);
+                    };
+                    let since = holds.least_valid_read();
+                    let mut readable = since.as_option().is_some_and(|since| *since <= required_ts);
+                    if !readable {
+                        // Acquisition can observe compaction after the candidate
+                        // snapshot. Only the owner's committed requirement may
+                        // justify newer history, never the import's readable floor.
+                        self.refresh_catalog(None).await?;
+                        if self.catalog().transient_revision() != planning_revision {
+                            return Err(AdapterError::DDLTransactionRace);
+                        }
+                        required = match entry.item() {
+                            CatalogItem::Index(_) => self
+                                .catalog()
+                                .state()
+                                .collection_compaction_bounds()
+                                .get(&id)
+                                .ok_or_else(|| {
+                                    AdapterError::internal(
+                                        "rewrite index plan",
+                                        format!("index {id} has no admitted compaction bound"),
+                                    )
+                                })?
+                                .as_option()
+                                .copied(),
+                            CatalogItem::MaterializedView(_) => {
+                                self.catalog()
+                                    .state()
+                                    .maintained_read_requirements()
+                                    .get(&id)
+                                    .ok_or_else(|| {
+                                        AdapterError::internal(
+                                            "rewrite materialized view plan",
+                                            format!(
+                                                "materialized view {id} has no read requirement"
+                                            ),
+                                        )
+                                    })?
+                                    .frontier
+                            }
+                            _ => unreachable!("protected rewrite owner"),
+                        };
+                        readable = required.is_none_or(|required| {
+                            since.as_option().is_some_and(|since| *since <= required)
+                        });
+                    }
+                    if !readable {
+                        let previous = indexes.len();
+                        let target = match entry.item() {
+                            CatalogItem::MaterializedView(mv) => mv.target_replica,
+                            _ => None,
+                        };
+                        let eligible = client.maintained_indexes_at(
+                            self.catalog().state(),
+                            cluster,
+                            target,
+                            required.expect("an unreadable rewrite has a required frontier"),
+                        );
+                        indexes.retain(|id| eligible.contains(id));
+                        if indexes.len() == previous {
+                            return Err(AdapterError::DDLTransactionRace);
+                        }
+                        current.required = required;
+                        current.replacement = None;
+                        current.request = None;
+                        continue;
+                    }
+                    protection.push(holds);
+                }
+                replacements.insert(id, current.replacement.take().expect("optimized above"));
+                break;
+            }
+        }
+    }
+
+    async fn finish_written_plan_rewrites(
+        &self,
+        conn_id: Option<&ConnectionId>,
+        ops: &mut Vec<Op>,
+        rewrites: WrittenPlanRewrites,
+    ) -> Result<(Vec<crate::ReadHolds>, Vec<String>), AdapterError> {
+        let rewritten_objects = rewrites
+            .replacements
+            .keys()
+            .map(|id| {
+                rewrites
+                    .candidate
+                    .resolve_full_name(
+                        rewrites.candidate.get_entry_by_global_id(id).name(),
+                        conn_id,
+                    )
+                    .to_string()
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !rewrites.replacements.is_empty() {
+            ops.retain(|op| match op {
+                Op::SetWrittenPlan {
+                    id, build_version, ..
+                } => build_version != &rewrites.build || !rewrites.replacements.contains_key(id),
+                _ => true,
+            });
+            ops.extend(self.catalog().write_plans(rewrites.replacements).await?);
+        }
+        Ok((rewrites.protection, rewritten_objects))
+    }
+
+    async fn begin_catalog_transaction(
+        &mut self,
+        conn_id: Option<&ConnectionId>,
+        mut ops: Vec<catalog::Op>,
+    ) -> Result<CatalogTransactionState, AdapterError> {
         if let Some(scoped_op) = self.scoped_overrides_create_op(&ops) {
             ops.push(scoped_op);
         }
@@ -415,99 +1305,9 @@ impl Coordinator {
         let phase_start = Instant::now();
 
         let mut webhook_sources_to_restart = BTreeSet::new();
-        let mut clusters_to_drop = vec![];
-        let mut cluster_replicas_to_drop = vec![];
-        let mut clusters_to_create = vec![];
-        let mut cluster_replicas_to_create = vec![];
-        let mut update_metrics_config = false;
-        let mut update_tracing_config = false;
-        let mut update_controller_config = false;
-        let mut update_compute_config = false;
-        let mut update_storage_config = false;
-        let mut update_timestamp_oracle_config = false;
-        let mut update_metrics_retention = false;
-        let mut update_secrets_caching_config = false;
-        let mut update_cluster_scheduling_config = false;
-        let mut update_http_config = false;
-        let mut update_advance_timelines_interval = false;
-        let mut update_optimizer_e2e_latency_warning_threshold = false;
-        let mut reconcile_metric_sinks = false;
 
         for op in &ops {
             match op {
-                catalog::Op::DropObjects(drop_object_infos) => {
-                    for drop_object_info in drop_object_infos {
-                        match &drop_object_info {
-                            catalog::DropObjectInfo::Item(_) => {
-                                // Nothing to do, these will be handled by
-                                // applying the side effects that we return.
-                            }
-                            catalog::DropObjectInfo::Cluster(id) => {
-                                clusters_to_drop.push(*id);
-                            }
-                            catalog::DropObjectInfo::ClusterReplica((
-                                cluster_id,
-                                replica_id,
-                                _reason,
-                            )) => {
-                                // Drop the cluster replica itself.
-                                cluster_replicas_to_drop.push((*cluster_id, *replica_id));
-                            }
-                            _ => (),
-                        }
-                    }
-                }
-                catalog::Op::ResetSystemConfiguration { name }
-                | catalog::Op::UpdateSystemConfiguration { name, .. } => {
-                    update_metrics_config |= self
-                        .catalog
-                        .state()
-                        .system_config()
-                        .is_metrics_config_var(name);
-                    update_tracing_config |= vars::is_tracing_var(name);
-                    update_controller_config |= self
-                        .catalog
-                        .state()
-                        .system_config()
-                        .is_controller_config_var(name);
-                    update_compute_config |= self
-                        .catalog
-                        .state()
-                        .system_config()
-                        .is_compute_config_var(name);
-                    update_storage_config |= self
-                        .catalog
-                        .state()
-                        .system_config()
-                        .is_storage_config_var(name);
-                    update_timestamp_oracle_config |= vars::is_timestamp_oracle_config_var(name);
-                    update_metrics_retention |= name == vars::METRICS_RETENTION.name();
-                    update_secrets_caching_config |= vars::is_secrets_caching_var(name);
-                    update_cluster_scheduling_config |= vars::is_cluster_scheduling_var(name);
-                    update_http_config |= vars::is_http_config_var(name);
-                    update_advance_timelines_interval |= name == DEFAULT_TIMESTAMP_INTERVAL.name();
-                    update_optimizer_e2e_latency_warning_threshold |=
-                        name == vars::OPTIMIZER_E2E_LATENCY_WARNING_THRESHOLD.name();
-                    reconcile_metric_sinks |= name == vars::DISABLED_METRIC_SINKS.name();
-                }
-                catalog::Op::ResetAllSystemConfiguration => {
-                    // Assume they all need to be updated.
-                    // We could see if the config's have actually changed, but
-                    // this is simpler.
-                    update_tracing_config = true;
-                    update_controller_config = true;
-                    update_compute_config = true;
-                    update_storage_config = true;
-                    update_timestamp_oracle_config = true;
-                    update_metrics_retention = true;
-                    update_secrets_caching_config = true;
-                    update_cluster_scheduling_config = true;
-                    update_metrics_config = true;
-                    update_http_config = true;
-                    update_advance_timelines_interval = true;
-                    update_optimizer_e2e_latency_warning_threshold = true;
-                    reconcile_metric_sinks = true;
-                }
                 catalog::Op::RenameItem { id, .. } => {
                     let item = self.catalog().get_entry(id);
                     let is_webhook_source = item
@@ -536,21 +1336,6 @@ impl Coordinator {
                     });
                     webhook_sources_to_restart.extend(webhook_sources);
                 }
-                catalog::Op::CreateCluster { id, .. } => {
-                    clusters_to_create.push(*id);
-                }
-                catalog::Op::CreateClusterReplica {
-                    cluster_id,
-                    name,
-                    config,
-                    ..
-                } => {
-                    cluster_replicas_to_create.push((
-                        *cluster_id,
-                        name.clone(),
-                        config.location.num_processes(),
-                    ));
-                }
                 _ => (),
             }
         }
@@ -571,83 +1356,518 @@ impl Coordinator {
         // always going up, and believe we will always be close to the system
         // clock because it is well configured (chrony) and so may only rarely
         // regress or pause for 10s.
-        let oracle_write_ts = self
-            .get_catalog_write_ts()
-            .wall_time()
-            .observe(phase_seconds.with_label_values(&["write_ts"]))
-            .await;
+        let oracle_write_ts = trace_catalog_await!(
+            "catalog_write_ts",
+            self.get_catalog_write_ts()
+                .wall_time()
+                .observe(phase_seconds.with_label_values(&["write_ts"]))
+                .await
+        );
 
-        let Coordinator {
-            catalog,
-            active_conns,
-            controller,
-            cluster_replica_statuses,
-            ..
-        } = self;
-        let catalog = Arc::make_mut(catalog);
-        let conn = conn_id.map(|id| active_conns.get(id).expect("connection must exist"));
-
-        // Register the session as an ephemeral owner (its uuid <-> connection
-        // mapping) at its first temporary-item creation.
-        if let Some(conn) = conn {
+        // Candidate planning and commit must resolve the same temporary namespace.
+        if let Some(conn_id) = conn_id {
             let creates_temp_item = ops.iter().any(
                 |op| matches!(op, catalog::Op::CreateItem { item, .. } if item.is_temporary()),
             );
-            if creates_temp_item && !catalog.state().has_temporary_namespace(conn.conn_id()) {
-                catalog.register_temporary_namespace(conn.conn_id(), conn.uuid());
+            if creates_temp_item && !self.catalog().state().has_temporary_namespace(conn_id) {
+                let uuid = self
+                    .active_conns
+                    .get(conn_id)
+                    .expect("connection must exist")
+                    .uuid();
+                self.catalog_mut()
+                    .register_temporary_namespace(conn_id, uuid);
             }
         }
 
-        // NOTE: This phase contains every durable `sync` and `commit` a catalog
-        // transaction performs, which is what makes `transact` minus those two
-        // histograms an estimate of the in-memory work. Two caveats. More than
-        // one sync happens per transaction, so the subtraction is only valid on
-        // rates of `_sum`, never on per-observation means. And durable
-        // `allocate_id` (user ID pool refills, storage usage batch IDs) observes
-        // into the same histograms from outside any catalog transaction, so the
-        // estimate is biased low while allocation is active.
+        let prepared_observer =
+            crate::test_util::prepared_rewrite_observer(&self.catalog().config().environment_id)
+                .map(|observer| {
+                    let baseline = self
+                        .query_client
+                        .as_ref()
+                        .map(|client| client.protection.active_frontiers())
+                        .unwrap_or_default();
+                    (observer, baseline)
+                });
+        let revision = self.catalog().transient_revision();
+        let rewrites = Box::pin(self.begin_written_plan_rewrites(
+            conn_id,
+            &ops,
+            oracle_write_ts.lower_bound(),
+        ))
+        .wall_time()
+        .observe(phase_seconds.with_label_values(&["written_plan_preparation"]))
+        .await?;
+
+        Ok(CatalogTransactionState {
+            preparation: CatalogPreparation::Rewrites(rewrites),
+            ops,
+            _protection: Vec::new(),
+            revision,
+            incarnation: self
+                .query_client
+                .as_ref()
+                .map(|client| client.protection.incarnation()),
+            initial_write_ts: Some(oracle_write_ts),
+            rewritten_objects: Vec::new(),
+            webhook_sources_to_restart,
+            observer: prepared_observer,
+        })
+    }
+
+    fn validate_catalog_preparation(
+        &self,
+        prepared: &CatalogTransactionState,
+    ) -> Result<(), AdapterError> {
+        if self.catalog().transient_revision() != prepared.revision {
+            return Err(AdapterError::DDLTransactionRace);
+        }
+        // Incarnation validity is needed when retaining rewrite work or grants.
+        // Unprotected and metadata-only initialization keep their own admission.
+        if prepared._protection.is_empty()
+            && !matches!(prepared.preparation, CatalogPreparation::Rewrites(Some(_)))
+        {
+            return Ok(());
+        }
+        if let Some(incarnation) = prepared.incarnation {
+            let client = self.query_client.as_ref().ok_or(AdapterError::ReadOnly)?;
+            if client.protection.incarnation() != incarnation {
+                return Err(AdapterError::CatalogSnapshotChanged);
+            }
+            self.validate_query_client_execution();
+        }
+        Ok(())
+    }
+
+    async fn resume_catalog_preparation(
+        &mut self,
+        conn_id: Option<&ConnectionId>,
+        prepared: &mut CatalogTransactionState,
+        retry_inline: bool,
+    ) -> Result<bool, AdapterError> {
+        if matches!(prepared.preparation, CatalogPreparation::Complete) {
+            return Ok(true);
+        }
+        self.validate_catalog_preparation(prepared)?;
+        let phase_seconds = self.metrics.catalog_transact_phase_seconds.clone();
+        if let CatalogPreparation::Rewrites(rewrites) = &mut prepared.preparation {
+            if let Some(rewrites) = rewrites
+                && !Box::pin(self.resume_written_plan_rewrites(
+                    &mut prepared.ops,
+                    prepared.revision,
+                    rewrites,
+                ))
+                .wall_time()
+                .observe(phase_seconds.with_label_values(&["written_plan_preparation"]))
+                .await?
+            {
+                return Ok(false);
+            }
+            self.validate_catalog_preparation(prepared)?;
+            let CatalogPreparation::Rewrites(rewrites) = std::mem::replace(
+                &mut prepared.preparation,
+                CatalogPreparation::ReplicaMetrics(None),
+            ) else {
+                unreachable!("rewrites phase checked above")
+            };
+            if let Some(rewrites) = rewrites {
+                let (holds, names) = self
+                    .finish_written_plan_rewrites(conn_id, &mut prepared.ops, *rewrites)
+                    .wall_time()
+                    .observe(phase_seconds.with_label_values(&["written_plan_preparation"]))
+                    .await?;
+                prepared._protection = holds;
+                prepared.rewritten_objects = names;
+            }
+        }
+        let CatalogPreparation::ReplicaMetrics(retained) = &mut prepared.preparation else {
+            unreachable!("rewrites completed above")
+        };
+        let complete = Box::pin(
+            self.prepare_replica_metric_sinks(
+                conn_id,
+                &mut prepared.ops,
+                prepared
+                    .initial_write_ts
+                    .expect("preparation precedes commit")
+                    .lower_bound(),
+                retry_inline,
+                retained,
+            ),
+        )
+        .wall_time()
+        .observe(phase_seconds.with_label_values(&["replica_metric_preparation"]))
+        .await?;
+        self.validate_catalog_preparation(prepared)?;
+        if !complete {
+            return Ok(false);
+        }
+        prepared.preparation = CatalogPreparation::Complete;
+        if !retry_inline && conn_id.is_none() {
+            // Background realization preparation may allocate IDs and persist
+            // metric plans. Its timestamp is not the final commit allocation.
+            prepared.initial_write_ts = None;
+        }
+        Ok(true)
+    }
+
+    async fn catalog_transact_attempt(
+        &mut self,
+        conn_id: Option<&ConnectionId>,
+        ops: Vec<Op>,
+        retry_inline: bool,
+    ) -> Result<CommittedCatalogTransaction, AdapterError> {
+        // Client demand can be validated against a fresh prefix. Sampled bounds
+        // instead need the owner to observe a conflict and resample.
+        let refresh_client_protection = !retry_inline
+            && !ops.is_empty()
+            && ops.iter().all(|op| {
+                matches!(
+                    op,
+                    Op::CreateClientIncarnation { .. }
+                        | Op::UpdateClientReadRequirements { .. }
+                        | Op::GrantClientReadRequirements { .. }
+                )
+            });
+        let mut prepared = Box::pin(self.begin_catalog_transaction(conn_id, ops)).await?;
+        // Non-staged owners retain their inline scheduling contract.
+        while !Box::pin(self.resume_catalog_preparation(conn_id, &mut prepared, true)).await? {
+            tokio::time::sleep(self.read_protection_conflict_delay()).await;
+        }
+        if refresh_client_protection {
+            // Allocate the oracle timestamp before catch-up. That await can let
+            // peers invalidate an otherwise freshly synchronized prefix.
+            self.refresh_catalog_for_write().await?;
+            if self.catalog().transient_revision() != prepared.revision {
+                // Metadata owners resample after yielding. Do not expose the
+                // non-retryable prepared-DDL invalidation to grant requesters.
+                return Err(AdapterError::DDLTransactionRace);
+            }
+        }
+        Box::pin(self.commit_prepared_catalog_transaction(conn_id, &mut prepared, retry_inline))
+            .await
+    }
+
+    pub(super) async fn refresh_catalog_for_write(&mut self) -> Result<(), AdapterError> {
+        if let Err(error) = self.refresh_catalog(None).await {
+            if matches!(&error, AdapterError::Catalog(error) if matches!(
+                &error.kind,
+                mz_catalog::memory::error::ErrorKind::Durable(
+                    mz_catalog::durable::DurableCatalogError::Fence(_)
+                )
+            )) {
+                // Catch-up must preserve transaction-open's terminal fence
+                // policy rather than leave cached grants usable.
+                Err::<(), _>(error).unwrap_or_terminate("refreshing catalog for read protection");
+                unreachable!("unwrap_or_terminate does not return on Err");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn validate_prepared_catalog_incarnation(
+        &self,
+        prepared: &CatalogTransactionState,
+    ) -> Result<(), AdapterError> {
+        if let Some(incarnation) = prepared.incarnation {
+            let client = self.query_client.as_ref().ok_or_else(|| {
+                AdapterError::internal(
+                    "prepared catalog transaction",
+                    "query client is unavailable",
+                )
+            })?;
+            if client.protection.incarnation() != incarnation {
+                return Err(AdapterError::CatalogSnapshotChanged);
+            }
+            self.validate_query_client_execution();
+        }
+        Ok(())
+    }
+
+    async fn commit_prepared_catalog_transaction(
+        &mut self,
+        conn_id: Option<&ConnectionId>,
+        prepared: &mut CatalogTransactionState,
+        retry_inline: bool,
+    ) -> Result<CommittedCatalogTransaction, AdapterError> {
+        assert!(matches!(prepared.preparation, CatalogPreparation::Complete));
+        if self.catalog().transient_revision() != prepared.revision {
+            return Err(AdapterError::CatalogSnapshotChanged);
+        }
+        if prepared.initial_write_ts.is_none() {
+            self.validate_prepared_catalog_incarnation(prepared)?;
+        }
+
+        // Preparation can yield even before the first commit attempt.
+        self.validate_resource_limits(&prepared.ops, conn_id.unwrap_or(&SYSTEM_CONN_ID))?;
+        let phase_seconds = self.metrics.catalog_transact_phase_seconds.clone();
+        let mut oracle_write_ts = match prepared.initial_write_ts.take() {
+            Some(ts) => ts,
+            None => trace_catalog_await!(
+                "prepared_commit_oracle_allocate",
+                self.get_catalog_write_ts().await
+            ),
+        };
+        let mut ops = prepared.ops.clone();
+        let mut timeline_publication = None;
+        if let Some(client) = self.query_client.clone() {
+            let mut collections: BTreeSet<_> =
+                ops.iter()
+                    .filter_map(|op| match op {
+                        Op::CreateItem {
+                            item: CatalogItem::Index(index),
+                            ..
+                        }
+                        | Op::UpdateItem {
+                            to_item: CatalogItem::Index(index),
+                            ..
+                        } => Some(index.global_id()),
+                        Op::CreateItem {
+                            item: CatalogItem::MaterializedView(mv),
+                            ..
+                        } => Some(mv.global_id_writes()),
+                        Op::SetWrittenPlan { id, .. }
+                            if self.catalog().try_get_entry_by_global_id(id).is_some_and(
+                                |entry| matches!(entry.item(), CatalogItem::Index(_)),
+                            ) =>
+                        {
+                            Some(*id)
+                        }
+                        _ => None,
+                    })
+                    .filter(|id| {
+                        !self
+                            .catalog()
+                            .state()
+                            .collection_compaction_bounds()
+                            .contains_key(id)
+                    })
+                    .collect();
+            if !collections.is_empty() {
+                // Retry backoff and oracle allocation allow peer publications to
+                // accumulate. Drain them before opening the admission candidate,
+                // then revalidate retained work against that projection. Transaction
+                // open and compare-and-append still enforce subsequent freshness.
+                trace_catalog_await!(
+                    "creator_admission_refresh",
+                    self.refresh_catalog_for_write().await
+                )?;
+                if self.catalog().transient_revision() != prepared.revision {
+                    // Match structural invalidation during conflict catch-up.
+                    return Err(AdapterError::DDLTransactionRace);
+                }
+                self.validate_prepared_catalog_incarnation(prepared)?;
+                self.validate_resource_limits(&ops, conn_id.unwrap_or(&SYSTEM_CONN_ID))?;
+                // A peer may have admitted a builtin index without changing its
+                // definition. Its committed window is no longer a creator birth.
+                collections.retain(|id| {
+                    !self
+                        .catalog()
+                        .state()
+                        .collection_compaction_bounds()
+                        .contains_key(id)
+                });
+            }
+            if !collections.is_empty() {
+                // Common admission computes the floor. Protect the creating
+                // client's timeline in that same commit, before any publisher
+                // can advance a new MV output or index toward a future refresh.
+                let publication = trace_catalog_await!(
+                    "creator_admission_timeline_grant",
+                    self.prepare_admission_timeline_publication(
+                        client,
+                        super::read_protection::AdmissionTimelineSource::Creation(&ops),
+                        collections,
+                    )
+                    .await
+                )?;
+                ops.push(publication.op());
+                timeline_publication = Some(publication);
+            }
+        }
+
+        let rewritten_objects = &mut prepared.rewritten_objects;
+        let webhook_sources_to_restart = &mut prepared.webhook_sources_to_restart;
+        let prepared_observer = &prepared.observer;
+
+        // Metadata publication does not invalidate immutable plans or their
+        // held inputs. Retry commit validation against the refreshed prefix,
+        // not the expensive preparation that preceded it. Structural changes
+        // return to the outer loop's planning-conflict policy.
+        let prepared_revision = prepared.revision;
+        let result = loop {
+            if !rewritten_objects.is_empty()
+                && let Some((observer, baseline)) = prepared_observer
+            {
+                let selections = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::SetWrittenPlan {
+                            id,
+                            revision: Some(revision),
+                            ..
+                        } => Some((*id, *revision)),
+                        _ => None,
+                    })
+                    .collect();
+                observer(&crate::test_util::PreparedRewriteObservation {
+                    selections,
+                    active_holds_before_preparation: baseline.clone(),
+                    incarnation: self
+                        .query_client
+                        .as_ref()
+                        .map(|client| client.protection.incarnation()),
+                    active_holds: self
+                        .query_client
+                        .as_ref()
+                        .map(|client| client.protection.active_frontiers())
+                        .unwrap_or_default(),
+                });
+            }
+            let incarnation = self
+                .query_client
+                .as_ref()
+                .map(|client| client.protection.incarnation());
+            let mut catch_up = incarnation.map(catalog::TransactionCatchUp::new);
+            let result = {
+                let Coordinator {
+                    catalog,
+                    active_conns,
+                    controller,
+                    ..
+                } = self;
+                let conn = conn_id.map(|id| active_conns.get(id).expect("connection must exist"));
+                // Time validation and durable work per attempt. Preparation and
+                // conflict refresh have separate phases, not hidden retry cost.
+                trace_catalog_await!(
+                    "catalog_transact",
+                    Arc::make_mut(catalog)
+                        .transact(
+                            catch_up.as_mut(),
+                            Some(&mut controller.storage_collections),
+                            oracle_write_ts,
+                            conn.map(|conn| catalog::transaction_context(conn, incarnation)),
+                            ops.clone(),
+                        )
+                        .wall_time()
+                        .observe(phase_seconds.with_label_values(&["transact"]))
+                        .await
+                )
+            };
+            // Success includes caught-up permissions in the candidate's complete
+            // create/bound/drop effects. Failure must still enact its committed
+            // prefix before releasing the publication barrier or suspending.
+            if let Some(catch_up) = catch_up
+                && !catch_up.updates.is_empty()
+            {
+                self.apply_caught_up_catalog_updates(catch_up.updates.into_values().collect())
+                    .await;
+            }
+            tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+                failed = result.is_err(), "catalog commit attempt completed");
+            match result {
+                Err(error) => {
+                    let AdapterError::Catalog(catalog_error) = &error else {
+                        break Err(error);
+                    };
+                    let mz_catalog::memory::error::ErrorKind::Durable(
+                        mz_catalog::durable::DurableCatalogError::CatalogOutOfSync {
+                            upper, ..
+                        },
+                    ) = &catalog_error.kind
+                    else {
+                        break Err(error);
+                    };
+                    if let Err(error) = trace_catalog_await!(
+                        "catalog_inner_conflict_refresh",
+                        self.refresh_catalog(Some(*upper))
+                            .wall_time()
+                            .observe(phase_seconds.with_label_values(&["conflict_refresh"]))
+                            .await
+                    ) {
+                        break Err(error);
+                    }
+                    // Compaction proposals sample other clients' requirements.
+                    // A metadata-only grant can invalidate that sample without
+                    // changing the planning revision. Let the publisher resample
+                    // with its pending work intact, rather than replaying bounds.
+                    // Requirements-only operations keep their fixed-frontier
+                    // validation on this outer path, not common immediate retry.
+                    if ops.iter().any(|op| {
+                        matches!(op, Op::SetReadProtection { bounds, .. } if !bounds.is_empty())
+                    }) {
+                        break Err(AdapterError::DDLTransactionRace);
+                    }
+                    if self.catalog().transient_revision() != prepared_revision {
+                        break Err(error);
+                    }
+                    if timeline_publication.is_some() {
+                        // Resolve the publication barrier before the owner
+                        // revalidates preparation and refreshes its oracle window.
+                        break Err(error);
+                    }
+                    self.validate_query_client_execution();
+                    if !retry_inline {
+                        // The failed write is definitive and catch-up is complete.
+                        // Return before allocating another candidate timestamp so
+                        // the owner can release the coordinator during backoff.
+                        break Err(error);
+                    }
+                    oracle_write_ts = trace_catalog_await!(
+                        "catalog_retry_write_ts",
+                        self.get_catalog_write_ts()
+                            .wall_time()
+                            .observe(phase_seconds.with_label_values(&["write_ts"]))
+                            .await
+                    );
+                }
+                result => break result,
+            }
+        };
+        let admission_holds = timeline_publication
+            .map(|publication| publication.finish(result.as_ref().ok()))
+            .unwrap_or_else(crate::ReadHolds::new);
+        let result = result?;
+
+        let conn = conn_id.map(|id| self.active_conns.get(id).expect("connection must exist"));
+
         let TransactionResult {
             builtin_table_updates,
             catalog_updates,
             audit_events,
-        } = catalog
-            .transact(
-                Some(&mut controller.storage_collections),
-                oracle_write_ts,
-                conn,
-                ops,
-            )
-            .wall_time()
-            .observe(phase_seconds.with_label_values(&["transact"]))
-            .await?;
+            created_client_incarnations: _,
+            granted_client_read_requirements,
+        } = result;
 
-        for (cluster_id, replica_id) in &cluster_replicas_to_drop {
-            cluster_replica_statuses.remove_cluster_replica_statuses(cluster_id, replica_id);
-        }
-        for cluster_id in &clusters_to_drop {
-            cluster_replica_statuses.remove_cluster_statuses(cluster_id);
-        }
-        for cluster_id in clusters_to_create {
-            cluster_replica_statuses.initialize_cluster_statuses(cluster_id);
-        }
-        let now = to_datetime((catalog.config().now)());
-        for (cluster_id, replica_name, num_processes) in cluster_replicas_to_create {
-            let replica_id = catalog
-                .resolve_replica_in_cluster(&cluster_id, &replica_name)
-                .expect("just created")
-                .replica_id();
-            cluster_replica_statuses.initialize_cluster_replica_statuses(
-                cluster_id,
-                replica_id,
-                num_processes,
-                now,
-            );
+        if let Some(conn) = conn
+            && !rewritten_objects.is_empty()
+        {
+            let _ = conn
+                .notice_tx
+                .send(crate::notice::AdapterNotice::RewrittenPlans {
+                    objects: std::mem::take(rewritten_objects),
+                });
+            self.metrics
+                .optimization_notices
+                .with_label_values(&["RewrittenPlans"])
+                .inc();
         }
 
         // Append our builtin table updates, then return the notify so we can run other tasks in
         // parallel.
         let stage_start = Instant::now();
-        let builtin_update_notify = self.builtin_table_update().execute(builtin_table_updates);
+        let has_builtin_updates = !builtin_table_updates.is_empty();
+        // Even an empty append advances tables past the catalog's oracle write.
+        // Stage it to preserve read freshness, but only wait on the coordinator
+        // when there are actual builtin rows to make visible.
+        let table_updates = self.builtin_table_update().execute(builtin_table_updates);
+        let builtin_update_notify: BuiltinTableAppendNotify = if has_builtin_updates {
+            table_updates
+        } else {
+            Box::pin(futures::future::ready(()))
+        };
         phase_seconds
             .with_label_values(&["stage_builtin"])
             .observe(stage_start.elapsed().as_secs_f64());
@@ -658,55 +1878,7 @@ impl Coordinator {
         // by using this odd structure so we don't accidentally add a stray `?`.
         let _: () = async {
             if !webhook_sources_to_restart.is_empty() {
-                self.restart_webhook_sources(webhook_sources_to_restart);
-            }
-
-            if update_metrics_config {
-                mz_metrics::update_dyncfg(&self.catalog().system_config().dyncfg_updates());
-            }
-            if update_controller_config {
-                self.update_controller_config();
-            }
-            if update_compute_config {
-                self.update_compute_config();
-            }
-            if update_storage_config {
-                self.update_storage_config();
-            }
-            if update_timestamp_oracle_config {
-                self.update_timestamp_oracle_config();
-            }
-            if update_metrics_retention {
-                self.update_metrics_retention();
-            }
-            if update_tracing_config {
-                self.update_tracing_config();
-            }
-            if update_secrets_caching_config {
-                self.update_secrets_caching_config();
-            }
-            if update_cluster_scheduling_config {
-                self.update_cluster_scheduling_config();
-            }
-            if update_http_config {
-                self.update_http_config();
-            }
-            if update_advance_timelines_interval {
-                let new_interval = self.catalog().system_config().default_timestamp_interval();
-                if new_interval != self.advance_timelines_interval.period() {
-                    self.advance_timelines_interval = tokio::time::interval(new_interval);
-                }
-            }
-            if update_optimizer_e2e_latency_warning_threshold {
-                let threshold = self
-                    .catalog()
-                    .system_config()
-                    .optimizer_e2e_latency_warning_threshold();
-                self.optimizer_metrics
-                    .set_e2e_optimization_time_log_threshold(threshold);
-            }
-            if reconcile_metric_sinks {
-                self.reconcile_metric_sinks().await;
+                self.restart_webhook_sources(std::mem::take(webhook_sources_to_restart));
             }
         }
         .instrument(info_span!("coord::catalog_transact_with::finalize"))
@@ -739,53 +1911,69 @@ impl Coordinator {
             .with_label_values(&["finalize"])
             .observe(finalize_start.elapsed().as_secs_f64());
 
-        Ok((builtin_update_notify, catalog_updates))
+        Ok((
+            builtin_update_notify,
+            catalog_updates,
+            ClientProtectionResult {
+                grants: granted_client_read_requirements,
+            },
+            admission_holds,
+        ))
     }
 
-    pub(crate) fn drop_replica(&mut self, cluster_id: ClusterId, replica_id: ReplicaId) {
+    pub(crate) fn drop_replica(
+        &mut self,
+        cluster_id: ClusterId,
+        replica_id: ReplicaId,
+        publish_status_history: bool,
+    ) {
+        self.cluster_replica_statuses
+            .remove_cluster_replica_statuses(&cluster_id, &replica_id);
         self.drop_introspection_subscribes(replica_id);
-        self.drop_metric_sinks(replica_id);
 
         self.controller
-            .drop_replica(cluster_id, replica_id)
+            .drop_replica(cluster_id, replica_id, publish_status_history)
             .expect("dropping replica must not fail");
     }
 
     /// A convenience method for dropping sources.
-    pub(crate) fn drop_sources(&mut self, sources: Vec<(CatalogItemId, GlobalId)>) {
-        for (item_id, _gid) in &sources {
+    pub(crate) fn drop_sources(
+        &mut self,
+        sources: Vec<(CatalogItemId, GlobalId)>,
+        publish_status_history: bool,
+    ) {
+        for (item_id, gid) in &sources {
             self.active_webhooks.remove(item_id);
+            let cleanup = self.adapter_storage.unregister(*gid);
+            mz_ore::task::spawn(|| format!("adapter-storage-cleanup-{gid}"), cleanup);
         }
         let storage_metadata = self.catalog.state().storage_metadata();
         let source_gids = sources.into_iter().map(|(_id, gid)| gid).collect();
         self.controller
             .storage
-            .drop_sources(storage_metadata, source_gids)
+            .drop_sources(storage_metadata, source_gids, publish_status_history)
             .unwrap_or_terminate("cannot fail to drop sources");
     }
 
     /// A convenience method for dropping tables.
-    pub(crate) async fn drop_tables(&mut self, tables: Vec<(CatalogItemId, GlobalId)>) {
-        for (item_id, _gid) in &tables {
+    /// Physical finalization independently waits for shared txn-WAL retirement.
+    pub(crate) fn drop_tables(
+        &mut self,
+        tables: Vec<(CatalogItemId, GlobalId)>,
+        publish_status_history: bool,
+    ) {
+        for (item_id, gid) in &tables {
             self.active_webhooks.remove(item_id);
+            let cleanup = self.adapter_storage.unregister(*gid);
+            mz_ore::task::spawn(|| format!("adapter-storage-cleanup-{gid}"), cleanup);
         }
 
         let table_gids: Vec<_> = tables.into_iter().map(|(_id, gid)| gid).collect();
 
-        // FIFO ordering places the forget after every staged append.
-        let forget_ids = self
-            .controller
-            .storage
-            .txns_table_ids(table_gids.clone())
-            .unwrap_or_terminate("cannot fail to look up txns-registered tables");
-        if !forget_ids.is_empty() {
-            self.forget_tables_via_committer(forget_ids).await;
-        }
-
         let storage_metadata = self.catalog.state().storage_metadata();
         self.controller
             .storage
-            .drop_tables(storage_metadata, table_gids)
+            .drop_tables(storage_metadata, table_gids, publish_status_history)
             .unwrap_or_terminate("cannot fail to drop tables");
     }
 
@@ -824,8 +2012,14 @@ impl Coordinator {
         sink_ids: impl IntoIterator<Item = GlobalId>,
     ) -> BTreeMap<GlobalId, (ActiveComputeSink, BuiltinTableAppendNotify)> {
         let mut by_id = BTreeMap::new();
-        let mut by_cluster: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for sink_id in sink_ids {
+            let query_execution = self
+                .active_compute_sinks
+                .get_mut(&sink_id)
+                .and_then(|sink| sink.query_execution_mut().take());
+            // Release installed and pending query work before waiting on catalog
+            // bookkeeping. Only its owning connection may compact these exports.
+            drop(query_execution);
             let (sink, write_notify) = match self.remove_active_compute_sink(sink_id).await {
                 None => {
                     // This can happen due to a race condition: an internal
@@ -838,20 +2032,7 @@ impl Coordinator {
                 Some(entry) => entry,
             };
 
-            by_cluster
-                .entry(sink.cluster_id())
-                .or_default()
-                .push(sink_id);
             by_id.insert(sink_id, (sink, write_notify));
-        }
-        for (cluster_id, ids) in by_cluster {
-            let compute = &mut self.controller.compute;
-            // A cluster could have been dropped, so verify it exists.
-            if compute.instance_exists(cluster_id) {
-                compute
-                    .drop_collections(cluster_id, ids)
-                    .unwrap_or_terminate("cannot fail to drop collections");
-            }
         }
         by_id
     }
@@ -925,28 +2106,16 @@ impl Coordinator {
         self.retire_compute_sinks(drop_sinks).await
     }
 
-    pub(crate) fn drop_storage_sinks(&mut self, sink_gids: Vec<GlobalId>) {
+    pub(crate) fn drop_storage_sinks(
+        &mut self,
+        sink_gids: Vec<GlobalId>,
+        publish_status_history: bool,
+    ) {
         let storage_metadata = self.catalog.state().storage_metadata();
         self.controller
             .storage
-            .drop_sinks(storage_metadata, sink_gids)
+            .drop_sinks(storage_metadata, sink_gids, publish_status_history)
             .unwrap_or_terminate("cannot fail to drop sinks");
-    }
-
-    pub(crate) fn drop_compute_collections(&mut self, collections: Vec<(ClusterId, GlobalId)>) {
-        let mut by_cluster: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (cluster_id, gid) in collections {
-            by_cluster.entry(cluster_id).or_default().push(gid);
-        }
-        for (cluster_id, gids) in by_cluster {
-            let compute = &mut self.controller.compute;
-            // A cluster could have been dropped, so verify it exists.
-            if compute.instance_exists(cluster_id) {
-                compute
-                    .drop_collections(cluster_id, gids)
-                    .unwrap_or_terminate("cannot fail to drop collections");
-            }
-        }
     }
 
     pub(crate) fn drop_vpc_endpoints_in_background(&self, vpc_endpoints: Vec<CatalogItemId>) {
@@ -995,6 +2164,24 @@ impl Coordinator {
         );
     }
 
+    /// Reclaims a bounded number of retired executions per maintenance turn.
+    /// Whole owners preserve temporary dependency closures. Candidate selection
+    /// remains pending until committed diffs, including a peer's cleanup, remove it.
+    pub(super) async fn reclaim_retired_temporary_items(&mut self) -> Result<(), AdapterError> {
+        // Serving adapters, including admitted candidates, are ordinary writers.
+        // Replica-only prewarming handles do not run this coordinator path.
+        if self.query_client.is_none() {
+            return Ok(());
+        }
+        let owners = self.catalog().state().temporary_item_cleanup_batch(16);
+        if owners.is_empty() || self.catalog().storage().await.is_read_only() {
+            return Ok(());
+        }
+        self.catalog_transact_once(vec![Op::ReclaimRetiredTemporaryItems { owners }])
+            .await?;
+        Ok(())
+    }
+
     /// Removes all temporary items created by the specified connection, though
     /// not the temporary schema itself.
     pub(crate) async fn drop_temp_items(&mut self, conn_id: &ConnectionId) {
@@ -1016,167 +2203,65 @@ impl Coordinator {
             .expect("unable to drop temporary items for conn_id");
     }
 
-    fn update_cluster_scheduling_config(&self) {
-        let config = flags::orchestrator_scheduling_config(self.catalog.system_config());
-        self.controller
-            .update_orchestrator_scheduling_config(config);
-    }
-
-    fn update_secrets_caching_config(&self) {
-        let config = flags::caching_config(self.catalog.system_config());
-        self.caching_secrets_reader.set_policy(config);
-    }
-
-    fn update_tracing_config(&self) {
-        let tracing = flags::tracing_config(self.catalog().system_config());
-        tracing.apply(&self.tracing_handle);
-    }
-
-    fn update_compute_config(&mut self) {
-        let config_params = flags::compute_config(self.catalog().system_config());
-        self.controller.compute.update_configuration(config_params);
-    }
-
-    fn update_storage_config(&mut self) {
-        let config_params = flags::storage_config(self.catalog().system_config());
-        self.controller.storage.update_parameters(config_params);
-    }
-
-    fn update_timestamp_oracle_config(&self) {
-        let config_params = flags::timestamp_oracle_config(self.catalog().system_config());
-        if let Some(config) = self.timestamp_oracle_config.as_ref() {
-            config.apply_parameters(config_params)
-        }
-    }
-
-    fn update_metrics_retention(&self) {
-        let duration = self.catalog().system_config().metrics_retention();
-        let policy = ReadPolicy::lag_writes_by(
-            Timestamp::new(u64::try_from(duration.as_millis()).unwrap_or_else(|_e| {
-                tracing::error!("Absurd metrics retention duration: {duration:?}.");
-                u64::MAX
-            })),
-            SINCE_GRANULARITY,
-        );
-        let storage_policies = self
-            .catalog()
-            .entries()
-            .filter(|entry| {
-                entry.item().is_retained_metrics_object()
-                    && entry.item().is_compute_object_on_cluster().is_none()
-            })
-            .map(|entry| (entry.id(), policy.clone()))
-            .collect::<Vec<_>>();
-        let compute_policies = self
-            .catalog()
-            .entries()
-            .filter_map(|entry| {
-                if let (true, Some(cluster_id)) = (
-                    entry.item().is_retained_metrics_object(),
-                    entry.item().is_compute_object_on_cluster(),
-                ) {
-                    Some((cluster_id, entry.id(), policy.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        self.update_storage_read_policies(storage_policies);
-        self.update_compute_read_policies(compute_policies);
-    }
-
-    fn update_controller_config(&mut self) {
-        let sys_config = self.catalog().system_config();
-        self.controller
-            .update_configuration(sys_config.dyncfg_updates());
-    }
-
-    fn update_http_config(&mut self) {
-        let webhook_request_limit = self
-            .catalog()
-            .system_config()
-            .webhook_concurrent_request_limit();
-        self.webhook_concurrency_limit
-            .set_limit(webhook_request_limit);
-    }
-
     pub(crate) async fn create_storage_export(
         &mut self,
         id: GlobalId,
         sink: &Sink,
+        publish_status_history: bool,
     ) -> Result<(), AdapterError> {
-        // Validate `sink.from` is in fact a storage collection
-        self.controller.storage.check_exists(sink.from)?;
-
-        // The AsOf is used to determine at what time to snapshot reading from
-        // the persist collection.  This is primarily relevant when we do _not_
-        // want to include the snapshot in the sink.
-        //
-        // We choose the smallest as_of that is legal, according to the sinked
-        // collection's since.
-        let id_bundle = crate::CollectionIdBundle {
-            storage_ids: btreeset! {sink.from},
-            compute_ids: btreemap! {},
-        };
-
-        // We're putting in place read holds, such that create_exports, below,
-        // which calls update_read_capabilities, can successfully do so.
-        // Otherwise, the since of dependencies might move along concurrently,
-        // pulling the rug from under us!
-        //
-        // TODO: Maybe in the future, pass those holds on to storage, to hold on
-        // to them and downgrade when possible?
-        let read_holds = self.acquire_read_holds(&id_bundle);
-        let as_of = read_holds.least_valid_read();
-
-        let storage_sink_from_entry = self.catalog().get_entry_by_global_id(&sink.from);
-        let storage_sink_desc = mz_storage_types::sinks::StorageSinkDesc {
-            from: sink.from,
-            from_desc: storage_sink_from_entry
-                .relation_desc()
-                .expect("sinks can only be built on items with descs")
-                .into_owned(),
-            connection: sink
-                .connection
-                .clone()
-                .into_inline_connection(self.catalog().state()),
-            envelope: sink.envelope,
-            as_of,
-            with_snapshot: sink.with_snapshot,
-            version: sink.version,
-            from_storage_metadata: (),
-            to_storage_metadata: (),
-            commit_interval: sink.commit_interval,
-        };
-
+        let desc = self.storage_export_description(id, sink)?;
         let collection_desc = CollectionDescription {
             // TODO(sinks): make generic once we have more than one sink type.
             desc: KAFKA_PROGRESS_DESC.clone(),
-            data_source: DataSource::Sink {
-                desc: ExportDescription {
-                    sink: storage_sink_desc,
-                    instance_id: sink.cluster_id,
-                },
-            },
+            data_source: DataSource::Sink { desc },
             since: None,
             timeline: None,
             primary: None,
         };
-        let collections = vec![(id, collection_desc)];
-
-        // Create the collections.
         let storage_metadata = self.catalog.state().storage_metadata();
         let res = self
             .controller
             .storage
-            .create_collections(storage_metadata, None, collections)
+            .create_collections(
+                storage_metadata,
+                None,
+                vec![(id, collection_desc)],
+                publish_status_history,
+            )
             .await;
-
-        // Drop read holds after the export has been created, at which point
-        // storage will have put in its own read holds.
-        drop(read_holds);
-
         Ok(res?)
+    }
+
+    pub(crate) async fn alter_storage_export(
+        &mut self,
+        sink: &Sink,
+        publish_status_history: bool,
+    ) -> Result<(), AdapterError> {
+        let desc = self.storage_export_description(sink.global_id(), sink)?;
+        let res = self
+            .controller
+            .storage
+            .alter_export(sink.global_id(), desc, publish_status_history)
+            .await;
+        Ok(res?)
+    }
+
+    /// Reconstructs an export registration from committed state.
+    /// Replica followers acquire execution protection independently.
+    fn storage_export_description(
+        &self,
+        id: GlobalId,
+        sink: &Sink,
+    ) -> Result<ExportDescription, AdapterError> {
+        self.controller.storage.check_exists(sink.from)?;
+        let requirement = &self.catalog().state().maintained_read_requirements()[&id];
+        let as_of = requirement.frontier.into_iter().collect();
+        let (storage_sink_desc, cluster_id) =
+            self.catalog().state().storage_sink_description(sink, as_of);
+        Ok(ExportDescription {
+            sink: storage_sink_desc,
+            instance_id: cluster_id,
+        })
     }
 
     /// Validate all resource limits in a catalog transaction and return an error if that limit is
@@ -1228,6 +2313,9 @@ impl Coordinator {
                 }
                 Op::CreateClusterReplica {
                     cluster_id, config, ..
+                }
+                | Op::CreateClusterReplicaRealization {
+                    cluster_id, config, ..
                 } => {
                     if cluster_id.is_user() {
                         *new_replicas_per_cluster.entry(*cluster_id).or_insert(0) += 1;
@@ -1278,6 +2366,18 @@ impl Coordinator {
                         | CatalogItem::Type(_)
                         | CatalogItem::Func(_)
                         | CatalogItem::MetricSink(_) => {}
+                    }
+                }
+                Op::DropClusterReplicaRealization {
+                    cluster_id,
+                    replica_id,
+                } => {
+                    if cluster_id.is_user() {
+                        *new_replicas_per_cluster.entry(*cluster_id).or_insert(0) -= 1;
+                        let replica = self.catalog().get_cluster_replica(*cluster_id, *replica_id);
+                        if let ReplicaLocation::Managed(location) = &replica.config.location {
+                            new_credit_consumption_rate -= self.replica_credits_per_hour(location);
+                        }
                     }
                 }
                 Op::DropObjects(drop_object_infos) => {
@@ -1398,13 +2498,27 @@ impl Coordinator {
                 | Op::UpdateOwner { .. }
                 | Op::RevokeRole { .. }
                 | Op::UpdateClusterConfig { .. }
+                | Op::UpdateClusterRuntime { .. }
+                | Op::UpdateAdapterRuntime { .. }
                 | Op::UpdateSourceReferences { .. }
                 | Op::UpdateSystemConfiguration { .. }
                 | Op::ResetSystemConfiguration { .. }
                 | Op::ResetAllSystemConfiguration { .. }
                 | Op::UpdateScopedSystemParameters { .. }
+                | Op::SetReadProtection { .. }
+                | Op::DeriveReadProtection { .. }
+                | Op::SetWrittenPlan { .. }
+                | Op::CreateClientIncarnation { .. }
+                | Op::UpdateClientReadRequirements { .. }
+                | Op::GrantClientReadRequirements { .. }
+                | Op::PublishCreatorReadRequirements { .. }
+                | Op::ReclaimRetiredTemporaryItems { .. }
                 | Op::Comment { .. }
                 | Op::CheckClusterState { .. }
+                | Op::CheckClusterDeclarations { .. }
+                | Op::CreateAdapter { .. }
+                | Op::DropAdapter { .. }
+                | Op::RenameAdapter { .. }
                 | Op::InjectAuditEvents { .. } => {}
             }
         }

@@ -14,35 +14,33 @@ use std::time::{Duration, Instant};
 use std::{future, iter};
 
 use anyhow::anyhow;
-use futures::Future;
+use differential_dataflow::lattice::Lattice;
 use futures::future::BoxFuture;
+use futures::{Future, FutureExt};
 use itertools::Itertools;
 use maplit::btreemap;
-use mz_adapter_types::compaction::CompactionWindow;
 use mz_adapter_types::connection::ConnectionId;
 use mz_adapter_types::dyncfgs::{ENABLE_EXPRESSION_CACHE, ENABLE_PASSWORD_AUTH};
+use mz_catalog::durable::objects::MaintainedReadRequirement;
 use mz_catalog::memory::error::ErrorKind;
 use mz_catalog::memory::objects::{
     CatalogItem, Connection, DataSourceDesc, Sink, Source, Table, TableDataSource, Type,
 };
-use mz_compute_types::ComputeInstanceId;
-use mz_compute_types::dataflows::DataflowDescription;
-use mz_compute_types::plan::LirRelationExpr;
 use mz_expr::{MapFilterProject, ResultSpec};
 use mz_ore::cast::CastFrom;
-use mz_ore::collections::{CollectionExt, HashSet};
+use mz_ore::collections::CollectionExt;
 use mz_ore::future::OreFutureExt;
-use mz_ore::task::{self, JoinHandle, spawn};
+use mz_ore::task::{self, spawn};
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{assert_none, instrument};
 use mz_repr::adt::jsonb::Jsonb;
 use mz_repr::adt::mz_acl_item::{MzAclItem, PrivilegeMap};
 use mz_repr::explain::json::json_string;
-use mz_repr::explain::{ExprHumanizer, ExprHumanizerExt, TransientItem};
+use mz_repr::explain::{ExprHumanizerExt, TransientItem};
 use mz_repr::role_id::RoleId;
 use mz_repr::{
-    CatalogItemId, Datum, Diff, GlobalId, RelationDesc, RelationVersion, RelationVersionSelector,
-    Row, Timestamp,
+    CatalogItemId, Datum, GlobalId, RelationDesc, RelationVersion, RelationVersionSelector, Row,
+    Timestamp,
 };
 use mz_secrets::SecretsReader;
 use mz_sql::ast::{
@@ -65,7 +63,6 @@ use mz_sql::plan::{
     StatementContext,
 };
 use mz_sql::pure::{PurifiedSourceExport, generate_subsource_statements};
-use mz_storage_types::sinks::StorageSinkDesc;
 use mz_timestamp_oracle::TimestampOracle;
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
@@ -87,7 +84,6 @@ use mz_sql_parser::ast::{
     WithOptionValue,
 };
 use mz_ssh_util::keys::SshKeyPairSet;
-use mz_storage_client::controller::ExportDescription;
 use mz_storage_types::AlterCompatible;
 use mz_storage_types::connections::AwsPrivatelinkConnection;
 use mz_storage_types::connections::inline::IntoInlineConnection;
@@ -104,32 +100,34 @@ use crate::catalog::{
     self, Catalog, CatalogState, ConnCatalog, DropObjectInfo, UpdatePrivilegeVariant,
 };
 use crate::command::ExecuteResponse;
-use crate::coord::appends::{BuiltinTableAppendNotify, PendingWriteTxn, UserWriteResponder};
+use crate::coord::appends::{PendingWriteTxn, UserWriteResponder};
 use crate::coord::sequencer::emit_optimizer_notices;
 use crate::coord::{
     AlterConnectionValidationReady, AlterMaterializedViewReadyContext, AlterSinkReadyContext,
-    Coordinator, CreateConnectionValidationReady, DeferredPlanStatement, ExecuteContext,
-    ExplainContext, Message, NetworkPolicyError, PendingReadTxn, PendingTxn, PendingTxnResponse,
-    PlanValidity, StageResult, Staged, StagedContext, TargetCluster, WatchSetResponse,
-    validate_ip_with_policy_rules,
+    CatalogCommitOps, Coordinator, CreateConnectionValidationReady, DeferredPlanStatement,
+    ExecuteContext, ExplainContext, Message, NetworkPolicyError, PendingReadTxn, PendingTxn,
+    PendingTxnResponse, PlanValidity, StageResult, Staged, StagedContext, TargetCluster,
+    WatchSetResponse, validate_ip_with_policy_rules,
 };
 use crate::error::AdapterError;
-use crate::notice::{AdapterNotice, DroppedInUseIndex};
+use crate::notice::AdapterNotice;
 use crate::session::{
     EndTransactionAction, RequireLinearization, Session, TransactionOps, TransactionStatus, WriteOp,
 };
-use crate::util::{ResultExt, viewable_variables};
-use crate::{CollectionIdBundle, ReadHolds};
+use crate::util::viewable_variables;
 
 /// A future that resolves to a real-time recency timestamp.
 type RtrTimestampFuture = BoxFuture<'static, Result<Timestamp, StorageError>>;
 
+mod catalog_commit;
 mod cluster;
 mod copy_from;
 mod create_index;
 mod create_materialized_view;
 mod create_metric_sink;
 mod create_view;
+mod ddl_commit;
+mod drop_objects;
 mod explain_timestamp;
 mod peek;
 mod secret;
@@ -188,7 +186,6 @@ struct DropOps {
     ops: Vec<catalog::Op>,
     dropped_active_db: bool,
     dropped_active_cluster: bool,
-    dropped_in_use_indexes: Vec<DroppedInUseIndex>,
 }
 
 // A bundle of values returned from create_source_inner
@@ -214,7 +211,18 @@ impl Coordinator {
         S: Staged + 'static,
         S::Ctx: Send + 'static,
     {
-        return_if_err!(stage.validity().check(self.catalog()), ctx);
+        // A ready message can outlive termination and its removed cancel watch.
+        if ctx
+            .session()
+            .is_some_and(|session| !self.active_conns.contains_key(session.conn_id()))
+        {
+            ctx.retire(Err(AdapterError::Canceled));
+            return;
+        }
+        if let Err(error) = stage.check_validity(self.catalog()) {
+            ctx.handle_error(error);
+            return;
+        }
         loop {
             let mut cancel_enabled = stage.cancel_enabled();
             if let Some(session) = ctx.session() {
@@ -243,11 +251,24 @@ impl Coordinator {
                 .stage(self, &mut ctx)
                 .instrument(parent_span.clone())
                 .await;
-            let res = return_if_err!(next, ctx);
+            let res = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    ctx.handle_error(error);
+                    return;
+                }
+            };
             stage = match res {
                 StageResult::Handle(handle) => {
                     let internal_cmd_tx = self.internal_cmd_tx.clone();
                     self.handle_spawn(ctx, handle, cancel_enabled, move |ctx, next| {
+                        let _ = internal_cmd_tx.send(next.message(ctx, parent_span));
+                    });
+                    return;
+                }
+                StageResult::Await(future) => {
+                    let internal_cmd_tx = self.internal_cmd_tx.clone();
+                    self.handle_spawn(ctx, future, cancel_enabled, move |ctx, next| {
                         let _ = internal_cmd_tx.send(next.message(ctx, parent_span));
                     });
                     return;
@@ -269,10 +290,12 @@ impl Coordinator {
 
     /// Waits for either the spawned stage work to complete or cancellation to
     /// be signaled through the connection-scoped cancel watch.
-    fn handle_spawn<C, T, F>(
+    /// Cancellation drops the supplied future, including its caller-chosen
+    /// ownership policy for any spawned work.
+    pub(crate) fn handle_spawn<C, T, F>(
         &self,
         ctx: C,
-        handle: JoinHandle<Result<T, AdapterError>>,
+        handle: impl Future<Output = Result<T, AdapterError>> + Send + 'static,
         cancel_enabled: bool,
         f: F,
     ) where
@@ -296,8 +319,10 @@ impl Coordinator {
         spawn(|| "sequence_staged", async move {
             tokio::select! {
                 res = handle => {
-                    let next = return_if_err!(res, ctx);
-                    f(ctx, next);
+                    match res {
+                        Ok(next) => f(ctx, next),
+                        Err(error) => ctx.handle_error(error),
+                    }
                 }
                 _ = rx, if cancel_enabled => {
                     ctx.retire(Err(AdapterError::Canceled));
@@ -782,7 +807,7 @@ impl Coordinator {
                 .to_connection()
                 .into_inline_connection(self.catalog().state());
 
-            let current_storage_parameters = self.controller.storage.config().clone();
+            let current_storage_parameters = self.storage_configuration.clone();
             task::spawn(|| format!("validate_connection:{conn_id}"), async move {
                 let result = match std::panic::AssertUnwindSafe(
                     connection.validate(connection_id, &current_storage_parameters),
@@ -909,48 +934,48 @@ impl Coordinator {
     #[instrument]
     pub(super) async fn sequence_create_database(
         &mut self,
-        session: &Session,
+        ctx: ExecuteContext,
         plan: plan::CreateDatabasePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) {
         let ops = vec![catalog::Op::CreateDatabase {
             name: plan.name.clone(),
-            owner_id: *session.current_role_id(),
+            owner_id: *ctx.session().current_role_id(),
         }];
-        match self.catalog_transact(Some(session), ops).await {
-            Ok(_) => Ok(ExecuteResponse::CreatedDatabase),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::DatabaseAlreadyExists(_)),
-            })) if plan.if_not_exists => {
-                session.add_notice(AdapterNotice::DatabaseAlreadyExists { name: plan.name });
-                Ok(ExecuteResponse::CreatedDatabase)
-            }
-            Err(err) => Err(err),
-        }
+        let notice = plan
+            .if_not_exists
+            .then_some(AdapterNotice::DatabaseAlreadyExists { name: plan.name });
+        self.sequence_catalog_commit_with_exists_notice(
+            ctx,
+            ops,
+            ExecuteResponse::CreatedDatabase,
+            notice,
+        )
+        .await;
     }
 
     #[instrument]
     pub(super) async fn sequence_create_schema(
         &mut self,
-        session: &Session,
+        ctx: ExecuteContext,
         plan: plan::CreateSchemaPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) {
         let op = catalog::Op::CreateSchema {
             database_id: plan.database_spec,
             schema_name: plan.schema_name.clone(),
-            owner_id: *session.current_role_id(),
+            owner_id: *ctx.session().current_role_id(),
         };
-        match self.catalog_transact(Some(session), vec![op]).await {
-            Ok(_) => Ok(ExecuteResponse::CreatedSchema),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::SchemaAlreadyExists(_)),
-            })) if plan.if_not_exists => {
-                session.add_notice(AdapterNotice::SchemaAlreadyExists {
-                    name: plan.schema_name,
-                });
-                Ok(ExecuteResponse::CreatedSchema)
-            }
-            Err(err) => Err(err),
-        }
+        let notice = plan
+            .if_not_exists
+            .then_some(AdapterNotice::SchemaAlreadyExists {
+                name: plan.schema_name,
+            });
+        self.sequence_catalog_commit_with_exists_notice(
+            ctx,
+            vec![op],
+            ExecuteResponse::CreatedSchema,
+            notice,
+        )
+        .await;
     }
 
     /// Validates the role attributes for a `CREATE ROLE` statement.
@@ -966,58 +991,80 @@ impl Coordinator {
         Ok(())
     }
 
-    #[instrument]
-    pub(super) async fn sequence_create_role(
-        &mut self,
-        conn_id: Option<&ConnectionId>,
+    pub(in crate::coord) fn prepare_create_role(
+        &self,
         plan::CreateRolePlan { name, attributes }: plan::CreateRolePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        self.validate_role_attributes(&attributes.clone())?;
-        let op = catalog::Op::CreateRole { name, attributes };
-        self.catalog_transact_with_context(conn_id, None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::CreatedRole)
+    ) -> Result<catalog::Op, AdapterError> {
+        self.validate_role_attributes(&attributes)?;
+        Ok(catalog::Op::CreateRole {
+            name,
+            attributes: attributes.into(),
+        })
+    }
+
+    pub(crate) async fn sequence_create_role_sql(
+        &mut self,
+        ctx: ExecuteContext,
+        plan: plan::CreateRolePlan,
+    ) {
+        let op = match self.prepare_create_role(plan) {
+            Ok(op) => op,
+            Err(error) => {
+                if let Some(notice) = self.should_emit_rbac_notice(ctx.session()) {
+                    ctx.session().add_notice(notice);
+                }
+                ctx.retire(Err(error));
+                return;
+            }
+        };
+        self.sequence_catalog_commit(ctx, vec![op], ExecuteResponse::CreatedRole)
+            .await;
     }
 
     #[instrument]
     pub(super) async fn sequence_create_network_policy(
         &mut self,
-        session: &Session,
+        ctx: ExecuteContext,
         plan::CreateNetworkPolicyPlan { name, rules }: plan::CreateNetworkPolicyPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) {
         let op = catalog::Op::CreateNetworkPolicy {
             rules,
             name,
-            owner_id: *session.current_role_id(),
+            owner_id: *ctx.session().current_role_id(),
         };
-        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::CreatedNetworkPolicy)
+        self.sequence_catalog_commit(ctx, vec![op], ExecuteResponse::CreatedNetworkPolicy)
+            .await;
     }
 
     #[instrument]
     pub(super) async fn sequence_alter_network_policy(
         &mut self,
-        session: &Session,
+        ctx: ExecuteContext,
         plan::AlterNetworkPolicyPlan { id, name, rules }: plan::AlterNetworkPolicyPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) {
         // TODO(network_policy): Consider role based network policies here.
         let current_network_policy_name =
             self.catalog().system_config().default_network_policy_name();
-        // Check if the way we're alerting the policy is still valid for the current connection.
-        if current_network_policy_name == name {
-            self.validate_alter_network_policy(session, &rules)?;
+        // A structural replan reruns this check before staging the new candidate.
+        if current_network_policy_name == name
+            && let Err(error) = self.validate_alter_network_policy(ctx.session(), &rules)
+        {
+            ctx.retire(Err(error));
+            return;
         }
 
         let op = catalog::Op::AlterNetworkPolicy {
             id,
             rules,
             name,
-            owner_id: *session.current_role_id(),
+            owner_id: *ctx.session().current_role_id(),
         };
-        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::AlteredObject(ObjectType::NetworkPolicy))
+        self.sequence_catalog_commit(
+            ctx,
+            vec![op],
+            ExecuteResponse::AlteredObject(ObjectType::NetworkPolicy),
+        )
+        .await;
     }
 
     #[instrument]
@@ -1173,7 +1220,7 @@ impl Coordinator {
         let ops = vec![catalog::Op::CreateItem {
             id: item_id,
             name: name.clone(),
-            item: CatalogItem::Sink(catalog_sink.clone()),
+            item: CatalogItem::Sink(catalog_sink),
             owner_id: *ctx.session().current_role_id(),
         }];
 
@@ -1197,13 +1244,6 @@ impl Coordinator {
                 return;
             }
         };
-
-        self.create_storage_export(global_id, &catalog_sink)
-            .await
-            .unwrap_or_terminate("cannot fail to create exports");
-
-        self.initialize_storage_read_policies([item_id].into(), CompactionWindow::Default)
-            .await;
 
         ctx.retire(Ok(ExecuteResponse::CreatedSink))
     }
@@ -1249,16 +1289,49 @@ impl Coordinator {
     #[instrument]
     pub(super) async fn sequence_create_type(
         &mut self,
-        session: &Session,
+        ctx: ExecuteContext,
         plan: plan::CreateTypePlan,
         resolved_ids: ResolvedIds,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let (item_id, global_id) = self.allocate_user_id().await?;
-        // Validate the type definition (e.g., composite columns) before storing.
-        plan.typ
+    ) {
+        // Reject invalid definitions before allocating durable IDs.
+        if let Err(error) = plan
+            .typ
             .inner
-            .desc(&self.catalog().for_session(session))
-            .map_err(AdapterError::from)?;
+            .desc(&self.catalog().for_session(ctx.session()))
+        {
+            ctx.retire(Err(error.into()));
+            return;
+        }
+        self.sequence_catalog_commit_ops(
+            ctx,
+            CatalogCommitOps::CreateType {
+                plan: Box::new(plan),
+                resolved_ids,
+            },
+            ExecuteResponse::CreatedType,
+            None,
+        )
+        .await;
+    }
+
+    /// Returns true only once IDs have been assigned and catalog ops are ready.
+    /// The stage owns revision validation and any retry backoff.
+    async fn prepare_catalog_commit_ops(
+        &mut self,
+        ops: &mut CatalogCommitOps,
+        session: &Session,
+    ) -> Result<bool, AdapterError> {
+        if matches!(ops, CatalogCommitOps::Ready(_)) {
+            return Ok(true);
+        }
+        let Some((item_id, global_id)) = self.try_allocate_user_id().await? else {
+            return Ok(false);
+        };
+        let CatalogCommitOps::CreateType { plan, resolved_ids } =
+            std::mem::replace(ops, CatalogCommitOps::Ready(Vec::new()))
+        else {
+            unreachable!("only type preparation needs an ID");
+        };
         let typ = Type {
             create_sql: Some(plan.typ.create_sql),
             global_id,
@@ -1275,107 +1348,23 @@ impl Coordinator {
             item: CatalogItem::Type(typ),
             owner_id: *session.current_role_id(),
         };
-        match self.catalog_transact(Some(session), vec![op]).await {
-            Ok(()) => Ok(ExecuteResponse::CreatedType),
-            Err(err) => Err(err),
-        }
+        *ops = CatalogCommitOps::Ready(vec![op]);
+        Ok(true)
     }
 
     #[instrument]
     pub(super) async fn sequence_comment_on(
         &mut self,
-        session: &Session,
+        ctx: ExecuteContext,
         plan: plan::CommentPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) {
         let op = catalog::Op::Comment {
             object_id: plan.object_id,
             sub_component: plan.sub_component,
             comment: plan.comment,
         };
-        self.catalog_transact(Some(session), vec![op]).await?;
-        Ok(ExecuteResponse::Comment)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_drop_objects(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        plan::DropObjectsPlan {
-            drop_ids,
-            object_type,
-            referenced_ids,
-        }: plan::DropObjectsPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let referenced_ids_hashset = referenced_ids.iter().collect::<HashSet<_>>();
-        let mut objects = Vec::new();
-        for obj_id in &drop_ids {
-            if !referenced_ids_hashset.contains(obj_id) {
-                let object_info = ErrorMessageObjectDescription::from_id(
-                    obj_id,
-                    &self.catalog().for_session(ctx.session()),
-                )
-                .to_string();
-                objects.push(object_info);
-            }
-        }
-
-        if !objects.is_empty() {
-            ctx.session()
-                .add_notice(AdapterNotice::CascadeDroppedObject { objects });
-        }
-
-        // Collect GlobalIds for expression cache invalidation.
-        let expr_cache_invalidate_ids: BTreeSet<_> = drop_ids
-            .iter()
-            .filter_map(|id| match id {
-                ObjectId::Item(item_id) => Some(self.catalog().get_entry(item_id).global_ids()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-
-        let DropOps {
-            ops,
-            dropped_active_db,
-            dropped_active_cluster,
-            dropped_in_use_indexes,
-        } = self.sequence_drop_common(ctx.session(), drop_ids)?;
-
-        self.catalog_transact_with_context(None, Some(ctx), ops)
-            .await?;
-
-        // Invalidate expression cache entries for dropped objects.
-        if !expr_cache_invalidate_ids.is_empty() {
-            let _fut = self.catalog().update_expression_cache(
-                Default::default(),
-                Default::default(),
-                expr_cache_invalidate_ids,
-            );
-        }
-
-        fail::fail_point!("after_sequencer_drop_replica");
-
-        if dropped_active_db {
-            ctx.session()
-                .add_notice(AdapterNotice::DroppedActiveDatabase {
-                    name: ctx.session().vars().database().to_string(),
-                });
-        }
-        if dropped_active_cluster {
-            ctx.session()
-                .add_notice(AdapterNotice::DroppedActiveCluster {
-                    name: ctx.session().vars().cluster().to_string(),
-                });
-        }
-        for dropped_in_use_index in dropped_in_use_indexes {
-            ctx.session()
-                .add_notice(AdapterNotice::DroppedInUseIndex(dropped_in_use_index));
-            self.metrics
-                .optimization_notices
-                .with_label_values(&["DroppedInUseIndex"])
-                .inc_by(1);
-        }
-        Ok(ExecuteResponse::DroppedObject(object_type))
+        self.sequence_catalog_commit(ctx, vec![op], ExecuteResponse::Comment)
+            .await;
     }
 
     fn validate_dropped_role_ownership(
@@ -1603,7 +1592,6 @@ impl Coordinator {
             ops: drop_ops,
             dropped_active_db,
             dropped_active_cluster,
-            dropped_in_use_indexes,
         } = self.sequence_drop_common(session, plan.drop_ids)?;
 
         let ops = privilege_revoke_ops
@@ -1623,9 +1611,6 @@ impl Coordinator {
                 name: session.vars().cluster().to_string(),
             });
         }
-        for dropped_in_use_index in dropped_in_use_indexes {
-            session.add_notice(AdapterNotice::DroppedInUseIndex(dropped_in_use_index));
-        }
         Ok(ExecuteResponse::DroppedOwned)
     }
 
@@ -1636,7 +1621,6 @@ impl Coordinator {
     ) -> Result<DropOps, AdapterError> {
         let mut dropped_active_db = false;
         let mut dropped_active_cluster = false;
-        let mut dropped_in_use_indexes = Vec::new();
         let mut dropped_roles = BTreeMap::new();
         let mut dropped_databases = BTreeSet::new();
         let mut dropped_schemas = BTreeSet::new();
@@ -1651,7 +1635,6 @@ impl Coordinator {
         // Clusters we're dropping
         let mut clusters_to_drop = BTreeSet::new();
 
-        let ids_set = ids.iter().collect::<BTreeSet<_>>();
         for id in &ids {
             match id {
                 ObjectId::Database(id) => {
@@ -1686,54 +1669,6 @@ impl Coordinator {
                     // We must revoke all role memberships that the dropped roles belongs to.
                     for (group_id, grantor_id) in &role.membership.map {
                         role_revokes.insert((*group_id, *id, *grantor_id));
-                    }
-                }
-                ObjectId::Item(id) => {
-                    if let Some(index) = self.catalog().get_entry(id).index() {
-                        let humanizer = self.catalog().for_session(session);
-                        let dependants = self
-                            .controller
-                            .compute
-                            .collection_reverse_dependencies(index.cluster_id, index.global_id())
-                            .ok()
-                            .into_iter()
-                            .flatten()
-                            .filter(|dependant_id| {
-                                // Transient Ids belong to Peeks. We are not interested for now in
-                                // peeks depending on a dropped index.
-                                // TODO: show a different notice in this case. Something like
-                                // "There is an in-progress ad hoc SELECT that uses the dropped
-                                // index. The resources used by the index will be freed when all
-                                // such SELECTs complete."
-                                if dependant_id.is_transient() {
-                                    return false;
-                                }
-                                // The item should exist, but don't panic if it doesn't.
-                                let Some(dependent_id) = humanizer
-                                    .try_get_item_by_global_id(dependant_id)
-                                    .map(|item| item.id())
-                                else {
-                                    return false;
-                                };
-                                // If the dependent object is also being dropped, then there is no
-                                // problem, so we don't want a notice.
-                                !ids_set.contains(&ObjectId::Item(dependent_id))
-                            })
-                            .flat_map(|dependant_id| {
-                                // If we are not able to find a name for this ID it probably means
-                                // we have already dropped the compute collection, in which case we
-                                // can ignore it.
-                                humanizer.humanize_id(dependant_id)
-                            })
-                            .collect_vec();
-                        if !dependants.is_empty() {
-                            dropped_in_use_indexes.push(DroppedInUseIndex {
-                                index_name: humanizer
-                                    .humanize_id(index.global_id())
-                                    .unwrap_or_else(|| id.to_string()),
-                                dependant_objects: dependants,
-                            });
-                        }
                     }
                 }
                 _ => {}
@@ -1827,7 +1762,6 @@ impl Coordinator {
             ops,
             dropped_active_db,
             dropped_active_cluster,
-            dropped_in_use_indexes,
         })
     }
 
@@ -1948,11 +1882,16 @@ impl Coordinator {
                 },
             ));
         }
+        let shard = self
+            .catalog()
+            .state()
+            .storage_metadata()
+            .get_collection_shard(plan.id)?;
         let state = self
-            .controller
-            .storage
-            .inspect_persist_state(plan.id)
+            .persist_client
+            .inspect_shard::<Timestamp>(&shard)
             .await?;
+        let state = serde_json::to_value(state).map_err(anyhow::Error::from)?;
         let jsonb = Jsonb::from_serde_json(state)?;
         Ok(Self::send_immediate_rows(jsonb.into_row()))
     }
@@ -2195,6 +2134,16 @@ impl Coordinator {
                 }
                 (response, action)
             }
+            Ok(Some(TransactionOps::DDL {
+                ops,
+                side_effects,
+                transient_revision,
+                ..
+            })) => {
+                self.sequence_ddl_commit(ctx, ops, side_effects, transient_revision)
+                    .await;
+                return;
+            }
             Ok(Some(TransactionOps::SingleStatement { stmt, params })) => {
                 self.internal_cmd_tx
                     .send(Message::ExecuteSingleStatementTransaction {
@@ -2243,33 +2192,6 @@ impl Coordinator {
 
                         // `rows` can be empty if, say, a DELETE's WHERE clause had 0 results.
                         writes.retain(|WriteOp { rows, .. }| !rows.is_empty());
-                    }
-                    TransactionOps::DDL {
-                        ops,
-                        state: _,
-                        side_effects,
-                        revision,
-                        snapshot: _,
-                    } => {
-                        // Make sure our catalog hasn't changed.
-                        if *revision != self.catalog().transient_revision() {
-                            return Err(AdapterError::DDLTransactionRace);
-                        }
-                        // Commit all of our queued ops.
-                        let ops = std::mem::take(ops);
-                        let side_effects = std::mem::take(side_effects);
-                        self.catalog_transact_with_side_effects(
-                            Some(ctx),
-                            ops,
-                            move |a, mut ctx| {
-                                Box::pin(async move {
-                                    for side_effect in side_effects {
-                                        side_effect(a, ctx.as_mut().map(|ctx| &mut **ctx)).await;
-                                    }
-                                })
-                            },
-                        )
-                        .await?;
                     }
                     _ => (),
                 }
@@ -2365,10 +2287,9 @@ impl Coordinator {
         }
     }
 
-    /// Inner method that performs the actual real-time recency timestamp determination.
-    /// This is called by both the old peek sequencing code (via `determine_real_time_recent_timestamp`)
-    /// and the new command handler for `Command::DetermineRealTimeRecentTimestamp`.
-    pub(crate) async fn determine_real_time_recent_timestamp(
+    /// Prepares request-owned recency work. Poll the returned future off the
+    /// coordinator loop because protection acquisition may require its writer.
+    pub(crate) fn determine_real_time_recent_timestamp(
         &self,
         source_ids: impl Iterator<Item = GlobalId>,
         real_time_recency_timeout: Duration,
@@ -2410,12 +2331,21 @@ impl Coordinator {
             .flat_map(|item_id| self.catalog().get_entry(&item_id).global_ids())
             .collect();
 
-        let r = self
-            .controller
-            .determine_real_time_recent_timestamp(timestamp_objects, real_time_recency_timeout)
-            .await?;
-
-        Ok(Some(r))
+        let client = self.query_client.clone().ok_or(AdapterError::ReadOnly)?;
+        let catalog = self.owned_catalog();
+        let config = self.storage_configuration.clone();
+        // A grant miss sends a command back to this coordinator. Return the
+        // request future before acquiring protection so the loop can serve it.
+        Ok(Some(Box::pin(async move {
+            client
+                .real_time_recent_timestamp(
+                    &catalog,
+                    timestamp_objects,
+                    config,
+                    real_time_recency_timeout,
+                )
+                .await
+        })))
     }
 
     pub(crate) async fn await_real_time_recent_timestamp<F>(
@@ -2446,7 +2376,7 @@ impl Coordinator {
 
     /// Checks to see if the session needs a real time recency timestamp and if so returns
     /// a future that will return the timestamp.
-    pub(crate) async fn determine_real_time_recent_timestamp_if_needed(
+    pub(crate) fn determine_real_time_recent_timestamp_if_needed(
         &self,
         session: &Session,
         source_ids: impl Iterator<Item = GlobalId>,
@@ -2458,7 +2388,6 @@ impl Coordinator {
             && !session.contains_read_timestamp()
         {
             self.determine_real_time_recent_timestamp(source_ids, *vars.real_time_recency_timeout())
-                .await
         } else {
             Ok(None)
         }
@@ -2493,13 +2422,37 @@ impl Coordinator {
                 let result = self.explain_view(&ctx, plan);
                 ctx.retire(result);
             }
-            plan::Explainee::MaterializedView(_) => {
-                let result = self.explain_materialized_view(&ctx, plan);
-                ctx.retire(result);
-            }
-            plan::Explainee::Index(_) => {
-                let result = self.explain_index(&ctx, plan);
-                ctx.retire(result);
+            plan::Explainee::MaterializedView(_) | plan::Explainee::Index(_) => {
+                // The selection and its humanization must use one catalog snapshot.
+                // Persist reads run outside the coordinator so slow storage cannot
+                // block unrelated requests or cancellation.
+                let catalog = self.owned_catalog();
+                let (cancel_tx, mut cancel_rx) = watch::channel(false);
+                if let Some((_, previous)) = self.connection_cancel_watches.insert(
+                    ctx.session().conn_id().clone(),
+                    (cancel_tx, cancel_rx.clone()),
+                ) && *previous.borrow()
+                {
+                    ctx.retire(Err(AdapterError::Canceled));
+                    return;
+                }
+                spawn(|| "explain stored plan", async move {
+                    let result = tokio::select! {
+                        result = async {
+                            match &plan.explainee {
+                                plan::Explainee::MaterializedView(_) => {
+                                    Self::explain_materialized_view(&catalog, &ctx, plan).await
+                                }
+                                plan::Explainee::Index(_) => {
+                                    Self::explain_index(&catalog, &ctx, plan).await
+                                }
+                                _ => unreachable!("stored maintained plan"),
+                            }
+                        } => result,
+                        _ = cancel_rx.wait_for(|canceled| *canceled) => Err(AdapterError::Canceled),
+                    };
+                    ctx.retire(result);
+                });
             }
             plan::Explainee::ReplanView(_) => {
                 self.explain_replan_view(ctx, plan).await;
@@ -2527,6 +2480,9 @@ impl Coordinator {
             }) => {
                 let stage = return_if_err!(
                     self.peek_validate(
+                        ctx.query_catalog()
+                            .cloned()
+                            .unwrap_or_else(|| self.owned_catalog()),
                         ctx.session(),
                         plan,
                         target_cluster,
@@ -2539,7 +2495,7 @@ impl Coordinator {
                 self.sequence_staged(ctx, Span::current(), stage).await;
             }
             Explainee::MaterializedView(item_id) => {
-                self.explain_pushdown_materialized_view(ctx, item_id).await;
+                self.explain_pushdown_materialized_view(ctx, item_id);
             }
             _ => {
                 ctx.retire(Err(AdapterError::Unsupported(
@@ -2549,28 +2505,8 @@ impl Coordinator {
         };
     }
 
-    /// Executes an EXPLAIN FILTER PUSHDOWN, with read holds passed in.
-    async fn execute_explain_pushdown_with_read_holds(
-        &self,
-        ctx: ExecuteContext,
-        as_of: Antichain<Timestamp>,
-        mz_now: ResultSpec<'static>,
-        read_holds: Option<ReadHolds>,
-        imports: impl IntoIterator<Item = (GlobalId, MapFilterProject)> + 'static,
-    ) {
-        let fut = self
-            .explain_pushdown_future(ctx.session(), as_of, mz_now, imports)
-            .await;
-        task::spawn(|| "render explain pushdown", async move {
-            // Transfer the necessary read holds over to the background task
-            let _read_holds = read_holds;
-            let res = fut.await;
-            ctx.retire(res);
-        });
-    }
-
     /// Returns a future that will execute EXPLAIN FILTER PUSHDOWN.
-    async fn explain_pushdown_future<I: IntoIterator<Item = (GlobalId, MapFilterProject)>>(
+    fn explain_pushdown_future<I: IntoIterator<Item = (GlobalId, MapFilterProject)>>(
         &self,
         session: &Session,
         as_of: Antichain<Timestamp>,
@@ -2581,31 +2517,42 @@ impl Coordinator {
         super::explain_pushdown_future_inner(
             session,
             &self.catalog,
-            &self.controller.storage_collections,
+            self.query_client
+                .as_ref()
+                .expect("query client initialized before serving"),
             as_of,
             mz_now,
             imports,
         )
-        .await
     }
 
     #[instrument]
     pub(super) async fn sequence_alter_item_rename(
         &mut self,
-        ctx: &mut ExecuteContext,
+        mut ctx: ExecuteContext,
         plan: plan::AlterItemRenamePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) {
         let op = catalog::Op::RenameItem {
             id: plan.id,
             current_full_name: plan.current_full_name,
             to_name: plan.to_name,
         };
-        match self
-            .catalog_transact_with_ddl_transaction(ctx, vec![op], |_, _| Box::pin(async {}))
-            .await
-        {
-            Ok(()) => Ok(ExecuteResponse::AlteredObject(plan.object_type)),
-            Err(err) => Err(err),
+        // DDL transactions accumulate validated operations for COMMIT.
+        // Only an ordinary rename owns a durable attempt and its retry turn.
+        if ctx.session().transaction().is_ddl() {
+            let result =
+                self.catalog_transact_with_ddl_transaction(&mut ctx, vec![op], |_, _| {
+                    Box::pin(async {})
+                })
+                .await;
+            ctx.retire(result.map(|()| ExecuteResponse::AlteredObject(plan.object_type)));
+        } else {
+            self.sequence_catalog_commit(
+                ctx,
+                vec![op],
+                ExecuteResponse::AlteredObject(plan.object_type),
+            )
+            .await;
         }
     }
 
@@ -2813,13 +2760,14 @@ impl Coordinator {
             }
         }
 
-        let op = catalog::Op::AlterRole {
+        let op = catalog::Op::alter_role(
             id,
             name,
             attributes,
             nopassword,
-            vars: RoleVars { map: vars },
-        };
+            RoleVars { map: vars },
+            self.catalog().system_config().scram_iterations(),
+        );
         let response = self
             .catalog_transact(Some(session), vec![op])
             .await
@@ -2842,12 +2790,35 @@ impl Coordinator {
             storage_ids: BTreeSet::from_iter([plan.sink.from]),
             compute_ids: BTreeMap::new(),
         };
-        let read_hold = self.acquire_read_holds(&id_bundle);
+        // A later adapter window can exceed the sink's durable progress even
+        // while its recovery requirement still protects earlier input history.
+        // Request the earliest available floor, then retain the admitted hold
+        // until reconstruction can overlap the sink's durable output.
+        let mut read_hold = match self
+            .acquire_query_read_holds(&id_bundle, Some(Timestamp::MIN))
+            .await
+        {
+            Ok(holds) => holds,
+            Err(error) => {
+                ctx.retire(Err(error));
+                return;
+            }
+        };
+        let mut threshold = read_hold.least_valid_read();
+        if self.catalog().state().catalog_read_protection_enabled() {
+            let metadata = self.catalog().state().storage_metadata();
+            let Some(bound) = metadata.compaction_bounds.get(&plan.sink.from) else {
+                ctx.retire(Err(AdapterError::UnreadableSinkCollection));
+                return;
+            };
+            threshold.join_assign(bound);
+        }
 
-        let Some(read_ts) = read_hold.least_valid_read().into_option() else {
+        let Some(read_ts) = threshold.into_option() else {
             ctx.retire(Err(AdapterError::UnreadableSinkCollection));
             return;
         };
+        read_hold.downgrade(read_ts);
 
         let otel_ctx = OpenTelemetryContext::obtain();
         let from_item_id = self.catalog().resolve_item_id(&plan.sink.from);
@@ -2860,14 +2831,7 @@ impl Coordinator {
             ctx.session().role_metadata().clone(),
         );
 
-        info!(
-            "preparing alter sink for {}: frontiers={:?} export={:?}",
-            plan.global_id,
-            self.controller
-                .storage_collections
-                .collections_frontiers(vec![plan.global_id, plan.sink.from]),
-            self.controller.storage.export(plan.global_id)
-        );
+        info!(id = %plan.global_id, ?read_ts, "preparing alter sink");
 
         // Now we must wait for the sink to make enough progress such that there is overlap between
         // the new `from` collection's read hold and the sink's write frontier.
@@ -2930,29 +2894,55 @@ impl Coordinator {
             return;
         }
 
-        info!(
-            "finishing alter sink for {global_id}: frontiers={:?} export={:?}",
-            self.controller
-                .storage_collections
-                .collections_frontiers(vec![global_id, sink_plan.from]),
-            self.controller.storage.export(global_id),
-        );
-
         // Assert that we can recover the updates that happened at the timestamps of the write
         // frontier. This must be true in this call.
-        let write_frontier = &self
-            .controller
-            .storage
-            .export(global_id)
-            .expect("sink known to exist")
-            .write_frontier;
+        let client = self
+            .query_client
+            .as_ref()
+            .expect("query client initialized before serving ALTER SINK");
+        let write_frontier = {
+            match client
+                .write_frontier(
+                    self.catalog(),
+                    &crate::CollectionIdBundle {
+                        storage_ids: BTreeSet::from([global_id]),
+                        compute_ids: BTreeMap::new(),
+                    },
+                )
+                .await
+            {
+                Ok(frontier) => frontier,
+                Err(error) => {
+                    ctx.retire(Err(error));
+                    return;
+                }
+            }
+        };
+        info!(%global_id, ?write_frontier, "finishing alter sink");
         let as_of = ctx.read_hold.least_valid_read();
         assert!(
             write_frontier.iter().all(|t| as_of.less_than(t)),
             "{:?} should be strictly less than {:?}",
             &*as_of,
-            &**write_frontier
+            &write_frontier
         );
+        let mut ops = Vec::new();
+        if self.catalog().state().catalog_read_protection_enabled() {
+            let requirement = &self.catalog().state().maintained_read_requirements()[&global_id];
+            let mut frontier: Antichain<_> = requirement.frontier.into_iter().collect();
+            // Kafka reports this frontier only after committing its progress shard.
+            // Retain the predecessor so no pending output timestamp is skipped.
+            let predecessor = write_frontier.iter().map(|t| t.saturating_sub(1)).collect();
+            frontier.join_assign(&predecessor);
+            ops.push(catalog::Op::SetReadProtection {
+                requirements: vec![MaintainedReadRequirement {
+                    id: global_id,
+                    inputs: requirement.inputs.clone(),
+                    frontier: frontier.as_option().copied(),
+                }],
+                bounds: vec![],
+            });
+        }
 
         // Parse the `create_sql` so we can update it to the new sink definition.
         //
@@ -3018,11 +3008,11 @@ impl Coordinator {
             commit_interval: sink_plan.commit_interval,
         };
 
-        let ops = vec![catalog::Op::UpdateItem {
+        ops.push(catalog::Op::UpdateItem {
             id: item_id,
             name: entry.name().clone(),
             to_item: CatalogItem::Sink(new_sink),
-        }];
+        });
 
         match self
             .catalog_transact(Some(ctx.ctx().session_mut()), ops)
@@ -3034,37 +3024,6 @@ impl Coordinator {
                 return;
             }
         }
-
-        let storage_sink_desc = StorageSinkDesc {
-            from: sink_plan.from,
-            from_desc: from_entry
-                .relation_desc()
-                .expect("sinks can only be built on items with descs")
-                .into_owned(),
-            connection: sink_plan
-                .connection
-                .clone()
-                .into_inline_connection(self.catalog().state()),
-            envelope: sink_plan.envelope,
-            as_of,
-            with_snapshot,
-            version: sink_plan.version,
-            from_storage_metadata: (),
-            to_storage_metadata: (),
-            commit_interval: sink_plan.commit_interval,
-        };
-
-        self.controller
-            .storage
-            .alter_export(
-                global_id,
-                ExportDescription {
-                    sink: storage_sink_desc,
-                    instance_id: in_cluster,
-                },
-            )
-            .await
-            .unwrap_or_terminate("cannot fail to alter source desc");
 
         ctx.retire(Ok(ExecuteResponse::AlteredObject(ObjectType::Sink)));
     }
@@ -3227,7 +3186,7 @@ impl Coordinator {
             let conn_id = ctx.session().conn_id().clone();
             let otel_ctx = OpenTelemetryContext::obtain();
             let role_metadata = ctx.session().role_metadata().clone();
-            let current_storage_parameters = self.controller.storage.config().clone();
+            let current_storage_parameters = self.storage_configuration.clone();
 
             task::spawn(
                 || format!("validate_alter_connection:{conn_id}"),
@@ -3606,10 +3565,20 @@ impl Coordinator {
                     _ => unreachable!("already verified of type ingestion"),
                 };
 
-                self.controller
-                    .storage
-                    .check_alter_ingestion_source_desc(ingestion_id, &desc)
-                    .map_err(|e| AdapterError::internal(ALTER_SOURCE, e))?;
+                let current_desc = match &cur_source.data_source {
+                    DataSourceDesc::Ingestion { desc, .. }
+                    | DataSourceDesc::OldSyntaxIngestion { desc, .. } => {
+                        desc.clone().into_inline_connection(self.catalog().state())
+                    }
+                    _ => unreachable!("already verified of type ingestion"),
+                };
+                mz_storage_types::AlterCompatible::alter_compatible(
+                    &current_desc,
+                    ingestion_id,
+                    &desc,
+                )
+                .map_err(StorageError::from)
+                .map_err(|e| AdapterError::internal(ALTER_SOURCE, e))?;
 
                 // Redefine source. This must be done before we create any new
                 // subsources so that it has the right ingestion.
@@ -3878,11 +3847,12 @@ impl Coordinator {
     #[instrument]
     pub(super) fn sequence_execute(
         &self,
+        catalog: &crate::catalog::Catalog,
         session: &mut Session,
         plan: plan::ExecutePlan,
     ) -> Result<String, AdapterError> {
         // Verify the stmt is still valid.
-        Self::verify_prepared_statement(self.catalog(), session, &plan.name)?;
+        Self::verify_prepared_statement(catalog, session, &plan.name)?;
         let ps = session
             .get_prepared_statement_unverified(&plan.name)
             .expect("known to exist");
@@ -4038,15 +4008,15 @@ impl Coordinator {
     }
 
     #[instrument]
-    pub(super) async fn sequence_alter_default_privileges(
-        &mut self,
+    pub(super) fn prepare_alter_default_privileges(
+        &self,
         session: &Session,
         plan::AlterDefaultPrivilegesPlan {
             privilege_objects,
             privilege_acl_items,
             is_grant,
         }: plan::AlterDefaultPrivilegesPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) -> Result<Vec<catalog::Op>, AdapterError> {
         let mut ops = Vec::with_capacity(privilege_objects.len() * privilege_acl_items.len());
         let variant = if is_grant {
             UpdatePrivilegeVariant::Grant
@@ -4084,8 +4054,7 @@ impl Coordinator {
             }
         }
 
-        self.catalog_transact(Some(session), ops).await?;
-        Ok(ExecuteResponse::AlteredDefaultPrivileges)
+        Ok(ops)
     }
 
     #[instrument]
@@ -4178,16 +4147,18 @@ impl Coordinator {
             .map(|_| ExecuteResponse::RevokedRole)
     }
 
+    /// Returns no mutation for an index, whose ownership follows its parent,
+    /// after emitting the existing notice.
     #[instrument]
-    pub(super) async fn sequence_alter_owner(
-        &mut self,
+    pub(super) fn prepare_alter_owner(
+        &self,
         session: &Session,
         plan::AlterOwnerPlan {
             id,
-            object_type,
+            object_type: _,
             new_owner,
         }: plan::AlterOwnerPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) -> Option<Vec<catalog::Op>> {
         let mut ops = vec![catalog::Op::UpdateOwner {
             id: id.clone(),
             new_owner,
@@ -4204,7 +4175,7 @@ impl Coordinator {
                         .resolve_full_name(entry.name(), Some(session.conn_id()))
                         .to_string();
                     session.add_notice(AdapterNotice::AlterIndexOwner { name });
-                    return Ok(ExecuteResponse::AlteredObject(object_type));
+                    return None;
                 }
 
                 // Alter owner cascades down to dependent indexes.
@@ -4242,21 +4213,18 @@ impl Coordinator {
             _ => {}
         }
 
-        self.catalog_transact(Some(session), ops)
-            .await
-            .map(|_| ExecuteResponse::AlteredObject(object_type))
+        Some(ops)
     }
 
     #[instrument]
-    pub(super) async fn sequence_reassign_owned(
-        &mut self,
-        session: &Session,
+    pub(super) fn prepare_reassign_owned(
+        &self,
         plan::ReassignOwnedPlan {
             old_roles,
             new_role,
             reassign_ids,
         }: plan::ReassignOwnedPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
+    ) -> Result<Vec<catalog::Op>, AdapterError> {
         for role_id in old_roles.iter().chain(iter::once(&new_role)) {
             self.catalog().ensure_not_reserved_role(role_id)?;
         }
@@ -4269,9 +4237,35 @@ impl Coordinator {
             })
             .collect();
 
-        self.catalog_transact(Some(session), ops)
-            .await
-            .map(|_| ExecuteResponse::ReassignOwned)
+        Ok(ops)
+    }
+
+    /// Reenter ordinary DDL admission after a definitive failed attempt.
+    /// The continuation owns its preparation and holds, not a submitted write.
+    pub(in crate::coord) fn defer_catalog_retry(
+        &mut self,
+        ctx: ExecuteContext,
+        ps: crate::coord::PlanStatement,
+    ) {
+        let conn_id = ctx.session().conn_id();
+        let Some(conn) = self.active_conns.get(conn_id) else {
+            ctx.retire(Err(AdapterError::Canceled));
+            return;
+        };
+        // Cancellation may have arrived after backoff completed but before the
+        // ready message. Do not park that already-canceled request behind DDL.
+        if self
+            .connection_cancel_watches
+            .get(conn_id)
+            .is_some_and(|(_, rx)| *rx.borrow())
+        {
+            ctx.retire(Err(AdapterError::Canceled));
+            return;
+        }
+        assert!(conn.deferred_lock.is_none(), "retry must release admission");
+        self.serialized_ddl
+            .push_back(DeferredPlanStatement { ctx, ps });
+        let _ = self.internal_cmd_tx.send(Message::DeferredStatementReady);
     }
 
     #[instrument]
@@ -4279,12 +4273,53 @@ impl Coordinator {
         // It is possible Message::DeferredStatementReady was sent but then a session cancellation
         // was processed, removing the single element from deferred_statements, so it is expected
         // that this is sometimes empty.
-        let Some(DeferredPlanStatement { ctx, ps }) = self.serialized_ddl.pop_front() else {
-            return;
+        let (ctx, ps, guard) = loop {
+            let Some((DeferredPlanStatement { ctx, ps }, guard)) =
+                self.serialized_ddl.pop_front_locked()
+            else {
+                return;
+            };
+            if !self.active_conns.contains_key(ctx.session().conn_id()) {
+                ctx.retire(Err(AdapterError::Canceled));
+                continue;
+            }
+            break (ctx, ps, guard);
         };
+        // Transaction-end plans own their original acquisition/extraction path.
+        // Statements and prepared retries reserve admission through freshness
+        // validation, without repeating transaction setup or statement logging.
+        if matches!(&ps, crate::coord::PlanStatement::Plan { .. }) {
+            drop(guard);
+        } else {
+            let previous = self
+                .active_conns
+                .get_mut(ctx.session().conn_id())
+                .expect("connection checked above")
+                .deferred_lock
+                .replace(guard);
+            assert!(previous.is_none(), "connection already owns the DDL guard");
+            if !matches!(&ps, crate::coord::PlanStatement::Statement { .. }) {
+                tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+                    session_id = %ctx.session().uuid(), conn_id = %ctx.session().conn_id(),
+                    transaction_id = ?ctx.session().transaction().inner().map(|txn| txn.id),
+                    "DDL retry lock acquired");
+            }
+        }
         match ps {
             crate::coord::PlanStatement::Statement { stmt, params } => {
-                self.handle_execute_inner(stmt, params, ctx).await;
+                fail::fail_point!("ddl_statement_dequeued");
+                tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+                    session_id = %ctx.session().uuid(), conn_id = %ctx.session().conn_id(),
+                    transaction_id = ?ctx.session().transaction().inner().map(|txn| txn.id),
+                    statement_kind = ?mz_sql_parser::ast::StatementKind::from(&*stmt),
+                    "DDL lock acquired");
+                self.start_execute_catalog_read(
+                    ctx,
+                    crate::coord::catalog_reads::ExecuteCatalogContinuation::AdmittedStatement {
+                        stmt,
+                        params,
+                    },
+                );
             }
             crate::coord::PlanStatement::Plan {
                 plan,
@@ -4293,6 +4328,21 @@ impl Coordinator {
             } => {
                 self.sequence_plan(ctx, plan, resolved_ids, sql_impl_resolved_ids)
                     .await;
+            }
+            crate::coord::PlanStatement::CatalogCommit { stage, span } => {
+                self.sequence_staged(ctx, span, *stage).boxed_local().await;
+            }
+            crate::coord::PlanStatement::DropObjects { stage, span } => {
+                self.sequence_staged(ctx, span, *stage).boxed_local().await;
+            }
+            crate::coord::PlanStatement::CreateIndex { stage, span } => {
+                self.sequence_staged(ctx, span, *stage).boxed_local().await;
+            }
+            crate::coord::PlanStatement::CreateView { stage, span } => {
+                self.sequence_staged(ctx, span, *stage).boxed_local().await;
+            }
+            crate::coord::PlanStatement::CreateMaterializedView { stage, span } => {
+                self.sequence_staged(ctx, span, *stage).boxed_local().await;
             }
         }
     }
@@ -4360,59 +4410,47 @@ impl Coordinator {
         let replacement = self.catalog.get_entry(&replacement_id);
         let replacement_gid = replacement.latest_global_id();
 
-        let target_upper = self
-            .controller
-            .storage_collections
-            .collection_frontiers(target_gid)
-            .expect("target MV exists")
-            .write_frontier;
-        let replacement_upper = self
-            .controller
-            .compute
-            .collection_frontiers(replacement_gid, replacement.cluster_id())
-            .expect("replacement MV exists")
-            .write_frontier;
-
-        info!(
-            %id, %replacement_id, ?target_upper, ?replacement_upper,
-            "preparing materialized view replacement application",
-        );
-
-        let Some(replacement_upper_ts) = replacement_upper.into_option() else {
-            // A replacement's write frontier can only become empty if the target's write frontier
-            // has advanced to the empty frontier. In this case the MV is sealed for all times and
-            // applying the replacement wouldn't have any effect. We use this opportunity to alert
-            // the user by returning an error, rather than applying the useless replacement.
-            //
-            // Note that we can't assert on `target_upper` being empty here, because the reporting
-            // of the target's frontier might be delayed. We'd have to fetch the current frontier
-            // from persist, which we cannot do without incurring I/O.
-            ctx.retire(Err(AdapterError::ReplaceMaterializedViewSealed {
-                name: target.name().item.clone(),
-            }));
-            return;
-        };
-
-        // A watch set resolves when the watched objects' frontier becomes _greater_ than the
-        // specified timestamp. Since we only need to wait until the target frontier is >= the
-        // replacement's frontier, we can step back the timestamp.
-        let replacement_upper_ts = replacement_upper_ts.step_back().unwrap_or(Timestamp::MIN);
-
-        // TODO(database-issues#9820): If the target MV is dropped while we are waiting for
-        // progress, the watch set never completes and neither does the `ALTER MATERIALIZED VIEW`
-        // command.
-        self.install_storage_watch_set(
+        let client = self
+            .query_client
+            .clone()
+            .expect("query client initialized before serving");
+        let cluster = replacement
+            .cluster_id()
+            .expect("materialized view has a cluster");
+        let name = target.name().item.clone();
+        let catalog = self.owned_catalog();
+        self.install_query_watch_set(
             ctx.session().conn_id().clone(),
-            BTreeSet::from_iter([target_gid]),
-            replacement_upper_ts,
             WatchSetResponse::AlterMaterializedViewReady(AlterMaterializedViewReadyContext {
                 ctx: Some(ctx),
                 otel_ctx: OpenTelemetryContext::obtain(),
                 plan,
                 plan_validity,
+                prepared: None,
             }),
-        )
-        .expect("target collection exists");
+            async move {
+                // Sharing the target's Persist shard does not prove that the
+                // replacement has been installed. Require its own observation.
+                let upper = client
+                    .wait_for_compute_frontier(cluster, replacement_gid, None)
+                    .await;
+                let timestamp = upper
+                    .into_option()
+                    .ok_or(AdapterError::ReplaceMaterializedViewSealed { name })?
+                    .step_back()
+                    .unwrap_or(Timestamp::MIN);
+                client
+                    .wait_for_progress(
+                        &catalog,
+                        &crate::CollectionIdBundle {
+                            storage_ids: BTreeSet::from([target_gid]),
+                            compute_ids: BTreeMap::new(),
+                        },
+                        timestamp,
+                    )
+                    .await
+            },
+        );
     }
 
     /// Finishes applying a replacement materialized view after the frontier wait completed.
@@ -4422,6 +4460,11 @@ impl Coordinator {
         mut ctx: AlterMaterializedViewReadyContext,
     ) {
         ctx.otel_ctx.attach_as_parent();
+        let conn_id = ctx.ctx().session().conn_id().clone();
+        if !self.active_conns.contains_key(&conn_id) {
+            ctx.retire(Err(AdapterError::Canceled));
+            return;
+        }
 
         let AlterMaterializedViewApplyReplacementPlan { id, replacement_id } = ctx.plan;
 
@@ -4439,24 +4482,48 @@ impl Coordinator {
             "finishing materialized view replacement application",
         );
 
-        // Applying a replacement changes the target's definition while it
-        // keeps its GlobalIds, so the cached expressions under those ids are
-        // stale. Entries record the item's version and `ExpressionCache::open`
-        // drops them on the next boot; invalidating here only reclaims them
-        // eagerly.
-        let invalidate_ids = self.catalog().get_entry(&id).global_ids().collect();
-        self.catalog()
-            .update_expression_cache(Vec::new(), Vec::new(), invalidate_ids)
-            .await;
-
+        // IDs identify the replacement operation, but a structural change can
+        // alter its dependent rewrites. Reprepare those against the new state.
+        if ctx.prepared.as_ref().is_some_and(|prepared| {
+            prepared.planning_revision() != self.catalog().transient_revision()
+        }) {
+            ctx.prepared = None;
+        }
         let ops = vec![catalog::Op::AlterMaterializedViewApplyReplacement { id, replacement_id }];
-        match self
-            .catalog_transact(Some(ctx.ctx().session_mut()), ops)
-            .await
-        {
-            Ok(()) => ctx.retire(Ok(ExecuteResponse::AlteredObject(
-                ObjectType::MaterializedView,
-            ))),
+        // APPLY replaces the CatalogItemId while retaining these GlobalIds.
+        // Capture them before commit, and invalidate only after success.
+        let invalidate_ids = self.catalog().get_entry(&id).global_ids().collect();
+        let result = self
+            .try_catalog_transact_with_context(
+                ctx.ctx
+                    .as_mut()
+                    .expect("context remains owned until retirement"),
+                &ops,
+                &mut ctx.prepared,
+            )
+            .await;
+        match result {
+            Ok(true) => {
+                // The target retains its GlobalIds with a different definition.
+                // Invalidate once, after the definitive committed replacement.
+                self.catalog()
+                    .update_expression_cache(Vec::new(), Vec::new(), invalidate_ids)
+                    .await;
+                ctx.retire(Ok(ExecuteResponse::AlteredObject(
+                    ObjectType::MaterializedView,
+                )));
+            }
+            Ok(false) => {
+                let delay = self.read_protection_conflict_delay();
+                self.install_query_watch_set(
+                    conn_id,
+                    WatchSetResponse::AlterMaterializedViewReady(ctx),
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        Ok(())
+                    },
+                );
+            }
             Err(err) => ctx.retire(Err(err)),
         }
     }
@@ -4474,7 +4541,10 @@ impl Coordinator {
             query_as_of,
             is_oneshot,
             self.catalog().system_config(),
-            self.controller.storage_collections.as_ref(),
+            (
+                self.query_client.as_deref().expect("serving query client"),
+                self.catalog(),
+            ),
         )
         .await
     }
@@ -4533,71 +4603,5 @@ impl Coordinator {
             notice_ids,
             Some(global_id),
         )
-    }
-
-    /// Sets `df_desc`'s as-of from a read hold on `id_bundle`, ships the dataflow, and drops the
-    /// hold once compute has taken its own (compute puts in its own read holds during
-    /// `create_dataflow`, so it is safe to release this one right after shipping).
-    ///
-    /// The read hold across shipping keeps the since of `id_bundle` from advancing underneath the
-    /// as-of just picked.
-    async fn ship_new_dataflow(
-        &mut self,
-        id_bundle: &CollectionIdBundle,
-        mut df_desc: DataflowDescription<LirRelationExpr>,
-        instance: ComputeInstanceId,
-        notice_builtin_updates_fut: Option<BuiltinTableAppendNotify>,
-    ) {
-        let read_holds = self.acquire_read_holds(id_bundle);
-        let since = read_holds.least_valid_read();
-        df_desc.set_as_of(since);
-
-        self.ship_dataflow_and_notice_builtin_table_updates(
-            df_desc,
-            instance,
-            notice_builtin_updates_fut,
-            None,
-        )
-        .await;
-
-        drop(read_holds);
-    }
-
-    /// Persist already-rendered optimizer notices for a newly created
-    /// non-transient dataflow.
-    ///
-    /// This:
-    /// - packs builtin-table updates for `mz_optimizer_notices` (if enabled),
-    /// - stores the rendered metainfo on the catalog object via
-    ///   `set_dataflow_metainfo`,
-    /// - and returns a future that resolves once the builtin-table append
-    ///   has been observed, or `None` if nothing was appended.
-    fn persist_dataflow_metainfo(
-        &mut self,
-        df_meta: DataflowMetainfo<Arc<OptimizerNotice>>,
-        export_id: GlobalId,
-    ) -> Option<BuiltinTableAppendNotify> {
-        // Attend to optimization notice builtin tables and save the metainfo in the catalog's
-        // in-memory state.
-        if self.catalog().state().system_config().enable_mz_notices()
-            && !df_meta.optimizer_notices.is_empty()
-        {
-            let mut builtin_table_updates = Vec::with_capacity(df_meta.optimizer_notices.len());
-            self.catalog().state().pack_optimizer_notices(
-                &mut builtin_table_updates,
-                df_meta.optimizer_notices.iter(),
-                Diff::ONE,
-            );
-
-            // Save the metainfo.
-            self.catalog_mut().set_dataflow_metainfo(export_id, df_meta);
-
-            Some(self.builtin_table_update().execute(builtin_table_updates))
-        } else {
-            // Save the metainfo.
-            self.catalog_mut().set_dataflow_metainfo(export_id, df_meta);
-
-            None
-        }
     }
 }
