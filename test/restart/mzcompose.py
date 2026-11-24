@@ -19,6 +19,7 @@ import math
 import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from textwrap import dedent
 
@@ -29,10 +30,15 @@ from psycopg.errors import (
     OperationalError,
 )
 from psycopg.sql import SQL, Identifier
+from urllib3.exceptions import ReadTimeoutError
 
 from materialize import MZ_ROOT, buildkite
 from materialize.mzcompose import cluster_replica_size_map
-from materialize.mzcompose.composition import Composition, Service
+from materialize.mzcompose.composition import (
+    Composition,
+    Service,
+    WorkflowArgumentParser,
+)
 from materialize.mzcompose.services.kafka import Kafka
 from materialize.mzcompose.services.materialized import DeploymentStatus, Materialized
 from materialize.mzcompose.services.metadata_store import CockroachOrPostgresMetadata
@@ -1299,6 +1305,28 @@ def _catalog_protection_metrics(text: str, shard: str) -> dict:
     }
 
 
+def _catalog_committed_update_metrics(text: str) -> dict:
+    names = ("mz_catalog_committed_updates", "mz_catalog_committed_update_bytes")
+    kinds = ("compaction_bound", "maintained_read_requirement", "other")
+    series = {}
+    by_kind = {kind: {} for kind in kinds}
+    for line in text.splitlines():
+        name = line.split("{", 1)[0]
+        if name not in names:
+            continue
+        labels, value = line.rsplit(" ", 1)
+        kind_match = re.search(r'(?:\{|,)kind="([^"]+)"(?:,|\})', labels)
+        assert kind_match is not None, labels
+        kind = kind_match.group(1)
+        assert kind in by_kind and name not in by_kind[kind], labels
+        number = float(value)
+        assert math.isfinite(number), (labels, number)
+        series[labels] = number
+        by_kind[kind][name] = number
+    assert all(set(values) == set(names) for values in by_kind.values()), by_kind
+    return {"series": series, "by_kind": by_kind}
+
+
 def workflow_catalog_read_protection(c: Composition) -> None:
     """Exercise logical recovery protection and persist compaction without cached plans."""
     c.down(destroy_volumes=True)
@@ -2445,6 +2473,722 @@ def workflow_catalog_read_protection(c: Composition) -> None:
         c.down(destroy_volumes=True)
 
 
+def workflow_catalog_publication_measurement(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """Measure the production catalog path. Requires disposable composition volumes."""
+    parser.add_argument(
+        "--collection-counts",
+        default="100,1000",
+        help="Total generated objects per step, tables plus filler views or indexes",
+    )
+    parser.add_argument("--publication-rounds", type=int, default=3)
+    parser.add_argument("--publication-interval-ms", type=int, default=60000)
+    parser.add_argument("--timeout-seconds", type=int, default=120)
+    parser.add_argument(
+        "--active-collections",
+        type=int,
+        help="Use this many advancing tables and fill the remaining count with --filler-kind",
+    )
+    parser.add_argument(
+        "--filler-kind", choices=("views", "indexes"), default="indexes"
+    )
+    parser.add_argument(
+        "--filler-replicas",
+        type=int,
+        default=0,
+        help="Replica followers executing the shared-view filler indexes",
+    )
+    parser.add_argument(
+        "--ddl-rate-hz",
+        type=float,
+        default=2,
+        help="Offered CREATE/DROP pairs per second, zero disables benchmark DDL",
+    )
+    parser.add_argument("--observer", choices=("poll", "none"), default="poll")
+    parser.add_argument("--observation-seconds", type=float, default=10)
+    args = parser.parse_args()
+    try:
+        counts = sorted(set(int(value) for value in args.collection_counts.split(",")))
+    except ValueError:
+        parser.error("--collection-counts must be comma-separated integers")
+    if (
+        not counts
+        or counts[0] <= 0
+        or args.publication_rounds <= 0
+        or args.publication_interval_ms <= 0
+        or args.timeout_seconds <= 0
+        or not math.isfinite(args.observation_seconds)
+        or args.observation_seconds <= 0
+        or not math.isfinite(args.ddl_rate_hz)
+        or args.ddl_rate_hz < 0
+        or args.filler_replicas < 0
+        or (
+            args.filler_replicas > 0
+            and (args.active_collections is None or args.filler_kind != "indexes")
+        )
+        or (
+            args.active_collections is not None
+            and not 0 < args.active_collections <= counts[0]
+        )
+    ):
+        parser.error(
+            "counts, rounds, durations must be positive, DDL rate nonnegative, "
+            "active collections in 1..min(counts), filler replicas require index fillers"
+        )
+
+    def query(sql: str) -> list[tuple]:
+        with c.sql_connection(
+            port=6877,
+            user="mz_system",
+            startup_params={"statement_timeout": f"{args.timeout_seconds}s"},
+        ) as conn:
+            cursor = conn.execute(sql.encode())
+            return cursor.fetchall() if cursor.description is not None else []
+
+    def execute_each(statements: list[str]) -> None:
+        # One connection per batch keeps large sweeps from being dominated by
+        # connection setup rather than the catalog path under measurement.
+        with c.sql_connection(
+            port=6877,
+            user="mz_system",
+            startup_params={"statement_timeout": f"{args.timeout_seconds}s"},
+        ) as conn:
+            conn.autocommit = True
+            for statement in statements:
+                conn.execute(statement.encode())
+
+    def inspect(item_id: str) -> dict:
+        start = time.monotonic()
+        wall_start_ms = time.time_ns() // 1_000_000
+        state = query(f"INSPECT SHARD '{item_id}'")[0][0]
+        wall_end_ms = time.time_ns() // 1_000_000
+        end = time.monotonic()
+        logical_start = time.monotonic()
+        logical = query(f"""
+            SELECT g.global_id, f.read_frontier::text, f.write_frontier::text
+            FROM mz_internal.mz_object_global_ids g
+            JOIN mz_internal.mz_frontiers f ON f.object_id = g.global_id
+            WHERE g.id = '{item_id}'
+            ORDER BY g.global_id
+        """)
+        logical_end = time.monotonic()
+        assert logical, (item_id, "missing logical collection frontiers")
+        batches = [*state["batches"], *state["hollow_batches"].values()]
+        return {
+            "start": start,
+            "end": end,
+            "wall_start_ms": wall_start_ms,
+            "wall_end_ms": wall_end_ms,
+            "logical_frontiers_start": logical_start,
+            "logical_frontiers_end": logical_end,
+            "logical_frontiers": [
+                {
+                    "global_id": gid,
+                    "read": read,
+                    "write": write,
+                    "upper_minus_read_ms": (
+                        int(write) - int(read)
+                        if read is not None and write is not None and int(read) > 0
+                        else None
+                    ),
+                }
+                for gid, read, write in logical
+            ],
+            "state": {
+                key: state[key]
+                for key in (
+                    "shard_id",
+                    "seqno",
+                    "since",
+                    "upper",
+                    "leased_readers",
+                    "critical_readers",
+                )
+            },
+            "updates": sum(batch["len"] for batch in batches),
+            "batch_count": len(batches),
+            # Transactional tables can have physical uppers behind their logical progress.
+            # This signed physical difference is not a table publication-lag measurement.
+            "persist_upper_minus_since_ms": (
+                state["upper"][0] - state["since"][0]
+                if state["upper"] and state["since"]
+                else None
+            ),
+        }
+
+    def metrics_snapshot(shards: dict[str, str]) -> dict:
+        start = time.monotonic()
+        response = requests.get(
+            f"http://localhost:{c.port('materialized', 6878)}/metrics", timeout=10
+        )
+        environmentd_end = time.monotonic()
+        response.raise_for_status()
+        follower_samples = {}
+        for replica_id, url in follower_metrics.items():
+            replica_start = time.monotonic()
+            replica_response = requests.get(url, timeout=10)
+            replica_end = time.monotonic()
+            replica_response.raise_for_status()
+            counters = {}
+            for line in replica_response.text.splitlines():
+                if not line or line.startswith("#"):
+                    continue
+                labels, value = line.rsplit(" ", 1)
+                name = labels.split("{", 1)[0]
+                if name.startswith(("mz_catalog_", "mz_persist_shard_")):
+                    number = float(value)
+                    assert math.isfinite(number), (replica_id, labels, number)
+                    counters[labels] = number
+            assert "mz_catalog_follower_pending_compute_installations" in counters, (
+                replica_id,
+                "missing native follower metrics",
+            )
+            follower_samples[replica_id] = {
+                "start": replica_start,
+                "end": replica_end,
+                "catalog_committed_updates": _catalog_committed_update_metrics(
+                    replica_response.text
+                ),
+                "catalog_shard": _catalog_protection_metrics(
+                    replica_response.text, shards["catalog"]
+                ),
+                "catalog_and_persist_series": counters,
+            }
+        end = time.monotonic()
+        shard_samples = {}
+        for name, shard in shards.items():
+            try:
+                shard_samples[name] = _catalog_protection_metrics(response.text, shard)
+            except AssertionError:
+                # Preserve the failing scrape and a bounded view of its lifetime.
+                # Follow-up observations are diagnostics, never substitute results.
+                observed = response
+                scrape_start, scrape_end = start, environmentd_end
+                for attempt in range(3):
+                    print(
+                        json.dumps(
+                            {
+                                "metric_failure_endpoint": response.url,
+                                "collection": name,
+                                "shard": shard,
+                                "diagnostic_sample": attempt,
+                                "scrape_start": scrape_start,
+                                "scrape_end": scrape_end,
+                                "series": [
+                                    line
+                                    for line in observed.text.splitlines()
+                                    if line.startswith("mz_persist_shard_")
+                                    and f'shard="{shard}"' in line
+                                ],
+                            }
+                        ),
+                        flush=True,
+                    )
+                    if attempt < 2:
+                        time.sleep(1)
+                        try:
+                            scrape_start = time.monotonic()
+                            observed = requests.get(response.url, timeout=2)
+                            scrape_end = time.monotonic()
+                            observed.raise_for_status()
+                        except requests.RequestException as error:
+                            print(
+                                f"Follow-up metrics scrape failed: {error}", flush=True
+                            )
+                            break
+                raise
+        return {
+            "start": start,
+            "end": end,
+            "environmentd_end": environmentd_end,
+            "followers": follower_samples,
+            "adapter_phases": {
+                labels: float(value)
+                for line in response.text.splitlines()
+                if line.startswith("mz_catalog_transact_phase_seconds")
+                for labels, value in [line.rsplit(" ", 1)]
+            },
+            "catalog_committed_updates": _catalog_committed_update_metrics(
+                response.text
+            ),
+            "shards": shard_samples,
+        }
+
+    def catalog_bounds(timeout: float | tuple[float, float] | None = None) -> dict:
+        response = requests.get(
+            f"http://localhost:{c.port('materialized', 6878)}/api/catalog/dump",
+            timeout=timeout if timeout is not None else args.timeout_seconds,
+        )
+        response.raise_for_status()
+        return response.json()["collection_compaction_bounds"]
+
+    def concurrent_ddl(conn, start: float, end: float) -> dict:
+        samples = []
+        slot = 0
+        offered = math.ceil(args.observation_seconds * args.ddl_rate_hz)
+        while slot < offered:
+            scheduled = start + slot / args.ddl_rate_hz
+            time.sleep(max(0, scheduled - time.monotonic()))
+            if time.monotonic() >= end:
+                break
+            sample = {"slot": slot, "scheduled": scheduled, "start": time.monotonic()}
+            try:
+                conn.execute(b"CREATE VIEW publication_ddl_probe AS SELECT 1")
+                sample["create_end"] = time.monotonic()
+                sample["drop_start"] = time.monotonic()
+                conn.execute(b"DROP VIEW publication_ddl_probe")
+            except PsycopgError as error:
+                sample["error"] = str(error)
+                sample["sqlstate"] = error.sqlstate
+            sample["end"] = time.monotonic()
+            sample["create_seconds"] = (
+                sample.get("create_end", sample["end"]) - sample["start"]
+            )
+            sample["drop_seconds"] = (
+                sample["end"] - sample["drop_start"] if "drop_start" in sample else None
+            )
+            sample["straddles_observation_end"] = sample["end"] > end
+            samples.append(sample)
+            if "error" in sample:
+                break
+            # Drop overdue slots instead of replaying backlog at saturation.
+            slot = max(
+                slot + 1, math.ceil((time.monotonic() - start) * args.ddl_rate_hz)
+            )
+        latencies = sorted(
+            sample["end"] - sample["start"]
+            for sample in samples
+            if sample["end"] <= end and "error" not in sample
+        )
+        return {
+            "samples": samples,
+            "offered_slots": offered,
+            "missed_slots": offered - len(samples),
+            "completed_in_window": len(latencies),
+            "achieved_pairs_per_second": len(latencies) / args.observation_seconds,
+            "in_window_create_drop_percentiles_seconds": {
+                f"p{percentile}": latencies[
+                    math.ceil(len(latencies) * percentile / 100) - 1
+                ]
+                for percentile in (50, 95, 99)
+                if latencies
+            },
+        }
+
+    def observe(
+        start: float, end: float, target: int, gids: list[str], filler: dict
+    ) -> dict:
+        samples = []
+        publication_seconds = None
+        while args.observer == "poll" and time.monotonic() < end:
+            request_start = time.monotonic()
+            remaining = end - request_start
+            if remaining <= 0:
+                break
+            sample = {
+                "start": request_start,
+                "budget_seconds": remaining,
+                "timeout": False,
+            }
+            try:
+                # Requests timeouts bound connection and socket inactivity, not total
+                # response time. Keep the observed overrun, including body/JSON work.
+                bounds = catalog_bounds((min(1, remaining / 2), remaining / 2))
+                assert_filler(bounds, filler)
+                sample["passed_target"] = all(
+                    bounds.get(gid, {}).get("elements")
+                    and bounds[gid]["elements"][0] > target
+                    for gid in gids
+                )
+            except requests.RequestException as error:
+                sample["timeout"] = isinstance(error, requests.Timeout) or isinstance(
+                    error.__context__, ReadTimeoutError
+                )
+                sample["error"] = str(error)
+            sample["end"] = time.monotonic()
+            sample["overshoot_seconds"] = max(0, sample["end"] - end)
+            sample["straddles_observation_end"] = sample["end"] > end
+            if (
+                sample.get("passed_target")
+                and sample["end"] <= end
+                and publication_seconds is None
+            ):
+                publication_seconds = sample["end"] - start
+            samples.append(sample)
+            time.sleep(max(0, min(0.5, end - time.monotonic())))
+        return {"samples": samples, "observed_publication_seconds": publication_seconds}
+
+    def assert_filler(bounds: dict, filler: dict) -> None:
+        changed = {
+            gid: {"before": bound, "after": bounds.get(gid)}
+            for gid, bound in filler.items()
+            if bounds.get(gid) != bound
+        }
+        assert not changed, f"sparse filler bounds are not stable: {changed}"
+
+    c.down(destroy_volumes=True)
+    with c.override(
+        Materialized(
+            additional_system_parameter_defaults={
+                "enable_catalog_read_protection": "true",
+                "enable_expression_cache": "false",
+                "enable_logical_compaction_window": "true",
+                "max_tables": str(counts[-1]),
+                "max_objects_per_schema": str(counts[-1] + 2),
+                "catalog_read_protection_publish_interval": f"{args.publication_interval_ms}ms",
+                # Measure catalog-shard traffic independently of other shards.
+                "persist_shard_metrics": "both",
+                "persist_inline_writes_single_max_bytes": "0",
+                "persist_compaction_heuristic_min_inputs": "2",
+            }
+        ),
+        Testdrive(
+            name="testdrive_no_reset",
+            no_reset=True,
+            materialize_url="postgres://mz_system@materialized:6877",
+        ),
+    ):
+        c.up("materialized", Service("testdrive_no_reset", idle=True))
+        shared_setup_start = time.monotonic()
+        follower_metrics: dict[str, str] = {}
+        if args.active_collections is not None and args.filler_kind == "indexes":
+            execute_each(
+                [
+                    "CREATE CLUSTER publication_idle SIZE 'scale=1,workers=1', "
+                    f"REPLICATION FACTOR {args.filler_replicas}",
+                    "CREATE VIEW publication_constant AS SELECT 1 AS a",
+                ]
+            )
+            for cluster_id, replica_id in query("""
+                SELECT c.id, r.id FROM mz_cluster_replicas r
+                JOIN mz_clusters c ON c.id = r.cluster_id
+                WHERE c.name = 'publication_idle' ORDER BY r.id
+            """):
+                follower_metrics[replica_id] = (
+                    f"http://localhost:{c.port('materialized', 6878)}"
+                    f"/api/cluster/{cluster_id}/replica/{replica_id}/process/0/metrics"
+                )
+            assert len(follower_metrics) == args.filler_replicas
+        shared_setup_end = time.monotonic()
+        created = 0
+        for count in counts:
+            active = args.active_collections or count
+            setup_start = time.monotonic()
+            # Tables advance without DML. Constant indexes retain stable governed
+            # bounds, with or without replicas; views measure only catalog item size.
+            execute_each(
+                [
+                    statement
+                    for i in range(created, count)
+                    for statement in (
+                        (
+                            f"CREATE TABLE publication_{i} (a int) WITH (RETAIN HISTORY = FOR '1s')",
+                            f"INSERT INTO publication_{i} VALUES (0)",
+                        )
+                        if i < active
+                        else (
+                            (
+                                f"CREATE INDEX publication_filler_{i} IN CLUSTER publication_idle ON publication_constant (a)"
+                                if args.filler_kind == "indexes"
+                                else f"CREATE VIEW publication_filler_{i} AS SELECT {i} AS a"
+                            ),
+                        )
+                    )
+                ]
+            )
+            created = count
+            table_rows = query("""
+                SELECT t.name, t.id, g.global_id FROM mz_tables t
+                JOIN mz_internal.mz_object_global_ids g ON g.id = t.id
+                WHERE t.name LIKE 'publication_%'
+                ORDER BY substring(t.name, 13)::int
+            """)
+            assert len(table_rows) == active, (len(table_rows), active)
+            filler_rows = query("""
+                SELECT o.name, o.id, g.global_id FROM mz_objects o
+                LEFT JOIN mz_internal.mz_object_global_ids g ON g.id = o.id
+                WHERE o.name LIKE 'publication_filler_%' ORDER BY o.name
+            """)
+            assert len(filler_rows) == count - active, (
+                len(filler_rows),
+                count - active,
+            )
+            filler_gids = (
+                [row[2] for row in filler_rows] if args.filler_kind == "indexes" else []
+            )
+            object_counts = dict(query("""
+                SELECT type, count(*) FROM mz_objects
+                WHERE name LIKE 'publication_%' GROUP BY type ORDER BY type
+            """))
+            if args.active_collections is not None and args.filler_kind == "indexes":
+                assert query("""
+                    SELECT count(*) FROM mz_cluster_replicas r
+                    JOIN mz_clusters c ON c.id = r.cluster_id
+                    WHERE c.name = 'publication_idle'
+                """) == [(args.filler_replicas,)]
+            deadline = time.monotonic() + args.timeout_seconds
+            while True:
+                bounds = catalog_bounds()
+                [(storage_shard_count,)] = query("""
+                    SELECT count(*) FROM mz_internal.mz_storage_shards s
+                    JOIN mz_internal.mz_object_global_ids g ON g.global_id = s.object_id
+                    JOIN mz_objects o ON o.id = g.id WHERE o.name LIKE 'publication_%'
+                """)
+                assert storage_shard_count <= active, (storage_shard_count, active)
+                if storage_shard_count == active and all(
+                    gid in bounds and bounds[gid]["elements"]
+                    for gid in [*filler_gids, *(row[2] for row in table_rows)]
+                ):
+                    break
+                if time.monotonic() >= deadline:
+                    raise UIError(
+                        "generated collections did not acquire nonempty bounds or storage mappings, including zero-replica filler indexes"
+                    )
+                time.sleep(0.5)
+            filler = {gid: bounds[gid] for gid in filler_gids}
+            if args.filler_replicas:
+                deadline = time.monotonic() + args.timeout_seconds
+                expected_hydrated = len(filler_gids) * args.filler_replicas
+                while True:
+                    [(hydrated,)] = query("""
+                        SELECT count(*)
+                        FROM mz_internal.mz_compute_hydration_statuses h
+                        JOIN mz_objects o ON o.id = h.object_id
+                        WHERE o.name LIKE 'publication_filler_%' AND h.hydrated
+                    """)
+                    if hydrated == expected_hydrated:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise UIError(
+                            f"Replica filler hydration: {hydrated}, expected {expected_hydrated}"
+                        )
+                    time.sleep(0.5)
+                assert query("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM mz_internal.mz_catalog_raw
+                        WHERE data->>'kind' = 'ClientIncarnation'
+                          AND data->'value'->'realization'->>'Replica' IS NOT NULL
+                    )
+                """) == [(True,)], "measurement requires native replica execution"
+            bound_count_before = len(bounds)
+            [(catalog_id,)] = query(
+                "SELECT id FROM mz_objects WHERE name = 'mz_catalog_raw'"
+            )
+            sampled_ids = {
+                "catalog": catalog_id,
+                **{
+                    table_rows[i][0]: table_rows[i][1]
+                    for i in sorted({0, active // 2, active - 1})
+                },
+            }
+            history_before = {
+                name: inspect(item_id) for name, item_id in sampled_ids.items()
+            }
+            shards = {
+                name: sample["state"]["shard_id"]
+                for name, sample in history_before.items()
+            }
+            setup_end = time.monotonic()
+            rounds = []
+            for revision in range(1, args.publication_rounds + 1):
+                update_start = time.monotonic()
+                execute_each(
+                    [f"UPDATE publication_{i} SET a = a + 1" for i in range(active)]
+                )
+                [(timestamp,)] = query(
+                    "EXPLAIN TIMESTAMP AS JSON FOR SELECT * FROM publication_0"
+                )
+                target = int(json.loads(timestamp)["determination"]["oracle_read_ts"])
+                update_end = time.monotonic()
+                assert_filler(catalog_bounds(), filler)
+                # Open the DDL connection before sampling. Only metrics and the
+                # configured load/observer execute within the counter window.
+                with (
+                    c.sql_connection(
+                        port=6877,
+                        user="mz_system",
+                        startup_params={
+                            "statement_timeout": f"{args.timeout_seconds}s"
+                        },
+                    ) as conn,
+                    ThreadPoolExecutor(max_workers=2) as executor,
+                ):
+                    conn.autocommit = True
+                    before = metrics_snapshot(shards)
+                    start = time.monotonic()
+                    end = start + args.observation_seconds
+                    ddl = executor.submit(concurrent_ddl, conn, start, end)
+                    observer = executor.submit(
+                        observe,
+                        start,
+                        end,
+                        target,
+                        [row[2] for row in table_rows],
+                        filler,
+                    )
+                    time.sleep(max(0, end - time.monotonic()))
+                    # Sample before joining workers or inspecting shards. A slow
+                    # CREATE/DROP or observer may straddle this boundary.
+                    after = metrics_snapshot(shards)
+                    ddl_result = ddl.result()
+                    observer_result = observer.result()
+                tail_end = time.monotonic()
+                for sample in [*ddl_result["samples"], *observer_result["samples"]]:
+                    sample["overlaps_end_metrics_fetch"] = (
+                        sample["start"] < after["end"]
+                        and sample["end"] > after["start"]
+                    )
+                assert_filler(catalog_bounds(), filler)
+                before_metrics = before["shards"]["catalog"]
+                after_metrics = after["shards"]["catalog"]
+                assert before_metrics["series"].keys() == after_metrics["series"].keys()
+                deltas = {
+                    metric: after_metrics["totals"][metric]
+                    - before_metrics["totals"][metric]
+                    for metric in (
+                        "mz_persist_shard_diff_size_bytes",
+                        "mz_persist_shard_cmd_succeeded",
+                    )
+                }
+                assert all(delta >= 0 for delta in deltas.values()), deltas
+                outer = after["end"] - before["start"]
+                inner = after["start"] - before["end"]
+                committed_before = before["catalog_committed_updates"]["by_kind"]
+                committed_after = after["catalog_committed_updates"]["by_kind"]
+                committed_deltas = {
+                    kind: {
+                        metric: committed_after[kind][metric] - value
+                        for metric, value in values.items()
+                    }
+                    for kind, values in committed_before.items()
+                }
+                assert all(
+                    value >= 0
+                    for values in committed_deltas.values()
+                    for value in values.values()
+                ), committed_deltas
+                rounds.append(
+                    {
+                        "revision": revision,
+                        "target_timestamp": target,
+                        "update_start": update_start,
+                        "update_end": update_end,
+                        "observation_start": start,
+                        "observation_end": end,
+                        "start_sample_lead_seconds": start - before["end"],
+                        "end_sample_lateness_seconds": after["start"] - end,
+                        "tail_end": tail_end,
+                        "ddl": ddl_result,
+                        "observer": observer_result,
+                        "before": before,
+                        "after": after,
+                        "combined_catalog_counter_deltas": deltas,
+                        "committed_catalog_update_deltas": committed_deltas,
+                        "committed_catalog_updates_per_second_bounds": {
+                            kind: {
+                                metric: [value / outer, value / inner]
+                                for metric, value in values.items()
+                            }
+                            for kind, values in committed_deltas.items()
+                        },
+                        "counter_sample_outer_seconds": outer,
+                        "counter_sample_inner_seconds": inner,
+                        "combined_catalog_diff_bytes_per_second_lower_bound": deltas[
+                            "mz_persist_shard_diff_size_bytes"
+                        ]
+                        / outer,
+                        "combined_catalog_diff_bytes_per_second_upper_bound": deltas[
+                            "mz_persist_shard_diff_size_bytes"
+                        ]
+                        / inner,
+                    }
+                )
+                if any("error" in sample for sample in ddl_result["samples"]) or any(
+                    "error" in sample and not sample["timeout"]
+                    for sample in observer_result["samples"]
+                ):
+                    print(
+                        json.dumps({"failed_round": rounds[-1]}, sort_keys=True),
+                        flush=True,
+                    )
+                    raise UIError(
+                        "measurement request failed, see failed_round evidence"
+                    )
+            verification_start = time.monotonic()
+            target = max(round_["target_timestamp"] for round_ in rounds)
+            while True:
+                bounds = catalog_bounds()
+                assert_filler(bounds, filler)
+                if all(
+                    bounds.get(row[2], {}).get("elements")
+                    and bounds[row[2]]["elements"][0] > target
+                    for row in table_rows
+                ):
+                    break
+                if time.monotonic() - verification_start > args.timeout_seconds:
+                    raise UIError(
+                        f"publication for {active} collections did not pass {target}"
+                    )
+                time.sleep(0.5)
+            verification_end = time.monotonic()
+            history_after = {
+                name: inspect(item_id) for name, item_id in sampled_ids.items()
+            }
+            print(
+                json.dumps(
+                    {
+                        "workflow": "catalog-publication-measurement",
+                        "schema_version": 4,
+                        "clock": "time.monotonic seconds",
+                        "cost_scope": "committed catalog row payload by kind and combined Persist consensus state-metadata traffic",
+                        "metric_units": {
+                            "mz_catalog_committed_updates": "row updates including retractions",
+                            "mz_catalog_committed_update_bytes": "packed catalog rows, excluding timestamps, diffs, compression, and network framing",
+                            "mz_persist_shard_diff_size_bytes": "encoded Persist consensus state diffs, not catalog row payload",
+                            "follower_samples": "per-process counters and sampling intervals; shared current-state bytes are not additive disk usage",
+                        },
+                        "common_observers": "boundary metrics, out-of-window SQL/INSPECT/catalog dump, EXPLAIN TIMESTAMP per update",
+                        "generated_object_count": len(table_rows) + len(filler_rows),
+                        "advancing_table_count": len(table_rows),
+                        "filler_kind": args.filler_kind if filler_rows else None,
+                        "filler_count": len(filler_rows),
+                        "filler_replicas": args.filler_replicas,
+                        "follower_metrics_endpoints": follower_metrics,
+                        "governed_filler_count": len(filler),
+                        "collection_count": len(table_rows) + len(filler),
+                        "object_counts_by_type": object_counts,
+                        "storage_shard_count": storage_shard_count,
+                        "catalog_bound_count_before": bound_count_before,
+                        "catalog_bound_count_after": len(bounds),
+                        "generated_tables": table_rows,
+                        "generated_filler": filler_rows,
+                        "filler_bounds": filler,
+                        "filler_bounds_after": {
+                            gid: bounds[gid] for gid in filler_gids
+                        },
+                        "observer": args.observer,
+                        "ddl_rate_hz": args.ddl_rate_hz,
+                        "publication_interval_ms": args.publication_interval_ms,
+                        "observation_seconds": args.observation_seconds,
+                        "retention_ms": 1000,
+                        "setup_start": setup_start,
+                        "setup_end": setup_end,
+                        "shared_setup_start": shared_setup_start,
+                        "shared_setup_end": shared_setup_end,
+                        "verification_start": verification_start,
+                        "verification_end": verification_end,
+                        "history_before": history_before,
+                        "history_after": history_after,
+                        "rounds": rounds,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+        c.down(destroy_volumes=True)
+
+
 def workflow_index_compute_dependencies(c: Composition) -> None:
     """
     Assert that materialized views and index catalog items see and use only
@@ -3511,6 +4255,7 @@ def workflow_default(c: Composition) -> None:
         if name in (
             "default",
             "catalog-read-protection",
+            "catalog-publication-measurement",
         ):
             return
 
