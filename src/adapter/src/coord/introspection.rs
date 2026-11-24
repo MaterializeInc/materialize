@@ -29,6 +29,7 @@
 //!   by reinstalling the failed introspection subscribes.
 
 use std::collections::BTreeSet;
+
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -40,6 +41,7 @@ use mz_compute_client::protocol::response::SubscribeBatch;
 use mz_controller_types::ClusterId;
 use mz_ore::collections::CollectionExt;
 use mz_ore::soft_panic_or_log;
+use mz_ore::task::AbortOnDropHandle;
 use mz_repr::optimize::OverrideFrom;
 use mz_repr::{Datum, GlobalId, Row};
 use mz_sql::catalog::SessionCatalog;
@@ -55,6 +57,8 @@ use crate::coord::{
 };
 use crate::optimize::Optimize;
 use crate::{AdapterError, ExecuteResponse, optimize};
+
+pub(super) mod frontiers;
 
 // State tracked about an active introspection subscribe.
 #[derive(Derivative)]
@@ -82,6 +86,10 @@ pub(super) struct IntrospectionSubscribe {
     /// reconnected). Consumers that must not observe such stale rows, like the
     /// `mz_object_arrangement_size_history` snapshots, use this to judge per-replica freshness.
     first_data_at: Option<Instant>,
+    /// Owns pending admission and installed query exports. Dropping this handle
+    /// cancels creation or releases the exports without controller involvement.
+    #[derivative(Debug = "ignore")]
+    query_execution: Option<AbortOnDropHandle<()>>,
 }
 
 impl IntrospectionSubscribe {
@@ -164,6 +172,7 @@ impl Coordinator {
             spec,
             deferred_write: None,
             first_data_at: None,
+            query_execution: None,
         };
         self.introspection_subscribes.insert(id, subscribe);
 
@@ -178,8 +187,10 @@ impl Coordinator {
         cluster_id: ClusterId,
         replica_id: ReplicaId,
     ) {
-        let catalog = self.catalog().for_system_session();
-        let plan = spec.to_plan(&catalog).expect("valid spec");
+        let catalog = self.owned_catalog();
+        let plan = spec
+            .to_plan(&catalog.for_system_session())
+            .expect("valid spec");
 
         let role_metadata = RoleMetadata::new(MZ_SYSTEM_ROLE_ID);
         let dependencies = plan
@@ -197,6 +208,7 @@ impl Coordinator {
         );
 
         let stage = IntrospectionSubscribeStage::OptimizeMir(IntrospectionSubscribeOptimizeMir {
+            catalog,
             validity,
             plan,
             subscribe_id,
@@ -211,6 +223,7 @@ impl Coordinator {
         stage: IntrospectionSubscribeOptimizeMir,
     ) -> Result<StageResult<Box<IntrospectionSubscribeStage>>, AdapterError> {
         let IntrospectionSubscribeOptimizeMir {
+            catalog,
             mut validity,
             plan,
             subscribe_id,
@@ -218,17 +231,23 @@ impl Coordinator {
             replica_id,
         } = stage;
 
-        let compute_instance = self.instance_snapshot(cluster_id).expect("must exist");
+        let compute_instance = self
+            .query_instance_snapshot(cluster_id)
+            .expect("must exist");
         let (_, view_id) = self.allocate_transient_id();
 
-        let vars = self.catalog().system_config();
-        let overrides = self.catalog.get_cluster(cluster_id).config.features();
+        let vars = catalog.system_config();
+        let overrides = catalog.get_cluster(cluster_id).config.features();
         let optimizer_config = optimize::OptimizerConfig::from(vars)
             .override_from(&overrides)
-            .override_from(&self.cluster_scoped_optimizer_overrides(cluster_id));
+            .override_from(
+                &catalog
+                    .state()
+                    .cluster_scoped_optimizer_overrides(cluster_id),
+            );
 
         let mut optimizer = optimize::subscribe::Optimizer::new(
-            self.owned_catalog(),
+            std::sync::Arc::<crate::catalog::Catalog>::clone(&catalog),
             compute_instance,
             view_id,
             subscribe_id,
@@ -238,7 +257,6 @@ impl Coordinator {
             optimizer_config,
             self.optimizer_metrics(),
         );
-        let catalog = self.owned_catalog();
 
         let span = Span::current();
         Ok(StageResult::Handle(mz_ore::task::spawn_blocking(
@@ -254,9 +272,11 @@ impl Coordinator {
 
                     let stage = IntrospectionSubscribeStage::TimestampOptimizeLir(
                         IntrospectionSubscribeTimestampOptimizeLir {
+                            catalog,
                             validity,
                             optimizer,
                             global_mir_plan,
+                            read_protection: None,
                             cluster_id,
                             replica_id,
                         },
@@ -267,21 +287,55 @@ impl Coordinator {
         )))
     }
 
-    fn sequence_introspection_subscribe_timestamp_optimize_lir(
-        &self,
-        stage: IntrospectionSubscribeTimestampOptimizeLir,
+    async fn sequence_introspection_subscribe_timestamp_optimize_lir(
+        &mut self,
+        mut stage: IntrospectionSubscribeTimestampOptimizeLir,
     ) -> Result<StageResult<Box<IntrospectionSubscribeStage>>, AdapterError> {
+        // A reconnect can replace the subscription without changing replica identity.
+        if !self
+            .introspection_subscribes
+            .contains_key(&stage.optimizer.sink_id())
+        {
+            return Err(AdapterError::internal(
+                "introspection",
+                "introspection subscribe has already been dropped",
+            ));
+        }
+        let id_bundle = stage.global_mir_plan.id_bundle(stage.cluster_id);
+        let client = self
+            .query_client
+            .as_ref()
+            .ok_or_else(|| AdapterError::Internal("query client is not initialized".into()))?;
+        let read_holds = {
+            let request = stage.read_protection.get_or_insert_with(|| {
+                super::read_protection::ReadProtectionRequest::new(
+                    client.protection.incarnation(),
+                    id_bundle,
+                    None,
+                )
+            });
+            let Some((holds, _)) = self.try_client_read_protection(request, || false).await? else {
+                let delay = self.read_protection_conflict_delay();
+                return Ok(StageResult::Await(Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(Box::new(IntrospectionSubscribeStage::TimestampOptimizeLir(
+                        stage,
+                    )))
+                })));
+            };
+            holds
+        };
         let IntrospectionSubscribeTimestampOptimizeLir {
+            catalog,
             validity,
             mut optimizer,
             global_mir_plan,
+            read_protection: _,
             cluster_id,
             replica_id,
         } = stage;
 
         // Timestamp selection.
-        let id_bundle = global_mir_plan.id_bundle(cluster_id);
-        let read_holds = self.acquire_read_holds(&id_bundle);
         let as_of = read_holds.least_valid_read();
 
         let global_mir_plan = global_mir_plan.resolve(as_of);
@@ -296,6 +350,7 @@ impl Coordinator {
                         optimizer.catch_unwind_optimize(global_mir_plan.clone())?;
 
                     let stage = IntrospectionSubscribeStage::Finish(IntrospectionSubscribeFinish {
+                        catalog,
                         validity,
                         global_lir_plan,
                         read_holds,
@@ -308,11 +363,12 @@ impl Coordinator {
         )))
     }
 
-    async fn sequence_introspection_subscribe_finish(
+    fn sequence_introspection_subscribe_finish(
         &mut self,
         stage: IntrospectionSubscribeFinish,
     ) -> Result<StageResult<Box<IntrospectionSubscribeStage>>, AdapterError> {
         let IntrospectionSubscribeFinish {
+            catalog,
             validity: _,
             global_lir_plan,
             read_holds,
@@ -324,10 +380,14 @@ impl Coordinator {
 
         // The subscribe may already have been dropped, in which case we must not install a
         // dataflow for it.
-        let response = if self.introspection_subscribes.contains_key(&subscribe_id) {
+        if self.introspection_subscribes.contains_key(&subscribe_id) {
             let (df_desc, _df_meta) = global_lir_plan.unapply();
-            self.ship_dataflow(df_desc, cluster_id, Some(replica_id))
-                .await;
+            let execution =
+                self.spawn_query_sink(catalog, df_desc, cluster_id, Some(replica_id), read_holds)?;
+            self.introspection_subscribes
+                .get_mut(&subscribe_id)
+                .expect("registered subscribe")
+                .query_execution = Some(execution);
 
             Ok(StageResult::Response(
                 ExecuteResponse::CreatedIntrospectionSubscribe,
@@ -337,10 +397,7 @@ impl Coordinator {
                 "introspection",
                 "introspection subscribe has already been dropped",
             ))
-        };
-
-        drop(read_holds);
-        response
+        }
     }
 
     /// Drops the introspection subscribes installed on the given replica.
@@ -376,14 +433,6 @@ impl Coordinator {
             "dropping introspection subscribe",
         );
 
-        // This can fail if the sequencing hasn't finished yet for the subscribe. In this case,
-        // `sequence_introspection_subscribe_finish` will skip installing the compute collection in
-        // the first place.
-        let _ = self
-            .controller
-            .compute
-            .drop_collections(subscribe.cluster_id, vec![id]);
-
         self.controller.storage.update_introspection_collection(
             subscribe.spec.introspection_type,
             subscribe.delete_write_op(),
@@ -416,17 +465,9 @@ impl Coordinator {
             "reinstalling introspection subscribe",
         );
 
-        if let Err(error) = self
-            .controller
-            .compute
-            .drop_collections(cluster_id, vec![old_id])
-        {
-            soft_panic_or_log!(
-                "error dropping compute collection for introspection subscribe: {error} \
-                 (id={old_id}, cluster_id={cluster_id})"
-            );
-        }
-
+        // Abort pending admission as well as installed exports before assigning
+        // the replacement a new ID. Queued responses retain the old ID.
+        drop(subscribe.query_execution.take());
         // Ensure that the contents of the target storage collection are cleaned when the new
         // subscribe starts reporting data.
         subscribe.deferred_write = Some(subscribe.delete_write_op());
@@ -501,21 +542,6 @@ impl Coordinator {
         );
     }
 
-    /// Invalidates introspection-subscribe freshness for the given replica.
-    ///
-    /// Called when a cluster event reports one of the replica's processes offline or restarted.
-    /// The target collections may keep serving data written for the previous incarnation of the
-    /// replica, and the subscribe failures that will reinstall them can arrive after further
-    /// consumers of `fresh_introspection_replicas` have run. Freshness returns once a subscribe
-    /// delivers data again.
-    pub(super) fn invalidate_introspection_freshness(&mut self, replica_id: ReplicaId) {
-        for subscribe in self.introspection_subscribes.values_mut() {
-            if subscribe.replica_id == replica_id {
-                subscribe.first_data_at = None;
-            }
-        }
-    }
-
     /// Returns the IDs of replicas whose introspection subscribe of the given type first
     /// delivered data at least `margin` ago.
     ///
@@ -558,9 +584,11 @@ impl Staged for IntrospectionSubscribeStage {
         match self {
             Self::OptimizeMir(stage) => coord.sequence_introspection_subscribe_optimize_mir(stage),
             Self::TimestampOptimizeLir(stage) => {
-                coord.sequence_introspection_subscribe_timestamp_optimize_lir(stage)
+                // Protection publication applies catalog implications, which can schedule
+                // introspection stages. Box this edge to keep the future's size finite.
+                Box::pin(coord.sequence_introspection_subscribe_timestamp_optimize_lir(stage)).await
             }
-            Self::Finish(stage) => coord.sequence_introspection_subscribe_finish(stage).await,
+            Self::Finish(stage) => coord.sequence_introspection_subscribe_finish(stage),
         }
     }
 

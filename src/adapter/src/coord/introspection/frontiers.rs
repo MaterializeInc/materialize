@@ -1,0 +1,315 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! Passive SQL introspection for replica-owned compute exports.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use differential_dataflow::lattice::Lattice;
+use mz_catalog::memory::objects::CatalogItem;
+use mz_cluster_client::WallclockLagFn;
+use mz_compute_client::protocol::response::FrontiersResponse;
+use mz_controller_types::ReplicaId;
+use mz_repr::{Datum, Diff, GlobalId, Row, Timestamp};
+use mz_storage_client::controller::{IntrospectionType, WallclockLag};
+use timely::PartialOrder;
+use timely::progress::Antichain;
+
+use crate::coord::Coordinator;
+
+mod lag;
+
+type Observation = (GlobalId, ReplicaId, bool, FrontiersResponse);
+
+#[derive(Debug, Default)]
+pub(crate) struct NativeFrontiers {
+    wallclock_lag: lag::NativeWallclockLag,
+}
+
+impl Coordinator {
+    pub(crate) fn update_subscription_frontiers(&mut self) {
+        use crate::active_compute_sink::ActiveComputeSink;
+        use mz_catalog::builtin::MZ_SUBSCRIPTION_FRONTIERS_RAW;
+        use mz_catalog::catalog::BuiltinTableUpdate;
+
+        let Some(client) = &self.query_client else {
+            return;
+        };
+        let incarnation = client.protection.incarnation();
+        let mut updates = Vec::new();
+        for (id, sink) in &mut self.active_compute_sinks {
+            let ActiveComputeSink::Subscribe(subscribe) = sink else {
+                continue;
+            };
+            if subscribe.introspection_session_uuid().is_none() {
+                continue;
+            }
+            let GlobalId::Transient(local_id) = *id else {
+                unreachable!("subscription export must be transient");
+            };
+            let public_id = mz_repr::SubscriptionId {
+                client_incarnation: incarnation,
+                local_id,
+            }
+            .to_string();
+            let rows = subscribe
+                .replica_frontiers
+                .iter()
+                .map(|(replica, upper)| (Some(*replica), upper))
+                .chain(subscribe.merged_frontier.iter().map(|upper| (None, upper)))
+                .map(|(replica, upper)| {
+                    Row::pack_slice(&[
+                        Datum::String(&public_id),
+                        Datum::from(replica.map(|id| id.to_string()).as_deref()),
+                        Datum::from(upper.as_option().copied()),
+                        Datum::UInt64(incarnation),
+                    ])
+                })
+                .collect();
+            updates.extend(
+                replace_rows(&mut subscribe.published_frontiers, rows)
+                    .into_iter()
+                    .map(|(row, diff)| {
+                        BuiltinTableUpdate::row(&*MZ_SUBSCRIPTION_FRONTIERS_RAW, row, diff)
+                    }),
+            );
+        }
+        if !updates.is_empty() {
+            let updates = self
+                .catalog()
+                .state()
+                .resolve_builtin_table_updates(updates);
+            // Progress piggybacks on the existing group commit. It does not
+            // advance the write cadence or grant any execution authority.
+            drop(self.builtin_table_update().background(updates));
+        }
+    }
+
+    pub(crate) fn update_native_frontier_introspection(&mut self) {
+        let Some(client) = &self.query_client else {
+            return;
+        };
+        let observations = client
+            .connections
+            .ready_replicas()
+            .into_iter()
+            .flat_map(|((cluster, replica), client)| {
+                client
+                    .frontiers()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |(id, frontiers)| (cluster, replica, id, frontiers))
+            })
+            .filter_map(|(cluster, replica, id, frontiers)| {
+                // Query-local and dropped exports must not survive in these
+                // catalog relations.
+                let entry = self.catalog().try_get_entry_by_global_id(&id)?;
+                // Retained MV versions are storage aliases, not live compute
+                // writers. Their cached observations must retire on replacement.
+                let (owner, storage_sink) = match entry.item() {
+                    CatalogItem::Index(index) => (index.cluster_id, false),
+                    CatalogItem::MaterializedView(mv)
+                        if mv.global_id_writes() == id
+                            && self.catalog().state().replica_matches_target(
+                                mv.cluster_id,
+                                replica,
+                                mv.target_replica,
+                            ) =>
+                    {
+                        (mv.cluster_id, true)
+                    }
+                    // Metric sinks do not sink into a Persist collection.
+                    CatalogItem::MetricSink(sink) => (sink.cluster_id, false),
+                    _ => return None,
+                };
+                (owner == cluster).then_some((id, replica, storage_sink, frontiers))
+            })
+            .collect::<Vec<_>>();
+
+        for (kind, updates) in self.native_lag_updates(&observations) {
+            if !updates.is_empty() {
+                self.controller
+                    .storage
+                    .append_introspection_updates(kind, updates);
+            }
+        }
+    }
+
+    fn native_lag_updates(
+        &mut self,
+        observations: &[Observation],
+    ) -> Vec<(IntrospectionType, Vec<(Row, Diff)>)> {
+        let lag = WallclockLagFn::<Timestamp>::new(self.catalog().config().now.clone());
+        let frontier_lag = |frontier: &Antichain<Timestamp>| {
+            WallclockLag::Seconds(frontier.as_option().map_or(0, |ts| lag(*ts).as_secs()))
+        };
+        let storage_frontiers: BTreeMap<_, _> = observations
+            .iter()
+            .filter_map(|(id, _, storage_sink, _)| storage_sink.then_some(*id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|id| {
+                self.controller
+                    .storage_collections
+                    .collection_frontiers(id)
+                    .ok()
+                    .map(|f| (id, f))
+            })
+            .collect();
+        let storage_readable = |id| {
+            storage_frontiers.get(&id).is_some_and(|frontiers| {
+                PartialOrder::less_than(&frontiers.read_capabilities, &frontiers.write_frontier)
+            })
+        };
+        let mut replicas = Vec::new();
+        let mut hydrated = BTreeSet::new();
+        let mut global = BTreeMap::<
+            GlobalId,
+            (
+                bool,
+                Option<Antichain<Timestamp>>,
+                Option<Antichain<Timestamp>>,
+            ),
+        >::new();
+        for (id, replica, storage_sink, observation) in observations {
+            if observation.hydrated == Some(true) {
+                hydrated.insert(*id);
+            }
+            let readable =
+                (*storage_sink && storage_readable(*id)) || observation.hydrated == Some(true);
+            if let Some(write) = &observation.write_frontier {
+                let value = if readable {
+                    frontier_lag(write)
+                } else {
+                    WallclockLag::Undefined
+                };
+                replicas.push(((*id, *replica), value));
+            }
+            let (_, since, upper) = global.entry(*id).or_insert((*storage_sink, None, None));
+            if let Some(read) = &observation.read_frontier {
+                since
+                    .get_or_insert_with(Antichain::new)
+                    .extend(read.iter().copied());
+            }
+            if let Some(write) = &observation.write_frontier {
+                upper
+                    .get_or_insert_with(|| write.clone())
+                    .join_assign(write);
+            }
+        }
+        let mut collections = global
+            .into_iter()
+            .filter_map(|(id, (storage_sink, since, upper))| {
+                let mut upper = upper?;
+                if let Some(storage) = storage_frontiers.get(&id) {
+                    upper.join_assign(&storage.write_frontier);
+                }
+                let entry = self.catalog().get_entry_by_global_id(&id);
+                let readable = if storage_sink {
+                    storage_readable(id)
+                } else if matches!(entry.item(), CatalogItem::MetricSink(_)) {
+                    // Metric sinks have no readable arrangement. Actual output
+                    // hydration establishes progress beyond their installation
+                    // as_of, while a completed output has no readable times.
+                    hydrated.contains(&id) && !upper.is_empty()
+                } else {
+                    since.is_some_and(|since| PartialOrder::less_than(&since, &upper))
+                };
+                let value = if readable {
+                    frontier_lag(&upper)
+                } else {
+                    WallclockLag::Undefined
+                };
+                let cluster = self.catalog().get_cluster(entry.item().cluster_id()?);
+                let labels = cluster
+                    .config
+                    .workload_class
+                    .as_ref()
+                    .map(|value| ("workload_class", value.clone()))
+                    .into_iter()
+                    .collect();
+                Some((id, value, labels))
+            })
+            .collect::<Vec<_>>();
+        let now = (self.catalog().config().now)();
+        let dyncfg = self.catalog().system_config().dyncfgs().clone();
+        let observed_replicas: BTreeSet<_> = replicas.iter().map(|(key, _)| *key).collect();
+        let observed_collections: BTreeSet<_> = collections.iter().map(|(id, _, _)| *id).collect();
+        let mut retained_collections = BTreeSet::new();
+        for entry in self.catalog().entries() {
+            let (cluster_id, target) = match entry.item() {
+                CatalogItem::Index(index) => (index.cluster_id, None),
+                CatalogItem::MaterializedView(mv) => (mv.cluster_id, mv.target_replica),
+                CatalogItem::MetricSink(sink) => (sink.cluster_id, None),
+                _ => continue,
+            };
+            let id = entry.latest_global_id();
+            retained_collections.insert(id);
+            let cluster = self.catalog().get_cluster(cluster_id);
+            // A pending export has undefined lag, not an absent lag row. This
+            // does not synthesize frontiers, hydration, or execution readiness.
+            for replica in cluster.replicas() {
+                if self.catalog().state().replica_matches_target(
+                    cluster_id,
+                    replica.replica_id,
+                    target,
+                ) && !observed_replicas.contains(&(id, replica.replica_id))
+                {
+                    replicas.push(((id, replica.replica_id), WallclockLag::Undefined));
+                }
+            }
+            if !observed_collections.contains(&id) {
+                let labels = cluster
+                    .config
+                    .workload_class
+                    .as_ref()
+                    .map(|value| ("workload_class", value.clone()))
+                    .into_iter()
+                    .collect();
+                collections.push((id, WallclockLag::Undefined, labels));
+            }
+        }
+        let metric_samples = replicas
+            .iter()
+            .map(|((id, replica), lag)| {
+                let cluster = self
+                    .catalog()
+                    .get_entry_by_global_id(id)
+                    .item()
+                    .cluster_id()
+                    .expect("maintained compute export has a cluster");
+                (cluster, *id, *replica, *lag)
+            })
+            .collect::<Vec<_>>();
+        self.native_frontiers
+            .wallclock_lag
+            .update_metrics(&self.controller.metrics, metric_samples);
+        self.native_frontiers.wallclock_lag.update(
+            now,
+            &dyncfg,
+            replicas,
+            collections,
+            &retained_collections,
+        )
+    }
+}
+
+fn replace_rows(old: &mut BTreeSet<Row>, new: BTreeSet<Row>) -> Vec<(Row, Diff)> {
+    let updates = old
+        .difference(&new)
+        .cloned()
+        .map(|row| (row, Diff::MINUS_ONE))
+        .chain(new.difference(old).cloned().map(|row| (row, Diff::ONE)))
+        .collect();
+    *old = new;
+    updates
+}
+
+#[cfg(test)]
+mod tests;

@@ -294,6 +294,31 @@ transaction enforces resource limits against concrete creates. If a reconciler
 cannot apply those creates, it owns the response and the durable or logged
 observability for that outcome.
 
+Managed-cluster policy applies retain guarded operations, allocated replica IDs
+and transaction preparation in the existing policy task between coordinator turns.
+Metadata contention backs off there, while structural changes return to the kernel
+for fresh decisions. Input holds survive transfer and committed completion. Shutdown
+can interrupt backoff, not a submitted write or its completion. A lost reply does
+not prove that no write committed, so the kernel must reobserve state before acting.
+These sessionless writes retain catalog admission and execution fencing. SQL retries
+still check their connection's liveness.
+
+Explicit replica declarations converge through the catalog subscription owner.
+Retain guarded operations across metadata contention, but discard them on structural
+invalidation. Each turn handles one candidate. Successful work continues in a new
+turn without waiting a full subscription interval. Contention uses the existing
+timer, not an inline retry loop.
+
+Retained replica metric preparation owns its allocated IDs, blocking planner and
+unselected immutable-plan publication. Planning tasks own catalog state, not durable
+catalog or oracle handles. Publication captures revisions and predecessors once.
+Only durable completion permits selection in the final validated catalog transaction.
+Dropping an invalidated preparation abandons unselected plans. The expression worker
+finishes any submitted CAS before observing receiver closure or backing off. This
+does not permit canceling admitted catalog or WAL writes. Background final commit
+allocates its timestamp after preparation, and the catalog's bounded retry budget
+includes empty-upper conflicts as well as content conflicts.
+
 Catalog accounting and downstream side-effect ordering must agree. If one
 transaction nets replacement drops against creates, its implications must queue
 those drops before the creates. An orchestrator can retry a failed create
@@ -573,6 +598,25 @@ overtake the pending write. Only a definitive rejection permits shutdown or
 backoff between attempts. Do not cancel a submitted write or its completion.
 Fixed-timestamp OCC retains its single-attempt path and returns conflicts to the
 session owner rather than reusing its diffs at a new timestamp.
+
+Startup history pruning also uses fixed-timestamp writes. A completed snapshot
+at B authorizes its retractions only at B+1. Any intervening WAL write rejects
+that candidate, including another adapter pruning the same rows. Discard the
+candidate on conflict or lost acknowledgement. Never put snapshot-derived
+retractions into blind group commit, even before the local adapter starts serving.
+The oracle cut is not protection. If compaction has passed it before the reader
+opens, discard the pruning attempt without terminating the adapter. Never
+substitute a newer snapshot while retaining the original conditional-write cut.
+
+Storage-usage collection claims its finish-time interval and allocates its batch ID
+in one catalog transaction. Only the successful claimant publishes the measured
+rows. Cached catalog claims can suppress scans, but a stale cache miss never
+authorizes publication. Claim retries retain the measurement and finish timestamp,
+not a failed transaction. Both content and empty-upper contention return to the
+background owner, which releases the catalog lock before bounded backoff. Exhaustion
+reschedules collection rather than terminating the adapter. This path does not
+depend on catalog-server compute. A crash after claiming can leave an interval
+without rows. The claim grants publication permission, not a delivery guarantee.
 
 Runtime registration adopts schemas before allocating its timestamp, but installs
 local routes only after the WAL write completes. Retain preparation across

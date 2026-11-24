@@ -68,22 +68,19 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::net::IpAddr;
-use std::num::NonZeroI64;
-use std::ops::Neg;
 use std::str::FromStr;
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::{fmt, mem};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use derivative::Derivative;
 use differential_dataflow::lattice::Lattice;
 use fail::fail_point;
-use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt, LocalBoxFuture};
 use http::Uri;
 use ipnet::IpNet;
@@ -91,35 +88,25 @@ use itertools::Itertools;
 use mz_adapter_types::bootstrap_builtin_cluster_config::BootstrapBuiltinClusterConfig;
 use mz_adapter_types::compaction::CompactionWindow;
 use mz_adapter_types::connection::ConnectionId;
-use mz_adapter_types::dyncfgs::{ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS, USER_ID_POOL_BATCH_SIZE};
+use mz_adapter_types::dyncfgs::USER_ID_POOL_BATCH_SIZE;
 use mz_auth::password::Password;
 use mz_build_info::BuildInfo;
-use mz_catalog::builtin::{
-    BUILTINS, BUILTINS_STATIC, MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY, MZ_OBJECT_HYDRATION_HISTORY,
-    MZ_REPLICA_HYDRATION_HISTORY, MZ_STORAGE_USAGE_BY_SHARD,
-};
+use mz_catalog::builtin::{BUILTINS, BUILTINS_STATIC, MZ_STORAGE_USAGE_BY_SHARD};
 use mz_catalog::config::{AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap};
 use mz_catalog::durable::OpenableDurableCatalogState;
 use mz_catalog::expr_cache::{GlobalExpressions, LocalExpressions, latest_item_version};
 use mz_catalog::memory::objects::{
-    CatalogEntry, CatalogItem, ClusterReplicaProcessStatus, Connection, DataSourceDesc,
-    ReconfigurationTarget, Table, TableDataSource,
+    CatalogEntry, CatalogItem, ClusterReplicaProcessStatus, Connection, DataSourceDesc, Index,
+    MaterializedView, MetricSink, ReconfigurationTarget, TableDataSource,
 };
 use mz_cloud_resources::{CloudResourceController, VpcEndpointConfig, VpcEndpointEvent};
-use mz_compute_client::as_of_selection;
-use mz_compute_client::controller::error::{
-    CollectionLookupError, CollectionMissing, DataflowCreationError, InstanceMissing,
-};
+use mz_compute_client::controller::error::{CollectionMissing, InstanceMissing};
 use mz_compute_types::ComputeInstanceId;
-use mz_compute_types::dataflows::DataflowDescription;
-use mz_compute_types::plan::LirRelationExpr;
-use mz_controller::clusters::{
-    ClusterConfig, ClusterEvent, ClusterStatus, ManagedReplicaLocation, ProcessId, ReplicaLocation,
-};
-use mz_controller::{ControllerConfig, Readiness};
+use mz_controller::ControllerConfig;
+use mz_controller::clusters::{ClusterStatus, ManagedReplicaLocation, ProcessId, ReplicaLocation};
 use mz_controller_types::{ClusterId, ReplicaId, WatchSetId};
-use mz_dyncfg::{ConfigUpdates, ParameterScope};
-use mz_expr::{MapFilterProject, MirRelationExpr, OptimizedMirRelationExpr, RowSetFinishing};
+use mz_dyncfg::ParameterScope;
+use mz_expr::{MapFilterProject, OptimizedMirRelationExpr, RowSetFinishing};
 use mz_license_keys::{ExpirationBehavior, ValidatedLicenseKey};
 use mz_orchestrator::OfflineReason;
 use mz_ore::cast::{CastFrom, CastInto, CastLossy};
@@ -130,7 +117,6 @@ use mz_ore::now::{EpochMillis, NowFn};
 use mz_ore::task::{AbortOnDropHandle, JoinHandle, spawn};
 use mz_ore::thread::JoinHandleExt;
 use mz_ore::tracing::{OpenTelemetryContext, TracingHandle};
-use mz_ore::url::SensitiveUrl;
 use mz_ore::{
     assert_none, instrument, soft_assert_eq_or_log, soft_assert_or_log, soft_panic_or_log, stack,
 };
@@ -142,9 +128,7 @@ use mz_repr::explain::{ExplainConfig, ExplainFormat};
 use mz_repr::global_id::TransientIdGen;
 use mz_repr::optimize::{OptimizerFeatureOverrides, OptimizerFeatures, OverrideFrom};
 use mz_repr::role_id::RoleId;
-use mz_repr::{
-    CatalogItemId, Diff, GlobalId, RelationDesc, RelationVersion, SqlRelationType, Timestamp,
-};
+use mz_repr::{CatalogItemId, Diff, GlobalId, RelationDesc, RelationVersion, Timestamp};
 use mz_secrets::cache::CachingSecretsReader;
 use mz_secrets::{SecretsController, SecretsReader};
 use mz_sql::ast::{Raw, Statement};
@@ -152,26 +136,23 @@ use mz_sql::catalog::{CatalogCluster, EnvironmentId};
 use mz_sql::names::{QualifiedItemName, ResolvedIds};
 use mz_sql::optimizer_metrics::OptimizerMetrics;
 use mz_sql::plan::{
-    self, AlterSinkPlan, ConnectionDetails, CreateConnectionPlan, HirRelationExpr,
-    NetworkPolicyRule, Params, QueryWhen,
+    self, AlterSinkPlan, ConnectionDetails, CreateConnectionPlan, NetworkPolicyRule, Params,
+    QueryWhen,
 };
 use mz_sql::session::user::User;
 use mz_sql::session::vars::{MAX_CREDIT_CONSUMPTION_RATE, SystemVars, Var};
 use mz_sql_parser::ast::ExplainStage;
 use mz_sql_parser::ast::display::AstDisplay;
-use mz_storage_client::client::TableData;
 use mz_storage_client::controller::{CollectionDescription, DataSource, ExportDescription};
 use mz_storage_types::connections::Connection as StorageConnection;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::connections::inline::{IntoInlineConnection, ReferencedConnection};
-use mz_storage_types::read_holds::ReadHold;
 use mz_storage_types::sinks::{S3SinkFormat, StorageSinkDesc};
 use mz_storage_types::sources::kafka::KAFKA_PROGRESS_DESC;
 use mz_storage_types::sources::{IngestionDescription, SourceExport, Timeline};
-use mz_timestamp_oracle::{TimestampOracleConfig, WriteTimestamp};
+use mz_timestamp_oracle::TimestampOracleConfig;
 use mz_transform::dataflow::DataflowMetainfo;
 use opentelemetry::trace::TraceContextExt;
-use semver::Version;
 use serde::Serialize;
 use thiserror::Error;
 use timely::progress::{Antichain, Timestamp as _};
@@ -184,7 +165,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 use crate::active_compute_sink::{ActiveComputeSink, ActiveCopyFrom};
-use crate::catalog::{BuiltinTableUpdate, Catalog, OpenCatalogResult};
+use crate::catalog::{BuiltinTableUpdate, Catalog, CatalogState, OpenCatalogResult};
 use crate::client::{Client, Handle, truncate_sql_for_logging};
 use crate::command::{Command, ExecuteResponse};
 use crate::config::{
@@ -196,11 +177,10 @@ use crate::coord::appends::{
     BuiltinTableAppendCompletion, BuiltinTableAppendNotify, DeferredPlan, GroupCommitPermit,
     PendingWriteTxn,
 };
-use crate::coord::caught_up::CaughtUpCheckContext;
 use crate::coord::id_bundle::CollectionIdBundle;
 use crate::coord::introspection::IntrospectionSubscribe;
-use crate::coord::metric_sink::{CuratedMetricSink, InstalledMetricSink, PlannedMetricSink};
 use crate::coord::peek::PendingPeek;
+use crate::coord::read_protection::CATALOG_SUBSCRIPTION_INTERVAL;
 use crate::coord::statement_logging::StatementLogging;
 use crate::coord::timeline::{TimelineContext, TimelineState};
 use crate::coord::timestamp_selection::{TimestampContext, TimestampDetermination};
@@ -227,6 +207,7 @@ pub(crate) mod id_bundle;
 pub(crate) mod in_memory_oracle;
 pub(crate) mod peek;
 pub(crate) mod read_policy;
+mod read_protection;
 pub(crate) mod read_then_write;
 pub(crate) mod sequencer;
 pub(crate) mod statement_logging;
@@ -234,6 +215,7 @@ pub(crate) mod timeline;
 pub(crate) mod timestamp_selection;
 
 pub mod catalog_implications;
+mod catalog_reads;
 mod caught_up;
 mod command_handler;
 mod ddl;
@@ -245,19 +227,11 @@ mod introspection;
 mod message_handler;
 mod metric_sink;
 mod privatelink_status;
+mod query_execution;
+mod retired_rows;
 mod sql;
+mod storage_bootstrap;
 mod validity;
-
-/// The oldest leader version against which a replacement-migrated builtin materialized view may
-/// write its new persist shard while this environment is still read-only.
-///
-/// Every builtin materialized view reads `mz_internal.mz_catalog_raw`, so its dataflow only makes
-/// progress up to the catalog shard's frontier. Holding that frontier at the current time is the
-/// leader's job, and leaders only started doing it in v26.17 (PR #35402). Write-enable such an MV
-/// against an older leader and it sits at a stale frontier and never reports caught up, which
-/// blocks promotion outright instead of merely leaving the collection cold at cut-over. We still
-/// support upgrading from before v26.17, so that leader is a real case, not a hypothetical.
-const MIN_LEADER_VERSION_FOR_MIGRATED_MV_WRITES: Version = Version::new(26, 17, 0);
 
 /// A pool of pre-allocated user IDs to avoid per-DDL persist writes.
 ///
@@ -272,7 +246,7 @@ const MIN_LEADER_VERSION_FOR_MIGRATED_MV_WRITES: Version = Version::new(26, 17, 
 /// pool — no additional synchronization is needed.
 ///
 /// Global ID uniqueness is guaranteed because each refill calls
-/// [`Catalog::allocate_user_ids`], which performs a durable persist
+/// [`mz_catalog::catalog::Catalog::allocate_user_ids`], which performs a durable persist
 /// write that atomically reserves the entire batch before any IDs from
 /// it are handed out. If the process crashes after a refill but before
 /// all pre-allocated IDs are consumed, the unused IDs form harmless
@@ -346,9 +320,22 @@ pub struct ArrangementSizeRecord {
 #[derive(Debug)]
 pub enum Message {
     Command(OpenTelemetryContext, Command),
-    ControllerReady {
-        controller: ControllerReadiness,
+    QueryDataflowResponse(crate::query_client::compute::DataflowResponse),
+    QuerySubscriptionReplicaProgress {
+        id: GlobalId,
+        replica: ReplicaId,
+        upper: Option<Antichain<Timestamp>>,
     },
+    QueryWatchSetReady(WatchSetId, Result<(), AdapterError>),
+    ClientReadProtectionReady(Box<read_protection::PendingReadProtection>),
+    StorageReady,
+    ExecuteCatalogReady {
+        ctx: ExecuteContext,
+        continuation: catalog_reads::ExecuteCatalogContinuation,
+        otel_ctx: OpenTelemetryContext,
+    },
+    ExecuteReplan(ExecuteContext),
+    StartupReady(Box<command_handler::PendingStartup>),
     PurifiedStatementReady(PurifiedStatementReady),
     CreateConnectionValidationReady(CreateConnectionValidationReady),
     AlterConnectionValidationReady(AlterConnectionValidationReady),
@@ -372,22 +359,30 @@ pub enum Message {
         write_ts: Timestamp,
     },
     DeferredStatementReady,
-    AdvanceTimelines,
-    ClusterEvent(ClusterEvent),
     LinearizeReads,
     StagedBatches {
         conn_id: ConnectionId,
+        ingestion_id: Uuid,
         table_id: CatalogItemId,
         batches: Vec<Result<ProtoBatch, String>>,
     },
     StorageUsageSchedule,
     StorageUsageFetch,
     StorageUsageUpdate(ShardsUsageReferenced),
-    StorageUsagePrune(Vec<BuiltinTableUpdate>),
+    StorageUsageClaimed {
+        sizes: ShardsUsageReferenced,
+        collection_timestamp: EpochMillis,
+        batch_id: u64,
+    },
+    PruneBuiltinHistory {
+        item_id: CatalogItemId,
+        global_id: GlobalId,
+        read_ts: Timestamp,
+        diffs: Vec<(mz_repr::Row, Diff)>,
+    },
     ArrangementSizesSchedule,
     ArrangementSizesSnapshot,
     ArrangementSizesWrite(Vec<ArrangementSizeRecord>),
-    ArrangementSizesPrune(Vec<BuiltinTableUpdate>),
     HydrationHistorySchedule,
     HydrationHistoryRun,
     CaughtUpCheck(caught_up::CaughtUpCheckRequest),
@@ -408,6 +403,21 @@ pub enum Message {
         ctx: ExecuteContext,
         span: Span,
         stage: PeekStage,
+    },
+    DdlCommitStageReady {
+        ctx: DdlCommitContext,
+        span: Span,
+        stage: DdlCommitStage,
+    },
+    CatalogCommitStageReady {
+        ctx: ExecuteContext,
+        span: Span,
+        stage: CatalogCommitStage,
+    },
+    DropObjectsStageReady {
+        ctx: ExecuteContext,
+        span: Span,
+        stage: DropObjectsStage,
     },
     CreateIndexStageReady {
         ctx: ExecuteContext,
@@ -437,10 +447,6 @@ pub enum Message {
     IntrospectionSubscribeStageReady {
         span: Span,
         stage: IntrospectionSubscribeStage,
-    },
-    MetricSinkStageReady {
-        span: Span,
-        stage: MetricSinkStage,
     },
     SecretStageReady {
         ctx: ExecuteContext,
@@ -494,7 +500,7 @@ impl Message {
                 Command::AuthenticateGetSASLChallenge { .. } => "command-auth_get_sasl_challenge",
                 Command::AuthenticateVerifySASLProof { .. } => "command-auth_verify_sasl_proof",
                 Command::CheckRoleCanLogin { .. } => "command-check_role_can_login",
-                Command::GetComputeInstanceClient { .. } => "get-compute-instance-client",
+                Command::AcquireClientReadProtection { .. } => "acquire-client-read-protection",
                 Command::GetOracle { .. } => "get-oracle",
                 Command::DetermineRealTimeRecentTimestamp { .. } => {
                     "determine-real-time-recent-timestamp"
@@ -511,7 +517,6 @@ impl Message {
                 Command::LookupConnection { .. } => "lookup-connection",
                 Command::RegisterFrontendPeek { .. } => "register-frontend-peek",
                 Command::UnregisterFrontendPeek { .. } => "unregister-frontend-peek",
-                Command::ExplainTimestamp { .. } => "explain-timestamp",
                 Command::FrontendStatementLogging(..) => "frontend-statement-logging",
                 Command::StartCopyFromStdin { .. } => "start-copy-from-stdin",
                 Command::InjectAuditEvents { .. } => "inject-audit-events",
@@ -520,35 +525,31 @@ impl Message {
                 Command::AttemptWrite { .. } => "attempt-write",
                 Command::DropInternalSubscribe { .. } => "drop-internal-subscribe",
             },
-            Message::ControllerReady {
-                controller: ControllerReadiness::Compute,
-            } => "controller_ready(compute)",
-            Message::ControllerReady {
-                controller: ControllerReadiness::Storage,
-            } => "controller_ready(storage)",
-            Message::ControllerReady {
-                controller: ControllerReadiness::Metrics,
-            } => "controller_ready(metrics)",
-            Message::ControllerReady {
-                controller: ControllerReadiness::Internal,
-            } => "controller_ready(internal)",
+            Message::StorageReady => "controller_ready(storage)",
+            Message::QueryDataflowResponse(_) => "query_dataflow_response",
+            Message::QuerySubscriptionReplicaProgress { .. } => {
+                "query_subscription_replica_progress"
+            }
+            Message::QueryWatchSetReady(..) => "query_watch_set_ready",
+            Message::ClientReadProtectionReady(..) => "client_read_protection_ready",
+            Message::ExecuteCatalogReady { .. } => "execute_catalog_ready",
+            Message::ExecuteReplan(_) => "execute_replan",
+            Message::StartupReady(_) => "startup_ready",
             Message::PurifiedStatementReady(_) => "purified_statement_ready",
             Message::CreateConnectionValidationReady(_) => "create_connection_validation_ready",
             Message::DeferredPlanReady { .. } => "deferred_plan_ready",
             Message::GroupCommitInitiate(..) => "group_commit_initiate",
             Message::GroupCommitApplied { .. } => "group_commit_applied",
-            Message::AdvanceTimelines => "advance_timelines",
-            Message::ClusterEvent(_) => "cluster_event",
             Message::LinearizeReads => "linearize_reads",
             Message::StagedBatches { .. } => "staged_batches",
             Message::StorageUsageSchedule => "storage_usage_schedule",
             Message::StorageUsageFetch => "storage_usage_fetch",
             Message::StorageUsageUpdate(_) => "storage_usage_update",
-            Message::StorageUsagePrune(_) => "storage_usage_prune",
+            Message::StorageUsageClaimed { .. } => "storage_usage_claimed",
+            Message::PruneBuiltinHistory { .. } => "prune_builtin_history",
             Message::ArrangementSizesSchedule => "arrangement_sizes_schedule",
             Message::ArrangementSizesSnapshot => "arrangement_sizes_snapshot",
             Message::ArrangementSizesWrite(_) => "arrangement_sizes_write",
-            Message::ArrangementSizesPrune(_) => "arrangement_sizes_prune",
             Message::HydrationHistorySchedule => "hydration_history_schedule",
             Message::HydrationHistoryRun => "hydration_history_run",
             Message::CaughtUpCheck(_) => "caught_up_check",
@@ -558,6 +559,9 @@ impl Message {
             }
             Message::PeekStageReady { .. } => "peek_stage_ready",
             Message::ExplainTimestampStageReady { .. } => "explain_timestamp_stage_ready",
+            Message::DdlCommitStageReady { .. } => "ddl_commit_stage_ready",
+            Message::CatalogCommitStageReady { .. } => "catalog_commit_stage_ready",
+            Message::DropObjectsStageReady { .. } => "drop_objects_stage_ready",
             Message::CreateIndexStageReady { .. } => "create_index_stage_ready",
             Message::CreateMetricSinkStageReady { .. } => "create_metric_sink_stage_ready",
             Message::CreateViewStageReady { .. } => "create_view_stage_ready",
@@ -568,7 +572,6 @@ impl Message {
             Message::IntrospectionSubscribeStageReady { .. } => {
                 "introspection_subscribe_stage_ready"
             }
-            Message::MetricSinkStageReady { .. } => "metric_sink_stage_ready",
             Message::SecretStageReady { .. } => "secret_stage_ready",
             Message::ClusterStageReady { .. } => "cluster_stage_ready",
             Message::DrainStatementLog => "drain_statement_log",
@@ -578,19 +581,6 @@ impl Message {
             Message::DeferredStatementReady => "deferred_statement_ready",
         }
     }
-}
-
-/// The reason for why a controller needs processing on the main loop.
-#[derive(Debug)]
-pub enum ControllerReadiness {
-    /// The storage controller is ready.
-    Storage,
-    /// The compute controller is ready.
-    Compute,
-    /// A batch of metric data is ready.
-    Metrics,
-    /// An internally-generated message is ready to be returned.
-    Internal,
 }
 
 #[derive(Derivative)]
@@ -629,9 +619,12 @@ pub enum PeekStage {
     LinearizeTimestamp(PeekStageLinearizeTimestamp),
     RealTimeRecency(PeekStageRealTimeRecency),
     TimestampReadHold(PeekStageTimestampReadHold),
+    TimestampValidated(PeekStageTimestampValidated),
     Optimize(PeekStageOptimize),
     /// Final stage for a peek.
     Finish(PeekStageFinish),
+    /// Requested diagnostic observations, obtained before dispatching the peek.
+    FinishWithTimestampNotice(PeekStageFinish, crate::TimestampExplanation),
     /// Final stage for an explain.
     ExplainPlan(PeekStageExplainPlan),
     ExplainPushdown(PeekStageExplainPushdown),
@@ -723,6 +716,12 @@ pub struct PeekStageOptimize {
 }
 
 #[derive(Debug)]
+pub struct PeekStageTimestampValidated {
+    stage: PeekStageOptimize,
+    read_holds: Option<ReadHolds>,
+}
+
+#[derive(Debug)]
 pub struct PeekStageFinish {
     validity: PlanValidity,
     plan: mz_sql::plan::SelectPlan,
@@ -767,16 +766,73 @@ pub struct PeekStageExplainPushdown {
     imports: BTreeMap<GlobalId, MapFilterProject>,
 }
 
+/// Owns COMMIT after the session's accumulated transaction has been extracted.
+#[derive(Debug)]
+pub struct DdlCommitContext(ExecuteContext);
+
+pub struct DdlCommitStage {
+    validity: PlanValidity,
+    planning_revision: u64,
+    ops: Vec<crate::catalog::Op>,
+    prepared: Option<ddl::CatalogTransactionState>,
+    side_effects: Vec<crate::session::DdlSideEffect>,
+}
+
+impl std::fmt::Debug for DdlCommitStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DdlCommitStage")
+            .field("planning_revision", &self.planning_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+/// SQL work with no completion effects beyond its catalog commit and response.
+#[derive(Debug)]
+pub struct CatalogCommitStage {
+    validity: PlanValidity,
+    planning_revision: u64,
+    ops: CatalogCommitOps,
+    prepared: Option<ddl::CatalogTransactionState>,
+    response: ExecuteResponse,
+    already_exists_notice: Option<AdapterNotice>,
+}
+
+/// Preparation that must survive metadata contention before catalog ops exist.
+#[derive(Debug)]
+enum CatalogCommitOps {
+    Ready(Vec<crate::catalog::Op>),
+    CreateType {
+        plan: Box<mz_sql::plan::CreateTypePlan>,
+        resolved_ids: ResolvedIds,
+    },
+}
+
+#[derive(Debug)]
+pub struct DropObjectsStage {
+    validity: PlanValidity,
+    // A DROP cascade depends on the full structural snapshot, even when its
+    // explicit dependencies still exist after an intervening local DDL.
+    planning_revision: u64,
+    ops: Vec<crate::catalog::Op>,
+    prepared: Option<ddl::CatalogTransactionState>,
+    object_type: mz_sql::catalog::ObjectType,
+    dropped_active_db: bool,
+    dropped_active_cluster: bool,
+    expr_cache_invalidate_ids: BTreeSet<GlobalId>,
+}
+
 #[derive(Debug)]
 pub enum CreateIndexStage {
     Optimize(CreateIndexOptimize),
     Finish(CreateIndexFinish),
+    Commit(CreateIndexCommit),
     Explain(CreateIndexExplain),
 }
 
 #[derive(Debug)]
 pub struct CreateIndexOptimize {
     validity: PlanValidity,
+    planning_revision: u64,
     plan: plan::CreateIndexPlan,
     resolved_ids: ResolvedIds,
     /// An optional context set iff the state machine is initiated from
@@ -787,6 +843,7 @@ pub struct CreateIndexOptimize {
 #[derive(Debug)]
 pub struct CreateIndexFinish {
     validity: PlanValidity,
+    planning_revision: u64,
     item_id: CatalogItemId,
     global_id: GlobalId,
     plan: plan::CreateIndexPlan,
@@ -794,6 +851,17 @@ pub struct CreateIndexFinish {
     global_mir_plan: optimize::index::GlobalMirPlan,
     global_lir_plan: optimize::index::GlobalLirPlan,
     optimizer_features: OptimizerFeatures,
+}
+
+#[derive(Debug)]
+pub struct CreateIndexCommit {
+    validity: PlanValidity,
+    planning_revision: u64,
+    ops: Vec<crate::catalog::Op>,
+    prepared: Option<ddl::CatalogTransactionState>,
+    raw_df_meta: DataflowMetainfo,
+    item_name: String,
+    if_not_exists: bool,
 }
 
 #[derive(Debug)]
@@ -834,12 +902,14 @@ pub struct CreateMetricSinkFinish {
 pub enum CreateViewStage {
     Optimize(CreateViewOptimize),
     Finish(CreateViewFinish),
+    Commit(CreateViewCommit),
     Explain(CreateViewExplain),
 }
 
 #[derive(Debug)]
 pub struct CreateViewOptimize {
     validity: PlanValidity,
+    planning_revision: u64,
     plan: plan::CreateViewPlan,
     resolved_ids: ResolvedIds,
     /// An optional context set iff the state machine is initiated from
@@ -850,6 +920,7 @@ pub struct CreateViewOptimize {
 #[derive(Debug)]
 pub struct CreateViewFinish {
     validity: PlanValidity,
+    planning_revision: u64,
     /// ID of this item in the Catalog.
     item_id: CatalogItemId,
     /// ID by with Compute will reference this View.
@@ -858,6 +929,16 @@ pub struct CreateViewFinish {
     /// IDs of objects resolved during name resolution.
     resolved_ids: ResolvedIds,
     optimized_expr: OptimizedMirRelationExpr,
+}
+
+#[derive(Debug)]
+pub struct CreateViewCommit {
+    validity: PlanValidity,
+    planning_revision: u64,
+    ops: Vec<crate::catalog::Op>,
+    prepared: Option<ddl::CatalogTransactionState>,
+    item_name: String,
+    if_not_exists: bool,
 }
 
 #[derive(Debug)]
@@ -1011,12 +1092,14 @@ pub struct ExplainPlanContext {
 pub enum CreateMaterializedViewStage {
     Optimize(CreateMaterializedViewOptimize),
     Finish(CreateMaterializedViewFinish),
+    Commit(CreateMaterializedViewCommit),
     Explain(CreateMaterializedViewExplain),
 }
 
 #[derive(Debug)]
 pub struct CreateMaterializedViewOptimize {
     validity: PlanValidity,
+    planning_revision: u64,
     plan: plan::CreateMaterializedViewPlan,
     resolved_ids: ResolvedIds,
     /// An optional context set iff the state machine is initiated from
@@ -1031,12 +1114,25 @@ pub struct CreateMaterializedViewFinish {
     /// The ID of the durable pTVC backing this Materialized View.
     global_id: GlobalId,
     validity: PlanValidity,
+    planning_revision: u64,
     plan: plan::CreateMaterializedViewPlan,
     resolved_ids: ResolvedIds,
     local_mir_plan: optimize::materialized_view::LocalMirPlan,
     global_mir_plan: optimize::materialized_view::GlobalMirPlan,
     global_lir_plan: optimize::materialized_view::GlobalLirPlan,
     optimizer_features: OptimizerFeatures,
+    read_protection: Option<read_protection::ReadProtectionRequest>,
+}
+
+#[derive(Debug)]
+pub struct CreateMaterializedViewCommit {
+    validity: PlanValidity,
+    planning_revision: u64,
+    ops: Vec<crate::catalog::Op>,
+    prepared: Option<ddl::CatalogTransactionState>,
+    raw_df_meta: DataflowMetainfo,
+    item_name: String,
+    if_not_exists: bool,
 }
 
 #[derive(Debug)]
@@ -1053,6 +1149,7 @@ pub enum SubscribeStage {
     OptimizeMir(SubscribeOptimizeMir),
     LinearizeTimestamp(SubscribeLinearizeTimestamp),
     TimestampOptimizeLir(SubscribeTimestampOptimizeLir),
+    TimestampValidated(SubscribeTimestampValidated),
     Finish(SubscribeFinish),
     Explain(SubscribeExplain),
 }
@@ -1113,6 +1210,13 @@ pub struct SubscribeFinish {
 }
 
 #[derive(Debug)]
+pub struct SubscribeTimestampValidated {
+    stage: SubscribeTimestampOptimizeLir,
+    determination: TimestampDetermination,
+    read_holds: ReadHolds,
+}
+
+#[derive(Debug)]
 pub struct SubscribeExplain {
     validity: PlanValidity,
     optimizer: optimize::subscribe::Optimizer,
@@ -1130,6 +1234,7 @@ pub enum IntrospectionSubscribeStage {
 
 #[derive(Debug)]
 pub struct IntrospectionSubscribeOptimizeMir {
+    catalog: Arc<Catalog>,
     validity: PlanValidity,
     plan: plan::SubscribePlan,
     subscribe_id: GlobalId,
@@ -1139,48 +1244,21 @@ pub struct IntrospectionSubscribeOptimizeMir {
 
 #[derive(Debug)]
 pub struct IntrospectionSubscribeTimestampOptimizeLir {
+    catalog: Arc<Catalog>,
     validity: PlanValidity,
     optimizer: optimize::subscribe::Optimizer,
     global_mir_plan: optimize::subscribe::GlobalMirPlan<optimize::subscribe::Unresolved>,
+    read_protection: Option<read_protection::ReadProtectionRequest>,
     cluster_id: ComputeInstanceId,
     replica_id: ReplicaId,
 }
 
 #[derive(Debug)]
 pub struct IntrospectionSubscribeFinish {
+    catalog: Arc<Catalog>,
     validity: PlanValidity,
     global_lir_plan: optimize::subscribe::GlobalLirPlan,
     read_holds: ReadHolds,
-    cluster_id: ComputeInstanceId,
-    replica_id: ReplicaId,
-}
-
-#[derive(Debug)]
-pub enum MetricSinkStage {
-    Optimize(MetricSinkOptimize),
-    Finish(MetricSinkFinish),
-}
-
-#[derive(Debug)]
-pub struct MetricSinkOptimize {
-    validity: PlanValidity,
-    definition: &'static CuratedMetricSink,
-    /// The transient id of the sink's compute export. Recorded in
-    /// [`Coordinator::metric_sinks`] once the finish stage ships the dataflow.
-    sink_id: GlobalId,
-    /// The planned `source_sql`, and the shape it produces.
-    expr: HirRelationExpr,
-    desc: RelationDesc,
-    cluster_id: ComputeInstanceId,
-    replica_id: ReplicaId,
-}
-
-#[derive(Debug)]
-pub struct MetricSinkFinish {
-    validity: PlanValidity,
-    definition: &'static CuratedMetricSink,
-    sink_id: GlobalId,
-    global_lir_plan: optimize::metric_sink::GlobalLirPlan,
     cluster_id: ComputeInstanceId,
     replica_id: ReplicaId,
 }
@@ -1244,6 +1322,8 @@ pub enum TargetCluster {
 pub(crate) enum StageResult<T> {
     /// A task was spawned that will return the next stage.
     Handle(JoinHandle<Result<T, AdapterError>>),
+    /// Async admission work whose resources are released on cancellation.
+    Await(futures::future::BoxFuture<'static, Result<T, AdapterError>>),
     /// A task was spawned that will return a response for the client.
     HandleRetire(JoinHandle<Result<ExecuteResponse, AdapterError>>),
     /// The next stage is immediately ready and will execute.
@@ -1257,6 +1337,12 @@ pub(crate) trait Staged: Send {
     type Ctx: StagedContext;
 
     fn validity(&mut self) -> &mut PlanValidity;
+
+    /// Validates this continuation before execution. Explicit transactions may
+    /// require a stricter structural check than individual statement plans.
+    fn check_validity(&mut self, catalog: &Catalog) -> Result<(), AdapterError> {
+        self.validity().check(catalog)
+    }
 
     /// Returns the next stage or final result.
     async fn stage(
@@ -1275,9 +1361,27 @@ pub(crate) trait Staged: Send {
 pub trait StagedContext {
     fn retire(self, result: Result<ExecuteResponse, AdapterError>);
     fn session(&self) -> Option<&Session>;
+
+    /// Handle an error before a stage installs execution. Statement contexts
+    /// can retry catalog invalidation without retiring their logging obligation.
+    fn handle_error(self, error: AdapterError)
+    where
+        Self: Sized,
+    {
+        self.retire(Err(error));
+    }
 }
 
 impl StagedContext for ExecuteContext {
+    fn handle_error(self, error: AdapterError) {
+        if matches!(&error, AdapterError::CatalogSnapshotChanged) && self.query_replan.is_some() {
+            let sender = self.internal_cmd_tx.clone();
+            let _ = sender.send(Message::ExecuteReplan(self));
+        } else {
+            self.retire(Err(error));
+        }
+    }
+
     fn retire(self, result: Result<ExecuteResponse, AdapterError>) {
         self.retire(result);
     }
@@ -1297,10 +1401,13 @@ impl StagedContext for () {
 
 /// Configures a coordinator.
 pub struct Config {
+    pub adapter_size_names: BTreeSet<String>,
+    pub adapter_id: mz_repr::AdapterId,
     pub controller_config: ControllerConfig,
-    pub controller_envd_epoch: NonZeroI64,
     pub storage: Box<dyn mz_catalog::durable::DurableCatalogState>,
-    pub timestamp_oracle_url: Option<SensitiveUrl>,
+    pub timestamp_oracle_config: Option<TimestampOracleConfig>,
+    /// Clock for timestamp allocation and policy checks, shared with catalog writers.
+    pub timestamp_oracle_now: NowFn,
     pub unsafe_mode: bool,
     pub all_features: bool,
     pub build_info: &'static BuildInfo,
@@ -1330,14 +1437,9 @@ pub struct Config {
     pub webhook_concurrency_limit: WebhookConcurrencyLimiter,
     pub http_host_name: Option<String>,
     pub tracing_handle: TracingHandle,
-    /// Whether or not to start controllers in read-only mode. This is only
-    /// meant for use during development of read-only clusters and 0dt upgrades
-    /// and should go away once we have proper orchestration during upgrades.
-    pub read_only_controllers: bool,
 
     /// A trigger that signals that the current deployment has caught up with a
-    /// previous deployment. Only used during 0dt deployment, while in read-only
-    /// mode.
+    /// previous deployment. Readiness does not grant write authority.
     pub caught_up_trigger: Option<Trigger>,
 
     pub helm_chart_version: Option<String>,
@@ -1663,11 +1765,55 @@ pub struct ExecuteContextInner {
     internal_cmd_tx: mpsc::UnboundedSender<Message>,
     session: Session,
     extra: ExecuteContextGuard,
+    /// Fixed when execution enters the coordinator, not renewed by diagnostic stages.
+    statement_deadline: Option<Instant>,
+    #[derivative(Debug = "ignore")]
+    query_catalog: Option<(Arc<Catalog>, Option<Timestamp>)>,
+    #[derivative(Debug = "ignore")]
+    query_replan: Option<Arc<(Arc<Statement<Raw>>, Params)>>,
+    query_portal: Option<String>,
+    query_replanned: bool,
+    subscribe_admitted: bool,
     #[derivative(Debug = "ignore")]
     response_barriers: Vec<BuiltinTableAppendNotify>,
 }
 
 impl ExecuteContext {
+    pub(crate) fn admit_subscribe(&mut self) -> Result<(), AdapterError> {
+        if !self.subscribe_admitted {
+            self.session_mut()
+                .add_transaction_ops(crate::session::TransactionOps::Subscribe)?;
+            self.subscribe_admitted = true;
+        }
+        Ok(())
+    }
+
+    /// The immutable catalog captured for this execution's preplanning.
+    /// Contexts that bypass statement preplanning need not have a snapshot.
+    pub(crate) fn query_catalog(&self) -> Option<&Arc<Catalog>> {
+        self.query_catalog.as_ref().map(|(catalog, _)| catalog)
+    }
+
+    /// The EpochMilliseconds certification timestamp, absent for frozen savepoints
+    /// or contexts that bypass statement preplanning. This is not a data timestamp.
+    pub(crate) fn query_catalog_timestamp(&self) -> Option<Timestamp> {
+        self.query_catalog
+            .as_ref()
+            .and_then(|(_, timestamp)| *timestamp)
+    }
+
+    pub(crate) fn set_query_catalog(
+        &mut self,
+        catalog: Arc<Catalog>,
+        timestamp: Option<Timestamp>,
+    ) {
+        self.query_catalog = Some((catalog, timestamp));
+    }
+
+    pub(crate) fn statement_deadline(&self) -> Option<Instant> {
+        self.statement_deadline
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }
@@ -1700,14 +1846,24 @@ impl ExecuteContext {
         extra: ExecuteContextGuard,
         response_barriers: Vec<BuiltinTableAppendNotify>,
     ) -> Self {
+        let timeout = *session.vars().statement_timeout();
+        let statement_deadline = (!timeout.is_zero())
+            .then_some(timeout)
+            .and_then(|timeout| Instant::now().checked_add(timeout));
         Self {
             inner: Some(
                 ExecuteContextInner {
                     tx,
                     session,
                     extra,
+                    statement_deadline,
                     response_barriers,
                     internal_cmd_tx,
+                    query_catalog: None,
+                    query_replan: None,
+                    query_portal: None,
+                    query_replanned: false,
+                    subscribe_admitted: false,
                 }
                 .into(),
             ),
@@ -1723,6 +1879,8 @@ impl ExecuteContext {
     /// (possibly wrapped in a new `ExecuteContext`) is passed back to the coordinator for
     /// eventual retirement. The returned response barriers must stay attached
     /// to the user-visible response path.
+    /// Catalog certification is not part of these returned parts. A continuing
+    /// execution must preserve it explicitly or reenter through catalog freshness.
     ///
     /// The returned parts lose the `Drop` backstop that answers the client on shutdown, so they
     /// must not be held across an await point. A bare `ClientTransmitter` panics when dropped
@@ -1742,6 +1900,12 @@ impl ExecuteContext {
             session,
             extra,
             response_barriers,
+            statement_deadline: _,
+            query_catalog: _,
+            query_replan: _,
+            query_portal: _,
+            query_replanned: _,
+            subscribe_admitted: _,
         } = *self.inner.take().expect("only consumed by value");
         (tx, internal_cmd_tx, session, extra, response_barriers)
     }
@@ -1889,25 +2053,6 @@ impl ClusterReplicaStatuses {
         prev.unwrap_or_else(|| panic!("unknown cluster replica: {cluster_id}.{replica_id}"))
     }
 
-    /// Inserts or updates the status of the specified cluster replica process.
-    ///
-    /// Panics if the cluster or replica does not exist.
-    pub(crate) fn ensure_cluster_status(
-        &mut self,
-        cluster_id: ClusterId,
-        replica_id: ReplicaId,
-        process_id: ProcessId,
-        status: ClusterReplicaProcessStatus,
-    ) {
-        let replica_statuses = self
-            .0
-            .get_mut(&cluster_id)
-            .unwrap_or_else(|| panic!("unknown cluster: {cluster_id}"))
-            .get_mut(&replica_id)
-            .unwrap_or_else(|| panic!("unknown cluster replica: {cluster_id}.{replica_id}"));
-        replica_statuses.insert(process_id, status);
-    }
-
     /// Computes the status of the cluster replica as a whole.
     ///
     /// Panics if `cluster_id` or `replica_id` don't exist.
@@ -1978,9 +2123,18 @@ impl ClusterReplicaStatuses {
 #[derive(Derivative)]
 #[derivative(Debug)]
 pub struct Coordinator {
+    adapter_size_names: BTreeSet<String>,
+    /// Stable shared declaration identity, qualified by this deployment at execution admission.
+    adapter_id: mz_repr::AdapterId,
     /// The controller for the storage and compute layers.
     #[derivative(Debug = "ignore")]
     controller: mz_controller::Controller,
+    /// Adapter-owned table writes. Runtime operations use the group committer's FIFO.
+    table_write_handle: Arc<dyn crate::table_writer::TableWriteHandle>,
+    /// Adapter-owned webhook and statement-history writes and idle frontier advancement.
+    adapter_storage: mz_controller::AdapterStorageWriter,
+    /// Request-side connection configuration projected from the catalog and CLI.
+    storage_configuration: mz_storage_types::configuration::StorageConfiguration,
     /// The catalog in an Arc suitable for readonly references. The Arc allows
     /// us to hand out cheap copies of the catalog to functions that can use it
     /// off of the main coordinator thread. If the coordinator needs to mutate
@@ -1989,6 +2143,14 @@ pub struct Coordinator {
     /// read their catalog as long as needed. In the future we would like this
     /// to be a pTVC, but for now this is sufficient.
     catalog: Arc<Catalog>,
+    /// Changed records retained until publication succeeds, including failed attempts.
+    read_protection_pending: BTreeSet<GlobalId>,
+    query_client: Option<Arc<crate::query_client::QueryClient>>,
+    // Flattened predecessor grants stay separate from ordinary timeline tokens.
+    recovery_read_holds: Option<crate::query_client::read_protection::RecoveryReadHolds>,
+    query_persist_location: mz_persist_types::PersistLocation,
+    query_orchestrator: Arc<dyn mz_orchestrator::NamespacedOrchestrator>,
+    query_deploy_generation: u64,
 
     /// A client for persist. Initially, this is only used for reading stashed
     /// peek responses out of batches.
@@ -2062,15 +2224,7 @@ pub struct Coordinator {
     hydration_history_replica_cursor: Option<ReplicaId>,
     /// Hydration-history sweep owned by the coordinator while one is in flight.
     hydration_history_sweep: Option<AbortOnDropHandle<()>>,
-    /// The curated metric sinks installed on each replica.
-    ///
-    /// Keyed replica-first so a replica's installs form one contiguous range: teardown on replica
-    /// drop is the only lookup that is not by exact key.
-    metric_sinks: BTreeMap<(ReplicaId, &'static str), InstalledMetricSink>,
-    /// Curated metric-sink plans, cached per definition so each is planned once rather than once
-    /// per replica. See [`Coordinator::plan_metric_sink`].
-    metric_sink_plans: BTreeMap<&'static str, PlannedMetricSink>,
-
+    retired_rows_sweep: Option<AbortOnDropHandle<()>>,
     /// Plans waiting for session-startup builtin table appends.
     deferred_plans: BTreeMap<ConnectionId, DeferredPlan>,
 
@@ -2099,6 +2253,9 @@ pub struct Coordinator {
     /// For non-realtime timelines, nothing pushes the timestamps forward, so we must do
     /// it manually.
     advance_timelines_interval: Interval,
+
+    /// Last reported native index observations, never execution capabilities.
+    native_frontiers: introspection::frontiers::NativeFrontiers,
 
     /// Serialized DDL. DDL must be serialized because:
     /// - Many of them do off-thread work and need to verify the catalog is in a valid state, but
@@ -2146,11 +2303,13 @@ pub struct Coordinator {
     /// Optional config for the timestamp oracle. This is _required_ when
     /// a timestamp oracle backend is configured.
     timestamp_oracle_config: Option<TimestampOracleConfig>,
+    /// Clock for timestamp allocation and policy checks, not other adapter consumers.
+    timestamp_oracle_now: NowFn,
 
     /// Context needed to check whether all clusters/collections have caught up.
-    /// Only present during 0dt deployment, while in read-only mode, and taken
-    /// by [`Coordinator::spawn_caught_up_check_task`].
-    caught_up_check: Option<CaughtUpCheckContext>,
+    /// Present for a candidate deployment and taken by
+    /// [`Coordinator::spawn_caught_up_check_task`].
+    caught_up_check: Option<Trigger>,
 
     /// The metrics registry, handed to the catalog info-metrics background task
     /// so it can register and own its `*_info` series.
@@ -2167,7 +2326,8 @@ pub struct Coordinator {
     scoped_frontend: Option<Arc<SystemParameterFrontend>>,
 
     /// Tracks the state associated with the currently installed watchsets.
-    installed_watch_sets: BTreeMap<WatchSetId, (ConnectionId, WatchSetResponse)>,
+    installed_watch_sets: BTreeMap<WatchSetId, InstalledWatchSet>,
+    query_watch_set_ids: mz_ore::id_gen::Gen<WatchSetId>,
 
     /// Tracks the currently installed watchsets for each connection.
     connection_watch_sets: BTreeMap<ConnectionId, BTreeSet<WatchSetId>>,
@@ -2175,24 +2335,34 @@ pub struct Coordinator {
     /// Tracks the statuses of all cluster replicas.
     cluster_replica_statuses: ClusterReplicaStatuses,
 
-    /// Whether or not to start controllers in read-only mode. This is only
-    /// meant for use during development of read-only clusters and 0dt upgrades
-    /// and should go away once we have proper orchestration during upgrades.
-    read_only_controllers: bool,
-
-    /// Updates to builtin tables that are being buffered while we are in
-    /// read-only mode. We apply these all at once when coming out of read-only
-    /// mode.
-    ///
-    /// This is a `Some` while in read-only mode and will be replaced by a
-    /// `None` when we transition out of read-only mode and write out any
-    /// buffered updates.
-    buffered_builtin_table_updates: Option<Vec<BuiltinTableUpdate>>,
-
     license_key: ValidatedLicenseKey,
 
     /// Pre-allocated pool of user IDs to amortize persist writes across DDL operations.
     user_id_pool: IdPool,
+}
+
+/// Bootstrap reconstructs snapshots independently of changes it commits. Keep
+/// their provenance until the table initialization boundary decides what to seed.
+#[derive(Default)]
+struct BootstrapBuiltinTableUpdates {
+    snapshot: Vec<BuiltinTableUpdate>,
+    committed: Vec<BuiltinTableUpdate>,
+    committed_plans: BTreeSet<GlobalId>,
+}
+
+impl BootstrapBuiltinTableUpdates {
+    fn notices(&mut self, id: GlobalId) -> &mut Vec<BuiltinTableUpdate> {
+        if self.committed_plans.contains(&id) {
+            &mut self.committed
+        } else {
+            &mut self.snapshot
+        }
+    }
+
+    fn into_updates(mut self) -> Vec<BuiltinTableUpdate> {
+        self.snapshot.append(&mut self.committed);
+        self.snapshot
+    }
 }
 
 impl Coordinator {
@@ -2284,13 +2454,20 @@ impl Coordinator {
 
         let mut replicas = Vec::new();
         for op in ops {
-            let crate::catalog::Op::CreateClusterReplica {
+            let (crate::catalog::Op::CreateClusterReplica {
                 cluster_id,
                 replica_id,
                 name,
                 config,
                 ..
-            } = op
+            }
+            | crate::catalog::Op::CreateClusterReplicaRealization {
+                cluster_id,
+                replica_id,
+                name,
+                config,
+                ..
+            }) = op
             else {
                 continue;
             };
@@ -2367,87 +2544,6 @@ impl Coordinator {
         })
     }
 
-    /// Renders the replica-local scoped overrides in the catalog working copy as
-    /// per-replica [`ConfigUpdates`], grouped by cluster.
-    ///
-    /// Sparse: only replicas with an override are present. Parameters that are
-    /// not dyncfgs are skipped, as are values that fail to parse.
-    pub(crate) fn replica_dyncfg_overrides(
-        &self,
-    ) -> BTreeMap<ComputeInstanceId, BTreeMap<ReplicaId, ConfigUpdates>> {
-        let replica_overrides = &self.catalog().state().scoped_system_parameters().replica;
-
-        let dyncfgs = self.catalog().system_config().dyncfgs();
-        let mut instance_overrides: BTreeMap<
-            ComputeInstanceId,
-            BTreeMap<ReplicaId, ConfigUpdates>,
-        > = BTreeMap::new();
-        for cluster in self.catalog().clusters() {
-            for replica in cluster.replicas() {
-                let Some(values) = replica_overrides.get(&replica.replica_id) else {
-                    continue;
-                };
-                let mut updates = ConfigUpdates::default();
-                for (name, value) in values {
-                    let Some(entry) = dyncfgs.entry(name) else {
-                        // A replica-local parameter that is not a dyncfg has no
-                        // per-replica realization, so skip it.
-                        continue;
-                    };
-                    match entry.parse_val(value) {
-                        Ok(val) => updates.add_dynamic(name, val),
-                        Err(e) => {
-                            tracing::warn!(%name, %value, "cannot parse scoped override: {e}")
-                        }
-                    }
-                }
-                if !updates.updates.is_empty() {
-                    instance_overrides
-                        .entry(cluster.id)
-                        .or_default()
-                        .insert(replica.replica_id, updates);
-                }
-            }
-        }
-
-        instance_overrides
-    }
-
-    /// Resolves the replica-local scoped overrides from the catalog working copy
-    /// into the controllers' per-replica dyncfg layers, then re-pushes the
-    /// environment-wide configuration so replicas observe the new values.
-    /// Driven by the catalog implication for replica-scoped configuration
-    /// changes, and called once on bootstrap.
-    pub(crate) fn push_replica_dyncfg_overrides(&mut self) {
-        let instance_overrides = self.replica_dyncfg_overrides();
-
-        // Both controllers carry a per-replica dyncfg layer, because the two
-        // protocols realize configs in different worker `ConfigSet`s on
-        // `clusterd`. The compute worker's `handle_update_configuration`
-        // applies the pushed dyncfg updates to compute's own worker
-        // `ConfigSet`, to the shared persist client `ConfigSet`
-        // (`persist_clients.cfg()`) that the co-located storage server reads
-        // from the same `Arc`, and to `mz_metrics`, which covers
-        // persist-backed and process-global configs such as persist client
-        // tuning and `lgalloc`. Configs realized from the storage worker's own
-        // `ConfigSet` (read in its `UpdateConfiguration` handler) are reached
-        // only by the storage controller's layer. A third class is not pushed
-        // to a running replica at all but baked into its process configuration
-        // when the controller provisions it, which is why the overrides also go
-        // to the outer controller.
-        self.controller
-            .update_replica_dyncfg_overrides(instance_overrides);
-        // Re-push the env-wide configs so existing replicas pick up their
-        // (possibly changed) overrides. This also reverts a removed override:
-        // the per-replica layer no longer carries the key, so the replica
-        // falls back to the env-wide value, which both configs always include
-        // because they render the full dyncfg set.
-        let compute_config = crate::flags::compute_config(self.catalog().system_config());
-        self.controller.compute.update_configuration(compute_config);
-        let storage_config = crate::flags::storage_config(self.catalog().system_config());
-        self.controller.storage.update_parameters(storage_config);
-    }
-
     /// Returns the cluster-coherent scoped optimizer-feature overrides for
     /// `cluster_id`. See
     /// [`CatalogState::cluster_scoped_optimizer_overrides`](crate::catalog::CatalogState::cluster_scoped_optimizer_overrides).
@@ -2460,19 +2556,84 @@ impl Coordinator {
             .cluster_scoped_optimizer_overrides(cluster_id)
     }
 
+    /// Retains the originating commit's rows until bootstrap table publication.
+    async fn bootstrap_catalog_transact(
+        &mut self,
+        ops: Vec<crate::catalog::Op>,
+        builtin_table_updates: &mut BootstrapBuiltinTableUpdates,
+    ) -> Result<crate::catalog::TransactionResult, AdapterError> {
+        use mz_catalog::memory::implications::ParsedStateUpdateKind;
+        use mz_catalog::memory::objects::StateDiff;
+
+        let revision = self.catalog().transient_revision();
+        loop {
+            let write_ts = self.get_catalog_write_ts().await;
+            match self
+                .catalog_mut()
+                .transact(None, None, write_ts, None, ops.clone())
+                .await
+            {
+                Ok(mut result) => {
+                    let build = self.catalog().state().written_plan_namespace();
+                    for update in &result.catalog_updates {
+                        if let ParsedStateUpdateKind::WrittenPlan(plan) = &update.kind
+                            && update.diff == StateDiff::Addition
+                            && plan.build_version == build
+                        {
+                            builtin_table_updates.committed_plans.insert(plan.id);
+                        }
+                    }
+                    builtin_table_updates
+                        .committed
+                        .append(&mut result.builtin_table_updates);
+                    return Ok(result);
+                }
+                Err(error) => {
+                    self.refresh_bootstrap_catalog_after_conflict(error, revision)
+                        .await?;
+                }
+            }
+        }
+    }
+
+    /// Refreshes a stale bootstrap prefix without accepting a changed planning
+    /// context. Preview and commit both require this check before retrying.
+    async fn refresh_bootstrap_catalog_after_conflict(
+        &mut self,
+        error: AdapterError,
+        revision: u64,
+    ) -> Result<(), AdapterError> {
+        if !matches!(&error,
+        AdapterError::Catalog(error) if matches!(&error.kind,
+            mz_catalog::memory::error::ErrorKind::Durable(
+                mz_catalog::durable::DurableCatalogError::CatalogOutOfSync { .. }
+            )))
+        {
+            return Err(error);
+        }
+        info!(%error, "refreshing bootstrap selections after catalog contention");
+        let updates = self.catalog_mut().sync_to_current_updates().await?;
+        if self.catalog().transient_revision() != revision {
+            return Err(error);
+        }
+        Box::pin(self.apply_catalog_implications(None, updates, false)).await
+    }
+
     /// Initializes coordinator state based on the contained catalog. Must be
     /// called after creating the coordinator and before calling the
     /// `Coordinator::serve` method.
     #[instrument(name = "coord::bootstrap")]
     pub(crate) async fn bootstrap(
         &mut self,
-        boot_ts: Timestamp,
-        migrated_storage_collections_0dt: BTreeSet<CatalogItemId>,
-        hydrate_migrated_mvs: bool,
-        mut builtin_table_updates: Vec<BuiltinTableUpdate>,
+        initial_builtin_table_updates: Vec<BuiltinTableUpdate>,
+        initialized_catalog: bool,
         cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
         uncached_local_exprs: BTreeMap<GlobalId, LocalExpressions>,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<Arc<crate::query_client::QueryClient>, AdapterError> {
+        let mut builtin_table_updates = BootstrapBuiltinTableUpdates {
+            snapshot: initial_builtin_table_updates,
+            ..Default::default()
+        };
         let bootstrap_start = Instant::now();
         info!("startup: coordinator init: bootstrap beginning");
         info!("startup: coordinator init: bootstrap: preamble beginning");
@@ -2515,25 +2676,10 @@ impl Coordinator {
         mz_metrics::update_dyncfg(&system_config.dyncfg_updates());
 
         // Inform the controllers about their initial configuration.
-        let compute_config = flags::compute_config(system_config);
         let storage_config = flags::storage_config(system_config);
-        let scheduling_config = flags::orchestrator_scheduling_config(system_config);
-        let dyncfg_updates = system_config.dyncfg_updates();
-        self.controller.compute.update_configuration(compute_config);
         self.controller.storage.update_parameters(storage_config);
-        self.controller
-            .update_orchestrator_scheduling_config(scheduling_config);
-        self.controller.update_configuration(dyncfg_updates);
 
-        // Install the replica-local scoped overrides before creating any
-        // replica below. Parts of a replica's configuration (its `TimelyConfig`,
-        // its expiration offset) are resolved once, when the controller
-        // provisions the replica, and must see its overrides at that point. The
-        // push after the creation loop cannot serve this purpose, because those
-        // values are frozen by then.
-        let replica_dyncfg_overrides = self.replica_dyncfg_overrides();
-        self.controller
-            .update_replica_dyncfg_overrides(replica_dyncfg_overrides);
+        self.update_arithmetic_behavior();
 
         // Skip the credit consumption check at bootstrap under DisableClusterCreation behavior:
         // this codepath validates existing replicas at startup, not cluster creation, so it
@@ -2560,42 +2706,17 @@ impl Coordinator {
         let mut policies_to_set: BTreeMap<CompactionWindow, CollectionIdBundle> =
             Default::default();
 
-        let enable_worker_core_affinity =
-            self.catalog().system_config().enable_worker_core_affinity();
         for instance in self.catalog.clusters() {
-            self.controller.create_cluster(
-                instance.id,
-                ClusterConfig {
-                    arranged_logs: instance.log_indexes.clone(),
-                    workload_class: instance.config.workload_class.clone(),
-                },
-            )?;
+            self.controller
+                .create_cluster(instance.id, instance.config.workload_class.clone());
             for replica in instance.replicas() {
-                let role = instance.role();
                 self.controller.create_replica(
                     instance.id,
                     replica.replica_id,
-                    instance.name.clone(),
-                    replica.name.clone(),
-                    role,
                     replica.config.clone(),
-                    enable_worker_core_affinity,
                 )?;
             }
         }
-
-        // Now that the compute instances and their replicas exist, push the
-        // replica-local scoped overrides into the controllers so existing
-        // replicas observe them at startup. The scoped (per-cluster and
-        // per-replica) working copy was restored from the durable cache into
-        // `CatalogState` while opening the catalog, so the last-known values are
-        // in effect before the first parameter sync and through a sync outage.
-        // This must run after the creation loop above: the push iterates the
-        // controller's instances, so before they exist it is a no-op. It also
-        // runs before dataflows are rendered later in bootstrap, so render-frozen
-        // replica flags take effect. The cluster-coherent layer is read at plan
-        // time.
-        self.push_replica_dyncfg_overrides();
 
         info!(
             "startup: coordinator init: bootstrap: preamble complete in {:?}",
@@ -2604,18 +2725,11 @@ impl Coordinator {
 
         let init_storage_collections_start = Instant::now();
         info!("startup: coordinator init: bootstrap: storage collections init beginning");
-        self.bootstrap_storage_collections(&migrated_storage_collections_0dt)
-            .await;
+        self.bootstrap_storage_collections().await;
         info!(
             "startup: coordinator init: bootstrap: storage collections init complete in {:?}",
             init_storage_collections_start.elapsed()
         );
-
-        // The storage controller knows about the introspection collections now, so we can start
-        // sinking introspection updates in the compute controller. It makes sense to do that as
-        // soon as possible, to avoid updates piling up in the compute controller's internal
-        // buffers.
-        self.controller.start_compute_introspection_sink();
 
         let sorting_start = Instant::now();
         info!("startup: coordinator init: bootstrap: sorting catalog entries");
@@ -2627,7 +2741,150 @@ impl Coordinator {
 
         let optimize_dataflows_start = Instant::now();
         info!("startup: coordinator init: bootstrap: optimize dataflow plans beginning");
-        let uncached_global_exps = self.bootstrap_dataflow_plans(&entries, cached_global_exprs)?;
+        let mut index_timeline_holds = ReadHolds::new();
+        // Keep construction separate from activation. Bootstrap read policies
+        // still use their initialization holds until the late client handoff.
+        let bootstrap_client = {
+            let expected = Self::adapter_execution_predecessor(self.catalog(), self.adapter_id);
+            let incarnations = self
+                .bootstrap_catalog_transact(
+                    vec![crate::catalog::Op::CreateClientIncarnation {
+                        realization: mz_catalog::durable::objects::ClientRealization::Adapter(
+                            self.adapter_id,
+                        ),
+                        expected,
+                    }],
+                    &mut builtin_table_updates,
+                )
+                .await?;
+            let incarnation = incarnations
+                .created_client_incarnations
+                .into_iter()
+                .next()
+                .expect("created bootstrap client");
+            let requirements = self
+                .catalog()
+                .state()
+                .client_read_requirements()
+                .iter()
+                .filter_map(|(&(owner, id), &frontier)| {
+                    (owner == incarnation).then_some((id, frontier))
+                })
+                .collect();
+            self.build_query_client(incarnation, requirements).await?
+        };
+        {
+            let client = &bootstrap_client;
+            let indexes: BTreeSet<_> = entries
+                .iter()
+                .filter_map(|entry| match entry.item() {
+                    CatalogItem::Index(index)
+                        if self
+                            .catalog()
+                            .state()
+                            .collection_compaction_bounds()
+                            .contains_key(&index.global_id()) =>
+                    {
+                        Some(index.global_id())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !indexes.is_empty() {
+                // Own the serving window throughout bootstrap, including plan reuse.
+                let state = self.catalog().state().clone();
+                let publication = self
+                    .prepare_admission_timeline_publication(
+                        Arc::clone(client),
+                        read_protection::AdmissionTimelineSource::Catalog(&state),
+                        indexes,
+                    )
+                    .await?;
+                let result = self
+                    .bootstrap_catalog_transact(vec![publication.op()], &mut builtin_table_updates)
+                    .await;
+                index_timeline_holds.extend(publication.finish(result.as_ref().ok()));
+                result?;
+            }
+        }
+        let selections = Box::pin(self.bootstrap_replica_metric_sink_selections()).await?;
+        if !selections.is_empty() {
+            self.bootstrap_catalog_transact(selections, &mut builtin_table_updates)
+                .await?;
+        }
+        let mut candidates = cached_global_exprs;
+        let mut written_ids = BTreeSet::new();
+        {
+            let build = self.catalog().state().written_plan_namespace();
+            let revisions: Vec<_> = self
+                .catalog()
+                .state()
+                .written_plans()
+                .iter()
+                .filter(|((id, version), _)| {
+                    version == &build && self.catalog().try_get_entry_by_global_id(id).is_some()
+                })
+                .map(|((id, _), selection)| (*id, selection.revision))
+                .collect();
+            let written = self.catalog().read_written_plans(revisions.clone()).await?;
+            if written.len() != revisions.len() {
+                return Err(AdapterError::internal(
+                    "bootstrap written plans",
+                    "selected plan is missing",
+                ));
+            }
+            written_ids.extend(written.iter().filter_map(|(id, plan)| {
+                plan.collection_imports()
+                    .all(|input| self.catalog().try_get_entry_by_global_id(input).is_some())
+                    .then_some(*id)
+            }));
+            candidates.extend(written);
+        }
+        let mut prepared = candidates.clone();
+        let mut plan_holds = Vec::new();
+        let (uncached_global_exps, admitted_ids, admission_holds) = self
+            .bootstrap_dataflow_plans(
+                &entries,
+                candidates,
+                &written_ids,
+                &bootstrap_client,
+                &mut builtin_table_updates,
+                &mut plan_holds,
+            )
+            .await?;
+        let planning_revision = self.catalog().transient_revision();
+        written_ids.extend(admitted_ids);
+        index_timeline_holds.extend(admission_holds);
+        {
+            prepared.extend(uncached_global_exps.clone());
+            prepared.retain(|id, _| {
+                !written_ids.contains(id)
+                    && self.catalog().try_get_physical_plan(id).is_some()
+                    && self.catalog().try_get_entry_by_global_id(id).is_some_and(
+                        |entry| match entry.item() {
+                            CatalogItem::Index(index) => index.global_id() == *id,
+                            CatalogItem::MaterializedView(mv) => mv.global_id_writes() == *id,
+                            CatalogItem::MetricSink(sink) => sink.global_id == *id,
+                            _ => false,
+                        },
+                    )
+            });
+            if !prepared.is_empty() {
+                index_timeline_holds.extend(
+                    self.commit_bootstrap_plans(
+                        prepared,
+                        &bootstrap_client,
+                        planning_revision,
+                        None,
+                        &mut builtin_table_updates,
+                    )
+                    .await?,
+                );
+            }
+        }
+        drop(plan_holds);
+        self.publish_bootstrap_read_protection(&bootstrap_client, &mut builtin_table_updates)
+            .await?;
         info!(
             "startup: coordinator init: bootstrap: optimize dataflow plans complete in {:?}",
             optimize_dataflows_start.elapsed()
@@ -2638,17 +2895,6 @@ impl Coordinator {
             uncached_local_exprs.into_iter().collect(),
             uncached_global_exps.into_iter().collect(),
             Default::default(),
-        );
-
-        // Select dataflow as-ofs. This step relies on the storage collections created by
-        // `bootstrap_storage_collections` and the dataflow plans created by
-        // `bootstrap_dataflow_plans`.
-        let bootstrap_as_ofs_start = Instant::now();
-        info!("startup: coordinator init: bootstrap: dataflow as-of bootstrapping beginning");
-        let dataflow_read_holds = self.bootstrap_dataflow_as_ofs().await;
-        info!(
-            "startup: coordinator init: bootstrap: dataflow as-of bootstrapping complete in {:?}",
-            bootstrap_as_ofs_start.elapsed()
         );
 
         let postamble_start = Instant::now();
@@ -2662,6 +2908,8 @@ impl Coordinator {
         let mut privatelink_connections = BTreeMap::new();
 
         for entry in &entries {
+            self.publish_bootstrap_read_protection(&bootstrap_client, &mut builtin_table_updates)
+                .await?;
             debug!(
                 "coordinator init: installing {} {}",
                 entry.item().typ(),
@@ -2729,24 +2977,19 @@ impl Coordinator {
                         if self.catalog().state().system_config().enable_mz_notices() {
                             // Collect optimization hint updates.
                             self.catalog().state().pack_optimizer_notices(
-                                &mut builtin_table_updates,
+                                builtin_table_updates.notices(idx.global_id()),
                                 df_meta.optimizer_notices.iter(),
                                 Diff::ONE,
                             );
                         }
 
-                        // What follows is morally equivalent to `self.ship_dataflow(df, idx.cluster_id)`,
-                        // but we cannot call that as it will also downgrade the read hold on the index.
+                        // Retain serving-timeline windows for declared exports,
+                        // independently of replica installation.
                         policy_entry
                             .compute_ids
                             .entry(idx.cluster_id)
                             .or_insert_with(Default::default)
                             .extend(df_desc.export_ids());
-
-                        self.controller
-                            .compute
-                            .create_dataflow(idx.cluster_id, df_desc, None)
-                            .unwrap_or_terminate("cannot fail to create dataflows");
                     }
                 }
                 CatalogItem::View(_) => (),
@@ -2762,26 +3005,6 @@ impl Coordinator {
                         .storage_ids
                         .extend(mview.global_ids());
 
-                    let mut df_desc = self
-                        .catalog()
-                        .try_get_physical_plan(&mview.global_id_writes())
-                        .expect("added in `bootstrap_dataflow_plans`")
-                        .clone();
-
-                    if let Some(initial_as_of) = mview.initial_as_of.clone() {
-                        df_desc.set_initial_as_of(initial_as_of);
-                    }
-
-                    // If we have a refresh schedule that has a last refresh, then set the `until` to the last refresh.
-                    let until = mview
-                        .refresh_schedule
-                        .as_ref()
-                        .and_then(|s| s.last_refresh())
-                        .and_then(|r| r.try_step_forward());
-                    if let Some(until) = until {
-                        df_desc.until.meet_assign(&Antichain::from_elem(until));
-                    }
-
                     let df_meta = self
                         .catalog()
                         .try_get_dataflow_metainfo(&mview.global_id_writes())
@@ -2790,48 +3013,13 @@ impl Coordinator {
                     if self.catalog().state().system_config().enable_mz_notices() {
                         // Collect optimization hint updates.
                         self.catalog().state().pack_optimizer_notices(
-                            &mut builtin_table_updates,
+                            builtin_table_updates.notices(mview.global_id_writes()),
                             df_meta.optimizer_notices.iter(),
                             Diff::ONE,
                         );
                     }
-
-                    self.ship_dataflow(df_desc, mview.cluster_id, mview.target_replica)
-                        .await;
-
-                    // A pending `REPLACEMENT FOR` MV must stay read-only until
-                    // `ALTER ... APPLY REPLACEMENT` swaps it in. Unrelated to the
-                    // builtin-migration `Replacement` mechanism below.
-                    if mview.replacement_target.is_none() {
-                        let gid = mview.global_id_writes();
-                        if hydrate_migrated_mvs
-                            && migrated_storage_collections_0dt.contains(&entry.id())
-                        {
-                            // `migrated_storage_collections_0dt` is `Replacement`-migrated items
-                            // only, so this is a fresh shard we own: nothing else writes it, and
-                            // writing it while read-only hydrates the MV and its dependents before
-                            // cut-over. An `Evolution`-migrated MV reuses the leader's live shard
-                            // and must never reach here.
-                            //
-                            // A *new* builtin MV gets no such treatment: its shard allocation
-                            // lives only in this read-only savepoint, so the promoted leader
-                            // allocates a different shard and discards whatever we wrote.
-                            self.controller
-                                .compute
-                                .allow_writes_in_read_only(mview.cluster_id, gid)
-                                .unwrap_or_terminate("allow_writes cannot fail");
-                        } else {
-                            self.allow_writes(mview.cluster_id, gid);
-                        }
-                    }
                 }
                 CatalogItem::MetricSink(metric_sink) => {
-                    let df_desc = self
-                        .catalog()
-                        .try_get_physical_plan(&metric_sink.global_id)
-                        .expect("added in `bootstrap_dataflow_plans`")
-                        .clone();
-
                     let df_meta = self
                         .catalog()
                         .try_get_dataflow_metainfo(&metric_sink.global_id)
@@ -2840,16 +3028,13 @@ impl Coordinator {
                     if self.catalog().state().system_config().enable_mz_notices() {
                         // Collect optimization hint updates.
                         self.catalog().state().pack_optimizer_notices(
-                            &mut builtin_table_updates,
+                            builtin_table_updates.notices(metric_sink.global_id),
                             df_meta.optimizer_notices.iter(),
                             Diff::ONE,
                         );
                     }
 
-                    // No read policy to set: the export is a sink, not a readable collection, so
-                    // `ship_dataflow` has no index export to initialize a policy for.
-                    self.ship_dataflow(df_desc, metric_sink.cluster_id, None)
-                        .await;
+                    // Sinks have no readable exports requiring serving-timeline windows.
                 }
                 CatalogItem::Sink(sink) => {
                     policies_to_set
@@ -2902,90 +3087,11 @@ impl Coordinator {
             }
         }
 
-        // Having installed all entries, creating all constraints, we can now drop read holds and
-        // relax read policies.
-        drop(dataflow_read_holds);
         // TODO -- Improve `initialize_read_policies` API so we can avoid calling this in a loop.
         for (cw, policies) in policies_to_set {
             self.initialize_read_policies(&policies, cw).await;
         }
-
-        // Expose mapping from T-shirt sizes to actual sizes
-        builtin_table_updates.extend(
-            self.catalog().state().resolve_builtin_table_updates(
-                self.catalog().state().pack_all_replica_size_updates(),
-            ),
-        );
-
-        debug!("startup: coordinator init: bootstrap: initializing migrated builtin tables");
-        // When 0dt is enabled, we create new shards for any migrated builtin storage collections.
-        // In read-only mode, the migrated builtin tables (which are a subset of migrated builtin
-        // storage collections) need to be back-filled so that any dependent dataflow can be
-        // hydrated. Additionally, these shards are not registered with the txn-shard, and cannot
-        // be registered while in read-only, so they are written to directly.
-        let migrated_updates_fut = if self.controller.read_only() {
-            let min_timestamp = Timestamp::minimum();
-            let migrated_builtin_table_updates: Vec<_> = builtin_table_updates
-                .extract_if(.., |update| {
-                    let gid = self.catalog().get_entry(&update.id).latest_global_id();
-                    migrated_storage_collections_0dt.contains(&update.id)
-                        && self
-                            .controller
-                            .storage_collections
-                            .collection_frontiers(gid)
-                            .expect("all tables are registered")
-                            .write_frontier
-                            .elements()
-                            == &[min_timestamp]
-                })
-                .collect();
-            if migrated_builtin_table_updates.is_empty() {
-                futures::future::ready(()).boxed()
-            } else {
-                // Group all updates per-table.
-                let mut grouped_appends: BTreeMap<GlobalId, Vec<TableData>> = BTreeMap::new();
-                for update in migrated_builtin_table_updates {
-                    let gid = self.catalog().get_entry(&update.id).latest_global_id();
-                    grouped_appends.entry(gid).or_default().push(update.data);
-                }
-                info!(
-                    "coordinator init: rehydrating migrated builtin tables in read-only mode: {:?}",
-                    grouped_appends.keys().collect::<Vec<_>>()
-                );
-
-                // Consolidate Row data, staged batches must already be consolidated.
-                let mut all_appends = Vec::with_capacity(grouped_appends.len());
-                for (item_id, table_data) in grouped_appends.into_iter() {
-                    let mut all_rows = Vec::new();
-                    let mut all_data = Vec::new();
-                    for data in table_data {
-                        match data {
-                            TableData::Rows(rows) => all_rows.extend(rows),
-                            TableData::Batches(_) => all_data.push(data),
-                        }
-                    }
-                    differential_dataflow::consolidation::consolidate(&mut all_rows);
-                    all_data.push(TableData::Rows(all_rows));
-
-                    // TODO(parkmycar): Use SmallVec throughout.
-                    all_appends.push((item_id, all_data));
-                }
-
-                let fut = self
-                    .controller
-                    .storage
-                    .append_table(min_timestamp, boot_ts.step_forward(), all_appends)
-                    .expect("cannot fail to append");
-                async {
-                    fut.await
-                        .expect("One-shot shouldn't be dropped during bootstrap")
-                        .unwrap_or_terminate("cannot fail to append")
-                }
-                .boxed()
-            }
-        } else {
-            futures::future::ready(()).boxed()
-        };
+        self.adopt_admission_timeline_holds(index_timeline_holds);
 
         info!(
             "startup: coordinator init: bootstrap: postamble complete in {:?}",
@@ -2995,18 +3101,15 @@ impl Coordinator {
         let builtin_update_start = Instant::now();
         info!("startup: coordinator init: bootstrap: generate builtin updates beginning");
 
-        if self.controller.read_only() {
-            info!(
-                "coordinator init: bootstrap: stashing builtin table updates while in read-only mode"
-            );
-
-            self.buffered_builtin_table_updates
-                .as_mut()
-                .expect("in read-only mode")
-                .append(&mut builtin_table_updates);
-        } else {
-            self.bootstrap_tables(&entries, builtin_table_updates).await;
-        };
+        self.publish_bootstrap_read_protection(&bootstrap_client, &mut builtin_table_updates)
+            .await?;
+        if self.catalog().state().catalog_read_protection_enabled() && !initialized_catalog {
+            // Only the fresh initializer seeds shared projections. Originating
+            // bootstrap transaction diffs remain in the separate committed bucket.
+            builtin_table_updates.snapshot.clear();
+        }
+        self.bootstrap_tables(&entries, builtin_table_updates.into_updates())
+            .await;
         info!(
             "startup: coordinator init: bootstrap: generate builtin updates complete in {:?}",
             builtin_update_start.elapsed()
@@ -3028,7 +3131,6 @@ impl Coordinator {
 
             let next_user_item_id = catalog.get_next_user_item_id().await?;
             let next_system_item_id = catalog.get_next_system_item_id().await?;
-            let read_only = self.controller.read_only();
             // Fetch all IDs from the catalog to future-proof against other
             // things using secrets. Today, SECRET and CONNECTION objects use
             // secrets_controller.ensure, but more things could in the future
@@ -3038,12 +3140,6 @@ impl Coordinator {
             let secrets_controller = Arc::clone(secrets_controller);
 
             spawn(|| "cleanup-orphaned-secrets", async move {
-                if read_only {
-                    info!(
-                        "coordinator init: not cleaning up orphaned secrets while in read-only mode"
-                    );
-                    return;
-                }
                 info!("coordinator init: cleaning up orphaned secrets");
 
                 match secrets_controller.list().await {
@@ -3084,162 +3180,71 @@ impl Coordinator {
             cleanup_secrets_start.elapsed()
         );
 
-        // Run all of our final steps concurrently.
-        let final_steps_start = Instant::now();
-        info!(
-            "startup: coordinator init: bootstrap: migrate builtin tables in read-only mode beginning"
-        );
-        migrated_updates_fut
-            .instrument(info_span!("coord::bootstrap::final"))
-            .await;
-
         debug!(
             "startup: coordinator init: bootstrap: announcing completion of initialization to controller"
         );
         // Announce the completion of initialization.
         self.controller.initialization_complete();
 
-        // Initialize unified introspection.
-        self.bootstrap_introspection_subscribes().await;
-
-        // Install the curated metric sinks on every replica.
-        self.bootstrap_metric_sinks().await;
-
-        info!(
-            "startup: coordinator init: bootstrap: migrate builtin tables in read-only mode complete in {:?}",
-            final_steps_start.elapsed()
-        );
-
         info!(
             "startup: coordinator init: bootstrap complete in {:?}",
             bootstrap_start.elapsed()
         );
-        Ok(())
+        Ok(bootstrap_client)
     }
 
-    /// Prepares tables for writing by resetting them to a known state and
-    /// appending the given builtin table updates. The timestamp oracle
-    /// will be advanced to the write timestamp of the append when this
-    /// method returns.
-    #[allow(clippy::async_yields_async)]
+    /// Completes WAL progress and publishes committed builtin updates before serving.
+    /// Shared table contents belong to their publishers and are never reset by joiners.
     #[instrument]
     async fn bootstrap_tables(
         &mut self,
         entries: &[CatalogEntry],
-        mut builtin_table_updates: Vec<BuiltinTableUpdate>,
+        builtin_table_updates: Vec<BuiltinTableUpdate>,
     ) {
-        /// Smaller helper struct of metadata for bootstrapping tables.
-        struct TableMetadata<'a> {
-            id: CatalogItemId,
-            name: &'a QualifiedItemName,
-            table: &'a Table,
-        }
-
-        // Filter our entries down to just tables.
-        let table_metas: Vec<_> = entries
-            .into_iter()
-            .filter_map(|entry| {
-                entry.table().map(|table| TableMetadata {
-                    id: entry.id(),
-                    name: entry.name(),
-                    table,
-                })
-            })
+        let table_ids: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry.table().map(|table| table.global_id_writes()))
             .collect();
 
-        // Append empty batches to advance the timestamp of all tables.
+        // Establish completed WAL progress, not exclusive table ownership.
+        // Peers may advance the WAL between allocation and append. Retry with a
+        // fresh allocation and repeat the catalog retirement check each time.
         debug!("coordinator init: advancing all tables to current timestamp");
-        let WriteTimestamp {
-            timestamp: write_ts,
-            advance_to,
-        } = self.get_local_write_ts().await;
-        let appends = table_metas
-            .iter()
-            .map(|meta| (meta.table.global_id_writes(), Vec::new()))
-            .collect();
-        // Append the tables in the background. We apply the write timestamp before getting a read
-        // timestamp and reading a snapshot of each table, so the snapshots will block on their own
-        // until the appends are complete.
-        let table_fence_rx = self
-            .controller
-            .storage
-            .append_table(write_ts.clone(), advance_to, appends)
-            .expect("invalid updates");
-
-        self.apply_local_write(write_ts).await;
-
-        // Add builtin table updates the clear the contents of all system tables
-        debug!("coordinator init: resetting system tables");
-        let read_ts = self.get_local_read_ts().await;
-
-        let retained_across_restarts = BTreeSet::from([
+        let mut lower_bound = Timestamp::MIN;
+        loop {
+            let timestamp = self.get_local_write_ts().await;
+            if timestamp.timestamp < lower_bound {
+                tokio::task::yield_now().await;
+                continue;
+            }
             self.catalog()
-                .resolve_builtin_table(&MZ_STORAGE_USAGE_BY_SHARD),
-            self.catalog()
-                .resolve_builtin_table(&MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY),
-            self.catalog()
-                .resolve_builtin_table(&MZ_OBJECT_HYDRATION_HISTORY),
-            self.catalog()
-                .resolve_builtin_table(&MZ_REPLICA_HYDRATION_HISTORY),
-        ]);
-
-        let mut retraction_tasks = Vec::new();
-        let system_tables: Vec<_> = table_metas
-            .iter()
-            .filter(|meta| meta.id.is_system() && !retained_across_restarts.contains(&meta.id))
-            .collect();
-
-        for system_table in system_tables {
-            let table_id = system_table.id;
-            let full_name = self.catalog().resolve_full_name(system_table.name, None);
-            debug!("coordinator init: resetting system table {full_name} ({table_id})");
-
-            // Fetch the current contents of the table for retraction.
-            let snapshot_fut = self
-                .controller
-                .storage_collections
-                .snapshot_cursor(system_table.table.global_id_writes(), read_ts);
-            let batch_fut = self
-                .controller
-                .storage_collections
-                .create_update_builder(system_table.table.global_id_writes());
-
-            let task = spawn(|| format!("snapshot-{table_id}"), async move {
-                // Create a TimestamplessUpdateBuilder.
-                let mut batch = batch_fut
-                    .await
-                    .unwrap_or_terminate("cannot fail to create a batch for a BuiltinTable");
-                tracing::info!(?table_id, "starting snapshot");
-                // Get a cursor which will emit a consolidated snapshot.
-                let mut snapshot_cursor = snapshot_fut
-                    .await
-                    .unwrap_or_terminate("cannot fail to snapshot");
-
-                // Retract the current contents, spilling into our builder.
-                while let Some(values) = snapshot_cursor.next().await {
-                    for (key, _t, d) in values {
-                        let d_invert = d.neg();
-                        batch.add(&key, &(), &d_invert).await;
-                    }
+                .upper_handle()
+                .advance_upper(timestamp.advance_to)
+                .await
+                .unwrap_or_terminate("unable to advance catalog upper for bootstrap snapshot");
+            let appends = table_ids.iter().map(|id| (*id, Vec::new())).collect();
+            match self
+                .table_write_handle
+                .append(timestamp.timestamp, timestamp.advance_to, appends)
+                .await
+                .expect("bootstrap owns the table write outcome")
+            {
+                Ok(()) => {
+                    self.apply_local_write(timestamp.timestamp).await;
+                    break;
                 }
-                tracing::info!(?table_id, "finished snapshot");
-
-                let batch = batch.finish().await;
-                BuiltinTableUpdate::batch(table_id, batch)
-            });
-            retraction_tasks.push(task);
+                Err(mz_storage_types::controller::StorageError::InvalidUppers(uppers)) => {
+                    lower_bound = uppers
+                        .iter()
+                        .flat_map(|upper| upper.current_upper.elements().iter().copied())
+                        .max()
+                        .unwrap_or(timestamp.advance_to);
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => Err::<(), _>(error)
+                    .unwrap_or_terminate("cannot establish bootstrap table progress"),
+            }
         }
-
-        let retractions_res = futures::future::join_all(retraction_tasks).await;
-        for retractions in retractions_res {
-            builtin_table_updates.push(retractions);
-        }
-
-        // Now that the snapshots are complete, the appends must also be complete.
-        table_fence_rx
-            .await
-            .expect("One-shot shouldn't be dropped during bootstrap")
-            .unwrap_or_terminate("cannot fail to append");
 
         info!("coordinator init: sending builtin table updates");
         let builtin_updates_fut = self.builtin_table_update().execute(builtin_table_updates);
@@ -3253,18 +3258,10 @@ impl Coordinator {
     /// This method takes care of collection creation, as well as migration of existing
     /// collections.
     ///
-    /// Creating all storage collections in a single `create_collections` call, rather than on
-    /// demand, is more efficient as it reduces the number of writes to durable storage. It also
-    /// allows subsequent bootstrap logic to fetch metadata (such as frontiers) of arbitrary
-    /// storage collections, without needing to worry about dependency order.
-    ///
-    /// `migrated_storage_collections` is a set of builtin storage collections that have been
-    /// migrated and should be handled specially.
+    /// Registers shared-shard aliases together, with prerequisites installed first wherever
+    /// possible. Subsequent bootstrap logic can fetch metadata of arbitrary storage collections.
     #[instrument]
-    async fn bootstrap_storage_collections(
-        &mut self,
-        migrated_storage_collections: &BTreeSet<CatalogItemId>,
-    ) {
+    async fn bootstrap_storage_collections(&mut self) {
         let catalog = self.catalog();
 
         let source_desc = |object_id: GlobalId,
@@ -3352,21 +3349,7 @@ impl Coordinator {
                 CatalogItem::Table(table) => {
                     match &table.data_source {
                         TableDataSource::TableWrites { defaults: _ } => {
-                            let versions: BTreeMap<_, _> = table
-                                .collection_descs()
-                                .map(|(gid, version, desc)| (version, (gid, desc)))
-                                .collect();
-                            let collection_descs = versions.iter().map(|(version, (gid, desc))| {
-                                let next_version = version.bump();
-                                let primary_collection =
-                                    versions.get(&next_version).map(|(gid, _desc)| gid).copied();
-                                let mut collection_desc =
-                                    CollectionDescription::for_table(desc.clone());
-                                collection_desc.primary = primary_collection;
-
-                                (*gid, collection_desc)
-                            });
-                            collections.extend(collection_descs);
+                            collections.extend(Self::table_collection_descriptions(table));
                         }
                         TableDataSource::DataSource {
                             desc: data_source_desc,
@@ -3391,25 +3374,7 @@ impl Coordinator {
                     };
                 }
                 CatalogItem::MaterializedView(mv) => {
-                    // Applying a replacement preserves the ownership link established when the
-                    // replacement was created. The oldest collection owns the shard, each applied
-                    // replacement points to its predecessor, and a pending replacement starts by
-                    // pointing to its target's latest collection.
-                    //
-                    // NOTE: Versioned tables chain in the opposite direction because their latest
-                    // version owns the shard. Each chain matches its runtime replacement path.
-                    let mut primary = mv
-                        .replacement_target
-                        .map(|target_id| catalog.get_entry(&target_id).latest_global_id());
-                    let collection_descs = mv.collection_descs().map(|(gid, _version, desc)| {
-                        let mut collection_desc =
-                            CollectionDescription::for_other(desc, mv.initial_as_of.clone());
-                        collection_desc.primary = primary;
-                        primary = Some(gid);
-                        (gid, collection_desc)
-                    });
-
-                    collections.extend(collection_descs);
+                    collections.extend(self.materialized_view_storage_collections(mv));
                     compute_collections.push((mv.global_id_writes(), mv.desc.latest()));
                 }
                 CatalogItem::Sink(sink) => {
@@ -3418,6 +3383,11 @@ impl Coordinator {
                         .relation_desc()
                         .expect("sinks can only be built on items with descs")
                         .into_owned();
+                    let as_of = self.catalog().state().maintained_read_requirements()
+                        [&sink.global_id()]
+                        .frontier
+                        .into_iter()
+                        .collect();
                     let collection_desc = CollectionDescription {
                         // TODO(sinks): make generic once we have more than one sink type.
                         desc: KAFKA_PROGRESS_DESC.clone(),
@@ -3431,7 +3401,7 @@ impl Coordinator {
                                         .clone()
                                         .into_inline_connection(self.catalog().state()),
                                     envelope: sink.envelope,
-                                    as_of: Antichain::from_elem(Timestamp::minimum()),
+                                    as_of,
                                     with_snapshot: sink.with_snapshot,
                                     version: sink.version,
                                     from_storage_metadata: (),
@@ -3460,19 +3430,9 @@ impl Coordinator {
             }
         }
 
-        let register_ts = if self.controller.read_only() {
-            self.get_local_read_ts().await
-        } else {
-            // Getting a write timestamp bumps the write timestamp in the
-            // oracle, which we're not allowed in read-only mode.
-            self.get_local_write_ts().await.timestamp
-        };
+        let register_ts = self.get_local_write_ts().await.timestamp;
 
         let storage_metadata = self.catalog.state().storage_metadata();
-        let migrated_storage_collections = migrated_storage_collections
-            .into_iter()
-            .flat_map(|item_id| self.catalog.get_entry(item_id).global_ids())
-            .collect();
 
         // Before possibly creating collections, make sure their schemas are correct.
         //
@@ -3493,15 +3453,19 @@ impl Coordinator {
         //
         // To avoid violating frontier invariants, we need to bump their sinces to times greater
         // than all of their upstream storage inputs. To know the since of a storage input, it has
-        // to be registered with the storage controller first. Thus we register collections in
-        // layers: Each iteration registers the collections whose dependencies are all already
-        // registered.
+        // to be registered with the storage controller first.
         let mut pending: BTreeMap<_, _> = collections.into_iter().collect();
 
-        // Precompute storage-collection dependencies for each collection.
-        let transitive_dep_gids: BTreeMap<_, _> = pending
-            .keys()
-            .map(|gid| {
+        // Only ungoverned builtins need transitive frontiers. Registration ordering uses direct
+        // catalog edges, including non-storage objects, rather than expanding user reachability.
+        let builtin_dep_gids: BTreeMap<_, _> = pending
+            .iter()
+            .filter(|(gid, collection)| {
+                gid.is_system()
+                    && collection.since.is_none()
+                    && !storage_metadata.compaction_bounds.contains_key(*gid)
+            })
+            .map(|(gid, _)| {
                 let entry = self.catalog.get_entry_by_global_id(gid);
                 let item_id = entry.id();
                 let deps = self.catalog.state().transitive_uses(item_id);
@@ -3517,32 +3481,47 @@ impl Coordinator {
             })
             .collect();
 
-        let mut created_gids = Vec::new();
+        let dependencies = self
+            .catalog
+            .entries()
+            .map(|entry| (entry.id(), entry.uses()))
+            .collect();
+        let batches = storage_bootstrap::registration_batches(
+            &dependencies,
+            pending.keys().map(|gid| {
+                (
+                    *gid,
+                    self.catalog.get_entry_by_global_id(gid).id(),
+                    storage_metadata.collection_metadata[gid],
+                )
+            }),
+        );
 
-        while !pending.is_empty() {
-            // Drain collections whose dependencies have all been registered already
-            // (i.e., are not in `pending`).
-            let ready_gids: BTreeSet<_> = pending
-                .keys()
-                .filter(|gid| {
-                    let mut deps = transitive_dep_gids[gid].iter();
-                    !deps.any(|dep_gid| pending.contains_key(dep_gid))
+        for batch in batches {
+            let mut ready: Vec<_> = batch
+                .into_iter()
+                .map(|gid| {
+                    let collection = pending.remove(&gid).expect("registered exactly once");
+                    (gid, collection)
                 })
-                .copied()
-                .collect();
-            let mut ready: Vec<_> = pending
-                .extract_if(.., |gid, _| ready_gids.contains(gid))
                 .collect();
 
             // Bump sinces of builtin collections.
             for (gid, collection) in &mut ready {
+                // Governed collections recover their persisted readability. Pristine
+                // builtin MVs initialize from committed birth permission in storage.
+                if storage_metadata.compaction_bounds.contains_key(gid) {
+                    continue;
+                }
                 // Don't silently overwrite an explicitly specified `since`.
                 if !gid.is_system() || collection.since.is_some() {
                     continue;
                 }
 
                 let mut derived_since = Antichain::from_elem(Timestamp::MIN);
-                for dep_gid in &transitive_dep_gids[gid] {
+                // Builtins cannot depend on user objects or be replacement targets, so their
+                // prerequisites cannot be co-registered in a replacement-induced cycle.
+                for dep_gid in &builtin_dep_gids[gid] {
                     let (since, _) = self
                         .controller
                         .storage
@@ -3553,41 +3532,49 @@ impl Coordinator {
                 collection.since = Some(derived_since);
             }
 
-            if ready.is_empty() {
-                soft_panic_or_log!(
-                    "cycle in storage collections: {:?}",
-                    pending.keys().collect::<Vec<_>>(),
-                );
-                // We get here only due to a bug. Rather than crash-looping, we try our best to
-                // reach a sane state by attempting to register all the remaining collections at
-                // once.
-                ready = mem::take(&mut pending).into_iter().collect();
-            }
-
-            created_gids.extend(ready.iter().map(|(gid, _collection)| *gid));
-
+            self.register_adapter_storage_collections(&ready).await;
             self.controller
                 .storage
                 .create_collections_for_bootstrap(
                     storage_metadata,
                     Some(register_ts),
                     ready,
-                    &migrated_storage_collections,
+                    &BTreeSet::new(),
+                    // Reconstructing existing sources is not a lifecycle transition.
+                    false,
                 )
                 .await
                 .unwrap_or_terminate("cannot fail to create collections");
         }
 
-        // Register txn-wal tables before the later system-table snapshot.
-        self.controller
-            .storage
-            .register_table_collections(register_ts, created_gids)
-            .await
-            .unwrap_or_terminate("cannot fail to register tables");
+        let statistics_item = self
+            .catalog
+            .resolve_builtin_storage_collection(&mz_catalog::builtin::MZ_SOURCE_STATISTICS_RAW);
+        let statistics_id = self.catalog.get_entry(&statistics_item).latest_global_id();
+        self.adapter_storage
+            .initialize_statistics(
+                self.persist_client.clone(),
+                statistics_id,
+                mz_storage_types::controller::CollectionMetadata {
+                    persist_location: self.query_persist_location.clone(),
+                    data_shard: storage_metadata
+                        .get_collection_shard(statistics_id)
+                        .expect("statistics have committed shard metadata"),
+                    relation_desc: mz_storage_client::statistics::MZ_SOURCE_STATISTICS_RAW_DESC
+                        .clone(),
+                    txns_shard: None,
+                },
+                mz_storage_types::dyncfgs::STATISTICS_RETENTION_DURATION
+                    .get(self.storage_configuration.config_set()),
+                false,
+            )
+            .await;
 
-        if !self.controller.read_only() {
-            self.apply_local_write(register_ts).await;
-        }
+        // Startup already adopted table registration before constructing controllers.
+        // Complete this bootstrap timestamp without reinstalling local routes.
+        self.register_tables_via_committer(Vec::new()).await;
+
+        self.apply_local_write(register_ts).await;
     }
 
     /// Returns the current list of catalog entries, sorted into an appropriate order for
@@ -3597,9 +3584,17 @@ impl Coordinator {
     /// objects they index, to ensure that all dependants of these indexed objects can make use of
     /// the respective indexes.
     fn bootstrap_sort_catalog_entries(&self) -> Vec<CatalogEntry> {
+        self.sort_catalog_entries(self.catalog().entries().cloned())
+    }
+
+    /// Orders a dependency-closed set of entries, placing indexes directly after their inputs.
+    fn sort_catalog_entries(
+        &self,
+        entries: impl IntoIterator<Item = CatalogEntry>,
+    ) -> Vec<CatalogEntry> {
         let mut indexes_on = BTreeMap::<_, Vec<_>>::new();
         let mut non_indexes = Vec::new();
-        for entry in self.catalog().entries().cloned() {
+        for entry in entries {
             if let Some(index) = entry.index() {
                 let on = self.catalog().get_entry_by_global_id(&index.on);
                 indexes_on.entry(on.id()).or_default().push(entry);
@@ -3629,402 +3624,704 @@ impl Coordinator {
         result
     }
 
+    /// Builds an index plan and rendered notices from its catalog definition.
+    ///
+    /// All catalog reads, including notice rendering, use `catalog`. The compute
+    /// snapshot must contain the collections available for imports. The coordinator
+    /// supplies only optimizer metrics and transient IDs.
+    /// This does not select an `as_of`, install the dataflow, or cache the result.
+    fn build_index_dataflow_plan(
+        &self,
+        catalog: Arc<CatalogState>,
+        name: &QualifiedItemName,
+        index: &Index,
+        compute_instance: ComputeInstanceSnapshot,
+        optimizer_config: OptimizerConfig,
+    ) -> Result<GlobalExpressions, AdapterError> {
+        let global_id = index.global_id();
+        let mut optimizer = optimize::index::Optimizer::new(
+            Arc::<CatalogState>::clone(&catalog),
+            compute_instance,
+            global_id,
+            optimizer_config.clone(),
+            self.optimizer_metrics(),
+        );
+        let index_plan = optimize::index::Index::new(name.clone(), index.on, index.keys.to_vec());
+        let global_mir_plan = optimizer.optimize(index_plan)?;
+        let global_mir = global_mir_plan.df_desc().clone();
+        let global_lir_plan = optimizer.optimize(global_mir_plan)?;
+        let (physical_plan, metainfo) = global_lir_plan.unapply();
+        let notice_ids = std::iter::repeat_with(|| self.allocate_transient_id())
+            .map(|(_item_id, gid)| gid)
+            .take(metainfo.optimizer_notices.len())
+            .collect::<Vec<_>>();
+        let dataflow_metainfos = CatalogState::render_notices_core(
+            &catalog.for_system_session(),
+            (catalog.config().now)(),
+            &metainfo,
+            notice_ids,
+            Some(global_id),
+        );
+        Ok(GlobalExpressions {
+            global_mir,
+            physical_plan,
+            dataflow_metainfos,
+            optimizer_features: optimizer_config.features,
+            item_version: RelationVersion::root(),
+        })
+    }
+
+    /// Builds a materialized view plan and rendered notices from its catalog definition.
+    ///
+    /// All catalog reads, including notice rendering, use `catalog`. The compute
+    /// snapshot must contain the collections available for imports. The coordinator
+    /// supplies only optimizer metrics and transient IDs.
+    /// This does not select an `as_of`, install the dataflow, or cache the result.
+    fn build_materialized_view_dataflow_plan(
+        &self,
+        catalog: Arc<CatalogState>,
+        name: &QualifiedItemName,
+        mv: &MaterializedView,
+        compute_instance: ComputeInstanceSnapshot,
+        optimizer_config: OptimizerConfig,
+    ) -> Result<GlobalExpressions, AdapterError> {
+        let global_id = mv.global_id_writes();
+        let (_, internal_view_id) = self.allocate_transient_id();
+        let debug_name = catalog.resolve_full_name(name, None).to_string();
+        let mut optimizer = optimize::materialized_view::Optimizer::new(
+            Arc::<CatalogState>::clone(&catalog),
+            compute_instance,
+            global_id,
+            internal_view_id,
+            mv.desc.latest().iter_names().cloned().collect(),
+            mv.non_null_assertions.clone(),
+            mv.refresh_schedule.clone(),
+            debug_name,
+            optimizer_config.clone(),
+            self.optimizer_metrics(),
+        );
+
+        // Use the HIR SQL type because MIR SQL types may not be coherent.
+        let typ =
+            infer_sql_type_for_catalog(&mv.raw_expr, &mv.locally_optimized_expr.as_ref().clone());
+        let global_mir_plan =
+            optimizer.optimize((mv.locally_optimized_expr.as_ref().clone(), typ))?;
+        let global_mir = global_mir_plan.df_desc().clone();
+        let global_lir_plan = optimizer.optimize(global_mir_plan)?;
+        let (mut physical_plan, metainfo) = global_lir_plan.unapply();
+        physical_plan
+            .initial_storage_as_of
+            .clone_from(&mv.initial_as_of);
+        let notice_ids = std::iter::repeat_with(|| self.allocate_transient_id())
+            .map(|(_item_id, gid)| gid)
+            .take(metainfo.optimizer_notices.len())
+            .collect::<Vec<_>>();
+        let dataflow_metainfos = CatalogState::render_notices_core(
+            &catalog.for_system_session(),
+            (catalog.config().now)(),
+            &metainfo,
+            notice_ids,
+            Some(global_id),
+        );
+        Ok(GlobalExpressions {
+            global_mir,
+            physical_plan,
+            dataflow_metainfos,
+            optimizer_features: optimizer_config.features,
+            item_version: latest_item_version(&mv.collections),
+        })
+    }
+
+    /// Builds a metric sink plan and rendered notices from its catalog definition.
+    ///
+    /// All catalog reads, including notice rendering, use `catalog`. The compute
+    /// snapshot must contain the collections available for imports. The coordinator
+    /// supplies only optimizer metrics and transient IDs.
+    /// This does not select an `as_of`, install the dataflow, or cache the result.
+    fn build_metric_sink_dataflow_plan(
+        &self,
+        catalog: Arc<CatalogState>,
+        name: &QualifiedItemName,
+        metric_sink: &MetricSink,
+        compute_instance: ComputeInstanceSnapshot,
+        optimizer_config: OptimizerConfig,
+    ) -> Result<GlobalExpressions, AdapterError> {
+        let global_id = metric_sink.global_id;
+        // A transient id for the view the optimizer builds over `from` to
+        // shape its rows (see `optimize::metric_sink::shape_metric_sink_source`).
+        // The id only needs to be unique within this dataflow, so a cached plan
+        // reusing a transient id from a previous boot is safe: build ids are
+        // dataflow-local on the worker and never registered in the controller's
+        // instance-global collections (only export ids are).
+        let (_, view_id) = self.allocate_transient_id();
+
+        let (optimized_plan, global_lir_plan) = {
+            let mut optimizer = optimize::metric_sink::Optimizer::new(
+                Arc::<CatalogState>::clone(&catalog),
+                compute_instance,
+                view_id,
+                global_id,
+                optimizer_config.clone(),
+                self.optimizer_metrics(),
+            );
+
+            // MIR ⇒ MIR optimization (global)
+            let metric_sink_plan = optimize::metric_sink::MetricSink::new(
+                catalog.resolve_full_name(name, None).to_string(),
+                optimize::metric_sink::MetricSinkFrom::Id(metric_sink.from),
+                metric_sink.prefix.clone(),
+                None,
+            );
+            let global_mir_plan = optimizer.optimize(metric_sink_plan)?;
+            let optimized_plan = global_mir_plan.df_desc().clone();
+
+            // MIR ⇒ LIR lowering and LIR ⇒ LIR optimization (global)
+            let global_lir_plan = optimizer.optimize(global_mir_plan)?;
+
+            (optimized_plan, global_lir_plan)
+        };
+
+        let (physical_plan, metainfo) = global_lir_plan.unapply();
+        let metainfo = {
+            // Pre-allocate a vector of transient GlobalIds for each notice.
+            let notice_ids = std::iter::repeat_with(|| self.allocate_transient_id())
+                .map(|(_item_id, gid)| gid)
+                .take(metainfo.optimizer_notices.len())
+                .collect::<Vec<_>>();
+            // Return a metainfo with rendered notices.
+            CatalogState::render_notices_core(
+                &catalog.for_system_session(),
+                (catalog.config().now)(),
+                &metainfo,
+                notice_ids,
+                Some(global_id),
+            )
+        };
+        Ok(GlobalExpressions {
+            global_mir: optimized_plan,
+            physical_plan,
+            dataflow_metainfos: metainfo,
+            optimizer_features: optimizer_config.features,
+            item_version: RelationVersion::root(),
+        })
+    }
+
+    /// Commits selections and their admission grants before issuing local tokens.
+    /// Fixed importer requirements apply only to initial index admission.
+    async fn commit_bootstrap_plans(
+        &mut self,
+        prepared: BTreeMap<GlobalId, GlobalExpressions>,
+        client: &Arc<crate::query_client::QueryClient>,
+        planning_revision: u64,
+        minimums: Option<&BTreeMap<GlobalId, Timestamp>>,
+        builtin_table_updates: &mut BootstrapBuiltinTableUpdates,
+    ) -> Result<ReadHolds, AdapterError> {
+        let prepared_ids = prepared.keys().copied().collect();
+        let mut selections = self.catalog().write_plans(prepared).await?;
+        self.check_bootstrap_planning_revision(planning_revision)?;
+        // Selection and issuer liveness must be checked atomically. The
+        // aggregate includes every temporary plan-import hold.
+        let publication = if let Some(minimums) = minimums {
+            let publication = self
+                .prepare_admission_timeline_publication(
+                    Arc::clone(client),
+                    read_protection::AdmissionTimelineSource::Bootstrap(minimums),
+                    prepared_ids,
+                )
+                .await?;
+            selections.push(publication.op());
+            Some(publication)
+        } else {
+            let indexes = selections
+                .iter()
+                .filter_map(|op| match op {
+                    crate::catalog::Op::SetWrittenPlan { id, .. }
+                        if !self
+                            .catalog()
+                            .state()
+                            .collection_compaction_bounds()
+                            .contains_key(id)
+                            && self.catalog().try_get_entry_by_global_id(id).is_some_and(
+                                |entry| matches!(entry.item(), CatalogItem::Index(_)),
+                            ) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            // The preview opens a durable transaction too. A publisher
+            // can invalidate its prefix without invalidating the held
+            // plans, so rebuild the preview after the same checked
+            // refresh used by the commit path.
+            let (candidate, _) = loop {
+                let write_ts = self.get_catalog_write_ts().await.lower_bound();
+                let result = self
+                    .catalog()
+                    .transact_incremental_dry_run(
+                        self.catalog().state(),
+                        selections.clone(),
+                        None,
+                        None,
+                        write_ts,
+                    )
+                    .await;
+                match result {
+                    Ok(candidate) => break candidate,
+                    Err(error) => {
+                        self.refresh_bootstrap_catalog_after_conflict(error, planning_revision)
+                            .await?;
+                    }
+                }
+            };
+            let publication = self
+                .prepare_admission_timeline_publication(
+                    Arc::clone(client),
+                    read_protection::AdmissionTimelineSource::Catalog(&candidate),
+                    indexes,
+                )
+                .await?;
+            selections.push(publication.op());
+            Some(publication)
+        };
+        let mut holds = ReadHolds::new();
+        let result = self
+            .bootstrap_catalog_transact(selections, builtin_table_updates)
+            .await;
+        if let Some(publication) = publication {
+            holds.extend(publication.finish(result.as_ref().ok()));
+        } else {
+            match &result {
+                Ok(result) => client.protection.finish_grant_publication(
+                    result.granted_client_read_requirements[&client.protection.incarnation()]
+                        .clone(),
+                ),
+                Err(_) => client.protection.finish_publication(false),
+            }
+        }
+        if !self
+            .catalog()
+            .state()
+            .client_incarnations()
+            .contains_key(&client.protection.incarnation())
+        {
+            mz_ore::halt!("adapter execution was superseded or retired");
+        }
+        result?;
+        Ok(holds)
+    }
+
     /// Invokes the optimizer on all indexes and materialized views in the catalog and inserts the
     /// resulting dataflow plans into the catalog state.
     ///
     /// `ordered_catalog_entries` must be sorted in dependency order, with dependencies ordered
     /// before their dependants.
     ///
-    /// This method does not perform timestamp selection for the dataflows, nor does it create them
-    /// in the compute controller. Both of these steps happen later during bootstrapping.
+    /// New indexes needed by fixed-frontier plans are admitted before acquiring
+    /// their imports. This does not install dataflows in the compute controller.
     ///
-    /// Returns a map of expressions that were not cached.
+    /// Returns uncached expressions, indexes admitted here, and their protection.
+    /// Retain that protection through dependent selection commits and timeline adoption.
     #[instrument]
-    fn bootstrap_dataflow_plans(
+    async fn bootstrap_dataflow_plans(
         &mut self,
         ordered_catalog_entries: &[CatalogEntry],
         mut cached_global_exprs: BTreeMap<GlobalId, GlobalExpressions>,
-    ) -> Result<BTreeMap<GlobalId, GlobalExpressions>, AdapterError> {
-        // The optimizer expects to be able to query its `ComputeInstanceSnapshot` for
-        // collections the current dataflow can depend on. But since we don't yet install anything
-        // on compute instances, the snapshot information is incomplete. We fix that by manually
-        // updating `ComputeInstanceSnapshot` objects to ensure they contain collections previously
-        // optimized.
-        let mut instance_snapshots = BTreeMap::new();
+        written_ids: &BTreeSet<GlobalId>,
+        bootstrap_client: &Arc<crate::query_client::QueryClient>,
+        builtin_table_updates: &mut BootstrapBuiltinTableUpdates,
+        plan_holds: &mut Vec<ReadHolds>,
+    ) -> Result<
+        (
+            BTreeMap<GlobalId, GlobalExpressions>,
+            BTreeSet<GlobalId>,
+            ReadHolds,
+        ),
+        AdapterError,
+    > {
+        let mut revision = self.catalog().transient_revision();
+        let mut instance_snapshots: BTreeMap<_, _> = self
+            .catalog()
+            .clusters()
+            .map(|cluster| {
+                let snapshot = ComputeInstanceSnapshot::new_from_parts(
+                    cluster.id,
+                    cluster.log_indexes.values().copied().collect(),
+                );
+                (cluster.id, snapshot)
+            })
+            .collect();
         let mut uncached_expressions = BTreeMap::new();
-
-        let optimizer_config = |catalog: &Catalog, cluster_id| {
-            let system_config = catalog.system_config();
-            let overrides = catalog.get_cluster(cluster_id).config.features();
-            OptimizerConfig::from(system_config)
-                .override_from(&overrides)
-                // A cluster-scoped LaunchDarkly rule beats a manual `FEATURES`
-                // pin.
+        let mut pending_indexes = BTreeMap::new();
+        let mut admitted_ids = BTreeSet::new();
+        let mut admission_holds = ReadHolds::new();
+        for entry in ordered_catalog_entries {
+            self.publish_bootstrap_read_protection(bootstrap_client, builtin_table_updates)
+                .await?;
+            self.check_bootstrap_planning_revision(revision)?;
+            let (global_id, cluster_id) = match entry.item() {
+                CatalogItem::Index(index) => (index.global_id(), index.cluster_id),
+                CatalogItem::MaterializedView(mv) => (mv.global_id_writes(), mv.cluster_id),
+                CatalogItem::MetricSink(sink) => (sink.global_id, sink.cluster_id),
+                _ => continue,
+            };
+            let compute_instance = instance_snapshots
+                .get_mut(&cluster_id)
+                .expect("dataflow cluster is declared");
+            if matches!(entry.item(), CatalogItem::Index(_))
+                && compute_instance.contains_collection(&global_id)
+            {
+                continue;
+            }
+            let config = OptimizerConfig::from(self.catalog().system_config())
+                .override_from(&self.catalog().get_cluster(cluster_id).config.features())
                 .override_from(
-                    &catalog
+                    &self
+                        .catalog()
                         .state()
                         .cluster_scoped_optimizer_overrides(cluster_id),
-                )
-        };
-
-        for entry in ordered_catalog_entries {
-            match entry.item() {
-                CatalogItem::Index(idx) => {
-                    // Collect optimizer parameters.
-                    let compute_instance =
-                        instance_snapshots.entry(idx.cluster_id).or_insert_with(|| {
-                            self.instance_snapshot(idx.cluster_id)
-                                .expect("compute instance exists")
-                        });
-                    let global_id = idx.global_id();
-
-                    // The index may already be installed on the compute instance. For example,
-                    // this is the case for introspection indexes.
-                    if compute_instance.contains_collection(&global_id) {
+                );
+            let prepare = !written_ids.contains(&global_id);
+            // Absence is initial admission, not permission to read at MIN.
+            // A selected pending import must be admitted before acquisition.
+            let mut required = if prepare {
+                self.bootstrap_plan_requirement(entry)?
+            } else {
+                None
+            };
+            let mut excluded = BTreeSet::new();
+            let mut cached = cached_global_exprs.remove(&global_id);
+            let expressions = loop {
+                let snapshot = if let Some(required) = required {
+                    // Pending selections are candidates, not read permission.
+                    // Admit chosen pending imports before acquiring any holds.
+                    // Replica installation is deliberately irrelevant.
+                    let candidates = self
+                        .catalog()
+                        .get_cluster(cluster_id)
+                        .log_indexes
+                        .values()
+                        .copied()
+                        .chain(ordered_catalog_entries.iter().filter_map(
+                            |entry| match entry.item() {
+                                CatalogItem::Index(index) if index.cluster_id == cluster_id => {
+                                    Some(index.global_id())
+                                }
+                                CatalogItem::MaterializedView(mv)
+                                    if mv.cluster_id == cluster_id =>
+                                {
+                                    Some(mv.global_id_writes())
+                                }
+                                _ => None,
+                            },
+                        ))
+                        .filter(|id| {
+                            compute_instance.contains_collection(id) && !excluded.contains(id)
+                        })
+                        .filter(|id| {
+                            self.catalog()
+                                .state()
+                                .collection_compaction_bounds()
+                                .get(id)
+                                .map_or_else(
+                                    || {
+                                        pending_indexes.contains_key(id)
+                                            || self
+                                                .catalog()
+                                                .get_cluster(cluster_id)
+                                                .log_indexes
+                                                .values()
+                                                .any(|log| log == id)
+                                    },
+                                    |bound| bound.less_equal(&required),
+                                )
+                        })
+                        .collect();
+                    ComputeInstanceSnapshot::new_from_parts(cluster_id, candidates)
+                } else {
+                    compute_instance.clone()
+                };
+                let cache_hit = cached.take().filter(|expressions| {
+                    written_ids.contains(&global_id)
+                        || (expressions.optimizer_features == config.features
+                            && (!prepare
+                                || (expressions.collection_imports().all(|input| {
+                                    self.catalog().try_get_entry_by_global_id(input).is_some()
+                                }) && expressions
+                                    .global_mir
+                                    .index_imports
+                                    .keys()
+                                    .chain(expressions.physical_plan.index_imports.keys())
+                                    .all(|id| snapshot.contains_collection(id)))))
+                });
+                let (expressions, built) = match cache_hit {
+                    Some(expressions) => {
+                        debug!("global expression cache hit for {global_id:?}");
+                        (expressions, false)
+                    }
+                    None => {
+                        let catalog = Arc::new(self.catalog().state().clone());
+                        let expressions = match entry.item() {
+                            CatalogItem::Index(index) => self.build_index_dataflow_plan(
+                                catalog,
+                                entry.name(),
+                                index,
+                                snapshot,
+                                config.clone(),
+                            )?,
+                            CatalogItem::MaterializedView(mv) => self
+                                .build_materialized_view_dataflow_plan(
+                                    catalog,
+                                    entry.name(),
+                                    mv,
+                                    snapshot,
+                                    config.clone(),
+                                )?,
+                            CatalogItem::MetricSink(sink) => self.build_metric_sink_dataflow_plan(
+                                catalog,
+                                entry.name(),
+                                sink,
+                                snapshot,
+                                config.clone(),
+                            )?,
+                            _ => unreachable!(),
+                        };
+                        (expressions, true)
+                    }
+                };
+                if let Some(requested) = required {
+                    let client = bootstrap_client;
+                    let bundle = CollectionIdBundle {
+                        storage_ids: expressions
+                            .global_mir
+                            .source_imports
+                            .keys()
+                            .chain(expressions.physical_plan.source_imports.keys())
+                            .copied()
+                            .collect(),
+                        compute_ids: BTreeMap::from([(
+                            cluster_id,
+                            expressions
+                                .global_mir
+                                .index_imports
+                                .keys()
+                                .chain(expressions.physical_plan.index_imports.keys())
+                                .copied()
+                                .collect(),
+                        )]),
+                    };
+                    let minimums: BTreeMap<_, _> = bundle
+                        .compute_ids
+                        .values()
+                        .flatten()
+                        .copied()
+                        .filter(|id| pending_indexes.contains_key(id))
+                        .map(|id| (id, requested))
+                        .collect();
+                    if !minimums.is_empty() {
+                        // Admit the complete pending batch: an index may import
+                        // another pending index. Resolve grants in the real
+                        // transaction so concurrent compaction cannot stale a
+                        // previewed floor. These holds bridge to plan protection.
+                        let ids: Vec<_> = pending_indexes.keys().copied().collect();
+                        admission_holds.extend(
+                            self.commit_bootstrap_plans(
+                                std::mem::take(&mut pending_indexes),
+                                client,
+                                revision,
+                                Some(&minimums),
+                                builtin_table_updates,
+                            )
+                            .await?,
+                        );
+                        admitted_ids.extend(ids);
+                        // Only our committed selections may change this revision.
+                        // Conflicting structural updates fail the commit path.
+                        revision = self.catalog().transient_revision();
+                    }
+                    let acquired = self
+                        .acquire_bootstrap_read_protection(
+                            Arc::clone(client),
+                            bundle.clone(),
+                            Some(requested),
+                            builtin_table_updates,
+                        )
+                        .await;
+                    self.check_bootstrap_planning_revision(revision)?;
+                    // Recovery progress can retire an old input requirement while
+                    // preparation awaits. Use only the newly committed requirement,
+                    // never advance one merely to accommodate an unsuitable import.
+                    let current = self.bootstrap_plan_requirement(entry)?;
+                    required = current;
+                    let Some(required) = current else {
+                        continue;
+                    };
+                    if required < requested {
                         continue;
                     }
-
-                    let optimizer_config = optimizer_config(&self.catalog, idx.cluster_id);
-
-                    let (optimized_plan, physical_plan, metainfo) =
-                        match cached_global_exprs.remove(&global_id) {
-                            Some(global_expressions)
-                                if global_expressions.optimizer_features
-                                    == optimizer_config.features =>
-                            {
-                                debug!("global expression cache hit for {global_id:?}");
-                                (
-                                    global_expressions.global_mir,
-                                    global_expressions.physical_plan,
-                                    global_expressions.dataflow_metainfos,
-                                )
-                            }
-                            Some(_) | None => {
-                                let (optimized_plan, global_lir_plan) = {
-                                    // Build an optimizer for this INDEX.
-                                    let mut optimizer = optimize::index::Optimizer::new(
-                                        self.owned_catalog(),
-                                        compute_instance.clone(),
-                                        global_id,
-                                        optimizer_config.clone(),
-                                        self.optimizer_metrics(),
-                                    );
-
-                                    // MIR ⇒ MIR optimization (global)
-                                    let index_plan = optimize::index::Index::new(
-                                        entry.name().clone(),
-                                        idx.on,
-                                        idx.keys.to_vec(),
-                                    );
-                                    let global_mir_plan = optimizer.optimize(index_plan)?;
-                                    let optimized_plan = global_mir_plan.df_desc().clone();
-
-                                    // MIR ⇒ LIR lowering and LIR ⇒ LIR optimization (global)
-                                    let global_lir_plan = optimizer.optimize(global_mir_plan)?;
-
-                                    (optimized_plan, global_lir_plan)
-                                };
-
-                                let (physical_plan, metainfo) = global_lir_plan.unapply();
-                                let metainfo = {
-                                    // Pre-allocate a vector of transient GlobalIds for each notice.
-                                    let notice_ids =
-                                        std::iter::repeat_with(|| self.allocate_transient_id())
-                                            .map(|(_item_id, gid)| gid)
-                                            .take(metainfo.optimizer_notices.len())
-                                            .collect::<Vec<_>>();
-                                    // Return a metainfo with rendered notices.
-                                    self.catalog().render_notices(
-                                        metainfo,
-                                        notice_ids,
-                                        Some(idx.global_id()),
-                                    )
-                                };
-                                uncached_expressions.insert(
-                                    global_id,
-                                    GlobalExpressions {
-                                        global_mir: optimized_plan.clone(),
-                                        physical_plan: physical_plan.clone(),
-                                        dataflow_metainfos: metainfo.clone(),
-                                        optimizer_features: optimizer_config.features.clone(),
-                                        item_version: RelationVersion::root(),
-                                    },
-                                );
-                                (optimized_plan, physical_plan, metainfo)
-                            }
-                        };
-
-                    let catalog = self.catalog_mut();
-                    catalog.set_optimized_plan(idx.global_id(), optimized_plan);
-                    catalog.set_physical_plan(idx.global_id(), physical_plan);
-                    catalog.set_dataflow_metainfo(idx.global_id(), metainfo);
-
-                    compute_instance.insert_collection(idx.global_id());
-                }
-                CatalogItem::MaterializedView(mv) => {
-                    // Collect optimizer parameters.
-                    let compute_instance =
-                        instance_snapshots.entry(mv.cluster_id).or_insert_with(|| {
-                            self.instance_snapshot(mv.cluster_id)
-                                .expect("compute instance exists")
-                        });
-                    let global_id = mv.global_id_writes();
-
-                    let optimizer_config = optimizer_config(&self.catalog, mv.cluster_id);
-
-                    let (optimized_plan, physical_plan, metainfo) = match cached_global_exprs
-                        .remove(&global_id)
-                    {
-                        Some(global_expressions)
-                            if global_expressions.optimizer_features
-                                == optimizer_config.features =>
-                        {
-                            debug!("global expression cache hit for {global_id:?}");
-                            (
-                                global_expressions.global_mir,
-                                global_expressions.physical_plan,
-                                global_expressions.dataflow_metainfos,
-                            )
-                        }
-                        Some(_) | None => {
-                            let (_, internal_view_id) = self.allocate_transient_id();
-                            let debug_name = self
+                    let (holds, _) = match acquired {
+                        Ok(acquired) => acquired,
+                        Err(error) => {
+                            if !self
                                 .catalog()
-                                .resolve_full_name(entry.name(), None)
-                                .to_string();
-
-                            let (optimized_plan, global_lir_plan) = {
-                                // Build an optimizer for this MATERIALIZED VIEW.
-                                let mut optimizer = optimize::materialized_view::Optimizer::new(
-                                    self.owned_catalog().as_optimizer_catalog(),
-                                    compute_instance.clone(),
-                                    global_id,
-                                    internal_view_id,
-                                    mv.desc.latest().iter_names().cloned().collect(),
-                                    mv.non_null_assertions.clone(),
-                                    mv.refresh_schedule.clone(),
-                                    debug_name,
-                                    optimizer_config.clone(),
-                                    self.optimizer_metrics(),
-                                );
-
-                                // MIR ⇒ MIR optimization (global)
-                                // We make sure to use the HIR SQL type (since MIR SQL types may not be coherent).
-                                let typ = infer_sql_type_for_catalog(
-                                    &mv.raw_expr,
-                                    &mv.locally_optimized_expr.as_ref().clone(),
-                                );
-                                let global_mir_plan = optimizer
-                                    .optimize((mv.locally_optimized_expr.as_ref().clone(), typ))?;
-                                let optimized_plan = global_mir_plan.df_desc().clone();
-
-                                // MIR ⇒ LIR lowering and LIR ⇒ LIR optimization (global)
-                                let global_lir_plan = optimizer.optimize(global_mir_plan)?;
-
-                                (optimized_plan, global_lir_plan)
-                            };
-
-                            let (physical_plan, metainfo) = global_lir_plan.unapply();
-                            let metainfo = {
-                                // Pre-allocate a vector of transient GlobalIds for each notice.
-                                let notice_ids =
-                                    std::iter::repeat_with(|| self.allocate_transient_id())
-                                        .map(|(_item_id, global_id)| global_id)
-                                        .take(metainfo.optimizer_notices.len())
-                                        .collect::<Vec<_>>();
-                                // Return a metainfo with rendered notices.
-                                self.catalog().render_notices(
-                                    metainfo,
-                                    notice_ids,
-                                    Some(mv.global_id_writes()),
-                                )
-                            };
-                            uncached_expressions.insert(
-                                global_id,
-                                GlobalExpressions {
-                                    global_mir: optimized_plan.clone(),
-                                    physical_plan: physical_plan.clone(),
-                                    dataflow_metainfos: metainfo.clone(),
-                                    optimizer_features: optimizer_config.features.clone(),
-                                    item_version: latest_item_version(&mv.collections),
-                                },
+                                .state()
+                                .client_incarnations()
+                                .contains_key(&client.protection.incarnation())
+                            {
+                                return Err(error);
+                            }
+                            // A refreshed permission can become empty while the
+                            // grant is being acquired. Replan only if an actual
+                            // index import is now demonstrably ineligible.
+                            let before = excluded.len();
+                            excluded.extend(
+                                bundle
+                                    .compute_ids
+                                    .values()
+                                    .flatten()
+                                    .filter(|id| {
+                                        self.catalog()
+                                            .state()
+                                            .collection_compaction_bounds()
+                                            .get(*id)
+                                            .is_some_and(|bound| !bound.less_equal(&required))
+                                    })
+                                    .copied(),
                             );
-                            (optimized_plan, physical_plan, metainfo)
+                            if excluded.len() == before {
+                                return Err(error);
+                            }
+                            continue;
                         }
                     };
-
-                    let catalog = self.catalog_mut();
-                    catalog.set_optimized_plan(mv.global_id_writes(), optimized_plan);
-                    catalog.set_physical_plan(mv.global_id_writes(), physical_plan);
-                    catalog.set_dataflow_metainfo(mv.global_id_writes(), metainfo);
-
-                    compute_instance.insert_collection(mv.global_id_writes());
-                }
-                CatalogItem::MetricSink(metric_sink) => {
-                    // Collect optimizer parameters.
-                    let compute_instance = instance_snapshots
-                        .entry(metric_sink.cluster_id)
-                        .or_insert_with(|| {
-                            self.instance_snapshot(metric_sink.cluster_id)
-                                .expect("compute instance exists")
-                        });
-                    let global_id = metric_sink.global_id;
-                    let optimizer_config = optimizer_config(&self.catalog, metric_sink.cluster_id);
-
-                    let (optimized_plan, physical_plan, metainfo) = match cached_global_exprs
-                        .remove(&global_id)
-                    {
-                        Some(global_expressions)
-                            if global_expressions.optimizer_features
-                                == optimizer_config.features =>
+                    if !holds.least_valid_read().less_equal(&required) {
+                        if bundle
+                            .storage_ids
+                            .iter()
+                            .any(|id| !holds.since(id).less_equal(&required))
                         {
-                            debug!("global expression cache hit for {global_id:?}");
-                            (
-                                global_expressions.global_mir,
-                                global_expressions.physical_plan,
-                                global_expressions.dataflow_metainfos,
-                            )
+                            return Err(AdapterError::internal(
+                                "bootstrap plan preparation",
+                                "storage cannot support required history",
+                            ));
                         }
-                        Some(_) | None => {
-                            // A transient id for the view the optimizer builds over `from` to
-                            // shape its rows (see `optimize::metric_sink::shape_metric_sink_source`).
-                            // The id only needs to be unique within this dataflow, so a cached plan
-                            // reusing a transient id from a previous boot is safe: build ids are
-                            // dataflow-local on the worker and never registered in the controller's
-                            // instance-global collections (only export ids are).
-                            let (_, view_id) = self.allocate_transient_id();
-
-                            let (optimized_plan, global_lir_plan) = {
-                                let mut optimizer = optimize::metric_sink::Optimizer::new(
-                                    self.owned_catalog(),
-                                    compute_instance.clone(),
-                                    view_id,
-                                    global_id,
-                                    optimizer_config.clone(),
-                                    self.optimizer_metrics(),
-                                );
-
-                                // MIR ⇒ MIR optimization (global)
-                                let metric_sink_plan = optimize::metric_sink::MetricSink::new(
-                                    self.catalog()
-                                        .resolve_full_name(entry.name(), None)
-                                        .to_string(),
-                                    optimize::metric_sink::MetricSinkFrom::Id(metric_sink.from),
-                                    metric_sink.prefix.clone(),
-                                    None,
-                                );
-                                let global_mir_plan = optimizer.optimize(metric_sink_plan)?;
-                                let optimized_plan = global_mir_plan.df_desc().clone();
-
-                                // MIR ⇒ LIR lowering and LIR ⇒ LIR optimization (global)
-                                let global_lir_plan = optimizer.optimize(global_mir_plan)?;
-
-                                (optimized_plan, global_lir_plan)
-                            };
-
-                            let (physical_plan, metainfo) = global_lir_plan.unapply();
-                            let metainfo = {
-                                // Pre-allocate a vector of transient GlobalIds for each notice.
-                                let notice_ids =
-                                    std::iter::repeat_with(|| self.allocate_transient_id())
-                                        .map(|(_item_id, gid)| gid)
-                                        .take(metainfo.optimizer_notices.len())
-                                        .collect::<Vec<_>>();
-                                // Return a metainfo with rendered notices.
-                                self.catalog()
-                                    .render_notices(metainfo, notice_ids, Some(global_id))
-                            };
-                            uncached_expressions.insert(
-                                global_id,
-                                GlobalExpressions {
-                                    global_mir: optimized_plan.clone(),
-                                    physical_plan: physical_plan.clone(),
-                                    dataflow_metainfos: metainfo.clone(),
-                                    optimizer_features: optimizer_config.features.clone(),
-                                    item_version: RelationVersion::root(),
-                                },
-                            );
-                            (optimized_plan, physical_plan, metainfo)
+                        let before = excluded.len();
+                        excluded.extend(
+                            bundle
+                                .compute_ids
+                                .values()
+                                .flatten()
+                                .filter(|id| !holds.since(id).less_equal(&required))
+                                .copied(),
+                        );
+                        if excluded.len() == before {
+                            return Err(AdapterError::internal(
+                                "bootstrap plan preparation",
+                                "imports cannot support required history",
+                            ));
                         }
-                    };
-
-                    let catalog = self.catalog_mut();
-                    catalog.set_optimized_plan(global_id, optimized_plan);
-                    catalog.set_physical_plan(global_id, physical_plan);
-                    catalog.set_dataflow_metainfo(global_id, metainfo);
-
-                    // NOTE: No `insert_collection` for the export. A metric sink writes to the
-                    // metrics registry rather than to a readable collection, so no later dataflow
-                    // can import it.
+                        // Only imports proven ineligible are removed. A metadata
+                        // conflict does not move the owner's fixed frontier.
+                        continue;
+                    }
+                    plan_holds.push(holds);
                 }
-                CatalogItem::Table(_)
-                | CatalogItem::Source(_)
-                | CatalogItem::Log(_)
-                | CatalogItem::View(_)
-                | CatalogItem::Sink(_)
-                | CatalogItem::Type(_)
-                | CatalogItem::Func(_)
-                | CatalogItem::Secret(_)
-                | CatalogItem::Connection(_) => (),
+                if built {
+                    uncached_expressions.insert(global_id, expressions.clone());
+                }
+                break expressions;
+            };
+            if prepare
+                && matches!(entry.item(), CatalogItem::Index(_))
+                && !self
+                    .catalog()
+                    .state()
+                    .collection_compaction_bounds()
+                    .contains_key(&global_id)
+            {
+                // Cached selections need the same admission as newly built ones.
+                pending_indexes.insert(global_id, expressions.clone());
+            }
+            let catalog = self.catalog_mut();
+            catalog.set_optimized_plan(global_id, expressions.global_mir);
+            catalog.set_physical_plan(global_id, expressions.physical_plan);
+            catalog.set_dataflow_metainfo(global_id, expressions.dataflow_metainfos);
+            if !matches!(entry.item(), CatalogItem::MetricSink(_)) {
+                compute_instance.insert_collection(global_id);
             }
         }
-
-        Ok(uncached_expressions)
+        self.check_bootstrap_planning_revision(revision)?;
+        Ok((uncached_expressions, admitted_ids, admission_holds))
     }
 
-    /// Selects for each compute dataflow an as-of suitable for bootstrapping it.
-    ///
-    /// Returns a set of [`ReadHold`]s that ensures the read frontiers of involved collections stay
-    /// in place and that must not be dropped before all compute dataflows have been created with
-    /// the compute controller.
-    ///
-    /// This method expects all storage collections and dataflow plans to be available, so it must
-    /// run after [`Coordinator::bootstrap_storage_collections`] and
-    /// [`Coordinator::bootstrap_dataflow_plans`].
-    async fn bootstrap_dataflow_as_ofs(&mut self) -> BTreeMap<GlobalId, ReadHold> {
-        let mut catalog_ids = Vec::new();
-        let mut dataflows = Vec::new();
-        let mut read_policies = BTreeMap::new();
-        for entry in self.catalog.entries() {
-            let gid = match entry.item() {
-                CatalogItem::Index(idx) => idx.global_id(),
-                CatalogItem::MaterializedView(mv) => mv.global_id_writes(),
-                CatalogItem::MetricSink(metric_sink) => metric_sink.global_id,
-                CatalogItem::Table(_)
-                | CatalogItem::Source(_)
-                | CatalogItem::Log(_)
-                | CatalogItem::View(_)
-                | CatalogItem::Sink(_)
-                | CatalogItem::Type(_)
-                | CatalogItem::Func(_)
-                | CatalogItem::Secret(_)
-                | CatalogItem::Connection(_) => continue,
-            };
-            if let Some(plan) = self.catalog.try_get_physical_plan(&gid) {
-                catalog_ids.push(gid);
-                dataflows.push(plan.clone());
-
-                if let Some(compaction_window) = entry.item().initial_logical_compaction_window() {
-                    read_policies.insert(gid, compaction_window.into());
-                }
-            }
+    fn bootstrap_plan_requirement(
+        &self,
+        entry: &CatalogEntry,
+    ) -> Result<Option<Timestamp>, AdapterError> {
+        let requirement = match entry.item() {
+            CatalogItem::Index(index) => self
+                .catalog()
+                .state()
+                .collection_compaction_bounds()
+                .get(&index.global_id())
+                .map(|bound| bound.as_option().copied()),
+            CatalogItem::MaterializedView(mv) => self
+                .catalog()
+                .state()
+                .maintained_read_requirements()
+                .get(&mv.global_id_writes())
+                .map(|requirement| requirement.frontier),
+            _ => None,
+        };
+        match requirement {
+            Some(Some(timestamp)) => Ok(Some(timestamp)),
+            Some(None) if matches!(entry.item(), CatalogItem::MaterializedView(_)) => Ok(None),
+            Some(None) => Err(AdapterError::internal(
+                "bootstrap plan preparation",
+                "required history is empty",
+            )),
+            None => Ok(None),
         }
+    }
 
-        let read_ts = self.get_local_read_ts().await;
-        let read_holds = as_of_selection::run(
-            &mut dataflows,
-            &read_policies,
-            &*self.controller.storage_collections,
-            read_ts,
-            self.controller.read_only(),
-        );
-
-        let catalog = self.catalog_mut();
-        for (id, plan) in catalog_ids.into_iter().zip_eq(dataflows) {
-            catalog.set_physical_plan(id, plan);
+    fn check_bootstrap_planning_revision(&self, revision: u64) -> Result<(), AdapterError> {
+        if self.catalog().transient_revision() != revision {
+            return Err(AdapterError::internal(
+                "bootstrap plan preparation",
+                "catalog planning context changed",
+            ));
         }
+        Ok(())
+    }
 
-        read_holds
+    async fn publish_bootstrap_read_protection(
+        &mut self,
+        client: &Arc<crate::query_client::QueryClient>,
+        builtin_table_updates: &mut BootstrapBuiltinTableUpdates,
+    ) -> Result<(), AdapterError> {
+        let Some(requirements) = client.protection.prepare_updates_if_needed() else {
+            return Ok(());
+        };
+        let result = self
+            .bootstrap_catalog_transact(
+                vec![crate::catalog::Op::UpdateClientReadRequirements {
+                    incarnation: client.protection.incarnation(),
+                    requirements,
+                }],
+                builtin_table_updates,
+            )
+            .await;
+        client.protection.finish_publication(result.is_ok());
+        if !self
+            .catalog()
+            .state()
+            .client_incarnations()
+            .contains_key(&client.protection.incarnation())
+        {
+            mz_ore::halt!("adapter execution was superseded or retired");
+        }
+        result?;
+        Ok(())
     }
 
     /// Serves the coordinator, receiving commands from users over `cmd_rx`
@@ -4043,8 +4340,6 @@ impl Coordinator {
         group_commit_rx: appends::GroupCommitWaiter,
     ) -> LocalBoxFuture<'static, ()> {
         async move {
-            // Watcher that listens for and reports cluster service status changes.
-            let mut cluster_events = self.controller.events_stream();
             let last_message = Arc::new(Mutex::new(LastMessage {
                 kind: "none",
                 stmt: None,
@@ -4110,6 +4405,8 @@ impl Coordinator {
             self.spawn_privatelink_vpc_endpoints_watch_task();
             self.spawn_statement_logging_task();
             self.spawn_catalog_info_metrics_task();
+            // Adapters commit replica policy decisions even when controllerd
+            // owns process provisioning. Catalog preconditions arbitrate peers.
             self.spawn_cluster_controller_task();
             self.spawn_caught_up_check_task();
             flags::tracing_config(self.catalog.system_config()).apply(&self.tracing_handle);
@@ -4137,42 +4434,152 @@ impl Coordinator {
             let linearize_reads_notified = linearize_reads_notify.notified();
             tokio::pin!(linearize_reads_notified);
 
+            let mut publication_delay = self
+                .catalog()
+                .system_config()
+                .catalog_read_protection_publish_interval();
+            let publication_timer = tokio::time::sleep(mz_catalog::retry::sample_duration(
+                Duration::ZERO,
+                publication_delay,
+            ));
+            tokio::pin!(publication_timer);
+            let subscription_timer = tokio::time::sleep(mz_catalog::retry::sample_duration(
+                Duration::ZERO,
+                CATALOG_SUBSCRIPTION_INTERVAL,
+            ));
+            tokio::pin!(subscription_timer);
+            let mut declared_replica_preparation = None;
+            // Match storage frontier introspection's maintenance cadence. This
+            // is independent of permission publication and installation waits.
+            let frontier_timer = tokio::time::sleep(Duration::from_secs(1));
+            tokio::pin!(frontier_timer);
+
+            let catalog_progress = {
+                let progress = self
+                    .catalog()
+                    .upper_frontiers()
+                    .await
+                    .expect("open native catalog progress watch");
+                Some(
+                    mz_ore::task::spawn(
+                        || "adapter catalog progress",
+                        futures::StreamExt::for_each(progress, |_| tokio::task::consume_budget()),
+                    )
+                    .abort_on_drop(),
+                )
+            };
+
+            async fn trace_maintenance<T>(
+                phase: &'static str,
+                operation: impl std::future::Future<Output = T>,
+            ) -> T {
+                let start = Instant::now();
+                tracing::debug!(
+                    target: "mz_adapter::frontend_read_then_write",
+                    phase, "coordinator maintenance await started"
+                );
+                let result = operation.await;
+                tracing::debug!(
+                    target: "mz_adapter::frontend_read_then_write",
+                    phase, elapsed = ?start.elapsed(), "coordinator maintenance await completed"
+                );
+                result
+            }
+
             loop {
+                if catalog_progress
+                    .as_ref()
+                    .is_some_and(|watch| watch.is_finished())
+                {
+                    mz_ore::halt!("native catalog progress watch stopped");
+                }
+                let delay = self
+                    .catalog()
+                    .system_config()
+                    .catalog_read_protection_publish_interval();
+                if delay != publication_delay {
+                    publication_delay = delay;
+                    publication_timer.set(tokio::time::sleep(mz_catalog::retry::sample_duration(
+                        Duration::ZERO,
+                        delay,
+                    )));
+                }
                 // Before adding a branch to this select loop, please ensure that the branch is
                 // cancellation safe and add a comment explaining why. You can refer here for more
                 // info: https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety
                 select! {
-                    // We prioritize internal commands over other commands. However, we work through
-                    // batches of commands in some branches of this select, which means that even if
-                    // a command generates internal commands, we will work through the current batch
-                    // before receiving a new batch of commands.
+                    // Maintenance retains priority at each poll. Each message-bearing round also
+                    // admits a bounded client batch below, after its selected messages, so continuous
+                    // internal responses cannot exclude waiting client commands.
                     biased;
 
+                    // Polling a pinned Sleep is cancellation-safe. Following committed permission
+                    // is independent of the publication cadence.
+                    _ = subscription_timer.as_mut() => {
+                        if let Err(error) = trace_maintenance(
+                            "subscription_refresh", self.refresh_observed_catalog()
+                        ).await {
+                            warn!(%error, "unable to follow committed native catalog state");
+                        }
+                        let made_progress = match trace_maintenance(
+                            "subscription_reconcile", self.reconcile_declared_replicas(&mut declared_replica_preparation)
+                        ).await {
+                            Ok(progress) => progress,
+                            Err(error) => {
+                                warn!(%error, "unable to realize declared replicas");
+                                false
+                            }
+                        };
+                        // A successful candidate yields to the coordinator's client
+                        // batch, then continues without a per-cluster one-second delay.
+                        let delay = if made_progress {
+                            Duration::ZERO
+                        } else {
+                            mz_catalog::retry::periodic_delay(CATALOG_SUBSCRIPTION_INTERVAL)
+                        };
+                        subscription_timer.set(tokio::time::sleep(delay));
+                    }
+
+                    // Polling a pinned Sleep is cancellation-safe. Bootstrap restores execution holds
+                    // before this runs. Give publication a turn even under continuous load,
+                    // but schedule from completion so a slow commit cannot monopolize us.
+                    _ = publication_timer.as_mut(),
+                        if self.query_client.is_some()
+                            || self.catalog().state().catalog_read_protection_enabled() => {
+                        if let Err(error) = trace_maintenance(
+                            "publication", self.publish_read_protection()
+                        ).await {
+                            warn!(%error, "unable to publish catalog read protection");
+                        }
+                        self.collect_retired_rows();
+                        if let Err(error) = trace_maintenance(
+                            "temporary_items", self.reclaim_retired_temporary_items()
+                        ).await {
+                            warn!(%error, "unable to reclaim retired temporary items");
+                        }
+                        // Only definitive outcomes reach here. Rebuild proposals on
+                        // the next turn, retaining committed protection meanwhile.
+                        // Conflicts retain the publication cadence rather than
+                        // accelerating costly advancement attempts.
+                        let delay = mz_catalog::retry::periodic_delay(publication_delay);
+                        publication_timer.set(tokio::time::sleep(delay));
+                    }
+                    // Polling the pinned Sleep is cancellation-safe. Snapshot
+                    // observations, not permissions or controller installation.
+                    _ = frontier_timer.as_mut() => {
+                        self.update_subscription_frontiers();
+                        self.update_native_frontier_introspection();
+                        frontier_timer.set(tokio::time::sleep(Duration::from_secs(1)));
+                    },
                     // `recv_many()` on `UnboundedReceiver` is cancellation safe:
                     // https://docs.rs/tokio/1.38.0/tokio/sync/mpsc/struct.UnboundedReceiver.html#cancel-safety-1
                     // Receive a batch of commands.
                     _ = internal_cmd_rx.recv_many(&mut messages, MESSAGE_BATCH) => {},
-                    // `next()` on any stream is cancel-safe:
-                    // https://docs.rs/tokio-stream/0.1.9/tokio_stream/trait.StreamExt.html#cancel-safety
-                    // Receive a single command.
-                    Some(event) = cluster_events.next() => {
-                        messages.push(Message::ClusterEvent(event))
-                    },
-                    // See [`mz_controller::Controller::Controller::ready`] for notes
+                    // See [`mz_controller::Controller::ready`] for notes
                     // on why this is cancel-safe.
                     // Receive a single command.
                     () = self.controller.ready() => {
-                        // NOTE: We don't get a `Readiness` back from `ready()`
-                        // because the controller wants to keep it and it's not
-                        // trivially `Clone` or `Copy`. Hence this accessor.
-                        let controller = match self.controller.get_readiness() {
-                            Readiness::Storage => ControllerReadiness::Storage,
-                            Readiness::Compute => ControllerReadiness::Compute,
-                            Readiness::Metrics(_) => ControllerReadiness::Metrics,
-                            Readiness::Internal(_) => ControllerReadiness::Internal,
-                            Readiness::NotReady => unreachable!("just signaled as ready"),
-                        };
-                        messages.push(Message::ControllerReady { controller });
+                        messages.push(Message::StorageReady);
                     }
                     // See [`appends::GroupCommitWaiter`] for notes on why this is cancel safe.
                     // Receive a single command.
@@ -4204,10 +4611,6 @@ impl Coordinator {
                     count = cmd_rx.recv_many(&mut cmd_messages, MESSAGE_BATCH) => {
                         if count == 0 {
                             break;
-                        } else {
-                            messages.extend(cmd_messages.drain(..).map(
-                                |(otel_ctx, cmd)| Message::Command(otel_ctx, cmd),
-                            ));
                         }
                     },
                     // `recv()` on `UnboundedReceiver` is cancellation safe:
@@ -4233,14 +4636,9 @@ impl Coordinator {
                     // https://docs.rs/tokio/1.19.2/tokio/time/struct.Interval.html#cancel-safety
                     // Receive a single command.
                     _ = self.advance_timelines_interval.tick() => {
-                        // Writable keepalives use the committer to advance tables and read holds.
-                        // Its permit coalesces ticks behind a slow oracle. Read-only mode advances
-                        // timelines directly.
-                        if self.controller.read_only() {
-                            messages.push(Message::AdvanceTimelines);
-                        } else {
-                            self.group_commit_tx.notify();
-                        }
+                        // Keepalives use the committer to advance tables and read holds.
+                        // Its permit coalesces ticks behind a slow oracle.
+                        self.group_commit_tx.notify();
                     },
                     // Re-check pending strict serializable reads. Deliberately
                     // placed below the group commit branches above: a re-check
@@ -4270,6 +4668,24 @@ impl Coordinator {
                         continue;
                     }
                 };
+
+                // Preserve client FIFO and the batch limit. Maintenance-only rounds re-poll without
+                // client work, which could consume the re-armed timers' delays and exclude message
+                // processing again. Service is bounded in message-bearing rounds, not time: a handler
+                // can still await slow work. The select remains the idle wakeup/shutdown path.
+                if !messages.is_empty() {
+                    while cmd_messages.len() < MESSAGE_BATCH {
+                        let Ok(command) = cmd_rx.try_recv() else {
+                            break;
+                        };
+                        cmd_messages.push(command);
+                    }
+                }
+                messages.extend(
+                    cmd_messages
+                        .drain(..)
+                        .map(|(otel_ctx, cmd)| Message::Command(otel_ctx, cmd)),
+                );
 
                 // Observe the number of messages we're processing at once.
                 message_batch.observe(f64::cast_lossy(messages.len()));
@@ -4334,7 +4750,12 @@ impl Coordinator {
             if let Some(sweep) = self.hydration_history_sweep.take() {
                 sweep.abort_and_wait().await;
             }
-
+            if let Some(sweep) = self.retired_rows_sweep.take() {
+                sweep.abort_and_wait().await;
+            }
+            // Retained preparation may own catalog read protection. Release it
+            // before expiring the catalog and its timestamp-oracle resources.
+            drop(declared_replica_preparation);
             // Try and cleanup as a best effort. There may be some async tasks out there holding a
             // reference that prevents us from cleaning up.
             if let Some(catalog) = Arc::into_inner(self.catalog) {
@@ -4380,8 +4801,17 @@ impl Coordinator {
     async fn refill_user_id_pool(&mut self, min_count: u64) -> Result<(), AdapterError> {
         let batch_size = USER_ID_POOL_BATCH_SIZE.get(self.catalog().system_config().dyncfgs());
         let to_allocate = min_count.max(u64::from(batch_size));
-        let id_ts = self.get_catalog_write_ts().await;
+        let id_ts = self.get_catalog_write_ts().await.lower_bound();
         let ids = self.catalog().allocate_user_ids(to_allocate, id_ts).await?;
+        self.adopt_user_id_range(&ids)
+    }
+
+    /// Adopts an already committed, contiguous reservation. Replacing an unused
+    /// tail is safe, but reservations separated by peer allocations cannot merge.
+    fn adopt_user_id_range(
+        &mut self,
+        ids: &[(CatalogItemId, GlobalId)],
+    ) -> Result<(), AdapterError> {
         if let (Some((first_id, _)), Some((last_id, _))) = (ids.first(), ids.last()) {
             let start = match first_id {
                 CatalogItemId::User(id) => *id,
@@ -4406,6 +4836,42 @@ impl Coordinator {
             ));
         }
         Ok(())
+    }
+
+    /// Attempts one pool refill for an owner that can retain preparation and yield.
+    /// The owner must revalidate its original planning revision after this call:
+    /// even successful allocation can have followed unapplied peer definitions.
+    async fn try_allocate_user_id(
+        &mut self,
+    ) -> Result<Option<(CatalogItemId, GlobalId)>, AdapterError> {
+        fail::fail_point!("user_id_pool_before_allocate");
+        if let Some(id) = self.user_id_pool.allocate() {
+            return Ok(Some((CatalogItemId::User(id), GlobalId::User(id))));
+        }
+        let amount =
+            u64::from(USER_ID_POOL_BATCH_SIZE.get(self.catalog().system_config().dyncfgs())).max(1);
+        let ts = self.get_catalog_write_ts().await.lower_bound();
+        let result = self
+            .catalog()
+            .try_allocate_user_ids(amount, ts)
+            .await
+            .map_err(AdapterError::from);
+        match result {
+            Ok(ids) => {
+                // A completed reservation belongs to the pool, even if the
+                // requesting statement is invalidated during catch-up.
+                self.adopt_user_id_range(&ids)?;
+                fail::fail_point!("user_id_pool_after_refill");
+                self.refresh_catalog(None).await?;
+                let id = self.user_id_pool.allocate().expect("ID pool just refilled");
+                Ok(Some((CatalogItemId::User(id), GlobalId::User(id))))
+            }
+            Err(error) if error.is_catalog_out_of_sync() => {
+                self.refresh_catalog(None).await?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Allocates a single user ID, refilling the pool from the catalog if needed.
@@ -4438,40 +4904,12 @@ impl Coordinator {
 
     /// Obtain a reference to the coordinator's connection context.
     fn connection_context(&self) -> &ConnectionContext {
-        self.controller.connection_context()
+        &self.storage_configuration.connection_context
     }
 
     /// Obtain a reference to the coordinator's secret reader, in an `Arc`.
     fn secrets_reader(&self) -> &Arc<dyn SecretsReader> {
         &self.connection_context().secrets_reader
-    }
-
-    /// Publishes a notice message to all sessions.
-    ///
-    /// TODO(parkmycar): This code is dead, but is a nice parallel to [`Coordinator::broadcast_notice_tx`]
-    /// so we keep it around.
-    #[allow(dead_code)]
-    pub(crate) fn broadcast_notice(&self, notice: AdapterNotice) {
-        for meta in self.active_conns.values() {
-            let _ = meta.notice_tx.send(notice.clone());
-        }
-    }
-
-    /// Returns a closure that will publish a notice to all sessions that were active at the time
-    /// this method was called.
-    pub(crate) fn broadcast_notice_tx(
-        &self,
-    ) -> Box<dyn FnOnce(AdapterNotice) -> () + Send + 'static> {
-        let senders: Vec<_> = self
-            .active_conns
-            .values()
-            .map(|meta| meta.notice_tx.clone())
-            .collect();
-        Box::new(move |notice| {
-            for tx in senders {
-                let _ = tx.send(notice.clone());
-            }
-        })
     }
 
     pub(crate) fn active_conns(&self) -> &BTreeMap<ConnectionId, ConnMeta> {
@@ -4494,107 +4932,80 @@ impl Coordinator {
     #[instrument(level = "debug")]
     pub fn dataflow_builder(&self, instance: ComputeInstanceId) -> DataflowBuilder<'_> {
         let compute = self
-            .instance_snapshot(instance)
+            .query_instance_snapshot(instance)
             .expect("compute instance does not exist");
         DataflowBuilder::new(self.catalog().state(), compute)
     }
 
-    /// Return a reference-less snapshot to the indicated compute instance.
-    pub fn instance_snapshot(
+    /// Query planning offers catalog-declared indexes independently of readiness.
+    fn query_instance_snapshot(
         &self,
         id: ComputeInstanceId,
     ) -> Result<ComputeInstanceSnapshot, InstanceMissing> {
-        ComputeInstanceSnapshot::new(&self.controller, id)
+        self.catalog()
+            .try_get_cluster(id)
+            .ok_or(InstanceMissing(id))?;
+        let client = self
+            .query_client
+            .as_ref()
+            .expect("query client initialized before serving");
+        Ok(client.instance_snapshot(self.catalog(), id))
     }
 
-    /// Call into the compute controller to install a finalized dataflow, and
-    /// initialize the read policies for its exported readable objects.
-    ///
-    /// # Panics
-    ///
-    /// Panics if dataflow creation fails.
-    pub(crate) async fn ship_dataflow(
-        &mut self,
-        dataflow: DataflowDescription<LirRelationExpr>,
-        instance: ComputeInstanceId,
-        target_replica: Option<ReplicaId>,
-    ) {
-        self.try_ship_dataflow(dataflow, instance, target_replica)
-            .await
-            .unwrap_or_terminate("dataflow creation cannot fail");
+    /// Maintained DDL produces a planning candidate from catalog declarations.
+    /// Installation separately validates available paths and their readability.
+    fn candidate_instance_snapshot(
+        &self,
+        id: ComputeInstanceId,
+    ) -> Result<ComputeInstanceSnapshot, InstanceMissing> {
+        self.catalog()
+            .try_get_cluster(id)
+            .ok_or(InstanceMissing(id))?;
+        Ok(ComputeInstanceSnapshot::new_from_catalog(
+            self.catalog(),
+            id,
+        ))
     }
 
-    /// Call into the compute controller to install a finalized dataflow, and
-    /// initialize the read policies for its exported readable objects.
-    pub(crate) async fn try_ship_dataflow(
-        &mut self,
-        dataflow: DataflowDescription<LirRelationExpr>,
-        instance: ComputeInstanceId,
-        target_replica: Option<ReplicaId>,
-    ) -> Result<(), DataflowCreationError> {
-        // We must only install read policies for indexes, not for sinks.
-        // Sinks are write-only compute collections that don't have read policies.
-        let export_ids = dataflow.exported_index_ids().collect();
-
-        self.controller
-            .compute
-            .create_dataflow(instance, dataflow, target_replica)?;
-
-        self.initialize_compute_read_policies(export_ids, instance, CompactionWindow::Default)
-            .await;
-
-        Ok(())
-    }
-
-    /// Call into the compute controller to allow writes to the specified IDs
-    /// from the specified instance. Calling this function multiple times and
-    /// calling it on a read-only instance has no effect.
-    pub(crate) fn allow_writes(&mut self, instance: ComputeInstanceId, id: GlobalId) {
-        self.controller
-            .compute
-            .allow_writes(instance, id)
-            .unwrap_or_terminate("allow_writes cannot fail");
-    }
-
-    /// Like `ship_dataflow`, but also await on builtin table updates.
-    pub(crate) async fn ship_dataflow_and_notice_builtin_table_updates(
-        &mut self,
-        dataflow: DataflowDescription<LirRelationExpr>,
-        instance: ComputeInstanceId,
-        notice_builtin_updates_fut: Option<BuiltinTableAppendNotify>,
-        target_replica: Option<ReplicaId>,
-    ) {
-        if let Some(notice_builtin_updates_fut) = notice_builtin_updates_fut {
-            let ship_dataflow_fut = self.ship_dataflow(dataflow, instance, target_replica);
-            let ((), ()) =
-                futures::future::join(notice_builtin_updates_fut, ship_dataflow_fut).await;
-        } else {
-            self.ship_dataflow(dataflow, instance, target_replica).await;
-        }
-    }
-
-    /// Install a _watch set_ in the controller that is automatically associated with the given
-    /// connection id. The watchset will be automatically cleared if the connection terminates
-    /// before the watchset completes.
+    /// Wait for observed progress on behalf of a connection.
+    /// Disconnecting cancels the wait, including admission and initial observation.
     pub fn install_compute_watch_set(
         &mut self,
         conn_id: ConnectionId,
         objects: BTreeSet<GlobalId>,
         t: Timestamp,
         state: WatchSetResponse,
-    ) -> Result<(), CollectionLookupError> {
-        let ws_id = self.controller.install_compute_watch_set(objects, t)?;
-        self.connection_watch_sets
-            .entry(conn_id.clone())
-            .or_default()
-            .insert(ws_id);
-        self.installed_watch_sets.insert(ws_id, (conn_id, state));
+    ) -> Result<(), CollectionMissing> {
+        let client = self
+            .query_client
+            .clone()
+            .expect("query client initialized before serving");
+        let catalog = self.owned_catalog();
+        let mut compute_ids: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for id in objects {
+            let cluster = catalog
+                .try_get_entry_by_global_id(&id)
+                .and_then(|entry| entry.item().cluster_id())
+                .ok_or(CollectionMissing(id))?;
+            compute_ids.entry(cluster).or_default().insert(id);
+        }
+        self.install_query_watch_set(conn_id, state, async move {
+            client
+                .wait_for_progress(
+                    &catalog,
+                    &CollectionIdBundle {
+                        storage_ids: BTreeSet::new(),
+                        compute_ids,
+                    },
+                    t,
+                )
+                .await
+        });
         Ok(())
     }
 
-    /// Install a _watch set_ in the controller that is automatically associated with the given
-    /// connection id. The watchset will be automatically cleared if the connection terminates
-    /// before the watchset completes.
+    /// Wait for observed progress on behalf of a connection.
+    /// Disconnecting cancels the wait, including admission and initial observation.
     pub fn install_storage_watch_set(
         &mut self,
         conn_id: ConnectionId,
@@ -4602,13 +5013,57 @@ impl Coordinator {
         t: Timestamp,
         state: WatchSetResponse,
     ) -> Result<(), CollectionMissing> {
-        let ws_id = self.controller.install_storage_watch_set(objects, t)?;
+        let client = self
+            .query_client
+            .clone()
+            .expect("query client initialized before serving");
+        let catalog = self.owned_catalog();
+        for id in &objects {
+            client
+                .collection_metadata(&catalog, *id)
+                .map_err(|_| CollectionMissing(*id))?;
+        }
+        self.install_query_watch_set(conn_id, state, async move {
+            client
+                .wait_for_progress(
+                    &catalog,
+                    &CollectionIdBundle {
+                        storage_ids: objects,
+                        compute_ids: BTreeMap::new(),
+                    },
+                    t,
+                )
+                .await
+        });
+        Ok(())
+    }
+
+    /// Owns a cancellable progress wait, including waits for initial observations.
+    fn install_query_watch_set(
+        &mut self,
+        conn_id: ConnectionId,
+        response: WatchSetResponse,
+        future: impl std::future::Future<Output = Result<(), AdapterError>> + Send + 'static,
+    ) {
+        let id = self.query_watch_set_ids.allocate_id();
+        let tx = self.internal_cmd_tx.clone();
+        let execution = mz_ore::task::spawn(|| "query progress watch", async move {
+            let result = future.await;
+            let _ = tx.send(Message::QueryWatchSetReady(id, result));
+        })
+        .abort_on_drop();
         self.connection_watch_sets
             .entry(conn_id.clone())
             .or_default()
-            .insert(ws_id);
-        self.installed_watch_sets.insert(ws_id, (conn_id, state));
-        Ok(())
+            .insert(id);
+        self.installed_watch_sets.insert(
+            id,
+            InstalledWatchSet {
+                conn_id,
+                response,
+                _execution: execution,
+            },
+        );
     }
 
     /// Cancels pending watchsets associated with the provided connection id.
@@ -4623,7 +5078,7 @@ impl Coordinator {
     /// Returns the state of the [`Coordinator`] formatted as JSON.
     ///
     /// The returned value is not guaranteed to be stable and may change at any point in time.
-    pub async fn dump(&self) -> Result<serde_json::Value, anyhow::Error> {
+    pub fn dump(&self) -> Result<serde_json::Value, anyhow::Error> {
         // Note: We purposefully use the `Debug` formatting for the value of all fields in the
         // returned object as a tradeoff between usability and stability. `serde_json` will fail
         // to serialize an object if the keys aren't strings, so `Debug` formatting the values
@@ -4665,15 +5120,25 @@ impl Coordinator {
             .iter()
             .map(|(id, read_txn)| (id.unhandled().to_string(), format!("{read_txn:?}")))
             .collect();
+        // Timeline and transaction maps omit tokens owned by asynchronous query
+        // tasks. The shared registry distinguishes retained tokens from local
+        // advancement that has not yet been durably published.
+        let query_read_protection = self
+            .query_client
+            .as_ref()
+            .map(|client| format!("{:?}", client.protection));
 
         Ok(serde_json::json!({
             "global_timelines": global_timelines,
+            "query_read_protection": query_read_protection,
+            "recovery_read_holds": format!("{:?}", self.recovery_read_holds),
+            "read_protection_catalog_position": format!("{:?}", self.catalog().observed_position()),
             "active_conns": active_conns,
             "txn_read_holds": txn_read_holds,
             "pending_peeks": pending_peeks,
             "client_pending_peeks": client_pending_peeks,
             "pending_linearize_read_txns": pending_linearize_read_txns,
-            "controller": self.controller.dump().await?,
+            "controller": self.controller.dump()?,
         }))
     }
 
@@ -4683,13 +5148,8 @@ impl Coordinator {
     /// This method will read the entire contents of [`MZ_STORAGE_USAGE_BY_SHARD`] into memory
     /// which can be expensive.
     ///
-    /// DO NOT call this method outside of startup. The safety of reading at the current oracle read
-    /// timestamp and then writing at whatever the current write timestamp is (instead of
-    /// `read_ts + 1`) relies on the fact that there are no outstanding writes during startup.
-    ///
-    /// Group commit, which this method uses to write the retractions, has builtin fencing, and we
-    /// never commit retractions to [`MZ_STORAGE_USAGE_BY_SHARD`] outside of this method, which is
-    /// only called once during startup. So we don't have to worry about double/invalid retractions.
+    /// Retractions are conditional on this snapshot. A concurrent WAL write
+    /// invalidates the candidate, which is discarded rather than retried.
     async fn prune_storage_usage_events_on_startup(&self, retention_period: Duration) {
         let item_id = self
             .catalog()
@@ -4702,9 +5162,21 @@ impl Coordinator {
             .snapshot(global_id, read_ts);
         let internal_cmd_tx = self.internal_cmd_tx.clone();
         spawn(|| "storage_usage_prune", async move {
-            let mut current_contents = current_contents_fut
-                .await
-                .unwrap_or_terminate("cannot fail to fetch snapshot");
+            let snapshot = current_contents_fut.await;
+            // The oracle cut is not a read hold. A peer can compact it before
+            // the reader opens. Like a WAL conflict, this cancels best-effort
+            // pruning without moving its retractions to a different timestamp.
+            if matches!(
+                &snapshot,
+                Err(mz_storage_types::controller::StorageError::ReadBeforeSince(
+                    _
+                ))
+            ) {
+                debug!(%global_id, %read_ts, "skipping compacted history pruning snapshot");
+                return;
+            }
+            let mut current_contents =
+                snapshot.unwrap_or_terminate("cannot fail to fetch snapshot");
             differential_dataflow::consolidation::consolidate(&mut current_contents);
 
             let cutoff_ts = u128::from(read_ts).saturating_sub(retention_period.as_millis());
@@ -4726,30 +5198,27 @@ impl Coordinator {
                     .expect("all collections happen after Jan 1 1970");
                 if collection_timestamp < cutoff_ts {
                     debug!("pruning storage event {row:?}");
-                    let builtin_update = BuiltinTableUpdate::row(item_id, row, Diff::MINUS_ONE);
-                    expired.push(builtin_update);
+                    expired.push((row, Diff::MINUS_ONE));
                 }
             }
 
             // main thread has shut down.
-            let _ = internal_cmd_tx.send(Message::StorageUsagePrune(expired));
+            fail_point!("storage_usage_prune_before_submit");
+            let _ = internal_cmd_tx.send(Message::PruneBuiltinHistory {
+                item_id,
+                global_id,
+                read_ts,
+                diffs: expired,
+            });
         });
     }
 
     /// Retracts `mz_object_arrangement_size_history` rows older than the
     /// `arrangement_size_history_retention_period` dyncfg.
     ///
-    /// Must only run at startup: it reads at the oracle read timestamp and
-    /// writes retractions at the current write timestamp, which is only safe
-    /// when no other writes are in flight. See [the equivalent storage-usage
-    /// pruner](Self::prune_storage_usage_events_on_startup) for the same
-    /// reasoning.
+    /// Like storage-usage pruning, this discards its retractions if another
+    /// writer advances the WAL after the snapshot.
     async fn prune_arrangement_sizes_history_on_startup(&self) {
-        // The catalog server is not writable in read-only mode.
-        if self.controller.read_only() {
-            return;
-        }
-
         let retention_period = mz_adapter_types::dyncfgs::ARRANGEMENT_SIZE_HISTORY_RETENTION_PERIOD
             .get(self.catalog().system_config().dyncfgs());
         let item_id = self
@@ -4763,19 +5232,35 @@ impl Coordinator {
             .snapshot(global_id, read_ts);
         let internal_cmd_tx = self.internal_cmd_tx.clone();
         spawn(|| "arrangement_sizes_history_prune", async move {
-            let mut current_contents = current_contents_fut
-                .await
-                .unwrap_or_terminate("cannot fail to fetch snapshot");
+            let snapshot = current_contents_fut.await;
+            // No retractions are justified if compaction passed the oracle
+            // cut before the reader opened. Leave pruning for a later startup.
+            if matches!(
+                &snapshot,
+                Err(mz_storage_types::controller::StorageError::ReadBeforeSince(
+                    _
+                ))
+            ) {
+                debug!(%global_id, %read_ts, "skipping compacted history pruning snapshot");
+                return;
+            }
+            let mut current_contents =
+                snapshot.unwrap_or_terminate("cannot fail to fetch snapshot");
             differential_dataflow::consolidation::consolidate(&mut current_contents);
 
             let cutoff_ts = u128::from(read_ts).saturating_sub(retention_period.as_millis());
-            let expired =
-                arrangement_sizes_expired_retractions(current_contents, cutoff_ts, item_id);
+            let expired = arrangement_sizes_expired_retractions(current_contents, cutoff_ts);
 
             // TODO(arrangement-sizes): when the writeable-catalog-server
             // plumbing in https://github.com/MaterializeInc/materialize/pull/35436
             // lands, retract directly on `mz_catalog_server`.
-            let _ = internal_cmd_tx.send(Message::ArrangementSizesPrune(expired));
+            fail_point!("arrangement_sizes_prune_before_submit");
+            let _ = internal_cmd_tx.send(Message::PruneBuiltinHistory {
+                item_id,
+                global_id,
+                read_ts,
+                diffs: expired,
+            });
         });
     }
 
@@ -4824,8 +5309,7 @@ impl Coordinator {
 fn arrangement_sizes_expired_retractions(
     rows: impl IntoIterator<Item = (mz_repr::Row, i64)>,
     cutoff_ts: u128,
-    item_id: CatalogItemId,
-) -> Vec<BuiltinTableUpdate> {
+) -> Vec<(mz_repr::Row, Diff)> {
     let mut expired = Vec::new();
     for (row, diff) in rows {
         assert_eq!(
@@ -4842,30 +5326,10 @@ fn arrangement_sizes_expired_retractions(
             .try_into()
             .expect("all collections happen after Jan 1 1970");
         if collection_timestamp < cutoff_ts {
-            expired.push(BuiltinTableUpdate::row(item_id, row, Diff::MINUS_ONE));
+            expired.push((row, Diff::MINUS_ONE));
         }
     }
     expired
-}
-
-#[cfg(test)]
-impl Coordinator {
-    #[allow(dead_code)]
-    async fn verify_ship_dataflow_no_error(
-        &mut self,
-        dataflow: DataflowDescription<LirRelationExpr>,
-    ) {
-        // `ship_dataflow_new` is not allowed to have a `Result` return because this function is
-        // called after `catalog_transact`, after which no errors are allowed. This test exists to
-        // prevent us from incorrectly teaching those functions how to return errors (which has
-        // happened twice and is the motivation for this test).
-
-        // An arbitrary compute instance ID to satisfy the function calls below. Note that
-        // this only works because this function will never run.
-        let compute_instance = ComputeInstanceId::user(1).expect("1 is a valid ID");
-
-        let _: () = self.ship_dataflow(dataflow, compute_instance, None).await;
-    }
 }
 
 /// Contains information about the last message the [`Coordinator`] processed.
@@ -4916,10 +5380,12 @@ impl Drop for LastMessage {
 /// Because of that we purposefully move this Future onto the heap (i.e. Box it).
 pub fn serve(
     Config {
+        adapter_size_names,
+        adapter_id,
         controller_config,
-        controller_envd_epoch,
         mut storage,
-        timestamp_oracle_url,
+        timestamp_oracle_config,
+        timestamp_oracle_now,
         unsafe_mode,
         all_features,
         build_info,
@@ -4949,7 +5415,6 @@ pub fn serve(
         webhook_concurrency_limit,
         http_host_name,
         tracing_handle,
-        read_only_controllers,
         caught_up_trigger: clusters_caught_up_trigger,
         helm_chart_version,
         license_key,
@@ -4998,9 +5463,6 @@ pub fn serve(
         let oracle_init_start = Instant::now();
         info!("startup: coordinator init: timestamp oracle init beginning");
 
-        let timestamp_oracle_config = timestamp_oracle_url
-            .map(|url| TimestampOracleConfig::from_url(&url, &metrics_registry))
-            .transpose()?;
         let mut initial_timestamps =
             get_initial_oracle_timestamps(&timestamp_oracle_config).await?;
 
@@ -5015,17 +5477,16 @@ pub fn serve(
             Coordinator::ensure_timeline_state_with_initial_time(
                 &timeline,
                 initial_timestamp,
-                now.clone(),
+                timestamp_oracle_now.clone(),
                 timestamp_oracle_config.clone(),
                 &mut timestamp_oracles,
-                read_only_controllers,
             )
             .await;
         }
 
-        // Opening the durable catalog uses one or more timestamps without communicating with
-        // the timestamp oracle. Here we make sure to apply the catalog upper with the timestamp
-        // oracle to linearize future operations with opening the catalog.
+        // Bootstrap also orders its table and builtin initialization beyond the
+        // observed catalog prefix. Durable catalog writers complete their own
+        // commits through the shared oracle.
         let catalog_upper = storage.current_upper().await;
         // Choose a time at which to boot. This is used, for example, to prune
         // old storage usage data or migrate audit log entries.
@@ -5041,7 +5502,7 @@ pub fn serve(
         // clock is re-applied to the oracle here on every boot and cannot be waited out. We
         // report it rather than refusing to start: the timeline is stalled either way, and a
         // process that will not boot turns that into a total outage plus a crash loop.
-        let boot_now: mz_repr::Timestamp = (now)().into();
+        let boot_now: mz_repr::Timestamp = (timestamp_oracle_now)().into();
         if catalog_upper > timeline::write_ts_upper_bound(&boot_now) {
             tracing::error!(
                 %catalog_upper, %boot_now,
@@ -5051,15 +5512,8 @@ pub fn serve(
             );
         }
 
-        let mut boot_ts = if read_only_controllers {
-            let read_ts = epoch_millis_oracle.read_ts().await;
-            std::cmp::max(read_ts, catalog_upper)
-        } else {
-            // Getting/applying a write timestamp bumps the write timestamp in the
-            // oracle, which we're not allowed in read-only mode.
-            epoch_millis_oracle.apply_write(catalog_upper).await;
-            epoch_millis_oracle.write_ts().await.timestamp
-        };
+        epoch_millis_oracle.apply_write(catalog_upper).await;
+        let mut boot_ts = epoch_millis_oracle.write_ts().await.timestamp;
 
         info!(
             "startup: coordinator init: timestamp oracle init complete in {:?}",
@@ -5076,15 +5530,13 @@ pub fn serve(
         let builtin_item_migration_config =
             BuiltinItemMigrationConfig {
                 persist_client: persist_client.clone(),
-                read_only: read_only_controllers,
+                read_only: false,
                 force_migration: force_builtin_schema_migration,
             }
         ;
         let OpenCatalogResult {
             mut catalog,
-            last_seen_version,
-            migrated_storage_collections_0dt,
-            new_builtin_collections,
+            initialized_catalog,
             builtin_table_updates,
             cached_global_exprs,
             uncached_local_exprs,
@@ -5096,7 +5548,7 @@ pub fn serve(
                 all_features,
                 build_info,
                 environment_id: environment_id.clone(),
-                read_only: read_only_controllers,
+                read_only: false,
                 now: now.clone(),
                 boot_ts: boot_ts.clone(),
                 skip_migrations: false,
@@ -5129,30 +5581,12 @@ pub fn serve(
         let catalog_upper = catalog.current_upper().await;
         boot_ts = std::cmp::max(boot_ts, catalog_upper);
 
-        if !read_only_controllers {
-            epoch_millis_oracle.apply_write(boot_ts).await;
-        }
+        epoch_millis_oracle.apply_write(boot_ts).await;
 
         info!(
             "startup: coordinator init: catalog open complete in {:?}",
             catalog_open_start.elapsed()
         );
-
-        // Whether replacement-migrated builtin MVs may write their new shards before cut-over.
-        // Both `bootstrap` and the readiness gate below read this, and they have to agree.
-        // `MIN_LEADER_VERSION_FOR_MIGRATED_MV_WRITES` explains why the leader's version settles it.
-        //
-        // While we are read-only, `last_seen_version` is that leader's version: our catalog
-        // transaction is a savepoint, so our own bump of the setting never lands. `None` means a
-        // freshly initialized catalog, with nothing migrated and no leader to be compatible with.
-        //
-        // `ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS` is the break-glass revert: off falls back to
-        // excluding migrated MVs from the caught-up gate, no redeploy needed.
-        let hydrate_migrated_mvs = ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS
-            .get(catalog.system_config().dyncfgs())
-            && last_seen_version
-                .as_ref()
-                .is_none_or(|version| *version >= MIN_LEADER_VERSION_FOR_MIGRATED_MV_WRITES);
 
         let coord_thread_start = Instant::now();
         info!("startup: coordinator init: coordinator thread start beginning");
@@ -5176,50 +5610,6 @@ pub fn serve(
         let coord_now = now.clone();
         let advance_timelines_interval =
             tokio::time::interval(catalog.system_config().default_timestamp_interval());
-
-        let clusters_caught_up_check =
-            clusters_caught_up_trigger.map(|trigger| {
-                let mut exclude_collections: BTreeSet<GlobalId> =
-                    new_builtin_collections.iter().copied().collect();
-
-                // A collection that can't advance its write frontier in read-only mode
-                // stalls its transitive dependents too, so exclude those from the caught-up
-                // check as well. That's every *new* builtin collection, whose fresh shard has no
-                // writer until this deployment promotes, plus migrated MVs whenever the leader is
-                // too old for them to write. An excluded dependent may still be hydrating right
-                // after promotion, a brief blip we accept because these collections are small and
-                // get a writer at cut-over.
-                //
-                // Seeded from all of `new_builtin_collections`, not just the MVs: a new builtin
-                // table or source has no read-only writer either (`register_table_collections`
-                // retains only *migrated* tables), so an MV reading one never advances past its
-                // empty frontier. A *migrated* table is the opposite case, even though a builtin
-                // MV can read one (`mz_clusters` joins `mz_cluster_replica_size_internal`):
-                // `read_only_mode_table_worker` keeps advancing migrated tables' uppers.
-                let new_builtin_items = new_builtin_collections.iter().map(|global_id| {
-                    catalog
-                        .state()
-                        .try_get_entry_by_global_id(global_id)
-                        .expect("new builtin collections have catalog entries")
-                        .id()
-                });
-                let frozen_migrated_mvs = migrated_storage_collections_0dt
-                    .iter()
-                    .copied()
-                    .filter(|_| !hydrate_migrated_mvs)
-                    .filter(|id| catalog.state().get_entry(id).is_materialized_view());
-                let mut todo: Vec<_> = new_builtin_items.chain(frozen_migrated_mvs).collect();
-                while let Some(item_id) = todo.pop() {
-                    let entry = catalog.state().get_entry(&item_id);
-                    exclude_collections.extend(entry.global_ids());
-                    todo.extend_from_slice(entry.used_by());
-                }
-
-                CaughtUpCheckContext {
-                    trigger,
-                    exclude_collections,
-                }
-            });
 
         if let Some(TimestampOracleConfig::Postgres(pg_config)) =
             timestamp_oracle_config.as_ref()
@@ -5264,6 +5654,15 @@ pub fn serve(
         );
 
         let (group_commit_tx, group_commit_rx) = appends::notifier();
+        let query_orchestrator = controller_config.orchestrator.namespace("cluster");
+        let query_deploy_generation = controller_config.deploy_generation;
+        let query_persist_location = controller_config.persist_location.clone();
+        let adapter_storage =
+            mz_controller::AdapterStorageWriter::new(false, now.clone());
+        let storage_configuration = mz_storage_types::configuration::StorageConfiguration::new(
+            controller_config.connection_context.clone(),
+            catalog.system_config().dyncfgs().clone(),
+        );
 
         let parent_span = tracing::Span::current();
         let thread = thread::Builder::new()
@@ -5275,12 +5674,21 @@ pub fn serve(
             .spawn(move || {
                 let span = info_span!(parent: parent_span, "coord::coordinator").entered();
 
+                let (table_write_handle, txns_metrics) = handle.block_on(
+                    catalog.initialize_table_writer(
+                        persist_client.clone(), &controller_config.metrics_registry,
+                        timestamp_oracles
+                            .get(&Timeline::EpochMilliseconds)
+                            .expect("epoch milliseconds oracle initialized")
+                            .oracle
+                            .as_ref(),
+                    ),
+                ).unwrap_or_terminate("failed to initialize adapter table writer");
                 let controller = handle
                     .block_on({
                         catalog.initialize_controller(
                             controller_config,
-                            controller_envd_epoch,
-                            read_only_controllers,
+                            txns_metrics,
                         )
                     })
                     .unwrap_or_terminate("failed to initialize storage_controller");
@@ -5288,13 +5696,11 @@ pub fn serve(
                 // current catalog upper.
                 let catalog_upper = handle.block_on(catalog.current_upper());
                 boot_ts = std::cmp::max(boot_ts, catalog_upper);
-                if !read_only_controllers {
-                    let epoch_millis_oracle = &timestamp_oracles
-                        .get(&Timeline::EpochMilliseconds)
-                        .expect("inserted above")
-                        .oracle;
-                    handle.block_on(epoch_millis_oracle.apply_write(boot_ts));
-                }
+                let epoch_millis_oracle = &timestamp_oracles
+                    .get(&Timeline::EpochMilliseconds)
+                    .expect("inserted above")
+                    .oracle;
+                handle.block_on(epoch_millis_oracle.apply_write(boot_ts));
 
                 let catalog = Arc::new(catalog);
                 let max_concurrent_occ_writes =
@@ -5303,8 +5709,19 @@ pub fn serve(
                 let caching_secrets_reader = CachingSecretsReader::new(secrets_controller.reader());
                 let (group_committer_tx, group_committer_rx) = mpsc::unbounded_channel();
                 let mut coord = Coordinator {
+                    adapter_size_names,
                     controller,
+                    table_write_handle,
+                    adapter_storage,
+                    storage_configuration,
                     catalog,
+                    read_protection_pending: BTreeSet::new(),
+                    query_client: None,
+                    recovery_read_holds: None,
+                    query_persist_location,
+                    query_orchestrator,
+                    query_deploy_generation,
+                    adapter_id,
                     internal_cmd_tx,
                     group_commit_tx,
                     reconcile_now: Arc::new(Notify::new()),
@@ -5326,12 +5743,12 @@ pub fn serve(
                     introspection_subscribes: BTreeMap::new(),
                     hydration_history_replica_cursor: None,
                     hydration_history_sweep: None,
-                    metric_sinks: BTreeMap::new(),
-                    metric_sink_plans: BTreeMap::new(),
+                    retired_rows_sweep: None,
                     deferred_plans: BTreeMap::new(),
                     pending_writes: Vec::new(),
                     occ_write_semaphore: Arc::new(Semaphore::new(max_concurrent_occ_writes)),
                     advance_timelines_interval,
+                    native_frontiers: Default::default(),
                     secrets_controller,
                     caching_secrets_reader,
                     cloud_resource_controller,
@@ -5346,51 +5763,39 @@ pub fn serve(
                     statement_logging: StatementLogging::new(coord_now.clone()),
                     webhook_concurrency_limit,
                     timestamp_oracle_config,
-                    caught_up_check: clusters_caught_up_check,
+                    timestamp_oracle_now,
+                    caught_up_check: clusters_caught_up_trigger,
                     installed_watch_sets: BTreeMap::new(),
+                    query_watch_set_ids: Default::default(),
                     connection_watch_sets: BTreeMap::new(),
                     cluster_replica_statuses: ClusterReplicaStatuses::new(),
-                    read_only_controllers,
-                    buffered_builtin_table_updates: Some(Vec::new()),
                     license_key,
                     user_id_pool: IdPool::empty(),
                     persist_client,
                 };
 
-                // Read-only promotion restarts the process and creates a fresh committer.
                 handle.block_on(async {
                     appends::spawn_group_committer(
                         group_committer_rx,
                         coord.get_local_timestamp_oracle(),
-                        coord.controller.storage.table_write_handle(),
+                        Arc::clone(&coord.table_write_handle),
                         coord.catalog().upper_handle(),
                         coord.internal_cmd_tx.clone(),
                         coord.catalog().config().now.clone(),
+                        coord.timestamp_oracle_now.clone(),
                         coord.metrics.clone(),
-                        coord.catalog().system_config().dyncfgs(),
                     );
                 });
 
                 let bootstrap = handle.block_on(async {
-                    coord
+                    let prepared_client = coord
                         .bootstrap(
-                            boot_ts,
-                            migrated_storage_collections_0dt,
-                            hydrate_migrated_mvs,
                             builtin_table_updates,
+                            initialized_catalog,
                             cached_global_exprs,
                             uncached_local_exprs,
                         )
                         .await?;
-                    coord
-                        .controller
-                        .remove_orphaned_replicas(
-                            coord.catalog().get_next_user_replica_id().await?,
-                            coord.catalog().get_next_system_replica_id().await?,
-                        )
-                        .await
-                        .map_err(AdapterError::Orchestrator)?;
-
                     if let Some(retention_period) = storage_usage_retention_period {
                         coord
                             .prune_storage_usage_events_on_startup(retention_period)
@@ -5398,6 +5803,12 @@ pub fn serve(
                     }
 
                     coord.prune_arrangement_sizes_history_on_startup().await;
+                    coord.initialize_query_client(prepared_client).await?;
+                    {
+                        // These observations execute through the query client.
+                        // Their admission must not delay storage/WAL bootstrap.
+                        coord.bootstrap_introspection_subscribes().await;
+                    }
 
                     Ok(())
                 });
@@ -5407,6 +5818,9 @@ pub fn serve(
                     .send(bootstrap)
                     .expect("bootstrap_rx is not dropped until it receives this message");
                 if ok {
+                    coord.controller.storage_collections.shard_finalization().install(
+                        appends::shard_retirement(coord.group_committer_tx.clone()),
+                    );
                     handle.block_on(coord.serve(
                         internal_cmd_rx,
                         strict_serializable_reads_rx,
@@ -5588,6 +6002,13 @@ pub async fn load_remote_system_parameters(
 }
 
 #[derive(Debug)]
+struct InstalledWatchSet {
+    conn_id: ConnectionId,
+    response: WatchSetResponse,
+    _execution: AbortOnDropHandle<()>,
+}
+
+#[derive(Debug)]
 pub enum WatchSetResponse {
     StatementDependenciesReady(StatementLoggingId, StatementLifecycleEvent),
     AlterSinkReady(AlterSinkReadyContext),
@@ -5630,6 +6051,7 @@ pub struct AlterMaterializedViewReadyContext {
     otel_ctx: OpenTelemetryContext,
     plan: plan::AlterMaterializedViewApplyReplacementPlan,
     plan_validity: PlanValidity,
+    prepared: Option<ddl::CatalogTransactionState>,
 }
 
 impl AlterMaterializedViewReadyContext {
@@ -5681,8 +6103,11 @@ impl<T> LockedVecDeque<T> {
         self.items.push_back(value)
     }
 
-    pub fn pop_front(&mut self) -> Option<T> {
-        self.items.pop_front()
+    /// Take work only with its guard, retaining admission across asynchronous preparation.
+    pub fn pop_front_locked(&mut self) -> Option<(T, OwnedMutexGuard<()>)> {
+        let guard = self.try_lock_owned().ok()?;
+        let item = self.items.pop_front()?;
+        Some((item, guard))
     }
 
     pub fn remove(&mut self, index: usize) -> Option<T> {
@@ -5711,6 +6136,28 @@ enum PlanStatement {
         resolved_ids: ResolvedIds,
         sql_impl_resolved_ids: ResolvedIds,
     },
+    // Definitively failed catalog attempts retain their preparation while
+    // yielding admission. These continuations revalidate after reacquiring it.
+    CatalogCommit {
+        stage: Box<CatalogCommitStage>,
+        span: Span,
+    },
+    DropObjects {
+        stage: Box<DropObjectsStage>,
+        span: Span,
+    },
+    CreateIndex {
+        stage: Box<CreateIndexStage>,
+        span: Span,
+    },
+    CreateView {
+        stage: Box<CreateViewStage>,
+        span: Span,
+    },
+    CreateMaterializedView {
+        stage: Box<CreateMaterializedViewStage>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -5734,14 +6181,7 @@ pub(crate) fn validate_ip_with_policy_rules(
     }
 }
 
-pub(crate) fn infer_sql_type_for_catalog(
-    hir_expr: &HirRelationExpr,
-    mir_expr: &MirRelationExpr,
-) -> SqlRelationType {
-    let mut typ = hir_expr.top_level_typ();
-    typ.backport_nullability_and_keys(&mir_expr.typ());
-    typ
-}
+pub(crate) use mz_catalog::optimize::infer_sql_type_for_catalog;
 
 #[cfg(test)]
 mod execute_context_tests {
@@ -5750,6 +6190,71 @@ mod execute_context_tests {
     use super::*;
     use crate::session::Session;
     use crate::util::ClientTransmitter;
+
+    #[mz_ore::test(tokio::test)]
+    async fn replan_preserves_admission_logging_and_response_barriers() {
+        let (client_tx, mut client_rx) = oneshot::channel();
+        let (internal_tx, mut internal_rx) = mpsc::unbounded_channel();
+        let (release, barrier) = oneshot::channel::<()>();
+        let logging_id = StatementLoggingId(Uuid::new_v4());
+        let mut session = Session::dummy();
+        session.start_transaction_single_stmt(mz_ore::now::to_datetime(0));
+        let session_id = session.uuid();
+        let mut ctx = ExecuteContext::from_parts_with_response_barriers(
+            ClientTransmitter::new(client_tx, internal_tx.clone()),
+            internal_tx.clone(),
+            session,
+            ExecuteContextGuard::new(Some(logging_id), internal_tx),
+            vec![Box::pin(async move {
+                barrier.await.expect("release barrier");
+            })],
+        );
+        ctx.statement_deadline = Some(Instant::now() + Duration::from_secs(60));
+        let statement = mz_sql_parser::parser::parse_statements("SUBSCRIBE (SELECT 1)")
+            .expect("valid subscribe")
+            .remove(0)
+            .ast;
+        ctx.query_replan = Some(Arc::new((Arc::new(statement), Params::empty())));
+        ctx.admit_subscribe()
+            .expect("initial transaction admission");
+        let deadline = ctx.statement_deadline();
+        StagedContext::handle_error(ctx, AdapterError::CatalogSnapshotChanged);
+
+        let Message::ExecuteReplan(mut ctx) = internal_rx.try_recv().expect("replan request")
+        else {
+            panic!("planning invalidation must retain the execution");
+        };
+        assert_eq!(ctx.session().uuid(), session_id);
+        assert_eq!(ctx.extra().contents(), Some(logging_id));
+        assert_eq!(ctx.statement_deadline(), deadline);
+        ctx.admit_subscribe()
+            .expect("same statement must not repeat transaction admission");
+        assert!(
+            internal_rx.try_recv().is_err(),
+            "replanning must not end logging"
+        );
+        assert!(matches!(
+            client_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        ctx.retire(Err(AdapterError::Canceled));
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            client_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        release.send(()).expect("barrier retained until retirement");
+        let response = client_rx.await.expect("final client response");
+        assert!(matches!(response.result, Err(AdapterError::Canceled)));
+        let Message::RetireExecute { data, .. } =
+            internal_rx.recv().await.expect("retirement event")
+        else {
+            panic!("final retirement must end the original log entry");
+        };
+        assert_eq!(data.contents(), Some(logging_id));
+        assert!(internal_rx.try_recv().is_err());
+    }
 
     /// Runtime shutdown drops the barrier-waiting task that `retire` spawns. The context's `Drop`
     /// backstop must answer the client, rather than panicking on an unsent `ClientTransmitter`.
@@ -5860,14 +6365,12 @@ mod id_pool_tests {
 
 #[cfg(test)]
 mod arrangement_sizes_pruner_tests {
-    use mz_repr::catalog_item_id::CatalogItemId;
+    use itertools::Itertools;
     use mz_repr::{Datum, Row};
 
     use super::arrangement_sizes_expired_retractions;
 
-    // Pack a row shaped like `mz_object_arrangement_size_history`: the pruner
-    // only cares about column 3 (`collection_timestamp`), but we stuff the
-    // other three columns with realistic values so shape changes would fail.
+    // History cleanup must preserve the full stored row, including provenance.
     fn history_row(ts_ms: i64) -> Row {
         let dt = mz_ore::now::to_datetime(ts_ms.try_into().expect("non-negative"));
         Row::pack_slice(&[
@@ -5875,17 +6378,14 @@ mod arrangement_sizes_pruner_tests {
             Datum::String("u1"),
             Datum::Int64(123),
             Datum::TimestampTz(dt.try_into().expect("fits in TimestampTz")),
+            Datum::True,
+            Datum::UInt64(8),
         ])
-    }
-
-    fn item_id() -> CatalogItemId {
-        // Any CatalogItemId will do; tests don't dispatch on it.
-        CatalogItemId::User(42)
     }
 
     #[mz_ore::test]
     fn empty_input_produces_no_retractions() {
-        let out = arrangement_sizes_expired_retractions(Vec::new(), 1_000, item_id());
+        let out = arrangement_sizes_expired_retractions(Vec::new(), 1_000);
         assert!(out.is_empty());
     }
 
@@ -5899,14 +6399,46 @@ mod arrangement_sizes_pruner_tests {
             (history_row(1_000), 1), // at cutoff: kept (strict <)
             (history_row(5_000), 1),
         ];
-        let out = arrangement_sizes_expired_retractions(rows, 1_000, item_id());
+        let out = arrangement_sizes_expired_retractions(rows, 1_000);
         assert_eq!(out.len(), 2);
+        for (update, timestamp) in out.into_iter().zip_eq([100, 500]) {
+            assert_eq!(update, (history_row(timestamp), mz_repr::Diff::MINUS_ONE));
+        }
     }
 
     #[mz_ore::test]
     #[should_panic(expected = "consolidated contents should not contain retractions")]
     fn retraction_in_input_panics() {
         let rows = vec![(history_row(100), -1)];
-        let _ = arrangement_sizes_expired_retractions(rows, 1_000, item_id());
+        let _ = arrangement_sizes_expired_retractions(rows, 1_000);
+    }
+}
+
+#[cfg(test)]
+mod serialized_ddl_tests {
+    use super::LockedVecDeque;
+
+    #[mz_ore::test]
+    fn dequeue_retains_admission_until_release() {
+        let mut queue = LockedVecDeque::new();
+        let current = queue.try_lock_owned().expect("initial admission");
+        queue.push_back(1);
+        queue.push_back(2);
+        assert!(queue.pop_front_locked().is_none());
+        drop(current);
+
+        let (first, preparing) = queue.pop_front_locked().expect("first waiter");
+        assert_eq!(first, 1);
+        // Freshness work may yield. Neither a new request nor a duplicate wakeup
+        // may take admission away from the dequeued statement during that work.
+        assert!(queue.try_lock_owned().is_err());
+        assert!(queue.pop_front_locked().is_none());
+        drop(preparing);
+
+        let (second, guard) = queue.pop_front_locked().expect("successor after release");
+        assert_eq!(second, 2);
+        drop(guard);
+        assert!(queue.pop_front_locked().is_none());
+        assert!(queue.try_lock_owned().is_ok());
     }
 }

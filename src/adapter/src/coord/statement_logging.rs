@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mz_adapter_types::connection::ConnectionId;
-use mz_compute_client::controller::error::CollectionLookupError;
 use mz_controller_types::ClusterId;
 use mz_ore::now::{EpochMillis, NowFn, epoch_to_uuid_v7, to_datetime};
 use mz_ore::task::spawn;
@@ -22,6 +21,7 @@ use mz_repr::{Datum, Diff, GlobalId, Row, Timestamp};
 use mz_sql::plan::Params;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_storage_client::controller::IntrospectionType;
+use mz_storage_types::errors::CollectionMissing;
 use qcell::QCell;
 use rand::SeedableRng;
 use sha2::{Digest, Sha256};
@@ -167,6 +167,8 @@ impl Coordinator {
                 self.write_began_execution_events(record, mseh_update, prepared_statement);
             }
             FrontendStatementLoggingEvent::EndedExecution(ended_record) => {
+                // Let tests delay consumption without delaying frontend execution.
+                fail::fail_point!("frontend_statement_logging_end");
                 self.end_statement_execution(
                     StatementLoggingId(ended_record.id),
                     ended_record.reason,
@@ -248,10 +250,8 @@ impl Coordinator {
             (StatementLifecycleHistory, statement_lifecycle_updates),
             (SqlText, sql_text_updates),
         ] {
-            if !updates.is_empty() && !self.controller.read_only() {
-                self.controller
-                    .storage
-                    .append_introspection_updates(type_, updates);
+            if !updates.is_empty() {
+                self.adapter_storage.append_history(type_, updates);
             }
         }
     }
@@ -826,7 +826,7 @@ impl Coordinator {
         &mut self,
         conn_id: ConnectionId,
         watch_set: WatchSetCreation,
-    ) -> Result<(), CollectionLookupError> {
+    ) -> Result<(), CollectionMissing> {
         let WatchSetCreation {
             logging_id,
             timestamp,
