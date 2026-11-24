@@ -28,6 +28,7 @@ from psycopg.errors import (
     InternalError_,
     OperationalError,
 )
+from psycopg.sql import SQL, Identifier
 
 from materialize import MZ_ROOT, buildkite
 from materialize.mzcompose import cluster_replica_size_map
@@ -898,6 +899,373 @@ def workflow_bound_size_mz_cluster_replica_metrics_history(c: Composition) -> No
             true
             """),
     )
+
+
+def workflow_dataflows_without_expression_cache(c: Composition) -> None:
+    # Expression-cache enablement is sampled when the catalog opens.
+    with c.override(
+        Materialized(
+            additional_system_parameter_defaults={
+                "enable_expression_cache": "false",
+                "enable_mz_notices": "true",
+                "enable_metric_sink": "true",
+            },
+        )
+    ):
+        c.up("materialized", Service("testdrive_no_reset", idle=True))
+        c.testdrive(
+            service="testdrive_no_reset",
+            input=dedent("""
+                > CREATE TABLE uncached_index_t (a int);
+                > INSERT INTO uncached_index_t VALUES (1), (2);
+                > CREATE VIEW uncached_index_v AS SELECT a + 1 AS b FROM uncached_index_t;
+                > CREATE INDEX uncached_arrangement ON uncached_index_v ();
+                > CREATE INDEX IF NOT EXISTS uncached_arrangement ON uncached_index_v (b);
+                > CREATE MATERIALIZED VIEW uncached_mv AS SELECT sum(b) AS total FROM uncached_index_v;
+                > CREATE DEFAULT INDEX ON uncached_mv;
+
+                # The leaf must reconstruct and maintain its input without a cached creator plan.
+                > CREATE VIEW uncached_metrics AS
+                  SELECT 'total'::text AS metric_name, 'gauge'::text AS metric_type,
+                         '{}'::map[text=>text] AS labels, total::double AS value,
+                         'uncached maintained total'::text AS help FROM uncached_mv;
+                > CREATE METRIC SINK uncached_metric_sink FROM uncached_metrics
+                  WITH (PREFIX = 'mz_metric_sink_uncached_');
+
+                # Keep the first refresh pending until after catalog reconstruction.
+                > CREATE CLUSTER uncached_refresh SIZE 'scale=1,workers=1', REPLICATION FACTOR 0;
+                > CREATE TABLE uncached_refresh_t (a int);
+                > INSERT INTO uncached_refresh_t VALUES (1);
+                > CREATE MATERIALIZED VIEW uncached_refresh_mv
+                  IN CLUSTER uncached_refresh
+                  WITH (REFRESH AT CREATION)
+                  AS SELECT a FROM uncached_refresh_t;
+                > UPDATE uncached_refresh_t SET a = 2;
+
+                # A pending replacement owns no writes to the target's lagging shard.
+                > CREATE CLUSTER uncached_replace_target
+                  SIZE 'scale=1,workers=1', REPLICATION FACTOR 0;
+                > CREATE MATERIALIZED VIEW uncached_target IN CLUSTER uncached_replace_target
+                  AS SELECT a FROM uncached_index_t;
+                > CREATE TABLE uncached_replacement_t (a int);
+                > INSERT INTO uncached_replacement_t VALUES (99);
+                > SELECT i.read_frontier > o.write_frontier
+                  FROM mz_internal.mz_frontiers i JOIN mz_tables t ON t.id = i.object_id
+                  CROSS JOIN mz_internal.mz_frontiers o
+                  JOIN mz_materialized_views m ON m.id = o.object_id
+                  WHERE t.name = 'uncached_replacement_t' AND m.name = 'uncached_target';
+                true
+                > CREATE REPLACEMENT MATERIALIZED VIEW uncached_replacement
+                  FOR uncached_target IN CLUSTER quickstart
+                  AS SELECT a FROM uncached_replacement_t;
+                """),
+        )
+        index_id = c.sql_query(
+            "SELECT id FROM mz_indexes WHERE name = 'uncached_arrangement'",
+            reuse_connection=False,
+        )[0][0]
+
+        def verify() -> None:
+            c.testdrive(
+                service="testdrive_no_reset",
+                input=dedent("""
+                    > SELECT b FROM uncached_index_v ORDER BY b;
+                    2
+                    3
+
+                    > SELECT total FROM uncached_mv;
+                    5
+
+                    > SET cluster_replica = r1;
+                    > SELECT value = 5 FROM mz_introspection.mz_cluster_prometheus_metrics
+                      WHERE metric_name = 'mz_metric_sink_uncached_total';
+                    true
+                    """),
+            )
+            notices = c.sql_query(
+                f"SELECT notice_type, count(*) FROM mz_internal.mz_optimizer_notices "
+                f"WHERE object_id = '{index_id}' GROUP BY notice_type",
+                user="mz_system",
+                port=6877,
+                reuse_connection=False,
+            )
+            assert notices == [("Empty index key", 1)], notices
+            plan = c.sql_query(
+                "EXPLAIN SELECT b FROM uncached_index_v", reuse_connection=False
+            )[0][0]
+            assert "uncached_arrangement" in plan, plan
+            for stage in ("OPTIMIZED", "PHYSICAL"):
+                c.sql_query(
+                    f"EXPLAIN {stage} PLAN FOR INDEX uncached_arrangement",
+                    reuse_connection=False,
+                )
+                c.sql_query(
+                    f"EXPLAIN {stage} PLAN FOR MATERIALIZED VIEW uncached_mv",
+                    reuse_connection=False,
+                )
+
+        verify()
+        c.kill("materialized")
+        c.up("materialized")
+        verify()
+
+        c.testdrive(
+            service="testdrive_no_reset",
+            input=dedent("""
+                > ALTER CLUSTER uncached_replace_target SET (REPLICATION FACTOR 1);
+                > SELECT a FROM uncached_target;
+                1
+                2
+                > ALTER MATERIALIZED VIEW uncached_target APPLY REPLACEMENT uncached_replacement;
+                > SELECT a FROM uncached_target;
+                99
+
+                > INSERT INTO uncached_index_t VALUES (3);
+                > SELECT total FROM uncached_mv;
+                9
+
+                > SET cluster_replica = r1;
+                > SELECT value = 9 FROM mz_introspection.mz_cluster_prometheus_metrics
+                  WHERE metric_name = 'mz_metric_sink_uncached_total';
+                true
+                > RESET cluster_replica;
+
+                > ALTER CLUSTER uncached_refresh SET (REPLICATION FACTOR 1);
+                > SELECT a FROM uncached_refresh_t;
+                2
+
+                # Recovery must use the committed first refresh, not the current input.
+                > SELECT a FROM uncached_refresh_mv;
+                1
+                """),
+        )
+
+        c.sql("DROP INDEX uncached_arrangement", reuse_connection=False)
+        notices = c.sql_query(
+            f"SELECT count(*) FROM mz_internal.mz_optimizer_notices "
+            f"WHERE object_id = '{index_id}'",
+            user="mz_system",
+            port=6877,
+            reuse_connection=False,
+        )
+        assert notices == [(0,)], notices
+        c.sql("DROP TABLE uncached_index_t CASCADE", reuse_connection=False)
+        c.sql("DROP TABLE uncached_refresh_t CASCADE", reuse_connection=False)
+        c.sql("DROP CLUSTER uncached_refresh", reuse_connection=False)
+        c.sql("DROP TABLE uncached_replacement_t CASCADE", reuse_connection=False)
+        c.sql("DROP CLUSTER uncached_replace_target", reuse_connection=False)
+
+
+def workflow_selected_plan_explain(c: Composition) -> None:
+    """EXPLAIN follows selected import rewrites, not the still-running dataflows."""
+    c.down(destroy_volumes=True)
+    with c.override(
+        Materialized(
+            additional_system_parameter_defaults={
+                "enable_catalog_read_protection": "true",
+                "enable_expression_cache": "false",
+                "enable_mz_notices": "true",
+                "enable_explain_pushdown": "true",
+            },
+        )
+    ):
+        c.up("materialized", Service("testdrive_no_reset", idle=True))
+        c.testdrive(
+            service="testdrive_no_reset",
+            input=dedent("""
+                > CREATE TABLE selected_t (a int);
+                > INSERT INTO selected_t VALUES (1), (2);
+                > CREATE INDEX selected_import ON selected_t ();
+                """),
+        )
+        # EXPLAIN may describe an index before it is installed. Wait for actual
+        # query observations before freezing consumers' executable plans.
+        deadline = time.monotonic() + 60
+        while True:
+            observed = c.sql_query(
+                """SELECT EXISTS (
+                    SELECT 1 FROM mz_internal.mz_frontiers f
+                    JOIN mz_internal.mz_object_global_ids g ON g.global_id = f.object_id
+                    JOIN mz_indexes i ON i.id = g.id
+                    WHERE i.name = 'selected_import' AND f.read_frontier IS NOT NULL
+                )""",
+                reuse_connection=False,
+            )
+            if observed == [(True,)]:
+                break
+            assert time.monotonic() < deadline, observed
+            time.sleep(0.1)
+        c.testdrive(
+            service="testdrive_no_reset",
+            input=dedent("""
+                > CREATE MATERIALIZED VIEW selected_mv AS
+                  SELECT sum(a) AS total FROM selected_t WHERE a > 0;
+                > CREATE VIEW selected_v AS SELECT a + 1 AS b FROM selected_t;
+                > CREATE INDEX selected_consumer ON selected_v ();
+
+                > SELECT total FROM selected_mv;
+                3
+                > SELECT b FROM selected_v ORDER BY b;
+                2
+                3
+                """),
+        )
+
+        index_ids = dict(
+            c.sql_query(
+                "SELECT name, id FROM mz_indexes WHERE name IN ('selected_import', 'selected_consumer')",
+                reuse_connection=False,
+            )
+        )
+
+        def notice_count(name: str, kind: str = "Empty index key") -> int:
+            return c.sql_query(
+                "SELECT count(*) FROM mz_internal.mz_optimizer_notices "
+                f"WHERE object_id = '{index_ids[name]}' AND notice_type = '{kind}'",
+                user="mz_system",
+                port=6877,
+                reuse_connection=False,
+            )[0][0]
+
+        assert notice_count("selected_import") == 1
+        assert notice_count("selected_consumer") == 1
+
+        def sql_notices(sql: str) -> list[tuple[str | None, str | None]]:
+            notices: list[tuple[str | None, str | None]] = []
+            with c.sql_connection() as conn:
+                # Diagnostic fields are only valid during the callback.
+                conn.add_notice_handler(
+                    lambda diag: notices.append(
+                        (diag.message_primary, diag.message_hint)
+                    )
+                )
+                conn.execute(sql.encode())
+            return notices
+
+        def plans() -> dict[tuple[str, str], str]:
+            return {
+                (object_name, stage): c.sql_query(
+                    f"EXPLAIN {stage} PLAN WITH(no notices) FOR {object_name}",
+                    reuse_connection=False,
+                )[0][0]
+                for object_name in (
+                    "MATERIALIZED VIEW selected_mv",
+                    "INDEX selected_consumer",
+                )
+                for stage in ("OPTIMIZED", "PHYSICAL")
+            }
+
+        original = plans()
+        # Unused views cannot invalidate imports or notices in maintained plans.
+        assert sql_notices("CREATE VIEW selected_unused AS SELECT 1") == []
+        assert sql_notices("DROP VIEW selected_unused") == []
+        assert plans() == original
+        assert sql_notices("CREATE VIEW selected_unused AS SELECT 1") == []
+        assert sql_notices("CREATE OR REPLACE VIEW selected_unused AS SELECT 2") == []
+        assert plans() == original
+        assert sql_notices("DROP VIEW selected_unused") == []
+        for (object_name, stage), plan in original.items():
+            if stage == "OPTIMIZED":
+                assert re.search(
+                    r"ReadIndex on=(?:materialize\.public\.)?selected_t "
+                    r"selected_import=\[\*\*\* full scan \*\*\*\]",
+                    plan,
+                ), (object_name, plan)
+
+        # Dropping an import repairs the durable selection without reinstalling
+        # either consumer. EXPLAIN must already show the repaired storage read.
+        notices = sql_notices("DROP INDEX selected_import")
+        assert notices == [
+            (
+                "Rewrote plans for the following objects: "
+                "materialize.public.selected_consumer, materialize.public.selected_mv.",
+                None,
+            )
+        ], notices
+        assert notice_count("selected_import") == 0
+        assert notice_count("selected_consumer") == 1
+        rewritten = plans()
+        for (object_name, stage), plan in rewritten.items():
+            assert plan != original[object_name, stage], (object_name, stage, plan)
+            if stage == "OPTIMIZED":
+                assert "ReadStorage materialize.public.selected_t" in plan, (
+                    object_name,
+                    plan,
+                )
+                assert "ReadIndex" not in plan, (object_name, plan)
+
+        # Pushdown describes the selected storage import, not the index still
+        # retained by the unchanged running MV. Part counts can vary with compaction.
+        def verify_pushdown() -> None:
+            rows = c.sql_query(
+                "EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW selected_mv",
+                reuse_connection=False,
+            )
+            assert [row[0] for row in rows] == ["materialize.public.selected_t"], rows
+
+        verify_pushdown()
+        c.testdrive(
+            service="testdrive_no_reset",
+            input=dedent("""
+                > INSERT INTO selected_t VALUES (3);
+                > SELECT total FROM selected_mv;
+                6
+                > SELECT b FROM selected_v ORDER BY b;
+                2
+                3
+                4
+
+                > CREATE INDEX selected_new_import ON selected_t (a);
+                """),
+        )
+        assert plans() == rewritten
+        c.kill("materialized")
+        c.up("materialized")
+        assert plans() == rewritten
+        verify_pushdown()
+        assert notice_count("selected_consumer") == 1
+        c.testdrive(
+            service="testdrive_no_reset",
+            input=dedent("""
+                > SELECT total FROM selected_mv;
+                6
+                > SELECT b FROM selected_v ORDER BY b;
+                2
+                3
+                4
+
+                > INSERT INTO selected_t VALUES (4);
+                > SELECT total FROM selected_mv;
+                10
+                > SELECT b FROM selected_v ORDER BY b;
+                2
+                3
+                4
+                5
+                """),
+        )
+        notices = sql_notices("DROP INDEX selected_new_import")
+        assert notices == [], notices
+        assert plans() == rewritten
+        c.sql("CREATE INDEX selected_spare ON selected_v ()", reuse_connection=False)
+        index_ids["selected_spare"] = c.sql_query(
+            "SELECT id FROM mz_indexes WHERE name = 'selected_spare'",
+            reuse_connection=False,
+        )[0][0]
+        duplicate_notice = "An identical index already exists"
+        assert notice_count("selected_spare", duplicate_notice) == 1
+        # The dependency drop and selected-plan rewrite must retract this notice
+        # exactly once, while preserving the surviving index's own notice.
+        notices = sql_notices("DROP INDEX selected_consumer")
+        assert notices == [
+            (
+                "Rewrote plans for the following objects: materialize.public.selected_spare.",
+                None,
+            )
+        ], notices
+        assert notice_count("selected_consumer") == 0
+        assert notice_count("selected_spare", duplicate_notice) == 0
+        assert notice_count("selected_spare") == 1
 
 
 def _catalog_protection_metrics(text: str, shard: str) -> dict:
@@ -2096,6 +2464,38 @@ def workflow_index_compute_dependencies(c: Composition) -> None:
     """
     c.up("materialized", Service("testdrive_no_reset", idle=True))
 
+    def await_index(table: str) -> None:
+        # MV planning may use storage until an index is observed readable.
+        # Establish the intended access path before committing its physical plan.
+        deadline = time.monotonic() + 45
+        with c.sql_connection(startup_params={"statement_timeout": "20s"}) as conn:
+            with conn.cursor() as cursor:
+                while True:
+                    cursor.execute(
+                        SQL("EXPLAIN TIMESTAMP AS JSON FOR SELECT y FROM {}").format(
+                            Identifier(table)
+                        )
+                    )
+                    [(raw,)] = cursor.fetchall()
+                    explanation = json.loads(raw)
+                    if any(
+                        source["name"].startswith(f"materialize.public.{table}_y_idx (")
+                        and source["name"].endswith(", compute)")
+                        and source["read_frontier"]
+                        and source["write_frontier"]
+                        for source in explanation["sources"]
+                    ):
+                        cursor.execute(
+                            SQL("SELECT y FROM {}").format(Identifier(table))
+                        )
+                        cursor.fetchall()
+                        return
+                    if time.monotonic() >= deadline:
+                        raise UIError(
+                            f"index for {table} is not readable: {explanation}"
+                        )
+                    time.sleep(0.2)
+
     def depends_on(c: Composition, obj_name: str, dep_name: str, expected: bool):
         """Check whether `(obj_name, dep_name)` is a compute dependency or not."""
         c.testdrive(
@@ -2148,13 +2548,25 @@ def workflow_index_compute_dependencies(c: Composition) -> None:
             > CREATE TABLE t2(y int, z int);
 
             > CREATE INDEX ON t1(y);
+            """),
+    )
+    await_index("t1")
 
+    c.testdrive(
+        service="testdrive_no_reset",
+        input=dedent("""
             > CREATE VIEW v1 AS SELECT * FROM t1 JOIN t2 USING (y);
             > CREATE MATERIALIZED VIEW mv1 AS SELECT * FROM v1;
             > CREATE INDEX ix1 ON v1(x);
 
             > CREATE INDEX ON t2(y);
+            """),
+    )
+    await_index("t2")
 
+    c.testdrive(
+        service="testdrive_no_reset",
+        input=dedent("""
             > CREATE VIEW v2 AS SELECT * FROM t2 JOIN t1 USING (y);
             > CREATE MATERIALIZED VIEW mv2 AS SELECT * FROM v2;
             > CREATE INDEX ix2 ON v2(x);

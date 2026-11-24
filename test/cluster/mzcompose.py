@@ -1678,10 +1678,8 @@ def workflow_test_system_table_indexes(c: Composition) -> None:
             redacted_create_sql \
         FROM mz_views;
         CREATE DEFAULT INDEX ON v_mz_views;
-
-        > SELECT id FROM mz_indexes WHERE id like 'u%';
-        u2
     """))
+        [(index_id,)] = c.sql_query("SELECT id FROM mz_indexes WHERE id LIKE 'u%'")
         c.kill("materialized")
 
     with c.override(
@@ -1689,10 +1687,12 @@ def workflow_test_system_table_indexes(c: Composition) -> None:
         Materialized(),
     ):
         c.up("materialized", Service("testdrive", idle=True))
-        c.testdrive(input=dedent("""
-        > SELECT id FROM mz_indexes WHERE id like 'u%';
-        u2
-    """))
+        c.testdrive(
+            input=dedent(f"""
+                > SELECT id FROM mz_indexes WHERE id LIKE 'u%';
+                {index_id}
+            """),
+        )
 
 
 def workflow_test_timestamp_interval_catalog_persistence(c: Composition) -> None:
@@ -2225,6 +2225,118 @@ def workflow_test_compute_reconciliation_reuse(c: Composition) -> None:
                 for export_id, dataflow_id in baseline.items()
             ), f"Export dataflows changed on {cluster}.{replica}: {baseline=}, {after=}"
         assert replica_processes() == processes
+
+
+def workflow_test_compute_dependents_after_index_drop_and_restart(
+    c: Composition,
+) -> None:
+    """
+    Test that dependent results remain correct and advance after dropping a base
+    index and restarting environmentd while clusterd stays running.
+
+    Regression test for database-issues#8444.
+    """
+
+    with ExitStack() as stack:
+        c.up("materialized")
+
+        c.sql(
+            """
+            ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true;
+            ALTER SYSTEM SET enable_introspection_subscribes = false;
+            """,
+            port=6877,
+            user="mz_system",
+        )
+
+        # Set up a cluster with materialized and transitively indexed dependents.
+        c.sql("""
+            CREATE CLUSTER cluster1 REPLICAS (replica1 (
+                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGE ADDRESSES ['clusterd1:2103'],
+                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTE ADDRESSES ['clusterd1:2102'],
+                WORKERS 1
+            ));
+            """)
+
+        [(cluster_id, replica_id)] = c.sql_query("""SELECT c.id, r.id
+               FROM mz_clusters c JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+               WHERE c.name = 'cluster1' AND r.name = 'replica1'""")
+        catalog_options = native_catalog_options(c)
+        stack.enter_context(
+            c.override(
+                Clusterd(
+                    name="clusterd1",
+                    workers=1,
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *catalog_options,
+                    ],
+                ),
+            )
+        )
+        c.up("clusterd1")
+
+        c.sql("""
+            SET cluster = cluster1;
+
+            CREATE TABLE t (a int);
+            CREATE INDEX idx ON t (a);
+            INSERT INTO t VALUES (1), (2);
+
+            CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
+
+            CREATE VIEW v1 AS SELECT a + 1 AS b FROM t;
+            CREATE INDEX idx1 ON v1 (b);
+            CREATE VIEW v2 AS SELECT b + 1 AS c FROM v1;
+            CREATE INDEX idx2 ON v2 (c);
+            CREATE VIEW v3 AS SELECT c + 1 AS d FROM v2;
+            CREATE INDEX idx3 ON v3 (d);
+            """)
+
+        c.testdrive(
+            args=["--no-reset"],
+            input=dedent("""
+            > SET cluster = cluster1;
+            > SELECT * FROM mv;
+            1
+            2
+            > SELECT * FROM v3;
+            4
+            5
+            """),
+        )
+
+        c.sql("DROP INDEX idx")
+
+        # Keep clusterd running while environmentd restarts and reconnects.
+        c.kill("materialized")
+        c.up("materialized")
+
+        c.testdrive(
+            args=["--no-reset"],
+            input=dedent("""
+            > SET cluster = cluster1;
+            > SELECT * FROM mv;
+            1
+            2
+            > SELECT * FROM v3;
+            4
+            5
+
+            > INSERT INTO t VALUES (3);
+            > SELECT * FROM mv;
+            1
+            2
+            3
+            > SELECT * FROM v3;
+            4
+            5
+            6
+            """),
+        )
 
 
 def workflow_test_compute_reconciliation_no_errors(c: Composition) -> None:
@@ -6414,7 +6526,9 @@ def workflow_test_adhoc_system_indexes(
         JOIN mz_clusters c ON (i.cluster_id = c.id)
         WHERE i.name = 'mz_test_idx1'
         """)
-    assert output[0] == ("u1", "mz_tables", "mz_catalog_server"), output
+    index1_id = output[0][0]
+    assert index1_id.startswith("u"), output
+    assert output[0] == (index1_id, "mz_tables", "mz_catalog_server"), output
     output = c.sql_query("EXPLAIN SELECT * FROM mz_tables WHERE char_length(name) = 8")
     assert "mz_test_idx1" in output[0][0], output
     output = c.sql_query("SELECT * FROM mz_tables WHERE char_length(name) = 8")
@@ -6441,8 +6555,10 @@ def workflow_test_adhoc_system_indexes(
         JOIN mz_clusters c ON (i.cluster_id = c.id)
         WHERE i.name = 'mz_test_idx2'
         """)
+    index2_id = output[0][0]
+    assert index2_id.startswith("u") and index2_id != index1_id, output
     assert output[0] == (
-        "u2",
+        index2_id,
         "mz_compute_hydration_statuses",
         "mz_catalog_server",
     ), output
@@ -6466,11 +6582,11 @@ def workflow_test_adhoc_system_indexes(
         JOIN mz_objects o ON (i.on_id = o.id)
         JOIN mz_clusters c ON (i.cluster_id = c.id)
         WHERE i.name LIKE 'mz_test_idx%'
-        ORDER BY id
+        ORDER BY i.name
         """)
-    assert output[0] == ("u1", "mz_tables", "mz_catalog_server"), output
+    assert output[0] == (index1_id, "mz_tables", "mz_catalog_server"), output
     assert output[1] == (
-        "u2",
+        index2_id,
         "mz_compute_hydration_statuses",
         "mz_catalog_server",
     ), output
@@ -8930,7 +9046,7 @@ def workflow_test_item_parsing_expression_cache(c: Composition) -> None:
     with c.override(
         Materialized(
             additional_system_parameter_defaults={
-                "log_filter": "mz_adapter::catalog::state=debug,info",
+                "log_filter": "mz_catalog::catalog::state=debug,info",
             },
         ),
     ):
@@ -10166,3 +10282,58 @@ def workflow_adapter_loss(c: Composition) -> None:
                 service=td.name,
             )
             assert consume(name, len(expected)) == expected, name
+
+
+def workflow_test_explain_pending_index(c: Composition) -> None:
+    """EXPLAIN plans a declared index without requiring an installed trace."""
+    with c.override(
+        Materialized(
+            additional_system_parameter_defaults={
+                "enable_catalog_read_protection": "true",
+                "enable_frontend_peek_sequencing": "true",
+            }
+        )
+    ):
+        c.up("materialized")
+        for statement in (
+            "CREATE TABLE explain_pending_t (a int)",
+            "INSERT INTO explain_pending_t VALUES (1), (2)",
+            "CREATE CLUSTER explain_pending REPLICAS ()",
+            "CREATE INDEX explain_pending_idx IN CLUSTER explain_pending ON explain_pending_t (a)",
+        ):
+            c.sql(statement)
+        with c.sql_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("SET cluster = explain_pending")
+                cursor.execute("SET statement_timeout = '120s'")
+                cursor.execute("BEGIN")
+                cursor.execute(
+                    "EXPLAIN OPTIMIZED PLAN FOR SELECT DISTINCT a FROM explain_pending_t"
+                )
+                plan = "\n".join(str(row[0]) for row in cursor.fetchall())
+                assert re.search(r"ReadIndex[^\n]*explain_pending_idx", plan), plan
+                cursor.execute("COMMIT")
+                c.sql("""
+                    CREATE CLUSTER REPLICA explain_pending.r SIZE 'scale=1,workers=1'
+                """)
+                deadline = time.monotonic() + 120
+                while c.sql_query("""
+                    SELECT bool_and(h.hydrated)
+                    FROM mz_internal.mz_compute_hydration_statuses h
+                    JOIN mz_indexes i ON i.id = h.object_id
+                    WHERE i.name = 'explain_pending_idx'
+                """) != [(True,)]:
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Pending index did not hydrate")
+                    time.sleep(0.25)
+                # An EXPLAIN against an available index must establish the same
+                # transaction read inputs as the following SELECT.
+                cursor.execute("BEGIN")
+                cursor.execute(
+                    "EXPLAIN OPTIMIZED PLAN FOR SELECT DISTINCT a FROM explain_pending_t"
+                )
+                plan = "\n".join(str(row[0]) for row in cursor.fetchall())
+                assert re.search(r"ReadIndex[^\n]*explain_pending_idx", plan), plan
+                cursor.execute("SELECT a FROM explain_pending_t ORDER BY a")
+                assert cursor.fetchall() == [(1,), (2,)]
+                cursor.execute("COMMIT")

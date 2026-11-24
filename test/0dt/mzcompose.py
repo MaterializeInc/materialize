@@ -28,7 +28,7 @@ from typing import Any
 import psycopg
 import pymysql
 from psycopg.errors import OperationalError
-from psycopg.sql import SQL, Identifier
+from psycopg.sql import SQL, Identifier, Literal
 
 from materialize import buildkite
 from materialize.mzcompose import (
@@ -3797,7 +3797,220 @@ def workflow_upsert_sources(c: Composition) -> None:
 
 
 def workflow_ddl(c: Composition) -> None:
-    """Verify basic 0dt deployment flow with DDLs running during the 0dt deployment."""
+    """Keep both deployments writable through DDL and promotion, then retire one."""
+
+    def assert_shared_index(index: str, expected: list[tuple[int, int]]) -> None:
+        for service in ("mz_old", "mz_new"):
+            with c.sql_connection(service=service) as conn:
+                conn.execute("SET cluster = cluster")
+                plan = conn.execute(
+                    "EXPLAIN PHYSICAL PLAN FOR SELECT * FROM t"
+                ).fetchone()
+                assert plan and index in plan[0], (service, plan)
+                assert conn.execute("SELECT * FROM t ORDER BY a").fetchall() == expected
+
+    def warmed_indexes(services: Sequence[str]) -> dict[str, Any]:
+        observed = {}
+        for service in services:
+            processes = c.exec(
+                service, "ps", "-C", "clusterd", "-o", "pid=,lstart=", capture=True
+            ).stdout.strip()
+            assert processes, (service, "no warmed replicas")
+            dataflows = {}
+            with c.sql_connection(service=service, port=6877, user="mz_system") as conn:
+                replicas = conn.execute("""
+                    SELECT r.name FROM mz_catalog.mz_cluster_replicas r
+                    JOIN mz_catalog.mz_clusters c ON c.id = r.cluster_id
+                    WHERE c.name = 'cluster' ORDER BY r.name
+                """).fetchall()
+                assert replicas
+                conn.execute("SET auto_route_catalog_queries = false")
+                conn.execute("SET cluster = cluster")
+                conn.execute("SET statement_timeout = '30s'")
+                for (replica,) in replicas:
+                    conn.execute(
+                        SQL("SET cluster_replica = {}").format(Identifier(replica))
+                    )
+                    # Installation logs alone do not establish hydration. Make
+                    # this replica serve the indexed relation before recording
+                    # the execution identity that must survive promotion.
+                    plan = conn.execute(
+                        "EXPLAIN PHYSICAL PLAN FOR SELECT * FROM t"
+                    ).fetchone()
+                    assert plan and "t_idx_peer" in plan[0], (service, replica, plan)
+                    assert conn.execute("SELECT * FROM t").fetchall()
+                    deadline = time.monotonic() + 60
+                    while True:
+                        rows = conn.execute("""
+                            SELECT e.export_id, e.worker_id, e.dataflow_id
+                            FROM mz_introspection.mz_compute_exports_per_worker e
+                            JOIN mz_internal.mz_object_global_ids g ON g.global_id = e.export_id
+                            JOIN mz_catalog.mz_indexes i ON i.id = g.id
+                            WHERE i.name = 't_idx_peer'
+                            ORDER BY e.export_id, e.worker_id, e.dataflow_id
+                        """).fetchall()
+                        # setup() uses two processes with four workers each.
+                        if {int(row[1]) for row in rows} == set(range(8)):
+                            dataflows[replica] = rows
+                            break
+                        assert time.monotonic() < deadline, (service, replica, rows)
+                        time.sleep(1)
+            observed[service] = (processes, dataflows)
+        return observed
+
+    sink_incarnations: dict[tuple[int, str], str] = {}
+
+    def await_sink_owner(
+        generation: int,
+        services: Sequence[str],
+        after: dict[tuple[int, str, str, int], float] | None = None,
+    ) -> dict[tuple[int, str, str, int], float]:
+        sink_id = c.sql_query(
+            """SELECT g.global_id FROM mz_internal.mz_object_global_ids g
+               JOIN mz_catalog.mz_sinks s ON s.id = g.id WHERE s.name = 'kafka_sink'""",
+            service="mz_new",
+            port=6877,
+            user="mz_system",
+            reuse_connection=False,
+        )[0][0]
+        deadline = time.monotonic() + 300
+        while True:
+            committed = {}
+            expected_replicas = set()
+            selected = None
+            selected_addresses = []
+            for service in services:
+                inventory = json.loads(
+                    c.exec(
+                        service,
+                        "curl",
+                        "--fail",
+                        "--silent",
+                        "--max-time",
+                        "10",
+                        "http://localhost:6882/api/inventory",
+                        capture=True,
+                    ).stdout
+                )
+                replicas = [
+                    r for r in inventory["replicas"] if r["cluster_name"] == "cluster"
+                ]
+                assert replicas, inventory
+                if int(replicas[0]["generation"]) == generation:
+                    selected = min(replicas, key=lambda r: int(r["replica_id"][1:]))[
+                        "replica_id"
+                    ]
+                for replica in replicas:
+                    identity = (int(replica["generation"]), replica["replica_id"])
+                    expected_replicas.add(identity)
+                    addresses = replica["endpoints"]["internal-http"]
+                    assert len(addresses) == 2, replica
+                    if identity == (generation, selected):
+                        selected_addresses = addresses
+                    for address in addresses:
+                        transport = (
+                            ["--unix-socket", address, "http://localhost/metrics"]
+                            if address.startswith("/")
+                            else [f"http://{address}/metrics"]
+                        )
+                        metrics = c.exec(
+                            service,
+                            "curl",
+                            "--fail",
+                            "--silent",
+                            "--max-time",
+                            "10",
+                            *transport,
+                            capture=True,
+                        ).stdout
+                        for line in metrics.splitlines():
+                            if (
+                                line.startswith("mz_sink_messages_committed{")
+                                and f'sink_id="{sink_id}"' in line
+                            ):
+                                worker = re.search(r'worker_id="(\d+)"', line)
+                                assert worker, line
+                                key = (*identity, address, int(worker[1]))
+                                assert key not in committed, (key, line)
+                                committed[key] = float(line.rsplit(" ", 1)[1])
+            incarnations = c.sql_query(
+                """SELECT COALESCE((data->'value'->>'deployment_generation')::bigint, 0),
+                          mz_internal.parse_catalog_id(data->'value'->'realization'->'Replica'),
+                          data->'key'->>'id'
+                   FROM mz_internal.mz_catalog_shared
+                   WHERE data->>'kind' = 'ClientIncarnation'
+                     AND data->'value'->'realization'->'Replica' IS NOT NULL""",
+                service="mz_new",
+                port=6877,
+                user="mz_system",
+                reuse_connection=False,
+            )
+            current = {
+                (gen, replica): incarnation
+                for gen, replica, incarnation in incarnations
+                if (gen, replica) in expected_replicas
+            }
+            assert set(current) == expected_replicas, (current, expected_replicas)
+            for identity, incarnation in current.items():
+                assert (
+                    sink_incarnations.setdefault(identity, incarnation) == incarnation
+                ), (identity, sink_incarnations, current)
+            rows = c.sql_query(
+                SQL("""SELECT deployment_generation::bigint, replica_id, status
+                       FROM mz_internal.mz_storage_statuses_raw WHERE id = {}
+                       ORDER BY deployment_generation, replica_id, status""")
+                .format(Literal(sink_id))
+                .as_string(),
+                service="mz_new",
+                port=6877,
+                user="mz_system",
+                reuse_connection=False,
+            )
+            authority = c.sql_query(
+                "SELECT active_deployment_generation::bigint FROM mz_internal.mz_catalog_deployment_authority",
+                service="mz_new",
+                port=6877,
+                user="mz_system",
+                reuse_connection=False,
+            )
+            expected = (generation, selected)
+            # This sink is never altered/recreated and replicas retain their
+            # incarnations. Worker statistics share ownership with the producing
+            # future, including across restarts. Their absence on every old
+            # process proves that future stopped, not merely that status was
+            # hidden or Kafka fenced it. Already-approved blocking Kafka calls
+            # may finish later, as allowed by the handover contract.
+            if (
+                authority == [(generation,)]
+                and rows == [(generation, selected, "running")]
+                and len(committed) == 8
+                and {key[:2] for key in committed} == {expected}
+                and {key[3] for key in committed} == set(range(8))
+                and all(
+                    sum(key[2] == address for key in committed) == 4
+                    for address in selected_addresses
+                )
+                and sum(value > 0 for value in committed.values()) <= 1
+                and (
+                    after is None
+                    or (
+                        committed.keys() == after.keys()
+                        and all(committed[key] >= after[key] for key in after)
+                        and any(committed[key] > after[key] for key in after)
+                    )
+                )
+            ):
+                print(f"sink owner: {expected}, worker commits: {committed}")
+                return committed
+            assert time.monotonic() < deadline, (
+                authority,
+                rows,
+                committed,
+                expected,
+                after,
+            )
+            time.sleep(1)
+
     c.down(destroy_volumes=True)
     c.up(
         "kafka",
@@ -3812,7 +4025,7 @@ def workflow_ddl(c: Composition) -> None:
     setup(c)
     setup_sql_server_testing(c)
 
-    # Inserts should be reflected when writes are allowed.
+    # Establish sources, a sink and table-backed views before the peer joins.
     c.testdrive(dedent(f"""
         > SET CLUSTER = cluster;
         > CREATE TABLE t (a int, b int);
@@ -3950,11 +4163,13 @@ def workflow_ddl(c: Composition) -> None:
         > COMMIT
         """))
 
-    # Start new Materialize in a new deploy generation, which will cause
-    # Materialize to boot in read-only mode.
+    # A compatible candidate serves writes before promotion.
     c.up("mz_new")
+    # SQL listeners can be ready before policy provisions deployment-local
+    # replicas. Testdrive's initial catalog queries require those replicas.
+    c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
 
-    # Verify against new Materialize that it is in read-only mode
+    # Exercise candidate writes and DDL against the same shared objects.
     with c.override(
         Testdrive(
             materialize_url="postgres://materialize@mz_new:6875",
@@ -3968,7 +4183,7 @@ def workflow_ddl(c: Composition) -> None:
     ):
         c.up(Service("testdrive", idle=True))
         c.testdrive(dedent(f"""
-            $ webhook-append database=materialize schema=public name=webhook_source status=500
+            $ webhook-append database=materialize schema=public name=webhook_source
             BBB
 
             $ kafka-ingest format=bytes key-format=bytes key-terminator=: topic=kafka
@@ -3992,26 +4207,20 @@ def workflow_ddl(c: Composition) -> None:
             > SET CLUSTER = cluster;
             > SELECT 1
             1
-            ! INSERT INTO t VALUES (3, 4);
-            contains: cannot write in read-only mode
+            > INSERT INTO t VALUES (3, 4);
             > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
             > SELECT * FROM mv;
-            1
-            # TODO: Currently hangs
-            # > SELECT max(b) FROM t;
-            # 2
+            4
+            > SELECT max(b) FROM t;
+            4
             > SELECT mz_unsafe.mz_sleep(5)
             <null>
-            ! INSERT INTO t VALUES (5, 6);
-            contains: cannot write in read-only mode
+            > INSERT INTO t VALUES (5, 6);
             > SELECT * FROM mv;
-            1
-            ! DROP INDEX t_idx
-            contains: cannot write in read-only mode
-            ! CREATE INDEX t_idx2 ON t (a, b)
-            contains: cannot write in read-only mode
-            ! CREATE MATERIALIZED VIEW mv2 AS SELECT sum(a) FROM t;
-            contains: cannot write in read-only mode
+            9
+            > DROP INDEX t_idx
+            > CREATE INDEX t_idx2 ON t (a, b)
+            > CREATE MATERIALIZED VIEW mv2 AS SELECT sum(a) FROM t;
 
             $ set-regex match=(s\\d+|\\d{{13}}|[ ]{{12}}0|u\\d{{1,3}}|\\(\\d+-\\d\\d-\\d\\d\\s\\d\\d:\\d\\d:\\d\\d\\.\\d\\d\\d\\)) replacement=<>
 
@@ -4032,23 +4241,31 @@ def workflow_ddl(c: Composition) -> None:
             B 1
             > SELECT (before).a, (before).b, (after).a, (after).b FROM kafka_sink_source_tbl
             <null> <null> 1 2
+            <null> <null> 3 4
+            <null> <null> 5 6
 
             > SELECT * FROM webhook_source
             AAA
+            BBB
 
             $ set-max-tries max-tries=1
             $ set-regex match=\\d{{13,20}} replacement=<TIMESTAMP>
             > BEGIN
-            ! DECLARE c CURSOR FOR SUBSCRIBE (SELECT a FROM t);
-            contains: cannot write in read-only mode
-            > ROLLBACK
-            # Actual subscribes without a declare still work though
+            > DECLARE c CURSOR FOR SUBSCRIBE (SELECT a FROM t);
+            > FETCH ALL c WITH (timeout='5s');
+            <TIMESTAMP> 1 1
+            <TIMESTAMP> 1 3
+            <TIMESTAMP> 1 5
+            > COMMIT
+            # Also exercise a direct finite subscription.
             > SUBSCRIBE (WITH a(x) AS (SELECT 'a') SELECT generate_series(1, 2), x FROM a)
             <TIMESTAMP> 1 1 a
             <TIMESTAMP> 1 2 a
             """))
 
-    # Run DDLs against the old Materialize, which should restart the new one
+    assert_shared_index("t_idx2", [(1, 2), (3, 4), (5, 6)])
+
+    # Verify the candidate sees committed peer DDL as well as its own writes.
     c.up(Service("testdrive", idle=True))
     c.testdrive(dedent(f"""
         > CREATE TABLE t1 (a INT);
@@ -4079,20 +4296,20 @@ def workflow_ddl(c: Composition) -> None:
         > SET CLUSTER = cluster;
         > SELECT 1
         1
-        > INSERT INTO t VALUES (3, 4);
+        > INSERT INTO t VALUES (7, 8);
         > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
         > SELECT * FROM mv;
-        4
+        16
         > SELECT max(b) FROM t;
-        4
+        8
         > SELECT mz_unsafe.mz_sleep(5)
         <null>
-        > INSERT INTO t VALUES (5, 6);
+        > INSERT INTO t VALUES (9, 10);
         > SELECT * FROM mv;
-        9
-        > DROP INDEX t_idx
-        > CREATE INDEX t_idx2 ON t (a, b)
-        > CREATE MATERIALIZED VIEW mv2 AS SELECT sum(a) FROM t;
+        25
+        > DROP INDEX t_idx2
+        > CREATE INDEX t_idx_peer ON t (a, b)
+        > CREATE MATERIALIZED VIEW mv_peer AS SELECT sum(a) FROM t;
 
         $ set-regex match=(s\\d+|\\d{{13}}|[ ]{{12}}0|u\\d{{1,3}}|\\(\\d+-\\d\\d-\\d\\d\\s\\d\\d:\\d\\d:\\d\\d\\.\\d\\d\\d\\)) replacement=<>
 
@@ -4119,8 +4336,11 @@ def workflow_ddl(c: Composition) -> None:
         <null> <null> 1 2
         <null> <null> 3 4
         <null> <null> 5 6
+        <null> <null> 7 8
+        <null> <null> 9 10
         > SELECT * FROM webhook_source
         AAA
+        BBB
         CCC
 
         > CREATE TABLE t3 (a INT);
@@ -4133,6 +4353,8 @@ def workflow_ddl(c: Composition) -> None:
         <TIMESTAMP> 1 1
         <TIMESTAMP> 1 3
         <TIMESTAMP> 1 5
+        <TIMESTAMP> 1 7
+        <TIMESTAMP> 1 9
         > COMMIT
 
         > CREATE TABLE t4 (a INT);
@@ -4151,21 +4373,24 @@ def workflow_ddl(c: Composition) -> None:
     ):
         c.up(Service("testdrive", idle=True))
         c.testdrive(dedent("""
-            $ webhook-append database=materialize schema=public name=webhook_source status=500
+            $ webhook-append database=materialize schema=public name=webhook_source
             DDD
 
+            > SELECT count(*) FROM t1;
+            0
+            > SELECT count(*) FROM t4;
+            0
             > SET CLUSTER = cluster;
             > SELECT 1
             1
-            ! INSERT INTO t VALUES (3, 4);
-            contains: cannot write in read-only mode
+            > INSERT INTO t VALUES (11, 12);
             > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
             > SELECT * FROM mv;
-            9
+            36
             > SELECT max(b) FROM t;
-            6
+            12
             > SELECT * FROM mv;
-            9
+            36
             > SELECT * FROM kafka_source_tbl
             key1A key1B value1A value1B
             key2A key2B value2A value2B
@@ -4186,83 +4411,143 @@ def workflow_ddl(c: Composition) -> None:
             <null> <null> 1 2
             <null> <null> 3 4
             <null> <null> 5 6
+            <null> <null> 7 8
+            <null> <null> 9 10
+            <null> <null> 11 12
             > SELECT * FROM webhook_source
             AAA
+            BBB
             CCC
+            DDD
 
             $ set-max-tries max-tries=1
             $ set-regex match=\\d{13,20} replacement=<TIMESTAMP>
             > BEGIN
-            ! DECLARE c CURSOR FOR SUBSCRIBE (SELECT a FROM t);
-            contains: cannot write in read-only mode
-            > ROLLBACK
-            # Actual subscribes without a declare still work though
+            > DECLARE c CURSOR FOR SUBSCRIBE (SELECT a FROM t);
+            > FETCH ALL c WITH (timeout='5s');
+            <TIMESTAMP> 1 1
+            <TIMESTAMP> 1 3
+            <TIMESTAMP> 1 5
+            <TIMESTAMP> 1 7
+            <TIMESTAMP> 1 9
+            <TIMESTAMP> 1 11
+            > COMMIT
+            # Also exercise a direct finite subscription.
             > SUBSCRIBE (WITH a(x) AS (SELECT 'a') SELECT generate_series(1, 2), x FROM a)
             <TIMESTAMP> 1 1 a
             <TIMESTAMP> 1 2 a
             """))
 
         c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
-        # mz_old runs without a restart policy, so its container exits once
-        # the fence stops environmentd. The loop below asserts exactly that.
-        c.promote_mz("mz_new", retire_mz_service=None)
+        assert_shared_index("t_idx_peer", [(n, n + 1) for n in range(1, 12, 2)])
+        warm = warmed_indexes(("mz_old", "mz_new"))
+        initial_commits = await_sink_owner(0, ("mz_old", "mz_new"))
+        assert sum(value > 0 for value in initial_commits.values()) == 1
+        with c.sql_connection(service="mz_old") as old_conn:
+            assert old_conn.execute("SELECT 1").fetchall() == [(1,)]
+            c.promote_mz("mz_new", retire_mz_service=None)
+            c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new")
+            # Preserve the candidate SQL recovery check independently of the
+            # predecessor. A query before IsLeader could still hit the candidate
+            # adapter that is about to restart rather than its replacement.
+            for i in range(10):
+                try:
+                    c.sql("SELECT 1", service="mz_new")
+                    break
+                except CommandFailureCausedUIError:
+                    pass
+                except OperationalError:
+                    pass
+                time.sleep(1)
+            else:
+                raise RuntimeError("mz_new didn't come up within 10 seconds")
 
-        # Give some time for Mz to restart after promotion
-        for i in range(10):
+            assert warmed_indexes(("mz_old", "mz_new")) == warm
+            promoted_commits = await_sink_owner(1, ("mz_old", "mz_new"))
+            old_conn.execute("INSERT INTO t VALUES (13, 14)")
+            old_conn.execute("CREATE TABLE promoted_peer (a int)")
+            old_conn.execute("CREATE INDEX promoted_peer_idx ON promoted_peer (a)")
+            with c.sql_connection(service="mz_new") as new_conn:
+                new_conn.execute("CREATE TABLE promoted_candidate (a int)")
+                new_conn.execute(
+                    "CREATE INDEX promoted_candidate_idx ON promoted_candidate (a)"
+                )
+                new_conn.execute("INSERT INTO promoted_peer VALUES (42)")
+                old_conn.execute("INSERT INTO promoted_candidate VALUES (43)")
+                # Distinct sink markers from both writers while the older
+                # deployment remains admitted. Zero preserves the existing sum
+                # checkpoints, but must appear in the unfiltered sink envelope.
+                new_conn.execute("INSERT INTO t VALUES (0, 0)")
+                for conn in (old_conn, new_conn):
+                    for table, value in (
+                        ("promoted_peer", 42),
+                        ("promoted_candidate", 43),
+                    ):
+                        plan = conn.execute(
+                            SQL("EXPLAIN PHYSICAL PLAN FOR SELECT * FROM {}").format(
+                                Identifier(table)
+                            )
+                        ).fetchone()
+                        assert plan and f"{table}_idx" in plan[0], plan
+                        assert conn.execute(
+                            SQL("SELECT * FROM {}").format(Identifier(table))
+                        ).fetchall() == [(value,)]
+            assert_shared_index(
+                "t_idx_peer", [(0, 0), *[(n, n + 1) for n in range(1, 14, 2)]]
+            )
+            c.testdrive(dedent("""
+                > SELECT (before).a, (before).b, (after).a, (after).b FROM kafka_sink_source_tbl
+                <null> <null> 0 0
+                <null> <null> 1 2
+                <null> <null> 3 4
+                <null> <null> 5 6
+                <null> <null> 7 8
+                <null> <null> 9 10
+                <null> <null> 11 12
+                <null> <null> 13 14
+            """))
+            await_sink_owner(1, ("mz_old", "mz_new"), after=promoted_commits)
+            assert warmed_indexes(("mz_old", "mz_new")) == warm
+
+            c.retire_mz_deployment(
+                "mz_new", 0, environment_id=DEFAULT_MZ_ENVIRONMENT_ID
+            )
             try:
-                c.sql("SELECT 1", service="mz_old")
-            except OperationalError as e:
-                assert (
-                    "server closed the connection unexpectedly" in str(e)
-                    or "Can't create a connection to host" in str(e)
-                    or "Connection refused" in str(e)
-                    or "the connection is closed" in str(e)
-                ), f"Unexpected error: {e}"
-            except CommandFailureCausedUIError as e:
-                # service "mz_old" is not running
-                assert "running docker compose failed" in str(
-                    e
-                ), f"Unexpected error: {e}"
-                break
-            time.sleep(1)
-        else:
-            raise RuntimeError("mz_old didn't stop running within 10 seconds")
+                old_conn.execute("INSERT INTO t VALUES (17, 18)")
+            except psycopg.Error as error:
+                assert isinstance(error, OperationalError) or "has been retired" in str(
+                    error
+                ), f"Unexpected rejection from retired deployment: {error}"
+            else:
+                raise AssertionError("retired deployment accepted a new table write")
 
-        for i in range(10):
-            try:
-                c.sql("SELECT 1", service="mz_new")
-                break
-            except CommandFailureCausedUIError:
-                pass
-            except OperationalError:
-                pass
-            time.sleep(1)
-        else:
-            raise RuntimeError("mz_new didn't come up within 10 seconds")
-
-        c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new")
+        c.kill_fenced_mz("mz_old")
 
         c.testdrive(dedent(f"""
             $ webhook-append database=materialize schema=public name=webhook_source
             EEE
+            > SELECT count(*) FROM promoted_peer;
+            1
             > SET CLUSTER = cluster;
             > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
             > CREATE MATERIALIZED VIEW mv3 AS SELECT sum(a) FROM t;
             > SELECT * FROM mv;
-            9
+            49
             > SELECT * FROM mv2;
-            9
+            49
             > SELECT * FROM mv3;
-            9
+            49
+            > SELECT * FROM mv_peer;
+            49
             > SELECT max(b) FROM t;
-            6
-            > INSERT INTO t VALUES (7, 8);
+            14
+            > INSERT INTO t VALUES (15, 16);
             > SELECT * FROM mv;
-            16
+            64
             > SELECT * FROM mv2;
-            16
+            64
             > SELECT max(b) FROM t;
-            8
+            16
             > SELECT * FROM kafka_source_tbl
             key1A key1B value1A value1B
             key2A key2B value2A value2B
@@ -4319,13 +4604,20 @@ def workflow_ddl(c: Composition) -> None:
             C 2
             D 3
             > SELECT (before).a, (before).b, (after).a, (after).b FROM kafka_sink_source_tbl
+            <null> <null> 0 0
             <null> <null> 1 2
             <null> <null> 3 4
             <null> <null> 5 6
             <null> <null> 7 8
+            <null> <null> 9 10
+            <null> <null> 11 12
+            <null> <null> 13 14
+            <null> <null> 15 16
             > SELECT * FROM webhook_source
             AAA
+            BBB
             CCC
+            DDD
             EEE
 
             $ set-max-tries max-tries=1
@@ -4333,12 +4625,20 @@ def workflow_ddl(c: Composition) -> None:
             > BEGIN
             > DECLARE c CURSOR FOR SUBSCRIBE (SELECT a FROM t);
             > FETCH ALL c WITH (timeout='5s');
+            <TIMESTAMP> 1 0
             <TIMESTAMP> 1 1
             <TIMESTAMP> 1 3
             <TIMESTAMP> 1 5
             <TIMESTAMP> 1 7
+            <TIMESTAMP> 1 9
+            <TIMESTAMP> 1 11
+            <TIMESTAMP> 1 13
+            <TIMESTAMP> 1 15
             > COMMIT
             """))
+
+        await_sink_owner(1, ("mz_new",))
+        assert warmed_indexes(("mz_new",)) == {"mz_new": warm["mz_new"]}
 
 
 def workflow_stuck_collection(c: Composition) -> None:
@@ -4839,12 +5139,11 @@ def workflow_caught_up_stability_without_dataflows(c: Composition) -> None:
 
 
 def workflow_ddl_detection_with_id_pool(c: Composition) -> None:
-    """Verify that DDL detection works correctly with batch-allocated user IDs.
+    """Verify a candidate follows peer DDL with batch-allocated user IDs.
 
-    When IdPool batch-allocates IDs, the allocator counter jumps ahead by
-    the batch size, but items are created with IDs from the pool that are
-    far below the counter. DDL detection must use the max existing item ID,
-    not the allocator counter, to correctly detect new objects.
+    IDs below the allocator counter must not hide new committed objects.
+    They become queryable without an adapter restart, before promotion, and
+    remain queryable after promotion and explicit predecessor retirement.
     """
     c.down(destroy_volumes=True)
     c.up(
@@ -4874,16 +5173,14 @@ def workflow_ddl_detection_with_id_pool(c: Composition) -> None:
         service="mz_old",
     )
 
-    # Start mz_new in read-only mode (deploy_generation=1).
+    # Establish the candidate's initial catalog before the peer changes it.
     c.up("mz_new")
+    c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
+    adapter_pids = _pids(c, "mz_new", "adapterd")
+    assert adapter_pids, "mz_new has no adapterd process before peer DDL"
 
-    # Wait briefly for mz_new to boot and take its initial snapshot of IDs.
-    time.sleep(5)
-
-    # Create MORE objects on mz_old from the pool. These IDs will be below
-    # the allocator counter. Without the fix, mz_new would miss these objects
-    # because their IDs are below the initial_next_user_item_id derived from
-    # the allocator counter.
+    # The allocator counter is not a catalog-change watermark. New objects can
+    # use IDs from a range the peer reserved before the candidate started.
     c.sql(
         """
         CREATE TABLE pool_t3 (a INT);
@@ -4895,16 +5192,7 @@ def workflow_ddl_detection_with_id_pool(c: Composition) -> None:
         service="mz_old",
     )
 
-    # mz_new should detect the DDL changes (new tables/view created after it
-    # booted) and restart in read-only mode, eventually reaching READY_TO_PROMOTE.
-    c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
-
-    # Promote mz_new to leader.
-    c.promote_mz("mz_new", retire_mz_service="mz_old")
-    c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new")
-
-    # Verify ALL objects are visible on mz_new, including those created
-    # after mz_new initially booted.
+    # Check the same contents before promotion and after retirement.
     with c.override(
         Testdrive(
             materialize_url="postgres://materialize@mz_new:6875",
@@ -4917,7 +5205,7 @@ def workflow_ddl_detection_with_id_pool(c: Composition) -> None:
         )
     ):
         c.up(Service("testdrive", idle=True))
-        c.testdrive(dedent("""
+        checks = dedent("""
             > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
             > SELECT * FROM pool_t1;
             1
@@ -4929,209 +5217,201 @@ def workflow_ddl_detection_with_id_pool(c: Composition) -> None:
             4
             > SELECT * FROM pool_mv;
             1
-            """))
+            """)
+        c.testdrive(checks)
+        assert (
+            _pids(c, "mz_new", "adapterd") == adapter_pids
+        ), "mz_new restarted to incorporate peer DDL"
 
-
-def workflow_ddl_detection_drops(c: Composition) -> None:
-    """Drop-only DDL must restart the follower and release dropped replicas."""
-    c.down(destroy_volumes=True)
-    c.up("mz_old")
-    c.sql(
-        "ALTER SYSTEM SET with_0dt_deployment_ddl_check_interval = '1s'",
-        service="mz_old",
-        port=6877,
-        user="mz_system",
-    )
-    c.sql(
-        """
-        CREATE TABLE dropped_table (a int);
-        CREATE CLUSTER dropped_replica REPLICAS (r1 (SIZE 'scale=1,workers=1'));
-        """,
-        service="mz_old",
-    )
-    replica_id = c.sql_query(
-        "SELECT r.id FROM mz_cluster_replicas r JOIN mz_clusters c ON c.id = r.cluster_id "
-        "WHERE c.name = 'dropped_replica' AND r.name = 'r1'",
-        service="mz_old",
-    )[0][0]
-
-    def replica_process_exists() -> bool:
-        return bool(
-            c.exec(
-                "mz_new",
-                "bash",
-                "-c",
-                f"ps aux | grep -v grep | grep -w 'replica_id={replica_id}' || true",
-                capture=True,
-            ).stdout.strip()
-        )
-
-    # Keep DDL polling active regardless of how quickly the follower catches up.
-    with c.override(
-        Materialized(
-            name="mz_new",
-            sanity_restart=False,
-            deploy_generation=1,
-            system_parameter_defaults=SYSTEM_PARAMETER_DEFAULTS,
-            restart="on-failure",
-            external_metadata_store=True,
-            environment_extra=["FAILPOINTS=0dt_caught_up_check=return"],
-            default_replication_factor=2,
-        )
-    ):
-        c.up("mz_new")
-        for statement, reason in [
-            ("DROP TABLE dropped_table", "Dropped objects:"),
-            ("DROP CLUSTER REPLICA dropped_replica.r1", "Dropped replicas:"),
-        ]:
-            # Wait for the follower to finish its current boot before dropping.
-            # A fresh connection each attempt, because the cached one died with
-            # the previous boot.
-            deadline = time.time() + 120
-            while True:
-                try:
-                    c.sql("SELECT 1", service="mz_new", reuse_connection=False)
-                    break
-                except (OperationalError, CommandFailureCausedUIError):
-                    if time.time() > deadline:
-                        raise
-                    time.sleep(0.5)
-            logs = c.invoke("logs", "mz_new", capture=True).stdout
-            boots = logs.count("waiting for deployment to be caught up")
-            assert _leader_status(c, "mz_new") == DeploymentStatus.INITIALIZING.value
-            assert replica_process_exists(), "follower never started the replica"
-            c.sql(statement, service="mz_old")
-            deadline = time.time() + 120
-            while time.time() < deadline:
-                logs = c.invoke("logs", "mz_new", capture=True).stdout
-                if (
-                    reason in logs
-                    and logs.count("waiting for deployment to be caught up") > boots
-                ):
-                    break
-                time.sleep(0.5)
-            else:
-                raise AssertionError(f"follower did not restart after {statement}")
-            c.up("mz_new")
-            if reason == "Dropped replicas:":
-                deadline = time.time() + 120
-                while replica_process_exists():
-                    if time.time() > deadline:
-                        raise AssertionError("follower retained the dropped replica")
-                    time.sleep(0.5)
+        c.promote_mz("mz_new", retire_mz_service=None)
+        c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new")
+        c.retire_mz_deployment("mz_new", 0, environment_id=DEFAULT_MZ_ENVIRONMENT_ID)
+        c.kill_fenced_mz("mz_old")
+        c.testdrive(checks)
 
 
 def workflow_ddl_detection_ephemeral_items(c: Composition) -> None:
-    """Verify that temporary items do not count as reactable DDL in preflight.
-
-    Temporary items are durable catalog items tagged with their owning
-    session's UUID and draw ids from the normal user-id allocator.
-    Ensure that creation of them during 0dt preflight does not halt the
-    read-only environment.
-    """
+    """Temporary objects follow session/execution lifetime, not promotion."""
     c.down(destroy_volumes=True)
     c.up("mz_old")
-
-    PREFLIGHT_STARTED = "waiting for deployment to be caught up"
-
-    def count_preflight_starts() -> int:
-        """Count mz_new boots via the preflight start line in its log."""
-        logs = c.invoke("logs", "mz_new", capture=True).stdout
-        return sum(PREFLIGHT_STARTED in line for line in logs.splitlines())
-
-    def await_preflight_start() -> None:
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            if count_preflight_starts() >= 1:
-                return
-            time.sleep(0.5)
-        raise RuntimeError("timed out waiting for mz_new preflight to start")
-
-    # The DDL check defaults to every 5 minutes plus once right before
-    # ready-to-promote. Tighten it so the temporary items below sit through
-    # many checks. Read at mz_new's boot from the catalog.
     c.sql(
-        """
-        ALTER SYSTEM SET with_0dt_deployment_ddl_check_interval = '1s';
-        ALTER SYSTEM SET cluster = quickstart;
-        """,
+        "ALTER SYSTEM SET enable_alter_table_add_column = true",
         service="mz_old",
         port=6877,
         user="mz_system",
     )
+    connections = []
 
-    # Start mz_new in read-only mode (deploy_generation=1) and wait for it
-    # to start the preflight process.
-    c.up("mz_new")
-    await_preflight_start()
+    def metadata(service: str, query: str) -> Any:
+        return c.sql_query(
+            query, service=service, port=6877, user="mz_system", reuse_connection=False
+        )
 
-    # A session on the leader creates the temporary items. The connection
-    # stays open so the items stay durable.
-    conn = c.sql_connection(service="mz_old")
-    cur = conn.cursor()
-    cur.execute("CREATE TEMPORARY TABLE temp_t (a int)")
-    cur.execute("CREATE TEMPORARY VIEW temp_v AS SELECT * FROM temp_t")
-    cur.execute("INSERT INTO temp_t VALUES (1)")
+    def item_predicate(session: str) -> str:
+        return (
+            SQL(
+                "data->>'kind' = 'Item' AND data->'value'->>'ephemeral_owner_session' = {}"
+            )
+            .format(Literal(session))
+            .as_string()
+        )
 
-    # Prove the temporary items are durable catalog rows on the leader while
-    # mz_new's checks tick
-    ephemeral = c.sql_query(
-        """SELECT count(*) FROM mz_internal.mz_catalog_raw
-           WHERE data->>'kind' = 'Item'
-             AND data->'value'->>'ephemeral_owner_session' IS NOT NULL""",
-        service="mz_old",
-        port=6877,
-        user="mz_system",
-    )
-    assert ephemeral == [(2,)], f"temporary items are not durable: {ephemeral}"
+    def assert_owner(service: str, session: str, incarnation: str) -> None:
+        rows = metadata(
+            service,
+            f"SELECT data->'value'->>'ephemeral_owner_incarnation' FROM mz_internal.mz_catalog_raw WHERE {item_predicate(session)}",
+        )
+        assert rows == [(incarnation,)] * 4, rows
 
-    # the temporary items must exist while mz_new is still checking for DDL
-    # i.e. before it announces ready. if we're caught up before we've created
-    # temporary items, fail loudly.
-    deadline = time.time() + 120
-    status = None
-    while time.time() < deadline:
-        try:
-            status = _leader_status(c, "mz_new")
-            break
-        except Exception:
+    def collection_ids(service: str, session: str) -> set[str]:
+        rows = metadata(
+            service,
+            f"SELECT data::text FROM mz_internal.mz_catalog_raw WHERE {item_predicate(session)}",
+        )
+        ids = set()
+        for (raw,) in rows:
+            value = json.loads(raw)["value"]
+            ids.add(json.dumps(value["global_id"]))
+            ids.update(
+                json.dumps(version["global_id"]) for version in value["extra_versions"]
+            )
+        assert ids, (session, rows)
+        return ids
+
+    def await_removed(service: str, session: str, ids: set[str]) -> None:
+        # Use the production maintenance cadence. No publication interval override.
+        deadline = time.monotonic() + 300
+        values = (
+            SQL(", ")
+            .join(SQL("{}::jsonb").format(Literal(id)) for id in sorted(ids))
+            .as_string()
+        )
+        while True:
+            rows = metadata(
+                service,
+                f"""SELECT count(*) FROM mz_internal.mz_catalog_raw
+                WHERE ({item_predicate(session)})
+                   OR (data->>'kind' IN ('StorageCollectionMetadata', 'WrittenPlan',
+                                        'MaintainedReadRequirement', 'CollectionCompactionBound')
+                       AND data->'key'->'id' IN ({values}))""",
+            )
+            if rows == [(0,)]:
+                return
+            assert time.monotonic() < deadline, (session, rows)
             time.sleep(1)
-    assert (
-        status == DeploymentStatus.INITIALIZING.value
-    ), f"mz_new reached status {status} before the temporary items were created"
 
-    # Sit through several 1s-interval DDL checks with the temporary items in
-    # the catalog, then let mz_new run the final check on its way to
-    # ready-to-promote. Assert we only see one preflight start throughout
-    # promotion which means we never halted.
-    time.sleep(5)
-    assert (
-        count_preflight_starts() == 1
-    ), "mz_new rebooted with only temporary items created"
-    c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
-    assert (
-        count_preflight_starts() == 1
-    ), "mz_new rebooted on the final DDL check with only temporary items created"
+    def await_sql(service: str) -> None:
+        deadline = time.monotonic() + 300
+        while True:
+            try:
+                assert c.sql_query(
+                    "SELECT 1", service=service, reuse_connection=False
+                ) == [(1,)]
+                return
+            except OperationalError:
+                assert time.monotonic() < deadline, f"{service} SQL did not recover"
+                time.sleep(1)
 
-    c.promote_mz("mz_new", retire_mz_service="mz_old")
-    c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new", sleep_time=None)
+    def create(service: str, value: int) -> tuple[psycopg.Connection, str, str]:
+        connection = c.sql_connection(service=service)
+        connections.append(connection)
+        connection.execute("SET CLUSTER = quickstart")
+        connection.execute("SET statement_timeout = '60s'")
+        connection.execute("CREATE TEMP TABLE temp_t (a int)")
+        connection.execute("CREATE TEMP VIEW temp_v AS SELECT a FROM temp_t")
+        connection.execute("CREATE TEMP VIEW temp_nested AS SELECT a FROM temp_v")
+        # A constant view has no creator read grant from which to infer ownership.
+        marker = f"temp_constant_{value}"
+        connection.execute(
+            SQL("CREATE TEMP VIEW {} AS SELECT 1").format(Identifier(marker))
+        )
+        connection.execute("INSERT INTO temp_t VALUES (%s)", (value,))
+        assert connection.execute("SELECT * FROM temp_nested").fetchall() == [(value,)]
+        rows = metadata(
+            service,
+            SQL(
+                "SELECT data->'value'->>'ephemeral_owner_session', data->'value'->>'ephemeral_owner_incarnation' FROM mz_internal.mz_catalog_raw WHERE data->>'kind' = 'Item' AND data->'value'->>'name' = {}"
+            )
+            .format(Literal(marker))
+            .as_string(),
+        )
+        assert len(rows) == 1 and all(rows[0]), rows
+        session, incarnation = rows[0]
+        assert_owner(service, session, incarnation)
+        return connection, session, incarnation
 
-    # The takeover opened the catalog with write intent, which fences the old
-    # leader (killing the session that owned the temporary items) and
-    # reclaims every ephemeral item. Only mz_catalog_raw shows whether the
-    # durable rows themselves are gone.
-    ephemeral = c.sql_query(
-        """SELECT count(*) FROM mz_internal.mz_catalog_raw
-           WHERE data->>'kind' = 'Item'
-             AND data->'value'->>'ephemeral_owner_session' IS NOT NULL""",
-        service="mz_new",
-        port=6877,
-        user="mz_system",
-    )
-    assert ephemeral == [(0,)], f"ephemeral items survived promotion: {ephemeral}"
-
-    # The old leader died with the session's socket; closing is bookkeeping.
     try:
-        conn.close()
-    except Exception:
-        pass
+        old, old_session, old_incarnation = create("mz_old", 7)
+        c.up("mz_new")
+        c.await_mz_deployment_status(DeploymentStatus.READY_TO_PROMOTE, "mz_new")
+        candidate_pids = _pids(c, "mz_new", "adapterd")
+        assert candidate_pids
+        candidate, candidate_session, _ = create("mz_new", 9)
+        # The same names resolve independently on the two adapters.
+        assert old.execute("SELECT * FROM temp_v").fetchall() == [(7,)]
+        old.execute("ALTER TABLE temp_t ADD COLUMN b int")
+        old.execute("ALTER VIEW temp_nested RENAME TO temp_nested_renamed")
+        old.execute("GRANT SELECT ON temp_t TO PUBLIC")
+        assert_owner("mz_new", old_session, old_incarnation)
+        assert candidate.execute("SELECT * FROM temp_v").fetchall() == [(9,)]
+        assert (
+            _pids(c, "mz_new", "adapterd") == candidate_pids
+        ), "following temporary DDL restarted the candidate"
+
+        candidate_ids = collection_ids("mz_old", candidate_session)
+        candidate.close()
+        await_removed("mz_old", candidate_session, candidate_ids)
+        assert (
+            _pids(c, "mz_new", "adapterd") == candidate_pids
+        ), "normal disconnect restarted the candidate"
+        c.promote_mz("mz_new", retire_mz_service=None)
+        c.await_mz_deployment_status(DeploymentStatus.IS_LEADER, "mz_new")
+        await_sql("mz_new")
+        # Promotion may restart the candidate, but does not retire incumbent sessions.
+        old.execute("INSERT INTO temp_t (a) VALUES (8)")
+        assert old.execute(
+            "SELECT a FROM temp_nested_renamed ORDER BY a"
+        ).fetchall() == [(7,), (8,)]
+        assert_owner("mz_new", old_session, old_incarnation)
+        survivor, survivor_session, survivor_incarnation = create("mz_new", 11)
+        survivor_pids = _pids(c, "mz_new", "adapterd")
+
+        adapter_pids = _pids(c, "mz_old", "adapterd")
+        controller_pids = _pids(c, "mz_old", "controllerd")
+        replica_pids = _pids(c, "mz_old", "clusterd")
+        assert adapter_pids and controller_pids and replica_pids
+        old_ids = collection_ids("mz_new", old_session)
+        assert len(old_ids) == 5, "ALTER's additional table version is missing"
+        c.exec("mz_old", "bash", "-c", f"kill -9 {' '.join(sorted(adapter_pids))}")
+        await_removed("mz_new", old_session, old_ids)
+        await_sql("mz_old")
+        assert _pids(c, "mz_old", "adapterd") != adapter_pids
+        assert _pids(c, "mz_old", "controllerd") == controller_pids
+        assert _pids(c, "mz_old", "clusterd") == replica_pids
+        assert_owner("mz_new", survivor_session, survivor_incarnation)
+
+        replacement, replacement_session, replacement_incarnation = create("mz_old", 13)
+        assert replacement_incarnation != old_incarnation
+        replacement_ids = collection_ids("mz_new", replacement_session)
+        c.retire_mz_deployment("mz_new", 0, environment_id=DEFAULT_MZ_ENVIRONMENT_ID)
+        try:
+            replacement.execute("INSERT INTO temp_t VALUES (14)")
+        except psycopg.Error as error:
+            assert isinstance(error, OperationalError) or "has been retired" in str(
+                error
+            ), error
+        else:
+            raise AssertionError("retired deployment accepted a temporary-table write")
+        c.kill_fenced_mz("mz_old")
+        await_removed("mz_new", replacement_session, replacement_ids)
+        assert survivor.execute("SELECT * FROM temp_nested").fetchall() == [(11,)]
+        assert_owner("mz_new", survivor_session, survivor_incarnation)
+        survivor_ids = collection_ids("mz_new", survivor_session)
+        survivor.close()
+        await_removed("mz_new", survivor_session, survivor_ids)
+        assert (
+            _pids(c, "mz_new", "adapterd") == survivor_pids
+        ), "peer retirement or normal disconnect restarted the survivor"
+    finally:
+        for connection in connections:
+            connection.close()
