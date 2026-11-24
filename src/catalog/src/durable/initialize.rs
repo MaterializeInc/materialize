@@ -17,7 +17,7 @@ use base64::prelude::*;
 use ipnet::IpNet;
 use itertools::max;
 use mz_audit_log::{CreateOrDropClusterReplicaReasonV1, EventV1, VersionedEvent};
-use mz_controller::clusters::ReplicaLogging;
+use mz_controller_types::clusters::ReplicaLogging;
 use mz_controller_types::{ClusterId, ReplicaId};
 use mz_ore::collections::HashSet;
 use mz_ore::now::EpochMillis;
@@ -218,10 +218,17 @@ pub(crate) async fn initialize(
     initial_ts: EpochMillis,
     catalog_content_version: String,
 ) -> Result<(), CatalogError> {
+    if options.controller_initialization {
+        tx.insert_config(super::CONTROLLER_INITIALIZATION_COMPLETE_KEY.to_string(), 0)?;
+    }
     // Collect audit events so we can commit them once at the very end.
     let mut audit_events = vec![];
 
     for (name, next_id) in [
+        (
+            super::ADAPTER_ID_ALLOC_KEY.to_string(),
+            super::DEFAULT_ADAPTER_ID.0 + 1,
+        ),
         (USER_ID_ALLOC_KEY.to_string(), DEFAULT_ALLOCATOR_ID),
         (SYSTEM_ID_ALLOC_KEY.to_string(), DEFAULT_ALLOCATOR_ID),
         (
@@ -272,11 +279,17 @@ pub(crate) async fn initialize(
         tx.insert_id_allocator(name, next_id)?;
     }
 
+    tx.set_adapter_declaration(super::objects::AdapterDeclaration {
+        id: super::DEFAULT_ADAPTER_ID,
+        name: "default".to_string(),
+        size: options.default_adapter_size.clone(),
+    })?;
+
     for role in BUILTIN_ROLES {
         tx.insert_builtin_role(
             role.id,
             role.name.to_string(),
-            role.attributes.clone(),
+            role.attributes.clone().into(),
             RoleMembership::new(),
             RoleVars::default(),
             role.oid,
@@ -285,7 +298,7 @@ pub(crate) async fn initialize(
     tx.insert_builtin_role(
         RoleId::Public,
         PUBLIC_ROLE_NAME.as_str().to_lowercase(),
-        RoleAttributesRaw::new(),
+        RoleAttributesRaw::new().into(),
         RoleMembership::new(),
         RoleVars::default(),
         ROLE_PUBLIC_OID,
@@ -299,7 +312,7 @@ pub(crate) async fn initialize(
 
         let (id, oid) = tx.insert_user_role(
             role.to_string(),
-            attributes.clone(),
+            attributes.clone().into(),
             membership.clone(),
             vars.clone(),
             &HashSet::new(),

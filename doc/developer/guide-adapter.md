@@ -313,9 +313,14 @@ pre-fence write after barrier  -> `InvalidUppers` -> retry at a fresh timestamp
                                 -> catalog advance observes the fence -> old generation exits
 ```
 
-A system-table write before the barrier is included in the reset. A user-table write remains
-visible to later reads. The retry's `advance_to` is above the stale catalog handle's cached upper,
-so its catalog check is durable. An `advance_upper` no-op only checks an already-observed fence.
+Retirement retractions preserve exact raw catalog keys, including fields written
+by compatible builds that this build does not interpret. A bounded request may
+retain retirement inputs across conflicts through the existing catalog listener.
+Recompute admission and cleanup after catch-up, and commit them together against
+the full prefix. A cached projection grants no authority and must be discarded
+when the request's retry sequence ends. Finish submitted writes before releasing
+that preparation, including when the HTTP caller disconnects.
+
 
 ## Rejected Optimizations
 
