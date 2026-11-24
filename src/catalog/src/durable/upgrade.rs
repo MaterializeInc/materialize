@@ -243,13 +243,13 @@ macro_rules! objects {
 objects!(
     [v74, v75, v76, v77, v78],
     [
-        v79, v80, v81, v82, v83, v84, v85, v86, v87, v88, v89, v90, v91, v92
+        v79, v80, v81, v82, v83, v84, v85, v86, v87, v88, v89, v90, v91, v92, v93
     ]
 );
 
 /// The current version of the `Catalog`.
 pub use mz_catalog_protos::CATALOG_VERSION;
-/// The minimum `Catalog` version number that we support migrating from.
+/// The oldest catalog format retained for decoding and migration tests.
 pub use mz_catalog_protos::MIN_CATALOG_VERSION;
 
 // Note(parkmycar): Ideally we wouldn't have to define these extra constants,
@@ -331,6 +331,16 @@ pub(crate) async fn upgrade(
         .get_user_version()
         .await?
         .expect("initialized catalog must have a version");
+    // Native execution ownership requires fresh state. Reject pre-native catalogs
+    // before migrating rather than inventing ownership or dropping protected state.
+    if version < MIN_INITIALIZATION_VERSION {
+        return Err(DurableCatalogError::IncompatibleDataVersion {
+            found_version: version,
+            min_catalog_version: MIN_INITIALIZATION_VERSION,
+            catalog_version: CATALOG_VERSION,
+        }
+        .into());
+    }
     // Run migrations until we're up-to-date.
     while version < CATALOG_VERSION {
         (version, commit_ts) = run_upgrade(persist_handle, version, commit_ts).await?;
@@ -338,6 +348,9 @@ pub(crate) async fn upgrade(
 
     Ok(commit_ts)
 }
+
+/// Native execution ownership requires a fresh catalog.
+pub(super) const MIN_INITIALIZATION_VERSION: u64 = 93;
 
 /// Determines which upgrade to run for the `version` and executes it.
 ///
@@ -506,6 +519,8 @@ async fn run_upgrade(
             )
             .await
         }
+        // Pre-native state cannot be converted to the native catalog.
+        92 => Err(incompatible),
         // Up-to-date, no migration needed!
         CATALOG_VERSION => Ok((CATALOG_VERSION, commit_ts)),
         FUTURE_VERSION.. => Err(incompatible),

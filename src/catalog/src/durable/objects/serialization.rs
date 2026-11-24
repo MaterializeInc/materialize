@@ -14,16 +14,21 @@ use mz_proto::TryFromProtoError;
 
 use crate::durable::objects::state_update::StateUpdateKindJson;
 use crate::durable::objects::{
-    AuditLogKey, ClusterIntrospectionSourceIndexKey, ClusterIntrospectionSourceIndexValue,
-    ClusterKey, ClusterReplicaKey, ClusterReplicaValue, ClusterSystemConfigurationKey,
-    ClusterSystemConfigurationValue, ClusterValue, CommentKey, CommentValue, ConfigKey,
-    ConfigValue, DatabaseKey, DatabaseValue, DefaultPrivilegesKey, DefaultPrivilegesValue,
-    GidMappingKey, GidMappingValue, IdAllocKey, IdAllocValue,
-    IntrospectionSourceIndexCatalogItemId, IntrospectionSourceIndexGlobalId, ItemKey, ItemValue,
-    NetworkPolicyKey, NetworkPolicyValue, ReplicaSystemConfigurationKey,
-    ReplicaSystemConfigurationValue, RoleKey, RoleValue, SchemaKey, SchemaValue,
-    ServerConfigurationKey, ServerConfigurationValue, SettingKey, SettingValue, SourceReference,
-    SourceReferencesKey, SourceReferencesValue, StorageCollectionMetadataKey,
+    AdapterDeclarationKey, AdapterDeclarationValue, AdapterEndpoint, AdapterRuntimeKey,
+    AdapterRuntimeValue, AuditLogKey, ClientIncarnationKey, ClientIncarnationValue,
+    ClientReadRequirementKey, ClientReadRequirementValue, ClientRealization,
+    ClusterIntrospectionSourceIndexKey, ClusterIntrospectionSourceIndexValue, ClusterKey,
+    ClusterReplicaDeclarationKey, ClusterReplicaDeclarationValue, ClusterReplicaKey,
+    ClusterReplicaValue, ClusterRuntimeKey, ClusterRuntimeValue, ClusterSystemConfigurationKey,
+    ClusterSystemConfigurationValue, ClusterValue, CollectionCompactionBoundKey,
+    CollectionCompactionBoundValue, CommentKey, CommentValue, ConfigKey, ConfigValue, DatabaseKey,
+    DatabaseValue, DefaultPrivilegesKey, DefaultPrivilegesValue, GidMappingKey, GidMappingValue,
+    IdAllocKey, IdAllocValue, IntrospectionSourceIndexCatalogItemId,
+    IntrospectionSourceIndexGlobalId, ItemKey, ItemValue, MaintainedReadRequirementKey,
+    MaintainedReadRequirementValue, NetworkPolicyKey, NetworkPolicyValue,
+    ReplicaSystemConfigurationKey, ReplicaSystemConfigurationValue, RoleKey, RoleValue, SchemaKey,
+    SchemaValue, ServerConfigurationKey, ServerConfigurationValue, SettingKey, SettingValue,
+    SourceReference, SourceReferencesKey, SourceReferencesValue, StorageCollectionMetadataKey,
     StorageCollectionMetadataValue, SystemCatalogItemId, SystemGlobalId, SystemPrivilegesKey,
     SystemPrivilegesValue, TxnWalShardValue, UnfinalizedShardKey,
 };
@@ -430,16 +435,130 @@ impl RustType<proto::ClusterIntrospectionSourceIndexValue>
     }
 }
 
+impl RustType<proto::AdapterDeclarationKey> for AdapterDeclarationKey {
+    fn into_proto(&self) -> proto::AdapterDeclarationKey {
+        proto::AdapterDeclarationKey { id: self.id.0 }
+    }
+
+    fn from_proto(proto: proto::AdapterDeclarationKey) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            id: mz_repr::AdapterId(proto.id),
+        })
+    }
+}
+
+impl RustType<proto::AdapterDeclarationValue> for AdapterDeclarationValue {
+    fn into_proto(&self) -> proto::AdapterDeclarationValue {
+        proto::AdapterDeclarationValue {
+            name: self.name.clone(),
+            size: self.size.clone(),
+        }
+    }
+
+    fn from_proto(proto: proto::AdapterDeclarationValue) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            name: proto.name,
+            size: proto.size,
+        })
+    }
+}
+
+impl RustType<proto::ClientRealization> for ClientRealization {
+    fn into_proto(&self) -> proto::ClientRealization {
+        match self {
+            Self::Adapter(id) => proto::ClientRealization::Adapter(id.0),
+            Self::Replica(id) => proto::ClientRealization::Replica(id.into_proto()),
+        }
+    }
+
+    fn from_proto(proto: proto::ClientRealization) -> Result<Self, TryFromProtoError> {
+        Ok(match proto {
+            proto::ClientRealization::Adapter(id) => Self::Adapter(mz_repr::AdapterId(id)),
+            proto::ClientRealization::Replica(id) => Self::Replica(id.into_rust()?),
+        })
+    }
+}
+
+impl RustType<proto::ClusterReplicaDeclarationKey> for ClusterReplicaDeclarationKey {
+    fn into_proto(&self) -> proto::ClusterReplicaDeclarationKey {
+        proto::ClusterReplicaDeclarationKey {
+            id: self.id.into_proto(),
+        }
+    }
+
+    fn from_proto(proto: proto::ClusterReplicaDeclarationKey) -> Result<Self, TryFromProtoError> {
+        Ok(ClusterReplicaDeclarationKey {
+            id: proto.id.into_rust()?,
+        })
+    }
+}
+
+impl RustType<proto::ClusterReplicaDeclarationValue> for ClusterReplicaDeclarationValue {
+    fn into_proto(&self) -> proto::ClusterReplicaDeclarationValue {
+        proto::ClusterReplicaDeclarationValue {
+            cluster_id: self.cluster_id.into_proto(),
+            name: self.name.to_string(),
+            config: self.config.into_proto(),
+            owner_id: self.owner_id.into_proto(),
+        }
+    }
+
+    fn from_proto(proto: proto::ClusterReplicaDeclarationValue) -> Result<Self, TryFromProtoError> {
+        Ok(ClusterReplicaDeclarationValue {
+            cluster_id: proto.cluster_id.into_rust()?,
+            name: proto.name,
+            config: proto.config.into_rust()?,
+            owner_id: proto.owner_id.into_rust()?,
+        })
+    }
+}
+
+impl RustType<proto::ClusterRuntimeKey> for ClusterRuntimeKey {
+    fn into_proto(&self) -> proto::ClusterRuntimeKey {
+        proto::ClusterRuntimeKey {
+            cluster_id: self.cluster_id.into_proto(),
+            deployment_generation: self.deployment_generation,
+        }
+    }
+
+    fn from_proto(proto: proto::ClusterRuntimeKey) -> Result<Self, TryFromProtoError> {
+        Ok(ClusterRuntimeKey {
+            cluster_id: proto.cluster_id.into_rust()?,
+            deployment_generation: proto.deployment_generation,
+        })
+    }
+}
+
+impl RustType<proto::ClusterRuntimeValue> for ClusterRuntimeValue {
+    fn into_proto(&self) -> proto::ClusterRuntimeValue {
+        proto::ClusterRuntimeValue {
+            realized_config: self.realized_config.into_proto(),
+            reconfiguration: self.reconfiguration.into_proto(),
+            burst: self.burst.into_proto(),
+        }
+    }
+
+    fn from_proto(proto: proto::ClusterRuntimeValue) -> Result<Self, TryFromProtoError> {
+        Ok(ClusterRuntimeValue {
+            realized_config: proto.realized_config.into_rust()?,
+            reconfiguration: proto.reconfiguration.into_rust()?,
+            burst: proto.burst.into_rust()?,
+        })
+    }
+}
+
 impl RustType<proto::ClusterReplicaKey> for ClusterReplicaKey {
     fn into_proto(&self) -> proto::ClusterReplicaKey {
         proto::ClusterReplicaKey {
             id: self.id.into_proto(),
+            deployment_generation: self.deployment_generation,
         }
     }
 
     fn from_proto(proto: proto::ClusterReplicaKey) -> Result<Self, TryFromProtoError> {
         Ok(ClusterReplicaKey {
             id: proto.id.into_rust()?,
+            deployment_generation: proto.deployment_generation,
         })
     }
 }
@@ -570,6 +689,7 @@ impl RustType<proto::ItemValue> for ItemValue {
                 })
                 .collect(),
             ephemeral_owner_session: self.ephemeral_owner_session,
+            ephemeral_owner_incarnation: self.ephemeral_owner_incarnation,
         }
     }
 
@@ -596,6 +716,7 @@ impl RustType<proto::ItemValue> for ItemValue {
             global_id: proto.global_id.into_rust()?,
             extra_versions,
             ephemeral_owner_session: proto.ephemeral_owner_session,
+            ephemeral_owner_incarnation: proto.ephemeral_owner_incarnation,
         })
     }
 }
@@ -780,6 +901,116 @@ impl RustType<proto::AuditLogKey> for AuditLogKey {
     }
 }
 
+impl RustType<proto::CollectionCompactionBoundKey> for CollectionCompactionBoundKey {
+    fn into_proto(&self) -> proto::CollectionCompactionBoundKey {
+        proto::CollectionCompactionBoundKey {
+            id: self.id.into_proto(),
+        }
+    }
+
+    fn from_proto(proto: proto::CollectionCompactionBoundKey) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            id: proto.id.into_rust()?,
+        })
+    }
+}
+
+impl RustType<proto::CollectionCompactionBoundValue> for CollectionCompactionBoundValue {
+    fn into_proto(&self) -> proto::CollectionCompactionBoundValue {
+        proto::CollectionCompactionBoundValue {
+            frontier: self.frontier.map(u64::from),
+        }
+    }
+
+    fn from_proto(proto: proto::CollectionCompactionBoundValue) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            frontier: proto.frontier.map(mz_repr::Timestamp::new),
+        })
+    }
+}
+
+impl RustType<proto::MaintainedReadRequirementKey> for MaintainedReadRequirementKey {
+    fn into_proto(&self) -> proto::MaintainedReadRequirementKey {
+        proto::MaintainedReadRequirementKey {
+            id: self.id.into_proto(),
+        }
+    }
+
+    fn from_proto(proto: proto::MaintainedReadRequirementKey) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            id: proto.id.into_rust()?,
+        })
+    }
+}
+
+impl RustType<proto::MaintainedReadRequirementValue> for MaintainedReadRequirementValue {
+    fn into_proto(&self) -> proto::MaintainedReadRequirementValue {
+        proto::MaintainedReadRequirementValue {
+            inputs: self.inputs.into_proto(),
+            frontier: self.frontier.map(u64::from),
+        }
+    }
+
+    fn from_proto(proto: proto::MaintainedReadRequirementValue) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            inputs: proto.inputs.into_rust()?,
+            frontier: proto.frontier.map(mz_repr::Timestamp::new),
+        })
+    }
+}
+
+impl RustType<proto::ClientIncarnationKey> for ClientIncarnationKey {
+    fn into_proto(&self) -> proto::ClientIncarnationKey {
+        proto::ClientIncarnationKey { id: self.id }
+    }
+    fn from_proto(proto: proto::ClientIncarnationKey) -> Result<Self, TryFromProtoError> {
+        Ok(Self { id: proto.id })
+    }
+}
+
+impl RustType<proto::ClientIncarnationValue> for ClientIncarnationValue {
+    fn into_proto(&self) -> proto::ClientIncarnationValue {
+        proto::ClientIncarnationValue {
+            deployment_generation: self.deployment_generation,
+            realization: self.realization.into_proto(),
+        }
+    }
+    fn from_proto(proto: proto::ClientIncarnationValue) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            deployment_generation: proto.deployment_generation,
+            realization: proto.realization.into_rust()?,
+        })
+    }
+}
+
+impl RustType<proto::ClientReadRequirementKey> for ClientReadRequirementKey {
+    fn into_proto(&self) -> proto::ClientReadRequirementKey {
+        proto::ClientReadRequirementKey {
+            incarnation: self.incarnation,
+            id: self.id.into_proto(),
+        }
+    }
+    fn from_proto(proto: proto::ClientReadRequirementKey) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            incarnation: proto.incarnation,
+            id: proto.id.into_rust()?,
+        })
+    }
+}
+
+impl RustType<proto::ClientReadRequirementValue> for ClientReadRequirementValue {
+    fn into_proto(&self) -> proto::ClientReadRequirementValue {
+        proto::ClientReadRequirementValue {
+            frontier: u64::from(self.frontier),
+        }
+    }
+    fn from_proto(proto: proto::ClientReadRequirementValue) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            frontier: mz_repr::Timestamp::new(proto.frontier),
+        })
+    }
+}
+
 impl RustType<proto::StorageCollectionMetadataKey> for StorageCollectionMetadataKey {
     fn into_proto(&self) -> proto::StorageCollectionMetadataKey {
         proto::StorageCollectionMetadataKey {
@@ -894,6 +1125,7 @@ impl RustType<proto::ReplicaSystemConfigurationKey> for ReplicaSystemConfigurati
     fn into_proto(&self) -> proto::ReplicaSystemConfigurationKey {
         proto::ReplicaSystemConfigurationKey {
             replica_id: self.replica_id.into_proto(),
+            deployment_generation: self.deployment_generation,
             name: self.name.clone(),
         }
     }
@@ -901,6 +1133,7 @@ impl RustType<proto::ReplicaSystemConfigurationKey> for ReplicaSystemConfigurati
     fn from_proto(proto: proto::ReplicaSystemConfigurationKey) -> Result<Self, TryFromProtoError> {
         Ok(ReplicaSystemConfigurationKey {
             replica_id: proto.replica_id.into_rust()?,
+            deployment_generation: proto.deployment_generation,
             name: proto.name,
         })
     }
@@ -1102,5 +1335,165 @@ mod tests {
 
             prop_assert_eq!(event, roundtrip);
         }
+    }
+}
+
+impl RustType<proto::WrittenPlanKey> for super::WrittenPlanKey {
+    fn into_proto(&self) -> proto::WrittenPlanKey {
+        proto::WrittenPlanKey {
+            id: self.id.into_proto(),
+            build_version: self.build_version.clone(),
+        }
+    }
+    fn from_proto(proto: proto::WrittenPlanKey) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            id: proto.id.into_rust()?,
+            build_version: proto.build_version,
+        })
+    }
+}
+
+impl RustType<proto::ReplicaPlanOwner> for super::ReplicaPlanOwner {
+    fn into_proto(&self) -> proto::ReplicaPlanOwner {
+        proto::ReplicaPlanOwner {
+            replica_id: self.replica_id.into_proto(),
+            deployment_generation: self.deployment_generation,
+            name: self.name.clone(),
+        }
+    }
+
+    fn from_proto(proto: proto::ReplicaPlanOwner) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            replica_id: proto.replica_id.into_rust()?,
+            deployment_generation: proto.deployment_generation,
+            name: proto.name,
+        })
+    }
+}
+
+impl RustType<proto::WrittenPlanValue> for super::WrittenPlanValue {
+    fn into_proto(&self) -> proto::WrittenPlanValue {
+        proto::WrittenPlanValue {
+            revision: self.revision,
+            replica_owner: self.replica_owner.into_proto(),
+            imports: self.imports.into_proto(),
+            introspection: self.introspection.into_proto(),
+        }
+    }
+    fn from_proto(proto: proto::WrittenPlanValue) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            revision: proto.revision,
+            replica_owner: proto.replica_owner.into_rust()?,
+            imports: proto.imports.into_rust()?,
+            introspection: proto.introspection.into_rust()?,
+        })
+    }
+}
+
+impl RustType<proto::AdapterEndpoint> for AdapterEndpoint {
+    fn into_proto(&self) -> proto::AdapterEndpoint {
+        proto::AdapterEndpoint {
+            listener: self.listener.clone(),
+            kind: self.kind.clone(),
+            address: self.address.clone(),
+        }
+    }
+    fn from_proto(proto: proto::AdapterEndpoint) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            listener: proto.listener,
+            kind: proto.kind,
+            address: proto.address,
+        })
+    }
+}
+
+impl RustType<proto::AdapterRuntimeKey> for AdapterRuntimeKey {
+    fn into_proto(&self) -> proto::AdapterRuntimeKey {
+        proto::AdapterRuntimeKey {
+            adapter_id: self.adapter_id.0,
+            deployment_generation: self.deployment_generation,
+        }
+    }
+    fn from_proto(proto: proto::AdapterRuntimeKey) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            adapter_id: mz_repr::AdapterId(proto.adapter_id),
+            deployment_generation: proto.deployment_generation,
+        })
+    }
+}
+
+impl RustType<proto::AdapterRuntimeValue> for AdapterRuntimeValue {
+    fn into_proto(&self) -> proto::AdapterRuntimeValue {
+        proto::AdapterRuntimeValue {
+            endpoints: self.endpoints.into_proto(),
+            status: self.status.clone(),
+            reason: self.reason.clone(),
+            restart_count: self.restart_count,
+            status_changed_at: self.status_changed_at,
+            ready: self.ready,
+            readiness_error: self.readiness_error.clone(),
+            readiness_changed_at: self.readiness_changed_at,
+            provisioning_error: self.provisioning_error.clone(),
+        }
+    }
+    fn from_proto(proto: proto::AdapterRuntimeValue) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            endpoints: proto.endpoints.into_rust()?,
+            status: proto.status,
+            reason: proto.reason,
+            restart_count: proto.restart_count,
+            status_changed_at: proto.status_changed_at,
+            ready: proto.ready,
+            readiness_error: proto.readiness_error,
+            readiness_changed_at: proto.readiness_changed_at,
+            provisioning_error: proto.provisioning_error,
+        })
+    }
+}
+
+impl RustType<proto::WrittenPlanIntrospection> for super::WrittenPlanIntrospection {
+    fn into_proto(&self) -> proto::WrittenPlanIntrospection {
+        proto::WrittenPlanIntrospection {
+            physical_imports: self.physical_imports.into_proto(),
+            initial_storage_as_of: self.initial_storage_as_of.map(u64::from),
+            refresh_schedule: self.refresh_schedule.as_ref().map(|schedule| {
+                proto::RefreshSchedule {
+                    ats: schedule.ats.iter().copied().map(u64::from).collect(),
+                    everies: schedule
+                        .everies
+                        .iter()
+                        .map(|every| proto::RefreshEvery {
+                            interval: every.interval.into_proto(),
+                            aligned_to: every.aligned_to.into(),
+                        })
+                        .collect(),
+                }
+            }),
+        }
+    }
+
+    fn from_proto(proto: proto::WrittenPlanIntrospection) -> Result<Self, TryFromProtoError> {
+        Ok(Self {
+            physical_imports: proto.physical_imports.into_rust()?,
+            initial_storage_as_of: proto.initial_storage_as_of.map(Into::into),
+            refresh_schedule: proto
+                .refresh_schedule
+                .map(|schedule| {
+                    Ok::<_, TryFromProtoError>(mz_repr::refresh_schedule::RefreshSchedule {
+                        ats: schedule.ats.into_iter().map(Into::into).collect(),
+                        everies: schedule
+                            .everies
+                            .into_iter()
+                            .map(|every| {
+                                Ok(mz_repr::refresh_schedule::RefreshEvery {
+                                    interval: every.interval.into_rust()?,
+                                    aligned_to: every.aligned_to.into(),
+                                })
+                            })
+                            .collect::<Result<_, TryFromProtoError>>()?,
+                    })
+                })
+                .transpose()?,
+        })
     }
 }
