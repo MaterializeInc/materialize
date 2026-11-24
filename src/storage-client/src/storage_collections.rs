@@ -13,7 +13,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::iter;
-use std::num::NonZeroI64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,19 +75,22 @@ mod metrics;
 /// - Keeps a critical persist handle for holding the since of collections
 ///   where it need to be.
 ///
-/// - Drives the since forward based on the upper of a collection and a
-///   [ReadPolicy].
+/// - Drives critical since from committed, shard-wide compaction permission.
 ///
-/// - Hands out [ReadHolds](ReadHold) that prevent a collection's since from
-/// advancing while it needs to be read at a specific time.
+/// - Tracks local [ReadPolicy] and [ReadHold] requirements for publication.
+///   Execution requires a persist leased read handle.
 #[async_trait]
 pub trait StorageCollections: Debug + Sync {
+    /// Runtime eligibility shared by table retirement and physical finalization.
+    fn shard_finalization(&self) -> crate::shard_finalization::ShardFinalization;
+
     /// On boot, reconcile this [StorageCollections] with outside state. We get
     /// a [StorageTxn] where we can record any durable state that we need.
     ///
     /// We get `init_ids`, which tells us about all collections that currently
     /// exist, so that we can record durable state for those that _we_ don't
-    /// know yet about.
+    /// know yet about. This must include metadata-backed client references even
+    /// when their SQL objects have been dropped, to keep their shards unfinalized.
     async fn initialize_state(
         &self,
         txn: &mut (dyn StorageTxn + Send),
@@ -99,13 +101,14 @@ pub trait StorageCollections: Debug + Sync {
     fn update_parameters(&self, config_params: StorageParameters);
 
     /// Returns the [CollectionMetadata] of the collection identified by `id`.
+    /// Returns `CollectionMissing` for metadata-only recovery without a schema.
     fn collection_metadata(&self, id: GlobalId) -> Result<CollectionMetadata, CollectionMissing>;
 
     /// Acquire an iterator over [CollectionMetadata] for all active
     /// collections.
     ///
     /// A collection is "active" when it has a non empty frontier of read
-    /// capabilties.
+    /// capabilities. Metadata-only collections without a schema are omitted.
     fn active_collection_metadatas(&self) -> Vec<(GlobalId, CollectionMetadata)>;
 
     /// Returns the frontiers of the identified collection.
@@ -129,6 +132,29 @@ pub trait StorageCollections: Debug + Sync {
     /// A collection is "active" when it has a non-empty frontier of read
     /// capabilities.
     fn active_collection_frontiers(&self) -> Vec<CollectionFrontiers>;
+
+    /// Returns the cached write frontier for this exact object/shard binding.
+    /// Missing, dropped, or metadata-only collections return `None`. This
+    /// observation may lag durable progress. Transactional collections follow
+    /// the shared WAL upper.
+    fn collection_write_frontier(
+        &self,
+        id: GlobalId,
+        shard: ShardId,
+    ) -> Option<Antichain<Timestamp>>;
+
+    /// Atomically drains changed governed collections and samples `additional_ids`.
+    /// Each entry contains current frontiers and a proposal excluding only the collection's
+    /// own writable permission cap. Dependency and execution holds remain included.
+    /// This reserves no protection. Callers must serialize new local requirements with
+    /// publication and constrain proposals by durable requirements.
+    ///
+    /// Missing, dropped, and ungoverned IDs are omitted. Changes are coalesced across
+    /// clones. After failed publication, request the affected IDs again in `additional_ids`.
+    fn take_read_protection_frontiers(
+        &self,
+        additional_ids: &BTreeSet<GlobalId>,
+    ) -> BTreeMap<GlobalId, (CollectionFrontiers, Antichain<Timestamp>)>;
 
     /// Checks whether a collection exists under the given `GlobalId`. Returns
     /// an error if the collection does not exist.
@@ -199,6 +225,17 @@ pub trait StorageCollections: Debug + Sync {
         Result<BoxStream<'static, (SourceData, Timestamp, StorageDiff)>, StorageError>,
     >;
 
+    /// Selects one snapshot cut at or after `minimum_as_of`, after acquiring a
+    /// Persist lease. Unlike an exact snapshot, this can advance the cut to the
+    /// reader's since. The returned stream retains its reader and part leases
+    /// and is not consolidated. An unavailable collection is an error, not an
+    /// empty snapshot. Already-fixed query timestamps must use the exact API.
+    fn snapshot_and_stream_at_since(
+        &self,
+        id: GlobalId,
+        minimum_as_of: Timestamp,
+    ) -> BoxFuture<'static, Result<SourceDataStream, StorageError>>;
+
     /// Create a [`TimestamplessUpdateBuilder`] that can be used to stage
     /// updates for the provided [`GlobalId`].
     fn create_update_builder(
@@ -209,18 +246,10 @@ pub trait StorageCollections: Debug + Sync {
         Result<TimestamplessUpdateBuilder<SourceData, (), StorageDiff>, StorageError>,
     >;
 
-    /// Update the given [`StorageTxn`] with the appropriate metadata given the
-    /// IDs to add and drop.
-    ///
-    /// The data modified in the `StorageTxn` must be made available in all
-    /// subsequent calls that require [`StorageMetadata`] as a parameter.
-    async fn prepare_state(
-        &self,
-        txn: &mut (dyn StorageTxn + Send),
-        ids_to_add: BTreeSet<GlobalId>,
-        ids_to_drop: BTreeSet<GlobalId>,
-        ids_to_register: BTreeMap<GlobalId, ShardId>,
-    ) -> Result<(), StorageError>;
+    /// Remove locally finalized shards from the transaction's finalization WAL.
+    /// Local acknowledgments are retained until committed metadata confirms their
+    /// removal, so aborting the transaction does not lose an acknowledgment.
+    fn acknowledge_finalized_shards(&self, txn: &mut (dyn StorageTxn + Send));
 
     /// Create the collections described by the individual
     /// [CollectionDescriptions](CollectionDescription).
@@ -228,25 +257,29 @@ pub trait StorageCollections: Debug + Sync {
     /// Each command carries the source id, the source description, and any
     /// associated metadata needed to ingest the particular source.
     ///
-    /// This command installs collection state for the indicated sources, and
-    /// they are now valid to use in queries at times beyond the initial `since`
-    /// frontiers. Each collection also acquires a read capability at this
-    /// frontier, which will need to be repeatedly downgraded with
-    /// `allow_compaction()` to permit compaction.
+    /// Installs collection state and initial read capabilities without admitting reads.
+    /// Execution must acquire a persist
+    /// lease and reject timestamps before its actual since.
     ///
     /// This method is NOT idempotent; It can fail between processing of
     /// different collections and leave the [StorageCollections] in an
     /// inconsistent state. It is almost always wrong to do anything but abort
     /// the process on `Err`.
     ///
-    /// The `register_ts` is used as the initial timestamp that tables are
-    /// available for reads. (We might later give non-tables the same treatment,
-    /// but hold off on that initially.) Callers must provide a Some if any of
-    /// the collections is a table. A None may be given if none of the
-    /// collections are a table (i.e. all materialized views, sources, etc).
+    /// Writable collections apply the aggregate committed shard bound monotonically.
+    /// Recovery can observe an actual since ahead of a lagging committed snapshot.
+    /// Callers must provide `Some(register_ts)` if any collection is a table.
     ///
     /// `migrated_storage_collections` is a set of migrated storage collections to be excluded
     /// from the txn-wal sub-system.
+    ///
+    /// Writable registration requires committed bounds before physical effects.
+    /// Read-only readability comes from leased handles, not snapshot bounds.
+    /// All aliases of a shard
+    /// being created must be present in this batch or already registered.
+    /// Retained IDs in `storage_metadata` are recovered without descriptions in
+    /// writable mode and must have committed compaction bounds. Read-only mode
+    /// leaves their enforcement to the writer.
     async fn create_collections_for_bootstrap(
         &self,
         storage_metadata: &StorageMetadata,
@@ -256,8 +289,10 @@ pub trait StorageCollections: Debug + Sync {
     ) -> Result<(), StorageError>;
 
     /// Updates the [`RelationDesc`] for the specified table.
+    /// Protected writable tables require committed bounds for both versions in `storage_metadata`.
     async fn alter_table_desc(
         &self,
+        storage_metadata: &StorageMetadata,
         existing_collection: GlobalId,
         new_collection: GlobalId,
         new_desc: RelationDesc,
@@ -266,6 +301,11 @@ pub trait StorageCollections: Debug + Sync {
 
     /// Drops the read capability for the sources and allows their resources to
     /// be reclaimed.
+    /// The caller must have committed the SQL drop or final metadata retirement.
+    /// Retained IDs release only their normal policy. Their committed bound stays
+    /// until this method is called again after metadata retirement. Execution
+    /// read holds survive both calls. Pass only changed dropped/retired IDs, not
+    /// live SQL objects. Heartbeat-only commits need no call.
     ///
     /// TODO(jkosh44): This method does not validate the provided identifiers.
     /// Currently when the controller starts/restarts it has no durable state.
@@ -296,8 +336,25 @@ pub trait StorageCollections: Debug + Sync {
     /// policies.
     fn set_read_policies(&self, policies: Vec<(GlobalId, ReadPolicy)>);
 
+    /// Applies committed, monotonic compaction permissions to already-governed collections.
+    /// Validates the whole batch before applying it. Omitted IDs retain their bounds.
+    /// Lagging publications are joined with installed permission, never regressed.
+    /// The caller must commit these permissions durably before calling this method.
+    /// Read-only controllers do not apply permission, so this is a no-op for them.
+    fn apply_compaction_bounds(
+        &self,
+        bounds: BTreeMap<GlobalId, Antichain<Timestamp>>,
+    ) -> Result<(), StorageError>;
+
+    /// Returns installed committed compaction permission, or `None` after
+    /// retirement or without permission in read-only mode.
+    /// This is not the physical since or a read hold.
+    fn compaction_bound(&self, id: GlobalId) -> Result<Option<Antichain<Timestamp>>, StorageError>;
+
     /// Acquires and returns the earliest possible read holds for the specified
-    /// collections.
+    /// collections. These are local requirements for
+    /// publication, not physical execution leases. Those readers must separately
+    /// acquire persist protection.
     fn acquire_read_holds(
         &self,
         desired_holds: Vec<GlobalId>,
@@ -333,7 +390,7 @@ impl SnapshotCursor {
 }
 
 /// Frontiers of the collection identified by `id`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CollectionFrontiers {
     /// The [GlobalId] of the collection that these frontiers belong to.
     pub id: GlobalId,
@@ -358,10 +415,6 @@ pub struct CollectionFrontiers {
 /// background task for doing work concurrently, in the background.
 #[derive(Debug, Clone)]
 pub struct StorageCollectionsImpl {
-    /// The fencing token for this instance of [StorageCollections], and really
-    /// all of the controllers and Coordinator.
-    envd_epoch: NonZeroI64,
-
     /// Whether or not this [StorageCollections] is in read-only mode.
     ///
     /// When in read-only mode, we are not allowed to affect changes to external
@@ -370,17 +423,22 @@ pub struct StorageCollectionsImpl {
     read_only: bool,
 
     /// The set of [ShardIds](ShardId) that we have to finalize. These will have
-    /// been persisted by the caller of [StorageCollections::prepare_state].
+    /// been persisted by the caller of [prepare_collection_state].
     finalizable_shards: Arc<ShardIdSet>,
+    shard_finalization: crate::shard_finalization::ShardFinalization,
 
     /// The set of [ShardIds](ShardId) that we have finalized. We keep track of
     /// shards here until we are given a chance to let our callers know that
     /// these have been finalized, for example via
-    /// [StorageCollections::prepare_state].
+    /// [StorageCollections::acknowledge_finalized_shards].
     finalized_shards: Arc<ShardIdSet>,
 
     /// Collections maintained by this [StorageCollections].
     collections: Arc<std::sync::Mutex<BTreeMap<GlobalId, CollectionState>>>,
+
+    /// Access only while holding `collections`, before locking this set. This makes
+    /// draining changes atomic with sampling and prevents lost concurrent updates.
+    dirty_read_protection: Arc<Mutex<BTreeSet<GlobalId>>>,
 
     /// A shared TxnsCache running in a task and communicated with over a channel.
     txns_read: TxnsRead<Timestamp>,
@@ -415,6 +473,14 @@ pub struct StorageCollectionsImpl {
     _finalize_shards_task: Arc<AbortOnDropHandle<()>>,
 }
 
+/// A boxed stream of source data with timestamps and diffs.
+type SourceDataStream = BoxStream<'static, (SourceData, Timestamp, StorageDiff)>;
+
+enum SnapshotCut {
+    Exact(Timestamp),
+    AtLeast(Timestamp),
+}
+
 // Supporting methods for implementing [StorageCollections].
 //
 // Almost all internal methods that are the backing implementation for a trait
@@ -422,9 +488,6 @@ pub struct StorageCollectionsImpl {
 //
 // We follow a pattern where `_inner` methods get a mutable reference to the
 // shared collections state, and it's the public-facing method that locks the
-/// A boxed stream of source data with timestamps and diffs.
-type SourceDataStream = BoxStream<'static, (SourceData, Timestamp, StorageDiff)>;
-
 // state for the duration of its invocation. This allows calling other `_inner`
 // methods from within `_inner` methods.
 impl StorageCollectionsImpl {
@@ -433,7 +496,7 @@ impl StorageCollectionsImpl {
     /// Note that when creating a new [StorageCollections], you must also
     /// reconcile it with the previous state using
     /// [StorageCollections::initialize_state],
-    /// [StorageCollections::prepare_state], and
+    /// [prepare_collection_state], and
     /// [StorageCollections::create_collections_for_bootstrap].
     pub async fn new(
         persist_location: PersistLocation,
@@ -441,8 +504,9 @@ impl StorageCollectionsImpl {
         metrics_registry: &MetricsRegistry,
         _now: NowFn,
         txns_metrics: Arc<TxnMetrics>,
-        envd_epoch: NonZeroI64,
+
         read_only: bool,
+
         connection_context: ConnectionContext,
         txn: &dyn StorageTxn,
     ) -> Self {
@@ -491,10 +555,12 @@ impl StorageCollectionsImpl {
         let txns_read = TxnsRead::start::<TxnsCodecRow>(txns_client.clone(), txns_id).await;
 
         let collections = Arc::new(std::sync::Mutex::new(BTreeMap::default()));
+        let dirty_read_protection = Arc::new(Mutex::new(BTreeSet::new()));
         let finalizable_shards =
             Arc::new(ShardIdSet::new(metrics.finalization_outstanding.clone()));
         let finalized_shards =
             Arc::new(ShardIdSet::new(metrics.finalization_pending_commit.clone()));
+        let shard_finalization = crate::shard_finalization::ShardFinalization::default();
         let config = Arc::new(Mutex::new(StorageConfiguration::new(
             connection_context,
             mz_dyncfgs::all_dyncfgs(),
@@ -505,14 +571,14 @@ impl StorageCollectionsImpl {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (holds_tx, holds_rx) = mpsc::unbounded_channel();
         let mut background_task = BackgroundTask {
-            config: Arc::clone(&config),
             cmds_tx: cmd_tx.clone(),
             cmds_rx: cmd_rx,
             holds_rx,
             collections: Arc::clone(&collections),
-            finalizable_shards: Arc::clone(&finalizable_shards),
+            dirty_read_protection: Arc::clone(&dirty_read_protection),
             shard_by_id: BTreeMap::new(),
             since_handles: BTreeMap::new(),
+            pending_since_downgrades: BTreeMap::new(),
             txns_handle: Some(txns_write),
             txns_shards: Default::default(),
         };
@@ -525,11 +591,11 @@ impl StorageCollectionsImpl {
         let finalize_shards_task = mz_ore::task::spawn(
             || "storage_collections::finalize_shards_task",
             finalize_shards_task(FinalizeShardsTaskConfig {
-                envd_epoch: envd_epoch.clone(),
                 config: Arc::clone(&config),
                 metrics,
                 finalizable_shards: Arc::clone(&finalizable_shards),
                 finalized_shards: Arc::clone(&finalized_shards),
+                shard_finalization: shard_finalization.clone(),
                 persist_location: persist_location.clone(),
                 persist: Arc::clone(&persist_clients),
                 read_only,
@@ -539,9 +605,11 @@ impl StorageCollectionsImpl {
         Self {
             finalizable_shards,
             finalized_shards,
+            shard_finalization,
             collections,
+            dirty_read_protection,
             txns_read,
-            envd_epoch,
+
             read_only,
             config,
             initial_txn_upper,
@@ -559,8 +627,7 @@ impl StorageCollectionsImpl {
     /// `since` is an optional since that the read handle will be forwarded to
     /// if it is less than its current since.
     ///
-    /// This will `halt!` the process if we cannot successfully acquire a
-    /// critical handle with our current epoch.
+    /// Critical permission is monotone and shared, not epoch fenced.
     async fn open_data_handles(
         &self,
         id: &GlobalId,
@@ -591,9 +658,7 @@ impl StorageCollectionsImpl {
                 .await
                 .expect("invalid persist usage");
 
-            let since_handle = self
-                .open_critical_handle(id, shard, since, persist_client)
-                .await;
+            let since_handle = self.open_critical_handle(id, shard, persist_client).await;
 
             SinceHandleWrapper::Critical(since_handle)
         };
@@ -643,84 +708,27 @@ impl StorageCollectionsImpl {
         write
     }
 
-    /// Opens a critical since handle for the given `shard`.
-    ///
-    /// `since` is an optional since that the read handle will be forwarded to
-    /// if it is less than its current since.
-    ///
-    /// This will `halt!` the process if we cannot successfully acquire a
-    /// critical handle with our current epoch.
+    /// Opens shared critical permission without acquiring an environment epoch.
     async fn open_critical_handle(
         &self,
         id: &GlobalId,
         shard: ShardId,
-        since: Option<&Antichain<Timestamp>>,
         persist_client: &PersistClient,
     ) -> SinceHandle<SourceData, (), Timestamp, StorageDiff> {
-        tracing::debug!(%id, ?since, "opening critical handle");
-
         assert!(
             !self.read_only,
             "attempting to open critical SinceHandle in read-only mode"
         );
-
-        let diagnostics = Diagnostics {
-            shard_name: id.to_string(),
-            handle_purpose: format!("controller data for {}", id),
-        };
-
-        // Construct the handle in a separate block to ensure all error paths
-        // are diverging
-        let since_handle = {
-            // This block's aim is to ensure the handle is in terms of our epoch
-            // by the time we return it.
-            let mut handle = persist_client
-                .open_critical_since(
-                    shard,
-                    PersistClient::CONTROLLER_CRITICAL_SINCE,
-                    Opaque::encode(&PersistEpoch::default()),
-                    diagnostics.clone(),
-                )
-                .await
-                .expect("invalid persist usage");
-
-            // Take the join of the handle's since and the provided `since`;
-            // this lets materialized views express the since at which their
-            // read handles "start."
-            let provided_since = match since {
-                Some(since) => since,
-                None => &Antichain::from_elem(Timestamp::MIN),
-            };
-            let since = handle.since().join(provided_since);
-
-            let our_epoch = self.envd_epoch;
-
-            loop {
-                let current_epoch: PersistEpoch = handle.opaque().decode();
-
-                // Ensure the current epoch is <= our epoch.
-                let unchecked_success = current_epoch.0.map(|e| e <= our_epoch).unwrap_or(true);
-
-                if unchecked_success {
-                    // Update the handle's state so that it is in terms of our
-                    // epoch.
-                    let checked_success = handle
-                        .compare_and_downgrade_since(
-                            &Opaque::encode(&current_epoch),
-                            (&Opaque::encode(&PersistEpoch::from(our_epoch)), &since),
-                        )
-                        .await
-                        .is_ok();
-                    if checked_success {
-                        break handle;
-                    }
-                } else {
-                    mz_ore::halt!("fenced by envd @ {current_epoch:?}. ours = {our_epoch}");
-                }
-            }
-        };
-
-        since_handle
+        crate::read_protection::open_critical_handle(
+            persist_client,
+            shard,
+            Diagnostics {
+                shard_name: id.to_string(),
+                handle_purpose: format!("controller data for {}", id),
+            },
+        )
+        .await
+        .expect("invalid persist usage")
     }
 
     /// Opens a leased [ReadHandle], for the purpose of holding back a since,
@@ -780,7 +788,7 @@ impl StorageCollectionsImpl {
             id,
             is_in_txns,
             since_handle,
-            write_handle,
+            write_handle: Some(write_handle),
         });
     }
 
@@ -814,12 +822,11 @@ impl StorageCollectionsImpl {
         self_collections: &mut BTreeMap<GlobalId, CollectionState>,
         id: GlobalId,
     ) -> Result<(), StorageError> {
-        let (deps, collection_implied_capability) = match self_collections.get(&id) {
-            Some(CollectionState {
-                storage_dependencies: deps,
-                implied_capability,
-                ..
-            }) => (deps.clone(), implied_capability),
+        let (deps, collection_since) = match self_collections.get(&id) {
+            Some(collection) => (
+                collection.storage_dependencies.clone(),
+                collection.read_capabilities.frontier().to_owned(),
+            ),
             _ => return Ok(()),
         };
 
@@ -830,21 +837,16 @@ impl StorageCollectionsImpl {
 
             mz_ore::soft_assert_or_log!(
                 PartialOrder::less_equal(
-                    &dep_collection.implied_capability,
-                    collection_implied_capability
+                    &dep_collection.read_capabilities.frontier().to_owned(),
+                    &collection_since
                 ),
                 "dependency since ({dep}@{:?}) cannot be in advance of dependent's since ({id}@{:?})",
-                dep_collection.implied_capability,
-                collection_implied_capability,
+                dep_collection.read_capabilities.frontier(),
+                collection_since,
             );
         }
 
-        self.install_read_capabilities_inner(
-            self_collections,
-            id,
-            &deps,
-            collection_implied_capability.clone(),
-        )?;
+        self.install_read_capabilities_inner(self_collections, id, &deps, collection_since)?;
 
         Ok(())
     }
@@ -938,6 +940,7 @@ impl StorageCollectionsImpl {
 
         StorageCollectionsImpl::update_read_capabilities_inner(
             &self.cmd_tx,
+            &self.dirty_read_protection,
             self_collections,
             &mut storage_read_updates,
         );
@@ -1085,7 +1088,7 @@ impl StorageCollectionsImpl {
     fn snapshot_and_stream(
         &self,
         id: GlobalId,
-        as_of: Timestamp,
+        cut: SnapshotCut,
         txns_read: &TxnsRead<Timestamp>,
     ) -> BoxFuture<'static, Result<SourceDataStream, StorageError>> {
         use futures::stream::StreamExt;
@@ -1102,6 +1105,15 @@ impl StorageCollectionsImpl {
 
         async move {
             let mut read_handle = Self::read_handle_for_snapshot(persist, &metadata, id).await?;
+            let as_of = match cut {
+                SnapshotCut::Exact(as_of) => as_of,
+                SnapshotCut::AtLeast(minimum) => read_handle
+                    .since()
+                    .as_option()
+                    .copied()
+                    .ok_or(StorageError::ReadBeforeSince(id))?
+                    .max(minimum),
+            };
             let stream = match txns_read {
                 None => {
                     // We're not using txn-wal for tables, so we can take a snapshot directly.
@@ -1122,8 +1134,15 @@ impl StorageCollectionsImpl {
                 }
             };
 
-            // Map our stream, unwrapping Persist internal errors.
-            let stream = stream.map(|((data, _v), t, d)| (data, t, d)).boxed();
+            // Part tokens do not keep an expired reader registered. Retain the
+            // handle through consumption or cancellation so GC cannot remove
+            // snapshot blobs before the consumer fetches them.
+            let stream = stream
+                .map(move |((data, _v), t, d)| {
+                    let _read_lease = &read_handle;
+                    (data, t, d)
+                })
+                .boxed();
             Ok(stream)
         }
         .boxed()
@@ -1159,6 +1178,12 @@ impl StorageCollectionsImpl {
             }
 
             collection.read_policy = policy;
+            if collection.compaction_bound.is_some() {
+                self.dirty_read_protection
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(id);
+            }
         }
 
         for (id, changes) in read_capability_changes.iter() {
@@ -1170,6 +1195,7 @@ impl StorageCollectionsImpl {
         if !read_capability_changes.is_empty() {
             StorageCollectionsImpl::update_read_capabilities_inner(
                 &self.cmd_tx,
+                &self.dirty_read_protection,
                 collections,
                 &mut read_capability_changes,
             );
@@ -1181,6 +1207,7 @@ impl StorageCollectionsImpl {
     // collections state.
     fn update_read_capabilities_inner(
         cmd_tx: &mpsc::UnboundedSender<BackgroundCmd>,
+        dirty_read_protection: &Mutex<BTreeSet<GlobalId>>,
         collections: &mut BTreeMap<GlobalId, CollectionState>,
         updates: &mut BTreeMap<GlobalId, ChangeBatch<Timestamp>>,
     ) {
@@ -1236,6 +1263,14 @@ impl StorageCollectionsImpl {
                 }
             }
 
+            // NOTE: A capability change can advance the proposal even when the
+            // catalog bound keeps the effective read frontier unchanged.
+            if !update.is_empty() && collection.compaction_bound.is_some() {
+                dirty_read_protection
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(id);
+            }
             let changes = collection.read_capabilities.update_iter(update.drain());
             update.extend(changes);
 
@@ -1267,18 +1302,19 @@ impl StorageCollectionsImpl {
         let mut persist_compaction_commands = Vec::with_capacity(collections_net.len());
         for (key, (mut changes, frontier)) in collections_net {
             if !changes.is_empty() {
-                // If the collection has a "primary" collection, let that primary drive compaction.
                 let collection = collections.get(&key).expect("must still exist");
-                let should_emit_persist_compaction = collection.primary.is_none();
 
-                if frontier.is_empty() {
+                if frontier.is_empty()
+                    && collection
+                        .compaction_bound
+                        .as_ref()
+                        .is_none_or(|b| b.is_empty())
+                {
                     info!(id = %key, "removing collection state because the since advanced to []!");
                     collections.remove(&key).expect("must still exist");
                 }
 
-                if should_emit_persist_compaction {
-                    persist_compaction_commands.push((key, frontier));
-                }
+                persist_compaction_commands.push((key, frontier));
             }
         }
 
@@ -1294,7 +1330,80 @@ impl StorageCollectionsImpl {
         self.finalized_shards
             .lock()
             .retain(|shard| storage_metadata.unfinalized_shards.contains(shard));
+        if !self.read_only {
+            let referenced: BTreeSet<_> = storage_metadata
+                .compaction_bounds
+                .keys()
+                .chain(storage_metadata.retained_collections.iter())
+                .filter_map(|id| storage_metadata.collection_metadata.get(id).copied())
+                .collect();
+            let mut finalizable = self.finalizable_shards.lock();
+            finalizable.retain(|shard| !referenced.contains(shard));
+            for shard in storage_metadata
+                .unfinalized_shards
+                .iter()
+                .filter(|shard| !referenced.contains(*shard))
+            {
+                finalizable.insert(*shard);
+            }
+        }
     }
+}
+
+/// Update the given [`StorageTxn`] with the appropriate metadata given the
+/// IDs to add and drop. This does not require locally installed collections
+/// and does not physically finalize shards.
+///
+/// When dropping IDs, `live_collection_ids` must contain every live storage
+/// collection ID (all versions) in the final catalog state of this transaction,
+/// including same-call additions and registrations. It may be empty when
+/// there are no drops. Durable mappings alone are not evidence of liveness.
+///
+/// Drops take precedence over additions and registrations for the same ID.
+/// IDs whose metadata is deleted must not be live. The transaction may retain
+/// client-required metadata, which must be included in `live_collection_ids`.
+/// Added and registered IDs must not already have metadata, and the two sets
+/// must be disjoint. Registered shards must not already be eligible for
+/// finalization. An error requires aborting the transaction, as metadata changes
+/// may already have been staged.
+///
+/// The data modified in the `StorageTxn` must be made available in all
+/// subsequent calls that require [`StorageMetadata`] as a parameter.
+pub fn prepare_collection_state(
+    txn: &mut (dyn StorageTxn + Send),
+    ids_to_add: BTreeSet<GlobalId>,
+    ids_to_drop: BTreeSet<GlobalId>,
+    ids_to_register: BTreeMap<GlobalId, ShardId>,
+    live_collection_ids: &BTreeSet<GlobalId>,
+) -> Result<(), StorageError> {
+    txn.insert_collection_metadata(
+        ids_to_add
+            .into_iter()
+            .map(|id| (id, ShardId::new()))
+            .collect(),
+    )?;
+    txn.insert_collection_metadata(ids_to_register)?;
+
+    // Delete the metadata for any dropped collections.
+    let dropped_mappings = txn.delete_collection_metadata(ids_to_drop);
+
+    // Every dropped mapping is a candidate, including aliases and collections
+    // not installed here. Only live catalog references protect a shared shard:
+    // orphaned durable mappings must not prevent reclamation.
+    let dropped_shards: BTreeSet<_> = dropped_mappings
+        .into_iter()
+        .map(|(_, shard)| shard)
+        .collect();
+    if !dropped_shards.is_empty() {
+        let (_, dropped_shards) = partition_finalizable_shards(
+            txn.get_collection_metadata(),
+            live_collection_ids,
+            dropped_shards,
+        );
+        txn.insert_unfinalized_shards(dropped_shards)?;
+    }
+
+    Ok(())
 }
 
 /// Partitions the finalization WAL by whether an active collection references
@@ -1323,6 +1432,10 @@ fn partition_finalizable_shards(
 // See comments on the above impl for StorageCollectionsImpl.
 #[async_trait]
 impl StorageCollections for StorageCollectionsImpl {
+    fn shard_finalization(&self) -> crate::shard_finalization::ShardFinalization {
+        self.shard_finalization.clone()
+    }
+
     async fn initialize_state(
         &self,
         txn: &mut (dyn StorageTxn + Send),
@@ -1335,13 +1448,14 @@ impl StorageCollections for StorageCollectionsImpl {
         let new_collections: BTreeSet<GlobalId> =
             init_ids.difference(&existing_metadata).cloned().collect();
 
-        self.prepare_state(
+        prepare_collection_state(
             txn,
             new_collections,
             BTreeSet::default(),
             BTreeMap::default(),
-        )
-        .await?;
+            &init_ids,
+        )?;
+        self.acknowledge_finalized_shards(txn);
 
         // All unreferenced shards that belong to collections dropped in the
         // last epoch are eligible for finalization. Active collection metadata
@@ -1388,7 +1502,7 @@ impl StorageCollections for StorageCollectionsImpl {
 
         collections
             .get(&id)
-            .map(|c| c.collection_metadata.clone())
+            .and_then(|c| c.collection_metadata.clone())
             .ok_or(CollectionMissing(id))
     }
 
@@ -1398,7 +1512,7 @@ impl StorageCollections for StorageCollectionsImpl {
         collections
             .iter()
             .filter(|(_id, c)| !c.is_dropped())
-            .map(|(id, c)| (*id, c.collection_metadata.clone()))
+            .filter_map(|(id, c)| c.collection_metadata.clone().map(|m| (*id, m)))
             .collect()
     }
 
@@ -1447,6 +1561,56 @@ impl StorageCollections for StorageCollectionsImpl {
         res
     }
 
+    fn collection_write_frontier(
+        &self,
+        id: GlobalId,
+        shard: ShardId,
+    ) -> Option<Antichain<Timestamp>> {
+        self.collections
+            .lock()
+            .expect("lock poisoned")
+            .get(&id)
+            .filter(|c| c.data_shard == shard && !c.is_dropped() && c.collection_metadata.is_some())
+            .map(|c| c.write_frontier.clone())
+    }
+
+    fn take_read_protection_frontiers(
+        &self,
+        additional_ids: &BTreeSet<GlobalId>,
+    ) -> BTreeMap<GlobalId, (CollectionFrontiers, Antichain<Timestamp>)> {
+        let collections = self.collections.lock().expect("lock poisoned");
+        let mut ids =
+            std::mem::take(&mut *self.dirty_read_protection.lock().expect("lock poisoned"));
+        ids.extend(additional_ids);
+        ids.into_iter()
+            .filter_map(|id| {
+                let collection = collections.get(&id)?;
+                collection.compaction_bound.as_ref()?;
+                if collection.is_dropped() {
+                    return None;
+                }
+                let frontiers = CollectionFrontiers {
+                    id,
+                    write_frontier: collection.write_frontier.clone(),
+                    implied_capability: collection.implied_capability.clone(),
+                    read_capabilities: collection.read_capabilities.frontier().to_owned(),
+                };
+                let mut capabilities = collection.read_capabilities.clone();
+                if !self.read_only {
+                    capabilities.update_iter(
+                        collection
+                            .permission_capability
+                            .as_ref()
+                            .expect("writable permission")
+                            .iter()
+                            .map(|time| (*time, -1)),
+                    );
+                }
+                Some((id, (frontiers, capabilities.frontier().to_owned())))
+            })
+            .collect()
+    }
+
     async fn snapshot_stats(
         &self,
         id: GlobalId,
@@ -1484,8 +1648,8 @@ impl StorageCollections for StorageCollectionsImpl {
 
             let collection_metadata = self_collections
                 .get(&id)
-                .ok_or(StorageError::IdentifierMissing(id))
-                .map(|c| c.collection_metadata.clone());
+                .and_then(|c| c.collection_metadata.clone())
+                .ok_or(StorageError::IdentifierMissing(id));
 
             match collection_metadata {
                 Ok(m) => m,
@@ -1626,7 +1790,15 @@ impl StorageCollections for StorageCollectionsImpl {
         'static,
         Result<BoxStream<'static, (SourceData, Timestamp, StorageDiff)>, StorageError>,
     > {
-        self.snapshot_and_stream(id, as_of, &self.txns_read)
+        self.snapshot_and_stream(id, SnapshotCut::Exact(as_of), &self.txns_read)
+    }
+
+    fn snapshot_and_stream_at_since(
+        &self,
+        id: GlobalId,
+        minimum_as_of: Timestamp,
+    ) -> BoxFuture<'static, Result<SourceDataStream, StorageError>> {
+        self.snapshot_and_stream(id, SnapshotCut::AtLeast(minimum_as_of), &self.txns_read)
     }
 
     fn create_update_builder(
@@ -1676,70 +1848,9 @@ impl StorageCollections for StorageCollectionsImpl {
         }
     }
 
-    async fn prepare_state(
-        &self,
-        txn: &mut (dyn StorageTxn + Send),
-        ids_to_add: BTreeSet<GlobalId>,
-        ids_to_drop: BTreeSet<GlobalId>,
-        ids_to_register: BTreeMap<GlobalId, ShardId>,
-    ) -> Result<(), StorageError> {
-        // Durable metadata can outlive its collection. Reconcile it with live
-        // collection state so orphaned mappings do not block finalization.
-        let mut active_collection_ids: BTreeSet<_> = {
-            let collections = self.collections.lock().expect("poisoned");
-            collections
-                .iter()
-                .filter_map(|(id, collection)| {
-                    (!ids_to_drop.contains(id) && !collection.is_dropped()).then_some(*id)
-                })
-                .collect()
-        };
-        active_collection_ids.extend(ids_to_add.iter().copied());
-        active_collection_ids.extend(ids_to_register.keys().copied());
-
-        txn.insert_collection_metadata(
-            ids_to_add
-                .into_iter()
-                .map(|id| (id, ShardId::new()))
-                .collect(),
-        )?;
-        txn.insert_collection_metadata(ids_to_register)?;
-
-        // Delete the metadata for any dropped collections.
-        let dropped_mappings = txn.delete_collection_metadata(ids_to_drop);
-
-        // Only finalize the shards of dropped collections that don't have a primary.
-        // Otherwise the shard might still be in use by the primary.
-        let mut dropped_shards = BTreeSet::new();
-        {
-            let collections = self.collections.lock().expect("poisoned");
-            for (id, shard) in dropped_mappings {
-                let coll = collections.get(&id).expect("must exist");
-                if coll.primary.is_none() {
-                    dropped_shards.insert(shard);
-                }
-            }
-        }
-        let remaining_metadata = txn.get_collection_metadata();
-        let (referenced_shards, dropped_shards) = partition_finalizable_shards(
-            remaining_metadata,
-            &active_collection_ids,
-            dropped_shards,
-        );
-        if !referenced_shards.is_empty() {
-            mz_ore::soft_panic_or_log!(
-                "dropped collections would finalize shards that active collections still use: \
-                 {referenced_shards:?}"
-            );
-        }
-        txn.insert_unfinalized_shards(dropped_shards)?;
-
-        // Reconcile any shards we've successfully finalized with the shard
-        // finalization collection.
+    fn acknowledge_finalized_shards(&self, txn: &mut (dyn StorageTxn + Send)) {
         let finalized_shards = self.finalized_shards.lock().iter().copied().collect();
         txn.remove_unfinalized_shards(finalized_shards);
-
-        Ok(())
     }
 
     // TODO(aljoscha): It would be swell if we could refactor this Leviathan of
@@ -1769,6 +1880,175 @@ impl StorageCollections for StorageCollectionsImpl {
             }
         }
 
+        if !self.read_only {
+            for id in collections
+                .iter()
+                .map(|(id, _)| id)
+                .chain(storage_metadata.retained_collections.iter())
+            {
+                if !storage_metadata.compaction_bounds.contains_key(id) {
+                    return Err(StorageError::InvalidUsage(format!(
+                        "missing compaction bound for {id}"
+                    )));
+                }
+            }
+        }
+
+        // Every alias constrains the shared shard, including aliases whose handles
+        // have not opened yet. Validate requested initialization before any downgrade.
+        let mut shard_bounds: BTreeMap<ShardId, Antichain<Timestamp>> = BTreeMap::new();
+        for (id, bound) in &storage_metadata.compaction_bounds {
+            let shard = storage_metadata.get_collection_shard(*id)?;
+            shard_bounds
+                .entry(shard)
+                .or_default()
+                .extend(bound.iter().copied());
+        }
+        let creating: BTreeSet<_> = collections.iter().map(|(id, _)| *id).collect();
+        let mut retained_to_open = BTreeSet::new();
+        {
+            let existing = self.collections.lock().expect("lock poisoned");
+            let mut creating_shards: BTreeSet<_> = creating
+                .iter()
+                .map(|id| storage_metadata.get_collection_shard(*id))
+                .collect::<Result<_, _>>()?;
+            let pending_live_shards: BTreeSet<_> = storage_metadata
+                .collection_metadata
+                .iter()
+                .filter(|(id, _)| {
+                    !storage_metadata.retained_collections.contains(*id)
+                        && !creating.contains(*id)
+                        && !existing.contains_key(*id)
+                })
+                .map(|(_, shard)| *shard)
+                .collect();
+            // Bootstrap can reach a shard's live primary in a later batch. Open
+            // its retained aliases with that batch, so they share the primary's
+            // dependency accounting rather than becoming independent roots.
+            // A shard with only retained lifetimes can be recovered immediately.
+            for id in &storage_metadata.retained_collections {
+                let shard = storage_metadata.get_collection_shard(*id)?;
+                if creating_shards.contains(&shard) || !pending_live_shards.contains(&shard) {
+                    retained_to_open.insert(*id);
+                }
+            }
+            for id in &retained_to_open {
+                creating_shards.insert(storage_metadata.get_collection_shard(*id)?);
+            }
+            if !self.read_only {
+                // An alias omitted from the create batch still constrains its shard.
+                // Missing permission cannot be interpreted as an absent requirement.
+                for (id, shard) in &storage_metadata.collection_metadata {
+                    if creating_shards.contains(shard)
+                        && !storage_metadata.compaction_bounds.contains_key(id)
+                    {
+                        return Err(StorageError::InvalidUsage(format!(
+                            "missing compaction bound for {id}"
+                        )));
+                    }
+                }
+            }
+            for id in storage_metadata.compaction_bounds.keys() {
+                if creating_shards.contains(&storage_metadata.get_collection_shard(*id)?)
+                    && !creating.contains(id)
+                    && !existing.contains_key(id)
+                    && !storage_metadata.retained_collections.contains(id)
+                {
+                    return Err(StorageError::IdentifierMissing(*id));
+                }
+            }
+            for (id, collection) in existing.iter() {
+                if let Some(bound) = &collection.compaction_bound {
+                    if storage_metadata.collection_metadata.contains_key(id)
+                        && !storage_metadata.compaction_bounds.contains_key(id)
+                    {
+                        return Err(StorageError::InvalidUsage(format!(
+                            "missing compaction bound for {id}"
+                        )));
+                    }
+                    // A committed drop can precede its application here. Retain its
+                    // bound, including shared-shard initialization protection, until
+                    // drop_collections_unvalidated releases it.
+                    shard_bounds
+                        .entry(collection.data_shard)
+                        .or_default()
+                        .extend(bound.iter().copied());
+                }
+            }
+        }
+        for (id, description) in &collections {
+            // Secondary descriptions express visibility, not permission to compact
+            // the shared shard. Only the primary passes its since to open_data_handles.
+            if self.read_only || description.primary.is_some() {
+                continue;
+            }
+            let shard = storage_metadata.get_collection_shard(*id)?;
+            if let Some(bound) = shard_bounds.get(&shard) {
+                if description
+                    .since
+                    .as_ref()
+                    .is_some_and(|since| !PartialOrder::less_equal(since, bound))
+                {
+                    return Err(StorageError::ReadBeforeSince(*id));
+                }
+            }
+        }
+        let shard_bounds = &shard_bounds;
+
+        // Recover metadata-only IDs before any shared since can advance. They
+        // participate in the same dependency graph as schema-bearing aliases.
+        // Read-only controllers do not enforce durable permission and cannot
+        // open critical handles. Promotion recovers these IDs in writable mode.
+        let retained = {
+            let existing = self.collections.lock().expect("lock poisoned");
+            let mut primaries = BTreeMap::new();
+            for (id, state) in existing.iter() {
+                if state.primary.is_none() {
+                    primaries.insert(state.data_shard, *id);
+                }
+            }
+            for (id, desc) in &collections {
+                primaries
+                    .entry(storage_metadata.get_collection_shard(*id)?)
+                    .or_insert_with(|| desc.primary.unwrap_or(*id));
+            }
+            let mut retained = Vec::new();
+            if !self.read_only {
+                for id in &retained_to_open {
+                    if existing.contains_key(id) {
+                        continue;
+                    }
+                    if creating.contains(id) {
+                        return Err(StorageError::CollectionIdReused(*id));
+                    }
+                    let shard = storage_metadata.get_collection_shard(*id)?;
+                    let bound = storage_metadata.compaction_bounds.get(id).ok_or_else(|| {
+                        StorageError::InvalidUsage(format!(
+                            "missing retained compaction bound for {id}"
+                        ))
+                    })?;
+                    let primary = *primaries.entry(shard).or_insert(*id);
+                    retained.push((
+                        *id,
+                        shard,
+                        (primary != *id).then_some(primary),
+                        bound.clone(),
+                    ));
+                }
+            }
+            retained
+        };
+        let persist_client = self
+            .persist
+            .open(self.persist_location.clone())
+            .await
+            .unwrap();
+        let mut retained_handles = Vec::new();
+        for (id, shard, primary, bound) in retained {
+            let handle = self.open_critical_handle(&id, shard, &persist_client).await;
+            retained_handles.push((id, shard, primary, bound, handle));
+        }
+
         // We first enrich each collection description with some additional
         // metadata...
         let enriched_with_metadata = collections
@@ -1796,11 +2076,6 @@ impl StorageCollections for StorageCollectionsImpl {
             .collect_vec();
 
         // So that we can open `SinceHandle`s for each collections concurrently.
-        let persist_client = self
-            .persist
-            .open(self.persist_location.clone())
-            .await
-            .unwrap();
         let persist_client = &persist_client;
         // Reborrow the `&mut self` as immutable, as all the concurrent work to
         // be processed in this stream cannot all have exclusive access.
@@ -1820,7 +2095,7 @@ impl StorageCollections for StorageCollectionsImpl {
                     // If this collection has a primary, the primary is responsible for downgrading
                     // the critical since and it would be an error if we did so here while opening
                     // the since handle.
-                    let since = if description.primary.is_some() {
+                    let since = if (!this.read_only) || description.primary.is_some() {
                         None
                     } else {
                         description.since.as_ref()
@@ -1836,37 +2111,55 @@ impl StorageCollections for StorageCollectionsImpl {
                         )
                         .await;
 
-                    // Present tables as springing into existence at the register_ts
-                    // by advancing the since. Otherwise, we could end up in a
-                    // situation where a table with a long compaction window appears
-                    // to exist before the environment (and this the table) existed.
-                    //
-                    // We could potentially also do the same thing for other
-                    // sources, in particular storage's internal sources and perhaps
-                    // others, but leave them for now.
-                    match description.data_source {
-                        DataSource::Introspection(_)
-                        | DataSource::IngestionExport { .. }
-                        | DataSource::Webhook
-                        | DataSource::Ingestion(_)
-                        | DataSource::Progress
-                        | DataSource::Other => {}
-                        DataSource::Sink { .. } => {}
-                        DataSource::Table => {
-                            let register_ts = register_ts.expect(
+                    let initial_since = if !this.read_only {
+                        shard_bounds.get(&metadata.data_shard).cloned()
+                    } else {
+                        match description.data_source {
+                            DataSource::Introspection(_)
+                            | DataSource::IngestionExport { .. }
+                            | DataSource::Webhook
+                            | DataSource::Ingestion(_)
+                            | DataSource::Progress
+                            | DataSource::Sink { .. } => None,
+                            DataSource::Other => {
+                                if description.since.is_none()
+                                    && write.upper().elements() == &[Timestamp::MIN]
+                                {
+                                    shard_bounds.get(&metadata.data_shard).cloned()
+                                } else {
+                                    None
+                                }
+                            }
+                            DataSource::Table => {
+                                let register_ts = register_ts.expect(
                                 "caller should have provided a register_ts when creating a table",
                             );
-                            if since_handle.since().elements() == &[Timestamp::MIN]
-                                && !migrated_storage_collections.contains(&id)
+                                Some(
+                                    shard_bounds
+                                        .get(&metadata.data_shard)
+                                        .cloned()
+                                        .unwrap_or_else(|| Antichain::from_elem(register_ts)),
+                                )
+                            }
+                        }
+                    };
+                    if let Some(initial_since) = initial_since
+                        && description.primary.is_none()
+                        && ((!this.read_only)
+                            || since_handle.since().elements() == &[Timestamp::MIN])
+                        && !migrated_storage_collections.contains(&id)
+                    {
+                        // Writable initialization uses the committed shard aggregate.
+                        // Read-only initialization advances only pristine leased sinces.
+                        debug!("advancing {} to initial since of {:?}", id, initial_since);
+                        loop {
+                            let token = since_handle.opaque();
+                            match since_handle
+                                .compare_and_downgrade_since(&token, (&token, &initial_since))
+                                .await
                             {
-                                debug!("advancing {} to initial since of {:?}", id, register_ts);
-                                let token = since_handle.opaque();
-                                let _ = since_handle
-                                    .compare_and_downgrade_since(
-                                        &token,
-                                        (&token, &Antichain::from_elem(register_ts)),
-                                    )
-                                    .await;
+                                Ok(_) => break,
+                                Err(_) => {}
                             }
                         }
                     }
@@ -1912,12 +2205,53 @@ impl StorageCollections for StorageCollectionsImpl {
         // hashmap inserts and unbounded channel sends.
         let mut self_collections = self.collections.lock().expect("lock poisoned");
 
+        let mut retained_ids = Vec::new();
+        for (id, shard, primary, bound, handle) in retained_handles {
+            // Recovery never manufactures local capabilities before observed readability.
+            // Committed permission is tracked separately from this accounting cap.
+            let since = handle.since().join(&shard_bounds[&shard]);
+            let permission_capability = since.join(&bound);
+            let mut read_capabilities = MutableAntichain::new();
+            read_capabilities.update_iter(
+                since
+                    .iter()
+                    .chain(permission_capability.iter())
+                    .map(|t| (*t, 1)),
+            );
+            self_collections.insert(
+                id,
+                CollectionState {
+                    primary,
+                    time_dependence: None,
+                    ingestion_remap_collection_id: None,
+                    read_capabilities,
+                    implied_capability: since.clone(),
+                    read_policy: ReadPolicy::NoPolicy {
+                        initial_since: since,
+                    },
+                    compaction_bound: Some(bound),
+                    permission_capability: Some(permission_capability),
+                    storage_dependencies: primary.into_iter().collect(),
+                    write_frontier: Antichain::new(),
+                    data_shard: shard,
+                    collection_metadata: None,
+                },
+            );
+            self.send(BackgroundCmd::Register {
+                id,
+                is_in_txns: false,
+                write_handle: None,
+                since_handle: SinceHandleWrapper::Critical(handle),
+            });
+            retained_ids.push(id);
+        }
+
         for (id, description, write_handle, since_handle, metadata) in to_register {
             let write_frontier = write_handle.upper();
             let data_shard_since = since_handle.since().clone();
 
             // Determine if this collection has any dependencies.
-            let storage_dependencies =
+            let mut storage_dependencies =
                 Self::determine_collection_dependencies(&*self_collections, id, &description)?;
 
             // Determine the initial since of the collection.
@@ -1930,11 +2264,13 @@ impl StorageCollections for StorageCollectionsImpl {
                     let dependency_collection = self_collections
                         .get(dep)
                         .ok_or(StorageError::IdentifierMissing(*dep))?;
-                    let dependency_since = dependency_collection.implied_capability.clone();
+                    let dependency_since = dependency_collection
+                        .read_capabilities
+                        .frontier()
+                        .to_owned();
 
-                    // If an item has a dependency, its initial since must be
-                    // advanced as far as its dependency, i.e. a dependency's
-                    // since may never be in advance of its dependents.
+                    // Same-shard aliases start no earlier than their dependency's
+                    // read capabilities.
                     //
                     // We have to do this every time we initialize the
                     // collection, though––the invariant might have been upheld
@@ -1953,10 +2289,7 @@ impl StorageCollections for StorageCollectionsImpl {
                         // backing persist shard and updates that have yet to be
                         // written. We would write duplicate updates.
                         //
-                        // If this check fails, it means that the read hold
-                        // installed on the dependency was probably not upheld
-                        // –– if it were, the dependency's since could not have
-                        // advanced as far the dependent's upper.
+                        // A failure means committed recovery protection was not upheld.
                         //
                         // We don't care about the dependency since when the
                         // write frontier is empty. In that case, no-one can
@@ -1978,13 +2311,26 @@ impl StorageCollections for StorageCollectionsImpl {
                             );
                         }
 
-                        dependency_since
+                        if description.primary.is_none() {
+                            // Persisted output history is independent of the
+                            // input history needed to resume its writer. Catalog
+                            // recovery requirements protect that input directly.
+                            // A lagging sink can therefore keep export history
+                            // readable before the remap's recovery frontier.
+                            data_shard_since
+                        } else {
+                            dependency_since
+                        }
                     } else {
                         data_shard_since
                     }
                 }
                 None => data_shard_since,
             };
+
+            // The catalog protects cross-shard recovery inputs. Local capabilities
+            // retain only same-shard aliases, including during read-only bootstrap.
+            storage_dependencies.retain(|dependency| Some(*dependency) == description.primary);
 
             // Determine the time dependence of the collection.
             let time_dependence = {
@@ -2037,6 +2383,26 @@ impl StorageCollections for StorageCollectionsImpl {
                 storage_dependencies,
                 metadata.clone(),
             );
+            if let Some(bound) = storage_metadata.compaction_bounds.get(&id) {
+                // A read-only savepoint can lag actual compaction. Installing its
+                // bound could manufacture a capability before the leased since.
+                // Promotion reboots with fresh writable controllers.
+                if !self.read_only {
+                    let capability = collection_state.implied_capability.join(bound);
+                    collection_state
+                        .read_capabilities
+                        .update_iter(capability.iter().map(|t| (*t, 1)));
+                    collection_state.permission_capability = Some(capability);
+                }
+                collection_state.compaction_bound = Some(bound.clone());
+            }
+
+            if collection_state.compaction_bound.is_some() {
+                self.dirty_read_protection
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(id);
+            }
 
             // Install the collection state in the appropriate spot.
             match &description.data_source {
@@ -2086,6 +2452,17 @@ impl StorageCollections for StorageCollectionsImpl {
             self.install_collection_dependency_read_holds_inner(&mut *self_collections, id)?;
         }
 
+        for id in &retained_ids {
+            self.install_collection_dependency_read_holds_inner(&mut self_collections, *id)?;
+        }
+        self.set_read_policies_inner(
+            &mut self_collections,
+            retained_ids
+                .into_iter()
+                .map(|id| (id, ReadPolicy::ValidFrom(Antichain::new())))
+                .collect(),
+        );
+
         drop(self_collections);
 
         self.synchronize_finalized_shards(storage_metadata);
@@ -2095,18 +2472,41 @@ impl StorageCollections for StorageCollectionsImpl {
 
     async fn alter_table_desc(
         &self,
+        storage_metadata: &StorageMetadata,
         existing_collection: GlobalId,
         new_collection: GlobalId,
         new_desc: RelationDesc,
         expected_version: RelationVersion,
     ) -> Result<(), StorageError> {
+        // Keep dependency accounting stable across schema evolution. Physical
+        // permission comes from committed shard-wide bounds.
+        let _hold = self
+            .acquire_read_holds(vec![existing_collection])
+            .map_err(|_| StorageError::IdentifierMissing(existing_collection))?;
+        let new_bound = storage_metadata.compaction_bounds.get(&new_collection);
         let data_shard = {
             let self_collections = self.collections.lock().expect("lock poisoned");
             let existing = self_collections
                 .get(&existing_collection)
                 .ok_or_else(|| StorageError::IdentifierMissing(existing_collection))?;
 
-            existing.collection_metadata.data_shard
+            if ((!self.read_only) || existing.compaction_bound.is_some())
+                && (!storage_metadata
+                    .compaction_bounds
+                    .contains_key(&existing_collection)
+                    || new_bound.is_none())
+            {
+                return Err(StorageError::InvalidUsage(format!(
+                    "missing compaction bound for {new_collection}"
+                )));
+            }
+            if storage_metadata.get_collection_shard(new_collection)? != existing.data_shard {
+                return Err(StorageError::InvalidUsage(format!(
+                    "shard mismatch for {new_collection}"
+                )));
+            }
+
+            existing.data_shard
         };
 
         let persist_client = self
@@ -2115,61 +2515,66 @@ impl StorageCollections for StorageCollectionsImpl {
             .await
             .unwrap();
 
-        // Evolve the schema of this shard.
-        let diagnostics = Diagnostics {
-            shard_name: existing_collection.to_string(),
-            handle_purpose: "alter_table_desc".to_string(),
-        };
-        // We map the Adapter's RelationVersion 1:1 with SchemaId.
-        let expected_schema = expected_version.into();
-        let schema_result = persist_client
-            .compare_and_evolve_schema::<SourceData, (), Timestamp, StorageDiff>(
-                data_shard,
-                expected_schema,
-                &new_desc,
-                &UnitSchema,
-                diagnostics,
-            )
-            .await
-            .map_err(|e| StorageError::InvalidUsage(e.to_string()))?;
-        tracing::info!(
-            ?existing_collection,
-            ?new_collection,
-            ?new_desc,
-            "evolved schema"
-        );
+        // Read-only adoption uses the committed description with leased readers.
+        // Persist can open those handles before the schema is registered, without
+        // publishing schema evolution on behalf of a writable actor.
+        if !self.read_only {
+            // Evolve the schema of this shard.
+            let diagnostics = Diagnostics {
+                shard_name: existing_collection.to_string(),
+                handle_purpose: "alter_table_desc".to_string(),
+            };
+            // We map the Adapter's RelationVersion 1:1 with SchemaId.
+            let expected_schema = expected_version.into();
+            let schema_result = persist_client
+                .compare_and_evolve_schema::<SourceData, (), Timestamp, StorageDiff>(
+                    data_shard,
+                    expected_schema,
+                    &new_desc,
+                    &UnitSchema,
+                    diagnostics,
+                )
+                .await
+                .map_err(|e| StorageError::InvalidUsage(e.to_string()))?;
+            tracing::info!(
+                ?existing_collection,
+                ?new_collection,
+                ?new_desc,
+                "evolved schema"
+            );
 
-        match schema_result {
-            // id unused: the desc is re-derived below.
-            CaESchema::Ok(_id) => {}
-            // Not retried by design. compare_and_evolve_schema now absorbs a
-            // committed-but-lost CaS, so an ExpectedMismatch here is a genuine
-            // divergence (current matches neither the request nor `expected`)
-            // that must surface rather than retry.
-            CaESchema::ExpectedMismatch {
-                schema_id,
-                key,
-                val,
-            } => {
-                mz_ore::soft_panic_or_log!(
-                    "schema expectation mismatch, expected {expected_schema:?} \
-                     but found {schema_id:?}, {key:?}, {val:?}"
-                );
-                return Err(StorageError::Generic(anyhow::anyhow!(
-                    "schema expected mismatch, {existing_collection:?}",
-                )));
-            }
-            CaESchema::Incompatible => {
-                mz_ore::soft_panic_or_log!(
-                    "incompatible schema! {existing_collection} {new_desc:?}"
-                );
-                return Err(StorageError::Generic(anyhow::anyhow!(
-                    "schema incompatible, {existing_collection:?}"
-                )));
-            }
-        };
+            match schema_result {
+                // id unused: the desc is re-derived below.
+                CaESchema::Ok(_id) => {}
+                // Not retried by design. compare_and_evolve_schema now absorbs a
+                // committed-but-lost CaS, so an ExpectedMismatch here is a genuine
+                // divergence (current matches neither the request nor `expected`)
+                // that must surface rather than retry.
+                CaESchema::ExpectedMismatch {
+                    schema_id,
+                    key,
+                    val,
+                } => {
+                    mz_ore::soft_panic_or_log!(
+                        "schema expectation mismatch, expected {expected_schema:?} \
+                         but found {schema_id:?}, {key:?}, {val:?}"
+                    );
+                    return Err(StorageError::Generic(anyhow::anyhow!(
+                        "schema expected mismatch, {existing_collection:?}",
+                    )));
+                }
+                CaESchema::Incompatible => {
+                    mz_ore::soft_panic_or_log!(
+                        "incompatible schema! {existing_collection} {new_desc:?}"
+                    );
+                    return Err(StorageError::Generic(anyhow::anyhow!(
+                        "schema incompatible, {existing_collection:?}"
+                    )));
+                }
+            };
+        }
 
-        // Once the new schema is registered we can open new data handles.
+        // Both modes use the same local handle and alias installation path.
         let (write_handle, since_handle) = self
             .open_data_handles(
                 &new_collection,
@@ -2183,8 +2588,7 @@ impl StorageCollections for StorageCollectionsImpl {
         // TODO(alter_table): Do we need to advance the since of the table to match the time this
         // new version was registered with txn-wal?
 
-        // Great! Our new schema is registered with Persist, now we need to update our internal
-        // data structures.
+        // Install the local alias and its dependency holds.
         {
             let mut self_collections = self.collections.lock().expect("lock poisoned");
 
@@ -2222,7 +2626,7 @@ impl StorageCollections for StorageCollectionsImpl {
                 data_shard,
                 txns_shard: Some(self.txns_read.txns_id().clone()),
             };
-            let collection_state = CollectionState::new(
+            let mut collection_state = CollectionState::new(
                 None,
                 existing.time_dependence.clone(),
                 existing.ingestion_remap_collection_id.clone(),
@@ -2231,6 +2635,23 @@ impl StorageCollections for StorageCollectionsImpl {
                 Vec::new(),
                 collection_meta,
             );
+            if let Some(bound) = new_bound {
+                if !self.read_only {
+                    let capability = since_handle.since().join(bound);
+                    collection_state
+                        .read_capabilities
+                        .update_iter(capability.iter().map(|t| (*t, 1)));
+                    collection_state.permission_capability = Some(capability);
+                }
+                collection_state.compaction_bound = Some(bound.clone());
+            }
+
+            if collection_state.compaction_bound.is_some() {
+                self.dirty_read_protection
+                    .lock()
+                    .expect("lock poisoned")
+                    .insert(new_collection);
+            }
 
             // Add a record of the new collection.
             self_collections.insert(new_collection, collection_state);
@@ -2238,6 +2659,7 @@ impl StorageCollections for StorageCollectionsImpl {
             let mut updates = BTreeMap::from([(new_collection, changes)]);
             StorageCollectionsImpl::update_read_capabilities_inner(
                 &self.cmd_tx,
+                &self.dirty_read_protection,
                 &mut *self_collections,
                 &mut updates,
             );
@@ -2259,21 +2681,6 @@ impl StorageCollections for StorageCollectionsImpl {
         debug!(?identifiers, "drop_collections_unvalidated");
 
         let mut self_collections = self.collections.lock().expect("lock poisoned");
-        // Durable metadata can outlive its collection. Reconcile it with live
-        // collection state so orphaned mappings do not block finalization.
-        let dropping: BTreeSet<_> = identifiers.iter().copied().collect();
-        let active_collection_ids: BTreeSet<_> = self_collections
-            .iter()
-            .filter_map(|(id, collection)| {
-                (!dropping.contains(id) && !collection.is_dropped()).then_some(*id)
-            })
-            .collect();
-        let shards_in_use: BTreeSet<_> = storage_metadata
-            .collection_metadata
-            .iter()
-            .filter_map(|(id, shard)| active_collection_ids.contains(id).then_some(*shard))
-            .collect();
-
         // Policies that advance the since to the empty antichain. We do still
         // honor outstanding read holds, and collections will only be dropped
         // once those are removed as well.
@@ -2282,41 +2689,66 @@ impl StorageCollections for StorageCollectionsImpl {
         // frontier of the source to `[]` (the empty Antichain), will propagate
         // to the storage dependencies.
         let mut finalized_policies = Vec::new();
+        let mut bound_releases = BTreeMap::new();
 
+        let changed_ids = identifiers.clone();
         for id in identifiers {
             // Make sure it's still there, might already have been deleted.
             let Some(collection) = self_collections.get(&id) else {
                 continue;
             };
 
+            if storage_metadata.retained_collections.contains(&id) {
+                assert_eq!(
+                    storage_metadata.collection_metadata.get(&id),
+                    Some(&collection.data_shard)
+                );
+                assert!(storage_metadata.compaction_bounds.contains_key(&id));
+                finalized_policies.push((id, ReadPolicy::ValidFrom(Antichain::new())));
+                continue;
+            }
+
             // Unless the collection has a primary, its shard must have been previously removed
-            // by `StorageCollections::prepare_state`.
+            // by `prepare_collection_state`.
             if collection.primary.is_none() {
                 let metadata = storage_metadata.get_collection_shard(id);
                 mz_ore::soft_assert_or_log!(
                     matches!(metadata, Err(StorageError::IdentifierMissing(_))),
                     "dropping {id}, but drop was not synchronized with storage \
-                     controller via `prepare_state`"
+                     metadata via `prepare_collection_state`"
                 );
-
-                // Releasing the owner's since can destroy a shared shard even if the
-                // finalization WAL is guarded. Prefer leaking this collection state over
-                // destroying data when durable metadata contradicts the primary links.
-                let data_shard = collection.collection_metadata.data_shard;
-                if shards_in_use.contains(&data_shard) {
-                    mz_ore::soft_panic_or_log!(
-                        "dropping {id} would release the since of shard {data_shard}, \
-                         which an active collection still uses"
-                    );
-                    continue;
-                }
             }
 
             finalized_policies.push((id, ReadPolicy::ValidFrom(Antichain::new())));
+            let collection = self_collections.get_mut(&id).expect("checked above");
+            self.dirty_read_protection
+                .lock()
+                .expect("lock poisoned")
+                .remove(&id);
+            collection.compaction_bound = None;
+            if let Some(bound) = collection.permission_capability.take() {
+                let mut changes = ChangeBatch::new();
+                changes.extend(bound.iter().map(|t| (*t, -1)));
+                bound_releases.insert(id, changes);
+            }
         }
 
         self.set_read_policies_inner(&mut self_collections, finalized_policies);
+        Self::update_read_capabilities_inner(
+            &self.cmd_tx,
+            &self.dirty_read_protection,
+            &mut self_collections,
+            &mut bound_releases,
+        );
 
+        if !self.read_only {
+            self.send(BackgroundCmd::DowngradeSince(
+                changed_ids
+                    .into_iter()
+                    .map(|id| (id, Antichain::new()))
+                    .collect(),
+            ));
+        }
         drop(self_collections);
 
         self.synchronize_finalized_shards(storage_metadata);
@@ -2352,6 +2784,67 @@ impl StorageCollections for StorageCollectionsImpl {
 
             trace!(?user_capabilities, "after! set_read_policies");
         }
+    }
+
+    fn apply_compaction_bounds(
+        &self,
+        bounds: BTreeMap<GlobalId, Antichain<Timestamp>>,
+    ) -> Result<(), StorageError> {
+        if self.read_only {
+            return Ok(());
+        }
+        let mut collections = self.collections.lock().expect("lock poisoned");
+        for id in bounds.keys() {
+            let collection = collections
+                .get(id)
+                .ok_or(StorageError::IdentifierMissing(*id))?;
+            collection.compaction_bound.as_ref().ok_or_else(|| {
+                StorageError::InvalidUsage(format!(
+                    "collection {id} has no committed compaction bound"
+                ))
+            })?;
+        }
+        let changed_ids: Vec<_> = bounds.keys().copied().collect();
+        let mut updates = BTreeMap::new();
+        for (id, bound) in bounds {
+            let collection = collections.get_mut(&id).expect("validated above");
+            collection
+                .compaction_bound
+                .as_mut()
+                .expect("validated above")
+                .join_assign(&bound);
+            let old = collection
+                .permission_capability
+                .take()
+                .expect("writable permission");
+            let capability = old.join(&bound);
+            collection.permission_capability = Some(capability.clone());
+            let mut changes = ChangeBatch::new();
+            changes.extend(old.iter().map(|t| (*t, -1)));
+            changes.extend(capability.iter().map(|t| (*t, 1)));
+            updates.insert(id, changes);
+        }
+        Self::update_read_capabilities_inner(
+            &self.cmd_tx,
+            &self.dirty_read_protection,
+            &mut collections,
+            &mut updates,
+        );
+        self.send(BackgroundCmd::DowngradeSince(
+            changed_ids
+                .into_iter()
+                .map(|id| (id, Antichain::new()))
+                .collect(),
+        ));
+        Ok(())
+    }
+
+    fn compaction_bound(&self, id: GlobalId) -> Result<Option<Antichain<Timestamp>>, StorageError> {
+        let collections = self.collections.lock().expect("lock poisoned");
+        let collection = collections
+            .get(&id)
+            .ok_or(StorageError::IdentifierMissing(id))?;
+        Ok(collection.compaction_bound.clone())
     }
 
     fn acquire_read_holds(
@@ -2392,6 +2885,7 @@ impl StorageCollections for StorageCollectionsImpl {
 
         StorageCollectionsImpl::update_read_capabilities_inner(
             &self.cmd_tx,
+            &self.dirty_read_protection,
             &mut collections,
             &mut updates,
         );
@@ -2420,11 +2914,12 @@ impl StorageCollections for StorageCollectionsImpl {
     fn dump(&self) -> Result<serde_json::Value, anyhow::Error> {
         // Destructure `self` here so we don't forget to consider dumping newly added fields.
         let Self {
-            envd_epoch,
             read_only,
             finalizable_shards,
             finalized_shards,
             collections,
+            dirty_read_protection: _,
+            shard_finalization: _,
             txns_read: _,
             config,
             initial_txn_upper,
@@ -2455,7 +2950,6 @@ impl StorageCollections for StorageCollectionsImpl {
         let config = format!("{:?}", config.lock().expect("poisoned"));
 
         Ok(serde_json::json!({
-            "envd_epoch": envd_epoch,
             "read_only": read_only,
             "finalizable_shards": finalizable_shards,
             "finalized_shards": finalized_shards,
@@ -2480,6 +2974,13 @@ enum SinceHandleWrapper {
 }
 
 impl SinceHandleWrapper {
+    fn shard_id(&self) -> ShardId {
+        match self {
+            Self::Critical(handle) => handle.shard_id(),
+            Self::Leased(handle) => handle.shard_id(),
+        }
+    }
+
     pub fn since(&self) -> &Antichain<Timestamp> {
         match self {
             Self::Critical(handle) => handle.since(),
@@ -2605,9 +3106,8 @@ struct CollectionState {
 
     /// Accumulation of read capabilities for the collection.
     ///
-    /// This accumulation will always contain `self.implied_capability`, but may
-    /// also contain capabilities held by others who have read dependencies on
-    /// this collection.
+    /// This accumulation contains `self.implied_capability`, capabilities held by
+    /// local readers, and, in writable mode, the permission accounting cap.
     pub read_capabilities: MutableAntichain<Timestamp>,
 
     /// The implicit capability associated with collection creation.  This
@@ -2618,13 +3118,23 @@ struct CollectionState {
     /// The policy to use to downgrade `self.implied_capability`.
     pub read_policy: ReadPolicy,
 
-    /// Storage identifiers on which this collection depends.
+    /// Saved permission, retained for metadata consistency checks in both modes.
+    /// In writable mode it also holds a capability until an authorized drop.
+    pub compaction_bound: Option<Antichain<Timestamp>>,
+    /// Local accounting cap, never before the actual since observed at installation.
+    /// This is not authority to advance the critical handle.
+    permission_capability: Option<Antichain<Timestamp>>,
+
+    /// Dependencies whose local read capabilities follow this collection.
+    /// Only same-shard primary alias edges are retained.
     pub storage_dependencies: Vec<GlobalId>,
 
     /// Reported write frontier.
     pub write_frontier: Antichain<Timestamp>,
 
-    pub collection_metadata: CollectionMetadata,
+    pub data_shard: ShardId,
+    /// Absent for metadata-only recovery, which needs no SQL schema.
+    pub collection_metadata: Option<CollectionMetadata>,
 }
 
 impl CollectionState {
@@ -2647,12 +3157,15 @@ impl CollectionState {
             ingestion_remap_collection_id,
             read_capabilities,
             implied_capability: since.clone(),
+            compaction_bound: None,
+            permission_capability: None,
             read_policy: ReadPolicy::NoPolicy {
                 initial_since: since,
             },
             storage_dependencies,
             write_frontier,
-            collection_metadata: metadata,
+            data_shard: metadata.data_shard,
+            collection_metadata: Some(metadata),
         }
     }
 
@@ -2669,16 +3182,17 @@ impl CollectionState {
 /// This shares state with [StorageCollectionsImpl] via `Arcs` and channels.
 #[derive(Debug)]
 struct BackgroundTask {
-    config: Arc<Mutex<StorageConfiguration>>,
     cmds_tx: mpsc::UnboundedSender<BackgroundCmd>,
     cmds_rx: mpsc::UnboundedReceiver<BackgroundCmd>,
     holds_rx: mpsc::UnboundedReceiver<(GlobalId, ChangeBatch<Timestamp>)>,
-    finalizable_shards: Arc<ShardIdSet>,
     collections: Arc<std::sync::Mutex<BTreeMap<GlobalId, CollectionState>>>,
+    dirty_read_protection: Arc<Mutex<BTreeSet<GlobalId>>>,
     // So we know what shard ID corresponds to what global ID, which we need
     // when re-enqueing futures for determining the next upper update.
     shard_by_id: BTreeMap<GlobalId, ShardId>,
     since_handles: BTreeMap<GlobalId, SinceHandleWrapper>,
+    /// Finite targets refused by persist's rate limiter, retained until delivered or superseded.
+    pending_since_downgrades: BTreeMap<GlobalId, Antichain<Timestamp>>,
     txns_handle: Option<WriteHandle<SourceData, (), Timestamp, StorageDiff>>,
     txns_shards: BTreeSet<GlobalId>,
 }
@@ -2688,7 +3202,7 @@ enum BackgroundCmd {
     Register {
         id: GlobalId,
         is_in_txns: bool,
-        write_handle: WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+        write_handle: Option<WriteHandle<SourceData, (), Timestamp, StorageDiff>>,
         since_handle: SinceHandleWrapper,
     },
     DowngradeSince(Vec<(GlobalId, Antichain<Timestamp>)>),
@@ -2750,8 +3264,17 @@ impl BackgroundTask {
             None => async { std::future::pending().await }.boxed(),
         };
 
+        // Persist owns the write rate limit. This timer bounds the delay before
+        // retrying an eligible target when no new frontier changes arrive.
+        let mut since_retry_interval = tokio::time::interval(Duration::from_secs(1));
+        since_retry_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         loop {
             tokio::select! {
+                _ = since_retry_interval.tick(), if !self.pending_since_downgrades.is_empty() => {
+                    let downgrades = std::mem::take(&mut self.pending_since_downgrades);
+                    self.downgrade_sinces(downgrades).await;
+                }
                 (id, handle, upper) = &mut txns_upper_future => {
                     trace!("new upper from txns shard: {:?}", upper);
                     let mut uppers = Vec::new();
@@ -2808,9 +3331,34 @@ impl BackgroundTask {
                                 since_handle
                             } => {
                                 debug!("registering handles for {}", id);
-                                let previous = self.shard_by_id.insert(id, write_handle.shard_id());
+                                let previous = self.shard_by_id.insert(id, since_handle.shard_id());
                                 if previous.is_some() {
                                     panic!("already registered a WriteHandle for collection {id}");
+                                }
+
+                                {
+                                    let collections = self.collections.lock().expect("lock poisoned");
+                                    if let Some(collection) = collections.get(&id)
+                                    {
+                                        // Registration must deliver permission even without a
+                                        // local capability change, including primary handoff.
+                                        let frontier = match &since_handle {
+                                            SinceHandleWrapper::Critical(_) => {
+                                                collection.compaction_bound.clone()
+                                                    .unwrap_or_default()
+                                            }
+                                            SinceHandleWrapper::Leased(_) => {
+                                                collection.read_capabilities.frontier()
+                                                    .to_owned()
+                                            }
+                                        };
+                                        let since = since_handle.since();
+                                        if PartialOrder::less_than(since, &frontier) {
+                                            downgrades.entry(id)
+                                                .and_modify(|since| since.join_assign(&frontier))
+                                                .or_insert(frontier);
+                                        }
+                                    }
                                 }
 
                                 let previous = self.since_handles.insert(id, since_handle);
@@ -2820,7 +3368,7 @@ impl BackgroundTask {
 
                                 if is_in_txns {
                                     self.txns_shards.insert(id);
-                                } else {
+                                } else if let Some(write_handle) = write_handle {
                                     let upper = write_handle.upper().clone();
                                     if !upper.is_empty() {
                                         let fut = gen_upper_future(id, write_handle, upper);
@@ -2897,6 +3445,7 @@ impl BackgroundTask {
 
                     StorageCollectionsImpl::update_read_capabilities_inner(
                         &self.cmds_tx,
+                        &self.dirty_read_protection,
                         &mut collections,
                         &mut batched_changes,
                     );
@@ -2925,6 +3474,12 @@ impl BackgroundTask {
 
             if PartialOrder::less_than(&collection.write_frontier, *new_upper) {
                 collection.write_frontier.clone_from(new_upper);
+                if collection.compaction_bound.is_some() {
+                    self.dirty_read_protection
+                        .lock()
+                        .expect("lock poisoned")
+                        .insert(*id);
+                }
             }
 
             let mut new_read_capability = collection
@@ -2956,6 +3511,7 @@ impl BackgroundTask {
         if !read_capability_changes.is_empty() {
             StorageCollectionsImpl::update_read_capabilities_inner(
                 &self.cmds_tx,
+                &self.dirty_read_protection,
                 &mut self_collections,
                 &mut read_capability_changes,
             );
@@ -2965,48 +3521,78 @@ impl BackgroundTask {
     async fn downgrade_sinces(&mut self, cmds: BTreeMap<GlobalId, Antichain<Timestamp>>) {
         // Process all persist calls concurrently.
         let mut futures = Vec::with_capacity(cmds.len());
-        for (id, new_since) in cmds {
-            // We need to take the since handles here, to satisfy the borrow checker.
-            // We make sure to always put them back below.
-            let Some(mut since_handle) = self.since_handles.remove(&id) else {
-                // This can happen when someone concurrently drops a collection.
-                trace!("downgrade_sinces: reference to absent collection {id}");
-                continue;
-            };
-
-            let fut = async move {
-                if id.is_user() {
-                    trace!("downgrading since of {} to {:?}", id, new_since);
+        {
+            let collections = self.collections.lock().expect("lock poisoned");
+            let mut shard_bounds: BTreeMap<ShardId, Antichain<Timestamp>> = BTreeMap::new();
+            for collection in collections.values() {
+                if let Some(bound) = &collection.compaction_bound {
+                    shard_bounds
+                        .entry(collection.data_shard)
+                        .or_default()
+                        .extend(bound.iter().copied());
+                }
+            }
+            for (id, mut new_since) in cmds {
+                if let Some(pending) = self.pending_since_downgrades.remove(&id) {
+                    new_since.join_assign(&pending);
+                }
+                let Some(mut since_handle) = self.since_handles.remove(&id) else {
+                    continue;
+                };
+                if matches!(since_handle, SinceHandleWrapper::Critical(_)) {
+                    // All aliases participate by shard identity, irrespective of primary
+                    // links and local dependency or execution accounting. Only committed
+                    // permission authorizes physical compaction.
+                    new_since = shard_bounds
+                        .get(&since_handle.shard_id())
+                        .cloned()
+                        .unwrap_or_default();
                 }
 
-                let epoch = since_handle.opaque().clone();
-                let result = if new_since.is_empty() {
-                    // A shard's since reaching the empty frontier is a prereq for
-                    // being able to finalize a shard, so the final downgrade should
-                    // never be rate-limited.
-                    Some(
+                let fut = async move {
+                    if id.is_user() {
+                        trace!("downgrading since of {} to {:?}", id, new_since);
+                    }
+
+                    if let SinceHandleWrapper::Critical(handle) = &mut since_handle {
+                        let result = crate::read_protection::downgrade_since(handle, &new_since)
+                            .await
+                            .map(|result| result.map_err(|opaque| opaque.decode::<PersistEpoch>()));
+                        return (id, since_handle, new_since, result);
+                    }
+
+                    let epoch = since_handle.opaque().clone();
+                    let result = if new_since.is_empty() {
+                        // A shard's since reaching the empty frontier is a prereq for
+                        // being able to finalize a shard, so the final downgrade should
+                        // never be rate-limited.
+                        Some(
+                            since_handle
+                                .compare_and_downgrade_since(&epoch, (&epoch, &new_since))
+                                .await,
+                        )
+                    } else {
                         since_handle
-                            .compare_and_downgrade_since(&epoch, (&epoch, &new_since))
-                            .await,
-                    )
-                } else {
-                    since_handle
-                        .maybe_compare_and_downgrade_since(&epoch, (&epoch, &new_since))
-                        .await
+                            .maybe_compare_and_downgrade_since(&epoch, (&epoch, &new_since))
+                            .await
+                    };
+                    (id, since_handle, new_since, result)
                 };
-                (id, since_handle, result)
-            };
-            futures.push(fut);
+                futures.push(fut);
+            }
         }
 
-        for (id, since_handle, result) in futures::future::join_all(futures).await {
+        for (id, since_handle, target, result) in futures::future::join_all(futures).await {
             let new_since = match result {
                 Some(Ok(since)) => Some(since),
-                Some(Err(other_epoch)) => mz_ore::halt!(
-                    "fenced by envd @ {other_epoch:?}. ours = {:?}",
-                    since_handle.opaque(),
-                ),
-                None => None,
+                Some(Err(_)) => {
+                    self.pending_since_downgrades.insert(id, target);
+                    None
+                }
+                None => {
+                    self.pending_since_downgrades.insert(id, target);
+                    None
+                }
             };
 
             self.since_handles.insert(id, since_handle);
@@ -3015,7 +3601,7 @@ impl BackgroundTask {
                 info!(%id, "removing persist handles because the since advanced to []!");
 
                 let _since_handle = self.since_handles.remove(&id).expect("known to exist");
-                let Some(dropped_shard_id) = self.shard_by_id.remove(&id) else {
+                let Some(_) = self.shard_by_id.remove(&id) else {
                     panic!("missing GlobalId -> ShardId mapping for id {id}");
                 };
 
@@ -3025,35 +3611,18 @@ impl BackgroundTask {
                 // our tracking.
                 self.txns_shards.remove(&id);
 
-                if self
-                    .config
-                    .lock()
-                    .expect("lock poisoned")
-                    .parameters
-                    .finalize_shards
-                {
-                    info!(
-                        %id, %dropped_shard_id,
-                        "enqueuing shard finalization due to dropped collection and dropped \
-                         persist handle",
-                    );
-                    self.finalizable_shards.lock().insert(dropped_shard_id);
-                } else {
-                    info!(
-                        "not triggering shard finalization due to dropped storage object \
-                         because enable_storage_shard_finalization parameter is false"
-                    );
-                }
+                // Physical retirement requires the committed finalization WAL,
+                // not an empty critical since.
             }
         }
     }
 }
 
 struct FinalizeShardsTaskConfig {
-    envd_epoch: NonZeroI64,
     config: Arc<Mutex<StorageConfiguration>>,
     metrics: StorageCollectionsMetrics,
     finalizable_shards: Arc<ShardIdSet>,
+    shard_finalization: crate::shard_finalization::ShardFinalization,
     finalized_shards: Arc<ShardIdSet>,
     persist_location: PersistLocation,
     persist: Arc<PersistClientCache>,
@@ -3062,10 +3631,10 @@ struct FinalizeShardsTaskConfig {
 
 async fn finalize_shards_task(
     FinalizeShardsTaskConfig {
-        envd_epoch,
         config,
         metrics,
         finalizable_shards,
+        shard_finalization,
         finalized_shards,
         persist_location,
         persist,
@@ -3077,10 +3646,49 @@ async fn finalize_shards_task(
         return;
     }
 
+    let mut forgotten = BTreeSet::new();
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
+
+        let current_finalizable_shards = {
+            // We hold the lock for as short as possible and pull our cloned set
+            // of shards.
+            finalizable_shards
+                .lock()
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        };
+
+        forgotten.retain(|shard| current_finalizable_shards.contains(shard));
+        if current_finalizable_shards.is_empty() {
+            debug!("no shards to finalize");
+            continue;
+        }
+
+        debug!(?current_finalizable_shards, "attempting to finalize shards");
+
+        // Catalog eligibility does not establish txn-WAL retirement. Obtain its
+        // definitive completion even for work selected by independent scans or
+        // recovered from the finalization WAL. Unknown WAL shards are harmless:
+        // Forget is idempotent and filters out shards that are not registered.
+        let pending = current_finalizable_shards
+            .iter()
+            .filter(|shard| !forgotten.contains(shard))
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if !pending.is_empty() {
+            let Some(retirement) = shard_finalization.retirement() else {
+                continue;
+            };
+            if let Err(error) = retirement.forget(pending.clone()).await {
+                warn!(%error, "shard retirement did not complete; retaining finalization restriction");
+                continue;
+            }
+            forgotten.extend(pending);
+        }
 
         if !config
             .lock()
@@ -3094,19 +3702,6 @@ async fn finalize_shards_task(
             continue;
         }
 
-        let current_finalizable_shards = {
-            // We hold the lock for as short as possible and pull our cloned set
-            // of shards.
-            finalizable_shards.lock().iter().cloned().collect_vec()
-        };
-
-        if current_finalizable_shards.is_empty() {
-            debug!("no shards to finalize");
-            continue;
-        }
-
-        debug!(?current_finalizable_shards, "attempting to finalize shards");
-
         // Open a persist client to delete unused shards.
         let persist_client = persist.open(persist_location.clone()).await.unwrap();
 
@@ -3119,13 +3714,10 @@ async fn finalize_shards_task(
         let force_downgrade_since = STORAGE_DOWNGRADE_SINCE_DURING_FINALIZATION
             .get(config.lock().expect("lock poisoned").config_set());
 
-        let epoch = &PersistEpoch::from(envd_epoch);
-
         futures::stream::iter(current_finalizable_shards.clone())
             .map(|shard_id| async move {
                 let persist_client = persist_client.clone();
                 let diagnostics = diagnostics.clone();
-                let epoch = epoch.clone();
 
                 metrics.finalization_started.inc();
 
@@ -3159,6 +3751,7 @@ async fn finalize_shards_task(
                         write_handle.expire().await;
 
                         if force_downgrade_since {
+                            let epoch = PersistEpoch::default();
                             let our_opaque = Opaque::encode(&epoch);
                             let mut since_handle: SinceHandle<
                                 SourceData,
@@ -3174,27 +3767,13 @@ async fn finalize_shards_task(
                                 )
                                 .await
                                 .expect("invalid persist usage");
-                            let handle_opaque = since_handle.opaque().clone();
-                            let opaque = if our_opaque.codec_name() == handle_opaque.codec_name()
-                                && epoch.0 > handle_opaque.decode::<PersistEpoch>().0
-                            {
-                                // We're newer, but it's fine to use the
-                                // handle's old epoch to try and downgrade.
-                                handle_opaque
-                            } else {
-                                // Good luck, buddy! The downgrade below will
-                                // not succeed. There's a process with a newer
-                                // epoch out there and someone at some juncture
-                                // will fence out this process.
-                                // TODO: consider applying the downgrade no matter what!
-                                our_opaque
-                            };
+                            let opaque = since_handle.opaque().clone();
                             let new_since = Antichain::new();
                             let downgrade = since_handle
                                 .compare_and_downgrade_since(&opaque, (&opaque, &new_since))
                                 .await;
                             if let Err(e) = downgrade {
-                                warn!("tried to finalize a shard with an advancing epoch: {e:?}");
+                                warn!("critical token changed during finalization: {e:?}");
                                 return Ok(());
                             }
                             // Not available now, so finalization is broken.
@@ -3274,9 +3853,8 @@ mod tests {
     use std::sync::Arc;
 
     use mz_build_info::DUMMY_BUILD_INFO;
-    use mz_dyncfg::ConfigSet;
     use mz_ore::assert_err;
-    use mz_ore::metrics::{MetricsRegistry, UIntGauge};
+    use mz_ore::metrics::MetricsRegistry;
     use mz_ore::now::SYSTEM_TIME;
     use mz_ore::url::SensitiveUrl;
     use mz_persist_client::cache::PersistClientCache;
@@ -3289,26 +3867,2547 @@ mod tests {
 
     use super::*;
 
-    #[mz_ore::test]
-    fn test_partition_finalizable_shards() {
-        let active_shard = ShardId::new();
-        let dropped_shard = ShardId::new();
-        let collection_metadata = BTreeMap::from([
-            (GlobalId::User(1), active_shard),
-            (GlobalId::User(2), active_shard),
-            (GlobalId::User(3), dropped_shard),
-        ]);
-        let active_collection_ids = BTreeSet::from([GlobalId::User(1), GlobalId::User(2)]);
-        let unfinalized_shards = BTreeSet::from([active_shard, dropped_shard]);
+    #[derive(Default)]
+    struct TestTxn {
+        txns_shard: Option<ShardId>,
+        metadata: BTreeMap<GlobalId, ShardId>,
+        unfinalized: BTreeSet<ShardId>,
+    }
 
-        let (referenced_shards, finalizable_shards) = partition_finalizable_shards(
-            collection_metadata,
-            &active_collection_ids,
-            unfinalized_shards,
+    #[async_trait]
+    impl StorageTxn for TestTxn {
+        fn get_collection_metadata(&self) -> BTreeMap<GlobalId, ShardId> {
+            self.metadata.clone()
+        }
+        fn insert_collection_metadata(
+            &mut self,
+            metadata: BTreeMap<GlobalId, ShardId>,
+        ) -> Result<(), StorageError> {
+            for (id, shard) in metadata {
+                match self.metadata.entry(id) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(shard);
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {
+                        return Err(StorageError::CollectionMetadataAlreadyExists(id));
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn delete_collection_metadata(
+            &mut self,
+            ids: BTreeSet<GlobalId>,
+        ) -> Vec<(GlobalId, ShardId)> {
+            ids.into_iter()
+                .filter_map(|id| self.metadata.remove(&id).map(|shard| (id, shard)))
+                .collect()
+        }
+        fn get_unfinalized_shards(&self) -> BTreeSet<ShardId> {
+            self.unfinalized.clone()
+        }
+        fn insert_unfinalized_shards(
+            &mut self,
+            shards: BTreeSet<ShardId>,
+        ) -> Result<(), StorageError> {
+            self.unfinalized.extend(shards);
+            Ok(())
+        }
+        fn remove_unfinalized_shards(&mut self, shards: BTreeSet<ShardId>) {
+            self.unfinalized.retain(|shard| !shards.contains(shard));
+        }
+        fn get_txn_wal_shard(&self) -> Option<ShardId> {
+            self.txns_shard
+        }
+        fn write_txn_wal_shard(&mut self, _: ShardId) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+    }
+
+    async fn bound_test_controller() -> (StorageCollectionsImpl, PersistClient) {
+        bound_test_controller_with_clock(Duration::ZERO, SYSTEM_TIME.clone()).await
+    }
+
+    async fn bound_test_controller_with_clock(
+        critical_downgrade_interval: Duration,
+        now: NowFn,
+    ) -> (StorageCollectionsImpl, PersistClient) {
+        test_controller_with_interval(critical_downgrade_interval, now).await
+    }
+
+    async fn test_controller_with_interval(
+        critical_downgrade_interval: Duration,
+        now: NowFn,
+    ) -> (StorageCollectionsImpl, PersistClient) {
+        let location = PersistLocation {
+            blob_uri: SensitiveUrl::from_str("mem://").unwrap(),
+            consensus_uri: SensitiveUrl::from_str("mem://").unwrap(),
+        };
+        let registry = MetricsRegistry::new();
+        let mut config = PersistConfig::new_default_configs(&DUMMY_BUILD_INFO, now.clone());
+        config.critical_downgrade_interval = critical_downgrade_interval;
+        let cache = Arc::new(PersistClientCache::new(config, &registry, |_, _| {
+            PubSubClientConnection::noop()
+        }));
+        let persist = cache.open(location.clone()).await.unwrap();
+        let controller = StorageCollectionsImpl::new(
+            location,
+            cache,
+            &registry,
+            now,
+            Arc::new(TxnMetrics::new(&registry)),
+            false,
+            ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new())),
+            &TestTxn {
+                txns_shard: Some(ShardId::new()),
+                ..Default::default()
+            },
+        )
+        .await;
+        (controller, persist)
+    }
+
+    async fn bound_test_read_only_controller(
+        leader: &StorageCollectionsImpl,
+    ) -> StorageCollectionsImpl {
+        peer_test_controller(leader, true).await
+    }
+
+    async fn peer_test_controller(
+        leader: &StorageCollectionsImpl,
+
+        read_only: bool,
+    ) -> StorageCollectionsImpl {
+        let registry = MetricsRegistry::new();
+        StorageCollectionsImpl::new(
+            leader.persist_location.clone(),
+            Arc::clone(&leader.persist),
+            &registry,
+            SYSTEM_TIME.clone(),
+            Arc::new(TxnMetrics::new(&registry)),
+            read_only,
+            ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new())),
+            &TestTxn {
+                txns_shard: Some(*leader.txns_read.txns_id()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    fn frontier(ts: u64) -> Antichain<Timestamp> {
+        Antichain::from_elem(ts.into())
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_cached_write_frontier() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        assert_eq!(controller.collection_write_frontier(id, shard), None);
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(0))].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                vec![(
+                    id,
+                    CollectionDescription::for_other(RelationDesc::empty(), None),
+                )],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            controller.collection_write_frontier(id, shard),
+            Some(frontier(0))
+        );
+        assert_eq!(
+            controller.collection_write_frontier(id, ShardId::new()),
+            None
+        );
+        controller.set_read_policies(vec![(id, ReadPolicy::step_back())]);
+        let mut writer = persist
+            .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                Arc::new(RelationDesc::empty()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        let updates: Vec<((SourceData, ()), Timestamp, StorageDiff)> = Vec::new();
+        for upper in [frontier(10), Antichain::new()] {
+            writer
+                .compare_and_append(&updates, writer.upper().clone(), upper.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while controller.collection_write_frontier(id, shard) != Some(upper.clone()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        // Completion retains a finite implied read capability. The terminal
+        // write observation must remain available until catalog retirement.
+        assert_eq!(
+            controller
+                .collection_frontiers(id)
+                .unwrap()
+                .implied_capability,
+            frontier(9)
+        );
+        controller.drop_collections_unvalidated(&StorageMetadata::default(), vec![id]);
+        assert_eq!(controller.collection_write_frontier(id, shard), None);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_missing_permission_has_no_physical_effects() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(
+                        id,
+                        CollectionDescription::for_other(RelationDesc::empty(), None)
+                    )],
+                    &BTreeSet::new(),
+                )
+                .await,
+            Err(StorageError::InvalidUsage(_))
+        ));
+        assert!(persist.inspect_shard::<Timestamp>(&shard).await.is_err());
+        assert!(controller.collection_frontiers(id).is_err());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_missing_alias_permission_has_no_physical_effects() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let alias = GlobalId::User(2);
+        let shard = ShardId::new();
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard), (alias, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(10))].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(
+                        id,
+                        CollectionDescription::for_other(RelationDesc::empty(), None)
+                    )],
+                    &BTreeSet::new(),
+                )
+                .await,
+            Err(StorageError::InvalidUsage(_))
+        ));
+        assert!(persist.inspect_shard::<Timestamp>(&shard).await.is_err());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_two_writers_apply_permission_without_epoch_fencing() {
+        let (first, persist) = bound_test_controller().await;
+        let registry = MetricsRegistry::new();
+        let second = StorageCollectionsImpl::new(
+            first.persist_location.clone(),
+            Arc::clone(&first.persist),
+            &registry,
+            SYSTEM_TIME.clone(),
+            Arc::new(TxnMetrics::new(&registry)),
+            false,
+            ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new())),
+            &TestTxn {
+                txns_shard: Some(*first.txns_read.txns_id()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        write_retained_history(&persist, shard).await;
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(5))].into_iter().collect(),
+            ..Default::default()
+        };
+        for controller in [&first, &second] {
+            controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(
+                        id,
+                        CollectionDescription::for_other(RelationDesc::empty(), None),
+                    )],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+        }
+        let local_holds = first.acquire_read_holds(vec![id]).unwrap();
+        first
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(10))]))
+            .unwrap();
+        second
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(20))]))
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(20)).await;
+        first
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(10))]))
+            .unwrap();
+        first.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(30)))]);
+        assert_eq!(local_holds[0].since(), &frontier(5));
+        assert!(matches!(
+            StorageCollections::snapshot(&first, id, Timestamp::new(10)).await,
+            Err(StorageError::ReadBeforeSince(_))
+        ));
+        first
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(25))]))
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(25)).await;
+        second
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(15))]))
+            .unwrap();
+        assert_eq!(second.compaction_bound(id).unwrap(), Some(frontier(20)));
+        await_persist_since(&persist, shard, frontier(25)).await;
+        let critical = persist
+            .open_critical_since::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                PersistClient::CONTROLLER_CRITICAL_SINCE,
+                Opaque::encode(&PersistEpoch::default()),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            critical.opaque().decode::<PersistEpoch>(),
+            PersistEpoch::default()
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_snapshot_cut_protected_after_peer_compaction() {
+        use futures::StreamExt;
+
+        async fn wait_for_physical_since(persist: &PersistClient, shard: ShardId, ts: u64) {
+            let mut critical = persist
+                .open_critical_since::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    PersistClient::CONTROLLER_CRITICAL_SINCE,
+                    Opaque::encode(&PersistEpoch::default()),
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .unwrap();
+            let opaque = critical.opaque().clone();
+            loop {
+                // Expiring a reader does not itself recompute the physical
+                // since. Reapply the already-committed permission to do so.
+                critical
+                    .compare_and_downgrade_since(&opaque, (&opaque, &frontier(ts)))
+                    .await
+                    .unwrap();
+                let state = persist.inspect_shard::<Timestamp>(&shard).await.unwrap();
+                let state = serde_json::to_value(state).unwrap();
+                if state["since"] == serde_json::to_value(vec![Timestamp::new(ts)]).unwrap() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let (first, persist) = bound_test_controller().await;
+        let second = peer_test_controller(&first, false).await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        write_retained_history(&persist, shard).await;
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(5))].into_iter().collect(),
+            ..Default::default()
+        };
+        for controller in [&first, &second] {
+            controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(
+                        id,
+                        CollectionDescription::for_other(RelationDesc::empty(), None),
+                    )],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+        }
+        let local_holds = first.acquire_read_holds(vec![id]).unwrap();
+        second
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(10))]))
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(10)).await;
+        assert_eq!(local_holds[0].since(), &frontier(5));
+        assert!(matches!(
+            StorageCollections::snapshot_and_stream(&first, id, Timestamp::new(5)).await,
+            Err(StorageError::ReadBeforeSince(_))
+        ));
+
+        let stream = first
+            .snapshot_and_stream_at_since(id, Timestamp::new(5))
+            .await
+            .unwrap();
+        second
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(20))]))
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(20)).await;
+        // The peer has durably advanced permission. A delayed consumer must
+        // still hold back physical compaction, not merely retain local part tokens.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                wait_for_physical_since(&persist, shard, 20),
+            )
+            .await
+            .is_err(),
+            "unconsumed snapshot stream lost its read lease"
+        );
+        let rows: Vec<_> = stream.collect().await;
+        // The selected cut includes the event at 5, not the later event at 15,
+        // even though permission advances while the snapshot is being consumed.
+        assert_eq!(rows.iter().map(|(_, _, diff)| diff).sum::<i64>(), 1);
+        assert!(rows.iter().all(|(row, _, _)| row.0 == Ok(Row::default())));
+        await_persist_since(&persist, shard, frontier(20)).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_physical_since(&persist, shard, 20),
+        )
+        .await
+        .expect("consumed snapshot did not release its lease");
+
+        let rows: Vec<_> = first
+            .snapshot_and_stream_at_since(id, Timestamp::new(25))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(rows.iter().map(|(_, _, diff)| diff).sum::<i64>(), 2);
+        assert!(rows.iter().all(|(_, ts, _)| *ts == Timestamp::new(25)));
+        let abandoned = first
+            .snapshot_and_stream_at_since(id, Timestamp::new(25))
+            .await
+            .unwrap();
+        second
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(25))]))
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(25)).await;
+        drop(abandoned);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_physical_since(&persist, shard, 25),
+        )
+        .await
+        .expect("canceled snapshot did not release its lease");
+        assert!(
+            first
+                .snapshot_and_stream_at_since(GlobalId::User(999), Timestamp::MIN)
+                .await
+                .is_err()
         );
 
-        assert_eq!(referenced_shards, BTreeSet::from([active_shard]));
-        assert_eq!(finalizable_shards, BTreeSet::from([dropped_shard]));
+        drop(local_holds);
+        second
+            .apply_compaction_bounds(BTreeMap::from([(id, Antichain::new())]))
+            .unwrap();
+        await_persist_since(&persist, shard, Antichain::new()).await;
+        assert!(matches!(
+            first.snapshot_and_stream_at_since(id, Timestamp::MIN).await,
+            Err(StorageError::ReadBeforeSince(_))
+        ));
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_alias_permission_does_not_require_dependency_links() {
+        let (controller, persist) = bound_test_controller().await;
+        let a = GlobalId::User(1);
+        let b = GlobalId::User(2);
+        let shard = ShardId::new();
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(a, shard), (b, shard)].into_iter().collect(),
+            compaction_bounds: [(a, frontier(5)), (b, frontier(10))].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                [a, b]
+                    .into_iter()
+                    .map(|id| {
+                        (
+                            id,
+                            CollectionDescription::for_other(RelationDesc::empty(), None),
+                        )
+                    })
+                    .collect(),
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(a, frontier(20))]))
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(10)).await;
+        metadata.collection_metadata.remove(&a);
+        metadata.compaction_bounds.remove(&a);
+        metadata.retained_collections.insert(b);
+        controller.drop_collections_unvalidated(&metadata, vec![a, b]);
+        await_persist_since(&persist, shard, frontier(10)).await;
+        assert!(!controller.finalizable_shards.lock().contains(&shard));
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(b, frontier(15))]))
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(15)).await;
+    }
+
+    async fn await_frontier(
+        controller: &StorageCollectionsImpl,
+        id: GlobalId,
+        expected: Antichain<Timestamp>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if controller
+                    .collection_frontiers(id)
+                    .unwrap()
+                    .read_capabilities
+                    == expected
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read frontier did not converge");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_dependency_creation_uses_held_readability() {
+        let (controller, _persist) = bound_test_controller().await;
+        let input = GlobalId::User(1);
+        let dependent = GlobalId::User(2);
+        let shard = ShardId::new();
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(input, shard)].into_iter().collect(),
+            compaction_bounds: [(input, frontier(5))].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                vec![(
+                    input,
+                    CollectionDescription::for_other(RelationDesc::empty(), Some(frontier(5))),
+                )],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        let holds = controller.acquire_read_holds(vec![input]).unwrap();
+        controller.set_read_policies(vec![(input, ReadPolicy::ValidFrom(frontier(20)))]);
+        let frontiers = controller.collection_frontiers(input).unwrap();
+        assert_eq!(frontiers.implied_capability, frontier(20));
+        assert_eq!(frontiers.read_capabilities, frontier(5));
+        assert_eq!(
+            controller.compaction_bound(input).unwrap(),
+            Some(frontier(5))
+        );
+
+        metadata.collection_metadata.insert(dependent, shard);
+        metadata.compaction_bounds.insert(dependent, frontier(5));
+        let mut description = CollectionDescription::for_other(RelationDesc::empty(), None);
+        description.primary = Some(input);
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                vec![(dependent, description)],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            controller
+                .collection_frontiers(dependent)
+                .unwrap()
+                .read_capabilities,
+            frontier(5),
+            "alias creation must use held readability"
+        );
+        drop(holds);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_protected_recovery_preserves_export_history_for_lagging_sink() {
+        use mz_storage_types::sources::envelope::{KeyEnvelope, NoneEnvelope};
+        use mz_storage_types::sources::load_generator::{
+            LoadGenerator, LoadGeneratorOutput, LoadGeneratorSourceExportDetails,
+        };
+        use mz_storage_types::sources::{
+            IngestionDescription, LoadGeneratorSourceConnection, SourceDesc,
+            SourceExportDataConfig, SourceExportDetails,
+        };
+
+        let (controller, persist) = bound_test_controller().await;
+        let source = GlobalId::User(1);
+        let export = GlobalId::User(2);
+        let sink = GlobalId::User(3);
+        let remap_shard = ShardId::new();
+        let export_shard = ShardId::new();
+        let sink_shard = ShardId::new();
+        let metadata = StorageMetadata {
+            collection_metadata: [
+                (source, remap_shard),
+                (export, export_shard),
+                (sink, sink_shard),
+            ]
+            .into_iter()
+            .collect(),
+            compaction_bounds: [
+                (source, frontier(20)),
+                (export, frontier(5)),
+                (sink, frontier(5)),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        // The export has advanced beyond the remap's recovery requirement, but
+        // the sink still needs persisted export history before that frontier.
+        write_retained_history(&persist, export_shard).await;
+        let mut sink_writer = persist
+            .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                sink_shard,
+                Arc::new(RelationDesc::empty()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .expect("open sink progress");
+        let updates: Vec<((SourceData, ()), Timestamp, StorageDiff)> = Vec::new();
+        sink_writer
+            .compare_and_append(&updates, frontier(0), frontier(10))
+            .await
+            .expect("sink progress write")
+            .expect("uncontended sink progress");
+        sink_writer.expire().await;
+
+        let mut source_desc = CollectionDescription::for_other(RelationDesc::empty(), None);
+        source_desc.data_source = DataSource::Ingestion(IngestionDescription {
+            desc: SourceDesc {
+                connection: GenericSourceConnection::LoadGenerator(LoadGeneratorSourceConnection {
+                    load_generator: LoadGenerator::Counter {
+                        max_cardinality: None,
+                    },
+                    tick_micros: None,
+                    as_of: 0,
+                    up_to: 0,
+                }),
+                timestamp_interval: Duration::from_secs(1),
+            },
+            remap_metadata: (),
+            source_exports: BTreeMap::new(),
+            instance_id: mz_storage_types::instances::StorageInstanceId::system(1)
+                .expect("storage instance"),
+            remap_collection_id: source,
+        });
+        let mut export_desc = CollectionDescription::for_other(RelationDesc::empty(), None);
+        export_desc.data_source = DataSource::IngestionExport {
+            ingestion_id: source,
+            details: SourceExportDetails::LoadGenerator(LoadGeneratorSourceExportDetails {
+                output: LoadGeneratorOutput::Default,
+            }),
+            data_config: SourceExportDataConfig {
+                encoding: None,
+                envelope: SourceEnvelope::None(NoneEnvelope {
+                    key_envelope: KeyEnvelope::None,
+                    key_arity: 0,
+                }),
+            },
+        };
+        let mut sink_desc = CollectionDescription::for_other(RelationDesc::empty(), None);
+        sink_desc.data_source = held_readability_sink(export);
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                vec![
+                    (source, source_desc),
+                    (export, export_desc),
+                    (sink, sink_desc),
+                ],
+                &BTreeSet::new(),
+            )
+            .await
+            .expect("recover independent persisted history and writer inputs");
+        for (id, expected) in [(source, 20), (export, 5), (sink, 5)] {
+            assert_eq!(
+                controller
+                    .collection_frontiers(id)
+                    .expect("recovered collection")
+                    .read_capabilities,
+                frontier(expected),
+            );
+        }
+        assert_retained_history(&persist, export_shard).await;
+    }
+
+    fn held_readability_sink(from: GlobalId) -> DataSource {
+        use mz_storage_types::connections::{KafkaConnection, Tunnel};
+        use mz_storage_types::sinks::{
+            KafkaIdStyle, KafkaSinkCompressionType, KafkaSinkConnection, KafkaSinkFormat,
+            KafkaSinkFormatType, SinkEnvelope, StorageSinkConnection, StorageSinkDesc,
+        };
+
+        DataSource::Sink {
+            desc: crate::controller::ExportDescription {
+                sink: StorageSinkDesc {
+                    from,
+                    from_desc: RelationDesc::empty(),
+                    connection: StorageSinkConnection::Kafka(KafkaSinkConnection {
+                        connection_id: mz_repr::CatalogItemId::System(1),
+                        connection: KafkaConnection {
+                            brokers: Default::default(),
+                            default_tunnel: Tunnel::Direct,
+                            progress_topic: Default::default(),
+                            progress_topic_options: Default::default(),
+                            options: Default::default(),
+                            tls: Default::default(),
+                            sasl: Default::default(),
+                        },
+                        format: KafkaSinkFormat {
+                            key_format: None,
+                            value_format: KafkaSinkFormatType::Text,
+                        },
+                        relation_key_indices: None,
+                        key_desc_and_indices: None,
+                        headers_index: None,
+                        value_desc: RelationDesc::empty(),
+                        partition_by: Default::default(),
+                        topic: Default::default(),
+                        topic_options: Default::default(),
+                        compression_type: KafkaSinkCompressionType::None,
+                        progress_group_id: KafkaIdStyle::Legacy,
+                        transactional_id: KafkaIdStyle::Legacy,
+                        topic_metadata_refresh_interval: Default::default(),
+                    }),
+                    with_snapshot: true,
+                    version: 0,
+                    envelope: SinkEnvelope::Upsert,
+                    as_of: frontier(5),
+                    from_storage_metadata: (),
+                    to_storage_metadata: (),
+                    commit_interval: Default::default(),
+                },
+                instance_id: mz_storage_types::instances::StorageInstanceId::system(1).unwrap(),
+            },
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_take_read_protection_frontiers() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let unchanged = GlobalId::User(2);
+        let missing = GlobalId::User(4);
+        let shard = ShardId::new();
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard), (unchanged, ShardId::new())]
+                .into_iter()
+                .collect(),
+            compaction_bounds: [(id, frontier(5)), (unchanged, frontier(5))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                [id, unchanged]
+                    .into_iter()
+                    .map(|id| {
+                        (
+                            id,
+                            CollectionDescription::for_other(RelationDesc::empty(), None),
+                        )
+                    })
+                    .collect(),
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        let initial = controller
+            .clone()
+            .take_read_protection_frontiers(&BTreeSet::new());
+        assert_eq!(initial.keys().copied().collect_vec(), vec![id, unchanged]);
+        assert_eq!(initial[&id].0.write_frontier, frontier(0));
+        assert_eq!(initial[&id].0.read_capabilities, frontier(5));
+        assert_eq!(initial[&id].1, frontier(5));
+        assert!(
+            controller
+                .take_read_protection_frontiers(&BTreeSet::new())
+                .is_empty()
+        );
+
+        controller.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(10)))]);
+        controller.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(20)))]);
+        let changed = controller.take_read_protection_frontiers(&BTreeSet::new());
+        assert_eq!(changed.keys().copied().collect_vec(), vec![id]);
+        assert_eq!(changed[&id].0.read_capabilities, frontier(5));
+        assert_eq!(changed[&id].0.implied_capability, frontier(20));
+        assert_eq!(changed[&id].1, frontier(20));
+        assert!(
+            controller
+                .take_read_protection_frontiers(&BTreeSet::new())
+                .is_empty()
+        );
+        let sampled = controller.take_read_protection_frontiers(&BTreeSet::from([id, missing]));
+        assert_eq!(sampled.keys().copied().collect_vec(), vec![id]);
+        assert_eq!(sampled[&id].1, frontier(20));
+
+        let holds = controller.acquire_read_holds(vec![id]).unwrap();
+        let held = controller.take_read_protection_frontiers(&BTreeSet::new());
+        assert_eq!(held[&id].1, frontier(5));
+        drop(holds);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let changed = controller.take_read_protection_frontiers(&BTreeSet::new());
+                if let Some((frontiers, proposal)) = changed.get(&id) {
+                    assert_eq!(frontiers.read_capabilities, frontier(5));
+                    assert_eq!(*proposal, frontier(20));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read hold release must emit even behind the catalog cap");
+
+        let mut writer = persist
+            .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                Arc::new(RelationDesc::empty()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        let updates: Vec<((SourceData, ()), Timestamp, StorageDiff)> = Vec::new();
+        writer
+            .compare_and_append(&updates, frontier(0), frontier(30))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let changed = controller.take_read_protection_frontiers(&BTreeSet::new());
+                if let Some((frontiers, proposal)) = changed.get(&id) {
+                    assert_eq!(frontiers.write_frontier, frontier(30));
+                    assert_eq!(*proposal, frontier(20));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("durable progress must emit without a read policy change");
+        writer.expire().await;
+
+        let holds = controller.acquire_read_holds(vec![id]).unwrap();
+        let mut dropped_metadata = metadata;
+        dropped_metadata.collection_metadata.remove(&id);
+        dropped_metadata.compaction_bounds.remove(&id);
+        controller.drop_collections_unvalidated(&dropped_metadata, vec![id]);
+        assert!(
+            controller
+                .take_read_protection_frontiers(&BTreeSet::from([id]))
+                .is_empty()
+        );
+        drop(holds);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_take_read_protection_frontiers_dependency_capabilities() {
+        let (controller, _persist) = bound_test_controller().await;
+        let input = GlobalId::User(1);
+        let dependent = GlobalId::User(2);
+        let shard = ShardId::new();
+        let metadata = StorageMetadata {
+            collection_metadata: [(input, shard), (dependent, shard)].into_iter().collect(),
+            compaction_bounds: [(input, frontier(5)), (dependent, frontier(5))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut description = CollectionDescription::for_other(RelationDesc::empty(), None);
+        description.primary = Some(input);
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                vec![
+                    (
+                        input,
+                        CollectionDescription::for_other(RelationDesc::empty(), None),
+                    ),
+                    (dependent, description),
+                ],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        controller.set_read_policies(vec![
+            (input, ReadPolicy::ValidFrom(frontier(20))),
+            (dependent, ReadPolicy::ValidFrom(frontier(20))),
+        ]);
+        let initial = controller.take_read_protection_frontiers(&BTreeSet::new());
+        assert_eq!(initial[&input].1, frontier(5));
+        assert_eq!(initial[&dependent].1, frontier(20));
+
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(dependent, frontier(20))]))
+            .unwrap();
+        let changed = controller.take_read_protection_frontiers(&BTreeSet::new());
+        assert_eq!(
+            changed.keys().copied().collect_vec(),
+            vec![input, dependent]
+        );
+        assert_eq!(changed[&input].0.read_capabilities, frontier(5));
+        assert_eq!(changed[&input].1, frontier(20));
+        assert!(
+            controller
+                .take_read_protection_frontiers(&BTreeSet::new())
+                .is_empty()
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_committed_compaction_bound_caps_progress() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(5))].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                vec![(
+                    id,
+                    CollectionDescription::for_other(RelationDesc::empty(), None),
+                )],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        let holds = controller.acquire_read_holds(vec![id]).unwrap();
+        controller.set_read_policies(vec![(id, ReadPolicy::step_back())]);
+        let mut writer = persist
+            .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                Arc::new(RelationDesc::empty()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        let updates: Vec<((SourceData, ()), Timestamp, StorageDiff)> = Vec::new();
+        writer
+            .compare_and_append(&updates, frontier(0), frontier(20))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(holds);
+        await_frontier(&controller, id, frontier(5)).await;
+        await_persist_since(&persist, shard, frontier(5)).await;
+        let holds = controller.acquire_read_holds(vec![id]).unwrap();
+        controller.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(30)))]);
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(10))]))
+            .unwrap();
+        assert_eq!(controller.compaction_bound(id).unwrap(), Some(frontier(10)));
+        assert_eq!(
+            controller.take_read_protection_frontiers(&BTreeSet::from([id]))[&id].1,
+            frontier(5)
+        );
+        assert_eq!(
+            controller
+                .collection_frontiers(id)
+                .unwrap()
+                .read_capabilities,
+            frontier(5)
+        );
+        // Local requirements are not authority over critical permission.
+        await_persist_since(&persist, shard, frontier(10)).await;
+        drop(holds);
+        await_frontier(&controller, id, frontier(10)).await;
+        await_persist_since(&persist, shard, frontier(10)).await;
+        assert_eq!(
+            controller.take_read_protection_frontiers(&BTreeSet::from([id]))[&id].1,
+            frontier(30)
+        );
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(9))]))
+            .unwrap();
+        assert_eq!(controller.compaction_bound(id).unwrap(), Some(frontier(10)));
+        assert_err!(controller.apply_compaction_bounds(BTreeMap::from([
+            (id, frontier(15)),
+            (GlobalId::User(2), frontier(15))
+        ])));
+        assert_eq!(
+            controller
+                .collection_frontiers(id)
+                .unwrap()
+                .read_capabilities,
+            frontier(10)
+        );
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(id, Antichain::new())]))
+            .unwrap();
+        await_frontier(&controller, id, frontier(30)).await;
+        await_persist_since(&persist, shard, Antichain::new()).await;
+        assert!(!controller.finalizable_shards.lock().contains(&shard));
+        writer.expire().await;
+    }
+
+    #[mz_ore::test(tokio::test(start_paused = true))]
+    async fn test_rate_limited_compaction_bound_retried_without_frontier_changes() {
+        for handoff in [false, true] {
+            // Persist's rate limiter and the worker's retry timer must share a clock.
+            let start = tokio::time::Instant::now();
+            let epoch = SYSTEM_TIME();
+            let now =
+                NowFn::from(move || epoch + u64::try_from(start.elapsed().as_millis()).unwrap());
+            let (controller, persist) =
+                bound_test_controller_with_clock(Duration::from_secs(30), now).await;
+            let id = GlobalId::User(1);
+            let shard = ShardId::new();
+            persist
+                .register_schema::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    &RelationDesc::empty(),
+                    &UnitSchema,
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .unwrap()
+                .expect("initial schema");
+            let mut metadata = StorageMetadata {
+                collection_metadata: [(id, shard)].into_iter().collect(),
+                compaction_bounds: [(id, frontier(5))].into_iter().collect(),
+                ..Default::default()
+            };
+            let description = if handoff {
+                CollectionDescription::for_table(RelationDesc::empty())
+            } else {
+                CollectionDescription::for_other(RelationDesc::empty(), None)
+            };
+            controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    Some(0.into()),
+                    vec![(id, description)],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+            let persist_since = || async {
+                persist
+                    .open_critical_since::<SourceData, (), Timestamp, StorageDiff>(
+                        shard,
+                        PersistClient::CONTROLLER_CRITICAL_SINCE,
+                        Opaque::encode(&PersistEpoch::default()),
+                        Diagnostics::for_tests(),
+                    )
+                    .await
+                    .unwrap()
+                    .since()
+                    .clone()
+            };
+            assert_eq!(persist_since().await, frontier(5));
+            controller.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(20)))]);
+            controller
+                .apply_compaction_bounds(BTreeMap::from([(id, frontier(10))]))
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(persist_since().await, frontier(5));
+
+            controller
+                .apply_compaction_bounds(BTreeMap::from([(id, frontier(15))]))
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(persist_since().await, frontier(5));
+            assert_eq!(
+                controller
+                    .collection_frontiers(id)
+                    .unwrap()
+                    .read_capabilities,
+                frontier(15)
+            );
+
+            if handoff {
+                let new = GlobalId::User(2);
+                metadata.compaction_bounds.insert(id, frontier(15));
+                metadata.collection_metadata.insert(new, shard);
+                metadata.compaction_bounds.insert(new, frontier(20));
+                controller
+                    .alter_table_desc(
+                        &metadata,
+                        id,
+                        new,
+                        RelationDesc::empty(),
+                        RelationVersion::root(),
+                    )
+                    .await
+                    .unwrap();
+                // The inherited implicit capability and dependency hold are both
+                // at 15, so installing the dependency emits no frontier change.
+                assert_eq!(
+                    controller
+                        .collection_frontiers(new)
+                        .unwrap()
+                        .read_capabilities,
+                    frontier(15)
+                );
+                await_persist_since(&persist, shard, frontier(15)).await;
+            }
+
+            // No further frontier changes or commands drive the downgrade.
+            tokio::time::timeout(Duration::from_secs(40), async {
+                loop {
+                    let since = persist_since().await;
+                    assert!(
+                        PartialOrder::less_equal(&since, &frontier(15)),
+                        "persist compacted beyond permission"
+                    );
+                    if since == frontier(15) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+            .await
+            .expect("rate-limited persist since did not converge without frontier changes");
+        }
+    }
+
+    // Observes critical permission, not the shard since held back by execution leases.
+    async fn await_persist_since(
+        persist: &PersistClient,
+        shard: ShardId,
+        expected: Antichain<Timestamp>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let since = persist
+                    .open_critical_since::<SourceData, (), Timestamp, StorageDiff>(
+                        shard,
+                        PersistClient::CONTROLLER_CRITICAL_SINCE,
+                        Opaque::encode(&PersistEpoch::default()),
+                        Diagnostics::for_tests(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    PartialOrder::less_equal(since.since(), &expected),
+                    "persist compacted beyond permission"
+                );
+                if since.since() == &expected {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("persist since did not converge");
+    }
+
+    async fn write_retained_history(persist: &PersistClient, shard: ShardId) {
+        let mut writer = persist
+            .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                Arc::new(RelationDesc::empty()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        writer
+            .compare_and_append(
+                &[
+                    ((SourceData(Ok(Row::default())), ()), Timestamp::new(5), 1),
+                    ((SourceData(Ok(Row::default())), ()), Timestamp::new(15), 1),
+                ],
+                frontier(0),
+                frontier(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        writer.expire().await;
+    }
+
+    async fn execution_lease(
+        persist: &PersistClient,
+        shard: ShardId,
+    ) -> ReadHandle<SourceData, (), Timestamp, StorageDiff> {
+        persist
+            .open_leased_reader(
+                shard,
+                Arc::new(RelationDesc::empty()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+                false,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn assert_retained_history(persist: &PersistClient, shard: ShardId) {
+        let mut reader = persist
+            .open_leased_reader::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                Arc::new(RelationDesc::empty()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+                true,
+            )
+            .await
+            .unwrap();
+        let rows = reader.snapshot_and_fetch(frontier(10)).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.0, SourceData(Ok(Row::default())));
+        assert_eq!(rows[0].2, 1);
+        reader.expire().await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_retained_sql_drop_preserves_history() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        write_retained_history(&persist, shard).await;
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(10))].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                vec![(
+                    id,
+                    CollectionDescription::for_other(RelationDesc::empty(), None),
+                )],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        let holds = controller.acquire_read_holds(vec![id]).unwrap();
+        let execution_since = holds[0].since().clone();
+        metadata.retained_collections.insert(id);
+        controller.drop_collections_unvalidated(&metadata, vec![id]);
+        assert!(
+            controller
+                .collection_frontiers(id)
+                .unwrap()
+                .implied_capability
+                .is_empty()
+        );
+        assert_eq!(controller.compaction_bound(id).unwrap(), Some(frontier(10)));
+        await_persist_since(&persist, shard, execution_since).await;
+        drop(holds);
+        await_persist_since(&persist, shard, frontier(10)).await;
+        assert_retained_history(&persist, shard).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_retained_metadata_only_recovery() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        write_retained_history(&persist, shard).await;
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(10))].into_iter().collect(),
+            retained_collections: [id].into_iter().collect(),
+            unfinalized_shards: [shard].into_iter().collect(),
+        };
+        let registry = MetricsRegistry::new();
+        let cache = Arc::clone(&controller.persist);
+        let location = controller.persist_location.clone();
+        let txns_shard = *controller.txns_read.txns_id();
+        controller
+            .create_collections_for_bootstrap(&metadata, None, vec![], &BTreeSet::new())
+            .await
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(10)).await;
+        drop(controller);
+        let recovered = StorageCollectionsImpl::new(
+            location,
+            cache,
+            &registry,
+            SYSTEM_TIME.clone(),
+            Arc::new(TxnMetrics::new(&registry)),
+            false,
+            ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new())),
+            &TestTxn {
+                txns_shard: Some(txns_shard),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut txn = TestTxn {
+            metadata: metadata
+                .collection_metadata
+                .iter()
+                .map(|(id, shard)| (*id, *shard))
+                .collect(),
+            unfinalized: metadata.unfinalized_shards.iter().copied().collect(),
+            txns_shard: Some(txns_shard),
+        };
+        recovered
+            .initialize_state(&mut txn, BTreeSet::from([id]))
+            .await
+            .unwrap();
+        assert!(!recovered.finalizable_shards.lock().contains(&shard));
+        recovered
+            .create_collections_for_bootstrap(&metadata, None, vec![], &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(recovered.collection_metadata(id).is_err());
+        assert!(recovered.active_collection_metadatas().is_empty());
+        assert_eq!(recovered.collection_write_frontier(id, shard), None);
+        recovered
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(10))]))
+            .unwrap();
+        assert_retained_history(&persist, shard).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_retained_shared_aliases() {
+        for live in [false, true] {
+            let (controller, persist) = bound_test_controller().await;
+            let primary = GlobalId::User(3);
+            let a = GlobalId::User(1);
+            let b = GlobalId::User(2);
+            let shard = ShardId::new();
+            write_retained_history(&persist, shard).await;
+            let mut metadata = StorageMetadata {
+                collection_metadata: [(a, shard), (b, shard)].into_iter().collect(),
+                compaction_bounds: [(a, frontier(5)), (b, frontier(10))].into_iter().collect(),
+                retained_collections: [a, b].into_iter().collect(),
+                ..Default::default()
+            };
+            let mut creates = Vec::new();
+            if live {
+                metadata.collection_metadata.insert(primary, shard);
+                metadata.compaction_bounds.insert(primary, frontier(20));
+                // Bootstrap can install unrelated dependencies before the live
+                // primary. Retained aliases must not require its batch early.
+                let earlier = GlobalId::User(4);
+                metadata.collection_metadata.insert(earlier, ShardId::new());
+                metadata.compaction_bounds.insert(earlier, frontier(0));
+                controller
+                    .create_collections_for_bootstrap(
+                        &metadata,
+                        None,
+                        vec![(
+                            earlier,
+                            CollectionDescription::for_other(RelationDesc::empty(), None),
+                        )],
+                        &BTreeSet::new(),
+                    )
+                    .await
+                    .unwrap();
+                creates.push((
+                    primary,
+                    CollectionDescription::for_other(RelationDesc::empty(), None),
+                ));
+            }
+            controller
+                .create_collections_for_bootstrap(&metadata, None, creates, &BTreeSet::new())
+                .await
+                .unwrap();
+            if live {
+                controller.set_read_policies(vec![(primary, ReadPolicy::ValidFrom(frontier(20)))]);
+            }
+            await_persist_since(&persist, shard, frontier(5)).await;
+            metadata.compaction_bounds.insert(a, frontier(15));
+            controller
+                .apply_compaction_bounds(BTreeMap::from([(a, frontier(15))]))
+                .unwrap();
+            await_persist_since(&persist, shard, frontier(10)).await;
+            assert_retained_history(&persist, shard).await;
+            // Retiring the owner cannot bypass its aliases' requirements.
+            let owner = if live { primary } else { a };
+            metadata.retained_collections.remove(&owner);
+            metadata.collection_metadata.remove(&owner);
+            metadata.compaction_bounds.remove(&owner);
+            controller.drop_collections_unvalidated(&metadata, vec![owner]);
+            await_persist_since(&persist, shard, frontier(10)).await;
+            let holds = controller.acquire_read_holds(vec![b]).unwrap();
+            let mut lease = execution_lease(&persist, shard).await;
+            metadata.retained_collections.remove(&b);
+            metadata.collection_metadata.remove(&b);
+            metadata.compaction_bounds.remove(&b);
+            controller.drop_collections_unvalidated(&metadata, vec![b]);
+            await_persist_since(
+                &persist,
+                shard,
+                if live { frontier(15) } else { Antichain::new() },
+            )
+            .await;
+            assert_eq!(
+                lease.snapshot_and_fetch(frontier(10)).await.unwrap().len(),
+                1
+            );
+            lease.expire().await;
+            drop(holds);
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_read_only_schema_adoption_does_not_publish_evolution() {
+        let (leader, persist) = bound_test_controller().await;
+        let follower = bound_test_read_only_controller(&leader).await;
+        let old = GlobalId::User(1);
+        let new = GlobalId::User(2);
+        let shard = ShardId::new();
+        persist
+            .register_schema::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                &RelationDesc::empty(),
+                &UnitSchema,
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        write_retained_history(&persist, shard).await;
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(old, shard)].into_iter().collect(),
+            compaction_bounds: [(old, frontier(10))].into_iter().collect(),
+            ..Default::default()
+        };
+        follower
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(10.into()),
+                vec![(old, CollectionDescription::for_table(RelationDesc::empty()))],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        metadata.collection_metadata.insert(new, shard);
+        metadata.compaction_bounds.insert(new, frontier(10));
+        let desc = RelationDesc::builder()
+            .with_column("added", mz_repr::SqlScalarType::Int64.nullable(true))
+            .finish();
+        follower
+            .alter_table_desc(&metadata, old, new, desc.clone(), RelationVersion::root())
+            .await
+            .unwrap();
+        let (version, registered, _) = persist
+            .latest_schema::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap()
+            .expect("original schema remains registered");
+        assert_eq!(version, RelationVersion::root().into());
+        assert_eq!(registered, RelationDesc::empty());
+        assert_eq!(
+            follower.collection_metadata(new).unwrap().relation_desc,
+            desc
+        );
+        assert_eq!(follower.collection_metadata(old).unwrap().data_shard, shard);
+        assert_eq!(follower.collection_metadata(new).unwrap().data_shard, shard);
+        let _holds = follower.acquire_read_holds(vec![old, new]).unwrap();
+        let mut reader = persist
+            .open_leased_reader::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                Arc::new(desc),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+                true,
+            )
+            .await
+            .unwrap();
+        let rows = reader.snapshot_and_fetch(frontier(10)).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].0.0,
+            SourceData(Ok(Row::pack([mz_repr::Datum::Null])))
+        );
+        reader.expire().await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_retained_schema_chain_drop() {
+        let (mut controller, persist) = bound_test_controller().await;
+        // Observe eligibility without racing the finalizer.
+        let idle_task = mz_ore::task::spawn(|| "idle-finalizer", std::future::pending());
+        let finalizer = std::mem::replace(
+            &mut controller._finalize_shards_task,
+            Arc::new(idle_task.abort_on_drop()),
+        );
+        Arc::try_unwrap(finalizer).unwrap().abort_and_wait().await;
+        controller.config.lock().unwrap().parameters.finalize_shards = true;
+        let versions = [GlobalId::User(1), GlobalId::User(2), GlobalId::User(3)];
+        let shard = ShardId::new();
+        persist
+            .register_schema::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                &RelationDesc::empty(),
+                &UnitSchema,
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap()
+            .expect("initial schema");
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(versions[0], shard)].into_iter().collect(),
+            compaction_bounds: [(versions[0], frontier(5))].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(0.into()),
+                vec![(
+                    versions[0],
+                    CollectionDescription::for_table(RelationDesc::empty()),
+                )],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        let mut desc = RelationDesc::builder();
+        let mut version = RelationVersion::root();
+        for (i, pair) in versions.windows(2).enumerate() {
+            desc = desc.with_column(
+                format!("c{i}"),
+                mz_repr::SqlScalarType::Int64.nullable(true),
+            );
+            metadata.collection_metadata.insert(pair[1], shard);
+            metadata.compaction_bounds.insert(pair[1], frontier(10));
+            controller
+                .alter_table_desc(&metadata, pair[0], pair[1], desc.clone().finish(), version)
+                .await
+                .unwrap();
+            version = version.bump();
+        }
+        controller.set_read_policies(
+            versions
+                .iter()
+                .map(|id| (*id, ReadPolicy::ValidFrom(frontier(20))))
+                .collect(),
+        );
+        await_persist_since(&persist, shard, frontier(5)).await;
+
+        // SQL drops all versions, but a client's durable reference retains v1.
+        for id in &versions[1..] {
+            metadata.collection_metadata.remove(id);
+            metadata.compaction_bounds.remove(id);
+        }
+        metadata.retained_collections.insert(versions[0]);
+        controller.drop_collections_unvalidated(&metadata, versions.to_vec());
+        assert_eq!(controller.compaction_bound(versions[2]).unwrap(), None);
+        await_persist_since(&persist, shard, frontier(5)).await;
+        assert!(!controller.finalizable_shards.lock().contains(&shard));
+
+        let holds = controller.acquire_read_holds(vec![versions[0]]).unwrap();
+        let lease = execution_lease(&persist, shard).await;
+        controller.drop_collections_unvalidated(
+            &StorageMetadata {
+                unfinalized_shards: [shard].into_iter().collect(),
+                ..Default::default()
+            },
+            vec![versions[0]],
+        );
+        await_persist_since(&persist, shard, Antichain::new()).await;
+        assert!(controller.finalizable_shards.lock().contains(&shard));
+        lease.expire().await;
+        drop(holds);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while versions
+                .iter()
+                .any(|id| controller.collection_frontiers(*id).is_ok())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retired schema versions still have local capabilities");
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_retained_retirement_waits_for_execution() {
+        #[derive(Debug)]
+        struct Retirement {
+            requests: mpsc::UnboundedSender<(BTreeSet<ShardId>, tokio::sync::oneshot::Sender<()>)>,
+        }
+        impl crate::shard_finalization::ShardRetirement for Retirement {
+            fn forget(
+                &self,
+                shards: BTreeSet<ShardId>,
+            ) -> futures::future::BoxFuture<'static, anyhow::Result<()>> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.requests.send((shards, tx)).unwrap();
+                Box::pin(async move { rx.await.map_err(anyhow::Error::from) })
+            }
+        }
+        let (controller, persist) = bound_test_controller().await;
+        let (requests, mut retirement_requests) = mpsc::unbounded_channel();
+        controller
+            .shard_finalization()
+            .install(Arc::new(Retirement { requests }));
+        // Shared retirement is independent of enabling physical reclamation.
+        controller.config.lock().unwrap().parameters.finalize_shards = false;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        write_retained_history(&persist, shard).await;
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(10))].into_iter().collect(),
+            retained_collections: [id].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(&metadata, None, vec![], &BTreeSet::new())
+            .await
+            .unwrap();
+        let holds = controller.acquire_read_holds(vec![id]).unwrap();
+        let mut lease = execution_lease(&persist, shard).await;
+        controller.drop_collections_unvalidated(
+            &StorageMetadata {
+                unfinalized_shards: [shard].into_iter().collect(),
+                ..Default::default()
+            },
+            vec![id],
+        );
+        assert_eq!(controller.compaction_bound(id).unwrap(), None);
+        await_persist_since(&persist, shard, Antichain::new()).await;
+        assert!(controller.finalizable_shards.lock().contains(&shard));
+        assert_eq!(
+            lease.snapshot_and_fetch(frontier(10)).await.unwrap().len(),
+            1
+        );
+        let (requested, completion) =
+            tokio::time::timeout(Duration::from_secs(20), retirement_requests.recv())
+                .await
+                .unwrap()
+                .expect("finalizer requests retirement");
+        assert_eq!(requested, BTreeSet::from([shard]));
+        // Selection is not permission to close the upper. A lost acknowledgement
+        // must leave the same restriction in force on the next attempt.
+        drop(completion);
+        let (retried, completion) =
+            tokio::time::timeout(Duration::from_secs(20), retirement_requests.recv())
+                .await
+                .unwrap()
+                .expect("lost acknowledgement is retried");
+        assert_eq!(retried, requested);
+        assert!(
+            !persist
+                .recent_upper::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        controller.config.lock().unwrap().parameters.finalize_shards = true;
+        completion.send(()).unwrap();
+        lease.expire().await;
+        drop(holds);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !persist
+                .is_finalized::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retired shard did not finalize after execution lease release");
+        assert!(controller.collection_frontiers(id).is_err());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_read_only_stale_compaction_bound_uses_leased_readability() {
+        for requested_since in [None, Some(frontier(20))] {
+            let (leader, persist) = bound_test_controller().await;
+            let id = GlobalId::User(1);
+            let shard = ShardId::new();
+            let mut metadata = StorageMetadata {
+                collection_metadata: [(id, shard)].into_iter().collect(),
+                compaction_bounds: [(id, frontier(20))].into_iter().collect(),
+                ..Default::default()
+            };
+            leader
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(
+                        id,
+                        CollectionDescription::for_other(RelationDesc::empty(), None),
+                    )],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+            await_persist_since(&persist, shard, frontier(20)).await;
+            let mut writer = persist
+                .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                    shard,
+                    Arc::new(RelationDesc::empty()),
+                    Arc::new(UnitSchema),
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .unwrap();
+            writer
+                .compare_and_append(
+                    &[((SourceData(Ok(Row::default())), ()), Timestamp::new(20), 1)],
+                    frontier(0),
+                    frontier(40),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+
+            let reader = bound_test_read_only_controller(&leader).await;
+            metadata.compaction_bounds.insert(id, frontier(10));
+            reader
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(
+                        id,
+                        CollectionDescription::for_other(RelationDesc::empty(), requested_since),
+                    )],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+            let holds = reader.acquire_read_holds(vec![id]).unwrap();
+            assert_eq!(holds[0].since(), &frontier(20));
+            assert!(matches!(
+                reader.snapshot_stats(id, frontier(10)).await,
+                Err(StorageError::ReadBeforeSince(found)) if found == id
+            ));
+
+            leader.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(30)))]);
+            leader
+                .apply_compaction_bounds(BTreeMap::from([(id, frontier(30))]))
+                .unwrap();
+            await_persist_since(&persist, shard, frontier(30)).await;
+            reader
+                .apply_compaction_bounds(BTreeMap::from([(id, frontier(30))]))
+                .unwrap();
+            assert_eq!(
+                reader.collection_frontiers(id).unwrap().read_capabilities,
+                frontier(20)
+            );
+            // The leader's critical since has advanced, but the read-only lease
+            // must still protect the actual persist snapshot at 20.
+            assert_eq!(
+                reader
+                    .snapshot_stats(id, frontier(20))
+                    .await
+                    .unwrap()
+                    .num_updates,
+                1
+            );
+
+            reader.drop_collections_unvalidated(&StorageMetadata::default(), vec![id]);
+            assert_eq!(
+                reader.collection_frontiers(id).unwrap().read_capabilities,
+                frontier(20)
+            );
+            drop(holds);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while reader.collection_frontiers(id).is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            writer.expire().await;
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_read_only_stale_compaction_bound_preserves_dropped_since() {
+        let (leader, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(20))].into_iter().collect(),
+            ..Default::default()
+        };
+        let collections = vec![(
+            id,
+            CollectionDescription::for_other(RelationDesc::empty(), None),
+        )];
+        leader
+            .create_collections_for_bootstrap(
+                &metadata,
+                None,
+                collections.clone(),
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        leader.drop_collections_unvalidated(&StorageMetadata::default(), vec![id]);
+        await_persist_since(&persist, shard, Antichain::new()).await;
+
+        let reader = bound_test_read_only_controller(&leader).await;
+        metadata.compaction_bounds.insert(id, frontier(10));
+        reader
+            .create_collections_for_bootstrap(&metadata, None, collections, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert!(
+            reader
+                .collection_frontiers(id)
+                .unwrap()
+                .read_capabilities
+                .is_empty()
+        );
+        assert!(
+            reader.acquire_read_holds(vec![id]).unwrap()[0]
+                .since()
+                .is_empty()
+        );
+        assert!(reader.active_collection_frontiers().is_empty());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_read_only_compaction_bound_initializes_pristine_lease() {
+        for description in [
+            CollectionDescription::for_table(RelationDesc::empty()),
+            CollectionDescription::for_other(RelationDesc::empty(), None),
+        ] {
+            let (leader, persist) = bound_test_controller().await;
+            let reader = bound_test_read_only_controller(&leader).await;
+            let id = GlobalId::User(1);
+            let shard = ShardId::new();
+            let metadata = StorageMetadata {
+                collection_metadata: [(id, shard)].into_iter().collect(),
+                compaction_bounds: [(id, frontier(10))].into_iter().collect(),
+                ..Default::default()
+            };
+            await_persist_since(&persist, shard, frontier(0)).await;
+            reader
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    Some(100.into()),
+                    vec![(id, description)],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.acquire_read_holds(vec![id]).unwrap()[0].since(),
+                &frontier(10)
+            );
+            await_persist_since(&persist, shard, frontier(0)).await;
+            reader.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(20)))]);
+            await_frontier(&reader, id, frontier(20)).await;
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_read_only_alter_table_desc_uses_leased_readability() {
+        let (leader, persist) = bound_test_controller().await;
+        let old = GlobalId::User(1);
+        let new = GlobalId::User(2);
+        let shard = ShardId::new();
+        persist
+            .register_schema::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                &RelationDesc::empty(),
+                &UnitSchema,
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap()
+            .expect("initial schema");
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(old, shard)].into_iter().collect(),
+            compaction_bounds: [(old, frontier(20))].into_iter().collect(),
+            ..Default::default()
+        };
+        let collections = vec![(old, CollectionDescription::for_table(RelationDesc::empty()))];
+        leader
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(100.into()),
+                collections.clone(),
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        await_persist_since(&persist, shard, frontier(20)).await;
+        let reader = bound_test_read_only_controller(&leader).await;
+        metadata.compaction_bounds.insert(old, frontier(10));
+        reader
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(100.into()),
+                collections,
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        metadata.collection_metadata.insert(new, shard);
+        assert!(matches!(
+            reader
+                .alter_table_desc(
+                    &metadata,
+                    old,
+                    new,
+                    RelationDesc::empty(),
+                    RelationVersion::root(),
+                )
+                .await,
+            Err(StorageError::InvalidUsage(_))
+        ));
+        metadata.compaction_bounds.insert(new, frontier(10));
+        metadata.collection_metadata.insert(new, ShardId::new());
+        assert!(matches!(
+            reader
+                .alter_table_desc(
+                    &metadata,
+                    old,
+                    new,
+                    RelationDesc::empty(),
+                    RelationVersion::root(),
+                )
+                .await,
+            Err(StorageError::InvalidUsage(_))
+        ));
+        metadata.collection_metadata.insert(new, shard);
+        reader
+            .alter_table_desc(
+                &metadata,
+                old,
+                new,
+                RelationDesc::empty(),
+                RelationVersion::root(),
+            )
+            .await
+            .unwrap();
+        for hold in reader.acquire_read_holds(vec![old, new]).unwrap() {
+            assert_eq!(hold.since(), &frontier(20));
+        }
+        reader.set_read_policies(vec![
+            (old, ReadPolicy::ValidFrom(frontier(30))),
+            (new, ReadPolicy::ValidFrom(frontier(30))),
+        ]);
+        await_frontier(&reader, new, frontier(30)).await;
+        await_persist_since(&persist, shard, frontier(20)).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_committed_compaction_bound_recovery_validation() {
+        for (description, recovered_since) in [
+            (
+                CollectionDescription::for_other(RelationDesc::empty(), Some(frontier(6))),
+                None,
+            ),
+            (
+                CollectionDescription::for_other(RelationDesc::empty(), None),
+                Some(frontier(6)),
+            ),
+        ] {
+            let (controller, persist) = bound_test_controller().await;
+            let id = GlobalId::User(1);
+            let shard = ShardId::new();
+            let metadata = StorageMetadata {
+                collection_metadata: [(id, shard)].into_iter().collect(),
+                compaction_bounds: [(id, frontier(5))].into_iter().collect(),
+                ..Default::default()
+            };
+            let recovering = recovered_since.is_some();
+            if let Some(recovered_since) = recovered_since {
+                write_retained_history(&persist, shard).await;
+                let mut since = persist
+                    .open_critical_since::<SourceData, (), Timestamp, StorageDiff>(
+                        shard,
+                        PersistClient::CONTROLLER_CRITICAL_SINCE,
+                        Opaque::encode(&PersistEpoch::default()),
+                        Diagnostics::for_tests(),
+                    )
+                    .await
+                    .unwrap();
+                let token = since.opaque().clone();
+                since
+                    .compare_and_downgrade_since(&token, (&token, &recovered_since))
+                    .await
+                    .unwrap();
+            }
+            let result = controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    None,
+                    vec![(id, description)],
+                    &BTreeSet::new(),
+                )
+                .await;
+            if recovering {
+                result.unwrap();
+                assert_eq!(
+                    controller.acquire_read_holds(vec![id]).unwrap()[0].since(),
+                    &frontier(6)
+                );
+                assert_eq!(controller.compaction_bound(id).unwrap(), Some(frontier(5)));
+                assert!(matches!(
+                    StorageCollections::snapshot(&controller, id, Timestamp::new(5)).await,
+                    Err(StorageError::ReadBeforeSince(_))
+                ));
+                assert_eq!(
+                    StorageCollections::snapshot(&controller, id, Timestamp::new(20))
+                        .await
+                        .unwrap(),
+                    vec![(Row::default(), 2)]
+                );
+            } else {
+                assert!(matches!(result, Err(StorageError::ReadBeforeSince(found)) if found == id));
+            }
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_committed_compaction_bound_crash_before_table_init() {
+        let bound = frontier(5);
+        let id = GlobalId::User(1);
+        let shard = ShardId::new();
+        // Catalog birth committed, but no collection or persist handle was
+        // installed before the crash. Recovery registers at a later timestamp.
+        let metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, bound.clone())].into_iter().collect(),
+            ..Default::default()
+        };
+        let (controller, persist) =
+            test_controller_with_interval(Duration::ZERO, SYSTEM_TIME.clone()).await;
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(100.into()),
+                vec![(id, CollectionDescription::for_table(RelationDesc::empty()))],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            controller.compaction_bound(id).unwrap(),
+            Some(bound.clone())
+        );
+        let expected = bound;
+        assert_eq!(
+            controller
+                .collection_frontiers(id)
+                .unwrap()
+                .read_capabilities,
+            expected
+        );
+        await_persist_since(&persist, shard, expected).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_committed_compaction_bound_recovers_table_history() {
+        let (controller, persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let alias = GlobalId::User(2);
+        let shard = ShardId::new();
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(id, shard)].into_iter().collect(),
+            compaction_bounds: [(id, frontier(5))].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut since = persist
+            .open_critical_since::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                PersistClient::CONTROLLER_CRITICAL_SINCE,
+                Opaque::encode(&PersistEpoch::default()),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        let token = since.opaque().clone();
+        since
+            .compare_and_downgrade_since(&token, (&token, &frontier(3)))
+            .await
+            .unwrap();
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(100.into()),
+                vec![(id, CollectionDescription::for_table(RelationDesc::empty()))],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            controller
+                .collection_frontiers(id)
+                .unwrap()
+                .read_capabilities,
+            frontier(5)
+        );
+        await_persist_since(&persist, shard, frontier(5)).await;
+        controller.set_read_policies(vec![(id, ReadPolicy::ValidFrom(frontier(20)))]);
+        await_frontier(&controller, id, frontier(5)).await;
+        await_persist_since(&persist, shard, frontier(5)).await;
+
+        metadata.collection_metadata.insert(alias, shard);
+        metadata.compaction_bounds.insert(alias, frontier(5));
+        let mut description = CollectionDescription::for_table(RelationDesc::empty());
+        description.primary = Some(id);
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(100.into()),
+                vec![(alias, description)],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        controller.set_read_policies(vec![(alias, ReadPolicy::ValidFrom(frontier(20)))]);
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(id, frontier(10))]))
+            .unwrap();
+        assert_eq!(
+            controller
+                .collection_frontiers(id)
+                .unwrap()
+                .read_capabilities,
+            frontier(5)
+        );
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(alias, frontier(10))]))
+            .unwrap();
+        await_frontier(&controller, id, frontier(10)).await;
+        await_persist_since(&persist, shard, frontier(10)).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_committed_compaction_bound_versions_and_drop() {
+        let (controller, persist) = bound_test_controller().await;
+        let old = GlobalId::User(1);
+        let new = GlobalId::User(2);
+        let shard = ShardId::new();
+        persist
+            .register_schema::<SourceData, (), Timestamp, StorageDiff>(
+                shard,
+                &RelationDesc::empty(),
+                &UnitSchema,
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap()
+            .expect("initial schema");
+        let mut metadata = StorageMetadata {
+            collection_metadata: [(old, shard)].into_iter().collect(),
+            compaction_bounds: [(old, frontier(5))].into_iter().collect(),
+            ..Default::default()
+        };
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(0.into()),
+                vec![(old, CollectionDescription::for_table(RelationDesc::empty()))],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        metadata.collection_metadata.insert(new, shard);
+        assert_err!(
+            controller
+                .alter_table_desc(
+                    &metadata,
+                    old,
+                    new,
+                    RelationDesc::empty(),
+                    RelationVersion::root()
+                )
+                .await
+        );
+        metadata.compaction_bounds.insert(new, frontier(10));
+        controller
+            .alter_table_desc(
+                &metadata,
+                old,
+                new,
+                RelationDesc::empty(),
+                RelationVersion::root(),
+            )
+            .await
+            .unwrap();
+        controller.set_read_policies(vec![
+            (old, ReadPolicy::ValidFrom(frontier(30))),
+            (new, ReadPolicy::ValidFrom(frontier(30))),
+        ]);
+        await_frontier(&controller, new, frontier(5)).await;
+        await_persist_since(&persist, shard, frontier(5)).await;
+        controller
+            .apply_compaction_bounds(BTreeMap::from([(new, frontier(15))]))
+            .unwrap();
+        metadata.compaction_bounds.remove(&old);
+        metadata.compaction_bounds.insert(new, frontier(15));
+        // Catalog implications apply creates before drops from the same commit.
+        let unrelated = GlobalId::User(3);
+        metadata
+            .collection_metadata
+            .insert(unrelated, ShardId::new());
+        metadata.compaction_bounds.insert(unrelated, frontier(20));
+        let creates = vec![(
+            unrelated,
+            CollectionDescription::for_other(RelationDesc::empty(), None),
+        )];
+        let result = controller
+            .create_collections_for_bootstrap(&metadata, None, creates.clone(), &BTreeSet::new())
+            .await;
+        assert!(matches!(result, Err(StorageError::InvalidUsage(_))));
+        metadata.collection_metadata.remove(&old);
+        controller
+            .create_collections_for_bootstrap(&metadata, None, creates, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            controller
+                .collection_frontiers(old)
+                .unwrap()
+                .read_capabilities,
+            frontier(5)
+        );
+        let holds = controller.acquire_read_holds(vec![old]).unwrap();
+        controller.drop_collections_unvalidated(&metadata, vec![old]);
+        assert_eq!(
+            controller
+                .collection_frontiers(new)
+                .unwrap()
+                .read_capabilities,
+            frontier(5)
+        );
+        drop(holds);
+        await_frontier(&controller, new, frontier(15)).await;
+        await_persist_since(&persist, shard, frontier(15)).await;
+        let holds = controller.acquire_read_holds(vec![new]).unwrap();
+        metadata.collection_metadata.remove(&new);
+        metadata.compaction_bounds.remove(&new);
+        controller.drop_collections_unvalidated(&metadata, vec![new]);
+        assert_eq!(
+            controller
+                .collection_frontiers(new)
+                .unwrap()
+                .read_capabilities,
+            frontier(15)
+        );
+        drop(holds);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while controller.collection_frontiers(new).is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        await_persist_since(&persist, shard, Antichain::new()).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_committed_compaction_bound_alias_visibility() {
+        for alias_bound in [frontier(10), frontier(4)] {
+            let (controller, persist) = bound_test_controller().await;
+            let primary = GlobalId::User(2);
+            let alias = GlobalId::User(1);
+            let shard = ShardId::new();
+            let mut metadata = StorageMetadata {
+                collection_metadata: [(primary, shard)].into_iter().collect(),
+                compaction_bounds: [(primary, frontier(5))].into_iter().collect(),
+                ..Default::default()
+            };
+            controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    Some(5.into()),
+                    vec![(
+                        primary,
+                        CollectionDescription::for_table(RelationDesc::empty()),
+                    )],
+                    &BTreeSet::new(),
+                )
+                .await
+                .unwrap();
+            metadata.collection_metadata.insert(alias, shard);
+            metadata
+                .compaction_bounds
+                .insert(alias, alias_bound.clone());
+            let mut description = CollectionDescription::for_table(RelationDesc::empty());
+            description.primary = Some(primary);
+            description.since = Some(frontier(10));
+            let result = controller
+                .create_collections_for_bootstrap(
+                    &metadata,
+                    Some(100.into()),
+                    vec![(alias, description)],
+                    &BTreeSet::new(),
+                )
+                .await;
+            result.unwrap();
+            assert_eq!(
+                controller.acquire_read_holds(vec![alias]).unwrap()[0].since(),
+                &frontier(5)
+            );
+            controller.set_read_policies(vec![
+                (primary, ReadPolicy::ValidFrom(frontier(30))),
+                (alias, ReadPolicy::ValidFrom(frontier(30))),
+            ]);
+            assert_eq!(
+                controller
+                    .collection_frontiers(primary)
+                    .unwrap()
+                    .read_capabilities,
+                frontier(5)
+            );
+            await_persist_since(&persist, shard, frontier(5)).await;
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_committed_compaction_bound_bootstrap_aliases() {
+        let (controller, _) = bound_test_controller().await;
+        let old = GlobalId::User(1);
+        let primary = GlobalId::User(2);
+        let shard = ShardId::new();
+        let metadata = StorageMetadata {
+            collection_metadata: [(old, shard), (primary, shard)].into_iter().collect(),
+            compaction_bounds: [(old, frontier(5)), (primary, frontier(10))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut old_desc = CollectionDescription::for_table(RelationDesc::empty());
+        old_desc.primary = Some(primary);
+        let mut primary_desc = CollectionDescription::for_table(RelationDesc::empty());
+        primary_desc.since = Some(frontier(6));
+        let result = controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(0.into()),
+                vec![(old, old_desc.clone()), (primary, primary_desc.clone())],
+                &BTreeSet::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(StorageError::ReadBeforeSince(id)) if id == primary));
+        primary_desc.since = Some(frontier(5));
+        let (controller, _) = bound_test_controller().await;
+        let result = controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(0.into()),
+                vec![(primary, primary_desc.clone())],
+                &BTreeSet::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(StorageError::IdentifierMissing(id)) if id == old));
+        let (controller, persist) = bound_test_controller().await;
+        primary_desc.since = None;
+        controller
+            .create_collections_for_bootstrap(
+                &metadata,
+                Some(100.into()),
+                vec![(old, old_desc), (primary, primary_desc)],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        controller.set_read_policies(vec![
+            (old, ReadPolicy::ValidFrom(frontier(30))),
+            (primary, ReadPolicy::ValidFrom(frontier(30))),
+        ]);
+        assert_eq!(
+            controller
+                .collection_frontiers(primary)
+                .unwrap()
+                .read_capabilities,
+            frontier(5)
+        );
+        await_persist_since(&persist, shard, frontier(5)).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_prepare_state_drop_before_install() {
+        let (controller, _persist) = bound_test_controller().await;
+        let id = GlobalId::User(1);
+        let orphan = GlobalId::User(2);
+        let mut txn = TestTxn::default();
+        prepare_collection_state(
+            &mut txn,
+            BTreeSet::from([id]),
+            BTreeSet::new(),
+            BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let shard = txn.metadata[&id];
+        // A durable orphan sharing the shard must not prevent runtime cleanup.
+        txn.metadata.insert(orphan, shard);
+        prepare_collection_state(
+            &mut txn,
+            BTreeSet::new(),
+            BTreeSet::from([id]),
+            BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(txn.metadata, BTreeMap::from([(orphan, shard)]));
+        assert_eq!(txn.unfinalized, BTreeSet::from([shard]));
+        assert!(controller.collections.lock().unwrap().is_empty());
+        assert!(controller.finalizable_shards.lock().is_empty());
+
+        // Acknowledgment removes durable WAL entries, but retains the local
+        // acknowledgment until committed metadata is supplied back to storage.
+        controller.finalized_shards.lock().insert(shard);
+        controller.acknowledge_finalized_shards(&mut txn);
+        assert!(txn.unfinalized.is_empty());
+        assert!(controller.finalized_shards.lock().contains(&shard));
+    }
+
+    #[mz_ore::test]
+    fn test_prepare_collection_state_shared_aliases() {
+        // Both an existing alias and one registered with the drop protect the
+        // shared shard, even when no collection has been installed locally.
+        for register_with_drop in [false, true] {
+            let primary = GlobalId::User(1);
+            let alias = GlobalId::User(2);
+            let shard = ShardId::new();
+            let mut txn = TestTxn {
+                metadata: BTreeMap::from([(primary, shard)]),
+                ..Default::default()
+            };
+            let registration = if register_with_drop {
+                BTreeMap::from([(alias, shard)])
+            } else {
+                txn.metadata.insert(alias, shard);
+                BTreeMap::new()
+            };
+            prepare_collection_state(
+                &mut txn,
+                BTreeSet::new(),
+                BTreeSet::from([primary]),
+                registration,
+                &BTreeSet::from([alias]),
+            )
+            .unwrap();
+            assert_eq!(txn.metadata, BTreeMap::from([(alias, shard)]));
+            assert!(txn.unfinalized.is_empty());
+            prepare_collection_state(
+                &mut txn,
+                BTreeSet::new(),
+                BTreeSet::from([alias]),
+                BTreeMap::new(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert!(txn.metadata.is_empty());
+            assert_eq!(txn.unfinalized, BTreeSet::from([shard]));
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_prepare_collection_state_create_drop_overlap() {
+        let id = GlobalId::User(1);
+        let mut txn = TestTxn::default();
+        prepare_collection_state(
+            &mut txn,
+            BTreeSet::from([id]),
+            BTreeSet::from([id]),
+            BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(txn.metadata.is_empty());
+        assert_eq!(txn.unfinalized.len(), 1);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_initialize_state_repairs_stale_finalization_wal() {
+        let (mut controller, _persist) = bound_test_controller().await;
+        // Keep the background finalizer from consuming the bootstrap queue.
+        let idle_task = mz_ore::task::spawn(|| "idle-finalizer", std::future::pending());
+        let finalizer = std::mem::replace(
+            &mut controller._finalize_shards_task,
+            Arc::new(idle_task.abort_on_drop()),
+        );
+        Arc::try_unwrap(finalizer).unwrap().abort_and_wait().await;
+        let live = GlobalId::User(1);
+        let orphan = GlobalId::User(2);
+        let new = GlobalId::User(3);
+        let live_shard = ShardId::new();
+        let orphan_shard = ShardId::new();
+        let mut txn = TestTxn {
+            metadata: BTreeMap::from([(live, live_shard), (orphan, orphan_shard)]),
+            unfinalized: BTreeSet::from([live_shard, orphan_shard]),
+            ..Default::default()
+        };
+        controller
+            .initialize_state(&mut txn, BTreeSet::from([live, new]))
+            .await
+            .unwrap();
+        assert_eq!(txn.metadata[&live], live_shard);
+        assert!(txn.metadata.contains_key(&new));
+        assert_eq!(txn.unfinalized, BTreeSet::from([orphan_shard]));
+        assert_eq!(
+            *controller.finalizable_shards.lock(),
+            BTreeSet::from([orphan_shard])
+        );
+        assert!(controller.collections.lock().unwrap().is_empty());
     }
 
     #[mz_ore::test(tokio::test)]
@@ -3359,7 +6458,7 @@ mod tests {
                 id: GlobalId::User(1),
                 is_in_txns: false,
                 since_handle: SinceHandleWrapper::Critical(since_handle),
-                write_handle,
+                write_handle: Some(write_handle),
             })
             .unwrap();
 
@@ -3456,23 +6555,15 @@ mod tests {
         ) -> (mpsc::UnboundedSender<BackgroundCmd>, Self) {
             let (cmds_tx, cmds_rx) = mpsc::unbounded_channel();
             let (_holds_tx, holds_rx) = mpsc::unbounded_channel();
-            let connection_context =
-                ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new()));
-
             let task = Self {
-                config: Arc::new(Mutex::new(StorageConfiguration::new(
-                    connection_context,
-                    ConfigSet::default(),
-                ))),
                 cmds_tx: cmds_tx.clone(),
                 cmds_rx,
                 holds_rx,
-                finalizable_shards: Arc::new(ShardIdSet::new(
-                    UIntGauge::new("finalizable_shards", "dummy gauge for tests").unwrap(),
-                )),
                 collections: Arc::new(Mutex::new(BTreeMap::new())),
+                dirty_read_protection: Arc::new(Mutex::new(BTreeSet::new())),
                 shard_by_id: BTreeMap::new(),
                 since_handles: BTreeMap::new(),
+                pending_since_downgrades: BTreeMap::new(),
                 txns_handle: None,
                 txns_shards: BTreeSet::new(),
             };

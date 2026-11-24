@@ -12,29 +12,22 @@
 //! The storage controller curates the creation of sources, the progress of readers through these collections,
 //! and their eventual dropping and resource reclamation.
 //!
-//! The storage controller can be viewed as a partial map from `GlobalId` to collection. It is an error to
-//! use an identifier before it has been "created" with `create_source()`. Once created, the controller holds
-//! a read capability for each source, which is manipulated with `update_read_capabilities()`.
-//! Eventually, the source is dropped with either `drop_sources()` or by allowing compaction to the
-//! empty frontier.
+//! The controller tracks committed storage inventory, passive replica observations
+//! and adapter-owned introspection writers. Replicas derive maintained execution
+//! from the durable catalog. [`crate::storage_collections::StorageCollections`]
+//! owns local collection handles and applies catalog-authorized compaction.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use std::future::Future;
 use std::num::NonZeroI64;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use differential_dataflow::lattice::Lattice;
 use mz_cluster_client::ReplicaId;
-use mz_cluster_client::client::ClusterReplicaLocation;
 use mz_controller_types::dyncfgs::WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL;
-use mz_dyncfg::{ConfigSet, ConfigUpdates};
+use mz_dyncfg::ConfigSet;
 use mz_ore::soft_panic_or_log;
-use mz_persist_client::batch::ProtoBatch;
 use mz_persist_types::{Codec64, ShardId};
 use mz_repr::adt::interval::Interval;
 use mz_repr::adt::timestamp::CheckedTimestamp;
@@ -44,10 +37,7 @@ use mz_storage_types::connections::inline::InlinedConnection;
 use mz_storage_types::controller::{CollectionMetadata, StorageError};
 use mz_storage_types::errors::CollectionMissing;
 use mz_storage_types::instances::StorageInstanceId;
-use mz_storage_types::oneshot_sources::{OneshotIngestionRequest, OneshotResultCallback};
 use mz_storage_types::parameters::StorageParameters;
-use mz_storage_types::read_holds::ReadHold;
-use mz_storage_types::read_policy::ReadPolicy;
 use mz_storage_types::sinks::{StorageSinkConnection, StorageSinkDesc};
 use mz_storage_types::sources::{
     GenericSourceConnection, IngestionDescription, SourceDesc, SourceExportDataConfig,
@@ -55,11 +45,37 @@ use mz_storage_types::sources::{
 };
 use serde::{Deserialize, Serialize};
 use timely::progress::Antichain;
-use timely::progress::frontier::MutableAntichain;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::client::{AppendOnlyUpdate, StatusUpdate, TableData};
-use crate::statistics::WebhookStatistics;
+use crate::client::{AppendOnlyUpdate, StatusUpdate, StorageResponse};
+
+/// Passive replica observations for the existing SQL introspection writers.
+/// This input cannot advance collection frontiers or acknowledge lifecycle work.
+#[derive(Clone, Debug)]
+pub struct ReplicaObservationSender(mpsc::UnboundedSender<(Option<ReplicaId>, StorageResponse)>);
+
+impl ReplicaObservationSender {
+    /// Wrap the controller's response queue without granting lifecycle authority.
+    pub fn new(sender: mpsc::UnboundedSender<(Option<ReplicaId>, StorageResponse)>) -> Self {
+        Self(sender)
+    }
+
+    /// Submit query readiness, status, or statistics from the identified replica.
+    /// Query readiness invalidates cached hydration before a fresh status snapshot.
+    pub fn send(&self, replica: ReplicaId, response: StorageResponse) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(
+                response,
+                StorageResponse::QueryReady
+                    | StorageResponse::StatusUpdate(_)
+                    | StorageResponse::StatisticsUpdates(..)
+            ),
+            "not a passive storage observation"
+        );
+        self.0.send((Some(replica), response))?;
+        Ok(())
+    }
+}
 
 #[derive(
     Clone,
@@ -78,10 +94,8 @@ pub enum IntrospectionType {
     /// automatically bump the write frontier from time to time.
     SinkStatusHistory,
     SourceStatusHistory,
+    /// Retained for serialized descriptions. No builtin registers this type.
     ShardMapping,
-
-    Frontiers,
-    ReplicaFrontiers,
 
     ReplicaStatusHistory,
     ReplicaMetricsHistory,
@@ -103,8 +117,10 @@ pub enum IntrospectionType {
     StatementLifecycleHistory,
 
     // Collections written by the compute controller.
+    /// Retained for serialized descriptions. Dependencies are catalog-derived.
     ComputeDependencies,
     ComputeOperatorHydrationStatus,
+    /// Retained for serialized descriptions. Refreshes are catalog-derived.
     ComputeMaterializedViewRefreshes,
     ComputeErrorCounts,
     ComputeHydrationTimes,
@@ -112,6 +128,27 @@ pub enum IntrospectionType {
 
     // Written by the Adapter for tracking AWS PrivateLink Connection Status History
     PrivatelinkConnectionStatusHistory,
+    /// Replica-owned current health. The controller advances the upper but does
+    /// not reconcile these rows or subject them to historical-event retention.
+    StorageStatuses,
+    /// Native compute observations, written by their replica incarnation.
+    ReplicaFrontierObservations,
+    /// Cooperative logical read and durable write frontiers, keyed by shard.
+    StorageFrontierObservations,
+}
+
+impl IntrospectionType {
+    /// Whether the adapter owns this statement-history collection's writer.
+    pub fn is_statement_history(self) -> bool {
+        matches!(
+            self,
+            Self::SessionHistory
+                | Self::PreparedStatementHistory
+                | Self::StatementExecutionHistory
+                | Self::StatementLifecycleHistory
+                | Self::SqlText
+        )
+    }
 }
 
 /// Describes how data is written to the collection.
@@ -128,8 +165,8 @@ pub enum DataSource {
         details: SourceExportDetails,
         data_config: SourceExportDataConfig,
     },
-    /// Data comes from introspection sources, which the controller itself is
-    /// responsible for generating.
+    /// Data comes from introspection sources. Statement histories are written
+    /// by the adapter, while other writers are managed by the controller.
     Introspection(IntrospectionType),
     /// Data comes from the source's remapping/reclock operator.
     Progress,
@@ -195,24 +232,40 @@ pub struct ExportDescription<T = mz_repr::Timestamp> {
     pub instance_id: StorageInstanceId,
 }
 
-#[derive(Debug)]
-pub enum Response {
-    FrontierUpdates(Vec<(GlobalId, Antichain<Timestamp>)>),
-}
-
 /// Metadata that the storage controller must know to properly handle the life
 /// cycle of creating and dropping collections.
 ///
 /// This data should be kept consistent with the state modified using
 /// [`StorageTxn`].
 ///
+/// Collections are structurally shared so updating a catalog candidate copies
+/// only the affected paths, without cloning the complete storage inventory.
+///
 /// n.b. the "txn WAL shard" is also metadata that's persisted, but if we
 /// included it in this struct it would never be read.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct StorageMetadata {
     #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
-    pub collection_metadata: BTreeMap<GlobalId, ShardId>,
-    pub unfinalized_shards: BTreeSet<ShardId>,
+    pub collection_metadata: imbl::OrdMap<GlobalId, ShardId>,
+    pub unfinalized_shards: imbl::OrdSet<ShardId>,
+    /// Metadata-only IDs with no SQL object, including identities awaiting cleanup
+    /// after their last client retires. Only catalog metadata removal ends this
+    /// lifetime. Derived from catalog membership, not separately persisted.
+    pub retained_collections: imbl::OrdSet<GlobalId>,
+    /// Committed permission to compact each collection through this frontier.
+    /// In protected environments, writable registration requires a bound for every
+    /// live and retained ID before opening persist handles. Callers supply complete
+    /// committed metadata, including all aliases of each shard. The meet of their bounds authorizes critical since
+    /// advancement, independently of local dependency and execution accounting.
+    /// Bounds are applied monotonically. A lagging publication cannot restore data
+    /// already compacted, so execution must separately acquire a readable persist lease.
+    /// This contract supports fresh protected environments and same-version recovery,
+    /// not conversion of environments compacted under local-controller authority.
+    /// Unprotected environments may omit bounds and retain local-read-capability
+    /// compaction with envd epoch fencing. The environment mode is selected when
+    /// constructing StorageCollections, never inferred from missing bounds.
+    #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
+    pub compaction_bounds: imbl::OrdMap<GlobalId, Antichain<Timestamp>>,
 }
 
 impl StorageMetadata {
@@ -235,13 +288,16 @@ impl StorageMetadata {
 pub trait StorageTxn {
     /// Retrieve all of the visible storage metadata.
     ///
-    /// The value of this map should be treated as opaque.
+    /// The value of this map should be treated as opaque. Mappings can outlive
+    /// their catalog collections, so their presence does not establish liveness.
     fn get_collection_metadata(&self) -> BTreeMap<GlobalId, ShardId>;
 
     /// Add new storage metadata for a collection.
     ///
     /// Subsequent calls to [`StorageTxn::get_collection_metadata`] must include
-    /// this data.
+    /// this data. A binding removed in a committed transaction must never be
+    /// readmitted with the same `(GlobalId, ShardId)`. Table registration and
+    /// observed-frontier retirement rely on that exact-binding lifetime.
     fn insert_collection_metadata(
         &mut self,
         s: BTreeMap<GlobalId, ShardId>,
@@ -249,8 +305,9 @@ pub trait StorageTxn {
 
     /// Remove the metadata associated with the identified collections.
     ///
-    /// Subsequent calls to [`StorageTxn::get_collection_metadata`] must not
-    /// include these keys.
+    /// Client-referenced mappings may be preserved. Return only actually removed
+    /// mappings, which subsequent calls to [`StorageTxn::get_collection_metadata`]
+    /// must not include.
     fn delete_collection_metadata(&mut self, ids: BTreeSet<GlobalId>) -> Vec<(GlobalId, ShardId)>;
 
     /// Retrieve the durable set of shards recorded as unfinalized.
@@ -277,8 +334,6 @@ pub trait StorageTxn {
     fn write_txn_wal_shard(&mut self, shard: ShardId) -> Result<(), StorageError>;
 }
 
-pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
-
 /// A predicate for a `Row` filter.
 pub type RowPredicate = Box<dyn Fn(&Row) -> bool + Send + Sync>;
 
@@ -303,45 +358,47 @@ impl StorageWriteOp {
     }
 }
 
-/// Metadata required to register a table with the txns shard.
-#[derive(Debug, Clone)]
-pub struct TableRegistration {
-    pub id: GlobalId,
-    pub data_shard: ShardId,
-    pub relation_desc: RelationDesc,
+/// A binding and its logical compaction permission from one committed prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedCollectionMetadata {
+    pub shard: ShardId,
+    /// Missing permission is unknown. An explicitly empty frontier is completed.
+    pub compaction_bound: Option<Antichain<Timestamp>>,
 }
 
-/// Queues txns-shard operations on the storage table worker.
+/// Certifies exact storage bindings for shared frontier observations.
 ///
-/// The adapter's group committer is the sole runtime caller, preserving FIFO order across appends,
-/// registrations, and forgets. On [`StorageError::InvalidUppers`], the writable implementation
-/// restores its bookkeeping and the caller must retry at a fresh timestamp.
-pub trait TableWriteHandle: Debug + Send + Sync {
-    /// Appends `commands` at `write_ts` and advances all registered tables to `advance_to`.
-    fn append(
+/// Callers must observe shared rows before invoking this method and pass their
+/// exact bindings. Matching bindings and bounds may come from a cached committed
+/// prefix. Absence or mismatch requires a prefix freshly fetched after this call.
+/// Native observations follow committed binding admission, and a deleted exact
+/// `(GlobalId, ShardId)` binding must never be readmitted. Under that contract,
+/// absence or a different shard certifies retirement of the observed binding.
+/// An error never authorizes deletion. This does not authorize data writes or reads.
+#[async_trait]
+pub trait CollectionMetadataCertifier: Debug + Send + Sync {
+    async fn collection_metadata_for_observations(
         &self,
-        write_ts: Timestamp,
-        advance_to: Timestamp,
-        commands: Vec<(GlobalId, Vec<TableData>)>,
-    ) -> oneshot::Receiver<Result<(), StorageError>>;
-
-    /// Registers `tables` at `register_ts`.
-    fn register(
-        &self,
-        register_ts: Timestamp,
-        tables: Vec<TableRegistration>,
-    ) -> oneshot::Receiver<Result<(), StorageError>>;
-
-    /// Forgets registered `ids` at `forget_ts`, ignoring unknown IDs.
-    fn forget(
-        &self,
-        forget_ts: Timestamp,
-        ids: Vec<GlobalId>,
-    ) -> oneshot::Receiver<Result<(), StorageError>>;
+        bindings: &BTreeSet<(GlobalId, ShardId)>,
+    ) -> Result<BTreeMap<GlobalId, CertifiedCollectionMetadata>, anyhow::Error>;
 }
 
+/// Controls local storage enactment.
+///
+/// Lifecycle methods take `publish_status_history` separately from enactment.
+/// Only the successful catalog committer may set it to true for its effects.
+/// Followers and join/restart reconstruction must pass false, while still
+/// applying all local effects. Publication remains subject to read-only mode.
+/// This history permits missing events after publisher failure and unordered
+/// publication across commits. It is not authority for current catalog state.
 #[async_trait(?Send)]
 pub trait StorageController: Debug {
+    /// Installs catalog certification before native introspection starts.
+    fn set_collection_metadata_certifier(
+        &mut self,
+        certifier: Arc<dyn CollectionMetadataCertifier>,
+    );
+
     /// Marks the end of any initialization commands.
     ///
     /// The implementor may wait for this method to be called before implementing prior commands,
@@ -351,19 +408,6 @@ pub trait StorageController: Debug {
 
     /// Update storage configuration with new parameters.
     fn update_parameters(&mut self, config_params: StorageParameters);
-
-    /// Replaces the per-replica dyncfg overrides for the given instances.
-    ///
-    /// This only stores the overrides; callers should follow with a
-    /// configuration push (e.g. [`Self::update_parameters`]) so existing
-    /// replicas observe the new values. Instances absent from `overrides` have
-    /// their overrides cleared, so a replica that no longer has an override
-    /// reverts to the environment-wide configuration. Used by the scoped
-    /// feature flags (replica-local) layer.
-    fn update_replica_dyncfg_overrides(
-        &mut self,
-        overrides: BTreeMap<StorageInstanceId, BTreeMap<ReplicaId, ConfigUpdates>>,
-    );
 
     /// Get the current configuration, including parameters updated with `update_parameters`.
     fn config(&self) -> &StorageConfiguration;
@@ -458,23 +502,19 @@ pub trait StorageController: Debug {
         workload_class: Option<String>,
     );
 
-    /// Connects the storage instance to the specified replica.
-    ///
-    /// If the storage instance is already attached to a replica, communication
-    /// with that replica is severed in favor of the new replica.
-    ///
-    /// In the future, this API will be adjusted to support active replication
-    /// of storage instances (i.e., multiple replicas attached to a given
-    /// storage instance).
-    fn connect_replica(
+    /// Registers native replica membership without constructing a lifecycle transport.
+    fn register_replica(&mut self, instance_id: StorageInstanceId, replica_id: ReplicaId);
+
+    /// Accept passive query-protocol observations without attaching a lifecycle client.
+    fn replica_observations(&self) -> ReplicaObservationSender;
+
+    /// Disconnects the storage instance from the specified replica.
+    fn drop_replica(
         &mut self,
         instance_id: StorageInstanceId,
         replica_id: ReplicaId,
-        location: ClusterReplicaLocation,
+        publish_status_history: bool,
     );
-
-    /// Disconnects the storage instance from the specified replica.
-    fn drop_replica(&mut self, instance_id: StorageInstanceId, replica_id: ReplicaId);
 
     /// Across versions of Materialize the nullability of columns for some objects can change based
     /// on updates to our optimizer.
@@ -488,15 +528,10 @@ pub trait StorageController: Debug {
         collections: Vec<(GlobalId, RelationDesc)>,
     ) -> Result<(), StorageError>;
 
-    /// Create the sources described in the individual RunIngestionCommand commands.
+    /// Registers collection metadata and adapter-owned introspection writers.
     ///
-    /// Each command carries the source id, the source description, and any associated metadata
-    /// needed to ingest the particular source.
-    ///
-    /// This command installs collection state for the indicated sources, and they are
-    /// now valid to use in queries at times beyond the initial `since` frontiers. Each
-    /// collection also acquires a read capability at this frontier, which will need to
-    /// be repeatedly downgraded with `allow_compaction()` to permit compaction.
+    /// This does not start maintained execution. Replicas follow the committed
+    /// catalog, which also authorizes compaction through StorageCollections.
     ///
     /// This method is NOT idempotent; It can fail between processing of different
     /// collections and leave the controller in an inconsistent state. It is almost
@@ -508,19 +543,21 @@ pub trait StorageController: Debug {
     /// collections are a table (i.e. all materialized views, sources, etc).
     ///
     /// This sets up storage but does not register tables in the txns shard. Runtime registration
-    /// must go through the adapter's group committer. Bootstrap uses
-    /// [`Self::register_table_collections`].
+    /// must go through the adapter's group committer. Bootstrap registers tables through
+    /// the adapter's table writer.
     async fn create_collections(
         &mut self,
         storage_metadata: &StorageMetadata,
         register_ts: Option<Timestamp>,
         collections: Vec<(GlobalId, CollectionDescription)>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError> {
         self.create_collections_for_bootstrap(
             storage_metadata,
             register_ts,
             collections,
             &BTreeSet::new(),
+            publish_status_history,
         )
         .await
     }
@@ -535,18 +572,7 @@ pub trait StorageController: Debug {
         register_ts: Option<Timestamp>,
         collections: Vec<(GlobalId, CollectionDescription)>,
         migrated_storage_collections: &BTreeSet<GlobalId>,
-    ) -> Result<(), StorageError>;
-
-    /// Check that the ingestion associated with `id` can use the provided
-    /// [`SourceDesc`].
-    ///
-    /// Note that this check is optimistic and its return of `Ok(())` does not
-    /// guarantee that subsequent calls to `alter_ingestion_source_desc` are
-    /// guaranteed to succeed.
-    fn check_alter_ingestion_source_desc(
-        &mut self,
-        ingestion_id: GlobalId,
-        source_desc: &SourceDesc,
+        publish_status_history: bool,
     ) -> Result<(), StorageError>;
 
     /// Alters each identified ingestion to use the correlated [`SourceDesc`].
@@ -572,57 +598,19 @@ pub trait StorageController: Debug {
     /// Runtime registration must go through the adapter's group committer.
     async fn alter_table_desc(
         &mut self,
+        storage_metadata: &StorageMetadata,
         existing_collection: GlobalId,
         new_collection: GlobalId,
         new_desc: RelationDesc,
         expected_version: RelationVersion,
     ) -> Result<(), StorageError>;
 
-    /// Registers the `DataSource::Table` collections among `ids` during bootstrap.
-    ///
-    /// Runtime registration must go through the adapter's group committer. In read-only mode, only
-    /// migrated tables are registered.
-    async fn register_table_collections(
-        &mut self,
-        register_ts: Timestamp,
-        ids: Vec<GlobalId>,
-    ) -> Result<(), StorageError>;
-
-    /// Returns registration metadata for the `DataSource::Table` collections among `ids`.
-    ///
-    /// Other data sources are ignored.
-    fn table_registrations(
-        &self,
-        ids: Vec<GlobalId>,
-    ) -> Result<Vec<TableRegistration>, StorageError>;
-
-    /// Returns the `DataSource::Table` IDs among `ids`.
-    fn txns_table_ids(&self, ids: Vec<GlobalId>) -> Result<Vec<GlobalId>, StorageError>;
-
-    /// Acquire an immutable reference to the export state, should it exist.
-    fn export(&self, id: GlobalId) -> Result<&ExportState, StorageError>;
-
-    /// Acquire a mutable reference to the export state, should it exist.
-    fn export_mut(&mut self, id: GlobalId) -> Result<&mut ExportState, StorageError>;
-
-    /// Create a oneshot ingestion.
-    async fn create_oneshot_ingestion(
-        &mut self,
-        ingestion_id: uuid::Uuid,
-        collection_id: GlobalId,
-        instance_id: StorageInstanceId,
-        request: OneshotIngestionRequest,
-        result_tx: OneshotResultCallback<ProtoBatch>,
-    ) -> Result<(), StorageError>;
-
-    /// Cancel a oneshot ingestion.
-    fn cancel_oneshot_ingestion(&mut self, ingestion_id: uuid::Uuid) -> Result<(), StorageError>;
-
     /// Alter the sink identified by the given id to match the provided `ExportDescription`.
     async fn alter_export(
         &mut self,
         id: GlobalId,
         export: ExportDescription,
+        publish_status_history: bool,
     ) -> Result<(), StorageError>;
 
     /// For each identified export, alter its [`StorageSinkConnection`].
@@ -639,6 +627,7 @@ pub trait StorageController: Debug {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError>;
 
     /// Drops the read capability for the sources and allows their resources to be reclaimed.
@@ -646,6 +635,7 @@ pub trait StorageController: Debug {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError>;
 
     /// Drops the read capability for the sinks and allows their resources to be reclaimed.
@@ -653,6 +643,7 @@ pub trait StorageController: Debug {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError>;
 
     /// Drops the read capability for the sinks and allows their resources to be reclaimed.
@@ -669,6 +660,7 @@ pub trait StorageController: Debug {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     );
 
     /// Drops the read capability for the sources and allows their resources to be reclaimed.
@@ -685,34 +677,8 @@ pub trait StorageController: Debug {
         &mut self,
         storage_metadata: &StorageMetadata,
         identifiers: Vec<GlobalId>,
+        publish_status_history: bool,
     ) -> Result<(), StorageError>;
-
-    /// Appends to tables during bootstrap.
-    ///
-    /// Runtime writes must go through the adapter's group committer. The returned receiver resolves
-    /// when the atomic write completes.
-    fn append_table(
-        &mut self,
-        write_ts: Timestamp,
-        advance_to: Timestamp,
-        commands: Vec<(GlobalId, Vec<TableData>)>,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), StorageError>>, StorageError>;
-
-    /// Returns the process-lifetime storage mechanism used by the adapter's group committer.
-    fn table_write_handle(&self) -> Arc<dyn TableWriteHandle>;
-
-    /// Returns a [`MonotonicAppender`] which is a channel that can be used to monotonically
-    /// append to the specified [`GlobalId`].
-    fn monotonic_appender(&self, id: GlobalId) -> Result<MonotonicAppender, StorageError>;
-
-    /// Returns a shared [`WebhookStatistics`] which can be used to report user-facing
-    /// statistics for this given webhhook, specified by the [`GlobalId`].
-    ///
-    // This is used to support a fairly special case, where a source needs to report statistics
-    // from outside the ordinary controller-clusterd path. Its possible to merge this with
-    // `monotonic_appender`, whose only current user is webhooks, but given that they will
-    // likely be moved to clusterd, we just leave this a special case.
-    fn webhook_statistics(&self, id: GlobalId) -> Result<Arc<WebhookStatistics>, StorageError>;
 
     /// Waits until the controller is ready to process a response.
     ///
@@ -725,24 +691,7 @@ pub trait StorageController: Debug {
     async fn ready(&mut self);
 
     /// Processes the work queued by [`StorageController::ready`].
-    fn process(
-        &mut self,
-        storage_metadata: &StorageMetadata,
-    ) -> Result<Option<Response>, anyhow::Error>;
-
-    /// Exposes the internal state of the data shard for debugging and QA.
-    ///
-    /// We'll be thoughtful about making unnecessary changes, but the **output
-    /// of this method needs to be gated from users**, so that it's not subject
-    /// to our backward compatibility guarantees.
-    ///
-    /// TODO: Ideally this would return `impl Serialize` so the caller can do
-    /// with it what they like, but that doesn't work in traits yet. The
-    /// workaround (an associated type) doesn't work because persist doesn't
-    /// want to make the type public. In the meantime, move the `serde_json`
-    /// call from the single user into this method.
-    async fn inspect_persist_state(&self, id: GlobalId)
-    -> Result<serde_json::Value, anyhow::Error>;
+    fn process(&mut self) -> Result<(), anyhow::Error>;
 
     /// Records append-only updates for the given introspection type.
     ///
@@ -785,12 +734,6 @@ pub trait StorageController: Debug {
         &self,
         type_: IntrospectionType,
     ) -> mpsc::UnboundedSender<(StorageWriteOp, oneshot::Sender<Result<(), StorageError>>)>;
-
-    async fn real_time_recent_timestamp(
-        &self,
-        source_ids: BTreeSet<GlobalId>,
-        timeout: Duration,
-    ) -> Result<BoxFuture<Result<Timestamp, StorageError>>, StorageError>;
 
     /// Returns the state of the [`StorageController`] formatted as JSON.
     fn dump(&self) -> Result<serde_json::Value, anyhow::Error>;
@@ -839,68 +782,6 @@ impl From<NonZeroI64> for PersistEpoch {
     }
 }
 
-/// State maintained about individual exports.
-#[derive(Debug)]
-pub struct ExportState {
-    /// Really only for keeping track of changes to the `derived_since`.
-    pub read_capabilities: MutableAntichain<Timestamp>,
-
-    /// The cluster this export is associated with.
-    pub cluster_id: StorageInstanceId,
-
-    /// The current since frontier, derived from `write_frontier` using
-    /// `hold_policy`.
-    pub derived_since: Antichain<Timestamp>,
-
-    /// The read holds that this export has on its dependencies (its input and itself). When
-    /// the upper of the export changes, we downgrade this, which in turn
-    /// downgrades holds we have on our dependencies' sinces.
-    pub read_holds: [ReadHold; 2],
-
-    /// The policy to use to downgrade `self.read_capability`.
-    pub read_policy: ReadPolicy,
-
-    /// Reported write frontier.
-    pub write_frontier: Antichain<Timestamp>,
-}
-
-impl ExportState {
-    pub fn new(
-        cluster_id: StorageInstanceId,
-        read_hold: ReadHold,
-        self_hold: ReadHold,
-        write_frontier: Antichain<Timestamp>,
-        read_policy: ReadPolicy,
-    ) -> Self {
-        let mut dependency_since = Antichain::from_elem(Timestamp::MIN);
-        for read_hold in [&read_hold, &self_hold] {
-            dependency_since.join_assign(read_hold.since());
-        }
-        Self {
-            read_capabilities: MutableAntichain::from(dependency_since.borrow()),
-            cluster_id,
-            derived_since: dependency_since,
-            read_holds: [read_hold, self_hold],
-            read_policy,
-            write_frontier,
-        }
-    }
-
-    /// Returns the cluster to which the export is bound.
-    pub fn cluster_id(&self) -> StorageInstanceId {
-        self.cluster_id
-    }
-
-    /// Returns the cluster to which the export is bound.
-    pub fn input_hold(&self) -> &ReadHold {
-        &self.read_holds[0]
-    }
-
-    /// Returns whether the export was dropped.
-    pub fn is_dropped(&self) -> bool {
-        self.read_holds.iter().all(|h| h.since().is_empty())
-    }
-}
 /// A channel that allows you to append a set of updates to a pre-defined [`GlobalId`].
 ///
 /// See `CollectionManager::monotonic_appender` to acquire a [`MonotonicAppender`].
@@ -1038,7 +919,52 @@ mod tests {
     use super::*;
 
     #[mz_ore::test]
+    fn storage_metadata_snapshot_and_serialization() {
+        let id = GlobalId::User(1);
+        let alias = GlobalId::User(2);
+        let shard = ShardId::new();
+        let bound = Antichain::from_elem(Timestamp::from(5));
+        let metadata = std::sync::Arc::new(StorageMetadata {
+            collection_metadata: [(alias, shard), (id, shard)].into_iter().collect(),
+            unfinalized_shards: [shard].into_iter().collect(),
+            retained_collections: [alias, id].into_iter().collect(),
+            compaction_bounds: [(alias, bound.clone()), (id, bound.clone())]
+                .into_iter()
+                .collect(),
+        });
+        let expected = serde_json::json!({
+            "collection_metadata": {id.to_string(): shard, alias.to_string(): shard},
+            "unfinalized_shards": [shard],
+            "retained_collections": [id, alias],
+            "compaction_bounds": {id.to_string(): bound, alias.to_string(): bound},
+        });
+        assert_eq!(serde_json::to_value(&metadata).unwrap(), expected);
+
+        let mut candidate = std::sync::Arc::clone(&metadata);
+        let changed = std::sync::Arc::make_mut(&mut candidate);
+        changed.collection_metadata.remove(&id);
+        changed.unfinalized_shards.remove(&shard);
+        changed.retained_collections.remove(&id);
+        changed
+            .compaction_bounds
+            .insert(id, Antichain::from_elem(Timestamp::from(10)));
+
+        assert_eq!(serde_json::to_value(&metadata).unwrap(), expected);
+        assert_eq!(candidate.get_collection_shard(alias).unwrap(), shard);
+        assert!(!candidate.collection_metadata.contains_key(&id));
+        assert!(candidate.unfinalized_shards.is_empty());
+        assert!(!candidate.retained_collections.contains(&id));
+        assert!(candidate.retained_collections.contains(&alias));
+        assert_eq!(candidate.compaction_bounds[&alias], bound);
+        assert_eq!(
+            candidate.compaction_bounds[&id],
+            Antichain::from_elem(Timestamp::from(10))
+        );
+    }
+
+    #[mz_ore::test]
     fn lag_writes_by_zero() {
+        use mz_storage_types::read_policy::ReadPolicy;
         let policy =
             ReadPolicy::lag_writes_by(mz_repr::Timestamp::default(), mz_repr::Timestamp::default());
         let write_frontier = Antichain::from_elem(mz_repr::Timestamp::from(5));
