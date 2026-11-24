@@ -7586,6 +7586,7 @@ dependencies = [
  "custom-labels",
  "mz-clusterd",
  "mz-environmentd",
+ "mz-pubsubd",
 ]
 
 [[package]]
