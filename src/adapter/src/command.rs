@@ -13,7 +13,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use derivative::Derivative;
 use enum_kinds::EnumKind;
 use futures::Stream;
@@ -22,7 +21,6 @@ use mz_auth::password::Password;
 use mz_cluster_client::ReplicaId;
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::DataflowDescription;
-use mz_controller_types::ClusterId;
 use mz_expr::RowSetFinishing;
 use mz_ore::collections::CollectionExt;
 use mz_ore::soft_assert_no_log;
@@ -63,9 +61,7 @@ use crate::statement_logging::{
 use crate::statement_logging::{StatementLoggingId, WatchSetCreation};
 use crate::util::Transmittable;
 use crate::webhook::AppendWebhookResponse;
-use crate::{
-    AdapterNotice, AppendWebhookError, CollectionIdBundle, ReadHolds, TimestampExplanation,
-};
+use crate::{AdapterNotice, AppendWebhookError, CollectionIdBundle, ReadHolds};
 
 /// A handle for pgwire to stream raw byte chunks to the coordinator's
 /// parallel background batch builder tasks during COPY FROM STDIN.
@@ -84,12 +80,18 @@ pub struct CopyFromStdinWriter {
 #[derive(Debug)]
 pub struct CatalogSnapshot {
     pub catalog: Arc<Catalog>,
+    /// A certified durable prefix, when explicitly requested.
+    pub durable_upper: Option<Result<mz_repr::Timestamp, AdapterError>>,
 }
 
 #[derive(Debug)]
 pub enum Command {
     CatalogSnapshot {
         tx: oneshot::Sender<CatalogSnapshot>,
+        include_durable_upper: bool,
+        /// Certify an applied prefix through this timestamp for query planning.
+        /// This does not announce completion of a table write.
+        through: Option<mz_repr::Timestamp>,
     },
 
     Startup {
@@ -244,13 +246,13 @@ pub enum Command {
         tx: oneshot::Sender<Result<serde_json::Value, anyhow::Error>>,
     },
 
-    GetComputeInstanceClient {
-        instance_id: ComputeInstanceId,
+    /// Establishes durable coverage on a query client's local acquisition miss.
+    AcquireClientReadProtection {
+        incarnation: u64,
+        bundle: CollectionIdBundle,
+        read_ts: Option<mz_repr::Timestamp>,
         tx: oneshot::Sender<
-            Result<
-                mz_compute_client::controller::instance_client::InstanceClient,
-                mz_compute_client::controller::error::InstanceMissing,
-            >,
+            Result<(ReadHolds, timely::progress::Antichain<mz_repr::Timestamp>), AdapterError>,
         >,
     },
 
@@ -280,6 +282,7 @@ pub enum Command {
     },
 
     ExecuteSlowPathPeek {
+        catalog: Arc<Catalog>,
         dataflow_plan: Box<PeekDataflowPlan>,
         determination: TimestampDetermination,
         finishing: RowSetFinishing,
@@ -297,6 +300,7 @@ pub enum Command {
     },
 
     ExecuteSubscribe {
+        catalog: Arc<Catalog>,
         df_desc: DataflowDescription<mz_compute_types::plan::LirRelationExpr>,
         dependency_ids: BTreeSet<GlobalId>,
         cluster_id: ComputeInstanceId,
@@ -322,6 +326,7 @@ pub enum Command {
     },
 
     ExecuteCopyTo {
+        catalog: Arc<Catalog>,
         df_desc: Box<DataflowDescription<mz_compute_types::plan::LirRelationExpr>>,
         compute_instance: ComputeInstanceId,
         target_replica: Option<ReplicaId>,
@@ -362,16 +367,14 @@ pub enum Command {
         conn_id: ConnectionId,
         cluster_id: mz_controller_types::ClusterId,
         depends_on: BTreeSet<GlobalId>,
-        is_fast_path: bool,
         /// If statement logging is enabled, contains all info needed for installing watch sets
         /// and logging the statement execution.
         watch_set: Option<WatchSetCreation>,
         tx: oneshot::Sender<Result<(), AdapterError>>,
     },
 
-    /// Unregister and retire a pending peek that was registered but then
-    /// failed to issue, ending its statement-logging execution with the given
-    /// reason.
+    /// Unregister and retire frontend-owned execution, including completed
+    /// query-client peeks and peeks that failed to issue.
     ///
     /// Registration handed ownership of end-of-execution logging to the
     /// coordinator, so the frontend must not log the end itself. If a
@@ -383,17 +386,6 @@ pub enum Command {
         tx: oneshot::Sender<()>,
     },
 
-    /// Generate a timestamp explanation.
-    /// This is used when `emit_timestamp_notice` is enabled.
-    ExplainTimestamp {
-        conn_id: ConnectionId,
-        session_wall_time: DateTime<Utc>,
-        cluster_id: ClusterId,
-        id_bundle: CollectionIdBundle,
-        determination: TimestampDetermination,
-        tx: oneshot::Sender<TimestampExplanation>,
-    },
-
     /// Statement logging event from frontend peek sequencing.
     /// No response channel needed - this is fire-and-forget.
     FrontendStatementLogging(FrontendStatementLoggingEvent),
@@ -401,10 +393,11 @@ pub enum Command {
     /// Registers a connection-scoped cancellation watch and returns a receiver
     /// that becomes `true` when cancellation is requested for the connection.
     ///
-    /// Registration always installs a fresh channel, so the caller cannot
-    /// observe a cancellation aimed at an earlier statement.
+    /// New outer statements reset the channel. Continuations retain any
+    /// cancellation already requested for the execution they belong to.
     RegisterConnectionCancelWatch {
         conn_id: ConnectionId,
+        reset: bool,
         tx: oneshot::Sender<watch::Receiver<bool>>,
     },
 
@@ -413,6 +406,7 @@ pub enum Command {
     /// frontend-sequenced read-then-write (DELETE/UPDATE/INSERT...SELECT)
     /// operations via OCC.
     CreateInternalSubscribe {
+        catalog: Arc<Catalog>,
         df_desc: Box<LirDataflowDescription>,
         cluster_id: ComputeInstanceId,
         replica_id: Option<ReplicaId>,
@@ -492,7 +486,7 @@ impl Command {
             | Command::RetireExecute { .. }
             | Command::CheckConsistency { .. }
             | Command::Dump { .. }
-            | Command::GetComputeInstanceClient { .. }
+            | Command::AcquireClientReadProtection { .. }
             | Command::GetOracle { .. }
             | Command::DetermineRealTimeRecentTimestamp { .. }
             | Command::GetTransactionReadHoldsBundle { .. }
@@ -505,7 +499,6 @@ impl Command {
             | Command::LookupConnection { .. }
             | Command::RegisterFrontendPeek { .. }
             | Command::UnregisterFrontendPeek { .. }
-            | Command::ExplainTimestamp { .. }
             | Command::FrontendStatementLogging(..)
             | Command::InjectAuditEvents { .. }
             | Command::RegisterConnectionCancelWatch { .. }
@@ -537,7 +530,7 @@ impl Command {
             | Command::RetireExecute { .. }
             | Command::CheckConsistency { .. }
             | Command::Dump { .. }
-            | Command::GetComputeInstanceClient { .. }
+            | Command::AcquireClientReadProtection { .. }
             | Command::GetOracle { .. }
             | Command::DetermineRealTimeRecentTimestamp { .. }
             | Command::GetTransactionReadHoldsBundle { .. }
@@ -550,7 +543,6 @@ impl Command {
             | Command::LookupConnection { .. }
             | Command::RegisterFrontendPeek { .. }
             | Command::UnregisterFrontendPeek { .. }
-            | Command::ExplainTimestamp { .. }
             | Command::FrontendStatementLogging(..)
             | Command::InjectAuditEvents { .. }
             | Command::RegisterConnectionCancelWatch { .. }
@@ -588,8 +580,7 @@ pub struct StartupResponse {
     /// Map of (name, VarInput::Flat) tuples of session default variables that should be set.
     pub session_defaults: BTreeMap<String, OwnedVarInput>,
     pub catalog: Arc<Catalog>,
-    pub storage_collections:
-        Arc<dyn mz_storage_client::storage_collections::StorageCollections + Send + Sync>,
+    pub(crate) query_client: Arc<crate::query_client::QueryClient>,
     pub transient_id_gen: Arc<TransientIdGen>,
     pub optimizer_metrics: OptimizerMetrics,
     pub persist_client: PersistClient,
@@ -600,9 +591,6 @@ pub struct StartupResponse {
     /// Requests a group commit, which is how the frontend asks for the write
     /// timeline to advance without having anything to write.
     pub group_commit_notifier: crate::coord::appends::GroupCommitNotifier,
-    /// Whether the coordinator is in read-only mode (e.g. during 0dt upgrades).
-    /// The frontend path must reject mutations when this is true.
-    pub read_only: bool,
 }
 
 #[derive(Derivative)]
@@ -629,7 +617,7 @@ impl Transmittable for StartupResponse {
     }
 }
 
-/// The response to [`SessionClient::dump_catalog`](crate::SessionClient::dump_catalog).
+/// A JSON-encoded catalog snapshot.
 #[derive(Debug, Clone)]
 pub struct CatalogDump(String);
 
@@ -662,6 +650,12 @@ impl Transmittable for SystemVars {
 #[derivative(Debug)]
 #[enum_kind(ExecuteResponseKind, derive(PartialOrd, Ord))]
 pub enum ExecuteResponse {
+    /// Adapter creation was committed, without waiting for process readiness.
+    CreatedAdapter,
+    /// Adapter removal was committed, without waiting for process teardown.
+    DroppedAdapter,
+    /// The adapter declaration was renamed without changing its identity.
+    RenamedAdapter,
     /// The default privileges were altered.
     AlteredDefaultPrivileges,
     /// The requested object was altered.
@@ -880,6 +874,9 @@ impl TryInto<ExecuteResponse> for ExecuteResponseKind {
             ExecuteResponseKind::CreatedConnection => Ok(ExecuteResponse::CreatedConnection),
             ExecuteResponseKind::CreatedDatabase => Ok(ExecuteResponse::CreatedDatabase),
             ExecuteResponseKind::CreatedSchema => Ok(ExecuteResponse::CreatedSchema),
+            ExecuteResponseKind::CreatedAdapter => Ok(ExecuteResponse::CreatedAdapter),
+            ExecuteResponseKind::DroppedAdapter => Ok(ExecuteResponse::DroppedAdapter),
+            ExecuteResponseKind::RenamedAdapter => Ok(ExecuteResponse::RenamedAdapter),
             ExecuteResponseKind::CreatedRole => Ok(ExecuteResponse::CreatedRole),
             ExecuteResponseKind::CreatedCluster => Ok(ExecuteResponse::CreatedCluster),
             ExecuteResponseKind::CreatedClusterReplica => {
@@ -947,6 +944,9 @@ impl ExecuteResponse {
             CreatedConnection { .. } => Some("CREATE CONNECTION".into()),
             CreatedDatabase { .. } => Some("CREATE DATABASE".into()),
             CreatedSchema { .. } => Some("CREATE SCHEMA".into()),
+            CreatedAdapter => Some("CREATE ADAPTER".into()),
+            DroppedAdapter => Some("DROP ADAPTER".into()),
+            RenamedAdapter => Some("ALTER ADAPTER".into()),
             CreatedRole => Some("CREATE ROLE".into()),
             CreatedCluster { .. } => Some("CREATE CLUSTER".into()),
             CreatedClusterReplica { .. } => Some("CREATE CLUSTER REPLICA".into()),
@@ -1041,6 +1041,9 @@ impl ExecuteResponse {
             CreateConnection => &[CreatedConnection],
             CreateDatabase => &[CreatedDatabase],
             CreateSchema => &[CreatedSchema],
+            CreateAdapter => &[CreatedAdapter],
+            DropAdapter => &[DroppedAdapter],
+            AlterAdapterRename => &[RenamedAdapter],
             CreateRole => &[CreatedRole],
             CreateCluster => &[CreatedCluster],
             CreateClusterReplica => &[CreatedClusterReplica],

@@ -1389,14 +1389,14 @@ impl TransactionStatus {
                     }
                     TransactionOps::DDL {
                         ops: og_ops,
-                        revision: og_revision,
+                        transient_revision: og_revision,
                         state: og_state,
                         side_effects,
                         snapshot: og_snapshot,
                     } => match add_ops {
                         TransactionOps::DDL {
                             ops: new_ops,
-                            revision: new_revision,
+                            transient_revision: new_revision,
                             side_effects: mut net_new_side_effects,
                             state: new_state,
                             snapshot: new_snapshot,
@@ -1528,6 +1528,16 @@ impl From<&TransactionStatus> for TransactionCode {
     }
 }
 
+/// An owned DDL completion effect, run once after durable commit.
+pub(crate) type DdlSideEffect = Box<
+    dyn for<'a> FnOnce(
+            &'a mut Coordinator,
+            Option<&'a mut ExecuteContext>,
+        ) -> Pin<Box<dyn Future<Output = ()> + 'a>>
+        + Send
+        + Sync,
+>;
+
 /// The type of operation being performed by the transaction.
 ///
 /// This is needed because we currently do not allow mixing reads and writes in
@@ -1573,18 +1583,9 @@ pub enum TransactionOps {
         state: CatalogState,
         /// A list of side effects that should be executed if this DDL transaction commits.
         #[derivative(Debug = "ignore")]
-        side_effects: Vec<
-            Box<
-                dyn for<'a> FnOnce(
-                        &'a mut Coordinator,
-                        Option<&'a mut ExecuteContext>,
-                    ) -> Pin<Box<dyn Future<Output = ()> + 'a>>
-                    + Send
-                    + Sync,
-            >,
-        >,
-        /// Transient revision of the `Catalog` when this transaction started.
-        revision: u64,
+        side_effects: Vec<DdlSideEffect>,
+        /// [`mz_catalog::catalog::Catalog::transient_revision`] when this transaction started.
+        transient_revision: u64,
         /// Snapshot of the durable transaction state after the last dry run.
         /// Used to initialize the next dry run's transaction so it starts
         /// in sync with the accumulated `state`. `None` for the first

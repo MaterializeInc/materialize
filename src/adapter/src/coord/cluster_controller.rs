@@ -43,7 +43,6 @@ use mz_cluster_controller::ctx::{
 };
 use mz_cluster_controller::strategy::duration_to_ts;
 use mz_compute_types::config::ComputeReplicaConfig;
-use mz_controller::clusters::ClusterStatus;
 use mz_controller_types::{ClusterId, ReplicaId};
 use mz_ore::task::spawn;
 use mz_repr::Timestamp;
@@ -51,8 +50,43 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 use crate::catalog::{DropObjectInfo, Op, ReplicaCreateDropReason};
-use crate::coord::{ClusterReplicaStatuses, Coordinator, Message};
+use crate::coord::ddl::CatalogTransactionState;
+use crate::coord::{Coordinator, Message};
 use crate::error::AdapterError;
+
+fn matches_declaration_config(
+    replica: &mz_catalog::memory::objects::ClusterReplica,
+    declaration: &mz_catalog::durable::ClusterReplicaDeclaration,
+) -> bool {
+    let physical: mz_catalog::durable::ClusterReplica = replica.clone().into();
+    physical.cluster_id == declaration.cluster_id
+        && physical.name == declaration.name
+        && physical.owner_id == declaration.owner_id
+        && physical.config == declaration.config
+}
+
+/// Preparation belongs to its background cluster owner between coordinator turns.
+#[derive(Debug)]
+pub struct PreparedClusterApply {
+    revision: u64,
+    ops: Vec<Op>,
+    transaction: Option<CatalogTransactionState>,
+}
+
+#[derive(Debug)]
+pub enum ClusterApplyWork {
+    Decisions(Vec<Decision>),
+    Prepared(Box<PreparedClusterApply>),
+}
+
+#[derive(Debug)]
+pub enum ClusterApplyResponse {
+    Complete(ApplyOutcome),
+    Retry {
+        prepared: Box<PreparedClusterApply>,
+        delay: Duration,
+    },
+}
 
 /// A request the controller task marshals to the Coordinator to satisfy one
 /// [`ClusterControllerCtx`] call. Each variant carries a oneshot for the reply.
@@ -108,8 +142,8 @@ pub enum ClusterControllerRequest {
     RefreshWindowReadTs { tx: oneshot::Sender<Timestamp> },
     /// Apply a tick's batch of decisions under their compare-and-append guards.
     Apply {
-        decisions: Vec<Decision>,
-        tx: oneshot::Sender<ApplyOutcome>,
+        work: ClusterApplyWork,
+        tx: oneshot::Sender<ClusterApplyResponse>,
     },
     /// The current configured reconcile cadence. Read once per tick so a runtime
     /// change to `cluster_controller_tick_interval` takes effect without a
@@ -255,11 +289,24 @@ impl ClusterControllerCtx for CoordCtx {
     }
 
     async fn apply(&mut self, decisions: Vec<Decision>) -> ApplyOutcome {
-        self.request(|tx| ClusterControllerRequest::Apply { decisions, tx })
-            .await
-            // A lost reply means shutdown; treat as rejected so we make no
-            // further claims about the catalog state.
-            .unwrap_or(ApplyOutcome::Rejected)
+        let mut work = ClusterApplyWork::Decisions(decisions);
+        loop {
+            match self
+                .request(|tx| ClusterControllerRequest::Apply { work, tx })
+                .await
+            {
+                Some(ClusterApplyResponse::Complete(outcome)) => return outcome,
+                Some(ClusterApplyResponse::Retry { prepared, delay }) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = self.internal_cmd_tx.closed() => return ApplyOutcome::Rejected,
+                    }
+                    work = ClusterApplyWork::Prepared(prepared);
+                }
+                // A lost reply does not establish whether a write committed.
+                None => return ApplyOutcome::Rejected,
+            }
+        }
     }
 }
 
@@ -314,40 +361,23 @@ impl Coordinator {
     }
 
     /// Handle one [`ClusterControllerRequest`] on the coordinator loop.
-    ///
-    /// The controller is inactive while the deployment is in read-only mode (a
-    /// 0dt upgrade, where it must not write the catalog). When inactive, reads
-    /// report no managed clusters (so the controller finds nothing to
-    /// reconcile) and applies are rejected: the task still wakes each tick and
-    /// sends one `ManagedClusterIds` request, but that request early-returns
-    /// here and no catalog state is read or written. The task keeps ticking, so
-    /// the controller reactivates on its own once the deployment promotes out of
-    /// read-only mode.
     #[mz_ore::instrument(level = "debug")]
     pub(crate) async fn handle_cluster_controller_request(
         &mut self,
         request: ClusterControllerRequest,
     ) {
-        let active = !self.controller.read_only();
-
         match request {
             ClusterControllerRequest::ManagedClusterIds { tx } => {
-                let ids = if active {
-                    self.catalog()
-                        .clusters()
-                        .filter(|c| c.is_managed())
-                        .map(|c| c.id)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let ids = self
+                    .catalog()
+                    .clusters()
+                    .filter(|c| c.is_managed())
+                    .map(|c| c.id)
+                    .collect();
                 let _ = tx.send(ids);
             }
             ClusterControllerRequest::ClusterStates { clusters, tx } => {
                 let now = Timestamp::from(self.now());
-                // Only ever asked about clusters the controller is reconciling
-                // this tick, which the inactive `ManagedClusterIds` gate above
-                // makes empty, so no guard is needed here.
                 let states: Vec<_> = clusters
                     .into_iter()
                     .filter_map(|id| self.observe_cluster_state(id))
@@ -399,11 +429,14 @@ impl Coordinator {
                     let _ = tx.send(read_ts);
                 });
             }
-            ClusterControllerRequest::Apply { decisions, tx } => {
-                let outcome = if active {
-                    self.apply_cluster_decisions(decisions).await
-                } else {
-                    ApplyOutcome::Rejected
+            ClusterControllerRequest::Apply { work, tx } => {
+                let outcome = match work {
+                    ClusterApplyWork::Decisions(decisions) => {
+                        self.apply_cluster_decisions(decisions).await
+                    }
+                    ClusterApplyWork::Prepared(prepared) => {
+                        self.resume_cluster_apply(prepared).await
+                    }
                 };
                 let _ = tx.send(outcome);
             }
@@ -415,17 +448,187 @@ impl Coordinator {
         }
     }
 
+    /// Realize shared explicit declarations without borrowing a peer's inventory.
+    /// The existing catalog transaction owns admission and derived provisioning.
+    /// Returns true after a successful candidate so remaining work can continue
+    /// promptly in a new coordinator turn. Contention waits for the normal timer.
+    pub(super) async fn reconcile_declared_replicas(
+        &mut self,
+        pending: &mut Option<Box<PreparedClusterApply>>,
+    ) -> Result<bool, AdapterError> {
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.revision != self.catalog().transient_revision())
+        {
+            // Shared declarations and local realization bindings may both change.
+            // Rebuild instead of replaying operations from a stale structural cut.
+            *pending = None;
+        }
+        if pending.is_some() {
+            return self.resume_declared_replicas(pending).await;
+        }
+        let mut declarations: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for declaration in self.catalog().state().replica_declarations() {
+            declarations
+                .entry(declaration.cluster_id)
+                .or_default()
+                .push(declaration.clone());
+        }
+        let clusters: Vec<_> = self
+            .catalog()
+            .clusters()
+            .filter(|cluster| !cluster.is_managed())
+            .map(|cluster| {
+                (
+                    cluster.id,
+                    declarations.remove(&cluster.id).unwrap_or_default(),
+                    cluster.replicas().cloned().collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        for (cluster_id, expected, replicas) in clusters {
+            let mut retained = BTreeSet::new();
+            let mut ops = Vec::new();
+            let mut missing = Vec::new();
+            for declaration in &expected {
+                let matching = replicas.iter().find(|replica| {
+                    replica.replica_id == declaration.replica_id
+                        && matches_declaration_config(replica, declaration)
+                });
+                if let Some(replica) = matching {
+                    retained.insert(replica.replica_id);
+                } else {
+                    missing.push(declaration.clone());
+                }
+            }
+            for replica in replicas {
+                if !retained.contains(&replica.replica_id) {
+                    ops.push(Op::DropClusterReplicaRealization {
+                        cluster_id,
+                        replica_id: replica.replica_id,
+                    });
+                }
+            }
+            for declaration in missing {
+                let location = self.catalog().concretize_replica_location(
+                    declaration.config.location,
+                    &Vec::new(),
+                    None,
+                    true,
+                )?;
+                ops.push(Op::CreateClusterReplicaRealization {
+                    cluster_id,
+                    replica_id: declaration.replica_id,
+                    name: declaration.name,
+                    owner_id: declaration.owner_id,
+                    carryover_from: None,
+                    config: mz_controller::clusters::ReplicaConfig {
+                        location,
+                        compute: ComputeReplicaConfig {
+                            logging: declaration.config.logging,
+                            arrangement_compression: declaration.config.arrangement_compression,
+                        },
+                    },
+                });
+            }
+            if !ops.is_empty() {
+                ops.insert(
+                    0,
+                    Op::CheckClusterDeclarations {
+                        cluster_id,
+                        expected,
+                    },
+                );
+                *pending = Some(Box::new(PreparedClusterApply {
+                    revision: self.catalog().transient_revision(),
+                    ops,
+                    transaction: None,
+                }));
+                // Bound each maintenance turn to one candidate, including when
+                // it succeeds. The existing timer owns the next attempt.
+                return self.resume_declared_replicas(pending).await;
+            }
+        }
+        Ok(false)
+    }
+
+    async fn resume_declared_replicas(
+        &mut self,
+        pending: &mut Option<Box<PreparedClusterApply>>,
+    ) -> Result<bool, AdapterError> {
+        let candidate = pending.as_mut().expect("candidate prepared");
+        match self
+            .try_catalog_transact_background(&candidate.ops, &mut candidate.transaction)
+            .await
+        {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                *pending = None;
+                Ok(true)
+            }
+            Err(AdapterError::DDLTransactionRace)
+            | Err(AdapterError::CatalogSnapshotChanged)
+            | Err(AdapterError::ClusterStateChanged { .. }) => {
+                *pending = None;
+                Ok(false)
+            }
+            Err(error) => {
+                *pending = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether the current replica-set policy has its required local realizations.
+    /// This does not certify process health or collection hydration.
+    pub(super) fn cluster_has_required_realizations(
+        &self,
+        cluster_id: ClusterId,
+        read_ts: Option<Timestamp>,
+        now: Timestamp,
+    ) -> bool {
+        let Some(cluster) = self.catalog().try_get_cluster(cluster_id) else {
+            return false;
+        };
+        if !cluster.is_managed() {
+            return self
+                .catalog()
+                .state()
+                .replica_declarations()
+                .filter(|declaration| declaration.cluster_id == cluster_id)
+                .all(|declaration| {
+                    cluster.replicas().any(|replica| {
+                        replica.replica_id == declaration.replica_id
+                            && matches_declaration_config(replica, declaration)
+                    })
+                });
+        }
+        let Some(state) = self.observe_cluster_state(cluster_id) else {
+            return false;
+        };
+        let refresh_window = read_ts.and_then(|read_ts| {
+            self.refresh_window_catalog_inputs(cluster_id)
+                .map(|inputs| mz_cluster_controller::ctx::RefreshWindowInputs {
+                    read_ts,
+                    compaction_estimate: inputs.compaction_estimate,
+                    refresh_mvs: inputs.refresh_mvs,
+                })
+        });
+        ClusterController::new(self.catalog().system_config().dyncfgs().clone())
+            .required_replicas_present(&state, refresh_window, now)
+    }
+
     /// Build the controller's view of one managed cluster from the catalog.
     /// Returns `None` for a missing or unmanaged cluster.
     fn observe_cluster_state(&self, cluster_id: ClusterId) -> Option<ClusterState> {
         let cluster = self.catalog().try_get_cluster(cluster_id)?;
-        let ClusterVariant::Managed(managed) = &cluster.config.variant else {
-            return None;
-        };
         // The witness fields come from the same projection the compare-and-append
         // check uses, so the state a decision is derived from and the state the
         // apply path checks against cannot drift.
-        let expected = crate::catalog::cluster_state::project_expected(managed);
+        let expected = crate::catalog::cluster_state::project_deployment_expected(
+            self.catalog().state(),
+            cluster_id,
+        )?;
 
         // All replicas, with the raw traits the controller's ownership test
         // (`ObservedReplica::owned_shape`) classifies on.
@@ -443,6 +646,7 @@ impl Coordinator {
 
         Some(ClusterState {
             cluster_id,
+            intent: expected.intent,
             size: expected.size,
             replication_factor: expected.replication_factor,
             availability_zones: expected.availability_zones.0,
@@ -504,9 +708,9 @@ impl Coordinator {
     /// Starts per-replica readiness checks for `cluster_id`: hydration, plus
     /// the lag gate against `reference` when `allowed_lag` is `Some`.
     ///
-    /// Returns only checks for replicas whose processes are all online, that
-    /// are already storage-hydrated, and that are known to the compute
-    /// controller. The compute receiver completes off the coordinator loop.
+    /// Returns checks for online, storage-hydrated replicas. Native compute uses
+    /// connection-scoped hydration and output observations. Legacy compute
+    /// completes its check off the coordinator loop.
     ///
     /// The storage-side check is hydration only. Storage hydration has its own
     /// definition (see `StorageController::collections_hydrated_on_replicas`),
@@ -531,7 +735,7 @@ impl Coordinator {
         // bound to a replica being replaced, then roll back at the deadline
         // (leaving the old replica, and the targeted MV, in place). Indexes
         // cannot be replica-pinned, so MVs are the only case.
-        let pinned_mvs: Vec<(ReplicaId, mz_repr::GlobalId)> = self
+        let pinned_mvs: Vec<_> = self
             .catalog()
             .try_get_cluster(cluster_id)
             .into_iter()
@@ -546,32 +750,69 @@ impl Coordinator {
 
         let mut checks = Vec::new();
         for replica_id in replicas {
-            // Skip replicas that are not online. We wait for a replica to be
-            // online even when it has no objects that need hydration on it
-            // (e.g. a single-replica source).
-            let status = self
-                .cluster_replica_statuses
-                .try_get_cluster_replica_statuses(cluster_id, replica_id)
-                .map(ClusterReplicaStatuses::cluster_replica_status);
-            if !matches!(status, Some(ClusterStatus::Online)) {
-                continue;
-            }
+            // Native readiness below requires a deployment-local QueryReady
+            // connection, even with no expected exports. Its adapter does not
+            // receive backend process events from the separate provisioner.
             let exclude: BTreeSet<mz_repr::GlobalId> = pinned_mvs
                 .iter()
-                .filter(|(target, _)| *target != replica_id)
+                .filter(|(target, _)| {
+                    !self.catalog().state().replica_matches_target(
+                        cluster_id,
+                        replica_id,
+                        Some(*target),
+                    )
+                })
                 .map(|(_, id)| *id)
                 .collect();
-            let compute_fut = match self.controller.compute.collections_ready_for_replicas(
-                cluster_id,
-                vec![replica_id],
-                exclude.clone(),
-                allowed_lag,
-                reference.clone(),
-            ) {
-                Ok(fut) => fut,
-                // The replica is not known to the compute controller. Treat it
-                // as not ready.
-                Err(_) => continue,
+            let compute_fut = {
+                let Some(client) = &self.query_client else {
+                    continue;
+                };
+                let expected = self
+                    .catalog()
+                    .entries()
+                    .filter_map(|entry| {
+                        if entry.item().cluster_id() != Some(cluster_id) {
+                            return None;
+                        }
+                        let id = match entry.item() {
+                            CatalogItem::Index(index) => index.global_id(),
+                            CatalogItem::MaterializedView(mv) => {
+                                // A completed finite-refresh writer needs no new runtime
+                                // dataflow. Pending replacements cannot borrow completion
+                                // from the target's shared shard.
+                                let complete = mv.replacement_target.is_none()
+                                    && mv
+                                        .refresh_schedule
+                                        .as_ref()
+                                        .and_then(|s| s.last_refresh())
+                                        .is_some_and(|last| {
+                                            self.controller
+                                                .storage_collections
+                                                .collection_frontiers(mv.global_id_writes())
+                                                .is_ok_and(|f| !f.write_frontier.less_equal(&last))
+                                        });
+                                if complete {
+                                    return None;
+                                }
+                                mv.global_id_writes()
+                            }
+                            CatalogItem::MetricSink(sink) => sink.global_id,
+                            _ => return None,
+                        };
+                        (!exclude.contains(&id)).then_some(id)
+                    })
+                    .collect();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(client.collections_ready_on_replica(
+                    self.catalog(),
+                    cluster_id,
+                    replica_id,
+                    &expected,
+                    allowed_lag,
+                    reference,
+                ));
+                rx
             };
             let storage_hydrated = match self.controller.storage.collections_hydrated_on_replicas(
                 Some(vec![replica_id]),
@@ -667,26 +908,99 @@ impl Coordinator {
     /// transaction (see [`Self::commit_with_checks`] for why the guard holds).
     /// Any step that finds the batch incoherent rejects it, and the controller
     /// recomputes next tick.
-    async fn apply_cluster_decisions(&mut self, decisions: Vec<Decision>) -> ApplyOutcome {
+    async fn apply_cluster_decisions(&mut self, decisions: Vec<Decision>) -> ClusterApplyResponse {
         let checks = Self::partition_checks(&decisions);
+        let carryover = match self.initial_replica_carryover(&decisions).await {
+            Ok(ops) => ops,
+            Err(error) => {
+                warn!(%error, "unable to prepare initial replica carryover");
+                return ClusterApplyResponse::Complete(ApplyOutcome::Rejected);
+            }
+        };
 
         // Pre-allocate replica ids before the apply transaction (each allocation
         // is its own durable commit, so it cannot happen inside the transaction).
         let Some(replica_ids) = self.allocate_replica_ids_for_creates(&decisions).await else {
-            return ApplyOutcome::Rejected;
+            return ClusterApplyResponse::Complete(ApplyOutcome::Rejected);
         };
 
-        let Some(mutations) = self.build_mutation_ops(decisions, replica_ids) else {
-            return ApplyOutcome::Rejected;
+        let Some(mut mutations) = self.build_mutation_ops(decisions, replica_ids) else {
+            return ClusterApplyResponse::Complete(ApplyOutcome::Rejected);
         };
+        mutations.extend(carryover);
         if mutations.is_empty() {
             // Nothing to apply, so the checks guard nothing. Skip the transaction
             // rather than commit a check-only batch, which would still cost a
             // durable round-trip.
-            return ApplyOutcome::Applied;
+            return ClusterApplyResponse::Complete(ApplyOutcome::Applied);
         }
 
         self.commit_with_checks(checks, mutations).await
+    }
+
+    /// Enrolls an initial predecessor set by explicit identity, not by name.
+    /// The runtime initialization and these memberships commit together under
+    /// the controller's witness. Later policy creates allocate independent IDs.
+    async fn initial_replica_carryover(
+        &self,
+        decisions: &[Decision],
+    ) -> Result<Vec<Op>, AdapterError> {
+        let clusters: BTreeSet<_> = decisions
+            .iter()
+            .filter_map(|decision| {
+                let Decision::UpdateClusterState {
+                    cluster_id,
+                    expected,
+                    ..
+                } = decision
+                else {
+                    return None;
+                };
+                expected
+                    .intent
+                    .as_ref()
+                    .filter(|intent| !intent.runtime_initialized && !intent.may_settle)?;
+                self.catalog()
+                    .try_get_cluster(*cluster_id)
+                    .filter(|cluster| cluster.replicas().next().is_none())?;
+                Some(*cluster_id)
+            })
+            .collect();
+        if clusters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(source_generation) = self.catalog().state().active_deployment_generation() else {
+            return Ok(Vec::new());
+        };
+        let mut ops = Vec::new();
+        for replica in self.catalog().committed_replica_memberships().await? {
+            if replica.deployment_generation != source_generation
+                || !clusters.contains(&replica.cluster_id)
+            {
+                continue;
+            }
+            let location = self.catalog().concretize_replica_location(
+                replica.config.location,
+                &Vec::new(),
+                None,
+                true,
+            )?;
+            ops.push(Op::CreateClusterReplicaRealization {
+                cluster_id: replica.cluster_id,
+                replica_id: replica.replica_id,
+                name: replica.name,
+                owner_id: replica.owner_id,
+                carryover_from: Some(source_generation),
+                config: mz_controller::clusters::ReplicaConfig {
+                    location,
+                    compute: ComputeReplicaConfig {
+                        logging: replica.config.logging,
+                        arrangement_compression: replica.config.arrangement_compression,
+                    },
+                },
+            });
+        }
+        Ok(ops)
     }
 
     /// The compare-and-append guards for a decision batch: one
@@ -745,7 +1059,7 @@ impl Coordinator {
             let Decision::CreateReplica { cluster_id, .. } = decision else {
                 continue;
             };
-            let id_ts = self.get_catalog_write_ts().await;
+            let id_ts = self.get_catalog_write_ts().await.lower_bound();
             let result = self
                 .catalog()
                 .allocate_replica_ids(*cluster_id, 1, id_ts)
@@ -779,8 +1093,8 @@ impl Coordinator {
             match decision {
                 Decision::UpdateClusterState {
                     cluster_id, write, ..
-                } => match self.build_update_cluster_config_op(cluster_id, &write) {
-                    Some(op) => mutations.push(op),
+                } => match self.build_update_cluster_config_ops(cluster_id, &write) {
+                    Some(ops) => mutations.extend(ops),
                     // The cluster vanished. The batch is no longer coherent.
                     None => return None,
                 },
@@ -821,11 +1135,20 @@ impl Coordinator {
                     {
                         return None;
                     }
-                    drops.push(DropObjectInfo::ClusterReplica((
-                        cluster_id,
-                        replica_id,
-                        ReplicaCreateDropReason::Retired,
-                    )));
+                    if self.catalog().state().active_deployment_generation()
+                        != Some(self.catalog().state().deployment_generation())
+                    {
+                        mutations.push(Op::DropClusterReplicaRealization {
+                            cluster_id,
+                            replica_id,
+                        });
+                    } else {
+                        drops.push(DropObjectInfo::ClusterReplica((
+                            cluster_id,
+                            replica_id,
+                            ReplicaCreateDropReason::Retired,
+                        )));
+                    }
                 }
             }
         }
@@ -849,7 +1172,7 @@ impl Coordinator {
         &mut self,
         checks: Vec<(ClusterId, ExpectedClusterState)>,
         mutations: Vec<Op>,
-    ) -> ApplyOutcome {
+    ) -> ClusterApplyResponse {
         let mut ops: Vec<Op> = checks
             .into_iter()
             .map(|(cluster_id, expected)| Op::CheckClusterState {
@@ -859,25 +1182,36 @@ impl Coordinator {
             .collect();
         ops.extend(mutations);
 
-        match self.catalog_transact(None, ops).await {
-            Ok(()) => ApplyOutcome::Applied,
-            Err(AdapterError::ClusterStateChanged { .. }) => {
-                // A concurrent `ALTER` moved a cluster's durable state out from
-                // under the decisions. Expected, so the controller recomputes
-                // next tick.
-                ApplyOutcome::Rejected
+        self.resume_cluster_apply(Box::new(PreparedClusterApply {
+            revision: self.catalog().transient_revision(),
+            ops,
+            transaction: None,
+        }))
+        .await
+    }
+
+    async fn resume_cluster_apply(
+        &mut self,
+        mut prepared: Box<PreparedClusterApply>,
+    ) -> ClusterApplyResponse {
+        if prepared.revision != self.catalog().transient_revision() {
+            return ClusterApplyResponse::Complete(ApplyOutcome::Rejected);
+        }
+        let outcome = match self
+            .try_catalog_transact_background(&prepared.ops, &mut prepared.transaction)
+            .await
+        {
+            Ok(true) => ApplyOutcome::Applied,
+            Ok(false) => {
+                return ClusterApplyResponse::Retry {
+                    prepared,
+                    delay: self.read_protection_conflict_delay(),
+                };
             }
-            Err(AdapterError::ReadOnly) => {
-                // The controller is quiesced while read-only (see
-                // `handle_cluster_controller_request`), so this is normally
-                // unreachable; if reached it's expected and not actionable, not
-                // a failure to surface.
-                debug!("cluster controller apply skipped in read-only mode");
-                ApplyOutcome::Rejected
-            }
+            Err(AdapterError::ClusterStateChanged { .. })
+            | Err(AdapterError::CatalogSnapshotChanged)
+            | Err(AdapterError::DDLTransactionRace) => ApplyOutcome::Rejected,
             Err(AdapterError::ResourceExhaustion { .. }) => {
-                // The batch cannot fit the resource budget. Report the fact and
-                // leave the reaction (what, if anything, to shed) to the kernel.
                 debug!("cluster controller apply exceeded the resource budget");
                 ApplyOutcome::ResourceExhausted
             }
@@ -885,74 +1219,117 @@ impl Coordinator {
                 warn!("cluster controller apply failed: {err}");
                 ApplyOutcome::Rejected
             }
-        }
+        };
+        ClusterApplyResponse::Complete(outcome)
     }
 
-    /// Build an [`Op::UpdateClusterConfig`] that applies `write`'s deltas to the
-    /// cluster's current in-memory config, or `None` if the cluster is gone or
-    /// unmanaged. The write was guard-checked against the same state, so this is
-    /// the realized cut-over / record write.
-    fn build_update_cluster_config_op(
+    /// Persist local realization separately from shared ALTER outcomes. Only the
+    /// active deployment's actual reconfiguration decision settles shared intent.
+    fn build_update_cluster_config_ops(
         &self,
         cluster_id: ClusterId,
         write: &StateWrite,
-    ) -> Option<Op> {
+    ) -> Option<Vec<Op>> {
         let cluster = self.catalog().try_get_cluster(cluster_id)?;
+        let apply = |config: &mut ClusterConfig, write: &StateWrite| {
+            let ClusterVariant::Managed(managed) = &mut config.variant else {
+                return None;
+            };
+            // Exhaustive destructure of the source (no `..`): a field added to
+            // `StateWrite` is a compile error here until it's overlaid onto the
+            // managed config. We cannot destructure `managed` itself. It carries
+            // fields the controller does not model (`workload_class`,
+            // `optimizer_feature_overrides`) that this overlay must leave untouched.
+            let StateWrite {
+                new_size,
+                new_replication_factor,
+                new_availability_zones,
+                new_logging,
+                new_arrangement_compression,
+                reconfiguration,
+                burst,
+            } = write;
+            if let Some(size) = new_size {
+                managed.size = size.clone();
+            }
+            if let Some(rf) = new_replication_factor {
+                managed.replication_factor = *rf;
+            }
+            if let Some(azs) = new_availability_zones {
+                managed.availability_zones = azs.clone();
+            }
+            if let Some(logging) = new_logging {
+                managed.logging = logging.clone();
+            }
+            if let Some(arrangement_compression) = new_arrangement_compression {
+                managed.arrangement_compression = *arrangement_compression;
+            }
+            if let Some(reconfiguration) = reconfiguration {
+                managed.reconfiguration =
+                    reconfiguration.record.as_ref().map(memory_reconfiguration);
+            }
+            if let Some(burst) = burst {
+                managed.burst = burst.record.as_ref().map(memory_burst);
+            }
+            Some(())
+        };
         let mut config = cluster.config.clone();
-        let ClusterConfig {
-            variant: ClusterVariant::Managed(managed),
-            ..
-        } = &mut config
-        else {
+        let expected = crate::catalog::cluster_state::project_deployment_expected(
+            self.catalog().state(),
+            cluster_id,
+        )?;
+        let may_settle = expected.intent.as_ref()?.may_settle;
+        let ClusterVariant::Managed(managed) = &mut config.variant else {
             return None;
         };
-        // Exhaustive destructure of the source (no `..`): a field added to
-        // `StateWrite` is a compile error here until it's overlaid onto the
-        // managed config. We cannot destructure `managed` itself. It carries
-        // fields the controller does not model (`workload_class`,
-        // `optimizer_feature_overrides`) that this overlay must leave untouched.
-        let StateWrite {
-            new_size,
-            new_replication_factor,
-            new_availability_zones,
-            new_logging,
-            new_arrangement_compression,
-            reconfiguration,
-            burst,
-        } = write;
-        if let Some(size) = new_size {
-            managed.size = size.clone();
+        managed.size = expected.size;
+        managed.replication_factor = expected.replication_factor;
+        managed.availability_zones = expected.availability_zones.0;
+        managed.logging = expected.logging;
+        managed.arrangement_compression = expected.arrangement_compression;
+        managed.reconfiguration = expected
+            .reconfiguration
+            .as_ref()
+            .map(memory_reconfiguration);
+        managed.burst = expected.burst.as_ref().map(memory_burst);
+        apply(&mut config, write)?;
+        let ClusterVariant::Managed(managed) = config.variant else {
+            unreachable!("managed realization");
+        };
+        let local: mz_catalog::durable::ClusterVariantManaged = managed.into();
+        let runtime = mz_catalog::durable::ClusterRuntime {
+            cluster_id,
+            deployment_generation: self.catalog().state().deployment_generation(),
+            realized_config: mz_catalog::durable::ReconfigurationTarget {
+                size: local.size,
+                replication_factor: local.replication_factor,
+                availability_zones: local.availability_zones,
+                logging: local.logging,
+                arrangement_compression: local.arrangement_compression,
+            },
+            reconfiguration: local.reconfiguration,
+            burst: local.burst,
+        };
+        let mut ops = vec![Op::UpdateClusterRuntime {
+            runtime,
+            burst_audit: may_settle
+                .then(|| write.burst.as_ref().and_then(|w| w.audit))
+                .flatten(),
+        }];
+        if may_settle && let Some(audit) = write.reconfiguration.as_ref().and_then(|w| w.audit) {
+            let mut shared = cluster.config.clone();
+            let mut outcome = write.clone();
+            outcome.burst = None;
+            apply(&mut shared, &outcome)?;
+            ops.push(Op::UpdateClusterConfig {
+                id: cluster_id,
+                name: cluster.name.clone(),
+                config: shared,
+                reconfiguration_audit: Some(audit),
+                burst_audit: None,
+            });
         }
-        if let Some(rf) = new_replication_factor {
-            managed.replication_factor = *rf;
-        }
-        if let Some(azs) = new_availability_zones {
-            managed.availability_zones = azs.clone();
-        }
-        if let Some(logging) = new_logging {
-            managed.logging = logging.clone();
-        }
-        if let Some(arrangement_compression) = new_arrangement_compression {
-            managed.arrangement_compression = *arrangement_compression;
-        }
-        if let Some(reconfiguration) = reconfiguration {
-            managed.reconfiguration = reconfiguration.record.as_ref().map(memory_reconfiguration);
-        }
-        if let Some(burst) = burst {
-            managed.burst = burst.record.as_ref().map(memory_burst);
-        }
-        // The audit intents travel with the write, declared by the strategy at
-        // the decision point. We pass them through untouched so the events are
-        // emitted in the same catalog transaction as the state they describe.
-        let reconfiguration_audit = write.reconfiguration.as_ref().and_then(|w| w.audit);
-        let burst_audit = write.burst.as_ref().and_then(|w| w.audit);
-        Some(Op::UpdateClusterConfig {
-            id: cluster_id,
-            name: cluster.name.clone(),
-            config,
-            reconfiguration_audit,
-            burst_audit,
-        })
+        Some(ops)
     }
 
     /// Build an [`Op::CreateClusterReplica`] for a desired replica `shape` on
@@ -1004,6 +1381,18 @@ impl Coordinator {
             },
         };
 
+        if self.catalog().state().active_deployment_generation()
+            != Some(self.catalog().state().deployment_generation())
+        {
+            return Ok(Some(Op::CreateClusterReplicaRealization {
+                cluster_id,
+                replica_id,
+                name,
+                config,
+                owner_id,
+                carryover_from: None,
+            }));
+        }
         Ok(Some(Op::CreateClusterReplica {
             cluster_id,
             replica_id,
@@ -1129,6 +1518,203 @@ fn memory_burst(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_fixture() -> (
+        Vec<Decision>,
+        Box<PreparedClusterApply>,
+        mpsc::UnboundedReceiver<(mz_repr::GlobalId, timely::progress::ChangeBatch<Timestamp>)>,
+    ) {
+        use mz_adapter_types::cluster_state::ClusterSchedule;
+        use mz_compute_types::config::ComputeReplicaLogging;
+        use mz_storage_types::read_holds::ReadHold;
+        use timely::progress::Antichain;
+
+        let cluster_id = ClusterId::User(1);
+        let replica_id = ReplicaId::User(2);
+        let expected = ExpectedClusterState {
+            intent: None,
+            size: "scale=1,workers=1".into(),
+            replication_factor: 0,
+            availability_zones: AvailabilityZones::default(),
+            logging: ComputeReplicaLogging {
+                log_logging: false,
+                interval: None,
+            },
+            arrangement_compression: false,
+            schedule: ClusterSchedule::Manual,
+            auto_scaling_policy: None,
+            reconfiguration: None,
+            burst: None,
+        };
+        let decisions = vec![Decision::DropReplica {
+            cluster_id,
+            replica_id,
+            expected: expected.clone(),
+        }];
+        let ops = vec![
+            Op::CheckClusterState {
+                cluster_id,
+                expected,
+            },
+            Op::DropClusterReplicaRealization {
+                cluster_id,
+                replica_id,
+            },
+        ];
+        let (changes, rx) = mpsc::unbounded_channel();
+        let id = mz_repr::GlobalId::User(3);
+        let mut holds = crate::ReadHolds::new();
+        holds.storage_holds.insert(
+            id,
+            ReadHold::with_channel(id, Antichain::from_elem(Timestamp::from(42)), changes),
+        );
+        let transaction = CatalogTransactionState::with_test_protection(ops.clone(), holds, 17);
+        (
+            decisions,
+            Box::new(PreparedClusterApply {
+                revision: 17,
+                ops,
+                transaction: Some(transaction),
+            }),
+            rx,
+        )
+    }
+
+    #[mz_ore::test(tokio::test(start_paused = true))]
+    async fn policy_apply_retains_preparation_between_turns() {
+        let (decisions, mut prepared, mut changes) = apply_fixture();
+        let (internal_cmd_tx, mut requests) = mpsc::unbounded_channel();
+        let mut ctx = CoordCtx {
+            internal_cmd_tx,
+            now: Timestamp::MIN,
+        };
+        let task = spawn(
+            || "policy_apply_test",
+            async move { ctx.apply(decisions).await },
+        );
+        let Some(Message::ClusterControllerRequest(ClusterControllerRequest::Apply {
+            work: ClusterApplyWork::Decisions(decisions),
+            mut tx,
+        })) = requests.recv().await
+        else {
+            panic!("initial decision request");
+        };
+        assert!(matches!(
+            decisions.as_slice(),
+            [Decision::DropReplica {
+                cluster_id: ClusterId::User(1),
+                replica_id: ReplicaId::User(2),
+                ..
+            }]
+        ));
+        for _ in 0..2 {
+            tx.send(ClusterApplyResponse::Retry {
+                prepared,
+                delay: Duration::from_millis(100),
+            })
+            .expect("live policy owner");
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(99)).await;
+            assert!(
+                requests.try_recv().is_err(),
+                "backoff must yield instead of spinning"
+            );
+            assert!(changes.try_recv().is_err(), "input hold remains owned");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let Some(Message::ClusterControllerRequest(ClusterControllerRequest::Apply {
+                work: ClusterApplyWork::Prepared(retained),
+                tx: next_tx,
+            })) = requests.recv().await
+            else {
+                panic!("retry carries preparation, not fresh decisions");
+            };
+            prepared = retained;
+            tx = next_tx;
+            assert_eq!(prepared.revision, 17);
+            assert_eq!(
+                prepared
+                    .transaction
+                    .as_ref()
+                    .expect("retained transaction")
+                    .planning_revision(),
+                17
+            );
+            assert!(matches!(
+                prepared.ops.as_slice(),
+                [
+                    Op::CheckClusterState {
+                        cluster_id: ClusterId::User(1),
+                        ..
+                    },
+                    Op::DropClusterReplicaRealization {
+                        cluster_id: ClusterId::User(1),
+                        replica_id: ReplicaId::User(2)
+                    }
+                ]
+            ));
+            assert!(
+                changes.try_recv().is_err(),
+                "transferring preparation must not release or reacquire holds"
+            );
+        }
+        drop(prepared);
+        let (id, mut release) = changes.try_recv().expect("owner drop releases input hold");
+        assert_eq!(id, mz_repr::GlobalId::User(3));
+        assert_eq!(
+            release.drain().collect::<Vec<_>>(),
+            vec![(Timestamp::from(42), -1)]
+        );
+        tx.send(ClusterApplyResponse::Complete(ApplyOutcome::Applied))
+            .expect("live policy owner");
+        assert_eq!(task.await, ApplyOutcome::Applied);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[mz_ore::test(tokio::test(start_paused = true))]
+    async fn policy_apply_stops_on_shutdown_or_lost_reply() {
+        for during_backoff in [false, true] {
+            let (decisions, prepared, mut changes) = apply_fixture();
+            let (internal_cmd_tx, mut requests) = mpsc::unbounded_channel();
+            let mut ctx = CoordCtx {
+                internal_cmd_tx,
+                now: Timestamp::MIN,
+            };
+            let task = spawn(
+                || "policy_apply_test",
+                async move { ctx.apply(decisions).await },
+            );
+            let Some(Message::ClusterControllerRequest(ClusterControllerRequest::Apply {
+                tx, ..
+            })) = requests.recv().await
+            else {
+                panic!("apply request");
+            };
+            let now = tokio::time::Instant::now();
+            if during_backoff {
+                tx.send(ClusterApplyResponse::Retry {
+                    prepared,
+                    delay: Duration::from_secs(60),
+                })
+                .expect("live policy owner");
+                drop(requests);
+            } else {
+                drop(prepared);
+                drop(tx);
+            }
+            assert_eq!(task.await, ApplyOutcome::Rejected);
+            assert_eq!(
+                tokio::time::Instant::now(),
+                now,
+                "shutdown must not wait out backoff"
+            );
+            if during_backoff {
+                assert!(
+                    changes.try_recv().is_ok(),
+                    "shutdown releases retained holds"
+                );
+            }
+        }
+    }
 
     #[mz_ore::test]
     fn test_audit_reason_for_create() {

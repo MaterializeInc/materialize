@@ -21,6 +21,7 @@ use mz_sql::session::metadata::SessionMetadata;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
@@ -89,6 +90,34 @@ use crate::{AppendWebhookError, ExecuteContext, catalog, metrics};
 
 use super::{ExecuteContextExtra, ExecuteContextGuard};
 
+/// Startup owns retryable role changes before any connection state is registered.
+#[derive(Debug)]
+pub struct PendingStartup {
+    tx: oneshot::Sender<Result<StartupResponse, AdapterError>>,
+    user: User,
+    conn_id: ConnectionId,
+    secret_key: u32,
+    uuid: Uuid,
+    client_ip: Option<IpAddr>,
+    application_name: String,
+    notice_tx: mpsc::UnboundedSender<AdapterNotice>,
+    write: Option<StartupWrite>,
+}
+
+#[derive(Debug)]
+struct StartupWrite {
+    revision: u64,
+    ops: Vec<catalog::Op>,
+    transaction: Option<super::ddl::CatalogTransactionState>,
+    completion: StartupWriteCompletion,
+}
+
+#[derive(Debug)]
+enum StartupWriteCompletion {
+    ProvisionRole,
+    SyncGroups(super::group_sync::GroupSyncCompletion),
+}
+
 /// The login status of a role, used by authentication handlers to check role
 /// existence and login permission before proceeding to credential verification.
 enum RoleLoginStatus {
@@ -133,9 +162,9 @@ impl Coordinator {
                     // Note: A ClientTransmitter is not applicable here. Its purpose is to
                     // rescue the Session from an undeliverable Response, and startup
                     // responses carry no Session, the Session stays with the client. An
-                    // undeliverable startup response is instead handled by handle_startup's
+                    // undeliverable startup response is instead handled by finish_startup's
                     // failed-send path together with the cleanup guard in Client::startup.
-                    self.handle_startup(
+                    self.resume_startup(Box::new(PendingStartup {
                         tx,
                         user,
                         conn_id,
@@ -144,7 +173,8 @@ impl Coordinator {
                         client_ip,
                         application_name,
                         notice_tx,
-                    )
+                        write: None,
+                    }))
                     .await;
                 }
 
@@ -324,7 +354,7 @@ impl Coordinator {
                     // "commit" pgwire command. Thus, we just generate a default statement
                     // execution context (once statement logging is implemented, this will cause nothing to be logged
                     // when the execution finishes.)
-                    let ctx = ExecuteContext::from_parts(
+                    let mut ctx = ExecuteContext::from_parts(
                         tx,
                         self.internal_cmd_tx.clone(),
                         session,
@@ -344,19 +374,64 @@ impl Coordinator {
                     };
 
                     let conn_id = ctx.session().conn_id().clone();
+                    // Guarantee cleanup even if plan validation rejects COMMIT.
+                    // Do it before sequencing can install a retry continuation's
+                    // cancel watch, and retain its durable response barrier.
+                    let retire_notify = self.clear_connection(&conn_id).await;
+                    ctx.delay_response_until(retire_notify);
                     self.sequence_plan(ctx, plan, ResolvedIds::empty(), ResolvedIds::empty())
                         .await;
-                    // Part of the Command::Commit contract is that the Coordinator guarantees that
-                    // it has cleared its transaction state for the connection.
-                    let retire_notify = self.clear_connection(&conn_id).await;
-                    // `sequence_plan` has already handled the client response.
-                    // This call only satisfies the internal cleanup contract.
-                    drop(retire_notify);
                 }
 
-                Command::CatalogSnapshot { tx } => {
+                Command::CatalogSnapshot {
+                    tx,
+                    include_durable_upper,
+                    through,
+                } => {
+                    let durable_upper = if let Some(through) = through {
+                        let result = async {
+                            if self
+                                .catalog()
+                                .observed_position()
+                                .is_none_or(|p| p.upper <= through)
+                            {
+                                self.catalog().advance_upper(through.step_forward()).await?;
+                                self.refresh_catalog(Some(through.step_forward())).await?;
+                            }
+                            Ok::<_, AdapterError>(
+                                self.catalog()
+                                    .observed_position()
+                                    .ok_or_else(|| {
+                                        AdapterError::Internal(
+                                            "query certification requires a committed catalog"
+                                                .into(),
+                                        )
+                                    })?
+                                    .upper,
+                            )
+                        }
+                        .await;
+                        Some(result)
+                    } else if include_durable_upper {
+                        let mut upper = self.catalog().current_upper_if_in_sync().await;
+                        if upper
+                            .as_ref()
+                            .is_err_and(|error| error.is_catalog_out_of_sync())
+                        {
+                            // Catch up once in this turn. Further contention retries
+                            // belong to the caller, not an on-loop retry loop.
+                            upper = match self.refresh_catalog(None).await {
+                                Ok(()) => self.catalog().current_upper_if_in_sync().await,
+                                Err(error) => Err(error),
+                            };
+                        }
+                        Some(upper)
+                    } else {
+                        None
+                    };
                     let _ = tx.send(CatalogSnapshot {
                         catalog: self.owned_catalog(),
+                        durable_upper,
                     });
                 }
 
@@ -365,11 +440,17 @@ impl Coordinator {
                 }
 
                 Command::Dump { tx } => {
-                    let _ = tx.send(self.dump().await);
+                    let _ = tx.send(self.dump());
                 }
 
-                Command::GetComputeInstanceClient { instance_id, tx } => {
-                    let _ = tx.send(self.controller.compute.instance_client(instance_id));
+                Command::AcquireClientReadProtection {
+                    incarnation,
+                    bundle,
+                    read_ts,
+                    tx,
+                } => {
+                    Box::pin(self.start_client_read_protection(incarnation, bundle, read_ts, tx))
+                        .await;
                 }
 
                 Command::GetOracle { timeline, tx } => {
@@ -388,12 +469,10 @@ impl Coordinator {
                     real_time_recency_timeout,
                     tx,
                 } => {
-                    let result = self
-                        .determine_real_time_recent_timestamp(
-                            source_ids.iter().copied(),
-                            real_time_recency_timeout,
-                        )
-                        .await;
+                    let result = self.determine_real_time_recent_timestamp(
+                        source_ids.iter().copied(),
+                        real_time_recency_timeout,
+                    );
 
                     match result {
                         Ok(Some(fut)) => {
@@ -430,6 +509,7 @@ impl Coordinator {
                 }
 
                 Command::ExecuteSlowPathPeek {
+                    catalog,
                     dataflow_plan,
                     determination,
                     finishing,
@@ -445,6 +525,7 @@ impl Coordinator {
                 } => {
                     let result = self
                         .implement_slow_path_peek(
+                            catalog,
                             *dataflow_plan,
                             determination,
                             finishing,
@@ -462,6 +543,7 @@ impl Coordinator {
                 }
 
                 Command::ExecuteSubscribe {
+                    catalog,
                     df_desc,
                     dependency_ids,
                     cluster_id,
@@ -479,6 +561,7 @@ impl Coordinator {
                     );
                     match self
                         .implement_subscribe(
+                            catalog,
                             &mut ctx_extra,
                             df_desc,
                             dependency_ids,
@@ -522,7 +605,7 @@ impl Coordinator {
                     let connection_context = self.connection_context().clone();
                     let enforce_external_addresses =
                         mz_storage_types::dyncfgs::ENFORCE_EXTERNAL_ADDRESSES
-                            .get(self.controller.storage.config().config_set());
+                            .get(self.storage_configuration.config_set());
                     task::spawn(|| "copy_to_preflight", async move {
                         let result = mz_storage_types::sinks::s3_oneshot_sink::preflight(
                             connection_context,
@@ -539,6 +622,7 @@ impl Coordinator {
                 }
 
                 Command::ExecuteCopyTo {
+                    catalog,
                     df_desc,
                     compute_instance,
                     target_replica,
@@ -551,6 +635,7 @@ impl Coordinator {
                     // through tx when the COPY TO completes (or immediately if setup fails).
                     // We just call it and let it handle all response sending.
                     self.implement_copy_to(
+                        catalog,
                         *df_desc,
                         compute_instance,
                         target_replica,
@@ -580,57 +665,31 @@ impl Coordinator {
                     conn_id,
                     cluster_id,
                     depends_on,
-                    is_fast_path,
                     watch_set,
                     tx,
                 } => {
                     self.handle_register_frontend_peek(
-                        uuid,
-                        conn_id,
-                        cluster_id,
-                        depends_on,
-                        is_fast_path,
-                        watch_set,
-                        tx,
+                        uuid, conn_id, cluster_id, depends_on, watch_set, tx,
                     );
                 }
                 Command::UnregisterFrontendPeek { uuid, reason, tx } => {
                     self.handle_unregister_frontend_peek(uuid, reason, tx);
                 }
-                Command::ExplainTimestamp {
-                    conn_id,
-                    session_wall_time,
-                    cluster_id,
-                    id_bundle,
-                    determination,
-                    tx,
-                } => {
-                    let explanation = self.explain_timestamp(
-                        &conn_id,
-                        session_wall_time,
-                        cluster_id,
-                        &id_bundle,
-                        determination,
-                    );
-                    let _ = tx.send(explanation);
-                }
                 Command::FrontendStatementLogging(event) => {
                     self.handle_frontend_statement_logging_event(event);
                 }
-                Command::RegisterConnectionCancelWatch { conn_id, tx } => {
-                    // Always replace any existing entry. Another code path
-                    // (e.g. `sequence_staged`) may have left a stale watch
-                    // here, possibly already signaled `true` from a prior
-                    // cancel. Reusing it via `or_insert_with` would hand out
-                    // a `Receiver` that already reads `true`, causing the new
-                    // operation to immediately return `Canceled` even though
-                    // it hasn't been cancelled.
-                    let (watch_tx, watch_rx) = watch::channel(false);
-                    self.connection_cancel_watches
-                        .insert(conn_id, (watch_tx, watch_rx.clone()));
-                    let _ = tx.send(watch_rx);
+                Command::RegisterConnectionCancelWatch { conn_id, reset, tx } => {
+                    if reset {
+                        self.connection_cancel_watches.remove(&conn_id);
+                    }
+                    let (_, watch_rx) = self
+                        .connection_cancel_watches
+                        .entry(conn_id)
+                        .or_insert_with(|| watch::channel(false));
+                    let _ = tx.send(watch_rx.clone());
                 }
                 Command::CreateInternalSubscribe {
+                    catalog,
                     df_desc,
                     cluster_id,
                     replica_id,
@@ -644,8 +703,8 @@ impl Coordinator {
                     tx,
                 } => {
                     self.handle_create_internal_subscribe(
-                        *df_desc, cluster_id, replica_id, depends_on, as_of, arity, sink_id, owner,
-                        start_time, read_holds, tx,
+                        catalog, *df_desc, cluster_id, replica_id, depends_on, as_of, arity,
+                        sink_id, owner, start_time, read_holds, tx,
                     )
                     .await;
                 }
@@ -857,22 +916,137 @@ impl Coordinator {
     }
 
     #[mz_ore::instrument(level = "debug")]
-    async fn handle_startup(
+    pub(super) fn resume_startup(
         &mut self,
-        tx: oneshot::Sender<Result<StartupResponse, AdapterError>>,
-        user: User,
-        conn_id: ConnectionId,
-        secret_key: u32,
-        uuid: uuid::Uuid,
-        client_ip: Option<IpAddr>,
-        application_name: String,
-        notice_tx: mpsc::UnboundedSender<AdapterNotice>,
-    ) {
-        // Early return if successful, otherwise cleanup any possible state.
-        match self
-            .handle_startup_inner(&user, &conn_id, &client_ip, &notice_tx)
-            .await
+        mut pending: Box<PendingStartup>,
+    ) -> LocalBoxFuture<'_, ()> {
+        async move {
+            if pending.tx.is_closed() {
+                return;
+            }
+            match self.advance_startup(&mut pending).await {
+                Ok(Some(delay)) => {
+                    let sender = self.internal_cmd_tx.clone();
+                    task::spawn(|| "startup-catalog-backoff", async move {
+                        // No write is in flight here. Cancellation never calls Terminate:
+                        // this connection has not been registered yet.
+                        tokio::select! {
+                            _ = pending.tx.closed() => return,
+                            _ = sender.closed() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        let _ = sender.send(Message::StartupReady(pending));
+                    });
+                }
+                Ok(None) => self.finish_startup(pending).await,
+                Err(error) => {
+                    let _ = pending.tx.send(Err(error));
+                }
+            }
+        }
+        .boxed_local()
+    }
+
+    /// Complete at most one bounded role transaction. A successful provisioning
+    /// resumes in a new turn. Definitive contention backs off outside the loop.
+    async fn advance_startup(
+        &mut self,
+        pending: &mut PendingStartup,
+    ) -> Result<Option<Duration>, AdapterError> {
+        if pending
+            .write
+            .as_ref()
+            .is_some_and(|write| write.revision != self.catalog().transient_revision())
         {
+            pending.write = None;
+        }
+        if pending.write.is_none() {
+            pending.write = self.prepare_startup_write(&pending.user)?;
+        }
+        let Some(write) = pending.write.as_mut() else {
+            return Ok(None);
+        };
+        let result = if write.ops.is_empty() {
+            Ok(true)
+        } else {
+            self.try_catalog_transact_background(&write.ops, &mut write.transaction)
+                .await
+        };
+        let result = match result {
+            Ok(false) => return Ok(Some(self.read_protection_conflict_delay())),
+            Err(AdapterError::CatalogSnapshotChanged | AdapterError::DDLTransactionRace) => {
+                pending.write = None;
+                return Ok(Some(self.read_protection_conflict_delay()));
+            }
+            result => result.map(|_| ()),
+        };
+        match pending.write.take().expect("prepared above").completion {
+            StartupWriteCompletion::ProvisionRole => {
+                result?;
+                Ok(Some(Duration::ZERO))
+            }
+            StartupWriteCompletion::SyncGroups(completion) => {
+                completion.finish(result, &pending.notice_tx)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn prepare_startup_write(&self, user: &User) -> Result<Option<StartupWrite>, AdapterError> {
+        let (ops, completion) = match self.catalog().try_get_role_by_name(&user.name) {
+            None => {
+                // Authentication already succeeded, including internal-port restrictions.
+                // Auto-provisioning remains a role-scoped change if startup later fails.
+                let mut attributes = RoleAttributesRaw::new();
+                attributes.auto_provision_source = match user.authenticator_kind {
+                    Some(AuthenticatorKind::Oidc) => Some(AutoProvisionSource::Oidc),
+                    Some(AuthenticatorKind::Frontegg) => Some(AutoProvisionSource::Frontegg),
+                    Some(AuthenticatorKind::None) => Some(AutoProvisionSource::None),
+                    _ => {
+                        warn!(
+                            "auto-provisioning role with unexpected authenticator kind: {:?}",
+                            user.authenticator_kind
+                        );
+                        None
+                    }
+                };
+                attributes.login = Some(true);
+                let op = self.prepare_create_role(CreateRolePlan {
+                    name: user.name.to_string(),
+                    attributes,
+                })?;
+                (vec![op], StartupWriteCompletion::ProvisionRole)
+            }
+            Some(role) => {
+                let Some((ops, completion)) =
+                    self.prepare_group_sync(role.id, user.groups.as_deref())
+                else {
+                    return Ok(None);
+                };
+                (ops, StartupWriteCompletion::SyncGroups(completion))
+            }
+        };
+        Ok(Some(StartupWrite {
+            revision: self.catalog().transient_revision(),
+            ops,
+            transaction: None,
+            completion,
+        }))
+    }
+
+    async fn finish_startup(&mut self, pending: Box<PendingStartup>) {
+        let PendingStartup {
+            tx,
+            user,
+            conn_id,
+            secret_key,
+            uuid,
+            client_ip,
+            application_name,
+            notice_tx,
+            write: _,
+        } = *pending;
+        match self.validate_startup(&user, &client_ip) {
             Ok((role_id, superuser_attribute, session_defaults)) => {
                 let session_type = metrics::session_type_label_value(&user);
                 self.metrics
@@ -892,7 +1066,13 @@ impl Coordinator {
                     authenticated_role: role_id,
                     deferred_lock: None,
                 };
-                let update = self.catalog().state().pack_session_update(&conn, Diff::ONE);
+                let update = crate::catalog::pack_session_update(
+                    &conn,
+                    self.query_client
+                        .as_ref()
+                        .map(|client| client.protection.incarnation()),
+                    Diff::ONE,
+                );
                 let update = self.catalog().state().resolve_builtin_table_update(update);
                 self.begin_session_for_statement_logging(&conn);
                 self.active_conns.insert(conn_id.clone(), conn);
@@ -942,7 +1122,11 @@ impl Coordinator {
                     write_notify: notify,
                     session_defaults,
                     catalog,
-                    storage_collections: Arc::clone(&self.controller.storage_collections),
+                    query_client: Arc::clone(
+                        self.query_client
+                            .as_ref()
+                            .expect("query client initialized before serving sessions"),
+                    ),
                     transient_id_gen: Arc::clone(&self.transient_id_gen),
                     optimizer_metrics: self.optimizer_metrics.clone(),
                     persist_client: self.persist_client.clone(),
@@ -950,7 +1134,6 @@ impl Coordinator {
                     superuser_attribute,
                     occ_write_semaphore: Arc::clone(&self.occ_write_semaphore),
                     group_commit_notifier: self.group_commit_tx.clone(),
-                    read_only: self.controller.read_only(),
                 });
                 if tx.send(resp).is_err() {
                     // Failed to send to adapter, but everything is setup so we can terminate
@@ -960,7 +1143,7 @@ impl Coordinator {
             }
             Err(e) => {
                 // Nothing to clean up and `handle_terminate` must not be called. Per the
-                // `handle_startup_inner` invariant, no per-connection state exists and the
+                // `validate_startup` invariant, no per-connection state exists and the
                 // connection was never registered in `active_conns`. An auto-provisioned role
                 // stays, it is role-scoped rather than tied to this connection. Temporary
                 // schemas are created lazily, so none exists yet. For the same reason, a
@@ -974,7 +1157,7 @@ impl Coordinator {
     ///
     /// Invariant: when this returns an error, no per-connection coordinator
     /// state exists. Per-connection state is registered only in
-    /// `handle_startup`'s Ok arm, after this function has succeeded. The
+    /// `finish_startup`'s Ok arm, after this function has succeeded. The
     /// cleanup guard in `Client::startup` relies on this invariant by not
     /// sending `Terminate` when startup fails, and `handle_terminate` panics
     /// on connections it does not know about.
@@ -982,54 +1165,17 @@ impl Coordinator {
     /// Durable catalog changes made before an error (an auto-provisioned
     /// role, synced role memberships) are role-scoped rather than
     /// connection-scoped and are intentionally kept.
-    async fn handle_startup_inner(
-        &mut self,
+    fn validate_startup(
+        &self,
         user: &User,
-        _conn_id: &ConnectionId,
         client_ip: &Option<IpAddr>,
-        notice_tx: &mpsc::UnboundedSender<AdapterNotice>,
     ) -> Result<(RoleId, SuperuserAttribute, BTreeMap<String, OwnedVarInput>), AdapterError> {
-        if self.catalog().try_get_role_by_name(&user.name).is_none() {
-            // If the user has made it to this point, that means they have been fully authenticated.
-            // This includes preventing any user, except a pre-defined set of system users, from
-            // connecting to an internal port. Therefore it's ok to always create a new role for the
-            // user.
-            let mut attributes = RoleAttributesRaw::new();
-            // When auto-provisioning, we store the authenticator that was used to provision the role.
-            attributes.auto_provision_source = match user.authenticator_kind {
-                Some(AuthenticatorKind::Oidc) => Some(AutoProvisionSource::Oidc),
-                Some(AuthenticatorKind::Frontegg) => Some(AutoProvisionSource::Frontegg),
-                Some(AuthenticatorKind::None) => Some(AutoProvisionSource::None),
-                _ => {
-                    warn!(
-                        "auto-provisioning role with unexpected authenticator kind: {:?}",
-                        user.authenticator_kind
-                    );
-                    None
-                }
-            };
-
-            // Auto-provision roles with the LOGIN attribute to distinguish
-            // them as users.
-            attributes.login = Some(true);
-
-            let plan = CreateRolePlan {
-                name: user.name.to_string(),
-                attributes,
-            };
-            self.sequence_create_role_for_startup(plan).await?;
-        }
         let role = self
             .catalog()
             .try_get_role_by_name(&user.name)
-            .expect("created above");
+            .expect("provisioned before completion");
         let role_id = role.id;
         let superuser_attribute = role.attributes.superuser;
-
-        // JWT group-to-role sync: reconcile role memberships with JWT group claims.
-        // Missing groups claim (None) → skip sync; empty (Some([])) → revoke all.
-        self.maybe_sync_jwt_groups(role_id, user.groups.as_deref(), notice_tx)
-            .await?;
 
         if role_id.is_user() && !ALLOW_USER_SESSIONS.get(self.catalog().system_config().dyncfgs()) {
             return Err(AdapterError::UserSessionsDisallowed);
@@ -1141,11 +1287,12 @@ impl Coordinator {
     }
 
     /// Handles an execute command.
+    #[allow(clippy::unused_async)] // Preserve the command/reentry interface while work is spawned.
     #[instrument(name = "coord::handle_execute", fields(session = session.uuid().to_string()))]
     pub(crate) async fn handle_execute(
         &mut self,
         portal_name: String,
-        mut session: Session,
+        session: Session,
         tx: ClientTransmitter<ExecuteResponse>,
         // If this command was part of another execute command
         // (for example, executing a `FETCH` statement causes an execute to be
@@ -1162,18 +1309,8 @@ impl Coordinator {
         let outer_context = outer_context
             .map(|extra| ExecuteContextGuard::new(extra.retire(), self.internal_cmd_tx.clone()));
 
-        // A new statement is starting, so discard any cancellation that was signaled while no
-        // statement was running. Such a cancellation targeted an earlier statement and must not
-        // cancel the new one. (Like in PostgreSQL, a cancel request that arrives when nothing is
-        // running has no effect.) The watch would otherwise retain a stale `true` within an
-        // explicit transaction, because it is removed only when the transaction is cleared, not
-        // at statement end.
-        //
-        // Don't do this for nested executes (e.g., FETCH executing its cursor's statement): the
-        // outer statement is still running and a pending cancellation may target it.
-        if outer_context.is_none() {
-            self.connection_cancel_watches.remove(session.conn_id());
-        }
+        // SessionClient establishes cancellation admission before frontend
+        // planning. Retain that watch through fallback and nested execution.
 
         if session.vars().emit_trace_id_notice() {
             let span_context = tracing::Span::current()
@@ -1188,10 +1325,34 @@ impl Coordinator {
             }
         }
 
-        if let Err(err) = Self::verify_portal(self.catalog(), &mut session, &portal_name) {
-            // If statement logging hasn't started yet, we don't need
-            // to add any "end" event, so just make up a no-op
-            // `ExecuteContextExtra` here, via `Default::default`.
+        let nested = outer_context.is_some();
+        let ctx = ExecuteContext::from_parts(
+            tx,
+            self.internal_cmd_tx.clone(),
+            session,
+            outer_context.unwrap_or_default(),
+        );
+        self.start_execute_catalog_read(
+            ctx,
+            super::catalog_reads::ExecuteCatalogContinuation::Portal {
+                portal_name,
+                nested,
+            },
+        );
+    }
+
+    /// Continue a portal execution without resetting cancellation or repeating
+    /// the catalog read. Logging starts only once portal verification succeeds.
+    pub(crate) async fn handle_execute_certified(
+        &mut self,
+        portal_name: String,
+        mut ctx: ExecuteContext,
+        nested: bool,
+    ) {
+        let catalog = Arc::clone(ctx.query_catalog().expect("certified before verification"));
+        if let Err(err) = Self::verify_portal(&catalog, ctx.session_mut(), &portal_name) {
+            // The context carries either the outer statement's logging obligation
+            // or a no-op guard, because this portal has not started logging yet.
             //
             // It's a bit unfortunate because the edge case of failed
             // portal verifications won't show up in statement
@@ -1200,16 +1361,13 @@ impl Coordinator {
             //
             // Another option would be to log a begin and end event, but just fill in NULLs
             // for everything we get from the portal (prepared statement id, params).
-            let extra = outer_context.unwrap_or_else(Default::default);
-            let ctx = ExecuteContext::from_parts(tx, self.internal_cmd_tx.clone(), session, extra);
             return ctx.retire(Err(err));
         }
 
-        // The reference to `portal` can't outlive `session`, which we
-        // use to construct the context, so scope the reference to this block where we
-        // get everything we need from the portal for later.
-        let (stmt, ctx, params) = {
-            let portal = session
+        ctx.query_portal = Some(portal_name.clone());
+        let (stmt, params) = {
+            let portal = ctx
+                .session()
                 .get_portal_unverified(&portal_name)
                 .expect("known to exist");
             let params = portal.parameters.clone();
@@ -1217,24 +1375,19 @@ impl Coordinator {
             let logging = Arc::clone(&portal.logging);
             let lifecycle_timestamps = portal.lifecycle_timestamps.clone();
 
-            let extra = if let Some(extra) = outer_context {
-                // We are executing in the context of another SQL statement, so we don't
-                // want to begin statement logging anew. The context of the actual statement
-                // being executed is the one that should be retired once this finishes.
-                extra
-            } else {
-                // This is a new statement, log it and return the context
+            // Nested executes retain the outer statement's logging obligation.
+            if !nested {
                 let maybe_uuid = self.begin_statement_execution(
-                    &mut session,
+                    ctx.session_mut(),
                     &params,
                     &logging,
                     lifecycle_timestamps,
                 );
 
-                ExecuteContextGuard::new(maybe_uuid, self.internal_cmd_tx.clone())
-            };
-            let ctx = ExecuteContext::from_parts(tx, self.internal_cmd_tx.clone(), session, extra);
-            (stmt, ctx, params)
+                *ctx.extra_mut() =
+                    ExecuteContextGuard::new(maybe_uuid, self.internal_cmd_tx.clone());
+            }
+            (stmt, params)
         };
 
         let stmt = match stmt {
@@ -1265,9 +1418,10 @@ impl Coordinator {
             _ => {}
         }
 
-        self.handle_execute_inner(stmt, params, ctx).await
+        self.handle_execute_inner_certified(stmt, params, ctx).await
     }
 
+    #[allow(clippy::unused_async)] // Direct callers share the async sequencing interface.
     #[instrument(
         name = "coord::handle_execute_inner",
         fields(stmt = truncate_sql_for_logging(stmt.to_ast_string_redacted())),
@@ -1276,8 +1430,46 @@ impl Coordinator {
         &mut self,
         stmt: Arc<Statement<Raw>>,
         params: Params,
+        ctx: ExecuteContext,
+    ) {
+        self.start_execute_catalog_read(
+            ctx,
+            super::catalog_reads::ExecuteCatalogContinuation::Statement { stmt, params },
+        );
+    }
+
+    pub(crate) async fn handle_execute_inner_certified(
+        &mut self,
+        stmt: Arc<Statement<Raw>>,
+        params: Params,
         mut ctx: ExecuteContext,
     ) {
+        ctx.query_replan = Some(Arc::new((Arc::clone(&stmt), params.clone())));
+        let query_catalog = Arc::clone(ctx.query_catalog().expect("certified before preplanning"));
+        // DDL relies on the live revision when taking the serialization guard.
+        // MV REFRESH input discovery also consults live controller/catalog state,
+        // including when explaining a CREATE MATERIALIZED VIEW.
+        // If another statement changed it while certification was in flight,
+        // refresh before transaction-state checks or name resolution. Dequeued
+        // DDL rechecks at its admitted continuation while retaining its guard.
+        let needs_current_revision = StatementClassification::from(&*stmt).is_ddl()
+            || matches!(
+                &*stmt,
+                Statement::ExplainPlan(ExplainPlanStatement {
+                    explainee: Explainee::CreateMaterializedView(..),
+                    ..
+                })
+            );
+        if needs_current_revision
+            && query_catalog.transient_revision() != self.catalog().transient_revision()
+        {
+            self.start_execute_catalog_read(
+                ctx,
+                super::catalog_reads::ExecuteCatalogContinuation::Statement { stmt, params },
+            );
+            return;
+        }
+
         // This comment describes the various ways DDL can execute (the ordered operations: name
         // resolve, purify, plan, sequence), all of which are managed by this function. DDL has
         // three notable properties that all partially interact.
@@ -1413,8 +1605,19 @@ impl Coordinator {
                     | Statement::AlterObjectSwap(_)
                     | Statement::CreateTableFromSource(_)
                     | Statement::CreateSource(_) => {
-                        let state = self.catalog().for_session(ctx.session()).state().clone();
-                        let revision = self.catalog().transient_revision();
+                        let state = query_catalog.for_session(ctx.session()).state().clone();
+                        let transient_revision = query_catalog.transient_revision();
+                        tracing::debug!(
+                            target: "mz_adapter::ddl_revision",
+                            catalog = ?std::ptr::from_ref(self.catalog()),
+                            session_id = %ctx.session().uuid(),
+                            conn_id = %ctx.session().conn_id(),
+                            transaction_id = ?ctx.session().transaction().inner().map(|txn| txn.id),
+                            captured_revision = transient_revision,
+                            live_revision = self.catalog().transient_revision(),
+                            planning_position = ?self.catalog().planning_position(),
+                            "captured explicit DDL planning revision",
+                        );
 
                         // Initialize our transaction with a set of empty ops, or return an error
                         // if we can't run a DDL transaction
@@ -1422,7 +1625,7 @@ impl Coordinator {
                         if let Err(err) = txn_status.add_ops(TransactionOps::DDL {
                             ops: vec![],
                             state,
-                            revision,
+                            transient_revision,
                             side_effects: vec![],
                             snapshot: None,
                         }) {
@@ -1454,6 +1657,9 @@ impl Coordinator {
                     | Statement::CreateDatabase(_)
                     | Statement::CreateIndex(_)
                     | Statement::CreateMaterializedView(_)
+                    | Statement::CreateAdapter(_)
+                    | Statement::DropAdapter(_)
+                    | Statement::AlterAdapterRename(_)
                     | Statement::CreateRole(_)
                     | Statement::CreateSchema(_)
                     | Statement::CreateSecret(_)
@@ -1523,6 +1729,10 @@ impl Coordinator {
         // because that function will release the held lock from active_conns.
         if Self::must_serialize_ddl(&stmt, &ctx) {
             if let Ok(guard) = self.serialized_ddl.try_lock_owned() {
+                tracing::debug!(target: "mz_adapter::frontend_read_then_write",
+                    session_id = %ctx.session().uuid(), conn_id = %ctx.session().conn_id(),
+                    transaction_id = ?ctx.session().transaction().inner().map(|txn| txn.id),
+                    statement_kind = ?StatementKind::from(&*stmt), "DDL lock acquired");
                 let prev = self
                     .active_conns
                     .get_mut(ctx.session().conn_id())
@@ -1563,12 +1773,57 @@ impl Coordinator {
                     ctx,
                     ps: PlanStatement::Statement { stmt, params },
                 });
+                fail::fail_point!("ddl_statement_enqueued");
                 return;
             }
         }
 
-        let catalog = self.catalog();
-        let catalog = catalog.for_session(ctx.session());
+        Box::pin(self.handle_execute_statement_certified(stmt, params, ctx)).await;
+    }
+
+    /// Resume a dequeued DDL without repeating transaction setup or reacquiring its guard.
+    pub(crate) async fn handle_execute_admitted_certified(
+        &mut self,
+        stmt: Arc<Statement<Raw>>,
+        params: Params,
+        ctx: ExecuteContext,
+    ) {
+        assert!(
+            self.active_conns
+                .get(ctx.session().conn_id())
+                .expect("connection must exist")
+                .deferred_lock
+                .is_some()
+        );
+        // The local guard does not prevent external catalog changes. Preserve it
+        // through recertification so another local statement cannot take this turn.
+        if ctx
+            .query_catalog()
+            .expect("certified catalog")
+            .transient_revision()
+            != self.catalog().transient_revision()
+        {
+            self.start_execute_catalog_read(
+                ctx,
+                super::catalog_reads::ExecuteCatalogContinuation::AdmittedStatement {
+                    stmt,
+                    params,
+                },
+            );
+            return;
+        }
+        Box::pin(self.handle_execute_statement_certified(stmt, params, ctx)).await;
+    }
+
+    /// Resolve and plan after freshness, transaction checks and any DDL admission.
+    async fn handle_execute_statement_certified(
+        &mut self,
+        stmt: Arc<Statement<Raw>>,
+        params: Params,
+        ctx: ExecuteContext,
+    ) {
+        let query_catalog = Arc::clone(ctx.query_catalog().expect("certified before planning"));
+        let catalog = query_catalog.for_session(ctx.session());
         let original_stmt = Arc::clone(&stmt);
         // `resolved_ids` should be derivable from `stmt`. If `stmt` is transformed to remove/add
         // IDs, then `resolved_ids` should be updated to also remove/add those IDs.
@@ -1587,10 +1842,10 @@ impl Coordinator {
             stmt if Self::must_spawn_purification(&stmt) => {
                 let internal_cmd_tx = self.internal_cmd_tx.clone();
                 let conn_id = ctx.session().conn_id().clone();
-                let catalog = self.owned_catalog();
+                let catalog = Arc::clone(&query_catalog);
                 let now = self.now();
                 let otel_ctx = OpenTelemetryContext::obtain();
-                let current_storage_configuration = self.controller.storage.config().clone();
+                let current_storage_configuration = self.storage_configuration.clone();
                 task::spawn(|| format!("purify:{conn_id}"), async move {
                     let conn_catalog = catalog.for_session(ctx.session());
 
@@ -1669,9 +1924,9 @@ impl Coordinator {
 
                 let mz_now = match self
                     .resolve_mz_now_for_create_materialized_view(
+                        &query_catalog,
                         &cmvs,
-                        &resolved_ids,
-                        ctx.session_mut(),
+                        ctx.session(),
                         true,
                     )
                     .await
@@ -1680,7 +1935,7 @@ impl Coordinator {
                     Err(e) => return ctx.retire(Err(e)),
                 };
 
-                let catalog = self.catalog().for_session(ctx.session());
+                let catalog = query_catalog.for_session(ctx.session());
 
                 purify_create_materialized_view_options(
                     catalog,
@@ -1716,9 +1971,9 @@ impl Coordinator {
                 let mut cmvs = *box_cmvs;
                 let mz_now = match self
                     .resolve_mz_now_for_create_materialized_view(
+                        &query_catalog,
                         &cmvs,
-                        &resolved_ids,
-                        ctx.session_mut(),
+                        ctx.session(),
                         false,
                     )
                     .await
@@ -1727,7 +1982,7 @@ impl Coordinator {
                     Err(e) => return ctx.retire(Err(e)),
                 };
 
-                let catalog = self.catalog().for_session(ctx.session());
+                let catalog = query_catalog.for_session(ctx.session());
 
                 purify_create_materialized_view_options(
                     catalog,
@@ -1750,12 +2005,20 @@ impl Coordinator {
             _ => (stmt, resolved_ids),
         };
 
-        match self.plan_statement(ctx.session(), stmt, &params, &resolved_ids) {
+        let catalog = query_catalog.for_session(ctx.session());
+        let planned = mz_sql::plan::plan(
+            Some(ctx.session().pcx()),
+            &catalog,
+            stmt,
+            &params,
+            &resolved_ids,
+        );
+        match planned {
             Ok((plan, sql_impl_ids)) => {
                 self.sequence_plan(ctx, plan, resolved_ids, sql_impl_ids)
                     .await
             }
-            Err(e) => ctx.retire(Err(e)),
+            Err(e) => ctx.retire(Err(e.into())),
         }
     }
 
@@ -1877,8 +2140,8 @@ impl Coordinator {
     /// unfortunately.)
     async fn resolve_mz_now_for_create_materialized_view(
         &mut self,
+        query_catalog: &catalog::Catalog,
         cmvs: &CreateMaterializedViewStatement<Aug>,
-        resolved_ids: &ResolvedIds,
         session: &Session,
         acquire_read_holds: bool,
     ) -> Result<Option<Timestamp>, AdapterError> {
@@ -1887,11 +2150,13 @@ impl Coordinator {
             .iter()
             .any(|wo| matches!(wo.value, Some(WithOptionValue::Refresh(..))))
         {
-            let catalog = self.catalog().for_session(session);
-            let cluster = mz_sql::plan::resolve_cluster_for_materialized_view(&catalog, cmvs)?;
-            let ids = self
-                .index_oracle(cluster)
-                .sufficient_collections(resolved_ids.collections().copied());
+            let catalog = query_catalog.for_session(session);
+            // Validate placement even though protection follows logical inputs.
+            mz_sql::plan::resolve_cluster_for_materialized_view(&catalog, cmvs)?;
+            let resolved_ids = mz_sql::names::visit_dependencies(&catalog, &cmvs.query);
+            let logical_inputs =
+                self.materialized_view_logical_inputs(resolved_ids.collections().copied())?;
+            let ids = logical_inputs.clone();
 
             // If there is any REFRESH option, then acquire read holds. (Strictly speaking, we'd
             // need this only if there is a `REFRESH AT`, not for `REFRESH EVERY`, because later
@@ -1902,7 +2167,13 @@ impl Coordinator {
             // It's important that we acquire read holds _before_ we determine the least valid read.
             // Otherwise, we're not guaranteed that the since frontier doesn't
             // advance forward from underneath us.
-            let read_holds = self.acquire_read_holds(&ids);
+            let read_holds = self.acquire_query_read_holds(&ids, None).await?;
+
+            // Acquisition can follow peer DDL. Both CREATE and EXPLAIN must
+            // validate against the catalog used to resolve their inputs.
+            if self.catalog().transient_revision() != query_catalog.transient_revision() {
+                return Err(AdapterError::DDLTransactionRace);
+            }
 
             // Does `mz_now()` occur?
             let mz_now_ts = if cmvs
@@ -1910,9 +2181,8 @@ impl Coordinator {
                 .iter()
                 .any(materialized_view_option_contains_temporal)
             {
-                let timeline_context = self
-                    .catalog()
-                    .validate_timeline_context(resolved_ids.collections().copied())?;
+                let timeline_context =
+                    query_catalog.validate_timeline_context(resolved_ids.collections().copied())?;
 
                 // We default to EpochMilliseconds, similarly to `determine_timestamp_for`,
                 // but even in the TimestampIndependent case.
@@ -1941,7 +2211,12 @@ impl Coordinator {
                 // after its creation might see input changes that happened after the CRATE MATERIALIZED
                 // VIEW statement returned.
                 let oracle_timestamp = timestamp;
-                let least_valid_read = read_holds.least_valid_read();
+                let least_valid_read =
+                    read_holds
+                        .least_valid_read()
+                        .join(&self.materialized_view_input_permission(
+                            logical_inputs.storage_ids.iter().copied(),
+                        )?);
                 timestamp.advance_by(least_valid_read.borrow());
 
                 if oracle_timestamp != timestamp {
@@ -2080,7 +2355,7 @@ impl Coordinator {
     ///
     /// Must only be called for connections that completed a successful
     /// startup, i.e. that are present in `active_conns`. A failed startup
-    /// leaves no state behind (see `handle_startup_inner`), so no Terminate
+    /// leaves no state behind (see `validate_startup`), so no Terminate
     /// may be sent for it.
     #[mz_ore::instrument(level = "debug")]
     async fn handle_terminate(&mut self, conn_id: ConnectionId) {
@@ -2118,10 +2393,13 @@ impl Coordinator {
         // Queue the builtin table update, but do not wait for it to complete. We explicitly do
         // this to prevent blocking the Coordinator in the case that a lot of connections are
         // closed at once, which occurs regularly in some workflows.
-        let update = self
-            .catalog()
-            .state()
-            .pack_session_update(&conn, Diff::MINUS_ONE);
+        let update = crate::catalog::pack_session_update(
+            &conn,
+            self.query_client
+                .as_ref()
+                .map(|client| client.protection.incarnation()),
+            Diff::MINUS_ONE,
+        );
         let update = self.catalog().state().resolve_builtin_table_update(update);
 
         let _builtin_update_notify = self.builtin_table_update().defer(vec![update]);
@@ -2222,14 +2500,12 @@ impl Coordinator {
 
             // Get a channel so we can queue updates to be written.
             let row_tx = coord
-                .controller
-                .storage
+                .adapter_storage
                 .monotonic_appender(global_id)
                 .map_err(|_| name.clone())?;
             let stats = coord
-                .controller
-                .storage
-                .webhook_statistics(global_id)
+                .adapter_storage
+                .statistics(global_id)
                 .map_err(|_| name)?;
             let invalidator = coord
                 .active_webhooks
@@ -2263,7 +2539,6 @@ impl Coordinator {
         conn_id: ConnectionId,
         cluster_id: mz_controller_types::ClusterId,
         depends_on: BTreeSet<GlobalId>,
-        is_fast_path: bool,
         watch_set: Option<WatchSetCreation>,
         tx: oneshot::Sender<Result<(), AdapterError>>,
     ) {
@@ -2271,7 +2546,7 @@ impl Coordinator {
         if let Some(ws) = watch_set {
             if let Err(e) = self.install_peek_watch_sets(conn_id.clone(), ws) {
                 let _ = tx.send(Err(
-                    AdapterError::concurrent_dependency_drop_from_watch_set_install_error(e),
+                    AdapterError::concurrent_dependency_drop_from_collection_missing(e),
                 ));
                 return;
             }
@@ -2288,7 +2563,6 @@ impl Coordinator {
                     statement_logging_id,
                     self.internal_cmd_tx.clone(),
                 ),
-                is_fast_path,
             },
         );
 
