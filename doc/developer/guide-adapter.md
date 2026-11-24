@@ -97,6 +97,45 @@ A confirmed supersession or deployment fence terminates the adapter, rather than
 registering again or continuing to serve with a closed client. An object DROP or
 ordinary acquisition rejection is not evidence of supersession.
 
+Token counts and retained logical-input routes stay local. Maintenance publishes
+changed per-collection frontiers, leaving unmentioned grants intact. Pending
+advancement or release restricts acquisition immediately, but committed protection
+remains until a definitive successful write. New dependency routes require fresh
+grant admission, including builtin reconstruction under a retained index identity.
+
+Periodic client advances, maintained recovery requirements and permitted bounds
+commit together. Owners sample runtime progress. Each transaction attempt derives
+maintained requirements and bounds against its current catalog candidate, including
+proposed sparse client updates. Stage client changes and derived records as one
+operation so the candidate can reuse its preliminary projection. Frontier-only
+batches may apply late bound constraints incrementally, but effects must describe
+only consolidated base-to-final permissions. Intermediate permissions must never
+escape, and net-unchanged bounds must not suppress caught-up peer effects.
+Other batches retain full final projection. Reuse samples only across compatible
+frontier changes. Structural, policy, collection-binding and execution-ownership changes
+return to the owner for revalidation or resampling. Never replay derived bounds
+after catch-up. Keep derivation indexed by affected collections and retain the
+pending-publication barrier through the definitive combined outcome. Precomputed
+proposals still require their original prefix. Acquisition only adds
+or strengthens grants and must not postpone the maintenance deadline.
+
+View and MV entries retain their raw expression's direct collection dependencies,
+including collection versions. Rebuild or transfer these IDs with the expression.
+They avoid repeated HIR walks, not current-catalog dependency traversal or
+protection validation. Keep name-resolution references eliminated during planning
+and query reads introduced during planning. Item-level dependencies cannot replace
+these IDs because they lose collection versions and may include lifecycle-only
+replacement targets.
+
+Ordinary CREATE MATERIALIZED VIEW admits its automatic birth in the content
+transaction, joining logical-input and selected-import permission. The definition,
+timestamp, selected plan and protection commit together. A metadata conflict
+reconsiders the timestamp without repeating optimization or publishing preliminary
+client grants. REFRESH retains its existing early-grant path, including protection
+for fixed refresh times, with unchanged warmup and retention behavior. Final commit
+retries relinquish the coordinator while retaining the selection, and complete
+notices only after definitive success.
+
 Written-plan preparation may also yield while acquiring protection. Retain the
 candidate, selected plans, current optimized replacement and earlier input holds
 across metadata contention. Resume the same fixed-timestamp acquisition against
