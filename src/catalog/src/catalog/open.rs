@@ -17,6 +17,27 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
+use crate::builtin::{
+    BUILTIN_CLUSTERS, BUILTIN_PREFIXES, BUILTIN_ROLES, BUILTINS, Builtin, Fingerprint,
+    MZ_CATALOG_RAW, RUNTIME_ALTERABLE_FINGERPRINT_SENTINEL,
+};
+use crate::config::StateConfig;
+use crate::durable::objects::{
+    DurableType, SystemObjectDescription, SystemObjectMapping, SystemObjectUniqueIdentifier,
+};
+use crate::durable::{
+    ClusterReplica, ClusterVariant, ClusterVariantManaged, ReplicaConfig, ReplicaLocation,
+    Transaction, managed_cluster_replica_name,
+};
+use crate::expr_cache::{
+    ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
+    latest_item_version,
+};
+use crate::memory::error::{Error, ErrorKind};
+use crate::memory::objects::{
+    CatalogItem, CommentsMap, DataSourceDesc, DefaultPrivileges, RoleAuth, StateUpdate,
+    StateUpdateKind, TableDataSource,
+};
 use futures::future::{BoxFuture, FutureExt};
 use itertools::{Either, Itertools};
 use mz_adapter_types::bootstrap_builtin_cluster_config::BootstrapBuiltinClusterConfig;
@@ -25,28 +46,9 @@ use mz_audit_log::{
     CreateOrDropClusterReplicaReasonV1, EventDetails, EventType, ObjectType, VersionedEvent,
 };
 use mz_auth::hash::scram256_hash;
-use mz_catalog::builtin::{
-    BUILTIN_CLUSTERS, BUILTIN_PREFIXES, BUILTIN_ROLES, BUILTINS, Builtin, Fingerprint,
-    MZ_CATALOG_RAW, RUNTIME_ALTERABLE_FINGERPRINT_SENTINEL,
-};
-use mz_catalog::config::StateConfig;
-use mz_catalog::durable::objects::{
-    SystemObjectDescription, SystemObjectMapping, SystemObjectUniqueIdentifier,
-};
-use mz_catalog::durable::{
-    ClusterReplica, ClusterVariant, ClusterVariantManaged, ReplicaConfig, ReplicaLocation,
-    Transaction, managed_cluster_replica_name,
-};
-use mz_catalog::expr_cache::{
-    ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
-    latest_item_version,
-};
-use mz_catalog::memory::error::{Error, ErrorKind};
-use mz_catalog::memory::objects::{
-    CommentsMap, DefaultPrivileges, RoleAuth, StateUpdate, StateUpdateKind,
-};
-use mz_controller::clusters::ReplicaLogging;
+use mz_cluster_client::CatalogPosition;
 use mz_controller_types::ClusterId;
+use mz_controller_types::clusters::ReplicaLogging;
 use mz_ore::cast::usize_to_u64;
 use mz_ore::collections::HashSet;
 use mz_ore::now::{SYSTEM_TIME, to_datetime};
@@ -61,18 +63,19 @@ use mz_sql::rbac;
 use mz_sql::session::user::{MZ_SYSTEM_ROLE_ID, SYSTEM_USER};
 use mz_sql::session::vars::{SessionVars, SystemVars, VarError, VarInput};
 use mz_storage_client::controller::{StorageMetadata, StorageTxn};
-use mz_storage_client::storage_collections::StorageCollections;
+use mz_storage_client::storage_collections::{StorageCollections, prepare_collection_state};
 use semver::Version;
 use tracing::{Instrument, info, warn};
 use uuid::Uuid;
 
-// DO NOT add any more imports from `crate` outside of `crate::catalog`.
-use crate::AdapterError;
+use crate::catalog::CatalogError;
 use crate::catalog::migrate::{self, get_migration_version, set_migration_version};
 use crate::catalog::state::LocalExpressionCache;
 use crate::catalog::{BuiltinTableUpdate, Catalog, CatalogState, Config, is_reserved_name};
 
 pub struct InitializeStateResult {
+    /// Parsed effects emitted by native initialization, in application order.
+    pub catalog_updates: Vec<crate::memory::implications::ParsedStateUpdate>,
     /// An initialized [`CatalogState`].
     pub state: CatalogState,
     /// Items whose builtin schema migration allocated a fresh, self-owned persist shard. Only used
@@ -106,6 +109,8 @@ pub struct InitializeStateResult {
 pub struct OpenCatalogResult {
     /// An opened [`Catalog`].
     pub catalog: Catalog,
+    /// Whether this handle committed fresh catalog initialization.
+    pub initialized_catalog: bool,
     /// See [`InitializeStateResult::last_seen_version`].
     pub last_seen_version: Option<Version>,
     /// See [`InitializeStateResult::migrated_storage_collections_0dt`]; `Replacement`-migrated
@@ -122,13 +127,361 @@ pub struct OpenCatalogResult {
 }
 
 impl Catalog {
+    #[cfg(test)]
+    pub(super) fn latest_builtin_schema_migration_version() -> Version {
+        builtin_schema_migration::latest_migration_version()
+    }
+
+    pub(super) fn diagnostic_state_config(config: &StateConfig) -> StateConfig {
+        StateConfig {
+            unsafe_mode: config.unsafe_mode,
+            all_features: config.all_features,
+            build_info: config.build_info,
+            environment_id: config.environment_id.clone(),
+            read_only: config.read_only,
+            now: config.now.clone(),
+            boot_ts: config.boot_ts,
+            skip_migrations: true,
+            cluster_replica_sizes: config.cluster_replica_sizes.clone(),
+            builtin_system_cluster_config: config.builtin_system_cluster_config.clone(),
+            builtin_catalog_server_cluster_config: config
+                .builtin_catalog_server_cluster_config
+                .clone(),
+            builtin_probe_cluster_config: config.builtin_probe_cluster_config.clone(),
+            builtin_support_cluster_config: config.builtin_support_cluster_config.clone(),
+            builtin_analytics_cluster_config: config.builtin_analytics_cluster_config.clone(),
+            system_parameter_defaults: config.system_parameter_defaults.clone(),
+            remote_system_parameters: None,
+            availability_zones: config.availability_zones.clone(),
+            egress_addresses: config.egress_addresses.clone(),
+            aws_principal_context: config.aws_principal_context.clone(),
+            aws_privatelink_availability_zones: config.aws_privatelink_availability_zones.clone(),
+            http_host_name: config.http_host_name.clone(),
+            connection_context: config.connection_context.clone(),
+            builtin_item_migration_config: crate::config::BuiltinItemMigrationConfig {
+                persist_client: config.persist_client.clone(),
+                read_only: config.builtin_item_migration_config.read_only,
+                force_migration: None,
+            },
+            persist_client: config.persist_client.clone(),
+            enable_expression_cache_override: Some(false),
+            helm_chart_version: config.helm_chart_version.clone(),
+            external_login_password_mz_system: None,
+            license_key: config.license_key.clone(),
+        }
+    }
+
+    pub(crate) async fn reconstruct_state(
+        &self,
+        mut input: crate::durable::CatalogSnapshot,
+    ) -> Result<CatalogState, CatalogError> {
+        // The independent readonly acquisition observes the active fence. Its
+        // contents must be projected for this catalog's deployment, which can be
+        // prewarming. This changes no durable authority or captured updates.
+        input.deployment_generation = self.state.deployment_generation;
+        let mut config = Self::diagnostic_state_config(&self.diagnostic_config);
+        config.system_parameter_defaults = self.state.system_config().defaults();
+        Self::reconstruct_state_from_config(config, input).await
+    }
+
+    pub(super) async fn reconstruct_state_from_config(
+        config: StateConfig,
+        input: crate::durable::CatalogSnapshot,
+    ) -> Result<CatalogState, CatalogError> {
+        Self::reconstruct_state_and_updates(config, input, None, false)
+            .await
+            .map(|result| result.state)
+    }
+
+    /// Replays a committed snapshot without committing or accepting durable changes.
+    pub(super) async fn reconstruct_state_and_updates(
+        config: StateConfig,
+        input: crate::durable::CatalogSnapshot,
+        cache_build: Option<semver::Version>,
+        defer_builtin_view_optimization: bool,
+    ) -> Result<InitializeStateResult, CatalogError> {
+        let mut config = Self::diagnostic_state_config(&config);
+        config.boot_ts = input.upper;
+        let before = input.snapshot;
+        let mut txn = crate::durable::DryRunTransaction::from_snapshot(
+            before.clone(),
+            input.upper,
+            input.is_bootstrap_complete,
+            false,
+            input.deployment_generation,
+        )?;
+        let (result, cleanup) = Self::initialize_state_from_updates(
+            config,
+            input.updates,
+            txn.transaction_mut(),
+            None,
+            cache_build,
+            defer_builtin_view_optimization,
+        )
+        .await?;
+        drop(cleanup);
+        if txn.current_snapshot() != before {
+            return Err(CatalogError::Internal(
+                "catalog reconstruction requires durable changes".into(),
+            ));
+        }
+        Ok(result)
+    }
+
     /// Initializes a CatalogState. Separate from [`Catalog::open`] to avoid depending on state
-    /// external to a [mz_catalog::durable::DurableCatalogState]
+    /// external to a [crate::durable::DurableCatalogState]
     /// (for example: no [mz_secrets::SecretsReader]).
     pub async fn initialize_state<'a>(
         config: StateConfig,
-        storage: &'a mut Box<dyn mz_catalog::durable::DurableCatalogState>,
-    ) -> Result<InitializeStateResult, AdapterError> {
+        storage: &'a mut Box<dyn crate::durable::DurableCatalogState>,
+    ) -> Result<InitializeStateResult, CatalogError> {
+        Self::initialize_state_with_position(config, storage)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn initialize_state_with_position(
+        config: StateConfig,
+        storage: &mut Box<dyn crate::durable::DurableCatalogState>,
+    ) -> Result<(InitializeStateResult, Option<CatalogPosition>), CatalogError> {
+        let deploy_generation = storage.get_deployment_generation().await?;
+        let shard_id = storage.shard_id();
+        let is_savepoint = storage.is_savepoint();
+        let writable = !storage.is_read_only() && !storage.is_savepoint();
+        let joined = storage.is_join();
+        let boot_ts = config.boot_ts;
+        let mut updates = Vec::new();
+        let mut reconciled = None;
+        let mut prepared_migration: Option<builtin_schema_migration::PreparedMigration> = None;
+        let mut migrated_storage_collections_0dt = BTreeSet::new();
+        let mut last_seen_version_override = None;
+        loop {
+            updates.extend(storage.sync_to_current_updates().await?);
+            fail::fail_point!(&format!(
+                "catalog_initialize_before_transaction_{}",
+                config.environment_id.organization_id()
+            ));
+            let mut txn = match storage.transaction().await {
+                Ok(txn) => txn,
+                Err(
+                    error @ crate::durable::CatalogError::Durable(
+                        crate::durable::DurableCatalogError::CatalogOutOfSync { .. },
+                    ),
+                ) => {
+                    info!(%error, "retrying bootstrap catalog admission");
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if joined
+                || (config.read_only
+                    && writable
+                    && txn.get_config("catalog_read_protection_enabled".into()) == Some(1))
+            {
+                // A joining execution consumes committed definitions. It may
+                // publish its plans and protection, but cannot run shared restart
+                // migrations or reconcile another deployment's builtin identities.
+                let before = txn.current_snapshot();
+                let upper = txn.upper();
+                let persist = config.persist_client.clone();
+                let build = Self::expression_build_version(config.build_info);
+                let expression_shard = txn.get_expression_cache_shard().ok_or_else(|| {
+                    CatalogError::Internal("joined catalog has no expression shard".into())
+                })?;
+                let mut config = config;
+                config.skip_migrations = true;
+                let (mut result, cleanup) = Self::initialize_state_from_updates(
+                    config, updates, &mut txn, None, None, false,
+                )
+                .await?;
+                cleanup.await;
+                if txn.current_snapshot() != before {
+                    return Err(CatalogError::Internal(
+                        "joined reconstruction requires shared catalog changes".into(),
+                    ));
+                }
+                if result.expr_cache_handle.is_none() {
+                    result.expr_cache_handle = Some(
+                        ExpressionCacheHandle::open_plan_store_in_namespace(
+                            build,
+                            result.state.written_plan_namespace(),
+                            &persist,
+                            expression_shard,
+                        )
+                        .await,
+                    );
+                }
+                return Ok((
+                    result,
+                    Some(CatalogPosition {
+                        shard_id,
+                        deployment_generation: deploy_generation,
+                        upper,
+                    }),
+                ));
+            }
+            let mut separate_replay = writable
+                && txn.get_config("catalog_read_protection_enabled".into()) == Some(1)
+                && config
+                    .builtin_item_migration_config
+                    .force_migration
+                    .is_none();
+            if separate_replay && reconciled.is_none() {
+                // Retry durable reconciliation without repeating SQL planning or
+                // unchanged Persist migration work while replicas publish metadata.
+                let collections = reconcile_bootstrap_state(&config, &mut txn)?;
+                let last_seen_version = get_migration_version(&txn);
+                let upgrading = last_seen_version != Some(config.build_info.semver_version());
+                let mut system_config = seed_system_vars(&config)?;
+                for parameter in txn.get_system_configurations() {
+                    match system_config.set(&parameter.name, VarInput::Flat(&parameter.value)) {
+                        Ok(_) | Err(VarError::UnknownParameter(_)) => (),
+                        Err(error) => return Err(Error::from(error).into()),
+                    }
+                }
+                if upgrading
+                    && !config.skip_migrations
+                    && migrate::requires_post_planning_migration(&system_config)
+                {
+                    // These rewrites need the planned catalog. Keep their marker
+                    // and all migration changes in the same transaction.
+                    separate_replay = false;
+                    reconciled = Some(collections);
+                } else {
+                    let replaced_items = if get_migration_version(&txn)
+                        != Some(config.build_info.semver_version())
+                    {
+                        if !config.skip_migrations {
+                            migrate::migrate_ast_items(&mut txn).map_err(|error| {
+                                Error::new(ErrorKind::FailedCatalogMigration {
+                                    last_seen_version: get_migration_version(&txn).map_or_else(
+                                        || "new".into(),
+                                        |version| version.to_string(),
+                                    ),
+                                    this_version: config.build_info.version,
+                                    cause: error.to_string(),
+                                })
+                            })?;
+                        }
+                        if prepared_migration
+                            .as_ref()
+                            .is_none_or(|migration| !migration.matches(&txn))
+                        {
+                            prepared_migration = Some(
+                                builtin_schema_migration::prepare(
+                                    config.build_info,
+                                    deploy_generation,
+                                    &txn,
+                                    config.builtin_item_migration_config.clone(),
+                                )
+                                .await?,
+                            );
+                        }
+                        let replaced_items = prepared_migration
+                            .as_ref()
+                            .expect("prepared migration")
+                            .apply(&mut txn);
+                        set_migration_version(&mut txn, config.build_info.semver_version())?;
+                        replaced_items
+                    } else {
+                        prepared_migration = None;
+                        BTreeSet::new()
+                    };
+                    // Retired-index bounds can add retractions to the replay input.
+                    txn.finalize_index_compaction_bounds();
+                    let mut own_updates = txn.get_and_commit_op_updates();
+                    fail::fail_point!(&format!(
+                        "catalog_initialize_before_commit_{}",
+                        config.environment_id.organization_id()
+                    ));
+                    match txn.commit_with_upper(boot_ts).await {
+                        Ok(upper) => {
+                            for update in &mut own_updates {
+                                update.ts = upper
+                                    .step_back()
+                                    .expect("committed upper has a predecessor");
+                            }
+                            updates.extend(own_updates);
+                            // Cleanup may release migration protection only after its
+                            // replacement/finalization records have committed.
+                            if let Some(migration) = prepared_migration.take() {
+                                migration.into_cleanup().await;
+                            }
+                            migrated_storage_collections_0dt = replaced_items;
+                            last_seen_version_override = Some(last_seen_version);
+                            reconciled = Some(collections);
+                            continue;
+                        }
+                        Err(
+                            error @ crate::durable::CatalogError::Durable(
+                                crate::durable::DurableCatalogError::CatalogOutOfSync { .. },
+                            ),
+                        ) => {
+                            info!(%error, "retrying bootstrap catalog reconciliation");
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            let reconciled = match reconciled {
+                Some(collections) => collections,
+                None => reconcile_bootstrap_state(&config, &mut txn)?,
+            };
+            // Reconciliation owns bootstrap audit writes. Replay's durable
+            // changes are therefore represented by snapshot equality.
+            let before = separate_replay.then(|| txn.current_snapshot());
+            let mut upper = txn.upper();
+            fail::fail_point!(&format!(
+                "catalog_initialize_before_replay_{}",
+                config.environment_id.organization_id()
+            ));
+            let (mut result, cleanup) = Self::initialize_state_from_updates(
+                config,
+                updates,
+                &mut txn,
+                Some((deploy_generation, reconciled)),
+                None,
+                false,
+            )
+            .await?;
+            if before
+                .as_ref()
+                .is_none_or(|before| txn.current_snapshot() != *before)
+            {
+                // Caller-owned migrations and post-planning rewrites retain their
+                // atomic write. Read-only replay leaves peer updates queued.
+                upper = txn.commit_with_upper(boot_ts).await?;
+            }
+            cleanup.await;
+            result
+                .migrated_storage_collections_0dt
+                .extend(migrated_storage_collections_0dt);
+            if let Some(version) = last_seen_version_override {
+                result.last_seen_version = version;
+            }
+            // Reconstruction may have left newer peer updates queued. Only the
+            // captured transaction prefix (or our successful commit) is applied.
+            let position = (!is_savepoint).then_some(CatalogPosition {
+                shard_id,
+                deployment_generation: deploy_generation,
+                upper,
+            });
+            return Ok((result, position));
+        }
+    }
+
+    /// Reconstructs the full catalog using owned input and a caller-owned transaction.
+    /// `bootstrap` supplies the admitted generation and reconciled builtin IDs.
+    /// Without it, this replays committed live state without restart migrations.
+    async fn initialize_state_from_updates(
+        config: StateConfig,
+        mut updates: Vec<StateUpdate>,
+        txn: &mut Transaction<'_>,
+        bootstrap: Option<(u64, Vec<GlobalId>)>,
+        cache_build: Option<semver::Version>,
+        defer_builtin_view_optimization: bool,
+    ) -> Result<(InitializeStateResult, BoxFuture<'static, ()>), CatalogError> {
         for builtin_role in BUILTIN_ROLES {
             assert!(
                 is_reserved_name(builtin_role.name),
@@ -144,25 +497,36 @@ impl Catalog {
             );
         }
 
-        let mut system_configuration = SystemVars::new().set_unsafe(config.unsafe_mode);
-        if config.all_features {
-            system_configuration.enable_all_feature_flags_by_default();
-        }
+        let deploy_generation = bootstrap.as_ref().map(|(generation, _)| *generation);
+        let reconciled_collections = bootstrap.map(|(_, collections)| collections);
+
+        let system_configuration = seed_system_vars(&config)?;
 
         let mut state = CatalogState {
+            defer_builtin_view_optimization,
             database_by_name: imbl::OrdMap::new(),
             database_by_id: imbl::OrdMap::new(),
             entry_by_id: imbl::OrdMap::new(),
             entry_by_global_id: imbl::OrdMap::new(),
+            durable_item_ids: Default::default(),
+            ephemeral_items_by_incarnation: Default::default(),
+            temporary_item_cleanup_candidates: Default::default(),
+            nonlocal_ephemeral_items: Default::default(),
             notices_by_dep_id: imbl::OrdMap::new(),
             ambient_schemas_by_name: imbl::OrdMap::new(),
             ambient_schemas_by_id: imbl::OrdMap::new(),
             clusters_by_name: imbl::OrdMap::new(),
             clusters_by_id: imbl::OrdMap::new(),
+            replica_membership: Default::default(),
+            adapter_declarations: Default::default(),
+            cluster_replica_declarations: Default::default(),
+            cluster_runtimes: Default::default(),
+            adapter_runtimes: Default::default(),
             roles_by_name: imbl::OrdMap::new(),
             roles_by_id: imbl::OrdMap::new(),
             network_policies_by_id: imbl::OrdMap::new(),
             role_auth_by_id: imbl::OrdMap::new(),
+            mz_system_role_auth_override: None,
             network_policies_by_name: imbl::OrdMap::new(),
             system_configuration: Arc::new(system_configuration),
             scoped_system_parameters: Default::default(),
@@ -171,6 +535,18 @@ impl Catalog {
             comments: Arc::new(CommentsMap::default()),
             source_references: imbl::OrdMap::new(),
             storage_metadata: Arc::new(StorageMetadata::default()),
+            collection_compaction_bounds: Default::default(),
+            maintained_read_requirements: Default::default(),
+            written_plans: Default::default(),
+            written_plan_importers: Default::default(),
+            client_incarnations: Default::default(),
+            deployment_generation: txn.deployment_generation(),
+            active_deployment_generation: None,
+            client_read_requirements: Default::default(),
+            client_collection_requirements: Default::default(),
+            maintained_input_requirements: Default::default(),
+            read_protection_changes: Default::default(),
+            catalog_read_protection_enabled: false,
             temporary_namespaces: Default::default(),
             mock_authentication_nonce: Default::default(),
             config: mz_sql::catalog::CatalogConfig {
@@ -197,75 +573,44 @@ impl Catalog {
             license_key: config.license_key,
         };
 
-        let deploy_generation = storage.get_deployment_generation().await?;
-
-        let mut updates: Vec<_> = storage.sync_to_current_updates().await?;
         assert!(!updates.is_empty(), "initial catalog snapshot is missing");
-        let mut txn = storage.transaction().await?;
 
-        // Migrate/update durable data before we start loading the in-memory catalog.
-        let new_builtin_collections = {
-            migrate::durable_migrate(
-                &mut txn,
-                state.config.environment_id.organization_id(),
-                config.boot_ts,
-            )?;
-            // Overwrite and persist selected parameter values in `remote_system_parameters` that
-            // was pulled from a remote frontend (e.g. LaunchDarkly) if present.
-            if let Some(remote_system_parameters) = config.remote_system_parameters {
-                for (name, value) in remote_system_parameters {
-                    txn.upsert_system_config(&name, value)?;
-                }
-                txn.set_system_config_synced_once()?;
+        // Committed replay must preserve pending replicas and builtin desired state,
+        // which restart reconciliation is allowed to change.
+        let new_builtin_collections = if let Some(collections) = reconciled_collections {
+            collections
+        } else {
+            let mut mappings: BTreeMap<_, _> = txn
+                .get_system_object_mappings()
+                .map(|mapping| (mapping.description, mapping.unique_identifier.fingerprint))
+                .collect();
+            let compatible = BUILTINS::iter().all(|builtin| {
+                let description = SystemObjectDescription {
+                    schema_name: builtin.schema().to_string(),
+                    object_type: builtin.catalog_item_type(),
+                    object_name: builtin.name().to_string(),
+                };
+                let fingerprint = if builtin.runtime_alterable() {
+                    RUNTIME_ALTERABLE_FINGERPRINT_SENTINEL.into()
+                } else {
+                    builtin.fingerprint()
+                };
+                mappings.remove(&description).as_ref() == Some(&fingerprint)
+            });
+            // Replay requires compatible builtins, not ownership of the last
+            // migration. The provisioner must pair semantically compatible code.
+            if !compatible || !mappings.is_empty() {
+                return Err(CatalogError::Internal(
+                    "catalog reconstruction requires a builtin schema migration".into(),
+                ));
             }
-            // Add any new builtin objects and remove old ones.
-            let new_builtin_collections = add_new_remove_old_builtin_items_migration(&mut txn)?;
-            let builtin_bootstrap_cluster_config_map = BuiltinBootstrapClusterConfigMap {
-                system_cluster: config.builtin_system_cluster_config,
-                catalog_server_cluster: config.builtin_catalog_server_cluster_config,
-                probe_cluster: config.builtin_probe_cluster_config,
-                support_cluster: config.builtin_support_cluster_config,
-                analytics_cluster: config.builtin_analytics_cluster_config,
-            };
-            add_new_remove_old_builtin_clusters_migration(
-                &mut txn,
-                &builtin_bootstrap_cluster_config_map,
-                config.boot_ts,
-            )?;
-            add_new_remove_old_builtin_introspection_source_migration(&mut txn)?;
-            reconcile_builtin_cluster_replicas(
-                &mut txn,
-                &builtin_bootstrap_cluster_config_map,
-                config.boot_ts,
-            )?;
-            add_new_remove_old_builtin_roles_migration(&mut txn)?;
-            remove_invalid_config_param_role_defaults_migration(&mut txn)?;
-            remove_pending_cluster_replicas_migration(&mut txn, config.boot_ts)?;
-
-            new_builtin_collections
+            Vec::new()
         };
 
         let op_updates = txn.get_and_commit_op_updates();
         updates.extend(op_updates);
 
         let mut builtin_table_updates = Vec::new();
-
-        // Seed the in-memory catalog with values that don't come from the durable catalog.
-        {
-            // Set defaults from configuration passed in the provided `system_parameter_defaults`
-            // map.
-            for (name, value) in config.system_parameter_defaults {
-                match state.set_system_configuration_default(&name, VarInput::Flat(&value)) {
-                    Ok(_) => (),
-                    Err(Error {
-                        kind: ErrorKind::VarError(VarError::UnknownParameter(name)),
-                    }) => {
-                        warn!(%name, "cannot load unknown system parameter from catalog storage to set default parameter");
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-            }
-        }
 
         // Make life easier by consolidating all updates, so that we end up with only positive
         // diffs.
@@ -294,6 +639,10 @@ impl Catalog {
                 | StateUpdateKind::ReplicaSystemConfiguration(_)
                 | StateUpdateKind::Cluster(_)
                 | StateUpdateKind::NetworkPolicy(_)
+                | StateUpdateKind::AdapterDeclaration(_)
+                | StateUpdateKind::ClusterReplicaDeclaration(_)
+                | StateUpdateKind::AdapterRuntime(_)
+                | StateUpdateKind::ClusterRuntime(_)
                 | StateUpdateKind::ClusterReplica(_) => pre_item_updates.push(StateUpdate {
                     kind,
                     ts,
@@ -312,7 +661,13 @@ impl Catalog {
                     ts,
                     diff: diff.try_into().expect("valid diff"),
                 }),
-                StateUpdateKind::Comment(_)
+                StateUpdateKind::ActiveDeploymentGeneration(_)
+                | StateUpdateKind::Comment(_)
+                | StateUpdateKind::CollectionCompactionBound(_)
+                | StateUpdateKind::MaintainedReadRequirement(_)
+                | StateUpdateKind::WrittenPlan(_)
+                | StateUpdateKind::ClientIncarnation(_)
+                | StateUpdateKind::ClientReadRequirement(_)
                 | StateUpdateKind::StorageCollectionMetadata(_)
                 | StateUpdateKind::SourceReferences(_)
                 | StateUpdateKind::UnfinalizedShard(_) => {
@@ -328,7 +683,7 @@ impl Catalog {
             }
         }
 
-        let (builtin_table_update, _catalog_updates) = state
+        let (builtin_table_update, mut catalog_updates) = state
             .apply_updates(pre_item_updates, &mut LocalExpressionCache::Closed)
             .await;
         builtin_table_updates.extend(builtin_table_update);
@@ -344,33 +699,18 @@ impl Catalog {
         // none, so sync explicitly here.
         state.system_config().sync_dyncfgs();
 
-        // Ensure mz_system has a password if configured to have one.
-        // It's important we do this after the `pre_item_updates` so that
-        // the mz_system role exists in the catalog.
-        {
-            if let Some(password) = config.external_login_password_mz_system {
-                let role_auth = RoleAuth {
-                    role_id: MZ_SYSTEM_ROLE_ID,
-                    // builtin roles should always use a secure scram iteration
-                    // <https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html>
-                    password_hash: Some(
-                        scram256_hash(&password, &NonZeroU32::new(600_000).expect("known valid"))
-                            .map_err(|_| {
-                            AdapterError::Internal("Failed to hash mz_system password.".to_owned())
-                        })?,
-                    ),
-                    updated_at: SYSTEM_TIME(),
-                };
-                state
-                    .role_auth_by_id
-                    .insert(MZ_SYSTEM_ROLE_ID, role_auth.clone());
-                let builtin_table_update = state.generate_builtin_table_update(
-                    mz_catalog::memory::objects::StateUpdateKind::RoleAuth(role_auth.into()),
-                    mz_catalog::memory::objects::StateDiff::Addition,
-                );
-                builtin_table_updates.extend(builtin_table_update);
+        // Latch the mode at environment birth. Changing startup defaults must not
+        // adopt existing collections whose required history may already be gone.
+        let protection_key = "catalog_read_protection_enabled".to_string();
+        state.catalog_read_protection_enabled = match txn.get_config(protection_key.clone()) {
+            Some(value) => value != 0,
+            None => {
+                let enabled = get_migration_version(txn).is_none()
+                    && state.system_config().enable_catalog_read_protection();
+                txn.set_config(protection_key, Some(u64::from(enabled)))?;
+                enabled
             }
-        }
+        };
 
         let expr_cache_start = Instant::now();
         info!("startup: coordinator init: catalog open: expr cache open beginning");
@@ -380,74 +720,102 @@ impl Catalog {
         let expr_cache_enabled = config
             .enable_expression_cache_override
             .unwrap_or(enable_expr_cache_dyncfg);
-        let (expr_cache_handle, cached_local_exprs, cached_global_exprs) = if expr_cache_enabled {
-            info!(
-                ?config.enable_expression_cache_override,
-                ?enable_expr_cache_dyncfg,
-                "using expression cache for startup"
-            );
-            let current_items = txn
-                .get_items()
-                .flat_map(|item| {
-                    let item_version = latest_item_version(&item.extra_versions);
-                    std::iter::once(item.global_id)
-                        .chain(item.extra_versions.into_values())
-                        .map(move |gid| (gid, item_version))
-                })
-                .chain(
-                    txn.get_system_object_mappings()
-                        .map(|som| (som.unique_identifier.global_id, RelationVersion::root())),
-                )
-                .collect();
-            let dyncfgs = config.persist_client.dyncfgs().clone();
-            let build_version = if config.build_info.is_dev() {
-                // A single dev version can be used for many different builds, so we need to use
-                // the build version that is also enriched with build metadata.
-                config
-                    .build_info
-                    .semver_version_build()
-                    .expect("build ID is not available on your platform!")
-            } else {
-                config.build_info.semver_version()
-            };
-            let expr_cache_config = ExpressionCacheConfig {
-                build_version,
-                shard_id: txn
-                    .get_expression_cache_shard()
-                    .expect("expression cache shard should exist for opened catalogs"),
-                persist: config.persist_client,
-                current_items,
-                remove_prior_versions: !config.read_only,
-                compact_shard: config.read_only,
-                dyncfgs,
-            };
-            let (expr_cache_handle, cached_local_exprs, cached_global_exprs) =
-                ExpressionCacheHandle::spawn_expression_cache(expr_cache_config).await;
-            (
-                Some(expr_cache_handle),
-                cached_local_exprs,
-                cached_global_exprs,
+        let current_items: BTreeMap<_, _> = txn
+            .get_items()
+            .flat_map(|item| {
+                let item_version = latest_item_version(&item.extra_versions);
+                std::iter::once(item.global_id)
+                    .chain(item.extra_versions.into_values())
+                    .map(move |gid| (gid, item_version))
+            })
+            .chain(
+                txn.get_system_object_mappings()
+                    .map(|som| (som.unique_identifier.global_id, RelationVersion::root())),
             )
-        } else {
-            (None, BTreeMap::new(), BTreeMap::new())
-        };
+            .collect();
+        let (mut expr_cache_handle, cached_local_exprs, cached_global_exprs) =
+            if let Some(build) = cache_build {
+                let namespace = state.written_plan_namespace_for_build(&build.to_string());
+                let shard = txn
+                    .get_expression_cache_shard()
+                    .expect("committed catalog has an expression shard");
+                if enable_expr_cache_dyncfg {
+                    let (handle, local) =
+                        ExpressionCacheHandle::open_plan_store_with_local_expressions(
+                            build,
+                            namespace,
+                            &config.persist_client,
+                            shard,
+                            &current_items,
+                        )
+                        .await;
+                    (Some(handle), local, BTreeMap::new())
+                } else {
+                    let handle = ExpressionCacheHandle::open_plan_store_in_namespace(
+                        build,
+                        namespace,
+                        &config.persist_client,
+                        shard,
+                    )
+                    .await;
+                    (Some(handle), BTreeMap::new(), BTreeMap::new())
+                }
+            } else if expr_cache_enabled {
+                info!(?config.enable_expression_cache_override, ?enable_expr_cache_dyncfg,
+                "using expression cache for startup");
+                let dyncfgs = config.persist_client.dyncfgs().clone();
+                let build_version = Self::expression_build_version(config.build_info);
+                let expr_cache_config = ExpressionCacheConfig {
+                    build_version,
+                    written_plan_namespace: state.written_plan_namespace(),
+                    shard_id: txn
+                        .get_expression_cache_shard()
+                        .expect("expression cache shard should exist for opened catalogs"),
+                    persist: config.persist_client.clone(),
+                    current_items,
+                    upgrade_shard: !config.read_only,
+                    compact_shard: config.read_only && deploy_generation.is_some(),
+                    dyncfgs,
+                };
+                let (expr_cache_handle, cached_local_exprs, cached_global_exprs) =
+                    ExpressionCacheHandle::spawn_expression_cache(expr_cache_config).await;
+                (
+                    Some(expr_cache_handle),
+                    cached_local_exprs,
+                    cached_global_exprs,
+                )
+            } else {
+                (None, BTreeMap::new(), BTreeMap::new())
+            };
         let mut local_expr_cache = LocalExpressionCache::new(cached_local_exprs);
         info!(
             "startup: coordinator init: catalog open: expr cache open complete in {:?}",
             expr_cache_start.elapsed()
         );
 
-        // When initializing/bootstrapping, we don't use the catalog updates but
-        // instead load the catalog fully and then go ahead and apply commands
-        // to the controller(s). Maybe we _should_ instead use the same logic
-        // and return and use the updates from here. But that's at the very
-        // least future work.
-        let (builtin_table_update, _catalog_updates) = state
+        let (builtin_table_update, parsed_updates) = state
             .apply_updates(system_item_updates, &mut local_expr_cache)
             .await;
+        catalog_updates.extend(parsed_updates);
         builtin_table_updates.extend(builtin_table_update);
 
-        let last_seen_version = get_migration_version(&txn);
+        let last_seen_version = get_migration_version(txn);
+
+        if deploy_generation.is_some()
+            && state.catalog_read_protection_enabled()
+            && expr_cache_handle.is_none()
+        {
+            expr_cache_handle = Some(
+                ExpressionCacheHandle::open_plan_store_in_namespace(
+                    Self::expression_build_version(config.build_info),
+                    state.written_plan_namespace(),
+                    &config.persist_client,
+                    txn.get_expression_cache_shard()
+                        .expect("opened catalog has an expression shard"),
+                )
+                .await,
+            );
+        }
 
         let mz_authentication_mock_nonce =
             txn.get_authentication_mock_nonce().ok_or_else(|| {
@@ -457,10 +825,10 @@ impl Catalog {
         state.mock_authentication_nonce = Some(mz_authentication_mock_nonce);
 
         // Migrate item ASTs.
-        let (builtin_table_update, _catalog_updates) = if !config.skip_migrations {
+        let (builtin_table_update, parsed_updates) = if !config.skip_migrations {
             let migrate_result = migrate::migrate(
                 &mut state,
-                &mut txn,
+                txn,
                 &mut local_expr_cache,
                 item_updates,
                 config.now,
@@ -499,6 +867,7 @@ impl Catalog {
                 .await
         };
         builtin_table_updates.extend(builtin_table_update);
+        catalog_updates.extend(parsed_updates);
 
         let post_item_updates = post_item_updates
             .into_iter()
@@ -508,9 +877,10 @@ impl Catalog {
                 diff: diff.try_into().expect("valid diff"),
             })
             .collect();
-        let (builtin_table_update, _catalog_updates) = state
+        let (builtin_table_update, parsed_updates) = state
             .apply_updates(post_item_updates, &mut local_expr_cache)
             .await;
+        catalog_updates.extend(parsed_updates);
         builtin_table_updates.extend(builtin_table_update);
 
         // We don't need to apply the audit logs in memory, yet apply can be expensive when the
@@ -523,45 +893,49 @@ impl Catalog {
         }
 
         // Migrate builtin items.
-        let schema_migration_result = builtin_schema_migration::run(
-            config.build_info,
-            deploy_generation,
-            &mut txn,
-            config.builtin_item_migration_config,
-        )
-        .await?;
+        let schema_migration_result = match deploy_generation {
+            Some(deploy_generation) => {
+                builtin_schema_migration::run(
+                    config.build_info,
+                    deploy_generation,
+                    txn,
+                    config.builtin_item_migration_config,
+                )
+                .await?
+            }
+            None => Default::default(),
+        };
 
+        txn.finalize_index_compaction_bounds();
         let state_updates = txn.get_and_commit_op_updates();
 
-        // When initializing/bootstrapping, we don't use the catalog updates but
-        // instead load the catalog fully and then go ahead and apply commands
-        // to the controller(s). Maybe we _should_ instead use the same logic
-        // and return and use the updates from here. But that's at the very
-        // least future work.
-        let (table_updates, _catalog_updates) = state
+        let (table_updates, parsed_updates) = state
             .apply_updates(state_updates, &mut local_expr_cache)
             .await;
+        catalog_updates.extend(parsed_updates);
         builtin_table_updates.extend(table_updates);
         let builtin_table_updates = state.resolve_builtin_table_updates(builtin_table_updates);
 
-        // Bump the migration version immediately before committing.
-        set_migration_version(&mut txn, config.build_info.semver_version())?;
+        // Committed replay preserves the source marker. Only bootstrap owns
+        // migrations and advances the marker after applying their steps.
+        if deploy_generation.is_some() {
+            set_migration_version(txn, config.build_info.semver_version())?;
+        }
 
-        txn.commit(config.boot_ts).await?;
-
-        // Now that the migration is durable, run any requested deferred cleanup.
-        schema_migration_result.cleanup_action.await;
-
-        Ok(InitializeStateResult {
-            state,
-            migrated_storage_collections_0dt: schema_migration_result.replaced_items,
-            new_builtin_collections: new_builtin_collections.into_iter().collect(),
-            builtin_table_updates,
-            last_seen_version,
-            expr_cache_handle,
-            cached_global_exprs,
-            uncached_local_exprs: local_expr_cache.into_uncached_exprs(),
-        })
+        Ok((
+            InitializeStateResult {
+                state,
+                catalog_updates,
+                migrated_storage_collections_0dt: schema_migration_result.replaced_items,
+                new_builtin_collections: new_builtin_collections.into_iter().collect(),
+                builtin_table_updates,
+                last_seen_version,
+                expr_cache_handle,
+                cached_global_exprs,
+                uncached_local_exprs: local_expr_cache.into_uncached_exprs(),
+            },
+            schema_migration_result.cleanup_action,
+        ))
     }
 
     /// Opens or creates a catalog that stores data at `path`.
@@ -575,12 +949,25 @@ impl Catalog {
     /// get stored on the stack which is bad for runtime performance, and blow up our stack usage.
     /// Because of that we purposefully move this Future onto the heap (i.e. Box it).
     #[instrument(name = "catalog::open")]
-    pub fn open(config: Config<'_>) -> BoxFuture<'static, Result<OpenCatalogResult, AdapterError>> {
+    pub fn open(
+        mut config: Config<'_>,
+    ) -> BoxFuture<'static, Result<OpenCatalogResult, CatalogError>> {
         async move {
+            let external_login_password_mz_system =
+                config.state.external_login_password_mz_system.take();
             let mut storage = config.storage;
+            let initialized_catalog = storage.initialized_catalog();
+            let diagnostic_config = Arc::new(Self::diagnostic_state_config(&config.state));
 
+            // BOXED FUTURE: Keep initialization's large future off the caller's stack.
+            let (result, position) =
+                Self::initialize_state_with_position(config.state, &mut storage)
+                    .instrument(tracing::info_span!("catalog::initialize_state"))
+                    .boxed()
+                    .await?;
             let InitializeStateResult {
-                state,
+                mut state,
+                catalog_updates: _,
                 migrated_storage_collections_0dt,
                 new_builtin_collections,
                 mut builtin_table_updates,
@@ -588,21 +975,46 @@ impl Catalog {
                 expr_cache_handle,
                 cached_global_exprs,
                 uncached_local_exprs,
-            } =
-                // BOXED FUTURE: As of Nov 2023 the returned Future from this function was 7.5KB. This would
-                // get stored on the stack which is bad for runtime performance, and blow up our stack usage.
-                // Because of that we purposefully move this Future onto the heap (i.e. Box it).
-                Self::initialize_state(config.state, &mut storage)
-                    .instrument(tracing::info_span!("catalog::initialize_state"))
-                    .boxed()
-                    .await?;
+            } = result;
+
+            // Admission and reconstruction have completed. Replica/read-only and
+            // savepoint opens expose no committed membership for reclamation.
+            if !diagnostic_config.read_only
+                && let Some(cache) = &expr_cache_handle
+                && let Some(members) = storage.deployment_members()
+            {
+                cache.reclaim_unused_releases(members.values().cloned().collect());
+            }
+
+            // Authentication overrides belong to this process, including writable
+            // joiners. They are not durable credentials or shared projection rows.
+            if let Some(password) = external_login_password_mz_system {
+                state.mz_system_role_auth_override = Some(RoleAuth {
+                    role_id: MZ_SYSTEM_ROLE_ID,
+                    // Builtin credentials use the secure SCRAM iteration count.
+                    password_hash: Some(
+                        scram256_hash(&password, &NonZeroU32::new(600_000).expect("known valid"))
+                            .map_err(|_| {
+                            CatalogError::Internal("Failed to hash mz_system password.".to_owned())
+                        })?,
+                    ),
+                    updated_at: SYSTEM_TIME(),
+                });
+            }
 
             let catalog = Catalog {
                 state,
                 expr_cache_handle,
+                diagnostic_config,
                 transient_revision: 1,
+                planning_position: position,
+                observed_position: position,
                 shared_transient_revision: Arc::new(AtomicU64::new(1)),
                 storage: Arc::new(tokio::sync::Mutex::new(storage)),
+                #[cfg(test)]
+                before_commit: None,
+                #[cfg(test)]
+                before_table_registration: None,
             };
 
             // Operators aren't stored in the catalog, but we would like them in
@@ -642,6 +1054,7 @@ impl Catalog {
 
             Ok(OpenCatalogResult {
                 catalog,
+                initialized_catalog,
                 last_seen_version,
                 migrated_storage_collections_0dt,
                 new_builtin_collections,
@@ -660,11 +1073,43 @@ impl Catalog {
     /// Note that this must be done before creating/rendering collections
     /// because the storage controller might not be aware of new system
     /// collections created between versions.
-    async fn initialize_storage_state(
+    pub async fn initialize_storage_state(
         &mut self,
         storage_collections: &Arc<dyn StorageCollections + Send + Sync>,
-    ) -> Result<(), mz_catalog::durable::CatalogError> {
-        let collections = self
+    ) -> Result<(), crate::durable::CatalogError> {
+        self.initialize_storage_metadata_inner(Some(storage_collections))
+            .await
+    }
+
+    /// Establishes committed shard identities and initial compaction permissions
+    /// without starting storage maintenance or registering tables with txn-WAL.
+    ///
+    /// Deployment initialization must complete table infrastructure separately
+    /// before launching joiners. Joined handles only validate existing mappings.
+    /// Consumes committed updates before validation. Callers must reconstruct
+    /// local state from the resulting catalog, not a preceding inventory.
+    pub async fn initialize_storage_metadata(
+        &mut self,
+    ) -> Result<(), crate::durable::CatalogError> {
+        loop {
+            self.sync_to_current_updates().await?;
+            match self.initialize_storage_metadata_inner(None).await {
+                // Replica publications may arrive while the catalog is opening.
+                // Refresh and rebuild the inventory rather than treating a peer
+                // commit as a startup failure or validating a mixed prefix.
+                Err(crate::durable::CatalogError::Durable(
+                    crate::durable::DurableCatalogError::CatalogOutOfSync { .. },
+                )) => continue,
+                result => return result,
+            }
+        }
+    }
+
+    async fn initialize_storage_metadata_inner(
+        &mut self,
+        storage_collections: Option<&Arc<dyn StorageCollections + Send + Sync>>,
+    ) -> Result<(), crate::durable::CatalogError> {
+        let mut collections: BTreeSet<_> = self
             .entries()
             .filter(|entry| entry.item().is_storage_collection())
             .flat_map(|entry| entry.global_ids())
@@ -676,84 +1121,161 @@ impl Catalog {
 
         let mut storage = self.storage().await;
         let shard_id = storage.shard_id();
+        let is_savepoint = storage.is_savepoint();
+        let is_join = storage.is_join();
         let mut txn = storage.transaction().await?;
+        let existing_collections = txn.get_collection_metadata();
+
+        // Client grants retain storage metadata even after the catalog item is
+        // dropped. Index requirements have no storage metadata of their own.
+        collections.extend(
+            state
+                .client_required_collections()
+                .filter(|id| existing_collections.contains_key(id)),
+        );
 
         // Ensure the storage controller knows about the catalog shard and associates it with the
         // `MZ_CATALOG_RAW` builtin source.
         let item_id = self.resolve_builtin_storage_collection(&MZ_CATALOG_RAW);
         let global_id = self.get_entry(&item_id).latest_global_id();
+        if (self.diagnostic_config.read_only || is_join)
+            && !is_savepoint
+            && state.catalog_read_protection_enabled()
+        {
+            // Joining consumes shared mappings. It cannot mint shards or
+            // initialize a finalization queue as a side effect of attaching.
+            let missing: Vec<_> = collections
+                .iter()
+                .filter(|id| !existing_collections.contains_key(id))
+                .copied()
+                .collect();
+            if !missing.is_empty() || existing_collections.get(&global_id) != Some(&shard_id) {
+                return Err(crate::durable::DurableCatalogError::NotWritable(format!(
+                    "catalog joining requires committed storage mappings: missing {missing:?}"
+                ))
+                .into());
+            }
+            return Ok(());
+        }
         match txn.get_collection_metadata().get(&global_id) {
             None => {
                 txn.insert_collection_metadata([(global_id, shard_id)].into())
-                    .map_err(mz_catalog::durable::DurableCatalogError::from)?;
+                    .map_err(crate::durable::DurableCatalogError::from)?;
             }
             Some(id) => assert_eq!(*id, shard_id),
         }
 
-        storage_collections
-            .initialize_state(&mut txn, collections)
-            .await
-            .map_err(mz_catalog::durable::DurableCatalogError::from)?;
+        if let Some(storage_collections) = storage_collections {
+            storage_collections
+                .initialize_state(&mut txn, collections)
+                .await
+                .map_err(crate::durable::DurableCatalogError::from)?;
+        } else {
+            let missing = collections
+                .iter()
+                .filter(|id| !existing_collections.contains_key(id) && **id != global_id)
+                .copied()
+                .collect();
+            prepare_collection_state(
+                &mut txn,
+                missing,
+                BTreeSet::new(),
+                BTreeMap::new(),
+                &collections,
+            )
+            .map_err(crate::durable::DurableCatalogError::from)?;
+        }
+
+        if state.catalog_read_protection_enabled() {
+            // The catalog's controller critical reader is established by durable
+            // catalog open and holds its since until storage registration. Thus the
+            // catalog shard, as well as freshly allocated shards, is readable here.
+            let birth = txn.upper();
+            let born: BTreeSet<_> = txn
+                .get_collection_metadata()
+                .into_keys()
+                .filter(|id| !existing_collections.contains_key(id))
+                .collect();
+            for id in &born {
+                // These writers use wall-clock timestamps, which may precede
+                // the catalog upper. As at DDL birth, only observed write
+                // progress can authorize advancing their initial permission.
+                let bound = match state.get_entry_by_global_id(id).item() {
+                    CatalogItem::Source(source)
+                        if matches!(
+                            source.data_source,
+                            DataSourceDesc::Introspection(_) | DataSourceDesc::Webhook { .. }
+                        ) =>
+                    {
+                        Timestamp::MIN
+                    }
+                    CatalogItem::Table(table)
+                        if matches!(
+                            table.data_source,
+                            TableDataSource::DataSource {
+                                desc: DataSourceDesc::Webhook { .. },
+                                ..
+                            }
+                        ) =>
+                    {
+                        Timestamp::MIN
+                    }
+                    _ => birth,
+                };
+                txn.set_collection_compaction_bound(*id, Some(bound))?;
+            }
+            for (_, entry) in state.get_entries() {
+                if let CatalogItem::MaterializedView(mv) = entry.item()
+                    && born.contains(&mv.global_id_writes())
+                {
+                    let inputs = state.logical_collection_inputs(
+                        mv.query_ids
+                            .collections()
+                            .copied()
+                            .chain(mv.raw_dependencies.iter().copied())
+                            .filter(|id| {
+                                state
+                                    .try_get_entry_by_global_id(id)
+                                    .expect("catalog collection exists")
+                                    .is_relation()
+                            }),
+                    );
+                    txn.set_maintained_read_requirement(
+                        mv.global_id_writes(),
+                        inputs,
+                        Some(birth),
+                    )?;
+                }
+            }
+        }
 
         let updates = txn.get_and_commit_op_updates();
-        let (builtin_updates, catalog_updates) = state
+        let planning_changed = updates
+            .iter()
+            .any(|update| Self::update_affects_planning(&self.state, update));
+        assert!(updates.iter().all(|update| matches!(
+            update.kind,
+            StateUpdateKind::StorageCollectionMetadata(_)
+                | StateUpdateKind::CollectionCompactionBound(_)
+                | StateUpdateKind::MaintainedReadRequirement(_)
+                | StateUpdateKind::UnfinalizedShard(_)
+        )));
+        // Bootstrap consumes the committed bounds when registering collections.
+        let (builtin_updates, _catalog_updates) = state
             .apply_updates(updates, &mut LocalExpressionCache::Closed)
             .await;
         assert!(
             builtin_updates.is_empty(),
             "storage is not allowed to generate catalog changes that would cause changes to builtin tables"
         );
-        assert!(
-            catalog_updates.is_empty(),
-            "storage is not allowed to generate catalog changes that would change the catalog or controller state"
-        );
         let commit_ts = txn.upper();
-        txn.commit(commit_ts).await?;
+        let upper = txn.commit_with_upper(commit_ts).await?;
         drop(storage);
 
         // Save updated state.
         self.state = state;
+        self.advance_positions(upper, planning_changed.then_some(upper));
         Ok(())
-    }
-
-    /// [`mz_controller::Controller`] depends on durable catalog state to boot,
-    /// so make it available and initialize the controller.
-    pub async fn initialize_controller(
-        &mut self,
-        config: mz_controller::ControllerConfig,
-        envd_epoch: core::num::NonZeroI64,
-        read_only: bool,
-    ) -> Result<mz_controller::Controller, mz_catalog::durable::CatalogError> {
-        let controller_start = Instant::now();
-        info!("startup: controller init: beginning");
-
-        let controller = {
-            let mut storage = self.storage().await;
-            let mut tx = storage.transaction().await?;
-            mz_controller::prepare_initialization(&mut tx)
-                .map_err(mz_catalog::durable::DurableCatalogError::from)?;
-            let updates = tx.get_and_commit_op_updates();
-            assert!(
-                updates.is_empty(),
-                "initializing controller should not produce updates: {updates:?}"
-            );
-            let commit_ts = tx.upper();
-            tx.commit(commit_ts).await?;
-
-            let read_only_tx = storage.transaction().await?;
-
-            mz_controller::Controller::new(config, envd_epoch, read_only, &read_only_tx).await
-        };
-
-        self.initialize_storage_state(&controller.storage_collections)
-            .await?;
-
-        info!(
-            "startup: controller init: complete in {:?}",
-            controller_start.elapsed()
-        );
-
-        Ok(controller)
     }
 
     /// Politely releases all external resources that can only be released in an async context.
@@ -767,23 +1289,72 @@ impl Catalog {
     }
 }
 
-impl CatalogState {
-    /// Set the default value for `name`, which is the value it will be reset to.
-    fn set_system_configuration_default(
-        &mut self,
-        name: &str,
-        value: VarInput,
-    ) -> Result<(), Error> {
-        Ok(Arc::make_mut(&mut self.system_configuration).set_default(name, value)?)
+fn seed_system_vars(config: &StateConfig) -> Result<SystemVars, Error> {
+    let mut vars = SystemVars::new().set_unsafe(config.unsafe_mode);
+    if config.all_features {
+        vars.enable_all_feature_flags_by_default();
     }
+    for (name, value) in &config.system_parameter_defaults {
+        match vars.set_default(name, VarInput::Flat(value)) {
+            Ok(()) => (),
+            Err(VarError::UnknownParameter(name)) => {
+                warn!(%name, "cannot load unknown system parameter from catalog storage to set default parameter");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(vars)
+}
+
+/// Prepares bootstrap's durable identity and builtin reconciliation without
+/// parsing stored SQL or opening expression caches.
+fn reconcile_bootstrap_state(
+    config: &StateConfig,
+    txn: &mut Transaction<'_>,
+) -> Result<Vec<GlobalId>, CatalogError> {
+    // Establish the catalog's immutable identity before runtime freezes it.
+    if txn.get_txn_wal_shard().is_none() {
+        txn.write_txn_wal_shard(mz_persist_client::ShardId::new())
+            .map_err(crate::durable::DurableCatalogError::from)?;
+    }
+    migrate::durable_migrate(txn, config.environment_id.organization_id(), config.boot_ts)?;
+    // Overwrite and persist selected parameter values in `remote_system_parameters` that
+    // was pulled from a remote frontend (e.g. LaunchDarkly) if present.
+    if let Some(remote_system_parameters) = &config.remote_system_parameters {
+        for (name, value) in remote_system_parameters {
+            txn.upsert_system_config(name, value.clone())?;
+        }
+        txn.set_system_config_synced_once()?;
+    }
+    // Add any new builtin objects and remove old ones.
+    let new_builtin_collections = add_new_remove_old_builtin_items_migration(txn)?;
+    let builtin_bootstrap_cluster_config_map = BuiltinBootstrapClusterConfigMap {
+        system_cluster: config.builtin_system_cluster_config.clone(),
+        catalog_server_cluster: config.builtin_catalog_server_cluster_config.clone(),
+        probe_cluster: config.builtin_probe_cluster_config.clone(),
+        support_cluster: config.builtin_support_cluster_config.clone(),
+        analytics_cluster: config.builtin_analytics_cluster_config.clone(),
+    };
+    add_new_remove_old_builtin_clusters_migration(
+        txn,
+        &builtin_bootstrap_cluster_config_map,
+        config.boot_ts,
+    )?;
+    add_new_remove_old_builtin_introspection_source_migration(txn)?;
+    reconcile_builtin_cluster_replicas(txn, &builtin_bootstrap_cluster_config_map, config.boot_ts)?;
+    add_new_remove_old_builtin_roles_migration(txn)?;
+    remove_invalid_config_param_role_defaults_migration(txn)?;
+    remove_pending_cluster_replicas_migration(txn, config.boot_ts)?;
+
+    Ok(new_builtin_collections)
 }
 
 /// Updates the catalog with new and removed builtin items.
 ///
 /// Returns the list of new builtin [`GlobalId`]s.
 fn add_new_remove_old_builtin_items_migration(
-    txn: &mut mz_catalog::durable::Transaction<'_>,
-) -> Result<Vec<GlobalId>, mz_catalog::durable::CatalogError> {
+    txn: &mut crate::durable::Transaction<'_>,
+) -> Result<Vec<GlobalId>, crate::durable::CatalogError> {
     let mut new_builtin_mappings = Vec::new();
     // Used to validate unique descriptions.
     let mut builtin_descs = HashSet::new();
@@ -875,12 +1446,13 @@ fn add_new_remove_old_builtin_items_migration(
                     catalog_id,
                     c.oid,
                     global_id,
-                    mz_catalog::durable::initialize::resolve_system_schema(c.schema).id,
+                    crate::durable::initialize::resolve_system_schema(c.schema).id,
                     c.name,
                     c.sql.into(),
                     *c.owner_id,
                     acl_items,
                     versions,
+                    None,
                     None,
                 )?;
                 true
@@ -1007,10 +1579,10 @@ fn add_new_remove_old_builtin_items_migration(
 }
 
 fn add_new_remove_old_builtin_clusters_migration(
-    txn: &mut mz_catalog::durable::Transaction<'_>,
+    txn: &mut crate::durable::Transaction<'_>,
     builtin_cluster_config_map: &BuiltinBootstrapClusterConfigMap,
     boot_ts: Timestamp,
-) -> Result<(), mz_catalog::durable::CatalogError> {
+) -> Result<(), crate::durable::CatalogError> {
     let mut durable_clusters: BTreeMap<_, _> = txn
         .get_clusters()
         .filter(|cluster| cluster.id.is_system())
@@ -1027,8 +1599,8 @@ fn add_new_remove_old_builtin_clusters_migration(
                 vec![],
                 builtin_cluster.privileges.to_vec(),
                 builtin_cluster.owner_id.to_owned(),
-                mz_catalog::durable::ClusterConfig {
-                    variant: mz_catalog::durable::ClusterVariant::Managed(ClusterVariantManaged {
+                crate::durable::ClusterConfig {
+                    variant: crate::durable::ClusterVariant::Managed(ClusterVariantManaged {
                         size: cluster_config.size,
                         availability_zones: vec![],
                         replication_factor: cluster_config.replication_factor,
@@ -1086,8 +1658,8 @@ fn add_new_remove_old_builtin_clusters_migration(
 }
 
 fn add_new_remove_old_builtin_introspection_source_migration(
-    txn: &mut mz_catalog::durable::Transaction<'_>,
-) -> Result<(), AdapterError> {
+    txn: &mut crate::durable::Transaction<'_>,
+) -> Result<(), CatalogError> {
     let mut new_indexes = Vec::new();
     let mut removed_indexes = BTreeSet::new();
     for cluster in txn.get_clusters() {
@@ -1121,8 +1693,8 @@ fn add_new_remove_old_builtin_introspection_source_migration(
 }
 
 fn add_new_remove_old_builtin_roles_migration(
-    txn: &mut mz_catalog::durable::Transaction<'_>,
-) -> Result<(), mz_catalog::durable::CatalogError> {
+    txn: &mut crate::durable::Transaction<'_>,
+) -> Result<(), crate::durable::CatalogError> {
     let mut durable_roles: BTreeMap<_, _> = txn
         .get_roles()
         .filter(|role| role.id.is_system() || role.id.is_predefined())
@@ -1135,7 +1707,7 @@ fn add_new_remove_old_builtin_roles_migration(
             txn.insert_builtin_role(
                 builtin_role.id,
                 builtin_role.name.to_string(),
-                builtin_role.attributes.clone(),
+                builtin_role.attributes.clone().into(),
                 RoleMembership::new(),
                 RoleVars::default(),
                 builtin_role.oid,
@@ -1185,7 +1757,7 @@ fn reconcile_builtin_cluster_replicas(
     txn: &mut Transaction<'_>,
     builtin_cluster_config_map: &BuiltinBootstrapClusterConfigMap,
     boot_ts: Timestamp,
-) -> Result<(), AdapterError> {
+) -> Result<(), CatalogError> {
     let builtin_cluster_names: BTreeSet<&str> = BUILTIN_CLUSTERS
         .iter()
         .map(|cluster| cluster.name)
@@ -1215,7 +1787,8 @@ fn reconcile_builtin_cluster_replicas(
     let mut replicas_by_cluster: BTreeMap<ClusterId, BTreeMap<String, ClusterReplica>> =
         BTreeMap::new();
     for replica in txn.get_cluster_replicas().filter(|replica| {
-        builtin_cluster_ids.contains(&replica.cluster_id)
+        replica.deployment_generation == txn.deployment_generation()
+            && builtin_cluster_ids.contains(&replica.cluster_id)
             && !matches!(
                 replica.config.location,
                 ReplicaLocation::Managed { internal: true, .. }
@@ -1236,6 +1809,14 @@ fn reconcile_builtin_cluster_replicas(
         let ClusterVariant::Managed(managed) = &cluster.config.variant else {
             continue;
         };
+        // Recover an admitted realization through the controller's normal
+        // two-phase reconciliation, not by reshaping it from shared intent.
+        if txn
+            .get_cluster_runtime(cluster.id, txn.deployment_generation())
+            .is_some()
+        {
+            continue;
+        }
 
         // The bootstrap flags seed a cluster at creation and are never re-applied,
         // which is what keeps an `ALTER CLUSTER` from being reverted on every
@@ -1322,7 +1903,7 @@ fn reconcile_builtin_cluster_replicas(
     // count, so it must not be called in a loop.
     let drop_ids = to_drop
         .iter()
-        .map(|(_cluster_name, replica)| replica.replica_id)
+        .map(|(_cluster_name, replica)| replica.key())
         .collect();
     txn.remove_cluster_replicas(&drop_ids)?;
 
@@ -1402,7 +1983,7 @@ fn managed_replica_config(managed: &ClusterVariantManaged) -> ReplicaConfig {
 /// accepted set of values.
 fn remove_invalid_config_param_role_defaults_migration(
     txn: &mut Transaction<'_>,
-) -> Result<(), AdapterError> {
+) -> Result<(), CatalogError> {
     static BUILD_INFO: mz_build_info::BuildInfo = mz_build_info::build_info!();
 
     let roles_to_migrate: BTreeMap<_, _> = txn
@@ -1466,7 +2047,16 @@ fn remove_pending_cluster_replicas_migration(
     let occurred_at = boot_ts.into();
 
     for replica in tx.get_cluster_replicas().collect::<Vec<_>>() {
-        if let mz_catalog::durable::ReplicaLocation::Managed { pending: true, .. } =
+        if replica.deployment_generation != tx.deployment_generation() {
+            continue;
+        }
+        if tx
+            .get_cluster_runtime(replica.cluster_id, tx.deployment_generation())
+            .is_some()
+        {
+            continue;
+        }
+        if let crate::durable::ReplicaLocation::Managed { pending: true, .. } =
             replica.config.location
         {
             let cluster_name = cluster_names
@@ -1531,19 +2121,19 @@ impl BuiltinBootstrapClusterConfigMap {
     fn get_config(
         &self,
         cluster_name: &str,
-    ) -> Result<BootstrapBuiltinClusterConfig, mz_catalog::durable::CatalogError> {
-        let cluster_config = if cluster_name == mz_catalog::builtin::MZ_SYSTEM_CLUSTER.name {
+    ) -> Result<BootstrapBuiltinClusterConfig, crate::durable::CatalogError> {
+        let cluster_config = if cluster_name == crate::builtin::MZ_SYSTEM_CLUSTER.name {
             &self.system_cluster
-        } else if cluster_name == mz_catalog::builtin::MZ_CATALOG_SERVER_CLUSTER.name {
+        } else if cluster_name == crate::builtin::MZ_CATALOG_SERVER_CLUSTER.name {
             &self.catalog_server_cluster
-        } else if cluster_name == mz_catalog::builtin::MZ_PROBE_CLUSTER.name {
+        } else if cluster_name == crate::builtin::MZ_PROBE_CLUSTER.name {
             &self.probe_cluster
-        } else if cluster_name == mz_catalog::builtin::MZ_SUPPORT_CLUSTER.name {
+        } else if cluster_name == crate::builtin::MZ_SUPPORT_CLUSTER.name {
             &self.support_cluster
-        } else if cluster_name == mz_catalog::builtin::MZ_ANALYTICS_CLUSTER.name {
+        } else if cluster_name == crate::builtin::MZ_ANALYTICS_CLUSTER.name {
             &self.analytics_cluster
         } else {
-            return Err(mz_catalog::durable::CatalogError::Catalog(
+            return Err(crate::durable::CatalogError::Catalog(
                 SqlCatalogError::UnexpectedBuiltinCluster(cluster_name.to_owned()),
             ));
         };
@@ -1570,7 +2160,7 @@ pub(crate) fn into_consolidatable_updates_startup(
 
 #[cfg(test)]
 mod tests {
-    use mz_catalog::durable::ClusterVariantManaged;
+    use crate::durable::ClusterVariantManaged;
 
     use super::*;
 

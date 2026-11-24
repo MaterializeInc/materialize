@@ -10,12 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use crate::builtin::{BUILTINS, BuiltinTable};
+use crate::durable::objects::{SystemObjectDescription, SystemObjectMapping};
+use crate::durable::{MOCK_AUTHENTICATION_NONCE_KEY, Transaction};
+use crate::memory::objects::{StateUpdate, StateUpdateKind};
 use base64::prelude::*;
 use maplit::btreeset;
-use mz_catalog::builtin::{BUILTINS, BuiltinTable};
-use mz_catalog::durable::objects::{SystemObjectDescription, SystemObjectMapping};
-use mz_catalog::durable::{MOCK_AUTHENTICATION_NONCE_KEY, Transaction};
-use mz_catalog::memory::objects::{StateUpdate, StateUpdateKind};
 use mz_ore::collections::CollectionExt;
 use mz_ore::now::NowFn;
 use mz_persist_types::ShardId;
@@ -39,11 +39,10 @@ use semver::Version;
 use tracing::info;
 use uuid::Uuid;
 
-// DO NOT add any more imports from `crate` outside of `crate::catalog`.
 use crate::catalog::open::into_consolidatable_updates_startup;
 use crate::catalog::state::LocalExpressionCache;
-use crate::catalog::{BuiltinTableUpdate, CatalogState, ConnCatalog};
-use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
+use crate::catalog::{BuiltinTableUpdate, CatalogState, CatalogStateView};
+use crate::memory::implications::ParsedStateUpdate;
 
 /// Catalog key of the `migration_version` setting.
 ///
@@ -64,7 +63,7 @@ pub(crate) fn get_migration_version(txn: &Transaction<'_>) -> Option<Version> {
 pub(crate) fn set_migration_version(
     txn: &mut Transaction<'_>,
     version: Version,
-) -> Result<(), mz_catalog::durable::CatalogError> {
+) -> Result<(), crate::durable::CatalogError> {
     txn.set_setting(MIGRATION_VERSION_KEY.into(), Some(version.to_string()))
 }
 
@@ -92,13 +91,13 @@ where
 
 fn rewrite_items<F>(
     tx: &mut Transaction<'_>,
-    cat: &ConnCatalog<'_>,
+    cat: &CatalogStateView<'_>,
     mut f: F,
 ) -> Result<(), anyhow::Error>
 where
     F: for<'a> FnMut(
         &'a mut Transaction<'_>,
-        &'a &ConnCatalog<'_>,
+        &'a &CatalogStateView<'_>,
         CatalogItemId,
         &'a mut Statement<Raw>,
     ) -> Result<(), anyhow::Error>,
@@ -124,24 +123,8 @@ pub(crate) struct MigrateResult {
     pub(crate) post_item_updates: Vec<(StateUpdateKind, Timestamp, Diff)>,
 }
 
-/// Migrates all user items and loads them into `state`.
-///
-/// Returns the builtin updates corresponding to all user items.
-pub(crate) async fn migrate(
-    state: &mut CatalogState,
-    tx: &mut Transaction<'_>,
-    local_expr_cache: &mut LocalExpressionCache,
-    item_updates: Vec<StateUpdate>,
-    _now: NowFn,
-    _boot_ts: Timestamp,
-) -> Result<MigrateResult, anyhow::Error> {
-    let catalog_version = get_migration_version(tx).unwrap_or(Version::new(0, 0, 0));
-
-    info!(
-        "migrating statements from catalog version {:?}",
-        catalog_version
-    );
-
+/// Stages idempotent item migrations that do not require SQL planning.
+pub(crate) fn migrate_ast_items(tx: &mut Transaction<'_>) -> Result<(), anyhow::Error> {
     rewrite_ast_items(tx, |tx, _id, stmt| {
         // Add per-item AST migrations below.
         //
@@ -159,7 +142,34 @@ pub(crate) async fn migrate(
         ast_rewrite_small_commit_intervals(stmt)?;
         ast_rewrite_strip_builtin_version_pins(stmt)?;
         Ok(())
-    })?;
+    })
+}
+
+/// Whether item migration needs a planned catalog before it can commit.
+pub(crate) fn requires_post_planning_migration(
+    system_config: &mz_sql::session::vars::SystemVars,
+) -> bool {
+    system_config.force_source_table_syntax()
+}
+
+/// Migrates all user items and loads them into `state`.
+///
+/// Returns the builtin updates corresponding to all user items.
+pub(crate) async fn migrate(
+    state: &mut CatalogState,
+    tx: &mut Transaction<'_>,
+    local_expr_cache: &mut LocalExpressionCache,
+    item_updates: Vec<StateUpdate>,
+    _now: NowFn,
+    _boot_ts: Timestamp,
+) -> Result<MigrateResult, anyhow::Error> {
+    let catalog_version = get_migration_version(tx).unwrap_or(Version::new(0, 0, 0));
+
+    info!(
+        "migrating statements from catalog version {:?}",
+        catalog_version
+    );
+    migrate_ast_items(tx)?;
 
     // Load items into catalog. We make sure to consolidate the old updates with the new updates to
     // avoid trying to apply unmigrated items.
@@ -173,11 +183,17 @@ pub(crate) async fn migrate(
     // Since some migrations might introduce non-item 'post-item' updates, we sequester those
     // so they can be applied with other post-item updates after migrations to avoid
     // accumulating negative diffs.
-    let (post_item_updates, item_updates): (Vec<_>, Vec<_>) = item_updates
-        .into_iter()
-        // The only post-item update kind we currently generate is to
-        // update storage collection metadata.
-        .partition(|(kind, _, _)| matches!(kind, StateUpdateKind::StorageCollectionMetadata(_)));
+    let (post_item_updates, item_updates): (Vec<_>, Vec<_>) =
+        item_updates.into_iter().partition(|(kind, _, _)| {
+            matches!(
+                kind,
+                StateUpdateKind::StorageCollectionMetadata(_)
+                    | StateUpdateKind::CollectionCompactionBound(_)
+                    | StateUpdateKind::MaintainedReadRequirement(_)
+                    | StateUpdateKind::ClientIncarnation(_)
+                    | StateUpdateKind::ClientReadRequirement(_)
+            )
+        });
 
     let item_updates = item_updates
         .into_iter()
@@ -216,6 +232,8 @@ pub(crate) async fn migrate(
         let _catalog_version = catalog_version.clone();
         // Add per-item, post-planning AST migrations below. Most
         // migrations should be in the above `rewrite_ast_items` block.
+        // Reflect additions in `requires_post_planning_migration` so bootstrap
+        // keeps them atomic with the migration version marker.
         //
         // Each migration should be a function that takes `item` (the AST
         // representing the creation SQL for the item) as input. Any
@@ -342,7 +360,7 @@ pub(crate) async fn migrate(
 /// `progress_id`).
 fn rewrite_sources_to_tables(
     tx: &mut Transaction<'_>,
-    catalog: &ConnCatalog<'_>,
+    catalog: &CatalogStateView<'_>,
 ) -> Result<(), anyhow::Error> {
     use mz_sql::ast::{
         CreateSourceConnection, CreateSourceStatement, CreateSubsourceOptionName,

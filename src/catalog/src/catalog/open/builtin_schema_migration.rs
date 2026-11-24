@@ -31,22 +31,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
-use anyhow::bail;
-use futures::FutureExt;
-use futures::future::BoxFuture;
-use mz_build_info::{BuildInfo, DUMMY_BUILD_INFO};
-use mz_catalog::builtin::{
+use crate::builtin::{
     BUILTIN_LOOKUP, Builtin, Fingerprint, MZ_CATALOG_RAW, MZ_CATALOG_RAW_DESCRIPTION,
-    MZ_CLUSTER_REPLICA_FRONTIERS_DESCRIPTION, MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY_DESCRIPTION,
-    MZ_OBJECT_HYDRATION_HISTORY, MZ_OBJECT_HYDRATION_HISTORY_DESCRIPTION,
+    MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY_DESCRIPTION, MZ_OBJECT_HYDRATION_HISTORY,
+    MZ_OBJECT_HYDRATION_HISTORY_DESCRIPTION, MZ_REPLICA_FRONTIER_OBSERVATIONS_DESCRIPTION,
     MZ_REPLICA_HYDRATION_HISTORY, MZ_REPLICA_HYDRATION_HISTORY_DESCRIPTION,
     MZ_STORAGE_USAGE_BY_SHARD, MZ_STORAGE_USAGE_BY_SHARD_DESCRIPTION,
     RUNTIME_ALTERABLE_FINGERPRINT_SENTINEL,
 };
-use mz_catalog::config::BuiltinItemMigrationConfig;
-use mz_catalog::durable::objects::SystemObjectUniqueIdentifier;
-use mz_catalog::durable::{SystemObjectDescription, SystemObjectMapping, Transaction};
-use mz_catalog::memory::error::{Error, ErrorKind};
+use crate::config::BuiltinItemMigrationConfig;
+use crate::durable::objects::SystemObjectUniqueIdentifier;
+use crate::durable::{SystemObjectDescription, SystemObjectMapping, Transaction};
+use crate::memory::error::{Error, ErrorKind};
+use anyhow::bail;
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use mz_build_info::{BuildInfo, DUMMY_BUILD_INFO};
 use mz_ore::soft_assert_or_log;
 use mz_persist_client::cfg::USE_CRITICAL_SINCE_CATALOG;
 use mz_persist_client::critical::{Opaque, SinceHandle};
@@ -505,8 +505,32 @@ static MIGRATIONS: LazyLock<Vec<MigrationStep>> = LazyLock::new(|| {
             MZ_INTERNAL_SCHEMA,
             "mz_replacements",
         ),
+        // Shared frontier indexes change the inlined builtin index inventory
+        // and dependency edges in these materialized views.
+        MigrationStep::replacement(
+            "26.46.0-dev.0",
+            CatalogItemType::MaterializedView,
+            MZ_CATALOG_SCHEMA,
+            "mz_indexes",
+        ),
+        MigrationStep::replacement(
+            "26.46.0-dev.0",
+            CatalogItemType::MaterializedView,
+            MZ_INTERNAL_SCHEMA,
+            "mz_object_dependencies",
+        ),
     ]
 });
+
+#[cfg(test)]
+pub(super) fn latest_migration_version() -> Version {
+    MIGRATIONS
+        .iter()
+        .map(|step| &step.version)
+        .max()
+        .expect("registered builtin schema migrations")
+        .clone()
+}
 
 /// A migration required to upgrade past a specific version.
 #[derive(Clone, Debug)]
@@ -590,18 +614,90 @@ pub(super) async fn run(
     txn: &mut Transaction<'_>,
     config: BuiltinItemMigrationConfig,
 ) -> Result<MigrationResult, Error> {
+    let prepared = prepare(build_info, deploy_generation, txn, config).await?;
+    let replaced_items = prepared.apply(txn);
+    Ok(MigrationResult {
+        replaced_items,
+        cleanup_action: prepared.into_cleanup(),
+    })
+}
+
+/// Persist migration work that can be staged again after catalog contention.
+/// Reuse requires unchanged migration inputs. Cleanup is valid only after commit.
+pub(super) struct PreparedMigration {
+    inputs: MigrationInputs,
+    result: MigrationRunResult,
+}
+
+#[derive(PartialEq, Eq)]
+struct MigrationInputs {
+    version: Option<Version>,
+    migration_shard: Option<ShardId>,
+    objects: BTreeMap<SystemObjectDescription, (SystemObjectUniqueIdentifier, Option<ShardId>)>,
+}
+
+impl MigrationInputs {
+    fn capture(txn: &Transaction<'_>) -> Self {
+        let metadata = txn.get_collection_metadata();
+        Self {
+            version: get_migration_version(txn),
+            migration_shard: txn.get_builtin_migration_shard(),
+            objects: txn
+                .get_system_object_mappings()
+                .map(|mapping| {
+                    let shard = metadata.get(&mapping.unique_identifier.global_id).copied();
+                    (mapping.description, (mapping.unique_identifier, shard))
+                })
+                .collect(),
+        }
+    }
+}
+
+impl PreparedMigration {
+    pub(super) fn matches(&self, txn: &Transaction<'_>) -> bool {
+        self.inputs == MigrationInputs::capture(txn)
+    }
+
+    pub(super) fn apply(&self, txn: &mut Transaction<'_>) -> BTreeSet<CatalogItemId> {
+        assert!(self.matches(txn), "migration inputs changed before staging");
+        self.result.apply(txn);
+        txn.get_system_object_mappings()
+            .map(|mapping| mapping.unique_identifier)
+            .filter(|ids| self.result.new_shards.contains_key(&ids.global_id))
+            .map(|ids| ids.catalog_id)
+            .collect()
+    }
+
+    pub(super) fn into_cleanup(self) -> BoxFuture<'static, ()> {
+        self.result.cleanup_action
+    }
+}
+
+pub(super) async fn prepare(
+    build_info: &BuildInfo,
+    deploy_generation: u64,
+    txn: &Transaction<'_>,
+    config: BuiltinItemMigrationConfig,
+) -> Result<PreparedMigration, Error> {
     // Sanity check to ensure we're not touching durable state in read-only mode.
     assert_eq!(config.read_only, txn.is_savepoint());
+    let inputs = MigrationInputs::capture(txn);
 
     // Tests may provide a dummy build info that confuses the migration step selection logic. Skip
     // migrations if we observe this build info.
     if *build_info == DUMMY_BUILD_INFO {
-        return Ok(MigrationResult::default());
+        return Ok(PreparedMigration {
+            inputs,
+            result: MigrationRunResult::default(),
+        });
     }
 
     let Some(durable_version) = get_migration_version(txn) else {
         // New catalog; nothing to do.
-        return Ok(MigrationResult::default());
+        return Ok(PreparedMigration {
+            inputs,
+            result: MigrationRunResult::default(),
+        });
     };
     let build_version = build_info.semver_version();
 
@@ -644,19 +740,7 @@ pub(super) async fn run(
         })
     })?;
 
-    result.apply(txn);
-
-    let replaced_items = txn
-        .get_system_object_mappings()
-        .map(|m| m.unique_identifier)
-        .filter(|ids| result.new_shards.contains_key(&ids.global_id))
-        .map(|ids| ids.catalog_id)
-        .collect();
-
-    Ok(MigrationResult {
-        replaced_items,
-        cleanup_action: result.cleanup_action,
-    })
+    Ok(PreparedMigration { inputs, result })
 }
 
 /// Result produced by `Migration::run`.
@@ -899,13 +983,12 @@ impl Migration {
                 "mz_catalog_raw cannot be migrated"
             );
 
-            // The 0dt caught-up gate reads the leader's `mz_cluster_replica_frontiers` shard for
-            // the live frontiers it checks every collection against. Migrating it via `Replacement`
-            // hands us a fresh shard we write ourselves, so the gate would compare us against
-            // ourselves instead of against the leader.
+            // Native readiness needs the active deployment's observations.
+            // Replacing this shard during candidate bootstrap loses that reference,
+            // even though candidate rows carry a distinct deployment qualifier.
             assert_ne!(
-                &*MZ_CLUSTER_REPLICA_FRONTIERS_DESCRIPTION, object,
-                "mz_cluster_replica_frontiers cannot be migrated or else the 0dt caught-up gate loses its live-frontier reference"
+                &*MZ_REPLICA_FRONTIER_OBSERVATIONS_DESCRIPTION, object,
+                "mz_replica_frontier_observations cannot be migrated: active reference progress must survive"
             );
 
             let Some(object_info) = self.system_objects.get(object) else {

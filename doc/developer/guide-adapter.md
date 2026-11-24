@@ -97,6 +97,14 @@ A confirmed supersession or deployment fence terminates the adapter, rather than
 registering again or continuing to serve with a closed client. An object DROP or
 ordinary acquisition rejection is not evidence of supersession.
 
+Replacement transfers committed grants into a separate recovery guard, not ordinary
+read holds. Retain that guard through reconstruction and acquisition of successor
+timeline windows, then release obsolete transient grants through changed-aggregate
+publication. New or stronger protection still needs its own committed grant, and
+pending publication barriers remain binding. Idle clients do not renew unchanged
+aggregates. Publication cadence, staggering and conflict backoff govern advancement,
+not protection lifetime.
+
 Token counts and retained logical-input routes stay local. Maintenance publishes
 changed per-collection frontiers, leaving unmentioned grants intact. Pending
 advancement or release restricts acquisition immediately, but committed protection
@@ -336,6 +344,15 @@ its containing schema, without requiring `USAGE` on referenced secrets.
 
 ### The catalog is the source of truth for state that gets rebuilt from it
 
+Replica reconstruction may defer ordinary builtin-view optimization, but HIR
+descriptions are not execution schemas. Optimization can change inferred keys and
+nullability without changing scalar types. Restore the required view dependencies
+before reconstructing schema consumers, including builtin indexes and user items.
+Preserve the optimizer features captured with a deferred definition. Optimizing it
+under later settings can disagree with an already-reconstructed catalog. Cache
+validation must use those retained features too. Adapter planning still requires
+real optimized expressions, not placeholders.
+
 If a reconcile or refresh path rebuilds downstream state (for example a
 controller's per-replica configuration) from the catalog working copy, then the
 values it must preserve have to already be in that working copy. Do not leave
@@ -426,14 +443,48 @@ catalog fence -> set up and register tables -> txns write advances table uppers
               -> publish committed builtin updates -> start serving
 ```
 
+The bootstrap table fence establishes completed WAL progress, not exclusive
+ownership. Same-deployment peers may keep writing. An InvalidUppers response
+requires a fresh timestamp and another catalog retirement check, not termination
+as a fenced adapter. Complete the WAL append before applying its timestamp to
+the oracle or using it for snapshots.
+
+Adopt prepared table handles locally and retain them with the incremental WAL
+cache across retries. Adoption does not change membership or grant authority.
+Already registered shards need no registration write or timestamp allocation,
+but reads still need a completed WAL prefix and read protection. Prepare only
+changed bindings. Controller activation selects its four configuration tables,
+not the tables recovered by initial seeding or adapter bootstrap.
+
+For missing registrations, allocate after handle and schema preparation, then
+certify the catalog and revalidate the selected bindings and schema versions.
+Cached absence alone never authorizes re-registration after DROP and Forget.
+A newer catalog cut requires a fresh allocation, not a locally raised timestamp.
+Controller activation makes one bounded registration round per tick and defers
+definitive contention without marking activation complete. Never cancel a
+submitted registration or its oracle completion to meet that scheduling bound.
+
+Controller initialization snapshots use the table-fence timestamp, not a subsequent oracle read.
+Catalog publishers can advance the shared oracle without advancing the table WAL.
+Waiting for that newer timestamp can deadlock bootstrap before normal table
+progress starts.
 
 The snapshots cannot complete until the txns write has advanced the table uppers. Therefore:
 
 ```text
-pre-fence write before barrier -> ordered before the snapshot
-pre-fence write after barrier  -> `InvalidUppers` -> retry at a fresh timestamp
-                                -> catalog advance observes the fence -> old generation exits
+stale-generation target T <= B -> may land before barrier, never after it
+stale-generation target T > B  -> catalog advance observes fence before txns CAS
 ```
+
+Adapter startup never resets shared system tables. Promotion does not fence
+retained members or authorize a shared-table reset. Exclusion requires explicit
+retirement. Let `C_f` be an applicable
+catalog fence or retirement commit and B a subsequent barrier write. Bootstrap applies the catalog upper to the oracle
+before allocating B, so `B > C_f`. After the barrier, a stale generation could
+land only at `T >= B+1`. Its cached catalog upper is `<= C_f`, hence
+`T+1 > C_f >= cached upper`. Its preceding `advance_upper(T+1)` cannot be a
+no-op and must observe the fence durably before the txns compare-and-append.
+This proof is independent of W and does not require T to become the new R.
 
 Retirement retractions preserve exact raw catalog keys, including fields written
 by compatible builds that this build does not interpret. A bounded request may
@@ -442,6 +493,27 @@ Recompute admission and cleanup after catch-up, and commit them together against
 the full prefix. A cached projection grants no authority and must be discarded
 when the request's retry sequence ends. Finish submitted writes before releasing
 that preparation, including when the HTTP caller disconnects.
+
+Shared configuration rows describe the active deployment. Controller initialization
+reconciles desired-minus-current at the WAL fence timestamp B and conditionally
+appends the differences at B+1, after advancing the catalog upper to B+2. Check
+active authority at that synchronized catalog prefix before appending. Later
+promotions cannot precede B+2, so this authorizes B+1 without excluding other
+writers. Losing active authority skips the write, not the retained controller.
+The newly active controller reconciles its own local configuration on promotion.
+Success excludes intervening WAL writes. A definitive conflict requires fresh snapshots,
+not replayed differences. Reconciliation does not depend on compute queries.
+Fresh initialization completes it before starting children. Restart and promotion
+reconciliation run on the controller tick without blocking readiness on publication. Adapters join the controller-initialized catalog and
+never publish these configuration snapshots, even though their catalog handles
+can write protection. Planning continues to use deployment-local configuration.
+
+Initial seed reconciliation must freshly certify pending initialization after
+each table snapshot. An entry check cannot authorize a delayed initializer after
+a peer completes and starts children. If completion follows the fresh check,
+subsequent child WAL writes invalidate the append at B+1. A retry takes new
+snapshots and rechecks authorization. This preserves completed-deployment changes
+without an additional initializer lease or ownership protocol.
 
 
 ## Rejected Optimizations
