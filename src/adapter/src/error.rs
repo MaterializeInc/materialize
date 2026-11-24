@@ -15,9 +15,7 @@ use std::num::TryFromIntError;
 use dec::TryFromDecimalError;
 use itertools::Itertools;
 use mz_catalog::builtin::MZ_CATALOG_SERVER_CLUSTER;
-use mz_compute_client::controller::error as compute_error;
 
-use mz_compute_types::ComputeInstanceId;
 use mz_controller_types::ClusterId;
 use mz_expr::EvalError;
 use mz_ore::cast::CastFrom;
@@ -44,7 +42,6 @@ use tokio_postgres::error::SqlState;
 
 use crate::coord::NetworkPolicyError;
 use crate::optimize::OptimizerError;
-use crate::peek_client::CollectionLookupError;
 
 /// Errors that can occur in the coordinator.
 #[derive(Debug)]
@@ -65,6 +62,9 @@ pub enum AdapterError {
     /// TODO(ggevay): we should refactor 2. usages to use `ConcurrentDependencyDrop` instead
     /// (e.g., in MV sequencing)
     ChangedPlan(String),
+    /// Catalog validation requires replanning. This may only be produced before
+    /// execution or installation of a newly selected transaction timestamp.
+    CatalogSnapshotChanged,
     /// The cursor already exists.
     DuplicateCursor(String),
     /// An error while evaluating an expression.
@@ -541,6 +541,14 @@ fn dataflow_error_code(error: &DataflowError) -> SqlState {
 }
 
 impl AdapterError {
+    /// Whether committed catalog updates must be applied before retrying admission.
+    pub(crate) fn is_catalog_out_of_sync(&self) -> bool {
+        matches!(self, Self::Catalog(error)
+        if matches!(&error.kind, mz_catalog::memory::error::ErrorKind::Durable(
+            mz_catalog::durable::DurableCatalogError::CatalogOutOfSync { .. }
+        )))
+    }
+
     pub fn into_response(self, severity: Severity) -> ErrorResponse {
         ErrorResponse {
             severity,
@@ -940,6 +948,7 @@ impl AdapterError {
                 _ => SqlState::INTERNAL_ERROR,
             },
             AdapterError::ChangedPlan(_) => SqlState::FEATURE_NOT_SUPPORTED,
+            AdapterError::CatalogSnapshotChanged => SqlState::T_R_SERIALIZATION_FAILURE,
             AdapterError::DuplicateCursor(_) => SqlState::DUPLICATE_CURSOR,
             // Evaluation errors are almost all user-facing data exceptions, not
             // internal errors. `eval_error_code` matches every variant
@@ -1132,128 +1141,6 @@ impl AdapterError {
             dependency_id: e.0.to_string(),
         }
     }
-
-    pub fn concurrent_dependency_drop_from_collection_lookup_error(
-        e: CollectionLookupError,
-        compute_instance: ComputeInstanceId,
-    ) -> Self {
-        match e {
-            CollectionLookupError::InstanceMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "cluster",
-                dependency_id: id.to_string(),
-            },
-            CollectionLookupError::CollectionMissing(id) => {
-                AdapterError::ConcurrentDependencyDrop {
-                    dependency_kind: "collection",
-                    dependency_id: id.to_string(),
-                }
-            }
-            CollectionLookupError::InstanceShutDown => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "cluster",
-                dependency_id: compute_instance.to_string(),
-            },
-        }
-    }
-
-    pub fn concurrent_dependency_drop_from_watch_set_install_error(
-        e: compute_error::CollectionLookupError,
-    ) -> Self {
-        match e {
-            compute_error::CollectionLookupError::InstanceMissing(id) => {
-                AdapterError::ConcurrentDependencyDrop {
-                    dependency_kind: "cluster",
-                    dependency_id: id.to_string(),
-                }
-            }
-            compute_error::CollectionLookupError::CollectionMissing(id) => {
-                AdapterError::ConcurrentDependencyDrop {
-                    dependency_kind: "collection",
-                    dependency_id: id.to_string(),
-                }
-            }
-        }
-    }
-
-    pub fn concurrent_dependency_drop_from_instance_peek_error(
-        e: mz_compute_client::controller::instance_client::PeekError,
-        compute_instance: ComputeInstanceId,
-    ) -> AdapterError {
-        use mz_compute_client::controller::instance_client::PeekError::*;
-        match e {
-            ReplicaMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "replica",
-                dependency_id: id.to_string(),
-            },
-            InstanceShutDown => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "cluster",
-                dependency_id: compute_instance.to_string(),
-            },
-            e @ ReadHoldIdMismatch(_) => AdapterError::internal("instance peek error", e),
-            e @ ReadHoldInsufficient(_) => AdapterError::internal("instance peek error", e),
-        }
-    }
-
-    pub fn concurrent_dependency_drop_from_collection_update_error(
-        e: compute_error::CollectionUpdateError,
-    ) -> Self {
-        use compute_error::CollectionUpdateError::*;
-        match e {
-            InstanceMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "cluster",
-                dependency_id: id.to_string(),
-            },
-            CollectionMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "collection",
-                dependency_id: id.to_string(),
-            },
-        }
-    }
-
-    pub fn concurrent_dependency_drop_from_peek_error(
-        e: mz_compute_client::controller::error::PeekError,
-    ) -> AdapterError {
-        use mz_compute_client::controller::error::PeekError::*;
-        match e {
-            InstanceMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "cluster",
-                dependency_id: id.to_string(),
-            },
-            CollectionMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "collection",
-                dependency_id: id.to_string(),
-            },
-            ReplicaMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "replica",
-                dependency_id: id.to_string(),
-            },
-            e @ (ReadHoldIdMismatch(_) | SinceViolation(_)) => {
-                AdapterError::internal("peek error", e)
-            }
-        }
-    }
-
-    pub fn concurrent_dependency_drop_from_dataflow_creation_error(
-        e: compute_error::DataflowCreationError,
-    ) -> Self {
-        use compute_error::DataflowCreationError::*;
-        match e {
-            InstanceMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "cluster",
-                dependency_id: id.to_string(),
-            },
-            CollectionMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "collection",
-                dependency_id: id.to_string(),
-            },
-            ReplicaMissing(id) => AdapterError::ConcurrentDependencyDrop {
-                dependency_kind: "replica",
-                dependency_id: id.to_string(),
-            },
-            MissingAsOf | SinceViolation(..) | EmptyAsOfForSubscribe | EmptyAsOfForCopyTo => {
-                AdapterError::internal("dataflow creation error", e)
-            }
-        }
-    }
 }
 
 impl fmt::Display for AdapterError {
@@ -1274,6 +1161,9 @@ impl fmt::Display for AdapterError {
                 )
             }
             AdapterError::ChangedPlan(e) => write!(f, "{}", e),
+            AdapterError::CatalogSnapshotChanged => {
+                write!(f, "catalog changed during query planning")
+            }
             AdapterError::Catalog(e) => e.fmt(f),
             AdapterError::DuplicateCursor(name) => {
                 write!(f, "cursor {} already exists", name.quoted())
@@ -1655,6 +1545,43 @@ impl From<mz_catalog::memory::error::Error> for AdapterError {
     }
 }
 
+impl From<mz_catalog::memory::error::ItemError> for AdapterError {
+    fn from(error: mz_catalog::memory::error::ItemError) -> Self {
+        use mz_catalog::memory::error::ItemError;
+        match error {
+            ItemError::ParseError(error) => error.into(),
+            ItemError::PlanError(error) => error.into(),
+            ItemError::Optimizer(error) => error.into(),
+            ItemError::Catalog(error) => error.into(),
+            ItemError::Internal(error) => Self::Internal(error),
+            ItemError::Unstructured(error) => Self::Unstructured(error),
+        }
+    }
+}
+
+impl From<mz_catalog::catalog::CatalogError> for AdapterError {
+    fn from(error: mz_catalog::catalog::CatalogError) -> Self {
+        use mz_catalog::catalog::CatalogError;
+        match error {
+            CatalogError::Catalog(error) => error.into(),
+            CatalogError::Item(error) => error.into(),
+            CatalogError::PlanError(error) => error.into(),
+            CatalogError::Storage(error) => error.into(),
+            CatalogError::Internal(error) => Self::Internal(error),
+            CatalogError::Unstructured(error) => Self::Unstructured(error),
+            CatalogError::Unsupported(feature) => Self::Unsupported(feature),
+            CatalogError::ReadOnly => Self::ReadOnly,
+            CatalogError::DDLTransactionRace => Self::DDLTransactionRace,
+            CatalogError::ClusterStateChanged { cluster_id } => {
+                Self::ClusterStateChanged { cluster_id }
+            }
+            CatalogError::InputNotReadableAtRefreshAtTime(time, frontier) => {
+                Self::InputNotReadableAtRefreshAtTime(time, frontier)
+            }
+        }
+    }
+}
+
 impl From<mz_catalog::durable::CatalogError> for AdapterError {
     fn from(e: mz_catalog::durable::CatalogError) -> Self {
         mz_catalog::memory::error::Error::from(e).into()
@@ -1757,12 +1684,6 @@ impl From<StorageError> for AdapterError {
     }
 }
 
-impl From<compute_error::InstanceExists> for AdapterError {
-    fn from(e: compute_error::InstanceExists) -> Self {
-        AdapterError::Compute(e.into())
-    }
-}
-
 impl From<TimestampError> for AdapterError {
     fn from(e: TimestampError) -> Self {
         let e: EvalError = e.into();
@@ -1828,6 +1749,29 @@ impl Error for AdapterError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[mz_ore::test]
+    fn catalog_item_errors_preserve_sql_error_responses() {
+        use mz_catalog::memory::error::ItemError;
+
+        fn check(expected: AdapterError, actual: ItemError) {
+            let expected = expected.into_response(Severity::Error);
+            let actual = AdapterError::from(actual).into_response(Severity::Error);
+            assert_eq!(actual.code, expected.code);
+            assert_eq!(actual.message, expected.message);
+            assert_eq!(actual.detail, expected.detail);
+            assert_eq!(actual.hint, expected.hint);
+        }
+
+        let plan_error =
+            || PlanError::Catalog(mz_sql::catalog::CatalogError::UnknownItem("missing".into()));
+        check(plan_error().into(), plan_error().into());
+        let eval_error = || OptimizerError::EvalError(EvalError::DivisionByZero);
+        check(eval_error().into(), eval_error().into());
+        let restricted =
+            || OptimizerError::RestrictedFunction(mz_expr::UnmaterializableFunc::CurrentTimestamp);
+        check(restricted().into(), restricted().into());
+    }
 
     #[mz_ore::test]
     fn alter_cluster_resource_exhausted_is_specific() {
