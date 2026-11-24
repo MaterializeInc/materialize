@@ -46,7 +46,10 @@ from materialize.data_ingest.data_type import (
     VarChar,
 )
 from materialize.data_ingest.query_error import QueryError
-from materialize.mzcompose import get_default_system_parameters
+from materialize.mzcompose import (
+    DEFAULT_MZ_ENVIRONMENT_ID,
+    get_default_system_parameters,
+)
 from materialize.mzcompose.composition import Composition
 from materialize.mzcompose.services.materialized import (
     LEADER_STATUS_HEALTHCHECK,
@@ -348,6 +351,11 @@ class Action:
         ]
         if exe.statement_timeout_set:
             result.append("canceling statement due to statement timeout")
+        if exe.db.scenario == Scenario.ZeroDowntimeDeploy:
+            result.extend(
+                f"catalog deployment generation {generation} has been retired"
+                for generation in exe.db.retiring_generations
+            )
         if exe.db.complexity in (Complexity.DDL, Complexity.DDLOnly):
             result.extend(
                 [
@@ -384,13 +392,6 @@ class Action:
                     "canceling statement due to user request",
                 ]
             )
-        if exe.db.scenario == Scenario.ZeroDowntimeDeploy:
-            result.extend(
-                [
-                    "cannot write in read-only mode",
-                    "500: internal storage failure! ReadOnly",
-                ]
-            )
         if exe.db.scenario in (
             Scenario.Kill,
             Scenario.BackupRestore,
@@ -419,7 +420,6 @@ class Action:
             )
         if exe.db.scenario in (
             Scenario.Kill,
-            Scenario.ZeroDowntimeDeploy,
             Scenario.BackupRestore,
         ):
             # Expected, see database-issues#6156. For BackupRestore the
@@ -427,12 +427,6 @@ class Action:
             # created after the backup vanish while still being tracked.
             # "invalid database" is the CREATE SCHEMA wording for a database
             # that vanished the same way (CreateSchemaAction does not lock it).
-            # For ZeroDowntimeDeploy the not-yet-promoted environmentd opens
-            # the catalog in savepoint mode, a snapshot frozen at its boot
-            # time, so a worker that lands on it does not see anything the
-            # leader created since. Name resolution runs before the read-only
-            # check, so such a statement reports the missing object rather than
-            # "cannot write in read-only mode".
             result.extend(
                 [
                     "unknown catalog item",
@@ -3257,6 +3251,8 @@ class FlipFlagsAction(Action):
         # behavior, you should add it. Feature flags which turn on/off
         # externally visible features should not be flipped.
         self.uninteresting_flags: list[str] = [
+            # Latched at fresh catalog initialization, not changed by ALTER SYSTEM.
+            "enable_catalog_read_protection",
             "persist_blob_hedged_get_budget_ratio",
             "persist_blob_hedged_get_max_concurrent",
             "persist_blob_hedged_get_warm_interval",
@@ -5057,6 +5053,10 @@ class ZeroDowntimeDeployAction(Action):
     def run(self, exe: Executor) -> bool:
         assert self.composition
 
+        previous_generation = self.deploy_generation
+        previous_service = (
+            "materialized" if previous_generation % 2 == 0 else "materialized2"
+        )
         self.deploy_generation += 1
 
         if self.deploy_generation % 2 == 0:
@@ -5071,6 +5071,11 @@ class ZeroDowntimeDeployAction(Action):
         with self.composition.override(
             Materialized(
                 name=mz_service,
+                depends_on=["pubsub"],
+                options=[
+                    "--persist-pubsub-external",
+                    "--persist-pubsub-url=http://pubsub:6879",
+                ],
                 # TODO: Retry with toxiproxy on azurite
                 external_blob_store=True,
                 blob_store_is_azure=self.azurite,
@@ -5090,12 +5095,19 @@ class ZeroDowntimeDeployAction(Action):
             self.composition.await_mz_deployment_status(
                 DeploymentStatus.READY_TO_PROMOTE, mz_service, timeout=1800
             )
-            self.composition.promote_mz(
-                mz_service,
-                retire_mz_service=(
-                    "materialized2" if mz_service == "materialized" else "materialized"
-                ),
+            self.composition.promote_mz(mz_service, retire_mz_service=None)
+            self.composition.await_mz_deployment_status(
+                DeploymentStatus.IS_LEADER, mz_service
             )
+            # Retirement can become visible before its HTTP acknowledgement.
+            # Only this explicitly requested target may reject concurrent queries.
+            exe.db.retiring_generations |= {previous_generation}
+            self.composition.retire_mz_deployment(
+                mz_service,
+                previous_generation,
+                environment_id=DEFAULT_MZ_ENVIRONMENT_ID,
+            )
+            self.composition.kill_fenced_mz(previous_service)
 
         time.sleep(self.rng.uniform(60, 120))
         return True
