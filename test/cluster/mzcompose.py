@@ -4487,33 +4487,47 @@ def workflow_blue_green_deployment(
                     continue
                 raise e
 
-    with c.override(
-        Testdrive(
-            no_reset=True, default_timeout="300s"
-        ),  # pending dataflows can take a while
-        Clusterd(
-            name="clusterd1",
-            workers=1,
+    with (
+        c.override(
+            Testdrive(no_reset=True, default_timeout="300s"),
+            Materialized(
+                additional_system_parameter_defaults={
+                    "unsafe_enable_unsafe_functions": "true",
+                    "unsafe_enable_unorchestrated_cluster_replicas": "true",
+                },
+                support_external_clusterd=True,
+            ),
         ),
-        Clusterd(
-            name="clusterd2",
-            workers=2,
-            process_names=["clusterd2", "clusterd3"],
-        ),
-        Clusterd(
-            name="clusterd3",
-            workers=2,
-            process_names=["clusterd2", "clusterd3"],
-        ),
-        Materialized(
-            additional_system_parameter_defaults={
-                "unsafe_enable_unsafe_functions": "true",
-                "unsafe_enable_unorchestrated_cluster_replicas": "true",
-            },
-            support_external_clusterd=True,
-        ),
+        ExitStack() as stack,
     ):
-        c.up("materialized", "clusterd1", "clusterd2", "clusterd3")
+        c.up("materialized")
+        c.run_testdrive_files("blue-green-deployment/clusters.td")
+        catalog_options = native_catalog_options(c)
+        for cluster, names, workers in [
+            ("prod", ["clusterd1"], 1),
+            ("prod_deploy", ["clusterd2", "clusterd3"], 2),
+        ]:
+            [(cluster_id, replica_id)] = c.sql_query(
+                "SELECT c.id, r.id FROM mz_clusters c "
+                "JOIN mz_cluster_replicas r ON r.cluster_id = c.id "
+                f"WHERE c.name = '{cluster}' AND r.name = 'replica1'",
+            )
+            for name in names:
+                stack.enter_context(
+                    c.override(
+                        Clusterd(
+                            name=name,
+                            workers=workers,
+                            process_names=names,
+                            options=[
+                                f"--catalog-cluster-id={cluster_id}",
+                                f"--catalog-replica-id={replica_id}",
+                                *catalog_options,
+                            ],
+                        )
+                    )
+                )
+        c.up("clusterd1", "clusterd2", "clusterd3")
         c.run_testdrive_files("blue-green-deployment/setup.td")
 
         threads = [PropagatingThread(target=fn) for fn in (selects, subscribe)]
@@ -6802,7 +6816,6 @@ def workflow_test_zero_downtime_reconfigure(
     ):
         c.up(
             "materialized",
-            "clusterd1",
             "kafka",
             "schema-registry",
             Service("testdrive", idle=True),

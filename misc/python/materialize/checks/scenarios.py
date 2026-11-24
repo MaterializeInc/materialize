@@ -95,8 +95,10 @@ class Scenario:
     def base_version(self) -> MzVersion:
         return self._base_version
 
-    def run(self) -> None:
-        actions = self.actions()
+    def run(self, actions: list[Action] | None = None) -> None:
+        # Callers that validate a randomized plan must execute that same plan.
+        # Copy it because the implicit setup actions below are execution details.
+        actions = list(self.actions() if actions is None else actions)
         # Configure implicitly for cloud scenarios
         if not isinstance(actions[0], StartMz):
             actions.insert(0, ConfigureMz(self))
@@ -194,19 +196,21 @@ class RestartClusterdCompute(Scenario):
     """Restart clusterd by having it run in a separate container that is then killed and restarted."""
 
     def actions(self) -> list[Action]:
+        # Reuse the configured native replica without replacing its inventory.
+        start_compute = StartClusterdCompute()
         return [
             StartMz(self),
-            StartClusterdCompute(),
             UseClusterdCompute(self),
+            start_compute,
             Initialize(self),
             KillClusterdCompute(),
-            StartClusterdCompute(),
+            start_compute,
             Manipulate(self, phase=1),
             KillClusterdCompute(),
-            StartClusterdCompute(),
+            start_compute,
             Manipulate(self, phase=2),
             KillClusterdCompute(),
-            StartClusterdCompute(),
+            start_compute,
             Validate(self),
         ]
 
@@ -217,8 +221,8 @@ class RestartEnvironmentdClusterdStorage(Scenario):
     def actions(self) -> list[Action]:
         return [
             StartMz(self),
-            StartClusterdCompute(),
             UseClusterdCompute(self),
+            StartClusterdCompute(),
             Initialize(self),
             KillMz(),
             StartMz(self),
@@ -241,8 +245,8 @@ class KillClusterdStorage(Scenario):
     def actions(self) -> list[Action]:
         return [
             StartMz(self),
-            StartClusterdCompute(),
             UseClusterdCompute(self),
+            StartClusterdCompute(),
             Initialize(self),
             KillClusterdStorageAction(),
             Manipulate(self, phase=1),

@@ -8,6 +8,7 @@
 # by the Apache License, Version 2.0.
 
 from contextlib import nullcontext
+from copy import deepcopy
 from textwrap import dedent
 from typing import TYPE_CHECKING, Any
 
@@ -16,8 +17,9 @@ from materialize.checks.actions import Action
 from materialize.checks.executors import Executor
 from materialize.docker import image_registry
 from materialize.mz_version import MzVersion
+from materialize.mzcompose import DEFAULT_MZ_ENVIRONMENT_ID
 from materialize.mzcompose.helpers.iceberg import setup_polaris_for_iceberg
-from materialize.mzcompose.services.clusterd import Clusterd
+from materialize.mzcompose.services.clusterd import Clusterd, native_catalog_options
 from materialize.mzcompose.services.listener_config import (
     resolve_listeners_config_path,
 )
@@ -55,6 +57,7 @@ class StartMz(MzcomposeAction):
         restart: str | None = None,
         force_migrations: str | None = None,
         publish: bool | None = None,
+        external_pubsub: bool = False,
     ) -> None:
         if healthcheck is None:
             healthcheck = ["CMD", "curl", "-f", "localhost:6878/api/readyz"]
@@ -77,6 +80,7 @@ class StartMz(MzcomposeAction):
         self.restart = restart
         self.force_migrations = force_migrations
         self.publish = publish
+        self.external_pubsub = external_pubsub
         self.scenario = scenario
 
     def execute(self, e: Executor) -> None:
@@ -110,6 +114,15 @@ class StartMz(MzcomposeAction):
         mz = Materialized(
             name=self.mz_service,
             image=image,
+            depends_on=["pubsub"] if self.external_pubsub else [],
+            options=(
+                [
+                    "--persist-pubsub-external",
+                    "--persist-pubsub-url=http://pubsub:6879",
+                ]
+                if self.external_pubsub
+                else []
+            ),
             # TODO: Switch to default (CockroachOrPostgresMetadata) when
             # https://linear.app/materializeinc/issue/SS-284 is solved
             metadata_store="postgres-metadata",
@@ -357,29 +370,45 @@ class KillClusterdCompute(MzcomposeAction):
 
     def execute(self, e: Executor) -> None:
         c = e.mzcompose_composition()
-        with c.override(Clusterd(name="clusterd_compute_1")):
-            c.kill("clusterd_compute_1")
+        c.kill("clusterd_compute_1")
 
-            if self.capture_logs:
-                c.capture_logs("clusterd_compute_1")
+        if self.capture_logs:
+            c.capture_logs("clusterd_compute_1")
 
 
 class StartClusterdCompute(MzcomposeAction):
     def __init__(self, tag: MzVersion | None = None) -> None:
         self.tag = tag
+        self.clusterd: Clusterd | None = None
 
     def execute(self, e: Executor) -> None:
         c = e.mzcompose_composition()
 
-        clusterd = Clusterd(name="clusterd_compute_1")
-        if self.tag:
-            clusterd = Clusterd(
-                name="clusterd_compute_1",
-                image=f"materialize/clusterd:{self.tag}",
-            )
-        print(f"Starting Compute using image {clusterd.config.get('image')}")
+        if self.clusterd is None:
+            if self.tag is not None:
+                self.clusterd = Clusterd(
+                    name="clusterd_compute_1",
+                    image=f"materialize/clusterd:{self.tag}",
+                )
+            else:
+                [(cluster_id, replica_id)] = c.sql_query("""
+                    SELECT c.id, r.id FROM mz_clusters c
+                    JOIN mz_cluster_replicas r ON r.cluster_id = c.id
+                    WHERE c.name = 'quickstart' AND r.name = 'r1'
+                """)
+                self.clusterd = Clusterd(
+                    name="clusterd_compute_1",
+                    options=[
+                        f"--catalog-cluster-id={cluster_id}",
+                        f"--catalog-replica-id={replica_id}",
+                        *native_catalog_options(c),
+                    ],
+                )
+        print(f"Starting Compute using image {self.clusterd.config.get('image')}")
 
-        with c.override(clusterd):
+        # Composition normalizes service configuration in place. Keep the
+        # cached launch template pristine, including preserved host ports.
+        with c.override(deepcopy(self.clusterd)):
             c.up("clusterd_compute_1")
 
 
@@ -471,6 +500,25 @@ class PromoteMz(MzcomposeAction):
 
         mz_version = MzVersion.parse_mz(c.query_mz_version(service=self.mz_service))
         e.current_mz_version = mz_version
+
+
+class RetireMzDeployment(MzcomposeAction):
+    """Revoke a deployment's authority, then clean up its test container."""
+
+    def __init__(
+        self, mz_service: str, deploy_generation: int, *, retired_service: str
+    ) -> None:
+        self.mz_service = mz_service
+        self.deploy_generation = deploy_generation
+        self.retired_service = retired_service
+
+    def execute(self, e: Executor) -> None:
+        e.mzcompose_composition().retire_mz_deployment(
+            self.mz_service,
+            self.deploy_generation,
+            environment_id=DEFAULT_MZ_ENVIRONMENT_ID,
+        )
+        e.mzcompose_composition().kill_fenced_mz(self.retired_service)
 
 
 class SystemVarChange(MzcomposeAction):
