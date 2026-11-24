@@ -10,8 +10,7 @@
 //! An interactive dataflow server.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -20,36 +19,120 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Error;
-use mz_cluster::client::{ClusterClient, ClusterSpec, GuestClusterClient};
+use mz_cluster::client::{ClusterClient, ClusterSpec, GuestClusterClient, TimelyContainer};
 use mz_cluster_client::client::TimelyConfig;
 use mz_compute_client::protocol::command::ComputeCommand;
-use mz_compute_client::protocol::history::ComputeCommandHistory;
-use mz_compute_client::protocol::response::ComputeResponse;
-use mz_compute_client::service::ComputeClient;
-use mz_ore::halt;
+use mz_compute_client::protocol::response::{ComputeResponse, PeekError, PeekResponse};
+use mz_compute_client::service::{ComputeClient, PartitionedComputeState, RoleClient};
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::NowFn;
 use mz_ore::tracing::TracingHandle;
 use mz_persist_client::cache::PersistClientCache;
 use mz_rocksdb::config::SharedWriteBufferManager;
+use mz_service::client::{Partitionable, PartitionedState};
 use mz_storage::internal_control::{InternalCommandSender, InternalStorageCommand};
 use mz_storage::metrics::StorageMetrics;
-use mz_storage::storage_state::{StorageInstanceContext, StorageState, Worker as StorageWorker};
+use mz_storage::storage_state::{
+    GuestWorker, StorageInstanceContext, StorageState, Worker as StorageWorker,
+};
 use mz_storage_client::client::{StorageClient, StorageCommand, StorageResponse};
 use mz_storage_types::connections::ConnectionContext;
 use mz_txn_wal::operator::TxnsContext;
-use timely::progress::Antichain;
 use timely::worker::Worker as TimelyWorker;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
-use tracing::{info, trace, warn};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{info, trace};
 use uuid::Uuid;
 
 use crate::command_channel::{self, StorageLaneInput, UnifiedCommand};
-use crate::compute_state::{
-    ActiveComputeState, ComputeState, PeekPermits, PendingPeek, ReportedFrontier,
-};
+use crate::compute_state::{ActiveComputeState, ComputeState, PeekPermits};
 use crate::metrics::{ComputeMetrics, WorkerMetrics};
+use crate::replica_progress;
+
+/// Runtime-owned compute control, sequenced before worker partitioning.
+///
+/// This endpoint has no connection nonce or reconciliation handshake. Its first
+/// command must initialize the instance exactly once. Responses aggregate every global worker,
+/// including workers in other processes. Keep draining responses while it lives.
+pub struct ReplicaCompute {
+    // Maintained execution must not depend on query listener/client lifetimes.
+    _runtime: Arc<Mutex<TimelyContainer<Config>>>,
+    commands: command_channel::Sender,
+    responses: mpsc::UnboundedReceiver<(usize, ComputeResponse)>,
+    aggregation: PartitionedComputeState,
+    initialized: bool,
+}
+
+type ReplicaChannels = (
+    command_channel::Sender,
+    mpsc::UnboundedReceiver<(usize, ComputeResponse)>,
+    usize,
+);
+
+/// The process-local compute runtime and its connection factory.
+///
+/// Workers run for the process lifetime, without an in-process shutdown protocol.
+/// Retain a server, endpoint, or connection factory for that lifetime. Dropping the
+/// last runtime owner joins the worker threads.
+pub struct ComputeServer {
+    runtime: Arc<Mutex<TimelyContainer<Config>>>,
+    replica: Option<ReplicaCompute>,
+}
+
+impl ComputeServer {
+    /// Creates a transport factory without transferring runtime ownership.
+    pub fn client_builder(&self) -> impl Fn() -> Box<dyn ComputeClient> + use<> {
+        let runtime = Arc::clone(&self.runtime);
+        move || -> Box<dyn ComputeClient> {
+            let client = ClusterClient::new(Arc::clone(&runtime));
+            Box::new(RoleClient::new(client))
+        }
+    }
+
+    /// Takes the unique native control endpoint, present only on process zero.
+    pub fn take_replica(&mut self) -> Option<ReplicaCompute> {
+        self.replica.take()
+    }
+}
+
+impl ReplicaCompute {
+    /// Enqueues a maintained command in the replica's common worker order.
+    /// The first command must be `CreateInstance`, which must not be repeated.
+    pub fn send(&mut self, command: ComputeCommand) {
+        assert!(
+            !matches!(
+                command,
+                ComputeCommand::Hello { .. }
+                    | ComputeCommand::HelloQuery { .. }
+                    | ComputeCommand::SetQueryMaxResultSize { .. }
+                    | ComputeCommand::CreateQueryDataflow { .. }
+                    | ComputeCommand::Peek(_)
+                    | ComputeCommand::CancelPeek { .. }
+            ),
+            "query and transport commands must use query connections"
+        );
+        let initializes = matches!(command, ComputeCommand::CreateInstance(_));
+        assert_eq!(
+            initializes, !self.initialized,
+            "replica must initialize its instance exactly once, before other commands"
+        );
+        self.initialized = true;
+        self.aggregation.observe_command(&command);
+        self.commands
+            .send((Some(command), command_channel::Origin::Replica));
+    }
+
+    /// Receives replica-wide progress or another maintained response.
+    /// Cancel safe. Partial worker responses remain in the aggregation state.
+    pub async fn recv(&mut self) -> Result<Option<ComputeResponse>, Error> {
+        while let Some((worker, response)) = self.responses.recv().await {
+            if let Some(response) = self.aggregation.absorb_response(worker, response) {
+                return response.map(Some);
+            }
+        }
+        Ok(None)
+    }
+}
 
 /// Caller-provided configuration for compute.
 #[derive(Clone, Debug)]
@@ -130,6 +213,7 @@ impl ComputeRuntimeRole {
 /// Configures the server with compute-specific metrics.
 #[derive(Clone)]
 struct Config {
+    replica_ready: Arc<Mutex<Option<oneshot::Sender<ReplicaChannels>>>>,
     /// `persist` client cache.
     pub persist_clients: Arc<PersistClientCache>,
     /// Context necessary for rendering txn-wal operators.
@@ -162,6 +246,7 @@ type StorageClientRx = mpsc::UnboundedReceiver<(
 
 /// Configuration for hosting storage objects on the compute cluster.
 pub struct StorageGuestConfig {
+    replica_ready: Mutex<Option<oneshot::Sender<mz_storage::server::ReplicaStorageBuilder>>>,
     /// Per-worker channels delivering storage client connections, indexed by local worker index.
     client_rxs: Mutex<Vec<Option<StorageClientRx>>>,
     /// Metrics for storage objects.
@@ -177,6 +262,7 @@ pub struct StorageGuestConfig {
 }
 
 /// Initiates a timely dataflow computation, processing compute commands.
+/// Accepts only query connections and returns the native control endpoint on process zero.
 pub async fn serve(
     timely_config: TimelyConfig,
     role: ComputeRuntimeRole,
@@ -185,9 +271,10 @@ pub async fn serve(
     txns_ctx: TxnsContext,
     tracing_handle: Arc<TracingHandle>,
     context: ComputeInstanceContext,
-) -> Result<impl Fn() -> Box<dyn ComputeClient> + use<>, Error> {
+) -> Result<ComputeServer, Error> {
     let workers_per_process = timely_config.workers;
     let config = Config {
+        replica_ready: Arc::new(Mutex::new(None)),
         persist_clients,
         txns_ctx,
         tracing_handle,
@@ -199,14 +286,15 @@ pub async fn serve(
         storage_guest: None,
     };
 
-    let (_worker_threads, client_builder) = serve_inner(config, timely_config).await?;
-    Ok(client_builder)
+    let (_worker_threads, server) = serve_inner(config, timely_config).await?;
+    Ok(server)
 }
 
 /// Initiates a timely dataflow computation that processes compute commands and additionally hosts
 /// storage objects, processing storage commands received over a separate client connection.
 ///
-/// Returns client builders for both the compute and the storage side.
+/// Returns the compute server, the native storage endpoint on process zero,
+/// and the storage connection factory. Both endpoints retain the host runtime.
 pub async fn serve_unified(
     timely_config: TimelyConfig,
     role: ComputeRuntimeRole,
@@ -220,7 +308,8 @@ pub async fn serve_unified(
     storage_instance_context: StorageInstanceContext,
 ) -> Result<
     (
-        impl Fn() -> Box<dyn ComputeClient> + use<>,
+        ComputeServer,
+        Option<mz_storage::server::ReplicaStorage>,
         impl Fn() -> Box<dyn StorageClient> + use<>,
     ),
     Error,
@@ -236,7 +325,14 @@ pub async fn serve_unified(
         storage_client_rxs.push(Some(rx));
     }
 
+    let (storage_ready_tx, storage_ready_rx) = if timely_config.process == 0 {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let storage_guest = StorageGuestConfig {
+        replica_ready: Mutex::new(storage_ready_tx),
         client_rxs: Mutex::new(storage_client_rxs),
         metrics: StorageMetrics::register_with(metrics_registry),
         now,
@@ -246,6 +342,7 @@ pub async fn serve_unified(
     };
 
     let config = Config {
+        replica_ready: Arc::new(Mutex::new(None)),
         persist_clients,
         txns_ctx,
         tracing_handle,
@@ -257,25 +354,37 @@ pub async fn serve_unified(
         storage_guest: Some(Arc::new(storage_guest)),
     };
 
-    let (worker_threads, compute_client_builder) = serve_inner(config, timely_config).await?;
+    let (worker_threads, compute_server) = serve_inner(config, timely_config).await?;
+    let replica_storage = match storage_ready_rx {
+        Some(rx) => Some(rx.await?.build(Arc::clone(&compute_server.runtime))),
+        None => None,
+    };
+    let runtime = Arc::clone(&compute_server.runtime);
 
     let storage_client_txs = Arc::new(storage_client_txs);
     let storage_client_builder = move || {
+        // Storage connections retain the host runtime just like compute connections.
         let client =
             GuestClusterClient::new(Arc::clone(&storage_client_txs), worker_threads.clone());
-        let client: Box<dyn StorageClient> = Box::new(client);
-        client
+        mz_storage::server::guest_client(client, Arc::clone(&runtime))
     };
 
-    Ok((compute_client_builder, storage_client_builder))
+    Ok((compute_server, replica_storage, storage_client_builder))
 }
 
 /// Builds the Timely cluster for the given config and returns its worker threads along with a
-/// builder for compute clients to it.
+/// server retaining runtime ownership.
 async fn serve_inner(
     config: Config,
     timely_config: TimelyConfig,
-) -> Result<(Vec<Thread>, impl Fn() -> Box<dyn ComputeClient> + use<>), Error> {
+) -> Result<(Vec<Thread>, ComputeServer), Error> {
+    let ready_rx = if timely_config.process == 0 {
+        let (tx, rx) = oneshot::channel();
+        *config.replica_ready.lock().expect("poisoned") = Some(tx);
+        Some(rx)
+    } else {
+        None
+    };
     mz_timely_util::column_pager::metrics::register(
         &config.metrics_registry,
         mz_timely_util::column_pager::tiered_policy(),
@@ -289,33 +398,35 @@ async fn serve_inner(
     let worker_threads = timely_container.worker_threads();
     let timely_container = Arc::new(Mutex::new(timely_container));
 
-    let client_builder = move || {
-        let client = ClusterClient::new(Arc::clone(&timely_container));
-        let client: Box<dyn ComputeClient> = Box::new(client);
-        client
+    let replica = match ready_rx {
+        Some(rx) => {
+            let (commands, responses, peers) = rx.await?;
+            Some(ReplicaCompute {
+                _runtime: Arc::clone(&timely_container),
+                commands,
+                responses,
+                aggregation: <(ComputeCommand, ComputeResponse) as Partitionable<_, _>>::new(peers),
+                initialized: false,
+            })
+        }
+        None => None,
     };
-
-    Ok((worker_threads, client_builder))
+    Ok((
+        worker_threads,
+        ComputeServer {
+            runtime: timely_container,
+            replica,
+        },
+    ))
 }
 
-/// Error type returned on connection nonce changes.
-///
-/// A nonce change informs workers that subsequent commands come a from a new client connection
-/// and therefore require reconciliation.
-struct NonceChange(Uuid);
-
-/// Endpoint used by workers to receive compute commands.
-///
-/// Observes nonce changes in the command stream and converts them into receive errors.
+/// Separates query commands from maintained commands in the shared worker order.
 struct CommandReceiver {
-    /// The channel supplying commands.
     inner: command_channel::Receiver,
-    /// The ID of the Timely worker.
     worker_id: usize,
-    /// The nonce identifying the current cluster protocol incarnation.
-    nonce: Option<Uuid>,
-    /// A stash to enable peeking the next command, used in `try_recv`.
-    stashed_command: Option<ComputeCommand>,
+    /// Queries preceding the next maintained or storage command, in sequencer order.
+    /// They remain queued until a compute state exists and catalog admission succeeds.
+    deferred_queries: VecDeque<(Option<ComputeCommand>, Uuid)>,
 }
 
 impl CommandReceiver {
@@ -323,43 +434,29 @@ impl CommandReceiver {
         Self {
             inner,
             worker_id,
-            nonce: None,
-            stashed_command: None,
+            deferred_queries: VecDeque::new(),
         }
     }
 
-    /// Receive the next pending command, if any.
-    ///
-    /// If the next compute command has a different nonce, this method instead returns an `Err`
-    /// containing the new nonce.
-    fn try_recv(&mut self) -> Result<Option<WorkerCommand>, NonceChange> {
-        if let Some(command) = self.stashed_command.take() {
-            return Ok(Some(WorkerCommand::Compute(command)));
-        }
-        let Some(message) = self.inner.try_recv() else {
-            return Ok(None);
-        };
-
-        let (command, nonce) = match message {
-            UnifiedCommand::Compute(command, nonce) => (command, nonce),
-            UnifiedCommand::Storage(command) => {
-                trace!(
-                    worker = self.worker_id,
-                    ?command,
-                    "received storage command"
-                );
-                return Ok(Some(WorkerCommand::Storage(command)));
+    fn try_recv(&mut self) -> Option<WorkerCommand> {
+        loop {
+            match self.inner.try_recv()? {
+                UnifiedCommand::Compute(command, command_channel::Origin::Query(nonce)) => {
+                    self.deferred_queries.push_back((command, nonce));
+                }
+                UnifiedCommand::Compute(Some(command), command_channel::Origin::Replica) => {
+                    return Some(WorkerCommand::Compute(command));
+                }
+                UnifiedCommand::Compute(None, command_channel::Origin::Replica) => unreachable!(),
+                UnifiedCommand::Storage(command) => {
+                    trace!(
+                        worker = self.worker_id,
+                        ?command,
+                        "received storage command"
+                    );
+                    return Some(WorkerCommand::Storage(command));
+                }
             }
-        };
-
-        trace!(worker = self.worker_id, %nonce, ?command, "received command");
-
-        if Some(nonce) == self.nonce {
-            Ok(Some(WorkerCommand::Compute(command)))
-        } else {
-            self.nonce = Some(nonce);
-            self.stashed_command = Some(command);
-            Err(NonceChange(nonce))
         }
     }
 }
@@ -372,45 +469,54 @@ enum WorkerCommand {
     Storage(InternalStorageCommand),
 }
 
-/// Endpoint used by workers to send sending compute responses.
-///
-/// Tags responses with the current nonce, allowing receivers to filter out responses intended for
-/// previous client connections.
+/// Ordered worker-to-transport routing metadata and responses.
+#[derive(Debug)]
+pub(crate) enum ResponseEvent {
+    Response(ComputeResponse, Uuid),
+    QueryOpen(Uuid),
+    QueryRetired(Uuid),
+}
+
+/// Routes query responses to their connection and maintained responses to their owner.
 pub(crate) struct ResponseSender {
-    /// The channel consuming responses.
-    inner: mpsc::UnboundedSender<(ComputeResponse, Uuid)>,
-    /// The ID of the Timely worker.
+    replica: replica_progress::Sender,
+    inner: mpsc::UnboundedSender<ResponseEvent>,
     worker_id: usize,
-    /// The nonce identifying the current cluster protocol incarnation.
-    nonce: Option<Uuid>,
 }
 
 impl ResponseSender {
-    /// `pub(crate)` rather than private so the peek tests can build the sender a worker holds.
     pub(crate) fn new(
-        inner: mpsc::UnboundedSender<(ComputeResponse, Uuid)>,
+        inner: mpsc::UnboundedSender<ResponseEvent>,
         worker_id: usize,
+        replica: replica_progress::Sender,
     ) -> Self {
         Self {
+            replica,
             inner,
             worker_id,
-            nonce: None,
         }
     }
 
-    /// Set the cluster protocol nonce.
-    pub(crate) fn set_nonce(&mut self, nonce: Uuid) {
-        self.nonce = Some(nonce);
+    /// Sends a maintained response to its owner. Losing progress is fatal because
+    /// execution must not continue without its protection owner receiving progress.
+    pub fn send(&self, response: ComputeResponse) -> Result<(), SendError<ComputeResponse>> {
+        self.replica.send(response);
+        Ok(())
     }
 
-    /// Send a compute response.
-    pub fn send(&self, response: ComputeResponse) -> Result<(), SendError<ComputeResponse>> {
-        let nonce = self.nonce.expect("nonce must be initialized");
-
+    /// Sends a query response to its owning connection.
+    pub fn send_query(
+        &self,
+        nonce: Uuid,
+        response: ComputeResponse,
+    ) -> Result<(), SendError<ComputeResponse>> {
         trace!(worker = self.worker_id, %nonce, ?response, "sending response");
         self.inner
-            .send((response, nonce))
-            .map_err(|SendError((resp, _))| SendError(resp))
+            .send(ResponseEvent::Response(response, nonce))
+            .map_err(|SendError(event)| match event {
+                ResponseEvent::Response(response, _) => SendError(response),
+                _ => unreachable!(),
+            })
     }
 }
 
@@ -447,65 +553,20 @@ struct Worker<'w> {
     storage: Option<StorageGuest>,
 }
 
-/// Per-worker state for hosting storage objects on the compute cluster.
+/// Storage retains its client and execution state between turns on the host worker.
 struct StorageGuest {
-    /// Channel delivering new storage client connections.
-    client_rx: StorageClientRx,
-    /// The current storage client connection, if any.
-    conn: Option<StorageConn>,
-    /// The hosted storage worker state.
-    storage_state: StorageState,
-    /// The last time storage maintenance ran.
-    last_maintenance: Instant,
-    /// The last time storage statistics were reported.
-    last_stats_time: Instant,
+    worker: GuestWorker,
+    last_maintenance: tokio::time::Instant,
+    last_stats_time: tokio::time::Instant,
 }
 
 impl StorageGuest {
-    /// The longest the worker may park before the guest's next periodic duty (frontier reporting
-    /// or statistics collection) comes due, or `None` when no duty is pending.
-    ///
-    /// Mirrors the parking of storage's own server loop: the maintenance and statistics intervals
-    /// bound the park. A maintenance deadline in the past does not bound it, because maintenance
-    /// runs on the next wakeup anyway. The initial zero maintenance interval would otherwise turn
-    /// every park into a spin.
     fn park_cap(&self) -> Option<Duration> {
-        // Periodic duties run only on a reconciled connection. Without one there is no deadline
-        // to meet, and connection and command arrivals unpark the worker.
-        let conn_serving = self
-            .conn
-            .as_ref()
-            .is_some_and(|conn| conn.reconcile_buf.is_none());
-        if !conn_serving {
-            return None;
-        }
-
-        let maintenance_interval = self.storage_state.server_maintenance_interval;
-        let stats_interval = self
-            .storage_state
-            .storage_configuration
-            .parameters
-            .statistics_collection_interval;
-
-        let next_maintenance =
-            (self.last_maintenance + maintenance_interval).checked_duration_since(Instant::now());
-        let next_stats = stats_interval.saturating_sub(self.last_stats_time.elapsed());
-        match next_maintenance {
-            Some(maintenance) => Some(maintenance.min(next_stats)),
-            None => Some(next_stats),
-        }
+        Some(
+            self.worker
+                .park_duration(self.last_maintenance, self.last_stats_time),
+        )
     }
-}
-
-/// A storage client connection.
-struct StorageConn {
-    /// The channel over which storage commands are received.
-    command_rx: mpsc::UnboundedReceiver<StorageCommand>,
-    /// The channel over which storage responses are sent.
-    response_tx: mpsc::UnboundedSender<StorageResponse>,
-    /// Commands buffered for reconciliation, until `InitializationComplete` is received.
-    /// `None` once the connection is reconciled and serving.
-    reconcile_buf: Option<Vec<StorageCommand>>,
 }
 
 impl ClusterSpec for Config {
@@ -555,6 +616,19 @@ impl ClusterSpec for Config {
         // See database-issues#8964.
         let (cmd_tx, cmd_rx) = command_channel::render(timely_worker, storage_lane_input);
         let (resp_tx, resp_rx) = mpsc::unbounded_channel();
+        let command_rx = CommandReceiver::new(cmd_rx, worker_id);
+        let (progress_tx, progress_rx) = replica_progress::render(timely_worker);
+        let response_tx = ResponseSender::new(resp_tx, worker_id, progress_tx);
+        if worker_id == 0 {
+            let endpoint = (cmd_tx.clone(), progress_rx, timely_worker.peers());
+            self.replica_ready
+                .lock()
+                .expect("poisoned")
+                .take()
+                .expect("replica owner is registered")
+                .send(endpoint)
+                .unwrap_or_else(|_| panic!("replica owner lost during startup"));
+        }
 
         spawn_channel_adapter(client_rx, cmd_tx, resp_rx, worker_id);
 
@@ -577,19 +651,28 @@ impl ClusterSpec for Config {
                 cfg.shared_rocksdb_write_buffer_manager.clone(),
             );
 
+            let mut worker =
+                StorageWorker::from_state(timely_worker, storage_client_rx, storage_state);
+            if let Some(builder) = worker.enable_replica_guest() {
+                cfg.replica_ready
+                    .lock()
+                    .expect("poisoned")
+                    .take()
+                    .expect("replica owner registered")
+                    .send(builder)
+                    .unwrap_or_else(|_| panic!("replica owner lost during startup"));
+            }
             StorageGuest {
-                client_rx: storage_client_rx,
-                conn: None,
-                storage_state,
-                last_maintenance: Instant::now(),
-                last_stats_time: Instant::now(),
+                worker: worker.into_guest(),
+                last_maintenance: tokio::time::Instant::now(),
+                last_stats_time: tokio::time::Instant::now(),
             }
         });
 
         Worker {
             timely_worker,
-            command_rx: CommandReceiver::new(cmd_rx, worker_id),
-            response_tx: ResponseSender::new(resp_tx, worker_id),
+            command_rx,
+            response_tx,
             metrics,
             context: self.context.clone(),
             persist_clients: Arc::clone(&self.persist_clients),
@@ -652,24 +735,17 @@ fn set_core_affinity(_worker_id: usize) {
 impl<'w> Worker<'w> {
     /// Runs a compute worker.
     pub fn run(&mut self) {
-        // The command receiver is initialized without an nonce, so receiving the first command
-        // always triggers a nonce change.
-        let NonceChange(nonce) = self.recv_command().expect_err("change to first nonce");
-        self.set_nonce(nonce);
-
-        loop {
-            let Err(NonceChange(nonce)) = self.run_client();
-            self.set_nonce(nonce);
-        }
+        let first = self.recv_command();
+        assert!(
+            matches!(first, ComputeCommand::CreateInstance(_)),
+            "replica must initialize its instance first"
+        );
+        self.handle_command(first);
+        self.run_commands();
     }
 
-    fn set_nonce(&mut self, nonce: Uuid) {
-        self.response_tx.set_nonce(nonce);
-    }
-
-    /// Handles commands for a client connection, returns when the nonce changes.
-    fn run_client(&mut self) -> Result<Infallible, NonceChange> {
-        self.reconcile()?;
+    fn run_commands(&mut self) -> ! {
+        self.handle_deferred_queries();
 
         // The last time we did periodic maintenance.
         let mut last_maintenance = Instant::now();
@@ -728,7 +804,7 @@ impl<'w> Worker<'w> {
             }
             timer.observe_duration();
 
-            self.handle_pending_commands()?;
+            self.handle_pending_commands();
 
             self.process_storage_guest();
 
@@ -737,173 +813,206 @@ impl<'w> Worker<'w> {
                 compute_state.process_subscribes();
                 compute_state.process_copy_tos();
             }
-        }
-    }
-
-    fn handle_pending_commands(&mut self) -> Result<(), NonceChange> {
-        while let Some(cmd) = self.command_rx.try_recv()? {
-            match cmd {
-                WorkerCommand::Compute(cmd) => self.handle_command(cmd),
-                WorkerCommand::Storage(cmd) => self.handle_storage_internal_command(cmd),
+            if let Some(state) = &mut self.compute_state {
+                state.poll_query_commands(self.timely_worker, &mut self.response_tx);
             }
         }
-        Ok(())
     }
 
-    /// Whether the storage guest has pending work that forbids parking.
-    ///
-    /// It is critical that we allow Timely to park iff there are no pending commands or async
-    /// worker responses, since those are delivered by other threads that only unpark us once, at
-    /// send time.
+    fn handle_pending_commands(&mut self) {
+        loop {
+            let command = self.command_rx.try_recv();
+            // Preserve query order relative to maintained and storage commands.
+            self.handle_deferred_queries();
+            match command {
+                Some(WorkerCommand::Compute(cmd)) => self.handle_command(cmd),
+                Some(WorkerCommand::Storage(cmd)) => self.handle_storage_internal_command(cmd),
+                None => break,
+            }
+        }
+    }
+
+    /// Pending arrivals must be drained before parking, since they unpark only once.
     fn storage_guest_busy(&self) -> bool {
-        self.storage.as_ref().is_some_and(|guest| {
-            !guest.client_rx.is_empty()
-                || guest
-                    .conn
-                    .as_ref()
-                    .is_some_and(|conn| !conn.command_rx.is_empty())
-                || !guest.storage_state.async_worker.is_empty()
-        })
+        self.storage
+            .as_ref()
+            .is_some_and(|guest| guest.worker.busy())
     }
 
-    /// Dispatch a storage-internal command from the command channel to
-    /// the storage guest. This is where all storage dataflow rendering happens.
+    /// All storage rendering is dispatched at its position in the common lane.
     fn handle_storage_internal_command(&mut self, cmd: InternalStorageCommand) {
         let mut guest = self
             .storage
             .take()
-            .expect("the command channel carries storage commands only when a guest is hosted");
-
-        let mut worker = StorageWorker {
-            timely_worker: &mut *self.timely_worker,
-            client_rx: guest.client_rx,
-            storage_state: guest.storage_state,
-        };
+            .expect("storage command requires a guest");
+        let mut worker = guest.worker.attach(self.timely_worker);
         worker.handle_internal_storage_command(cmd);
-
-        let StorageWorker {
-            timely_worker: _,
-            client_rx,
-            storage_state,
-        } = worker;
-        guest.client_rx = client_rx;
-        guest.storage_state = storage_state;
+        guest.worker = worker.into_guest();
         self.storage = Some(guest);
     }
 
-    /// Process the storage guest's per-iteration duties: accept client
-    /// connections, handle external storage commands (buffering for reconciliation until
-    /// `InitializationComplete`), forward async worker responses, and report frontiers, dropped
-    /// collections, status updates, and statistics.
     fn process_storage_guest(&mut self) {
         let Some(mut guest) = self.storage.take() else {
             return;
         };
-
-        // Accept new client connections, replacing any current one. Every new connection starts
-        // with a reconciliation.
-        loop {
-            use tokio::sync::mpsc::error::TryRecvError;
-            match guest.client_rx.try_recv() {
-                Ok((_nonce, command_rx, response_tx)) => {
-                    guest.conn = Some(StorageConn {
-                        command_rx,
-                        response_tx,
-                        reconcile_buf: Some(Vec::new()),
-                    });
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
-        }
-
-        let mut worker = StorageWorker {
-            timely_worker: &mut *self.timely_worker,
-            client_rx: guest.client_rx,
-            storage_state: guest.storage_state,
-        };
-
-        // Handle responses from the async worker. Only worker 0 does async processing, so only
-        // worker 0 ever receives any. This must run with or without a client connection:
-        // storage-internal commands keep flowing through the command channel while the
-        // controller is away and can issue async work, and an undrained response queue keeps
-        // `storage_guest_busy` true, turning every park into a spin.
-        while let Ok(response) = worker.storage_state.async_worker.try_recv() {
-            worker.handle_async_worker_response(response);
-        }
-
-        let Some(mut conn) = guest.conn.take() else {
-            let StorageWorker {
-                timely_worker: _,
-                client_rx,
-                storage_state,
-            } = worker;
-            guest.client_rx = client_rx;
-            guest.storage_state = storage_state;
-            self.storage = Some(guest);
-            return;
-        };
-
-        // Drain external storage commands.
-        let mut disconnected = false;
-        loop {
-            use tokio::sync::mpsc::error::TryRecvError;
-            match conn.command_rx.try_recv() {
-                Ok(StorageCommand::InitializationComplete) if conn.reconcile_buf.is_some() => {
-                    let commands = conn.reconcile_buf.take().expect("checked above");
-                    worker.reconcile_commands(commands);
-                }
-                Ok(cmd) => match &mut conn.reconcile_buf {
-                    Some(buf) => buf.push(cmd),
-                    None => worker.storage_state.handle_storage_command(cmd),
-                },
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-
-        // Response-producing duties run only on a reconciled connection.
-        if conn.reconcile_buf.is_none() {
-            let maintenance_interval = worker.storage_state.server_maintenance_interval;
-            let now = Instant::now();
-            if now >= guest.last_maintenance + maintenance_interval {
-                guest.last_maintenance = now;
-                worker.report_frontier_progress(&conn.response_tx);
-            }
-
-            for id in std::mem::take(&mut worker.storage_state.dropped_ids) {
-                worker.send_storage_response(&conn.response_tx, StorageResponse::DroppedId(id));
-            }
-
-            worker.process_oneshot_ingestions(&conn.response_tx);
-            worker.report_status_updates(&conn.response_tx);
-
-            let stats_interval = worker
-                .storage_state
-                .storage_configuration
-                .parameters
-                .statistics_collection_interval;
-            if guest.last_stats_time.elapsed() >= stats_interval {
-                worker.report_storage_statistics(&conn.response_tx);
-                guest.last_stats_time = Instant::now();
-            }
-        }
-
-        let StorageWorker {
-            timely_worker: _,
-            client_rx,
-            storage_state,
-        } = worker;
-        guest.client_rx = client_rx;
-        guest.storage_state = storage_state;
-        guest.conn = (!disconnected).then_some(conn);
+        let mut worker = guest.worker.attach(self.timely_worker);
+        worker.process_guest(&mut guest.last_maintenance, &mut guest.last_stats_time);
+        guest.worker = worker.into_guest();
         self.storage = Some(guest);
     }
 
+    fn handle_deferred_queries(&mut self) {
+        let Some(state) = self.compute_state.as_mut() else {
+            return;
+        };
+        let commands = std::mem::take(&mut self.command_rx.deferred_queries);
+        let mut blocked = BTreeSet::new();
+        for (command, nonce) in commands {
+            // Cleanup must overtake a catalog wait. Retain FIFO order for other
+            // commands in this connection, including its per-query settings.
+            let cleanup = matches!(command, None | Some(ComputeCommand::CancelPeek { .. }))
+                || matches!(
+                    &command,
+                    Some(ComputeCommand::AllowCompaction { frontier, .. }) if frontier.is_empty()
+                );
+            if cleanup {
+                self.command_rx.deferred_queries.retain(|(waiting, owner)| {
+                    if *owner != nonce {
+                        return true;
+                    }
+                    match (&command, waiting) {
+                        (None, _) => false,
+                        (
+                            Some(ComputeCommand::CancelPeek { uuid }),
+                            Some(ComputeCommand::Peek(peek)),
+                        ) if *uuid == peek.uuid => {
+                            let _ = self.response_tx.send_query(
+                                nonce,
+                                ComputeResponse::PeekResponse(
+                                    peek.uuid,
+                                    PeekResponse::Canceled,
+                                    peek.otel_ctx.clone(),
+                                ),
+                            );
+                            false
+                        }
+                        (
+                            Some(ComputeCommand::AllowCompaction { id, .. }),
+                            Some(ComputeCommand::CreateQueryDataflow {
+                                request_id,
+                                dataflow,
+                                ..
+                            }),
+                        ) if dataflow.export_ids().any(|export| export == *id) => {
+                            let _ = self.response_tx.send_query(
+                                nonce,
+                                ComputeResponse::QueryDataflowResponse {
+                                    request_id: *request_id,
+                                    error: Some(format!(
+                                        "query export {id} dropped before admission"
+                                    )),
+                                },
+                            );
+                            false
+                        }
+                        _ => true,
+                    }
+                });
+                if !self
+                    .command_rx
+                    .deferred_queries
+                    .iter()
+                    .any(|(_, owner)| *owner == nonce)
+                {
+                    blocked.remove(&nonce);
+                }
+            }
+            if !cleanup && blocked.contains(&nonce) {
+                self.command_rx.deferred_queries.push_back((command, nonce));
+                continue;
+            }
+
+            let required = match &command {
+                Some(ComputeCommand::Peek(peek)) => Some(peek.catalog_position.as_ref()),
+                Some(ComputeCommand::CreateQueryDataflow {
+                    catalog_position, ..
+                }) => Some(catalog_position.as_deref()),
+                _ => None,
+            };
+            if let Some(required) = required {
+                let admission = match (required, state.catalog_position.as_ref()) {
+                    (None, _) => Err("native query requires a catalog position"),
+                    (Some(required), Some(applied)) if !applied.same_history(required) => {
+                        Err("query catalog history or deployment generation does not match replica")
+                    }
+                    (Some(required), applied) => {
+                        Ok(applied.is_some_and(|applied| applied.covers(required)))
+                    }
+                };
+                match admission {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        if !state.catalog_catchup_requested {
+                            state.catalog_catchup_requested = true;
+                            let _ =
+                                self.response_tx
+                                    .send(ComputeResponse::CatalogCatchup(Box::new(
+                                        *required.unwrap(),
+                                    )));
+                        }
+                        blocked.insert(nonce);
+                        self.command_rx.deferred_queries.push_back((command, nonce));
+                        continue;
+                    }
+                    Err(error) => {
+                        let response = match command {
+                            Some(ComputeCommand::Peek(peek)) => ComputeResponse::PeekResponse(
+                                peek.uuid,
+                                PeekResponse::Error(PeekError::unstructured(error)),
+                                peek.otel_ctx,
+                            ),
+                            Some(ComputeCommand::CreateQueryDataflow { request_id, .. }) => {
+                                ComputeResponse::QueryDataflowResponse {
+                                    request_id,
+                                    error: Some(error.into()),
+                                }
+                            }
+                            _ => unreachable!("only execution commands require catalog admission"),
+                        };
+                        let _ = self.response_tx.send_query(nonce, response);
+                        continue;
+                    }
+                }
+            }
+
+            // Routing events and responses share one FIFO. Opening precedes QueryReady,
+            // and retirement follows the handler's cleanup, even without a local peer.
+            if matches!(command, Some(ComputeCommand::HelloQuery { .. })) {
+                let _ = self.response_tx.inner.send(ResponseEvent::QueryOpen(nonce));
+            }
+            let disconnect = command.is_none();
+            state.handle_query_command(self.timely_worker, command, nonce, &mut self.response_tx);
+            if disconnect {
+                let _ = self
+                    .response_tx
+                    .inner
+                    .send(ResponseEvent::QueryRetired(nonce));
+            }
+        }
+    }
+
     fn handle_command(&mut self, cmd: ComputeCommand) {
-        if matches!(&cmd, ComputeCommand::CreateInstance(_)) {
+        if let ComputeCommand::CreateInstance(config) = &cmd {
+            if let Some(target) = &config.persist_state_version {
+                self.persist_clients
+                    .cfg()
+                    .set_state_version_target(target.clone())
+                    .expect("invalid authorized Persist state-format target");
+            }
+            assert!(
+                self.compute_state.is_none(),
+                "replica instance must not be reinitialized",
+            );
             self.compute_state = Some(ComputeState::new(
                 Arc::clone(&self.persist_clients),
                 self.txns_ctx.clone(),
@@ -934,13 +1043,18 @@ impl<'w> Worker<'w> {
     ///
     /// This method blocks if no command is currently available, but takes care to step the Timely
     /// worker while doing so.
-    fn recv_command(&mut self) -> Result<ComputeCommand, NonceChange> {
+    fn recv_command(&mut self) -> ComputeCommand {
         loop {
-            if let Some(cmd) = self.command_rx.try_recv()? {
+            let command = self.command_rx.try_recv();
+            self.handle_deferred_queries();
+            if let Some(state) = &mut self.compute_state {
+                state.poll_query_commands(self.timely_worker, &mut self.response_tx);
+            }
+            if let Some(cmd) = command {
                 match cmd {
-                    WorkerCommand::Compute(cmd) => return Ok(cmd),
+                    WorkerCommand::Compute(cmd) => return cmd,
                     // Storage-internal commands are dispatched even while
-                    // waiting for compute commands (e.g. during compute reconciliation), so
+                    // waiting for compute initialization, so
                     // storage dataflow construction keeps its lane position on all workers.
                     WorkerCommand::Storage(cmd) => {
                         self.handle_storage_internal_command(cmd);
@@ -954,325 +1068,63 @@ impl<'w> Worker<'w> {
             self.process_storage_guest();
             let park_cap = self.storage.as_ref().and_then(StorageGuest::park_cap);
 
+            // Keep query admission, results and cleanup moving while awaiting maintained work.
+            let timeout = self.compute_state.as_ref().map(|state| {
+                if state.peeks_awaiting_turn() {
+                    Duration::ZERO
+                } else {
+                    state.server_maintenance_interval
+                }
+            });
+            let timeout = match park_cap {
+                Some(cap) => Some(timeout.map_or(cap, |d| d.min(cap))),
+                None => timeout,
+            };
             let start = Instant::now();
             if self.storage_guest_busy() {
                 self.timely_worker.step();
-            } else if let Some(cap) = park_cap {
-                self.timely_worker.step_or_park(Some(cap));
             } else {
-                self.timely_worker.step_or_park(None);
+                self.timely_worker.step_or_park(timeout);
             }
             self.metrics
                 .timely_step_duration_seconds
                 .observe(start.elapsed().as_secs_f64());
         }
     }
+}
 
-    /// Extract commands until `InitializationComplete`, and make the worker reflect those commands.
-    ///
-    /// This method is meant to be a function of the commands received thus far (as recorded in the
-    /// compute state command history) and the new commands from `command_rx`. It should not be a
-    /// function of other characteristics, like whether the worker has managed to respond to a peek
-    /// or not. Some effort goes in to narrowing our view to only the existing commands we can be sure
-    /// are live at all other workers.
-    ///
-    /// The methodology here is to drain `command_rx` until an `InitializationComplete`, at which point
-    /// the prior commands are "reconciled" in. Reconciliation takes each goal dataflow and looks for an
-    /// existing "compatible" dataflow (per `compatible()`) it can repurpose, with some additional tests
-    /// to be sure that we can cut over from one to the other (no additional compaction, no tails/sinks).
-    /// With any connections established, old orphaned dataflows are allow to compact away, and any new
-    /// dataflows are created from scratch. "Kept" dataflows are allowed to compact up to any new `as_of`.
-    ///
-    /// Some additional tidying happens, cleaning up pending peeks, reported frontiers, and creating a new
-    /// subscribe response buffer. We will need to be vigilant with future modifications to `ComputeState` to
-    /// line up changes there with clean resets here.
-    fn reconcile(&mut self) -> Result<(), NonceChange> {
-        // To initialize the connection, we want to drain all commands until we receive a
-        // `ComputeCommand::InitializationComplete` command to form a target command state.
-        let mut new_commands = Vec::new();
-        loop {
-            match self.recv_command()? {
-                ComputeCommand::InitializationComplete => break,
-                command => new_commands.push(command),
+/// Only globally live connections can accumulate responses while their local endpoint
+/// catches up. Retirement and data arrive on the same FIFO, so no tombstones are needed.
+#[derive(Default)]
+struct ResponseRouting {
+    queries: BTreeSet<Uuid>,
+    stashed: BTreeMap<Uuid, Vec<ComputeResponse>>,
+}
+
+impl ResponseRouting {
+    fn observe(&mut self, event: ResponseEvent) -> Option<(ComputeResponse, Uuid)> {
+        match event {
+            ResponseEvent::QueryOpen(nonce) => {
+                self.queries.insert(nonce);
+            }
+            ResponseEvent::QueryRetired(nonce) => {
+                self.queries.remove(&nonce);
+                self.stashed.remove(&nonce);
+            }
+            ResponseEvent::Response(response, nonce) => {
+                if self.queries.contains(&nonce) {
+                    return Some((response, nonce));
+                }
             }
         }
-
-        // Commands we will need to apply before entering normal service.
-        // These commands may include dropping existing dataflows, compacting existing dataflows,
-        // and creating new dataflows, in addition to standard peek and compaction commands.
-        // The result should be the same as if dropping all dataflows and running `new_commands`.
-        let mut todo_commands = Vec::new();
-        // We only have a compute history if we are in an initialized state
-        // (i.e. after a `CreateInstance`).
-        // If this is not the case, just copy `new_commands` into `todo_commands`.
-        if let Some(compute_state) = &mut self.compute_state {
-            // Reduce the installed commands.
-            // Importantly, act as if all peeks may have been retired (as we cannot know otherwise).
-            compute_state.command_history.discard_peeks();
-            compute_state.command_history.reduce();
-
-            // At this point, we need to sort out which of the *certainly installed* dataflows are
-            // suitable replacements for the requested dataflows. A dataflow is "certainly installed"
-            // as of a frontier if its compaction allows it to go no further. We ignore peeks for this
-            // reasoning, as we cannot be certain that peeks still exist at any other worker.
-
-            // Having reduced our installed command history retaining no peeks (above), we should be able
-            // to use track down installed dataflows we can use as surrogates for requested dataflows (which
-            // have retained all of their peeks, creating a more demanding `as_of` requirement).
-            // NB: installed dataflows may still be allowed to further compact, and we should double check
-            // this before being too confident. It should be rare without peeks, but could happen with e.g.
-            // multiple outputs of a dataflow.
-
-            // The values with which a prior `CreateInstance` was called, if it was.
-            let mut old_instance_config = None;
-            // Index dataflows by `export_ids().collect()`, as this is a precondition for their compatibility.
-            let mut old_dataflows = BTreeMap::default();
-            // Maintain allowed compaction, in case installed identifiers may have been allowed to compact.
-            let mut old_frontiers = BTreeMap::default();
-            for command in compute_state.command_history.iter() {
-                match command {
-                    ComputeCommand::CreateInstance(config) => {
-                        old_instance_config = Some(config);
-                    }
-                    ComputeCommand::CreateDataflow(dataflow) => {
-                        let export_ids = dataflow.export_ids().collect::<BTreeSet<_>>();
-                        old_dataflows.insert(export_ids, dataflow);
-                    }
-                    ComputeCommand::AllowCompaction { id, frontier } => {
-                        old_frontiers.insert(id, frontier);
-                    }
-                    _ => {
-                        // Nothing to do in these cases.
-                    }
-                }
-            }
-
-            // Compaction commands that can be applied to existing dataflows.
-            let mut old_compaction = BTreeMap::default();
-            // Exported identifiers from dataflows we retain.
-            let mut retain_ids = BTreeSet::default();
-
-            // Traverse new commands, sorting out what remediation we can do.
-            for command in new_commands.iter() {
-                match command {
-                    ComputeCommand::CreateDataflow(dataflow) => {
-                        // Attempt to find an existing match for the dataflow.
-                        let as_of = dataflow.as_of.as_ref().unwrap();
-                        let export_ids = dataflow.export_ids().collect::<BTreeSet<_>>();
-
-                        if let Some(old_dataflow) = old_dataflows.get(&export_ids) {
-                            let compatible = old_dataflow.compatible_with(dataflow);
-                            let uncompacted = !export_ids
-                                .iter()
-                                .flat_map(|id| old_frontiers.get(id))
-                                .any(|frontier| {
-                                    !timely::PartialOrder::less_equal(
-                                        *frontier,
-                                        dataflow.as_of.as_ref().unwrap(),
-                                    )
-                                });
-
-                            // We cannot reconcile subscribe and copy-to sinks at the moment,
-                            // because the response buffer is shared, and to a first approximation
-                            // must be completely reformed.
-                            let subscribe_free = dataflow.subscribe_ids().next().is_none();
-                            let copy_to_free = dataflow.copy_to_ids().next().is_none();
-
-                            // If we have replaced any dependency of this dataflow, we need to
-                            // replace this dataflow, to make it use the replacement.
-                            let dependencies_retained = dataflow
-                                .imported_index_ids()
-                                .all(|id| retain_ids.contains(&id));
-
-                            if compatible
-                                && uncompacted
-                                && subscribe_free
-                                && copy_to_free
-                                && dependencies_retained
-                            {
-                                // Match found; remove the match from the deletion queue,
-                                // and compact its outputs to the dataflow's `as_of`.
-                                old_dataflows.remove(&export_ids);
-                                for id in export_ids.iter() {
-                                    old_compaction.insert(*id, as_of.clone());
-                                }
-                                retain_ids.extend(export_ids);
-                            } else {
-                                warn!(
-                                    ?export_ids,
-                                    ?compatible,
-                                    ?uncompacted,
-                                    ?subscribe_free,
-                                    ?copy_to_free,
-                                    ?dependencies_retained,
-                                    old_as_of = ?old_dataflow.as_of,
-                                    new_as_of = ?as_of,
-                                    "dataflow reconciliation failed",
-                                );
-
-                                // Dump the full dataflow plans if they are incompatible, to
-                                // simplify debugging hard-to-reproduce reconciliation failures.
-                                if !compatible {
-                                    warn!(
-                                        old = ?old_dataflow,
-                                        new = ?dataflow,
-                                        "incompatible dataflows in reconciliation",
-                                    );
-                                }
-
-                                todo_commands
-                                    .push(ComputeCommand::CreateDataflow(dataflow.clone()));
-                            }
-
-                            compute_state.metrics.record_dataflow_reconciliation(
-                                compatible,
-                                uncompacted,
-                                subscribe_free,
-                                copy_to_free,
-                                dependencies_retained,
-                            );
-                        } else {
-                            todo_commands.push(ComputeCommand::CreateDataflow(dataflow.clone()));
-                        }
-                    }
-                    ComputeCommand::CreateInstance(config) => {
-                        // Cluster creation should not be performed again!
-                        if old_instance_config.map_or(false, |old| !old.compatible_with(config)) {
-                            halt!(
-                                "new instance configuration not compatible with existing instance configuration:\n{:?}\nvs\n{:?}",
-                                config,
-                                old_instance_config,
-                            );
-                        }
-                    }
-                    // All other commands we apply as requested.
-                    command => {
-                        todo_commands.push(command.clone());
-                    }
-                }
-            }
-
-            // Issue compaction commands first to reclaim resources.
-            for (_, dataflow) in old_dataflows.iter() {
-                for id in dataflow.export_ids() {
-                    // We want to drop anything that has not yet been dropped,
-                    // and nothing that has already been dropped.
-                    if old_frontiers.get(&id) != Some(&&Antichain::new()) {
-                        old_compaction.insert(id, Antichain::new());
-                    }
-                }
-            }
-            for (&id, frontier) in &old_compaction {
-                let frontier = frontier.clone();
-                todo_commands.insert(0, ComputeCommand::AllowCompaction { id, frontier });
-            }
-
-            // Clean up worker-local state.
-            //
-            // Various aspects of `ComputeState` need to be either uninstalled, or return to a blank slate.
-            // All dropped dataflows should clean up after themselves, as we plan to install new dataflows
-            // re-using the same identifiers.
-            // All re-used dataflows should roll back any believed communicated information (e.g. frontiers)
-            // so that they recommunicate that information as if from scratch.
-
-            // Remove all peeks, whether they have started or are still awaiting a turn.
-            let queued = std::mem::take(&mut compute_state.queued_peeks);
-            let pending = std::mem::take(&mut compute_state.pending_peeks);
-            for peek in queued.into_iter().map(PendingPeek::Index).chain(pending) {
-                // Log dropping the peek request.
-                if let Some(logger) = compute_state.compute_logger.as_mut() {
-                    logger.log(&peek.as_log_event(false));
-                }
-            }
-
-            for (&id, collection) in compute_state.collections.iter_mut() {
-                // Adjust reported frontiers:
-                //  * For dataflows we continue to use, reset to ensure we report something not
-                //    before the new `as_of` next.
-                //  * For dataflows we drop, set to the empty frontier, to ensure we don't report
-                //    anything for them.
-                let retained = retain_ids.contains(&id);
-                let compaction = old_compaction.remove(&id);
-                let new_reported_frontier = match (retained, compaction) {
-                    (true, Some(new_as_of)) => ReportedFrontier::NotReported { lower: new_as_of },
-                    (true, None) => {
-                        unreachable!("retained dataflows are compacted to the new as_of")
-                    }
-                    (false, Some(new_frontier)) => {
-                        assert!(new_frontier.is_empty());
-                        ReportedFrontier::Reported(new_frontier)
-                    }
-                    (false, None) => {
-                        // Logging dataflows are implicitly retained and don't have a new as_of.
-                        // Reset them to the minimal frontier.
-                        ReportedFrontier::new()
-                    }
-                };
-
-                collection.reset_reported_frontiers(new_reported_frontier);
-
-                // Sink tokens should be retained for retained dataflows, and dropped for dropped
-                // dataflows.
-                //
-                // Dropping the tokens of active subscribe and copy-tos makes them place
-                // `DroppedAt` responses into the respective response buffer. We drop those buffers
-                // in the next step, which ensures that we don't send out `DroppedAt` responses for
-                // subscribe/copy-tos dropped during reconciliation.
-                if !retained {
-                    collection.sink_token = None;
-                }
-            }
-
-            // We must drop the response buffers as they are global across all subscribe/copy-tos.
-            // If they were broken out by `GlobalId` then we could drop only the response buffers
-            // of dataflows we drop.
-            compute_state.subscribe_response_buffer = Rc::new(RefCell::new(Vec::new()));
-            compute_state.copy_to_response_buffer = Rc::new(RefCell::new(Vec::new()));
-
-            // The controller expects the logging collections to be readable from the minimum time
-            // initially. We cannot recreate the logging arrangements without restarting the
-            // instance, but we can pad the compacted times with empty data. Doing so is sound
-            // because logging collections from different replica incarnations are considered
-            // distinct TVCs, so the controller doesn't expect any historical consistency from
-            // these collections when it reconnects to a replica.
-            //
-            // TODO(database-issues#8152): Consider resolving this with controller-side reconciliation instead.
-            if let Some(config) = old_instance_config {
-                for id in config.logging.index_logs.values() {
-                    let trace = compute_state
-                        .traces
-                        .remove(id)
-                        .expect("logging trace exists");
-                    let padded = trace.into_padded();
-                    compute_state.traces.set(*id, padded);
-                }
-            }
-        } else {
-            todo_commands.clone_from(&new_commands);
-        }
-
-        // Execute the commands to bring us to `new_commands`.
-        for command in todo_commands.into_iter() {
-            self.handle_command(command);
-        }
-
-        // Overwrite `self.command_history` to reflect `new_commands`.
-        // It is possible that there still isn't a compute state yet.
-        if let Some(compute_state) = &mut self.compute_state {
-            let mut command_history = ComputeCommandHistory::new(self.metrics.for_history());
-            for command in new_commands.iter() {
-                command_history.push(command.clone());
-            }
-            compute_state.command_history = command_history;
-        }
-        Ok(())
+        None
     }
 }
 
 /// Spawn a task to bridge between [`ClusterClient`] and [`Worker`] channels.
 ///
-/// The [`Worker`] expects a pair of persistent channels, with punctuation marking reconnects,
-/// while the [`ClusterClient`] provides a new pair of channels on each reconnect.
+/// Independent query connections feed the shared worker command order. Maintained
+/// execution does not depend on any connection's lifetime.
 fn spawn_channel_adapter(
     mut client_rx: mpsc::UnboundedReceiver<(
         Uuid,
@@ -1280,70 +1132,80 @@ fn spawn_channel_adapter(
         mpsc::UnboundedSender<ComputeResponse>,
     )>,
     command_tx: command_channel::Sender,
-    mut response_rx: mpsc::UnboundedReceiver<(ComputeResponse, Uuid)>,
+    mut response_rx: mpsc::UnboundedReceiver<ResponseEvent>,
     worker_id: usize,
 ) {
     mz_ore::task::spawn(
         || format!("compute-channel-adapter-{worker_id}"),
         async move {
-            // To make workers aware of the individual client connections, we tag forwarded
-            // commands with the client nonce. Additionally, we use the nonce to filter out
-            // responses with a different nonce, which are intended for different client
-            // connections.
-            //
-            // It's possible that we receive responses with nonces from the past but also from the
-            // future: Worker 0 might have received a new nonce before us and broadcasted it to our
-            // Timely cluster. When we receive a response with a future nonce, we need to wait with
-            // forwarding it until we have received the same nonce from a client connection.
-            //
-            // Nonces are not ordered so we don't know whether a response nonce is from the past or
-            // the future. We thus assume that every response with an unknown nonce might be from
-            // the future and stash them all. Every time we reconnect, we immediately send all
-            // stashed responses with a matching nonce. Every time we receive a new response with a
-            // nonce that matches our current one, we can discard the entire response stash as we
-            // know that all stashed responses must be from the past.
-            let mut stashed_responses = BTreeMap::<Uuid, Vec<ComputeResponse>>::new();
-
-            while let Some((nonce, mut command_rx, response_tx)) = client_rx.recv().await {
-                // Send stashed responses for this client.
-                if let Some(resps) = stashed_responses.remove(&nonce) {
-                    for resp in resps {
-                        let _ = response_tx.send(resp);
+            // Each peer reader owns its receiver. Dropping a peer cancels just that reader
+            // and closes just that peer's response channel.
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let mut peers = BTreeMap::new();
+            let mut routing = ResponseRouting::default();
+            loop {
+                tokio::select! {
+                    Some((nonce, mut commands, responses)) = client_rx.recv() => {
+                        if peers.contains_key(&nonce) {
+                            continue;
+                        }
+                        let events = event_tx.clone();
+                        let task = mz_ore::task::spawn(|| "compute-peer-reader", async move {
+                            while let Some(command) = commands.recv().await {
+                                if events.send((nonce, Some(command))).is_err() { return; }
+                            }
+                            let _ = events.send((nonce, None));
+                        }).abort_on_drop();
+                        peers.insert(nonce, (None, responses, task));
                     }
-                }
-
-                // Wait for a new response while forwarding received commands.
-                let mut serve_rx_channels = async || loop {
-                    tokio::select! {
-                        msg = command_rx.recv() => match msg {
-                            Some(cmd) => command_tx.send((cmd, nonce)),
-                            None => return Err(()),
-                        },
-                        msg = response_rx.recv() => {
-                            return Ok(msg.expect("worker connected"));
+                    Some((nonce, command)) = event_rx.recv() => {
+                        let Some((role, _, _)) = peers.get_mut(&nonce) else { continue; };
+                        if role.is_none() {
+                            let Some(first) = &command else {
+                                peers.remove(&nonce);
+                                routing.stashed.remove(&nonce);
+                                continue;
+                            };
+                            if !matches!(first, ComputeCommand::HelloQuery { .. }) {
+                                peers.remove(&nonce);
+                                routing.stashed.remove(&nonce);
+                                continue;
+                            }
+                            *role = Some(());
+                            if let Some(responses) = routing.stashed.remove(&nonce) {
+                                for response in responses {
+                                    let _ = peers[&nonce].1.send(response);
+                                }
+                            }
+                        }
+                        if command.is_none() {
+                            peers.remove(&nonce);
+                            if worker_id == 0 {
+                                command_tx.send((None, command_channel::Origin::Query(nonce)));
+                            }
+                        } else {
+                            command_tx.send((command, command_channel::Origin::Query(nonce)));
                         }
                     }
-                };
-
-                // Serve this connection until we see any of the channels disconnect.
-                loop {
-                    let Ok((resp, resp_nonce)) = serve_rx_channels().await else {
-                        break;
-                    };
-
-                    if resp_nonce == nonce {
-                        // Response for the current connection; forward it.
-                        stashed_responses.clear();
-                        if response_tx.send(resp).is_err() {
-                            break;
+                    Some(event) = response_rx.recv() => {
+                        if let ResponseEvent::QueryRetired(nonce) = &event {
+                            peers.remove(nonce);
                         }
-                    } else {
-                        // Response for a past or future connection; stash it.
-                        let stash = stashed_responses.entry(resp_nonce).or_default();
-                        stash.push(resp);
+                        let Some((response, nonce)) = routing.observe(event) else { continue; };
+                        if let Some((Some(_), responses, _)) = peers.get(&nonce) {
+                            let _ = responses.send(response);
+                        } else {
+                            routing.stashed.entry(nonce).or_default().push(response);
+                        }
                     }
                 }
             }
         },
     );
 }
+
+#[cfg(test)]
+mod query_wire_tests;
+
+#[cfg(test)]
+mod replica_tests;

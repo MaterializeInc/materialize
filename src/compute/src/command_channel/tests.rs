@@ -14,7 +14,9 @@ use super::*;
 /// A comparable digest of a received command.
 fn digest(command: UnifiedCommand) -> String {
     match command {
-        UnifiedCommand::Compute(ComputeCommand::InitializationComplete, _) => "compute".into(),
+        UnifiedCommand::Compute(Some(ComputeCommand::InitializationComplete), _) => {
+            "compute".into()
+        }
         UnifiedCommand::Compute(command, _) => panic!("unexpected compute command: {command:?}"),
         UnifiedCommand::Storage(InternalStorageCommand::SuspendAndRestart { reason, .. }) => reason,
         UnifiedCommand::Storage(command) => panic!("unexpected storage command: {command:?}"),
@@ -41,17 +43,20 @@ fn sequencer_all_workers_observe_one_order() {
         };
         let (compute_tx, rx) = render(worker, Some(lane_input));
 
-        // Worker 0 broadcasts compute commands, as the sole connection to the compute
-        // controller. Every worker injects its own uniquely tagged storage-internal commands.
-        let nonce = Uuid::from_u128(1);
+        // Worker 0 broadcasts maintained compute commands. Every worker injects
+        // its own uniquely tagged storage-internal commands.
         if worker_id == 0 {
             for _ in 0..COMPUTE_COMMANDS {
-                compute_tx.send((ComputeCommand::InitializationComplete, nonce));
+                compute_tx.send((
+                    Some(ComputeCommand::InitializationComplete),
+                    Origin::Replica,
+                ));
             }
         }
         for i in 0..STORAGE_COMMANDS {
             storage_tx
                 .send(InternalStorageCommand::SuspendAndRestart {
+                    execution: 1,
                     id: GlobalId::User(u64::cast_from(worker_id)),
                     reason: format!("worker{worker_id}-{i}"),
                 })
@@ -109,5 +114,41 @@ fn sequencer_all_workers_observe_one_order() {
             .collect();
         let expected: Vec<_> = expected.iter().collect();
         assert_eq!(producer_order, expected, "producer {producer} reordered");
+    }
+}
+
+#[mz_ore::test]
+fn split_query_dataflow_preserves_subscription_incarnation() {
+    let nonce = Uuid::from_u128(1);
+    let request_id = Uuid::from_u128(2);
+    for subscription_incarnation in [None, Some(42)] {
+        let command = UnifiedCommand::Compute(
+            Some(ComputeCommand::CreateQueryDataflow {
+                request_id,
+                catalog_position: None,
+                subscription_incarnation,
+                dataflow: Box::new(DataflowDescription::new("split test".into())),
+            }),
+            Origin::Query(nonce),
+        );
+        let parts: Vec<_> = split_command(command, 3).collect();
+        assert_eq!(parts.len(), 3);
+        for (worker, (index, command)) in parts.into_iter().enumerate() {
+            assert_eq!(index, worker);
+            let UnifiedCommand::Compute(
+                Some(ComputeCommand::CreateQueryDataflow {
+                    request_id: actual_request,
+                    subscription_incarnation: actual_subscription,
+                    ..
+                }),
+                Origin::Query(actual_nonce),
+            ) = command
+            else {
+                panic!("unexpected split command: {command:?}");
+            };
+            assert_eq!(actual_request, request_id);
+            assert_eq!(actual_subscription, subscription_incarnation);
+            assert_eq!(actual_nonce, nonce);
+        }
     }
 }

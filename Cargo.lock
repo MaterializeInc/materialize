@@ -6716,6 +6716,7 @@ dependencies = [
  "mz-cluster-client",
  "mz-ore",
  "mz-service",
+ "mz-timely-util",
  "rand 0.10.3",
  "regex",
  "timely",
