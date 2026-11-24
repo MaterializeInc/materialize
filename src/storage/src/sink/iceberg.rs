@@ -100,7 +100,7 @@ use futures::StreamExt;
 use iceberg::ErrorKind;
 use iceberg::arrow::{arrow_schema_to_schema, schema_to_arrow_schema};
 use iceberg::spec::{
-    DataFile, FormatVersion, NestedField, PrimitiveType, Snapshot, StructType, Type,
+    DataFile, FormatVersion, NestedField, PrimitiveType, StructType, TableMetadata, Type,
     read_data_files_from_avro, write_data_files_to_avro,
 };
 use iceberg::spec::{Schema, SchemaRef};
@@ -842,7 +842,10 @@ async fn do_commit(
         .map_err(CommitError::Request)
 }
 
-/// Attempt a single commit of a batch of data files to an Iceberg table.
+/// Attempt to publish prepared files. Every attempt reloads before admission,
+/// including after an uncertain outcome. Overlap stops the operator, whose halting
+/// health status requests reconstruction. Do not rewrite batch bounds, publish a
+/// subset of these files, or delete files whose commit outcome is unknown.
 async fn try_commit_batch(
     table: Table,
     snapshot_properties: Vec<(String, String)>,
@@ -875,10 +878,11 @@ async fn try_commit_batch(
         }
     };
 
-    let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
-    let last = match retrieve_upper_from_snapshots(&mut snapshots) {
+    let last = match retrieve_upper_from_snapshots(table.metadata()) {
         Ok(last) => last,
-        Err(e) => return (table, RetryResult::RetryableErr(anyhow!(e))),
+        // The reload succeeded, but durable progress is missing or invalid.
+        // Retrying prepared files cannot establish a safe frontier.
+        Err(e) => return (table, RetryResult::FatalErr(anyhow!(e))),
     };
     if let Some((last_frontier, last_id, last_version)) = last {
         // Just in case the sink was recreated, check both sink ID and version to see if it was us.
@@ -910,23 +914,26 @@ async fn try_commit_batch(
             );
         }
 
-        if PartialOrder::less_equal(batch_upper, &last_frontier)
-            || PartialOrder::less_than(batch_lower, &last_frontier)
-        {
-            // This batch contains records someone else has already written.
+        // Prepared files may only extend exactly the durable Materialize upper.
+        // A mismatch requires reconstruction, not rebasing or publishing a subset.
+        if last_frontier != *batch_lower {
             return (
                 table,
                 RetryResult::FatalErr(anyhow!(
                     "Iceberg table '{}' has been modified by another writer. \
-                    Current frontier: {:?}, last frontier: {:?}.",
+                    Iceberg commit requires reconstruction from committed upper {}: prepared lower {}",
                     conn_table,
-                    batch_upper,
-                    last_frontier,
+                    last_frontier.pretty(),
+                    batch_lower.pretty(),
                 )),
             );
         }
     }
 
+    // Admission and RowDelta's main-snapshot CAS (including None) and UUID
+    // requirement use the same metadata. Progress-bearing snapshots belong to
+    // main, not independent branches. A table without snapshot history permits
+    // a nonzero initial as_of.
     match do_commit(
         &table,
         catalog,
@@ -1081,10 +1088,12 @@ async fn load_or_create_table(
 ///
 /// We store the frontier in snapshot metadata to track where we left off after restarts.
 /// Snapshots with operation="replace" (compactions) don't have our metadata and are skipped.
-/// The input slice will be sorted by sequence number in descending order.
+/// Returns None only when metadata contains no evidence of prior snapshots.
+/// Missing progress after snapshot expiration is an error, not an initial frontier.
 fn retrieve_upper_from_snapshots(
-    snapshots: &mut [Arc<Snapshot>],
+    metadata: &TableMetadata,
 ) -> anyhow::Result<Option<(Antichain<Timestamp>, GlobalId, u64)>> {
+    let mut snapshots = metadata.snapshots().collect::<Vec<_>>();
     snapshots.sort_by(|a, b| Ord::cmp(&b.sequence_number(), &a.sequence_number()));
 
     for snapshot in snapshots {
@@ -1121,6 +1130,17 @@ fn retrieve_upper_from_snapshots(
         }
     }
 
+    // Sequence numbers survive snapshot expiration in v2+ tables. Retained
+    // snapshots and the snapshot log also establish history, including in v1.
+    // The metadata log alone is not evidence of writes (e.g. property changes).
+    if metadata.snapshots().len() != 0
+        || !metadata.history().is_empty()
+        || metadata.last_sequence_number() != 0
+    {
+        anyhow::bail!(
+            "Iceberg table has prior snapshot history but no retained Materialize progress ('mz-frontier', 'mz-sink-id', and 'mz-sink-version'). Cannot safely recover or commit."
+        );
+    }
     Ok(None)
 }
 
@@ -1209,6 +1229,44 @@ fn build_schema_with_append_columns(schema: &ArrowSchema) -> ArrowSchema {
     add_field_ids_to_arrow_schema(ArrowSchema::new(fields).with_metadata(schema.metadata().clone()))
 }
 
+/// Advance the batch window without changing any previously issued description.
+///
+/// The observed frontier must be finite and the interval positive.
+fn advance_batch_descriptions(
+    minted_batches: &mut VecDeque<BatchDescription>,
+    observed_frontier: &Antichain<Timestamp>,
+    interval: Timestamp,
+) -> Vec<BatchDescription> {
+    let mut descriptions = Vec::new();
+    while let Some(oldest_desc) = minted_batches.front() {
+        let oldest_upper = &oldest_desc.1;
+        if !PartialOrder::less_equal(oldest_upper, observed_frontier) {
+            break;
+        }
+
+        let newest_upper = minted_batches.back().unwrap().1.clone();
+        let new_lower = newest_upper.clone();
+        // A snapshot can expose a small intermediate frontier before wall-clock
+        // progress. Cover the unissued gap in one batch rather than allocating a
+        // descriptor for every elapsed interval. Already issued boundaries remain
+        // intact, and the window then resumes ordinary intervals beyond progress.
+        let new_upper = Antichain::from_elem(
+            newest_upper
+                .as_option()
+                .unwrap()
+                .step_forward_by(&interval)
+                .max(*observed_frontier.as_option().unwrap()),
+        );
+
+        let new_batch_description = (new_lower.clone(), new_upper.clone());
+        minted_batches.pop_front();
+        minted_batches.push_back(new_batch_description.clone());
+
+        descriptions.push(new_batch_description);
+    }
+    descriptions
+}
+
 /// Generate time-based batch boundaries for grouping writes into Iceberg snapshots.
 /// Batches are minted with configurable windows to balance write efficiency with latency.
 /// We maintain a sliding window of future batch descriptions so writers can start
@@ -1288,8 +1346,7 @@ fn mint_batch_descriptions<'scope>(
 
             *table_ready_capset = CapabilitySet::new();
 
-            let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
-            let resume = retrieve_upper_from_snapshots(&mut snapshots)?;
+            let resume = retrieve_upper_from_snapshots(table.metadata())?;
             let (resume_upper, resume_version) = match resume {
                 Some((f, _, v)) => (f, v),
                 None => (Antichain::from_elem(Timestamp::minimum()), 0),
@@ -1456,29 +1513,15 @@ fn mint_batch_descriptions<'scope>(
                     }
                     // Maintain a sliding window: when the oldest batch becomes ready, retire it
                     // and mint a new future batch to keep the pipeline full
-                    while let Some(oldest_desc) = minted_batches.front() {
-                        let oldest_upper = &oldest_desc.1;
-                        if !PartialOrder::less_equal(oldest_upper, &observed_frontier) {
-                            break;
-                        }
-
-                        let newest_upper = minted_batches.back().unwrap().1.clone();
-                        let new_lower = newest_upper.clone();
-                        let duration_ts = Timestamp::new(commit_interval.as_millis()
-                            .try_into()
-                            .expect("commit interval too large for u64"));
-                        let new_upper = Antichain::from_elem(newest_upper
-                            .as_option()
-                            .unwrap()
-                            .step_forward_by(&duration_ts));
-
-                        let new_batch_description = (new_lower.clone(), new_upper.clone());
-                        minted_batches.pop_front();
-                        minted_batches.push_back(new_batch_description.clone());
-
-                        batch_desc_output.give(&capset[0], new_batch_description);
-
-                        capset.downgrade(new_upper);
+                    let interval = Timestamp::new(commit_interval.as_millis()
+                        .try_into()
+                        .expect("commit interval too large for u64"));
+                    for description in advance_batch_descriptions(
+                        &mut minted_batches, &observed_frontier, interval,
+                    ) {
+                        let upper = description.1.clone();
+                        batch_desc_output.give(&capset[0], description);
+                        capset.downgrade(upper);
                     }
                 }
             }
@@ -2074,6 +2117,9 @@ where
 }
 
 #[cfg(test)]
+mod commit_tests;
+
+#[cfg(test)]
 mod tests {
     use iceberg::spec::{ListType, PrimitiveType, Type};
     use iceberg::writer::file_writer::location_generator::LocationGenerator;
@@ -2081,6 +2127,69 @@ mod tests {
     use mz_storage_types::sinks::ICEBERG_UINT64_DECIMAL_PRECISION;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn mint_batch_frontier_gap_is_bounded_and_contiguous() {
+        let frontier = |t| Antichain::from_elem(Timestamp::new(t));
+        let mut window = VecDeque::from([
+            (frontier(0), frontier(1)),
+            (frontier(1), frontier(2000)),
+            (frontier(2000), frontier(3000)),
+            (frontier(3000), frontier(4000)),
+        ]);
+        let window_size = window.len();
+        let observed = frontier(1_002_000);
+        let descriptions = advance_batch_descriptions(&mut window, &observed, Timestamp::new(1000));
+        assert!(descriptions.len() <= window_size + 1);
+        assert_eq!(descriptions.first().unwrap().0, frontier(4000));
+        for pair in descriptions.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+        assert!(
+            descriptions
+                .iter()
+                .all(|(lower, upper)| PartialOrder::less_than(lower, upper))
+        );
+        assert!(descriptions.iter().any(|(_, upper)| upper == &observed));
+        for (lower, upper) in descriptions.iter().skip(1) {
+            assert_eq!(
+                upper,
+                &Antichain::from_elem(
+                    lower
+                        .as_option()
+                        .unwrap()
+                        .step_forward_by(&Timestamp::new(1000))
+                )
+            );
+        }
+        assert_eq!(window.len(), window_size);
+        assert!(PartialOrder::less_than(
+            &observed,
+            &window.front().unwrap().1
+        ));
+        assert_eq!(
+            advance_batch_descriptions(&mut window, &frontier(1_003_000), Timestamp::new(1000)),
+            vec![(frontier(1_006_000), frontier(1_007_000))]
+        );
+    }
+
+    #[mz_ore::test]
+    fn mint_batch_follows_progress_at_normal_intervals() {
+        let frontier = |t| Antichain::from_elem(Timestamp::new(t));
+        let mut window = VecDeque::from([
+            (frontier(2000), frontier(3000)),
+            (frontier(3000), frontier(4000)),
+            (frontier(4000), frontier(5000)),
+        ]);
+        assert!(
+            advance_batch_descriptions(&mut window, &frontier(2999), Timestamp::new(1000))
+                .is_empty()
+        );
+        assert_eq!(
+            advance_batch_descriptions(&mut window, &frontier(3000), Timestamp::new(1000)),
+            vec![(frontier(5000), frontier(6000))]
+        );
+    }
 
     /// The URI a data file is committed under, as the manifest records it.
     fn manifest_uri(configured_path: Option<&str>, location: &str) -> String {
