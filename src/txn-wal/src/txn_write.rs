@@ -59,6 +59,26 @@ impl<K, V, T, D> Default for TxnWrite<K, V, T, D> {
     }
 }
 
+/// A definitive rejection of a transaction before any of its writes commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitError<T> {
+    /// The timestamp is no longer available. Retry at or beyond this upper.
+    UpperMismatch(T),
+    /// A target shard is not registered in the WAL, possibly because it was forgotten.
+    ShardNotRegistered(ShardId),
+}
+
+impl<T: Debug> std::fmt::Display for CommitError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UpperMismatch(upper) => write!(f, "transaction upper advanced to {upper:?}"),
+            Self::ShardNotRegistered(shard) => write!(f, "shard {shard} is not registered"),
+        }
+    }
+}
+
+impl<T: Debug> std::error::Error for CommitError<T> {}
+
 /// An in-progress transaction.
 #[derive(Debug)]
 pub struct Txn<K, V, T, D> {
@@ -105,8 +125,9 @@ where
     /// Commit this transaction at `commit_ts`.
     ///
     /// This either atomically commits all staged writes or, if that's no longer
-    /// possible at the requested timestamp, returns an error with the least
-    /// commit-able timestamp.
+    /// possible at the requested timestamp, returns the least commit-able timestamp.
+    /// An unregistered or forgotten target rejects the entire transaction without
+    /// committing any writes. The caller must not retry that payload unchanged.
     ///
     /// On success a token is returned representing apply work expected to be
     /// promptly performed by the caller. At this point, the txn is durable and
@@ -114,13 +135,12 @@ where
     /// block until this apply work finishes. In the event of a crash, neither
     /// correctness nor liveness require this followup be done.
     ///
-    /// Panics if any involved data shards were not registered before commit ts.
     #[instrument(level = "debug", fields(ts = ?commit_ts))]
     pub async fn commit_at<C>(
         &mut self,
         handle: &mut TxnsHandle<K, V, T, D, C>,
         commit_ts: T,
-    ) -> Result<TxnApply<T>, T>
+    ) -> Result<TxnApply<T>, CommitError<T>>
     where
         C: TxnsCodec,
     {
@@ -144,18 +164,16 @@ where
                         "commit_at {:?} mismatch current={:?}",
                         commit_ts, txns_upper
                     );
-                    return Err(txns_upper);
+                    return Err(CommitError::UpperMismatch(txns_upper));
                 }
                 // Validate that the involved data shards are all registered.
                 for (data_id, _) in self.writes.iter() {
-                    assert!(
-                        handle
-                            .txns_cache
-                            .registered_at_progress(data_id, &txns_upper),
-                        "{} should be registered to commit at {:?}",
-                        data_id,
-                        txns_upper,
-                    );
+                    if !handle
+                        .txns_cache
+                        .registered_at_progress(data_id, &txns_upper)
+                    {
+                        return Err(CommitError::ShardNotRegistered(*data_id));
+                    }
                 }
                 debug!(
                     "commit_at {:?}: [{:?}, {:?}) begin",
@@ -166,14 +184,16 @@ where
 
                 let txn_batches_updates = FuturesUnordered::new();
                 while let Some((data_id, updates)) = self.writes.pop_first() {
-                    let data_write = handle.datas.take_write_for_commit(&data_id).unwrap_or_else(
-                        || {
-                            panic!(
-                                "data shard {} must be registered with this Txn handle to commit",
-                                data_id
-                            )
-                        },
-                    );
+                    let data_write =
+                        handle
+                            .datas
+                            .take_write_for_commit(&data_id)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "data shard {} must have an adopted write handle to commit",
+                                    data_id
+                                )
+                            });
                     let commit_ts = commit_ts.clone();
                     txn_batches_updates.push(async move {
                         let mut batches =
@@ -312,6 +332,9 @@ where
                         });
                     }
                     Err(new_txns_upper) => {
+                        let new_txns_upper = new_txns_upper
+                            .into_option()
+                            .expect("txns shard should not be closed");
                         handle.metrics.commit.retry_count.inc();
                         assert!(txns_upper < new_txns_upper);
                         txns_upper = new_txns_upper;
@@ -399,13 +422,179 @@ mod tests {
 
     use futures::StreamExt;
     use futures::stream::FuturesUnordered;
-    use mz_ore::assert_err;
     use mz_persist_client::PersistClient;
 
     use crate::tests::writer;
     use crate::txn_cache::TxnsCache;
 
     use super::*;
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn staged_batch_retry_after_lost_wal_cas() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use mz_persist::location::{
+            CaSResult, Consensus, ExternalError, ResultStream, SeqNo, VersionedData,
+        };
+        use mz_persist::mem::{MemBlob, MemConsensus};
+        use mz_persist_client::async_runtime::IsolatedRuntime;
+        use mz_persist_client::cache::{PersistClientCache, StateCache};
+        use mz_persist_client::rpc::PubSubClientConnection;
+        use tokio::sync::Notify;
+
+        use crate::operator::DataSubscribeTask;
+
+        // Only this client's next WAL CAS is gated. The peer shares storage,
+        // but not the gate, state cache, or pubsub, so it cannot short-circuit
+        // the writer's backend CAS by updating its cached upper.
+        #[derive(Debug)]
+        struct GatedConsensus {
+            inner: Arc<MemConsensus>,
+            wal_key: String,
+            armed: AtomicBool,
+            entered: Notify,
+            release: Notify,
+            lost: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl Consensus for GatedConsensus {
+            fn list_keys(&self) -> ResultStream<'_, String> {
+                self.inner.list_keys()
+            }
+
+            async fn head(&self, key: &str) -> Result<Option<VersionedData>, ExternalError> {
+                self.inner.head(key).await
+            }
+
+            async fn compare_and_set(
+                &self,
+                key: &str,
+                new: VersionedData,
+            ) -> Result<CaSResult, ExternalError> {
+                let gated = key == self.wal_key && self.armed.swap(false, Ordering::SeqCst);
+                if gated {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                let result = self.inner.compare_and_set(key, new).await;
+                if gated {
+                    assert_eq!(result.as_ref().unwrap(), &CaSResult::ExpectationMismatch);
+                    self.lost.store(true, Ordering::SeqCst);
+                }
+                result
+            }
+
+            async fn scan(
+                &self,
+                key: &str,
+                from: SeqNo,
+                limit: usize,
+            ) -> Result<Vec<VersionedData>, ExternalError> {
+                self.inner.scan(key, from, limit).await
+            }
+
+            async fn truncate(
+                &self,
+                key: &str,
+                seqno: SeqNo,
+            ) -> Result<Option<usize>, ExternalError> {
+                self.inner.truncate(key, seqno).await
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let wal_id = ShardId::new();
+            let consensus = Arc::new(MemConsensus::default());
+            let blob = Arc::new(MemBlob::open(Default::default()));
+            let gate = Arc::new(GatedConsensus {
+                inner: Arc::clone(&consensus),
+                wal_key: wal_id.to_string(),
+                armed: AtomicBool::new(false),
+                entered: Notify::new(),
+                release: Notify::new(),
+                lost: AtomicBool::new(false),
+            });
+            let new_client = |consensus: Arc<dyn Consensus>| {
+                let cache = PersistClientCache::new_no_metrics();
+                let cfg = cache.cfg().clone();
+                let metrics = Arc::clone(cache.metrics());
+                let sender = PubSubClientConnection::noop().sender;
+                let states = Arc::new(StateCache::new(
+                    &cfg,
+                    Arc::clone(&metrics),
+                    Arc::clone(&sender),
+                ));
+                PersistClient::new(
+                    cfg,
+                    Arc::<MemBlob>::clone(&blob),
+                    consensus,
+                    metrics,
+                    Arc::new(IsolatedRuntime::new_for_tests()),
+                    states,
+                    sender,
+                )
+                .unwrap()
+            };
+            let client = new_client(Arc::<GatedConsensus>::clone(&gate));
+            let peer_client = new_client(consensus);
+            let mut first = TxnsHandle::expect_open_id(client.clone(), wal_id).await;
+            let data_id = first.expect_register(1).await;
+            let mut peer = TxnsHandle::expect_open_id(peer_client.clone(), wal_id).await;
+            peer.adopt([writer(&peer_client, data_id).await]);
+            let mut listen = DataSubscribeTask::new(peer_client.clone(), wal_id, data_id, 1).await;
+            let original = first
+                .stage_batch(&data_id, vec![("staged".into(), (), 1)])
+                .await;
+            let mut attempt = first.begin();
+            attempt.write_batch(&data_id, original.clone());
+
+            // Reaching the backend CAS means commit_at has already rewritten
+            // the staged clone to timestamp 2. Do not reuse that transaction.
+            gate.armed.store(true, Ordering::SeqCst);
+            let (result, ()) = tokio::join!(attempt.commit_at(&mut first, 2), async {
+                gate.entered.notified().await;
+                let mut txn = peer.begin();
+                txn.write(&data_id, "peer".into(), (), 1).await;
+                txn.commit_at(&mut peer, 2)
+                    .await
+                    .expect("peer wins WAL CAS");
+                gate.release.notify_one();
+            });
+            assert!(gate.lost.load(Ordering::SeqCst));
+            assert_eq!(result, Err(CommitError::UpperMismatch(3)));
+            drop(attempt);
+
+            let mut retry = first.begin();
+            retry.write_batch(&data_id, original);
+            retry
+                .commit_at(&mut first, 3)
+                .await
+                .expect("fresh batch retry");
+            let tidy = first.apply_le(&3).await;
+            first.tidy_at(4, tidy).await.expect("tidy both commits");
+            let mut snapshot = TxnsCache::expect_open(0, &peer).await;
+            assert_eq!(
+                snapshot.expect_snapshot(&peer_client, data_id, 2).await,
+                vec!["peer"]
+            );
+            assert_eq!(
+                snapshot.expect_snapshot(&peer_client, data_id, 4).await,
+                vec!["peer", "staged"]
+            );
+            assert!(listen.step_past(4).await > 4);
+            let mut updates = listen.finish().await;
+            updates.sort();
+            assert_eq!(
+                updates,
+                vec![("peer".into(), 2, 1), ("staged".into(), 3, 1)]
+            );
+        })
+        .await
+        .expect("staged batch CAS conflict, retry, snapshot and listen progress");
+    }
 
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] // too slow
@@ -432,7 +621,10 @@ mod tests {
         // earliest committable time. Failed txn can commit on retry.
         let mut txn = txns.begin();
         txn.write(&d0, "2".into(), (), 1).await;
-        assert_eq!(txn.commit_at(&mut txns, 4).await, Err(6));
+        assert_eq!(
+            txn.commit_at(&mut txns, 4).await,
+            Err(CommitError::UpperMismatch(6))
+        );
         txn.commit_at(&mut txns, 6).await.unwrap();
         txns.apply_le(&6).await;
 
@@ -569,7 +761,8 @@ mod tests {
                     let () = tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
                     match txn.commit_at(&mut txns, commit_ts).await {
                         Ok(apply) => break apply,
-                        Err(new_commit_ts) => commit_ts = new_commit_ts,
+                        Err(CommitError::UpperMismatch(ts)) => commit_ts = ts,
+                        Err(error) => panic!("registered shard rejected: {error}"),
                     }
                 };
                 debug!("{} committed at {}", idx, commit_ts);
@@ -592,7 +785,8 @@ mod tests {
                             assert!(apply.is_empty());
                             return commit_ts;
                         }
-                        Err(new_tidy_ts) => tidy_ts = new_tidy_ts,
+                        Err(CommitError::UpperMismatch(ts)) => tidy_ts = ts,
+                        Err(error) => panic!("empty transaction rejected: {error}"),
                     }
                 }
             };
@@ -655,34 +849,130 @@ mod tests {
         let client = PersistClient::new_for_tests().await;
         let mut txns = TxnsHandle::expect_open(client.clone()).await;
 
-        // This panics because the commit ts is before the register ts.
-        let commit = mz_ore::task::spawn(|| "", {
-            let (txns_id, client) = (txns.txns_id(), client.clone());
-            async move {
-                let mut txns = TxnsHandle::expect_open_id(client, txns_id).await;
-                let mut txn = txns.begin();
-                txn.write(&ShardId::new(), "foo".into(), (), 1).await;
-                txn.commit_at(&mut txns, 1).await
-            }
-        })
-        .into_tokio_handle();
-        assert_err!(commit.await);
+        let unregistered = ShardId::new();
+        let mut txn = txns.begin();
+        txn.write(&unregistered, "foo".into(), (), 1).await;
+        assert_eq!(
+            txn.commit_at(&mut txns, 1).await,
+            Err(CommitError::ShardNotRegistered(unregistered))
+        );
 
         let d0 = txns.expect_register(2).await;
         txns.forget(3, [d0]).await.unwrap();
+        let mut txn = txns.begin();
+        txn.write(&d0, "foo".into(), (), 1).await;
+        assert_eq!(
+            txn.commit_at(&mut txns, 4).await,
+            Err(CommitError::ShardNotRegistered(d0))
+        );
+    }
 
-        // This panics because the commit ts is after the forget ts.
-        let commit = mz_ore::task::spawn(|| "", {
-            let (txns_id, client) = (txns.txns_id(), client.clone());
-            async move {
-                let mut txns = TxnsHandle::expect_open_id(client, txns_id).await;
-                let mut txn = txns.begin();
-                txn.write(&d0, "foo".into(), (), 1).await;
-                txn.commit_at(&mut txns, 4).await
-            }
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn cross_shard_tidy_preserves_snapshots_and_listen_after_restart() {
+        use crate::operator::DataSubscribeTask;
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let client = PersistClient::new_for_tests().await;
+            let mut first = TxnsHandle::expect_open(client.clone()).await;
+            let txns_id = first.txns_id();
+            let mut ids = first.expect_registers(1, 2).await;
+            ids.sort();
+            let (a, b) = (ids[0], ids[1]);
+            let mut second = TxnsHandle::expect_open_id(client.clone(), txns_id).await;
+            second
+                .register(2, [writer(&client, a).await, writer(&client, b).await])
+                .await
+                .expect("second writer joins registered shards");
+            let mut observer = TxnsCache::expect_open(0, &first).await;
+
+            let mut txn = first.begin();
+            txn.write(&a, "a".into(), (), 1).await;
+            txn.write(&b, "b".into(), (), 1).await;
+            let applied = txn
+                .commit_at(&mut first, 3)
+                .await
+                .expect("shared transaction");
+            let tidy = applied.apply(&mut first).await;
+            let mut listen_a = DataSubscribeTask::new(client.clone(), txns_id, a, 3).await;
+            let mut listen_b = DataSubscribeTask::new(client.clone(), txns_id, b, 3).await;
+
+            let mut txn = second.begin();
+            txn.write(&a, "a-later".into(), (), 1).await;
+            txn.commit_at(&mut second, 4).await.expect("peer write");
+            let _ = observer.update_gt(&4).await;
+            // Both shards have a batch at 3. Retraction ordering visits a first,
+            // while b still pins the global unapplied minimum. Retiring b then
+            // advances that minimum without touching a's retained write times.
+            second
+                .tidy_at(5, tidy)
+                .await
+                .expect("peer tidies shared transaction");
+            let _ = observer.update_gt(&5).await;
+            let tidy = second.apply_le(&4).await;
+            second.tidy_at(6, tidy).await.expect("tidy later write");
+            assert_eq!(
+                observer.expect_snapshot(&client, a, 6).await,
+                vec!["a", "a-later"]
+            );
+            assert_eq!(observer.expect_snapshot(&client, b, 6).await, vec!["b"]);
+            assert!(listen_a.step_past(6).await > 6);
+            assert!(listen_b.step_past(6).await > 6);
+
+            drop(first);
+            drop(second);
+            drop(observer);
+            let mut restarted = TxnsHandle::expect_open_id(client.clone(), txns_id).await;
+            restarted
+                .register(7, [writer(&client, a).await, writer(&client, b).await])
+                .await
+                .expect("restarted writer joins");
+            let mut replay = TxnsCache::expect_open(0, &restarted).await;
+            assert_eq!(
+                replay.expect_snapshot(&client, a, 7).await,
+                vec!["a", "a-later"]
+            );
+            assert_eq!(replay.expect_snapshot(&client, b, 7).await, vec!["b"]);
+            let mut txn = restarted.begin();
+            txn.write(&b, "b-restart".into(), (), 1).await;
+            let tidy = txn
+                .commit_at(&mut restarted, 8)
+                .await
+                .expect("write after replay")
+                .apply(&mut restarted)
+                .await;
+            restarted.tidy_at(9, tidy).await.expect("tidy after replay");
+            assert_eq!(
+                replay.expect_snapshot(&client, a, 9).await,
+                vec!["a", "a-later"]
+            );
+            assert_eq!(
+                replay.expect_snapshot(&client, b, 9).await,
+                vec!["b", "b-restart"]
+            );
+            assert!(
+                listen_a.step_past(9).await > 9,
+                "idle shard follows WAL progress"
+            );
+            assert!(
+                listen_b.step_past(9).await > 9,
+                "written shard follows WAL progress"
+            );
+            let mut updates_a = listen_a.finish().await;
+            let mut updates_b = listen_b.finish().await;
+            updates_a.sort();
+            updates_b.sort();
+            assert_eq!(
+                updates_a,
+                vec![("a".into(), 3, 1), ("a-later".into(), 4, 1)]
+            );
+            assert_eq!(
+                updates_b,
+                vec![("b".into(), 3, 1), ("b-restart".into(), 8, 1)]
+            );
         })
-        .into_tokio_handle();
-        assert_err!(commit.await);
+        .await
+        .expect("snapshot and listen progress");
     }
 
     #[mz_ore::test(tokio::test)]
@@ -701,7 +991,7 @@ mod tests {
         other.write(&d1, "42".into(), (), 1).await;
         other.commit_at(&mut txns, 3).await.unwrap();
         let upper = txn.commit_at(&mut txns, 3).await.unwrap_err();
-        assert_eq!(upper, 4);
+        assert_eq!(upper, CommitError::UpperMismatch(4));
 
         // Add more writes to `txn` and try again.
         txn.write(&d0, "1".into(), (), 1).await;

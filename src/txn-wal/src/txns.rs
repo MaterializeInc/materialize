@@ -9,7 +9,7 @@
 
 //! An interface for atomic multi-shard writes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use futures::stream::FuturesUnordered;
 use mz_dyncfg::{Config, ConfigSet, ConfigValHandle, ParameterScope};
 use mz_ore::collections::HashSet;
 use mz_ore::instrument;
-use mz_persist_client::batch::Batch;
+use mz_persist_client::batch::{Batch, ProtoBatch};
 use mz_persist_client::cfg::USE_CRITICAL_SINCE_TXN;
 use mz_persist_client::critical::{Opaque, SinceHandle};
 use mz_persist_client::write::WriteHandle;
@@ -30,7 +30,7 @@ use mz_persist_types::schema::SchemaId;
 use mz_persist_types::txn::{TxnsCodec, TxnsEntry};
 use mz_persist_types::{Codec, Codec64, StepForward};
 use timely::order::TotalOrder;
-use timely::progress::Timestamp;
+use timely::progress::{Antichain, Timestamp};
 use tracing::debug;
 
 use crate::TxnsCodecDefault;
@@ -180,12 +180,106 @@ where
         }
     }
 
-    /// Returns a new, empty transaction that can involve the data shards
-    /// registered with this handle.
+    /// Returns an empty transaction. Committing writes requires locally adopted
+    /// handles and validates shared membership at the attempted WAL prefix.
     pub fn begin(&self) -> Txn<K, V, T, D> {
-        // TODO: This is a method on the handle because we'll need WriteHandles
-        // once we start spilling to s3.
         Txn::new()
+    }
+
+    /// Encodes updates with the locally adopted schema, without allocating a
+    /// commit timestamp or changing WAL membership or progress.
+    ///
+    /// The caller must have adopted a write handle for `data_id`. Commit still
+    /// validates shared membership. The returned batch can be cloned into new
+    /// transactions after definitive upper conflicts. Retain the original batch,
+    /// not a batch already rewritten to a failed attempt's timestamp.
+    pub async fn stage_batch(&self, data_id: &ShardId, updates: Vec<(K, V, D)>) -> ProtoBatch {
+        let write = self
+            .datas
+            .data_write_for_commit
+            .get(data_id)
+            .expect("batch preparation requires an adopted write handle");
+        let timestamp = T::minimum();
+        let mut batch = write.builder(Antichain::from_elem(timestamp.clone()));
+        for (key, value, diff) in updates {
+            batch
+                .add(&key, &value, &timestamp, &diff)
+                .await
+                .expect("valid usage");
+        }
+        batch
+            .finish(Antichain::from_elem(timestamp.step_forward()))
+            .await
+            .expect("valid usage")
+            .into_transmittable_batch()
+    }
+
+    /// Adopts local write handles without changing shared txn-WAL membership or
+    /// advancing any frontier.
+    ///
+    /// Each handle must use an already registered schema. The caller remains
+    /// responsible for establishing shared table registration and readability.
+    /// Adoption does not grant write authority or apply pending transactions.
+    /// Transaction commit still checks membership against the WAL's current prefix.
+    ///
+    /// This permits independent writers to attach to the same registered tables
+    /// without submitting another registration transaction. It retains the newest
+    /// schema when multiple handles refer to the same shard, as [`Self::register`]
+    /// does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a supplied handle has no registered schema.
+    pub fn adopt(&mut self, data_writes: impl IntoIterator<Item = WriteHandle<K, V, T, D>>) {
+        for data_write in data_writes {
+            assert!(
+                data_write.schema_id().is_some(),
+                "adopted schema must be registered"
+            );
+            // If we already have a write handle for a newer version of a table, don't replace
+            // it! Currently we only support adding columns to tables with a default value, so
+            // the latest/newest schema will always be the most complete.
+            //
+            // TODO(alter_table): Revisit when we support dropping columns.
+            match self.datas.data_write_for_commit.get(&data_write.shard_id()) {
+                None => {
+                    self.datas
+                        .data_write_for_commit
+                        .insert(data_write.shard_id(), DataWriteCommit(data_write));
+                }
+                Some(previous) => {
+                    let new_schema_id = data_write.schema_id().expect("ensured above");
+
+                    if let Some(prev_schema_id) = previous.schema_id()
+                        && prev_schema_id > new_schema_id
+                    {
+                        mz_ore::soft_panic_or_log!(
+                            "tried registering a WriteHandle with an older SchemaId; \
+                         prev_schema_id: {} new_schema_id: {} shard_id: {}",
+                            prev_schema_id,
+                            new_schema_id,
+                            previous.shard_id(),
+                        );
+                        continue;
+                    } else if previous.schema_id().is_none() {
+                        mz_ore::soft_panic_or_log!(
+                            "encountered data shard without a schema; shard_id: {}",
+                            previous.shard_id(),
+                        );
+                    }
+
+                    tracing::info!(
+                        prev_schema_id = ?previous.schema_id(),
+                        ?new_schema_id,
+                        shard_id = %previous.shard_id(),
+                        "replacing WriteHandle"
+                    );
+                    self.datas
+                        .data_write_for_commit
+                        .insert(data_write.shard_id(), DataWriteCommit(data_write));
+                }
+            }
+        }
     }
 
     /// Registers data shards for use with this txn set.
@@ -194,11 +288,11 @@ where
     /// to register the data at the requested time, an Err will be returned with
     /// the minimum time the data shards could be registered.
     ///
-    /// This method is idempotent. Data shards currently registered at
-    /// `register_ts` will not be registered a second time. Specifically, this
-    /// method will return success when the most recent register ts `R` is
-    /// less_equal to `register_ts` AND there is no forget ts between `R` and
-    /// `register_ts`.
+    /// Already-registered shards do not get duplicate membership entries, but
+    /// every successful call advances the WAL past `register_ts`. A timestamp
+    /// below the observed WAL upper is rejected even when all shards are already
+    /// registered. To attach without advancing the WAL, use [`Self::adopt`] and
+    /// validate [`Self::registration_status`] against the caller's authority.
     ///
     /// As a side effect all txns <= register_ts are applied, including the
     /// registration itself.
@@ -216,138 +310,145 @@ where
         let op = &Arc::clone(&self.metrics).register;
         op.run(async {
             let mut data_writes = data_writes.into_iter().collect::<Vec<_>>();
-
-            // The txns system requires that all participating data shards have a
-            // schema registered. Importantly, we must register a data shard's
-            // schema _before_ we publish it to the txns shard.
             for data_write in &mut data_writes {
-                // Note that if this fails we'll bail out farther down in any case,
-                // so we might as well fail fast.
                 data_write
                     .try_register_schema()
                     .await
                     .expect("schema should be registered");
             }
-
-            let updates = data_writes
+            let ids = data_writes
                 .iter()
-                .map(|data_write| {
-                    let data_id = data_write.shard_id();
-                    let entry = TxnsEntry::Register(data_id, T::encode(&register_ts));
-                    (data_id, C::encode(entry))
-                })
+                .map(WriteHandle::shard_id)
                 .collect::<Vec<_>>();
-            let data_ids_debug = || {
-                data_writes
-                    .iter()
-                    .map(|x| format!("{:.9}", x.shard_id().to_string()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-
-            let mut txns_upper = self
-                .txns_write
-                .shared_upper()
-                .into_option()
-                .expect("txns should not be closed");
-            loop {
-                txns_upper = self.txns_cache.update_ge(&txns_upper).await.clone();
-                // Figure out which are still unregistered as of `txns_upper`. Below
-                // we write conditionally on the upper being what we expect so than
-                // we can re-run this if anything changes from underneath us.
-                let updates = updates
-                    .iter()
-                    .flat_map(|(data_id, (key, val))| {
-                        let registered =
-                            self.txns_cache.registered_at_progress(data_id, &txns_upper);
-                        (!registered).then_some(((key, val), &register_ts, 1))
-                    })
-                    .collect::<Vec<_>>();
-                // If the txns_upper has passed register_ts, we can no longer write.
-                if register_ts < txns_upper {
-                    debug!(
-                        "txns register {} at {:?} mismatch current={:?}",
-                        data_ids_debug(),
-                        register_ts,
-                        txns_upper,
-                    );
-                    return Err(txns_upper);
-                }
-
-                let res = crate::small_caa(
-                    || format!("txns register {}", data_ids_debug()),
-                    &mut self.txns_write,
-                    &updates,
-                    txns_upper,
-                    register_ts.step_forward(),
-                )
-                .await;
-                match res {
-                    Ok(()) => {
-                        debug!(
-                            "txns register {} at {:?} success",
-                            data_ids_debug(),
-                            register_ts
-                        );
-                        break;
-                    }
-                    Err(new_txns_upper) => {
-                        self.metrics.register.retry_count.inc();
-                        txns_upper = new_txns_upper;
-                        continue;
-                    }
-                }
-            }
-            for data_write in data_writes {
-                // If we already have a write handle for a newer version of a table, don't replace
-                // it! Currently we only support adding columns to tables with a default value, so
-                // the latest/newest schema will always be the most complete.
-                //
-                // TODO(alter_table): Revisit when we support dropping columns.
-                match self.datas.data_write_for_commit.get(&data_write.shard_id()) {
-                    None => {
-                        self.datas
-                            .data_write_for_commit
-                            .insert(data_write.shard_id(), DataWriteCommit(data_write));
-                    }
-                    Some(previous) => {
-                        let new_schema_id = data_write.schema_id().expect("ensured above");
-
-                        if let Some(prev_schema_id) = previous.schema_id()
-                            && prev_schema_id > new_schema_id
-                        {
-                            mz_ore::soft_panic_or_log!(
-                                "tried registering a WriteHandle with an older SchemaId; \
-                                 prev_schema_id: {} new_schema_id: {} shard_id: {}",
-                                prev_schema_id,
-                                new_schema_id,
-                                previous.shard_id(),
-                            );
-                            continue;
-                        } else if previous.schema_id().is_none() {
-                            mz_ore::soft_panic_or_log!(
-                                "encountered data shard without a schema; shard_id: {}",
-                                previous.shard_id(),
-                            );
-                        }
-
-                        tracing::info!(
-                            prev_schema_id = ?previous.schema_id(),
-                            ?new_schema_id,
-                            shard_id = %previous.shard_id(),
-                            "replacing WriteHandle"
-                        );
-                        self.datas
-                            .data_write_for_commit
-                            .insert(data_write.shard_id(), DataWriteCommit(data_write));
-                    }
-                }
-            }
-            let tidy = self.apply_le(&register_ts).await;
-
-            Ok(tidy)
+            self.register_data_ids(&register_ts, &ids).await?;
+            self.adopt(data_writes);
+            Ok(self.apply_le(&register_ts).await)
         })
         .await
+    }
+
+    /// Registers shards whose local handles have already been adopted.
+    ///
+    /// Has the same shared-membership and application contract as [`Self::register`],
+    /// but retains the adopted handles on a definitive timestamp conflict. The
+    /// caller must revalidate its authority before retrying at a new timestamp.
+    /// Panics if any requested shard has no adopted handle with a registered schema.
+    pub async fn register_adopted(
+        &mut self,
+        register_ts: T,
+        data_ids: impl IntoIterator<Item = ShardId>,
+    ) -> Result<Tidy, T> {
+        let op = &Arc::clone(&self.metrics).register;
+        op.run(async {
+            let ids = data_ids.into_iter().collect::<Vec<_>>();
+            for id in &ids {
+                assert!(
+                    self.datas
+                        .data_write_for_commit
+                        .get(id)
+                        .is_some_and(|handle| handle.0.schema_id().is_some()),
+                    "registration requires an adopted handle with a registered schema"
+                );
+            }
+            self.register_data_ids(&register_ts, &ids).await?;
+            Ok(self.apply_le(&register_ts).await)
+        })
+        .await
+    }
+
+    async fn register_data_ids(&mut self, register_ts: &T, data_ids: &[ShardId]) -> Result<(), T> {
+        let updates = data_ids
+            .iter()
+            .map(|data_id| {
+                let entry = TxnsEntry::Register(*data_id, T::encode(register_ts));
+                (*data_id, C::encode(entry))
+            })
+            .collect::<Vec<_>>();
+        let data_ids_debug = || {
+            data_ids
+                .iter()
+                .map(|id| format!("{:.9}", id.to_string()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut txns_upper = self
+            .txns_write
+            .shared_upper()
+            .into_option()
+            .expect("txns should not be closed");
+        loop {
+            txns_upper = self.txns_cache.update_ge(&txns_upper).await.clone();
+            let updates = updates
+                .iter()
+                .flat_map(|(data_id, (key, val))| {
+                    let registered = self.txns_cache.registered_at_progress(data_id, &txns_upper);
+                    (!registered).then_some(((key, val), register_ts, 1))
+                })
+                .collect::<Vec<_>>();
+            if register_ts < &txns_upper {
+                debug!(
+                    "txns register {} at {:?} mismatch current={:?}",
+                    data_ids_debug(),
+                    register_ts,
+                    txns_upper
+                );
+                return Err(txns_upper);
+            }
+            match crate::small_caa(
+                || format!("txns register {}", data_ids_debug()),
+                &mut self.txns_write,
+                &updates,
+                txns_upper,
+                register_ts.step_forward(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    debug!(
+                        "txns register {} at {:?} success",
+                        data_ids_debug(),
+                        register_ts
+                    );
+                    return Ok(());
+                }
+                Err(upper) => {
+                    self.metrics.register.retry_count.inc();
+                    txns_upper = upper
+                        .into_option()
+                        .expect("txns shard should not be closed");
+                }
+            }
+        }
+    }
+
+    /// Reads membership at an incrementally observed WAL prefix.
+    ///
+    /// Returns the exclusive upper of that prefix and the requested shards
+    /// registered there. This is not a grant of write authority and does not
+    /// apply transactions. A missing shard still requires authorized registration.
+    pub async fn registration_status(
+        &mut self,
+        data_ids: impl IntoIterator<Item = ShardId>,
+    ) -> (T, BTreeSet<ShardId>) {
+        let observed = self
+            .txns_write
+            .shared_upper()
+            .into_option()
+            .expect("txns should not be closed");
+        let progress = self.txns_cache.update_ge(&observed).await.clone();
+        let registered = data_ids
+            .into_iter()
+            .filter(|id| self.txns_cache.registered_at_progress(id, &progress))
+            .collect();
+        (progress, registered)
+    }
+
+    /// Discards unused local commit handles without changing WAL membership.
+    /// Handles needed to apply previously committed transactions remain available.
+    pub fn retain_adopted(&mut self, data_ids: &BTreeSet<ShardId>) {
+        self.datas
+            .data_write_for_commit
+            .retain(|id, _| data_ids.contains(id));
     }
 
     /// Removes data shards from use with this txn set.
@@ -455,6 +556,9 @@ where
                         break;
                     }
                     Err(new_txns_upper) => {
+                        let new_txns_upper = new_txns_upper
+                            .into_option()
+                            .expect("txns shard should not be closed");
                         self.metrics.forget.retry_count.inc();
                         txns_upper = new_txns_upper;
                         continue;
@@ -553,6 +657,9 @@ where
                         break registered;
                     }
                     Err(new_txns_upper) => {
+                        let new_txns_upper = new_txns_upper
+                            .into_option()
+                            .expect("txns shard should not be closed");
                         self.metrics.forget_all.retry_count.inc();
                         txns_upper = new_txns_upper;
                         continue;
@@ -609,7 +716,9 @@ where
                     for (unapplied, unapplied_ts) in unapplied {
                         match unapplied {
                             Unapplied::RegisterForget => {
-                                let () = crate::empty_caa(
+                                // Forget applies preceding writes before a finalizer may close
+                                // the data shard. A peer may already have finished this work.
+                                let _upper = crate::empty_caa(
                                     || {
                                         format!(
                                             "data {:.9} register/forget fill",
@@ -678,7 +787,15 @@ where
         // We just constructed this txn, so it couldn't have committed any
         // batches, and thus there's nothing to apply. We're free to throw it
         // away.
-        let apply = txn.commit_at(self, tidy_ts.clone()).await?;
+        let apply = txn
+            .commit_at(self, tidy_ts.clone())
+            .await
+            .map_err(|error| match error {
+                crate::txn_write::CommitError::UpperMismatch(upper) => upper,
+                error @ crate::txn_write::CommitError::ShardNotRegistered(_) => {
+                    panic!("empty transaction rejected: {error}")
+                }
+            })?;
         assert!(apply.is_empty());
 
         debug!("tidy at {:?} success", tidy_ts);
@@ -1085,6 +1202,71 @@ mod tests {
         let () = log.assert_snapshot(d1, 6).await;
     }
 
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn local_adoption_preserves_shared_registration() {
+        let client = PersistClient::new_for_tests().await;
+        let mut first = TxnsHandle::expect_open(client.clone()).await;
+        let log = first.new_log();
+        let data_id = first.expect_register(2).await;
+        first
+            .expect_commit_at(3, data_id, &["before join"], &log)
+            .await;
+
+        let mut second = TxnsHandle::expect_open_id(client.clone(), first.txns_id()).await;
+        let upper = first.txns_write.fetch_recent_upper().await.clone();
+        second.adopt([writer(&client, data_id).await]);
+        assert_eq!(first.txns_write.fetch_recent_upper().await, &upper);
+        second
+            .expect_commit_at(4, data_id, &["second writer"], &log)
+            .await;
+        first
+            .expect_commit_at(5, data_id, &["first writer"], &log)
+            .await;
+        log.assert_snapshot(data_id, 5).await;
+
+        drop(second);
+        first
+            .expect_commit_at(6, data_id, &["after detach"], &log)
+            .await;
+        log.assert_snapshot(data_id, 6).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn adopted_registration_retries_without_reopening_handles() {
+        let client = PersistClient::new_for_tests().await;
+        let mut first = TxnsHandle::expect_open(client.clone()).await;
+        let log = first.new_log();
+        let existing = first.expect_register(2).await;
+        let mut second = TxnsHandle::expect_open_id(client.clone(), first.txns_id()).await;
+        let added = ShardId::new();
+        let mut handle = writer(&client, added).await;
+        handle.try_register_schema().await.expect("prepared schema");
+        second.adopt([handle]);
+
+        first.expect_commit_at(3, existing, &["peer"], &log).await;
+        assert_eq!(second.register_adopted(3, [added]).await.unwrap_err(), 4);
+        let (upper, registered) = second.registration_status([existing, added]).await;
+        assert_eq!(upper, 4);
+        assert_eq!(registered, BTreeSet::from([existing]));
+        second.register_adopted(4, [added]).await.unwrap();
+        second
+            .expect_commit_at(5, added, &["after retry"], &log)
+            .await;
+        first
+            .expect_commit_at(6, existing, &["continued"], &log)
+            .await;
+        log.assert_snapshot(existing, 6).await;
+        log.assert_snapshot(added, 6).await;
+
+        let before = first.txns_write.fetch_recent_upper().await.clone();
+        second.retain_adopted(&BTreeSet::new());
+        let (_, registered) = second.registration_status([existing, added]).await;
+        assert_eq!(registered, BTreeSet::from([existing, added]));
+        assert_eq!(first.txns_write.fetch_recent_upper().await, &before);
+    }
+
     /// A sanity check that CommitLog catches an incorrect usage (proxy for a
     /// bug that looks like an incorrect usage).
     #[mz_ore::test(tokio::test)]
@@ -1430,7 +1612,15 @@ mod tests {
             let mut txn = self.txns.begin_test();
             txn.tidy(std::mem::take(&mut self.tidy));
             txn.write(&data_id, self.key(), (), 1).await;
-            let apply = txn.commit_at(&mut self.txns, self.ts).await?;
+            let apply =
+                txn.commit_at(&mut self.txns, self.ts)
+                    .await
+                    .map_err(|error| match error {
+                        crate::txn_write::CommitError::UpperMismatch(upper) => upper,
+                        error @ crate::txn_write::CommitError::ShardNotRegistered(_) => {
+                            panic!("registered shard rejected: {error}")
+                        }
+                    })?;
             debug!(
                 "log {:.9} {} at {}",
                 data_id.to_string(),
@@ -1452,7 +1642,16 @@ mod tests {
             );
             // First write an empty txn to ensure that the shard isn't
             // registered at this ts by someone else.
-            self.txns.begin().commit_at(&mut self.txns, self.ts).await?;
+            self.txns
+                .begin()
+                .commit_at(&mut self.txns, self.ts)
+                .await
+                .map_err(|error| match error {
+                    crate::txn_write::CommitError::UpperMismatch(upper) => upper,
+                    error @ crate::txn_write::CommitError::ShardNotRegistered(_) => {
+                        panic!("empty transaction rejected: {error}")
+                    }
+                })?;
 
             let mut write = writer(&self.txns.datas.client, data_id).await;
             let mut current = write.shared_upper().into_option().unwrap();
@@ -1476,7 +1675,9 @@ mod tests {
                         self.log.record((data_id, key, self.ts, 1));
                         return Ok(());
                     }
-                    Err(new_current) => current = new_current,
+                    Err(new_current) => {
+                        current = new_current.into_option().expect("data shard is open")
+                    }
                 }
             }
         }
