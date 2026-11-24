@@ -242,10 +242,9 @@ Detailed attribution, profiles, provenance and limits are in
 ### Priorities after native-only cleanup
 
 The measurements above are not final-head CPU, memory or backend rates. Since
-`922ca8ed`, replica catalog opening gained deferred builtin-view optimization,
+`922ca8ed`,
 shared catalog-derived rows replaced more adapter publishers, and conditional
-maintenance and retry paths changed. The matched startup comparison below
-measures one effect of replica deferral, not its steady-state memory benefit.
+maintenance and retry paths changed.
 Do not carry the old process footprints or exact component rates forward.
 
 The current architecture still maintains independent durable catalog outputs,
@@ -362,15 +361,6 @@ Do not infer per-item hits from that timing or change namespace isolation to
 avoid first-start misses. The adapter's disabled-cache publisher still checks
 handle presence rather than best-effort enablement, although native plan storage
 retains a handle. That adjacent cleanup is not part of the controller repair.
-
-Replica reconstruction now defers ordinary builtin views outside schema-consuming
-dependency closures. A matched debug comparison reduces four-replica startup CPU
-from 91.47 to 43.75 CPU-seconds and fresh serving from 54.63 to 50.51 seconds.
-Warm whole-native restart remains about 8.19 seconds, and no RAM improvement is
-established. Controller initialization and the adapter's full reconstruction remain
-on the fresh-start path. Cross-executable cache reuse still requires a compatibility
-decision, not weaker namespace validation. See `replica-startup-comparison.md` for
-phase measurements, resource limits and evidence. No further optimization is included.
 
 Lifecycle, DDL and subscription evidence identifies one intentional candidate
 adapter restart at promotion, not two. The later clean DDL exit belongs to the

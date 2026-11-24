@@ -551,7 +551,7 @@ impl Fixture {
             .reconstruction
             .plan_build_version(config.build_info)
             .unwrap();
-        let opened = Box::pin(Catalog::open_replica(
+        let opened = Box::pin(Catalog::open_committed(
             writer.replica_config().into_state(
                 config.build_info,
                 config.environment_id.clone(),
