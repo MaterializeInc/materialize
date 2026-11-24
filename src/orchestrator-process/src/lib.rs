@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Debug;
@@ -15,13 +15,13 @@ use std::fs::Permissions;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 use std::num::NonZero;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, anyhow, bail};
 use async_stream::stream;
@@ -29,7 +29,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use futures::stream::{BoxStream, FuturesUnordered};
-use itertools::Itertools;
 use maplit::btreemap;
 use mz_orchestrator::scheduling_config::ServiceSchedulingConfig;
 use mz_orchestrator::{
@@ -44,7 +43,7 @@ use mz_ore::result::ResultExt;
 use mz_ore::task::AbortOnDropHandle;
 use nix::sys::signal::Signal;
 use scopeguard::defer;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::fs::remove_dir_all;
@@ -56,6 +55,9 @@ use tokio::{fs, io, select};
 use tracing::{debug, error, info, warn};
 
 pub mod secrets;
+
+#[cfg(test)]
+mod lifetime_tests;
 
 /// Configures a [`ProcessOrchestrator`].
 #[derive(Debug, Clone)]
@@ -73,6 +75,9 @@ pub struct ProcessOrchestratorConfig {
     pub command_wrapper: Vec<String>,
     /// Whether to crash this process if a child process crashes.
     pub propagate_crashes: bool,
+    /// Leave children running when this orchestrator stops supervising them.
+    /// Explicit service deletion still terminates both spawned and adopted children.
+    pub retain_on_shutdown: bool,
     /// TCP proxy configuration.
     ///
     /// When enabled, for each named port of each created service, the process
@@ -121,9 +126,14 @@ pub struct ProcessOrchestrator {
     secrets_dir: PathBuf,
     command_wrapper: Vec<String>,
     propagate_crashes: bool,
+    retain_on_shutdown: bool,
     tcp_proxy: Option<ProcessOrchestratorTcpProxyConfig>,
     scratch_directory: PathBuf,
     launch_spec: LaunchSpec,
+    // Latest synchronous ensures, shared across namespaces. Queued drops use
+    // this to preserve records already published by a subsequent ensure.
+    // As with PID adoption, a metadata directory has one lifecycle owner.
+    tcp_assignments: Arc<Mutex<BTreeMap<PathBuf, TcpAssignments>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +207,7 @@ impl ProcessOrchestrator {
             secrets_dir,
             command_wrapper,
             propagate_crashes,
+            retain_on_shutdown,
             tcp_proxy,
             scratch_directory,
         }: ProcessOrchestratorConfig,
@@ -231,9 +242,11 @@ impl ProcessOrchestrator {
             secrets_dir: fs::canonicalize(secrets_dir).await?,
             command_wrapper,
             propagate_crashes,
+            retain_on_shutdown,
             tcp_proxy,
             scratch_directory,
             launch_spec,
+            tcp_assignments: Default::default(),
         })
     }
 }
@@ -249,9 +262,11 @@ impl Orchestrator for ProcessOrchestrator {
                 metadata_dir: self.metadata_dir.clone(),
                 command_wrapper: self.command_wrapper.clone(),
                 propagate_crashes: self.propagate_crashes,
+                retain_on_shutdown: self.retain_on_shutdown,
                 tcp_proxy: self.tcp_proxy.clone(),
                 scratch_directory: self.scratch_directory.clone(),
                 launch_spec: self.launch_spec,
+                tcp_assignments: Arc::clone(&self.tcp_assignments),
             });
 
             let services = Arc::new(Mutex::new(BTreeMap::new()));
@@ -288,9 +303,11 @@ struct NamespacedProcessOrchestratorConfig {
     metadata_dir: PathBuf,
     command_wrapper: Vec<String>,
     propagate_crashes: bool,
+    retain_on_shutdown: bool,
     tcp_proxy: Option<ProcessOrchestratorTcpProxyConfig>,
     scratch_directory: PathBuf,
     launch_spec: LaunchSpec,
+    tcp_assignments: Arc<Mutex<BTreeMap<PathBuf, TcpAssignments>>>,
 }
 
 impl NamespacedProcessOrchestratorConfig {
@@ -325,23 +342,81 @@ impl NamespacedProcessOrchestrator {
 
 #[async_trait]
 impl NamespacedOrchestrator for NamespacedProcessOrchestrator {
+    fn service_addresses(
+        &self,
+        id: &str,
+        scale: NonZero<u16>,
+        port: &ServicePort,
+    ) -> Result<Vec<String>, anyhow::Error> {
+        let run_dir = self.config.service_run_dir(id);
+        if port.tcp_listen_ip.is_some() {
+            let assignments = read_tcp_assignments(&run_dir)?;
+            (0..usize::from(scale.get()))
+                .map(|i| {
+                    assignments
+                        .get(i)
+                        .and_then(|a| a.get(&port.name))
+                        .map(|address| connectable_tcp_address(*address).to_string())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "TCP port {} for service {id} process {i} is not assigned",
+                                port.name
+                            )
+                        })
+                })
+                .collect()
+        } else {
+            Ok((0..scale.get())
+                .map(|i| socket_path(&run_dir, &port.name, i))
+                .collect())
+        }
+    }
+
     fn ensure_service(
         &self,
         id: &str,
         config: ServiceConfig,
     ) -> Result<Box<dyn Service>, anyhow::Error> {
+        // Serialize assignment and enqueueing with drops across all namespaces.
+        let mut assignments = self.config.tcp_assignments.lock().expect("lock poisoned");
+        let run_dir = self.config.service_run_dir(id);
+        let mut tcp = assign_tcp_ports(&self.config.metadata_dir, &run_dir, &config)?;
+        if tcp.iter().any(|ports| !ports.is_empty()) {
+            write_tcp_assignments(&run_dir, &tcp)?;
+            assignments.insert(run_dir.clone(), tcp.clone());
+        }
+        for ports in &mut tcp {
+            ports.retain(|name, _| {
+                config
+                    .ports
+                    .iter()
+                    .any(|p| p.name == *name && p.tcp_listen_ip.is_some())
+            });
+        }
         let service = ProcessService {
-            run_dir: self.config.service_run_dir(id),
+            run_dir,
             scale: config.scale,
+            tcp,
         };
+        let listen_addrs = (0..config.scale.get())
+            .map(|i| {
+                config
+                    .ports
+                    .iter()
+                    .map(|port| (port.name.clone(), service.listen_address(&port.name, i)))
+                    .collect()
+            })
+            .collect();
 
         // Enable disk if the size does not disable it.
         let disk = config.disk_limit != Some(DiskLimit::ZERO);
 
         let config = EnsureServiceConfig {
+            process_restart_on_image_change: config.process_restart_on_image_change,
             image: config.image,
             args: config.args,
             ports: config.ports,
+            listen_addrs,
             memory_limit: config.memory_limit,
             cpu_limit: config.cpu_limit,
             scale: config.scale,
@@ -358,6 +433,8 @@ impl NamespacedOrchestrator for NamespacedProcessOrchestrator {
     }
 
     fn drop_service(&self, id: &str) -> Result<(), anyhow::Error> {
+        let mut assignments = self.config.tcp_assignments.lock().expect("lock poisoned");
+        assignments.remove(&self.config.service_run_dir(id));
         self.send_command(WorkerCommand::DropService { id: id.to_string() });
         Ok(())
     }
@@ -451,6 +528,7 @@ enum WorkerCommand {
 
 /// Describes the desired state of a process.
 struct EnsureServiceConfig {
+    process_restart_on_image_change: bool,
     /// An opaque identifier for the executable or container image to run.
     ///
     /// Often names a container on Docker Hub or a path on the local machine.
@@ -460,6 +538,8 @@ struct EnsureServiceConfig {
     pub args: Box<dyn Fn(ServiceAssignments) -> Vec<String> + Send + Sync>,
     /// Ports to expose.
     pub ports: Vec<ServicePort>,
+    /// Addresses selected before the lifecycle command was queued.
+    pub listen_addrs: Vec<BTreeMap<String, String>>,
     /// An optional limit on the memory that the service can use.
     pub memory_limit: Option<MemoryLimit>,
     /// An optional limit on the CPU that the service can use.
@@ -477,9 +557,11 @@ struct EnsureServiceConfig {
 
 /// A task executing blocking work for a [`NamespacedProcessOrchestrator`] in the background.
 ///
-/// This type exists to enable making [`NamespacedProcessOrchestrator::ensure_service`] and
-/// [`NamespacedProcessOrchestrator::drop_service`] non-blocking, allowing invocation of these
-/// methods in latency-sensitive contexts.
+/// Required TCP endpoint assignment and metadata publication happen synchronously.
+/// Process lifecycle work remains queued.
+///
+/// This keeps process startup and termination off the caller's path, allowing
+/// lifecycle requests from latency-sensitive contexts.
 ///
 /// Note that, apart from `ensure_service` and `drop_service`, this worker also handles blocking
 /// orchestrator calls that query service state (such as `list_services`). These need to be
@@ -586,9 +668,11 @@ impl OrchestratorWorker {
         &self,
         id: String,
         EnsureServiceConfig {
+            process_restart_on_image_change,
             image,
             args,
             ports: ports_in,
+            listen_addrs,
             memory_limit,
             cpu_limit,
             scale,
@@ -597,6 +681,23 @@ impl OrchestratorWorker {
         }: EnsureServiceConfig,
     ) -> Result<(), anyhow::Error> {
         let full_id = self.config.full_id(&id);
+        // Children bind their configured interfaces, but peers need a destination
+        // address. Unix socket paths already serve both purposes.
+        let peer_addrs: Vec<BTreeMap<_, _>> = listen_addrs
+            .iter()
+            .map(|ports| {
+                ports
+                    .iter()
+                    .map(|(name, address)| {
+                        let address = address
+                            .parse::<SocketAddr>()
+                            .map(|address| connectable_tcp_address(address).to_string())
+                            .unwrap_or_else(|_| address.clone());
+                        (name.clone(), address)
+                    })
+                    .collect()
+            })
+            .collect();
 
         let run_dir = self.config.service_run_dir(&id);
         fs::create_dir_all(&run_dir)
@@ -612,29 +713,28 @@ impl OrchestratorWorker {
             None
         };
 
-        // The service might already exist. If it has the same config as requested (currently we
-        // check only the scale), we have nothing to do. Otherwise we need to drop and recreate it.
-        let old_scale = {
+        // Only opted-in services reconcile executable changes. In particular,
+        // settings-derived replica arguments must not trigger replacement.
+        let image_identity = process_restart_on_image_change
+            .then(|| ImageIdentity::read(self.config.image_dir.join(&image)))
+            .transpose()?;
+        let existing = {
             let services = self.services.lock().expect("poisoned");
-            services.get(&id).map(|states| states.len())
+            services.get(&id).map(|states| {
+                states.len() == usize::cast_from(scale)
+                    && (!process_restart_on_image_change
+                        || states.iter().all(|state| {
+                            state
+                                .image_identity
+                                .as_ref()
+                                .is_none_or(|actual| Some(actual) == image_identity.as_ref())
+                        }))
+            })
         };
-        match old_scale {
-            Some(old) if old == usize::cast_from(scale) => return Ok(()),
-            Some(_) => self.drop_service(&id).await?,
+        match existing {
+            Some(true) => return Ok(()),
+            Some(false) => self.drop_service(&id).await?,
             None => (),
-        }
-
-        // Create sockets for all processes in the service.
-        let mut peer_addrs = Vec::new();
-        for i in 0..scale.into() {
-            let addresses = ports_in
-                .iter()
-                .map(|port| {
-                    let addr = socket_path(&run_dir, &port.name, i);
-                    (port.name.clone(), addr)
-                })
-                .collect();
-            peer_addrs.push(addresses);
         }
 
         {
@@ -643,7 +743,7 @@ impl OrchestratorWorker {
             // Create the state for new processes.
             let mut process_states = vec![];
             for i in 0..usize::cast_from(scale) {
-                let listen_addrs = &peer_addrs[i];
+                let listen_addrs = &listen_addrs[i];
 
                 // Fill out placeholders in the command wrapper for this process.
                 let mut command_wrapper = self.config.command_wrapper.clone();
@@ -657,7 +757,12 @@ impl OrchestratorWorker {
                 let mut ports = vec![];
                 let mut tcp_proxy_addrs = BTreeMap::new();
                 for port in &ports_in {
-                    let tcp_proxy_listener = match &self.config.tcp_proxy {
+                    let tcp_proxy_listener = match self
+                        .config
+                        .tcp_proxy
+                        .as_ref()
+                        .filter(|_| port.tcp_listen_ip.is_none())
+                    {
                         None => None,
                         Some(tcp_proxy) => {
                             let listener = StdTcpListener::bind((tcp_proxy.listen_addr, 0))
@@ -694,6 +799,8 @@ impl OrchestratorWorker {
                     }
                 }
 
+                let terminate_on_drop = Arc::new(AtomicBool::new(!self.config.retain_on_shutdown));
+
                 // Launch supervisor process.
                 let handle = mz_ore::task::spawn(
                     || format!("process-orchestrator:{full_id}-{i}"),
@@ -702,17 +809,21 @@ impl OrchestratorWorker {
                         run_dir: run_dir.clone(),
                         i,
                         image: image.clone(),
+                        image_identity: image_identity.clone(),
                         args,
                         command_wrapper,
                         ports,
                         memory_limit,
                         cpu_limit,
                         launch_spec: self.config.launch_spec,
+                        terminate_on_drop: Arc::clone(&terminate_on_drop),
                     }),
                 );
 
                 process_states.push(ProcessState {
+                    image_identity: None,
                     _handle: handle.abort_on_drop(),
+                    terminate_on_drop,
                     status: ProcessStatus::NotReady,
                     status_time: Utc::now(),
                     restart_count: 0,
@@ -739,10 +850,22 @@ impl OrchestratorWorker {
         // Drop the supervisor for the service, if it exists. If this service
         // was under supervision, this will kill all processes associated with
         // it.
-        let supervised = {
-            let mut supervisors = self.services.lock().expect("lock poisoned");
-            supervisors.remove(id).is_some()
-        };
+        let supervisors = self.services.lock().expect("lock poisoned").remove(id);
+        let supervised = supervisors.is_some();
+        if let Some(supervisors) = supervisors {
+            // Request termination before cancellation, including for a spawn that
+            // has not yet published its PID. Wait before removing its directory,
+            // so a cancelled supervisor cannot recreate metadata after deletion.
+            for supervisor in &supervisors {
+                supervisor.terminate_on_drop.store(true, Ordering::SeqCst);
+            }
+            futures::future::join_all(
+                supervisors
+                    .into_iter()
+                    .map(|supervisor| supervisor._handle.abort_and_wait()),
+            )
+            .await;
+        }
 
         // If the service was orphaned by a prior incarnation of the
         // orchestrator, it won't have been under supervision and therefore will
@@ -777,12 +900,19 @@ impl OrchestratorWorker {
         }
 
         // Clean up the on-disk state of the service.
-        if let Err(e) = remove_dir_all(run_dir).await {
-            if e.kind() != io::ErrorKind::NotFound {
-                warn!(
-                    "error cleaning up run directory for {full_id}: {}",
-                    e.display_with_causes()
-                );
+        {
+            let assignments = self.config.tcp_assignments.lock().expect("lock poisoned");
+            // A later ensure has already returned this endpoint. Keep its
+            // assignment file continuously visible to read-only discoverers,
+            // including those in other processes that do not share this mutex.
+            let retain_assignment = assignments.contains_key(&run_dir);
+            if let Err(e) = clean_service_run_dir(&run_dir, retain_assignment) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    warn!(
+                        "error cleaning up run directory for {full_id}: {}",
+                        e.display_with_causes()
+                    );
+                }
             }
         }
         if let Err(e) = remove_dir_all(scratch_dir).await {
@@ -817,6 +947,7 @@ impl OrchestratorWorker {
     fn supervise_service_process(
         &self,
         ServiceProcessConfig {
+            image_identity,
             id,
             run_dir,
             i,
@@ -827,6 +958,7 @@ impl OrchestratorWorker {
             memory_limit,
             cpu_limit,
             launch_spec,
+            terminate_on_drop,
         }: ServiceProcessConfig,
     ) -> impl Future<Output = ()> + use<> {
         let suppress_output = self.config.suppress_output;
@@ -839,7 +971,7 @@ impl OrchestratorWorker {
             namespace: self.config.namespace.clone(),
             id,
             i,
-            services: Arc::clone(&self.services),
+            services: Arc::downgrade(&self.services),
             service_event_tx: self.service_event_tx.clone(),
         };
 
@@ -866,7 +998,14 @@ impl OrchestratorWorker {
                 }
             }
 
-            supervise_existing_process(&state_updater, &pid_file).await;
+            supervise_existing_process(
+                &state_updater,
+                &pid_file,
+                &terminate_on_drop,
+                image_identity.as_ref(),
+                !command_wrapper.is_empty(),
+            )
+            .await;
 
             loop {
                 let mut cmd = launch_spec.refine_command(
@@ -876,34 +1015,58 @@ impl OrchestratorWorker {
                     memory_limit.as_ref(),
                     cpu_limit.as_ref(),
                 );
+                // Launch arguments can contain credentials, including through
+                // wrappers. Log only the executable, never the argument vector.
                 info!(
-                    "launching {full_id}-{i} via {} {}...",
+                    "launching {full_id}-{i} via {}",
                     cmd.as_std().get_program().to_string_lossy(),
-                    cmd.as_std()
-                        .get_args()
-                        .map(|arg| arg.to_string_lossy())
-                        .join(" ")
                 );
                 if suppress_output {
                     cmd.stdout(Stdio::null());
                     cmd.stderr(Stdio::null());
                 }
-                match spawn_process(&state_updater, cmd, &pid_file, !command_wrapper.is_empty())
-                    .await
-                {
+                let spawned_identity = image_identity
+                    .as_ref()
+                    .map(|_| ImageIdentity::read(image.clone()))
+                    .transpose();
+                let spawned = match spawned_identity {
+                    Ok(identity) => {
+                        spawn_process(
+                            &state_updater,
+                            cmd,
+                            &pid_file,
+                            identity.as_ref(),
+                            !command_wrapper.is_empty(),
+                            Arc::clone(&terminate_on_drop),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                let restart_delay = process_restart_delay(&spawned);
+                match spawned {
                     Ok(status) => {
                         assert!(
                             !(propagate_crashes && did_process_crash(status)),
                             "{full_id}-{i} crashed; aborting because propagate_crashes is enabled"
                         );
-                        error!("{full_id}-{i} exited: {:?}; relaunching in 5s", status);
+                        if restart_delay.is_none() {
+                            info!(
+                                "{full_id}-{i} exited: {:?}; relaunching immediately",
+                                status
+                            );
+                        } else {
+                            error!("{full_id}-{i} exited: {:?}; relaunching in 5s", status);
+                        }
                     }
                     Err(e) => {
                         error!("{full_id}-{i} failed to spawn: {}; relaunching in 5s", e);
                     }
                 };
                 state_updater.update_state(ProcessStatus::NotReady);
-                time::sleep(Duration::from_secs(5)).await;
+                if let Some(delay) = restart_delay {
+                    time::sleep(delay).await;
+                }
             }
         }
     }
@@ -959,7 +1122,34 @@ impl OrchestratorWorker {
     }
 }
 
+// File identity detects in-place build replacement without hashing large binaries
+// on every reconciliation. This local record contains no launch arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ImageIdentity {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: i64,
+    modified_nsec: i64,
+}
+
+impl ImageIdentity {
+    fn read(path: PathBuf) -> Result<Self, anyhow::Error> {
+        let metadata = std::fs::metadata(&path).context("reading service executable identity")?;
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: metadata.mtime(),
+            modified_nsec: metadata.mtime_nsec(),
+        })
+    }
+}
+
 struct ServiceProcessConfig {
+    image_identity: Option<ImageIdentity>,
     id: String,
     run_dir: PathBuf,
     i: usize,
@@ -970,6 +1160,7 @@ struct ServiceProcessConfig {
     memory_limit: Option<MemoryLimit>,
     cpu_limit: Option<CpuLimit>,
     launch_spec: LaunchSpec,
+    terminate_on_drop: Arc<AtomicBool>,
 }
 
 struct ServiceProcessPort {
@@ -979,7 +1170,13 @@ struct ServiceProcessPort {
 }
 
 /// Supervises an existing process, if it exists.
-async fn supervise_existing_process(state_updater: &ProcessStateUpdater, pid_file: &Path) {
+async fn supervise_existing_process(
+    state_updater: &ProcessStateUpdater,
+    pid_file: &Path,
+    terminate_on_drop: &AtomicBool,
+    image_identity: Option<&ImageIdentity>,
+    send_sigterm: bool,
+) {
     let name = format!(
         "{}-{}-{}",
         state_updater.namespace, state_updater.id, state_updater.i
@@ -993,16 +1190,60 @@ async fn supervise_existing_process(state_updater: &ProcessStateUpdater, pid_fil
     let start_time = process.start_time();
 
     info!(%pid, "discovered existing process for {name}");
-    state_updater.update_state(ProcessStatus::Ready { pid });
+    let actual_image = image_identity.and_then(|_| {
+        std::fs::read(pid_file.with_extension("image"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<(u32, u64, ImageIdentity)>(&bytes).ok())
+            .filter(|(recorded_pid, recorded_start, _)| {
+                *recorded_pid == pid.as_u32() && *recorded_start == start_time
+            })
+            .map(|(_, _, actual)| actual)
+    });
+    let replace = match (image_identity, actual_image.as_ref()) {
+        (Some(desired), Some(actual)) => desired != actual,
+        (Some(_), None) => {
+            // Unknown legacy state is not authority to replace an adopted process.
+            warn!(%pid, "adopting {name} without a verified executable identity");
+            false
+        }
+        _ => false,
+    };
+    // A replacement is pending, or an adoption's actual executable is unknown.
+    // Do not publish the desired executable as if it had already been launched.
+    state_updater.update_image_identity(if replace { None } else { actual_image });
+    if replace {
+        info!(%pid, "replacing {name} after executable change");
+    } else {
+        state_updater.update_state(ProcessStatus::Ready { pid });
+    }
 
-    // Kill the process if the future is dropped.
+    // Stopping observation is distinct from an explicit service deletion.
     let need_kill = AtomicBool::new(true);
     defer! {
         state_updater.update_state(ProcessStatus::NotReady);
-        if need_kill.load(Ordering::SeqCst) {
+        if need_kill.load(Ordering::SeqCst) && terminate_on_drop.load(Ordering::SeqCst) {
             info!(%pid, "terminating existing process for {name}");
-            process.kill();
+            if image_identity.is_some() && send_sigterm {
+                process.kill_with(sysinfo::Signal::Term);
+                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+            }
+            // A forwarding wrapper may have exited during the grace period.
+            // Recheck incarnation before escalating rather than signaling a reused PID.
+            let mut current = System::new();
+            current.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing(),
+            );
+            if let Some(current) = current.process(pid).filter(|p| p.start_time() == start_time) {
+                current.kill();
+            }
         }
+    }
+
+    if replace && send_sigterm {
+        // Match owned-child replacement: let forwarding wrappers stop their
+        // children before escalating. The guard above also covers cancellation.
+        process.kill_with(sysinfo::Signal::Term);
+        time::sleep(Duration::from_millis(500)).await;
     }
 
     // Periodically check if the process has terminated. Verify start_time
@@ -1018,7 +1259,17 @@ async fn supervise_existing_process(state_updater: &ProcessStateUpdater, pid_fil
             break;
         }
         match system.process(pid) {
-            Some(p) if p.start_time() == start_time => {}
+            Some(p)
+                if p.start_time() == start_time
+                    && !matches!(
+                        p.status(),
+                        sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+                    ) =>
+            {
+                if replace {
+                    p.kill();
+                }
+            }
             _ => break,
         }
         time::sleep(Duration::from_secs(5)).await;
@@ -1046,13 +1297,28 @@ async fn spawn_process(
     state_updater: &ProcessStateUpdater,
     mut cmd: Command,
     pid_file: &Path,
+    image_identity: Option<&ImageIdentity>,
     send_sigterm: bool,
+    terminate_on_drop: Arc<AtomicBool>,
 ) -> Result<ExitStatus, anyhow::Error> {
-    struct KillOnDropChild(Child, bool);
+    struct KillOnDropChild {
+        child: Child,
+        send_sigterm: bool,
+        terminate_on_drop: Arc<AtomicBool>,
+        pid_published: bool,
+    }
 
     impl Drop for KillOnDropChild {
         fn drop(&mut self) {
-            if let (Some(pid), true) = (self.0.id().and_then(|id| i32::try_from(id).ok()), self.1) {
+            // A child without recoverable metadata must not survive an error or
+            // cancellation while publishing its PID, even in retained mode.
+            if self.pid_published && !self.terminate_on_drop.load(Ordering::SeqCst) {
+                return;
+            }
+            if let (Some(pid), true) = (
+                self.child.id().and_then(|id| i32::try_from(id).ok()),
+                self.send_sigterm,
+            ) {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(pid),
                     nix::sys::signal::Signal::SIGTERM,
@@ -1060,11 +1326,16 @@ async fn spawn_process(
                 // Give the process a bit of time to react to the signal
                 tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
             }
-            let _ = self.0.start_kill();
+            let _ = self.child.start_kill();
         }
     }
 
-    let mut child = KillOnDropChild(cmd.spawn()?, send_sigterm);
+    let mut child = KillOnDropChild {
+        child: cmd.spawn()?,
+        send_sigterm,
+        terminate_on_drop,
+        pid_published: false,
+    };
 
     // Immediately write out a file containing the PID of the child process and
     // its start time. We'll use this state to rediscover our children if we
@@ -1074,10 +1345,20 @@ async fn spawn_process(
     // anything more robust given the Unix APIs available to us, and the
     // solution here is good enough given that the process orchestrator is only
     // used in development/testing.
-    let pid = Pid::from_u32(child.0.id().unwrap());
-    write_pid_file(pid_file, pid).await?;
+    let pid = Pid::from_u32(child.child.id().unwrap());
+    write_pid_file(pid_file, pid, image_identity)?;
+    child.pid_published = true;
+    state_updater.update_image_identity(image_identity.cloned());
     state_updater.update_state(ProcessStatus::Ready { pid });
-    Ok(child.0.wait().await?)
+    Ok(child.child.wait().await?)
+}
+
+/// Only the promotion restart status bypasses backoff. Spawn failures always wait.
+fn process_restart_delay(result: &Result<ExitStatus, anyhow::Error>) -> Option<Duration> {
+    match result {
+        Ok(status) if status.code() == Some(mz_ore::process::PROMOTION_RESTART_EXIT_CODE) => None,
+        _ => Some(Duration::from_secs(5)),
+    }
 }
 
 fn did_process_crash(status: ExitStatus) -> bool {
@@ -1096,7 +1377,11 @@ fn did_process_crash(status: ExitStatus) -> bool {
     })
 }
 
-async fn write_pid_file(pid_file: &Path, pid: Pid) -> Result<(), anyhow::Error> {
+fn write_pid_file(
+    pid_file: &Path,
+    pid: Pid,
+    image_identity: Option<&ImageIdentity>,
+) -> Result<(), anyhow::Error> {
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
@@ -1104,7 +1389,19 @@ async fn write_pid_file(pid_file: &Path, pid: Pid) -> Result<(), anyhow::Error> 
         ProcessRefreshKind::nothing(),
     );
     let start_time = system.process(pid).map_or(0, |p| p.start_time());
-    fs::write(pid_file, format!("{pid}\n{start_time}\n")).await?;
+    // Publish this small local record synchronously. A cancelled Tokio file
+    // write can continue on its blocking worker after supervisor termination,
+    // overwriting a replacement service's PID file after deletion/recreation.
+    if let Some(identity) = image_identity {
+        // Describe the actual spawn, not desired state before replacement. The
+        // PID/start qualification makes a sidecar from another incarnation inert.
+        // Publish it first, preserving the existing two-line PID format.
+        std::fs::write(
+            pid_file.with_extension("image"),
+            serde_json::to_vec(&(pid.as_u32(), start_time, identity))?,
+        )?;
+    }
+    std::fs::write(pid_file, format!("{pid}\n{start_time}\n"))?;
     Ok(())
 }
 
@@ -1179,13 +1476,30 @@ struct ProcessStateUpdater {
     namespace: String,
     id: String,
     i: usize,
-    services: Arc<Mutex<BTreeMap<String, Vec<ProcessState>>>>,
+    // A supervisor observes the service map without owning its own task handle.
+    services: Weak<Mutex<BTreeMap<String, Vec<ProcessState>>>>,
     service_event_tx: broadcast::Sender<ServiceEvent>,
 }
 
 impl ProcessStateUpdater {
+    fn update_image_identity(&self, identity: Option<ImageIdentity>) {
+        let Some(services) = self.services.upgrade() else {
+            return;
+        };
+        let mut services = services.lock().expect("lock poisoned");
+        if let Some(state) = services
+            .get_mut(&self.id)
+            .and_then(|states| states.get_mut(self.i))
+        {
+            state.image_identity = identity;
+        }
+    }
+
     fn update_state(&self, status: ProcessStatus) {
-        let mut services = self.services.lock().expect("lock poisoned");
+        let Some(services) = self.services.upgrade() else {
+            return;
+        };
+        let mut services = services.lock().expect("lock poisoned");
         let Some(process_states) = services.get_mut(&self.id) else {
             return;
         };
@@ -1215,7 +1529,9 @@ impl ProcessStateUpdater {
 
 #[derive(Debug)]
 struct ProcessState {
+    image_identity: Option<ImageIdentity>,
     _handle: AbortOnDropHandle<()>,
+    terminate_on_drop: Arc<AtomicBool>,
     status: ProcessStatus,
     status_time: DateTime<Utc>,
     /// Number of times this process has died and been relaunched. Monotonic for
@@ -1249,6 +1565,149 @@ impl From<ProcessStatus> for ServiceStatus {
     }
 }
 
+// Only direct TCP assignments need storage. Unix addresses remain pure derivations.
+type TcpAssignments = Vec<BTreeMap<String, SocketAddr>>;
+const TCP_ASSIGNMENTS_FILE: &str = "tcp-ports.json";
+
+fn clean_service_run_dir(run_dir: &Path, retain_assignment: bool) -> io::Result<()> {
+    if !retain_assignment {
+        return std::fs::remove_dir_all(run_dir);
+    }
+    for entry in std::fs::read_dir(run_dir)? {
+        let entry = entry?;
+        if entry.file_name() == TCP_ASSIGNMENTS_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_tcp_assignments(run_dir: &Path) -> Result<TcpAssignments, anyhow::Error> {
+    match std::fs::read(run_dir.join(TCP_ASSIGNMENTS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("reading TCP assignments"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_tcp_assignments(
+    run_dir: &Path,
+    assignments: &TcpAssignments,
+) -> Result<(), anyhow::Error> {
+    std::fs::create_dir_all(run_dir)?;
+    let temporary = run_dir.join("tcp-ports.json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec(assignments)?)?;
+    std::fs::rename(temporary, run_dir.join(TCP_ASSIGNMENTS_FILE))?;
+    Ok(())
+}
+
+// IPv6 wildcard sockets can also accept IPv4. Reserve conservatively across
+// families, including mapped IPv4 addresses, even on IPv6-only hosts.
+fn tcp_bindings_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && {
+        let a = a.ip().to_canonical();
+        let b = b.ip().to_canonical();
+        a == b
+            || match (a, b) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => a.is_unspecified() || b.is_unspecified(),
+                (IpAddr::V6(a), IpAddr::V6(b)) => a.is_unspecified() || b.is_unspecified(),
+                (IpAddr::V6(v6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(v6)) => {
+                    v6.is_unspecified()
+                }
+            }
+    }
+}
+
+fn connectable_tcp_address(mut address: SocketAddr) -> SocketAddr {
+    let ip = address.ip().to_canonical();
+    if ip.is_unspecified() {
+        address.set_ip(match ip {
+            IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    address
+}
+
+fn assign_tcp_ports(
+    metadata_dir: &Path,
+    run_dir: &Path,
+    config: &ServiceConfig,
+) -> Result<TcpAssignments, anyhow::Error> {
+    if !config.ports.iter().any(|port| port.tcp_listen_ip.is_some()) {
+        return Ok(Vec::new());
+    }
+    let previous = read_tcp_assignments(run_dir)?;
+    let mut used = BTreeSet::new();
+    // Retained services may not be listening yet. Their records still reserve
+    // endpoints, including services in namespaces not adopted by this owner.
+    for entry in std::fs::read_dir(metadata_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            for ports in read_tcp_assignments(&entry.path())? {
+                used.extend(ports.into_values());
+            }
+        }
+    }
+    // Keep old reservations until explicit deletion. A queued scale change can
+    // still have children about to bind the previous assignments.
+    let mut assignments = previous.clone();
+    assignments.resize_with(
+        assignments.len().max(usize::from(config.scale.get())),
+        BTreeMap::new,
+    );
+    for i in 0..usize::from(config.scale.get()) {
+        let ports = &mut assignments[i];
+        for port in config
+            .ports
+            .iter()
+            .filter(|port| port.tcp_listen_ip.is_some())
+        {
+            let address = match previous.get(i).and_then(|ports| ports.get(&port.name)) {
+                // Never probe an existing assignment: a retained child can own it.
+                Some(address) => *address,
+                None => {
+                    let ip = port.tcp_listen_ip.expect("native TCP port");
+                    let reserved =
+                        |address| used.iter().any(|used| tcp_bindings_overlap(*used, address));
+                    let hint = SocketAddr::new(ip, port.port_hint);
+                    let listener = if !reserved(hint) {
+                        StdTcpListener::bind(hint).ok()
+                    } else {
+                        None
+                    };
+                    let listener = match listener {
+                        Some(listener) if !reserved(listener.local_addr()?) => listener,
+                        candidate => {
+                            // Keep rejected ephemeral sockets bound until selection
+                            // finishes so the OS cannot keep returning the same port.
+                            let mut rejected: Vec<_> = candidate.into_iter().collect();
+                            loop {
+                                let listener = StdTcpListener::bind((ip, 0))?;
+                                if !reserved(listener.local_addr()?) {
+                                    drop(rejected);
+                                    break listener;
+                                }
+                                rejected.push(listener);
+                            }
+                        }
+                    };
+                    // Reserve-release races are an accepted dev-backend limitation.
+                    listener.local_addr()?
+                }
+            };
+            used.insert(address);
+            ports.insert(port.name.clone(), address);
+        }
+    }
+    Ok(assignments)
+}
+
 fn socket_path(run_dir: &Path, port: &str, process: u16) -> String {
     let desired = run_dir
         .join(format!("{port}-{process}"))
@@ -1275,12 +1734,194 @@ struct AddressedTcpListener {
 struct ProcessService {
     run_dir: PathBuf,
     scale: NonZero<u16>,
+    tcp: TcpAssignments,
+}
+
+impl ProcessService {
+    fn listen_address(&self, port: &str, process: u16) -> String {
+        self.tcp
+            .get(usize::from(process))
+            .and_then(|a| a.get(port))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| socket_path(&self.run_dir, port, process))
+    }
 }
 
 impl Service for ProcessService {
     fn addresses(&self, port: &str) -> Vec<String> {
         (0..self.scale.get())
-            .map(|i| socket_path(&self.run_dir, port, i))
+            .map(|i| {
+                self.tcp
+                    .get(usize::from(i))
+                    .and_then(|ports| ports.get(port))
+                    .map(|address| connectable_tcp_address(*address).to_string())
+                    .unwrap_or_else(|| self.listen_address(port, i))
+            })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use itertools::Itertools;
+
+    #[mz_ore::test]
+    fn process_restart_policy() {
+        for (code, delay) in [
+            (mz_ore::process::PROMOTION_RESTART_EXIT_CODE, None),
+            (0, Some(Duration::from_secs(5))),
+            (166, Some(Duration::from_secs(5))),
+            (167, Some(Duration::from_secs(5))),
+            (1, Some(Duration::from_secs(5))),
+        ] {
+            let status = ExitStatus::from_raw(code << 8);
+            assert_eq!(process_restart_delay(&Ok(status)), delay, "exit {code}");
+            assert!(!did_process_crash(status), "exit {code}");
+        }
+        for (signal, crashed) in [(nix::libc::SIGTERM, false), (nix::libc::SIGSEGV, true)] {
+            let status = ExitStatus::from_raw(signal);
+            assert_eq!(
+                process_restart_delay(&Ok(status)),
+                Some(Duration::from_secs(5)),
+                "signal {signal}"
+            );
+            assert_eq!(did_process_crash(status), crashed, "signal {signal}");
+        }
+        assert_eq!(
+            process_restart_delay(&Err(
+                std::io::Error::from(std::io::ErrorKind::NotFound).into()
+            )),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[mz_ore::test]
+    fn native_tcp_discovery_uses_destination_addresses() {
+        for (listen, destination) in [
+            ("0.0.0.0:1234", "127.0.0.1:1234"),
+            ("[::]:1234", "[::1]:1234"),
+            ("[::ffff:0.0.0.0]:1234", "127.0.0.1:1234"),
+            ("127.0.0.2:1234", "127.0.0.2:1234"),
+            ("[::1]:1234", "[::1]:1234"),
+        ] {
+            let service = ProcessService {
+                run_dir: PathBuf::new(),
+                scale: NonZero::new(1).unwrap(),
+                tcp: vec![BTreeMap::from([("tcp".into(), listen.parse().unwrap())])],
+            };
+            assert_eq!(service.addresses("tcp"), vec![destination], "{listen}");
+        }
+    }
+
+    #[mz_ore::test]
+    fn native_tcp_reservations_cover_dual_stack_overlap() {
+        for (a, b, overlaps) in [
+            ("[::]:1234", "127.0.0.1:1234", true),
+            ("[::]:1234", "[::1]:1234", true),
+            ("[::ffff:127.0.0.1]:1234", "127.0.0.1:1234", true),
+            ("[::ffff:0.0.0.0]:1234", "127.0.0.1:1234", true),
+            ("0.0.0.0:1234", "[::1]:1234", false),
+            ("[::]:1234", "127.0.0.1:1235", false),
+            ("127.0.0.1:1234", "127.0.0.2:1234", false),
+        ] {
+            let a = a.parse().unwrap();
+            let b = b.parse().unwrap();
+            assert_eq!(tcp_bindings_overlap(a, b), overlaps, "{a} vs {b}");
+            assert_eq!(tcp_bindings_overlap(b, a), overlaps, "{b} vs {a}");
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn service_addresses_parity() {
+        for metadata_dir in [
+            PathBuf::from("/tmp/discovery"),
+            PathBuf::from("/tmp").join("x".repeat(200)),
+        ] {
+            let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+            let (_, service_event_rx) = broadcast::channel(16);
+            let orchestrator = NamespacedProcessOrchestrator {
+                config: Arc::new(NamespacedProcessOrchestratorConfig {
+                    namespace: "compute".into(),
+                    image_dir: PathBuf::new(),
+                    suppress_output: true,
+                    metadata_dir,
+                    command_wrapper: Vec::new(),
+                    propagate_crashes: false,
+                    retain_on_shutdown: false,
+                    tcp_proxy: None,
+                    scratch_directory: PathBuf::new(),
+                    launch_spec: LaunchSpec::Direct,
+                    tcp_assignments: Default::default(),
+                }),
+                services: Default::default(),
+                service_event_rx,
+                command_tx,
+                scheduling_config: Default::default(),
+                // Keep lifecycle commands observable without running any processes.
+                _worker: mz_ore::task::spawn(|| "discovery-test", std::future::pending())
+                    .abort_on_drop(),
+            };
+            for scale in [1, 3, 12] {
+                let scale = NonZero::new(scale).unwrap();
+                let id = "u1-replica-1";
+                let port = ServicePort {
+                    name: "compute".into(),
+                    port_hint: 2100,
+                    tcp_listen_ip: None,
+                };
+                let addresses = orchestrator.service_addresses(id, scale, &port).unwrap();
+                assert!(command_rx.try_recv().is_err());
+                assert!(orchestrator.services.lock().unwrap().is_empty());
+                let config = ServiceConfig {
+                    inherit_kubernetes_owner_references: true,
+                    process_restart_on_image_change: false,
+                    app_name: "discovery-test".into(),
+                    image: "unused".into(),
+                    init_container_image: None,
+                    args: Box::new(|_| Vec::new()),
+                    ports: vec![port.clone()],
+                    memory_limit: None,
+                    memory_request: None,
+                    cpu_limit: None,
+                    cpu_request: None,
+                    scale,
+                    labels: BTreeMap::new(),
+                    annotations: BTreeMap::new(),
+                    availability_zones: None,
+                    other_replicas_selector: Vec::new(),
+                    replicas_selector: Vec::new(),
+                    disk_limit: Some(DiskLimit::ZERO),
+                    node_selector: BTreeMap::new(),
+                };
+                let service = orchestrator.ensure_service(id, config).unwrap();
+                assert_eq!(addresses, service.addresses(&port.name));
+                assert!(matches!(
+                    command_rx.try_recv(),
+                    Ok(WorkerCommand::EnsureService { .. })
+                ));
+                assert_eq!(addresses.len(), usize::from(scale.get()));
+                for (i, address) in (0..scale.get()).zip_eq(&addresses) {
+                    let desired = orchestrator
+                        .config
+                        .service_run_dir(id)
+                        .join(format!("{}-{i}", port.name));
+                    if UnixSocketAddr::from_pathname(desired.to_string_lossy()).is_ok() {
+                        assert_eq!(address, &desired.display().to_string());
+                    } else {
+                        assert_eq!(
+                            address,
+                            &env::temp_dir()
+                                .join(hex::encode(Sha1::digest(
+                                    desired.to_string_lossy().as_bytes()
+                                )))
+                                .display()
+                                .to_string()
+                        );
+                    }
+                    assert!(UnixSocketAddr::from_pathname(address).is_ok());
+                }
+            }
+        }
     }
 }

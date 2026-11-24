@@ -53,6 +53,22 @@ pub trait Orchestrator: fmt::Debug + Send + Sync {
 /// An orchestrator restricted to a single namespace.
 #[async_trait]
 pub trait NamespacedOrchestrator: fmt::Debug + Send + Sync {
+    /// Derives the addresses for a service's processes, in process order.
+    ///
+    /// Callers supply the immutable service identity, desired catalog scale, and
+    /// the same port configuration used for lifecycle provisioning. The result
+    /// matches `ensure_service(id, config)?.addresses(&port.name)` for that
+    /// scale and port, without provisioning, mutating service state, or making
+    /// lifecycle RPCs. Addresses do not imply that the service exists or is ready.
+    /// Backends that assign TCP ports dynamically return an error until an
+    /// assignment exists for a port with `tcp_listen_ip`.
+    fn service_addresses(
+        &self,
+        id: &str,
+        scale: NonZero<u16>,
+        port: &ServicePort,
+    ) -> Result<Vec<String>, anyhow::Error>;
+
     /// Ensures that a service with the given configuration is running.
     ///
     /// If a service with the same ID already exists, its configuration is
@@ -201,6 +217,16 @@ pub struct LabelSelector {
 #[derive(Derivative)]
 #[derivative(Debug)]
 pub struct ServiceConfig {
+    /// Whether Kubernetes Services and StatefulSets inherit the orchestrator pod's
+    /// owner references, so they are deleted along with its owner.
+    ///
+    /// Kubernetes-specific. Other orchestrator backends ignore this setting.
+    pub inherit_kubernetes_owner_references: bool,
+    /// Replace retained local processes when their executable identity changes.
+    /// Does not reconcile arguments or settings. Other backends use their existing
+    /// image-update behavior. Enable only for services whose image rollout is owned
+    /// by this provisioner.
+    pub process_restart_on_image_change: bool,
     /// Static application name (usually present in labels)
     pub app_name: String,
     /// An opaque identifier for the executable or container image to run.
@@ -291,6 +317,11 @@ pub struct ServicePort {
     ///
     /// Not all orchestrator backends will make use of the hint.
     pub port_hint: u16,
+    /// Request a native TCP listener on this IP in the process backend instead
+    /// of its default Unix socket transport. `port_hint` remains a preference.
+    /// Retained processes keep their assigned endpoint until explicitly dropped.
+    /// Kubernetes ignores this setting and always assigns TCP listeners.
+    pub tcp_listen_ip: Option<std::net::IpAddr>,
 }
 
 /// Assignments that the orchestrator has made for a process in a service.
@@ -298,7 +329,7 @@ pub struct ServicePort {
 pub struct ServiceAssignments<'a> {
     /// For each specified [`ServicePort`] name, a listen address.
     pub listen_addrs: &'a BTreeMap<String, String>,
-    /// The listen addresses of each peer in the service.
+    /// The connectable addresses of each peer in the service.
     ///
     /// The order of peers is significant. Each peer is uniquely identified by its position in the
     /// list.
