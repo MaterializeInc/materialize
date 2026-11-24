@@ -35,8 +35,7 @@ use mz_adapter::webhook::WebhookConcurrencyLimiter;
 use mz_adapter::{AdapterError, Client as AdapterClient, load_remote_system_parameters};
 use mz_adapter_types::bootstrap_builtin_cluster_config::BootstrapBuiltinClusterConfig;
 use mz_adapter_types::dyncfgs::{
-    ENABLE_0DT_DEPLOYMENT_PANIC_AFTER_TIMEOUT, WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL,
-    WITH_0DT_DEPLOYMENT_MAX_WAIT,
+    ENABLE_0DT_DEPLOYMENT_PANIC_AFTER_TIMEOUT, WITH_0DT_DEPLOYMENT_MAX_WAIT,
 };
 use mz_auth::password::Password;
 use mz_authenticator::GenericOidcAuthenticator;
@@ -78,6 +77,7 @@ use crate::http::{HttpConfig, HttpServer, InternalRouteConfig};
 
 pub use crate::http::{SqlResponse, WebSocketAuth, WebSocketResponse};
 
+pub mod controllerd;
 mod deployment;
 pub mod environmentd;
 pub mod http;
@@ -91,6 +91,12 @@ pub const BUILD_INFO: BuildInfo = build_info!();
 #[derive(Derivative)]
 #[derivative(Debug)]
 pub struct Config {
+    pub adapter_size_names: std::collections::BTreeSet<String>,
+    /// Join this declared adapter in the specified deployment without initialization
+    /// or process-management authority. Required by [`Listeners::serve`].
+    /// Controller initialization leaves this unset.
+    pub joined_adapter_id: Option<mz_repr::AdapterId>,
+
     // === Special modes. ===
     /// Whether to permit usage of unsafe features. This is never meant to run
     /// in production.
@@ -377,11 +383,16 @@ impl Listeners {
         Ok(Listeners { http, sql })
     }
 
-    /// Starts an `environmentd` server.
+    /// Starts a declared, join-only adapter.
     ///
-    /// Returns a handle to the server once it is fully booted.
+    /// Requires `config.joined_adapter_id`. Returns a handle once fully booted.
+    /// Combined initialization and serving is unsupported. Use controllerd to
+    /// initialize the deployment before starting its adapters.
     #[instrument(name = "environmentd::serve")]
     pub async fn serve(self, config: Config) -> Result<Server, AdapterError> {
+        let adapter_id = config.joined_adapter_id.ok_or(AdapterError::Unsupported(
+            "combined environmentd deployments (use controllerd and adapterd)",
+        ))?;
         let serve_start = Instant::now();
         info!("startup: envd serve: beginning");
         info!("startup: envd serve: preamble beginning");
@@ -465,18 +476,47 @@ impl Listeners {
         // Get the current timestamp so we can record when we booted.
         let boot_ts = (config.now)().into();
 
+        // Open the catalog before accessing other Persist shards. Its initial sync
+        // installs the protected environment's committed format target in this
+        // shared client configuration, including for read-like shard initialization.
         let persist_client = config
             .catalog_config
             .persist_clients
             .open(config.controller.persist_location.clone())
             .await
             .context("opening persist client")?;
+        let timestamp_oracle_url = config.timestamp_oracle_url.as_ref().context(
+            "catalog writes require a timestamp oracle URL (--timestamp-oracle-url or --metadata-backend-url)",
+        )?;
+        let oracle_config = mz_timestamp_oracle::TimestampOracleConfig::from_url(
+            timestamp_oracle_url,
+            &config.metrics_registry,
+        )?;
+        let timestamp_oracle_now = match &config.controller.timestamp_oracle_clock_file {
+            Some(path) => mz_timestamp_oracle::fixture_clock::open(path.clone())
+                .context("opening fixture timestamp clock")?,
+            None => config.now.clone(),
+        };
+        // Protection writes and deployment promotion need a writable oracle even
+        // when the main controllers are starting in read-only mode.
+        let catalog_timestamp_oracle = mz_catalog::durable::CatalogTimestampOracle::new(
+            oracle_config
+                .open(
+                    mz_storage_types::sources::Timeline::EpochMilliseconds.to_string(),
+                    mz_repr::Timestamp::MIN,
+                    timestamp_oracle_now.clone(),
+                    false,
+                )
+                .await,
+            timestamp_oracle_now.clone(),
+        );
         let mut openable_adapter_storage = mz_catalog::durable::persist_backed_catalog_state(
             persist_client.clone(),
             config.environment_id.organization_id(),
             BUILD_INFO.semver_version(),
             Some(config.controller.deploy_generation),
             Arc::clone(&config.catalog_config.metrics),
+            Some(catalog_timestamp_oracle.clone()),
         )
         .await?;
 
@@ -577,52 +617,6 @@ impl Listeners {
             );
             computed
         };
-        // Determine the DDL check interval when doing a 0dt deployment.
-        let with_0dt_deployment_ddl_check_interval = {
-            let cli_default = config
-                .system_parameter_defaults
-                .get(WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL.name())
-                .map(|x| {
-                    Duration::parse(VarInput::Flat(x)).map_err(|err| {
-                        anyhow!(
-                            "failed to parse default for {}: {:?}",
-                            WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL.name(),
-                            err
-                        )
-                    })
-                })
-                .transpose()?;
-            let compiled_default = WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL.default().clone();
-            let ld = get_ld_value(
-                WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL.name(),
-                &remote_system_parameters,
-                |x| {
-                    Duration::parse(VarInput::Flat(x)).map_err(|err| {
-                        format!(
-                            "failed to parse LD value {} for {}: {:?}",
-                            x,
-                            WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL.name(),
-                            err
-                        )
-                    })
-                },
-            )?;
-            let catalog = openable_adapter_storage
-                .get_0dt_deployment_ddl_check_interval()
-                .await?;
-            let computed = ld.or(catalog).or(cli_default).unwrap_or(compiled_default);
-            info!(
-                ?computed,
-                ?ld,
-                ?catalog,
-                ?cli_default,
-                ?compiled_default,
-                "determined value for {} system parameter",
-                WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL.name()
-            );
-            computed
-        };
-
         // Determine whether we should panic if we reach the maximum wait time
         // without the preflight checks succeeding.
         let enable_0dt_deployment_panic_after_timeout = {
@@ -662,40 +656,11 @@ impl Listeners {
 
         // Perform preflight checks.
         //
-        // Preflight checks determine whether to boot in read-only mode or not.
-        let read_only = preflight::preflight_0dt(
-            openable_adapter_storage.as_mut(),
-            config.controller.deploy_generation,
-        )
-        .await?;
-
-        let bootstrap_args = BootstrapArgs {
-            default_cluster_replica_size: config.bootstrap_default_cluster_replica_size.clone(),
-            default_cluster_replication_factor: config.bootstrap_default_cluster_replication_factor,
-            bootstrap_role: config.bootstrap_role,
-            cluster_replica_size_map: config.cluster_replica_sizes.clone(),
-        };
-
-        let (caught_up_trigger, bootstrapped) = if read_only {
-            let (caught_up_trigger, caught_up_receiver) = mz_ore::channel::trigger::channel();
-            let (bootstrapped, bootstrapped_receiver) = tokio::sync::oneshot::channel();
-            let catchup_config = CatchupConfig {
-                boot_ts,
-                environment_id: config.environment_id.clone(),
-                persist_client,
-                deploy_generation: config.controller.deploy_generation,
-                deployment_state: deployment_state.clone(),
-                catalog_metrics: Arc::clone(&config.catalog_config.metrics),
-                caught_up_max_wait: with_0dt_deployment_max_wait,
-                panic_after_timeout: enable_0dt_deployment_panic_after_timeout,
-                bootstrap_args: bootstrap_args.clone(),
-                ddl_check_interval: with_0dt_deployment_ddl_check_interval,
-            };
-            preflight::spawn_catchup(catchup_config, caught_up_receiver, bootstrapped_receiver);
-            (Some(caught_up_trigger), Some(bootstrapped))
-        } else {
-            (None, None)
-        };
+        // Managed SQL adapters are full writers in every admitted generation.
+        // Catch-up controls promotion readiness, not their permission to serve.
+        // Durable join below validates membership, compatibility and retirement.
+        let needs_catchup = openable_adapter_storage.get_deployment_generation().await?
+            < config.controller.deploy_generation;
 
         info!(
             "startup: envd serve: preflight checks complete in {:?}",
@@ -705,40 +670,61 @@ impl Listeners {
         let catalog_open_start = Instant::now();
         info!("startup: envd serve: durable catalog open beginning");
 
-        // Load the adapter durable storage.
-        let mut adapter_storage = if read_only {
-            // TODO: behavior of migrations when booting in savepoint mode is
-            // not well defined.
-            let adapter_storage = openable_adapter_storage
-                .open_savepoint(boot_ts, &bootstrap_args)
-                .await?;
-            // In read-only mode, we intentionally do not call `set_is_leader`,
-            // because we are by definition not the leader if we are in
-            // read-only mode.
-
-            adapter_storage
-        } else {
-            let adapter_storage = openable_adapter_storage
-                .open(boot_ts, &bootstrap_args)
-                .await?;
-
-            // Once we have successfully opened the adapter storage in
-            // read/write mode, we can announce we are the leader, as we've
-            // fenced out all other environments using the adapter storage.
-            deployment_state.set_is_leader();
-
-            adapter_storage
-        };
-
-        let bootstrapped = match bootstrapped {
-            Some(tx) => Some((tx, preflight::get_user_ids(adapter_storage.as_mut()).await?)),
-            None => None,
-        };
-
-        // Enable Persist compaction if we're not in read only.
-        if !read_only {
-            config.controller.persist_clients.cfg().enable_compaction();
+        // No execution process may race an unfinished controller seed.
+        if openable_adapter_storage
+            .controller_initialization_pending()
+            .await?
+        {
+            return Err(anyhow!("controller initialization is not complete").into());
         }
+        // Load the adapter durable storage.
+        if !openable_adapter_storage
+            .catalog_read_protection_enabled()
+            .await?
+        {
+            return Err(anyhow!(
+                "adapterd requires a native deployment initialized by controllerd"
+            )
+            .into());
+        }
+        let build = mz_catalog::catalog::Catalog::expression_build_version(&BUILD_INFO).to_string();
+        let adapter_storage = openable_adapter_storage.join_admitted(&build).await?;
+        if !needs_catchup {
+            deployment_state.set_is_leader();
+        }
+
+        // Only an admitted native deployment may expose promotion readiness.
+        let bootstrap_args = BootstrapArgs {
+            controller_initialization: false,
+            default_adapter_size: mz_catalog::durable::DEFAULT_ADAPTER_SIZE.into(),
+            default_cluster_replica_size: config.bootstrap_default_cluster_replica_size.clone(),
+            default_cluster_replication_factor: config.bootstrap_default_cluster_replication_factor,
+            bootstrap_role: config.bootstrap_role,
+            cluster_replica_size_map: config.cluster_replica_sizes.clone(),
+        };
+
+        let (caught_up_trigger, bootstrapped) = if needs_catchup {
+            let (caught_up_trigger, caught_up_receiver) = mz_ore::channel::trigger::channel();
+            let (bootstrapped, bootstrapped_receiver) = tokio::sync::oneshot::channel();
+            let catchup_config = CatchupConfig {
+                boot_ts,
+                environment_id: config.environment_id.clone(),
+                persist_client: persist_client.clone(),
+                deploy_generation: config.controller.deploy_generation,
+                deployment_state: deployment_state.clone(),
+                catalog_metrics: Arc::clone(&config.catalog_config.metrics),
+                timestamp_oracle: catalog_timestamp_oracle.clone(),
+                caught_up_max_wait: with_0dt_deployment_max_wait,
+                panic_after_timeout: enable_0dt_deployment_panic_after_timeout,
+                bootstrap_args: bootstrap_args.clone(),
+            };
+            preflight::spawn_catchup(catchup_config, caught_up_receiver, bootstrapped_receiver);
+            (Some(caught_up_trigger), Some(bootstrapped))
+        } else {
+            (None, None)
+        };
+
+        config.controller.persist_clients.cfg().enable_compaction();
 
         info!(
             "startup: envd serve: durable catalog open complete in {:?}",
@@ -755,8 +741,6 @@ impl Listeners {
         {
             return Err(anyhow!("bootstrap default cluster replica size is unknown").into());
         }
-        let envd_epoch = adapter_storage.epoch();
-
         // Initialize storage usage client.
         let storage_usage_client = StorageUsageClient::open(
             config
@@ -782,12 +766,14 @@ impl Listeners {
         });
 
         let (adapter_handle, adapter_client) = mz_adapter::serve(mz_adapter::Config {
+            adapter_size_names: config.adapter_size_names,
+            adapter_id,
             connection_context: config.controller.connection_context.clone(),
             connection_limit_callback,
             controller_config: config.controller,
-            controller_envd_epoch: envd_epoch,
             storage: adapter_storage,
-            timestamp_oracle_url: config.timestamp_oracle_url,
+            timestamp_oracle_config: Some(oracle_config),
+            timestamp_oracle_now,
             unsafe_mode: config.unsafe_mode,
             all_features: config.all_features,
             build_info: &BUILD_INFO,
@@ -816,7 +802,6 @@ impl Listeners {
             webhook_concurrency_limit: webhook_concurrency_limit.clone(),
             http_host_name: config.http_host_name,
             tracing_handle: config.tracing_handle,
-            read_only_controllers: read_only,
             caught_up_trigger,
             helm_chart_version: config.helm_chart_version.clone(),
             license_key: config.license_key,
@@ -826,9 +811,9 @@ impl Listeners {
         .instrument(info_span!("adapter::serve"))
         .await?;
 
-        if let Some((tx, initial_ids)) = bootstrapped {
+        if let Some(tx) = bootstrapped {
             // The receiver is gone if an administrator already skipped catch-up.
-            let _ = tx.send(initial_ids);
+            let _ = tx.send(());
         }
 
         // Initialize the OIDC authenticator, shared between the HTTP and SQL servers.

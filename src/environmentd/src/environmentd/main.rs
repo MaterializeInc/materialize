@@ -7,10 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Manages a single Materialize environment.
-//!
-//! It listens for SQL connections on port 6875 (MTRL) and for HTTP connections
-//! on port 6876.
+//! Launches a deployment controller or a join-only SQL/HTTP adapter.
 
 use std::ffi::CStr;
 use std::fs::File;
@@ -23,7 +20,7 @@ use std::time::{Duration, Instant};
 use std::{cmp, env, iter, thread};
 
 use anyhow::{Context, bail};
-use clap::{ArgAction, Parser, ValueEnum};
+use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use fail::FailScenario;
 use http::header::HeaderValue;
 use ipnet::IpNet;
@@ -56,14 +53,11 @@ use mz_ore::error::ErrorExt;
 use mz_ore::metric;
 use mz_ore::metrics::{MetricsRegistry, register_runtime_metrics};
 use mz_ore::now::SYSTEM_TIME;
-use mz_ore::task::RuntimeExt;
 use mz_ore::url::SensitiveUrl;
 use mz_persist_client::PersistLocation;
 use mz_persist_client::cache::PersistClientCache;
 use mz_persist_client::cfg::PersistConfig;
-use mz_persist_client::rpc::{
-    MetricsSameProcessPubSubSender, PersistGrpcPubSubServer, PubSubClientConnection, PubSubSender,
-};
+use mz_persist_client::rpc::{GrpcPubSubClient, PersistPubSubClient, PersistPubSubClientConfig};
 use mz_secrets::SecretsController;
 use mz_secrets_cli::{SecretsControllerKind, SecretsReaderCliArgs};
 use mz_server_core::TlsCliArgs;
@@ -72,7 +66,7 @@ use mz_sql::catalog::EnvironmentId;
 use mz_storage_types::connections::ConnectionContext;
 use opentelemetry::trace::TraceContextExt;
 use prometheus::IntGauge;
-use tracing::{Instrument, error, info, info_span, warn};
+use tracing::{info, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use url::Url;
 
@@ -83,6 +77,10 @@ static VERSION: LazyLock<String> = LazyLock::new(|| BUILD_INFO.human_version(Non
 static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
     iter::once(BUILD_INFO.human_version(None))
         .chain(build_info())
+        .chain(iter::once(format!(
+            "written-plan-build: {}",
+            mz_catalog::catalog::Catalog::expression_build_version(&BUILD_INFO)
+        )))
         .join("\n")
 });
 
@@ -113,8 +111,13 @@ pub struct Args {
         env = "LISTENERS_CONFIG_PATH",
         value_name = "PATH",
         action = ArgAction::Set,
+        required_unless_present = "listeners_config_json",
     )]
-    listeners_config_path: PathBuf,
+    listeners_config_path: Option<PathBuf>,
+    /// Inline listener configuration for backend-assigned process addresses.
+    /// Explicit input takes precedence over inherited file configuration.
+    #[clap(long, env = "LISTENERS_CONFIG_JSON", value_name = "JSON")]
+    listeners_config_json: Option<String>,
     /// Password for the mz_system user.
     #[clap(
         long,
@@ -340,12 +343,51 @@ pub struct Args {
         default_value_if("orchestrator", "process", Some("clusterd"))
     )]
     clusterd_image: Option<String>,
+    /// Adapter executable or image provisioned by controllerd.
+    #[clap(long, env = "ADAPTERD_IMAGE", default_value = "adapterd")]
+    adapterd_image: String,
+    /// Environment-scoped relay executable/image, independent of deployment images.
+    #[clap(
+        long,
+        env = "PUBSUBD_IMAGE",
+        default_value_if("orchestrator", "process", Some("pubsubd"))
+    )]
+    pubsubd_image: Option<String>,
+    /// CPU allocation for a controller-managed relay.
+    #[clap(long, env = "PUBSUB_CPU_LIMIT", default_value = "1", value_parser = parse_pubsub_cpu_limit)]
+    pubsub_cpu_limit: mz_orchestrator::CpuLimit,
+    /// Memory allocation for a controller-managed relay.
+    #[clap(long, env = "PUBSUB_MEMORY_LIMIT", default_value = "512 MiB", value_parser = parse_pubsub_memory_limit)]
+    pubsub_memory_limit: mz_orchestrator::MemoryLimit,
+    /// Preferred internal HTTP port for a controller-managed relay.
+    #[clap(long, env = "PUBSUB_HTTP_PORT", default_value = "6881")]
+    pubsub_http_port: u16,
+    /// JSON map from adapter size names to CPU and memory allocations.
+    #[clap(long, env = "ADAPTER_SIZES")]
+    adapter_sizes: Option<String>,
+    /// Written-plan namespace reported by the compatible adapterd executable.
+    #[clap(long, env = "ADAPTER_PLAN_BUILD")]
+    adapter_plan_build: Option<String>,
+    /// Plain administrative HTTP listener. Access control must be provided externally.
+    #[clap(
+        long,
+        env = "CONTROLLER_HTTP_LISTEN_ADDR",
+        default_value = "127.0.0.1:6882"
+    )]
+    controller_http_listen_addr: std::net::SocketAddr,
+
     /// A number representing the environment's generation.
     ///
     /// This is incremented to request that the new process perform a graceful
     /// transition of power from the prior generation.
     #[clap(long, env = "DEPLOY_GENERATION", default_value = "0")]
     deploy_generation: u64,
+    /// Join a declared adapter without initializing or managing the deployment.
+    #[clap(long, env = "ADAPTER_ID")]
+    adapter_id: Option<mz_repr::AdapterId>,
+    /// Backend process index. An adapter realization has exactly one process.
+    #[clap(long, hide = true, value_parser = clap::value_parser!(u16).range(0..1))]
+    process: Option<u16>,
 
     /// Can be provided in place of both persist_consensus_url and
     /// timestamp_oracle_url in order to point both at the same backend
@@ -375,13 +417,17 @@ pub struct Args {
     persist_consensus_url: Option<SensitiveUrl>,
     /// The Persist PubSub URL.
     ///
-    /// This URL is passed to `clusterd` for discovery of the Persist PubSub service.
+    /// This URL is passed to `clusterd` and used by this process in external mode.
     #[clap(
         long,
         env = "PERSIST_PUBSUB_URL",
         default_value = "http://localhost:6879"
     )]
     persist_pubsub_url: String,
+    /// Use the supplied relay instead of provisioning a controller-managed one.
+    /// Required for join-only adapters.
+    #[clap(long, env = "PERSIST_PUBSUB_EXTERNAL")]
+    persist_pubsub_external: bool,
     /// The number of worker threads created for the IsolatedRuntime used for
     /// storage related tasks. A negative value will subtract from the number
     /// of threads returned by [`num_cpus::get`].
@@ -654,16 +700,266 @@ fn aws_secrets_controller_key_alias(env_id: &EnvironmentId) -> String {
 }
 
 pub fn main() {
-    let args = cli::parse_args(CliConfig {
+    eprintln!("environmentd is unsupported: use controllerd to manage a native deployment");
+    std::process::exit(1);
+}
+
+pub fn adapter_main() {
+    let (mut args, matches): (Args, _) = cli::parse_args_with_matches(CliConfig {
         env_prefix: Some("MZ_"),
         enable_version_flag: true,
     });
-    if let Err(err) = run(args) {
-        panic!("environmentd: fatal: {}", err.display_with_causes());
+    if args.adapter_id.is_none() {
+        panic!("adapterd requires --adapter-id");
+    }
+    let result = resolve_listener_configuration(&mut args, &matches).and_then(|()| run(args, None));
+    if let Err(err) = result {
+        panic!("adapterd: fatal: {}", err.display_with_causes());
     }
 }
 
-fn run(mut args: Args) -> Result<(), anyhow::Error> {
+pub fn controller_main() {
+    let (mut args, matches): (Args, _) = cli::parse_args_with_matches(CliConfig {
+        env_prefix: Some("MZ_"),
+        enable_version_flag: true,
+    });
+    let result = resolve_listener_configuration(&mut args, &matches)
+        .and_then(|()| controller_child_args(&matches))
+        .and_then(|child_args| run(args, Some(child_args)));
+    if let Err(err) = result {
+        panic!("controllerd: fatal: {}", err.display_with_causes());
+    }
+}
+
+// Assigned adapter listeners must override the controller's inherited file
+// setting. Clap conflicts/overrides do not prefer CLI input over a different
+// argument supplied by the environment. Keep ambiguous same-source input an error.
+fn resolve_listener_configuration(
+    args: &mut Args,
+    matches: &clap::ArgMatches,
+) -> anyhow::Result<()> {
+    use clap::parser::ValueSource::{CommandLine, EnvVariable};
+    match (
+        matches.value_source("listeners_config_path"),
+        matches.value_source("listeners_config_json"),
+    ) {
+        (Some(CommandLine), Some(EnvVariable)) => args.listeners_config_json = None,
+        (Some(EnvVariable), Some(CommandLine)) => args.listeners_config_path = None,
+        (Some(_), Some(_)) => bail!("exactly one listener configuration is required"),
+        _ => (),
+    }
+    Ok(())
+}
+
+// Forward resolved CLI/environment input, not process-local defaults or credentials
+// from diagnostic formatting. The provisioner owns identity and assigned listeners.
+fn controller_child_args(matches: &clap::ArgMatches) -> anyhow::Result<Vec<String>> {
+    let mut result = Vec::new();
+    for arg in Args::command().get_arguments() {
+        let Some(name) = arg.get_long() else { continue };
+        if matches!(
+            name,
+            "adapterd-image"
+                | "adapter-plan-build"
+                | "controller-http-listen-addr"
+                | "adapter-id"
+                | "deploy-generation"
+                | "process"
+                | "listeners-config-path"
+                | "listeners-config-json"
+                | "persist-pubsub-external"
+                | "persist-pubsub-url"
+                | "pubsubd-image"
+                | "pubsub-cpu-limit"
+                | "pubsub-memory-limit"
+                | "pubsub-http-port"
+        ) {
+            continue;
+        }
+        if !matches!(
+            matches.value_source(arg.get_id().as_str()),
+            Some(clap::parser::ValueSource::CommandLine | clap::parser::ValueSource::EnvVariable)
+        ) {
+            continue;
+        }
+        match arg.get_action() {
+            ArgAction::SetTrue => {
+                if matches.get_flag(arg.get_id().as_str()) {
+                    result.push(format!("--{name}"));
+                }
+            }
+            ArgAction::SetFalse => {
+                if !matches.get_flag(arg.get_id().as_str()) {
+                    result.push(format!("--{name}"));
+                }
+            }
+            ArgAction::Count => {
+                for _ in 0..matches.get_count(arg.get_id().as_str()) {
+                    result.push(format!("--{name}"));
+                }
+            }
+            ArgAction::Set | ArgAction::Append => {
+                if let Some(values) = matches.get_raw(arg.get_id().as_str()) {
+                    for value in values {
+                        result.push(format!(
+                            "--{name}={}",
+                            value.to_str().context("child argument is not UTF-8")?
+                        ));
+                    }
+                }
+            }
+            _ => anyhow::bail!("cannot forward adapter argument --{name}"),
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod controller_cli_tests {
+    use super::*;
+    use clap::FromArgMatches;
+
+    fn controller_arguments() -> Vec<&'static str> {
+        vec![
+            "controllerd",
+            "--orchestrator=process",
+            "--secrets-controller=local-file",
+            "--orchestrator-process-secrets-directory=/tmp/secrets",
+            "--persist-blob-url=file:///tmp/blob",
+            "--bootstrap-default-cluster-replica-size=1",
+            "--cluster-replica-sizes={}",
+            "--environment-id=local-az1-00000000-0000-0000-0000-000000000001-0",
+            "--listeners-config-json={}",
+            "--metadata-backend-url=postgres://user:password@localhost/db",
+            "--adapterd-image=/tmp/adapterd",
+            "--adapter-sizes={}",
+            "--adapter-plan-build=26.46.0-dev.0+testbuild",
+            "--deploy-generation=7",
+            "--persist-pubsub-external",
+            "--unsafe-mode",
+            "--system-parameter-default=enable_catalog_read_protection=true",
+            "--system-parameter-default=max_tables=100",
+        ]
+    }
+
+    #[mz_ore::test]
+    fn explicit_listener_configuration_overrides_inherited_configuration() {
+        for (inherited, selected) in [
+            ("listeners_config_path", "listeners_config_json"),
+            ("listeners_config_json", "listeners_config_path"),
+        ] {
+            let mut args = controller_arguments();
+            if selected == "listeners_config_path" {
+                args.retain(|arg| !arg.starts_with("--listeners-config-json="));
+                args.push("--listeners-config-path=/explicit/listeners.json");
+            }
+            // PATH supplies a real environment value without process-global
+            // mutation. The parser must prefer the caller's explicit input.
+            let matches = Args::command()
+                .mut_arg(inherited, |arg| arg.env("PATH"))
+                .try_get_matches_from(args)
+                .expect("explicit config overrides inherited config");
+            let mut args = Args::from_arg_matches(&matches).unwrap();
+            resolve_listener_configuration(&mut args, &matches).unwrap();
+            assert_eq!(
+                args.listeners_config_json.as_deref(),
+                (selected == "listeners_config_json").then_some("{}")
+            );
+            assert_eq!(
+                args.listeners_config_path.as_deref(),
+                (selected == "listeners_config_path")
+                    .then_some(std::path::Path::new("/explicit/listeners.json"))
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn ambiguous_listener_configuration_is_rejected() {
+        for from_environment in [false, true] {
+            let mut command = Args::command();
+            let mut args = controller_arguments();
+            if from_environment {
+                args.retain(|arg| !arg.starts_with("--listeners-config-json="));
+                command = command
+                    .mut_arg("listeners_config_path", |arg| arg.env("PATH"))
+                    .mut_arg("listeners_config_json", |arg| arg.env("PATH"));
+            } else {
+                args.push("--listeners-config-path=/explicit/listeners.json");
+            }
+            let matches = command.try_get_matches_from(args).unwrap();
+            let mut args = Args::from_arg_matches(&matches).unwrap();
+            assert!(resolve_listener_configuration(&mut args, &matches).is_err());
+        }
+    }
+
+    #[mz_ore::test]
+    fn child_arguments_preserve_values_but_not_controller_owned_fields() {
+        let matches = Args::command()
+            // Exercise environment-sourced input without mutating process-global
+            // environment while other tests run.
+            .mut_arg("http_host_name", |arg| arg.env("PATH"))
+            .try_get_matches_from(controller_arguments())
+            .expect("valid controller arguments");
+        let child = controller_child_args(&matches).expect("forward arguments");
+        assert!(child.contains(&"--unsafe-mode".to_string()));
+        assert!(child.contains(&"--adapter-sizes={}".to_string()));
+        assert!(
+            child.contains(
+                &"--metadata-backend-url=postgres://user:password@localhost/db".to_string()
+            )
+        );
+        for value in ["enable_catalog_read_protection=true", "max_tables=100"] {
+            assert!(child.contains(&format!("--system-parameter-default={value}")));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            assert!(child.contains(&format!(
+                "--http-host-name={}",
+                path.to_str().expect("UTF-8 PATH")
+            )));
+        }
+        assert!(!child.iter().any(|arg| {
+            [
+                "--adapterd-image",
+                "--adapter-plan-build",
+                "--deploy-generation",
+                "--listeners-config",
+                "--persist-pubsub-external",
+            ]
+            .iter()
+            .any(|prefix| arg.starts_with(prefix))
+        }));
+    }
+}
+
+fn parse_pubsub_cpu_limit(value: &str) -> Result<mz_orchestrator::CpuLimit, serde_json::Error> {
+    serde_json::from_str(value)
+}
+
+fn parse_pubsub_memory_limit(
+    value: &str,
+) -> Result<mz_orchestrator::MemoryLimit, serde_json::Error> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned()))
+}
+
+fn run(mut args: Args, controller_child_args: Option<Vec<String>>) -> Result<(), anyhow::Error> {
+    let is_controller = controller_child_args.is_some();
+    let service_name = if is_controller {
+        "controllerd"
+    } else {
+        "adapterd"
+    };
+    anyhow::ensure!(
+        is_controller || args.adapter_id.is_some(),
+        "adapterd requires --adapter-id"
+    );
+    anyhow::ensure!(
+        !is_controller || args.adapter_id.is_none(),
+        "controllerd cannot join as an adapter"
+    );
+    anyhow::ensure!(
+        args.adapter_id.is_none() || args.persist_pubsub_external,
+        "join-only adapters require --persist-pubsub-external"
+    );
     mz_ore::panic::install_enhanced_handler();
 
     // Pin the rustls crypto provider to aws-lc-rs. The LaunchDarkly SDK and the
@@ -732,7 +1028,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     // orchestrator, which intermingles log output from multiple services. Other
     // orchestrators separate log output from different services.
     args.tracing.log_prefix = if matches!(args.orchestrator, OrchestratorKind::Process) {
-        Some("environmentd".to_string())
+        Some(service_name.to_string())
     } else {
         None
     };
@@ -740,7 +1036,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     let metrics_registry = MetricsRegistry::new();
     let tracing_handle = runtime.block_on(args.tracing.configure_tracing(
         StaticTracingConfig {
-            service_name: "environmentd",
+            service_name,
             build_info: BUILD_INFO,
         },
         metrics_registry.clone(),
@@ -770,8 +1066,11 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     let frontegg_oauth_issuer_url = args.frontegg.oauth_issuer_url().map(str::to_string);
     let frontegg = FronteggAuthenticator::from_args(args.frontegg, &metrics_registry)?;
     let listeners_config: ListenersConfig = {
-        let f = File::open(args.listeners_config_path)?;
-        serde_json::from_reader(f)?
+        match (args.listeners_config_path, args.listeners_config_json) {
+            (Some(path), None) => serde_json::from_reader(File::open(path)?)?,
+            (None, Some(json)) => serde_json::from_str(&json)?,
+            _ => bail!("exactly one listener configuration is required"),
+        }
     };
 
     for (_, listener) in &listeners_config.sql {
@@ -921,6 +1220,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
                             .orchestrator_process_wrapper
                             .map_or(Ok(vec![]), |s| shell_words::split(&s))?,
                         propagate_crashes: args.orchestrator_process_propagate_crashes,
+                        retain_on_shutdown: is_controller,
                         tcp_proxy: args.orchestrator_process_tcp_proxy_listen_addr.map(
                             |listen_addr| ProcessOrchestratorTcpProxyConfig {
                                 listen_addr,
@@ -958,6 +1258,28 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         }
     };
     drop(entered);
+    // A relay is an environment resource, not part of this deployment's inventory.
+    // Explicit external mode never adopts or provisions it.
+    let managed_pubsub = if is_controller && !args.persist_pubsub_external {
+        let _guard = runtime.enter();
+        let relay = crate::controllerd::pubsub::ManagedPubsub::new(
+            orchestrator.namespace("persist-pubsub"),
+            crate::controllerd::pubsub::PubsubConfig {
+                image: args
+                    .pubsubd_image
+                    .clone()
+                    .context("managed pubsub requires --pubsubd-image")?,
+                grpc_listen_addr: args.internal_persist_pubsub_listen_addr,
+                http_port_hint: args.pubsub_http_port,
+                cpu_limit: args.pubsub_cpu_limit,
+                memory_limit: args.pubsub_memory_limit,
+            },
+        )?;
+        args.persist_pubsub_url = relay.url().to_owned();
+        Some(relay)
+    } else {
+        None
+    };
     let cloud_resource_reader = cloud_resource_controller.as_ref().map(|c| c.reader());
     let secrets_reader = secrets_controller.reader();
     let now = SYSTEM_TIME.clone();
@@ -966,9 +1288,6 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         PersistConfig::new(&BUILD_INFO, now.clone(), mz_dyncfgs::all_dyncfgs());
     // Start with compaction disabled, later enable it if we're not in read-only mode.
     persist_config.disable_compaction();
-
-    let persist_pubsub_server = PersistGrpcPubSubServer::new(&persist_config, &metrics_registry);
-    let persist_pubsub_client = persist_pubsub_server.new_same_process_connection();
 
     match args.persist_isolated_runtime_threads {
         // Use the default.
@@ -983,33 +1302,22 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         }
     };
 
-    let _server = runtime.spawn_named(
-        || "persist::rpc::server",
-        async move {
-            info!(
-                "listening for Persist PubSub connections on {}",
-                args.internal_persist_pubsub_listen_addr
-            );
-            // Intentionally do not bubble up errors here, we don't want to take
-            // down environmentd if there are any issues with the pubsub server.
-            let res = persist_pubsub_server
-                .serve(args.internal_persist_pubsub_listen_addr)
-                .await;
-            error!("Persist Pubsub server exited {:?}", res);
-        }
-        .instrument(tracing::info_span!("persist::rpc::server")),
-    );
-
     let persist_clients = {
-        // PersistClientCache may spawn tasks, so run within a tokio runtime context
+        // PersistClientCache may spawn tasks, so run within a tokio runtime context.
         let _tokio_guard = runtime.enter();
         PersistClientCache::new(persist_config, &metrics_registry, |cfg, metrics| {
-            let sender: Arc<dyn PubSubSender> = Arc::new(MetricsSameProcessPubSubSender::new(
-                cfg,
-                persist_pubsub_client.sender,
+            GrpcPubSubClient::connect(
+                PersistPubSubClientConfig {
+                    url: args.persist_pubsub_url.clone(),
+                    caller_id: format!(
+                        "{service_name}:{}:{}",
+                        args.environment_id,
+                        std::process::id()
+                    ),
+                    persist_cfg: cfg.clone(),
+                },
                 metrics,
-            ));
-            PubSubClientConnection::new(sender, persist_pubsub_client.receiver)
+            )
         })
     };
 
@@ -1054,7 +1362,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     let orchestrator = Arc::new(TracingOrchestrator::new(orchestrator, args.tracing.clone()));
     let replica_http_locator = Arc::new(ReplicaHttpLocator::default());
     let controller = ControllerConfig {
-        build_info: &BUILD_INFO,
+        timestamp_oracle_clock_file: None,
         orchestrator,
         persist_location: PersistLocation {
             blob_uri: args.persist_blob_url,
@@ -1097,106 +1405,150 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     let serve_start = Instant::now();
     info!("startup: envd init: serving beginning");
     let server = runtime.block_on(async {
-        let listeners = Listeners::bind(listeners_config).await?;
         let catalog_config = CatalogConfig {
             persist_clients,
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry)),
         };
-        let server = listeners
-            .serve(crate::Config {
-                // Special modes.
-                unsafe_mode: args.unsafe_mode,
-                all_features: args.all_features,
-                // Connection options.
-                tls,
-                tls_reload_certs: mz_server_core::default_cert_reload_ticker(),
-                external_login_password_mz_system: args.external_login_password_mz_system,
-                frontegg,
-                frontegg_oauth_issuer_url,
-                cors_allowed_origin,
-                cors_allowed_origin_list,
-                egress_addresses: args.announce_egress_address,
-                http_host_name: args.http_host_name,
-                internal_console_redirect_url: args.internal_console_redirect_url,
-                // Controller options.
-                controller,
-                secrets_controller,
-                cloud_resource_controller,
-                system_dyncfgs,
-                // Storage options.
-                storage_usage_collection_interval: args.storage_usage_collection_interval_sec,
-                storage_usage_retention_period: args.storage_usage_retention_period,
-                // Adapter options.
-                catalog_config,
-                availability_zones: args.availability_zone,
-                cluster_replica_sizes,
-                timestamp_oracle_url,
-                segment_api_key: args.segment_api_key,
-                segment_client_side: args.segment_client_side,
-                test_only_dummy_segment_client: args.test_only_dummy_segment_client,
-                launchdarkly_sdk_key: args.launchdarkly_sdk_key,
-                launchdarkly_base_uri: args.launchdarkly_base_uri,
-                launchdarkly_key_map: args
-                    .launchdarkly_key_map
-                    .into_iter()
-                    .map(|kv| (kv.key, kv.value))
-                    .collect(),
-                config_sync_timeout: args.config_sync_timeout,
-                config_sync_loop_interval: args.config_sync_loop_interval,
-                config_sync_file_path: args.config_sync_file_path,
+        let adapter_sizes: std::collections::BTreeMap<
+            String,
+            crate::controllerd::provisioning::AdapterAllocation,
+        > = args
+            .adapter_sizes
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let config = crate::Config {
+            adapter_size_names: adapter_sizes.keys().cloned().collect(),
+            joined_adapter_id: args.adapter_id,
+            // Special modes.
+            unsafe_mode: args.unsafe_mode,
+            all_features: args.all_features,
+            // Connection options.
+            tls,
+            tls_reload_certs: mz_server_core::default_cert_reload_ticker(),
+            external_login_password_mz_system: args.external_login_password_mz_system,
+            frontegg,
+            frontegg_oauth_issuer_url,
+            cors_allowed_origin,
+            cors_allowed_origin_list,
+            egress_addresses: args.announce_egress_address,
+            http_host_name: args.http_host_name,
+            internal_console_redirect_url: args.internal_console_redirect_url,
+            // Controller options.
+            controller,
+            secrets_controller,
+            cloud_resource_controller,
+            system_dyncfgs,
+            // Storage options.
+            storage_usage_collection_interval: args.storage_usage_collection_interval_sec,
+            storage_usage_retention_period: args.storage_usage_retention_period,
+            // Adapter options.
+            catalog_config,
+            availability_zones: args.availability_zone,
+            cluster_replica_sizes,
+            timestamp_oracle_url,
+            segment_api_key: args.segment_api_key,
+            segment_client_side: args.segment_client_side,
+            test_only_dummy_segment_client: args.test_only_dummy_segment_client,
+            launchdarkly_sdk_key: args.launchdarkly_sdk_key,
+            launchdarkly_base_uri: args.launchdarkly_base_uri,
+            launchdarkly_key_map: args
+                .launchdarkly_key_map
+                .into_iter()
+                .map(|kv| (kv.key, kv.value))
+                .collect(),
+            config_sync_timeout: args.config_sync_timeout,
+            config_sync_loop_interval: args.config_sync_loop_interval,
+            config_sync_file_path: args.config_sync_file_path,
 
-                // Bootstrap options.
-                environment_id: args.environment_id,
-                bootstrap_role: args.bootstrap_role,
-                bootstrap_default_cluster_replica_size: args.bootstrap_default_cluster_replica_size,
-                bootstrap_default_cluster_replication_factor: args
-                    .bootstrap_default_cluster_replication_factor,
-                bootstrap_builtin_system_cluster_config: BootstrapBuiltinClusterConfig {
-                    size: args.bootstrap_builtin_system_cluster_replica_size,
-                    replication_factor: args.bootstrap_builtin_system_cluster_replication_factor,
-                },
-                bootstrap_builtin_catalog_server_cluster_config: BootstrapBuiltinClusterConfig {
-                    size: args.bootstrap_builtin_catalog_server_cluster_replica_size,
-                    replication_factor: args
-                        .bootstrap_builtin_catalog_server_cluster_replication_factor,
-                },
-                bootstrap_builtin_probe_cluster_config: BootstrapBuiltinClusterConfig {
-                    size: args.bootstrap_builtin_probe_cluster_replica_size,
-                    replication_factor: args.bootstrap_builtin_probe_cluster_replication_factor,
-                },
-                bootstrap_builtin_support_cluster_config: BootstrapBuiltinClusterConfig {
-                    size: args.bootstrap_builtin_support_cluster_replica_size,
-                    replication_factor: args.bootstrap_builtin_support_cluster_replication_factor,
-                },
-                bootstrap_builtin_analytics_cluster_config: BootstrapBuiltinClusterConfig {
-                    size: args.bootstrap_builtin_analytics_cluster_replica_size,
-                    replication_factor: args.bootstrap_builtin_analytics_cluster_replication_factor,
-                },
-                system_parameter_defaults: args
-                    .system_parameter_default
-                    .into_iter()
-                    .map(|kv| (kv.key, kv.value))
-                    .collect(),
-                helm_chart_version: args.helm_chart_version.clone(),
-                license_key,
-                // AWS options.
-                aws_account_id: args.aws_account_id,
-                aws_privatelink_availability_zones: args.aws_privatelink_availability_zones,
-                // Observability options.
-                metrics_registry,
-                tracing_handle,
-                // Testing options.
-                now,
-                force_builtin_schema_migration,
-            })
+            // Bootstrap options.
+            environment_id: args.environment_id,
+            bootstrap_role: args.bootstrap_role,
+            bootstrap_default_cluster_replica_size: args.bootstrap_default_cluster_replica_size,
+            bootstrap_default_cluster_replication_factor: args
+                .bootstrap_default_cluster_replication_factor,
+            bootstrap_builtin_system_cluster_config: BootstrapBuiltinClusterConfig {
+                size: args.bootstrap_builtin_system_cluster_replica_size,
+                replication_factor: args.bootstrap_builtin_system_cluster_replication_factor,
+            },
+            bootstrap_builtin_catalog_server_cluster_config: BootstrapBuiltinClusterConfig {
+                size: args.bootstrap_builtin_catalog_server_cluster_replica_size,
+                replication_factor: args
+                    .bootstrap_builtin_catalog_server_cluster_replication_factor,
+            },
+            bootstrap_builtin_probe_cluster_config: BootstrapBuiltinClusterConfig {
+                size: args.bootstrap_builtin_probe_cluster_replica_size,
+                replication_factor: args.bootstrap_builtin_probe_cluster_replication_factor,
+            },
+            bootstrap_builtin_support_cluster_config: BootstrapBuiltinClusterConfig {
+                size: args.bootstrap_builtin_support_cluster_replica_size,
+                replication_factor: args.bootstrap_builtin_support_cluster_replication_factor,
+            },
+            bootstrap_builtin_analytics_cluster_config: BootstrapBuiltinClusterConfig {
+                size: args.bootstrap_builtin_analytics_cluster_replica_size,
+                replication_factor: args.bootstrap_builtin_analytics_cluster_replication_factor,
+            },
+            system_parameter_defaults: args
+                .system_parameter_default
+                .into_iter()
+                .map(|kv| (kv.key, kv.value))
+                .collect(),
+            helm_chart_version: args.helm_chart_version.clone(),
+            license_key,
+            // AWS options.
+            aws_account_id: args.aws_account_id,
+            aws_privatelink_availability_zones: args.aws_privatelink_availability_zones,
+            // Observability options.
+            metrics_registry,
+            tracing_handle,
+            // Testing options.
+            now,
+            force_builtin_schema_migration,
+        };
+        if let Some(mut child_args) = controller_child_args {
+            child_args.push(format!(
+                "--persist-pubsub-url={}",
+                config.controller.persist_pubsub_url
+            ));
+            anyhow::ensure!(
+                args.adapter_sizes.is_some(),
+                "controllerd requires --adapter-sizes"
+            );
+            let plan_build = args.adapter_plan_build.context(
+                "controllerd requires --adapter-plan-build from its compatible adapterd",
+            )?;
+            let launch = crate::controllerd::provisioning::AdapterProvisioningConfig {
+                image: args.adapterd_image,
+                init_container_image: config.controller.init_container_image.clone(),
+                args: child_args,
+                listeners: listeners_config,
+                generation: config.controller.deploy_generation,
+            };
+            crate::controllerd::run(
+                config,
+                launch,
+                adapter_sizes,
+                plan_build,
+                args.controller_http_listen_addr,
+                managed_pubsub,
+            )
+            .await?;
+            return Ok(None);
+        }
+        let listeners = Listeners::bind(listeners_config).await?;
+        let server = listeners
+            .serve(config)
             .await
             .maybe_terminate("booting server")?;
-        Ok::<_, anyhow::Error>(server)
+        Ok::<_, anyhow::Error>(Some(server))
     })?;
     info!(
         "startup: envd init: serving complete in {:?}",
         serve_start.elapsed()
     );
+
+    let Some(server) = server else { return Ok(()) };
 
     let start_duration = envd_start.elapsed();
     metrics
@@ -1209,7 +1561,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     info!("startup: envd init: complete in {start_duration:?}");
 
     println!(
-        "environmentd {} listening...",
+        "{service_name} {} listening...",
         BUILD_INFO.human_version(args.helm_chart_version)
     );
     for (name, handle) in &server.sql_listener_handles {
@@ -1218,12 +1570,6 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
     for (name, handle) in &server.http_listener_handles {
         println!("{} HTTP address: {}", name, handle.local_addr);
     }
-    // TODO move persist pubsub address like metrics address?
-    println!(
-        " Internal Persist PubSub address: {}",
-        args.internal_persist_pubsub_listen_addr
-    );
-
     println!(" Root trace ID: {id}");
 
     // Block forever.

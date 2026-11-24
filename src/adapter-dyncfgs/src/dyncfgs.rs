@@ -33,7 +33,7 @@ pub const WITH_0DT_DEPLOYMENT_MAX_WAIT: Config<Duration> = Config::new(
 pub const WITH_0DT_DEPLOYMENT_DDL_CHECK_INTERVAL: Config<Duration> = Config::new(
     "with_0dt_deployment_ddl_check_interval",
     Duration::from_secs(5 * 60),
-    "How often to check for DDL changes during zero-downtime deployment.",
+    "Deprecated and ignored. Native deployments follow committed DDL without restarting for changes.",
     ParameterScope::Environment,
 );
 
@@ -93,13 +93,8 @@ pub const WITH_0DT_CAUGHT_UP_CHECK_STABILITY_PERIOD: Config<Duration> = Config::
 pub const ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS: Config<bool> = Config::new(
     "enable_0dt_hydrate_migrated_builtin_mvs",
     true,
-    "Write-enable replacement-migrated builtin materialized views while read-only during a 0dt \
-     deployment, so they hydrate before cut-over and keep gating promotion. Emergency break-glass \
-     flag: disabling excludes migrated MVs (and their dependents) from the caught-up check again, \
-     so promotion proceeds with them unhydrated. Not an exact revert: a collection with no live \
-     leader frontier must be hydrated either way. Only takes effect when the leader is new enough \
-     for the write to make progress, and is read once at startup, so changing it means setting it \
-     on the leader and restarting the new deployment.",
+    "Retained for configuration compatibility. Native deployments do not prewarm private \
+     migrated builtin materialized views, so this setting is ignored.",
     ParameterScope::Environment,
 );
 
@@ -377,13 +372,13 @@ pub const USER_ID_POOL_BATCH_SIZE: Config<u32> = Config::new(
     ParameterScope::Environment,
 );
 
-/// Maximum number of txns-shard write attempts before rebuilding `environmentd`.
+/// Maximum attempts in a bootstrap configuration reconciliation round.
 ///
 /// The effective minimum is one attempt.
 pub const GROUP_COMMIT_MAX_ATTEMPTS: Config<usize> = Config::new(
     "group_commit_max_attempts",
     100,
-    "Maximum number of txns-shard write attempts before rebuilding environmentd. Values below 1 are treated as 1.",
+    "Maximum attempts in a bootstrap configuration reconciliation round. Values below 1 are treated as 1. Runtime group commits retry ordinary contention without this limit.",
     ParameterScope::Environment,
 );
 

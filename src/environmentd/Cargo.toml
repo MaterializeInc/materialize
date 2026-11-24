@@ -51,6 +51,7 @@ mz-controller = { path = "../controller" }
 mz-controller-types = { path = "../controller-types" }
 mz-dyncfg = { path = "../dyncfg" }
 mz-dyncfgs = { path = "../dyncfgs" }
+mz-expr = { path = "../expr" }
 mz-frontegg-auth = { path = "../frontegg-auth" }
 mz-frontegg-mock = { path = "../frontegg-mock", optional = true }
 mz-http-util = { path = "../http-util" }
@@ -64,6 +65,7 @@ mz-orchestrator-tracing = { path = "../orchestrator-tracing" }
 mz-orchestratord = { path = "../orchestratord", default-features = false }
 mz-ore = { path = "../ore", features = ["async", "panic", "process", "tracing", "id_gen"] }
 mz-persist-client = { path = "../persist-client" }
+mz-persist-types = { path = "../persist-types" }
 mz-pgrepr = { path = "../pgrepr" }
 mz-pgwire = { path = "../pgwire" }
 mz-pgwire-common = { path = "../pgwire-common" }
@@ -78,8 +80,11 @@ mz-server-core = { path = "../server-core" }
 mz-service = { path = "../service" }
 mz-sql = { path = "../sql" }
 mz-sql-parser = { path = "../sql-parser" }
+mz-storage-client = { path = "../storage-client" }
 mz-storage-types = { path = "../storage-types" }
+mz-timestamp-oracle = { path = "../timestamp-oracle" }
 mz-tracing = { path = "../tracing", optional = true }
+mz-txn-wal = { path = "../txn-wal" }
 nix.workspace = true
 num_cpus.workspace = true
 openssl.workspace = true
@@ -95,7 +100,8 @@ rand = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 rlimit.workspace = true
 rustls.workspace = true
-semver = { workspace = true, optional = true }
+reqwest.workspace = true
+semver.workspace = true
 sentry-tracing = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -132,6 +138,7 @@ mz-environmentd = { path = "../environmentd", default-features = false, features
 mz-oidc-mock = { path = "../oidc-mock", default-features = false }
 mz-pgrepr = { path = "../pgrepr" }
 mz-pgtest = { path = "../pgtest" }
+mz-proto = { path = "../proto" }
 mz-repr = { path = "../repr" }
 mz-sql-parser = { path = "../sql-parser" }
 postgres.workspace = true
@@ -140,7 +147,6 @@ postgres_array.workspace = true
 predicates.workspace = true
 proptest.workspace = true
 rdkafka.workspace = true
-reqwest.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
 similar-asserts.workspace = true
@@ -170,7 +176,6 @@ test = [
     "rand",
     "regex",
     "postgres-openssl",
-    "semver",
     "sentry-tracing",
     "tempfile",
     "tokio-stream",
