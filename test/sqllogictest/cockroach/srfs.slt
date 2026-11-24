@@ -1138,6 +1138,7 @@ mz_arrangement_sharing_raw  2
 mz_arrangement_sharing_raw  2
 mz_arrangement_sharing_raw  2
 mz_arrangement_sharing_raw  2
+mz_catalog_shared  0
 mz_cluster_auto_scaling_strategies  1
 mz_cluster_deployment_lineage  1
 mz_cluster_prometheus_metrics  1
@@ -1334,6 +1335,8 @@ mz_connections  3
 mz_console_cluster_utilization_overview  21
 mz_console_cluster_utilization_overview_24h  21
 mz_console_cluster_utilization_overview_3h  2
+mz_current_replica_frontiers  1
+mz_current_storage_frontiers  1
 mz_databases  3
 mz_dataflow_addresses_per_worker  1
 mz_dataflow_addresses_per_worker  1

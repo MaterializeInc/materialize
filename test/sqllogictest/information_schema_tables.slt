@@ -93,6 +93,10 @@ views
 VIEW
 materialize
 mz_catalog
+mz_adapters
+MATERIALIZED VIEW
+materialize
+mz_catalog
 mz_array_types
 BASE TABLE
 materialize
@@ -110,7 +114,7 @@ BASE TABLE
 materialize
 mz_catalog
 mz_cluster_replica_frontiers
-SOURCE
+VIEW
 materialize
 mz_catalog
 mz_cluster_replica_sizes
@@ -273,6 +277,14 @@ mz_activity_log_thinned
 VIEW
 materialize
 mz_internal
+mz_adapter_endpoints
+MATERIALIZED VIEW
+materialize
+mz_internal
+mz_adapter_statuses
+MATERIALIZED VIEW
+materialize
+mz_internal
 mz_aggregates
 BASE TABLE
 materialize
@@ -305,8 +317,16 @@ mz_builtin_views
 VIEW
 materialize
 mz_internal
+mz_catalog_deployment_authority
+MATERIALIZED VIEW
+materialize
+mz_internal
 mz_catalog_raw
 SOURCE
+materialize
+mz_internal
+mz_catalog_shared
+VIEW
 materialize
 mz_internal
 mz_cluster_auto_scaling_strategies
@@ -374,11 +394,15 @@ MATERIALIZED VIEW
 materialize
 mz_internal
 mz_compute_dependencies
+VIEW
+materialize
+mz_internal
+mz_compute_error_counts_by_deployment
 SOURCE
 materialize
 mz_internal
 mz_compute_error_counts_raw_unified
-SOURCE
+VIEW
 materialize
 mz_internal
 mz_compute_hydration_statuses
@@ -386,10 +410,18 @@ VIEW
 materialize
 mz_internal
 mz_compute_hydration_times
+VIEW
+materialize
+mz_internal
+mz_compute_hydration_times_raw
 SOURCE
 materialize
 mz_internal
 mz_compute_operator_hydration_statuses
+VIEW
+materialize
+mz_internal
+mz_compute_operator_hydration_statuses_raw
 SOURCE
 materialize
 mz_internal
@@ -405,8 +437,20 @@ mz_console_cluster_utilization_overview_3h
 VIEW
 materialize
 mz_internal
+mz_current_replica_frontiers
+VIEW
+materialize
+mz_internal
+mz_current_storage_frontiers
+VIEW
+materialize
+mz_internal
+mz_frontier_object_placement
+VIEW
+materialize
+mz_internal
 mz_frontiers
-SOURCE
+VIEW
 materialize
 mz_internal
 mz_global_frontiers
@@ -437,6 +481,10 @@ mz_license_keys
 BASE TABLE
 materialize
 mz_internal
+mz_maintained_compute_dependencies
+VIEW
+materialize
+mz_internal
 mz_materialization_dependencies
 VIEW
 materialize
@@ -450,7 +498,7 @@ BASE TABLE
 materialize
 mz_internal
 mz_materialized_view_refreshes
-SOURCE
+VIEW
 materialize
 mz_internal
 mz_mcp_data_product_details
@@ -490,6 +538,10 @@ BASE TABLE
 materialize
 mz_internal
 mz_object_arrangement_sizes
+VIEW
+materialize
+mz_internal
+mz_object_arrangement_sizes_raw
 SOURCE
 materialize
 mz_internal
@@ -601,6 +653,10 @@ mz_replacements
 MATERIALIZED VIEW
 materialize
 mz_internal
+mz_replica_frontier_observations
+SOURCE
+materialize
+mz_internal
 mz_replica_hydration_history
 BASE TABLE
 materialize
@@ -614,6 +670,10 @@ SOURCE
 materialize
 mz_internal
 mz_sessions
+VIEW
+materialize
+mz_internal
+mz_sessions_raw
 BASE TABLE
 materialize
 mz_internal
@@ -813,7 +873,15 @@ mz_statement_lifecycle_history
 SOURCE
 materialize
 mz_internal
+mz_storage_frontier_observations
+SOURCE
+materialize
+mz_internal
 mz_storage_shards
+VIEW
+materialize
+mz_internal
+mz_storage_statuses_raw
 SOURCE
 materialize
 mz_internal
@@ -821,7 +889,19 @@ mz_storage_usage_by_shard
 BASE TABLE
 materialize
 mz_internal
+mz_subscription_frontiers
+VIEW
+materialize
+mz_internal
+mz_subscription_frontiers_raw
+BASE TABLE
+materialize
+mz_internal
 mz_subscriptions
+VIEW
+materialize
+mz_internal
+mz_subscriptions_raw
 BASE TABLE
 materialize
 mz_internal

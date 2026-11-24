@@ -50,6 +50,124 @@ pub static MZ_CATALOG_RAW: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSou
     access: vec![],
     ontology: None,
 });
+
+// Catalog MVs and non-retained current-view indexes share catalog reads through
+// this indexed view. Literal kind predicates expose lookups on its index.
+// Retained metrics read the raw source directly so their reconstruction windows
+// do not retain unrelated catalog history in this arrangement.
+pub static MZ_CATALOG_SHARED: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_catalog_shared",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_CATALOG_SHARED_OID,
+    desc: crate::durable::persist_desc(),
+    column_comments: BTreeMap::new(),
+    sql: "SELECT data FROM mz_internal.mz_catalog_raw",
+    // Like the raw source, this view contains unredacted SQL statements.
+    access: vec![],
+    ontology: None,
+});
+
+pub static MZ_CATALOG_SHARED_IND: LazyLock<BuiltinIndex> = LazyLock::new(|| BuiltinIndex {
+    name: "mz_catalog_shared_ind",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::INDEX_MZ_CATALOG_SHARED_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server ON mz_internal.mz_catalog_shared ((data->>'kind'))",
+    is_retained_metrics_object: false,
+});
+
+/// The history needed to select public deployment observations, isolated from
+/// the catalog journal. Retaining this durable output does not retain its inputs
+/// before the materialized view's recovery frontier.
+pub static MZ_CATALOG_DEPLOYMENT_AUTHORITY: LazyLock<BuiltinMaterializedView> =
+    LazyLock::new(|| BuiltinMaterializedView {
+        name: "mz_catalog_deployment_authority",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_CATALOG_DEPLOYMENT_AUTHORITY_OID,
+        desc: RelationDesc::builder()
+            .with_column(
+                "active_deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
+            .with_column(
+                "catalog_read_protection_enabled",
+                SqlScalarType::Bool.nullable(false),
+            )
+            .with_key(vec![])
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            (
+                "active_deployment_generation",
+                "The catalog's active deployment generation, independent of read-protection mode.",
+            ),
+            (
+                "catalog_read_protection_enabled",
+                "Whether catalog read protection is enabled.",
+            ),
+        ]),
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (ASSERT NOT NULL catalog_read_protection_enabled) AS
+SELECT
+    max(CASE WHEN data->>'kind' = 'FenceToken'
+             THEN (data->>'deploy_generation')::uint8 END) AS active_deployment_generation,
+    coalesce(bool_or(data->>'kind' = 'Config'), false) AS catalog_read_protection_enabled
+FROM mz_internal.mz_catalog_raw
+WHERE data->>'kind' = 'FenceToken'
+   OR (data->>'kind' = 'Config'
+       AND data->'key'->>'key' = 'catalog_read_protection_enabled'
+       AND data->'value'->'value' <> '0'::jsonb)",
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
+
+// Unknown and completed frontiers are distinct: NULL means empty only when
+// *_known is true.
+pub static MZ_STORAGE_FRONTIER_OBSERVATIONS: LazyLock<BuiltinSource> =
+    LazyLock::new(|| BuiltinSource {
+        name: "mz_storage_frontier_observations",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::SOURCE_MZ_STORAGE_FRONTIER_OBSERVATIONS_OID,
+        data_source: IntrospectionType::StorageFrontierObservations.into(),
+        desc: RelationDesc::builder()
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_column("data_shard", SqlScalarType::String.nullable(false))
+            .with_column("read_known", SqlScalarType::Bool.nullable(false))
+            .with_column("read_frontier", SqlScalarType::MzTimestamp.nullable(true))
+            .with_column("write_known", SqlScalarType::Bool.nullable(false))
+            .with_column("write_frontier", SqlScalarType::MzTimestamp.nullable(true))
+            .finish(),
+        column_comments: BTreeMap::new(),
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
+
+pub static MZ_REPLICA_FRONTIER_OBSERVATIONS: LazyLock<BuiltinSource> =
+    LazyLock::new(|| BuiltinSource {
+        name: "mz_replica_frontier_observations",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::SOURCE_MZ_REPLICA_FRONTIER_OBSERVATIONS_OID,
+        data_source: IntrospectionType::ReplicaFrontierObservations.into(),
+        desc: RelationDesc::builder()
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_column("replica_id", SqlScalarType::String.nullable(false))
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(false),
+            )
+            .with_column("client_incarnation", SqlScalarType::UInt64.nullable(false))
+            .with_column("read_known", SqlScalarType::Bool.nullable(false))
+            .with_column("read_frontier", SqlScalarType::MzTimestamp.nullable(true))
+            .with_column("write_known", SqlScalarType::Bool.nullable(false))
+            .with_column("write_frontier", SqlScalarType::MzTimestamp.nullable(true))
+            .finish(),
+        column_comments: BTreeMap::new(),
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
+
 pub static MZ_POSTGRES_SOURCES: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
     BuiltinMaterializedView {
         name: "mz_postgres_sources",
@@ -91,7 +209,7 @@ SELECT
     details->>'slot' AS replication_slot,
     (details->>'timeline_id')::uint8 AS timeline_id
 FROM
-    mz_internal.mz_catalog_raw,
+    mz_internal.mz_catalog_shared,
     LATERAL (
         SELECT mz_internal.parse_catalog_create_sql(data->'value'->'definition'->'V1'->>'create_sql')
     ) AS l(parsed),
@@ -162,7 +280,7 @@ SELECT
     details->'external_reference'->>1 AS schema_name,
     details->'external_reference'->>2 AS table_name
 FROM
-    mz_internal.mz_catalog_raw r,
+    mz_internal.mz_catalog_shared r,
     LATERAL (
         SELECT mz_internal.parse_source_export_details(
             r.data->'value'->'definition'->'V1'->>'create_sql')
@@ -225,7 +343,7 @@ SELECT
     details->'external_reference'->>0 AS schema_name,
     details->'external_reference'->>1 AS table_name
 FROM
-    mz_internal.mz_catalog_raw r,
+    mz_internal.mz_catalog_shared r,
     LATERAL (
         SELECT mz_internal.parse_source_export_details(
             r.data->'value'->'definition'->'V1'->>'create_sql')
@@ -288,7 +406,7 @@ SELECT
     details->'external_reference'->>1 AS schema_name,
     details->'external_reference'->>2 AS table_name
 FROM
-    mz_internal.mz_catalog_raw r,
+    mz_internal.mz_catalog_shared r,
     LATERAL (
         SELECT mz_internal.parse_source_export_details(
             r.data->'value'->'definition'->'V1'->>'create_sql')
@@ -369,7 +487,7 @@ SELECT
     details->>'key_format' AS key_format,
     details->>'value_format' AS value_format
 FROM
-    mz_internal.mz_catalog_raw r,
+    mz_internal.mz_catalog_shared r,
     LATERAL (
         SELECT mz_internal.parse_source_export_details(
             r.data->'value'->'definition'->'V1'->>'create_sql')
@@ -396,26 +514,26 @@ WHERE
     }
 });
 
-pub static MZ_COMPUTE_DEPENDENCIES: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
+pub static MZ_COMPUTE_DEPENDENCIES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_compute_dependencies",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::SOURCE_MZ_COMPUTE_DEPENDENCIES_OID,
-    data_source: IntrospectionType::ComputeDependencies.into(),
-    desc: RelationDesc::builder()
-        .with_column("object_id", SqlScalarType::String.nullable(false))
-        .with_column("dependency_id", SqlScalarType::String.nullable(false))
-        .finish(),
-    column_comments: BTreeMap::from_iter([
-        (
+    oid: oid::VIEW_MZ_COMPUTE_DEPENDENCIES_OID,
+    desc: MZ_MAINTAINED_COMPUTE_DEPENDENCIES.desc.clone(),
+    column_comments: {
+        let mut comments = MZ_MAINTAINED_COMPUTE_DEPENDENCIES.column_comments.clone();
+        comments.insert(
             "object_id",
-            "The ID of a compute object. Corresponds to `mz_catalog.mz_indexes.id`, `mz_catalog.mz_materialized_views.id`, or `mz_internal.mz_subscriptions.id`.",
-        ),
-        (
-            "dependency_id",
-            "The ID of a compute dependency. Corresponds to `mz_catalog.mz_indexes.id`, `mz_catalog.mz_materialized_views.id`, `mz_catalog.mz_sources.id`, or `mz_catalog.mz_tables.id`.",
-        ),
-    ]),
-    is_retained_metrics_object: false,
+            "The global ID of a maintained compute object or the execution-qualified ID of a subscription. Corresponds to `mz_internal.mz_object_global_ids.global_id` or `mz_internal.mz_subscriptions.id`.",
+        );
+        comments
+    },
+    sql: "SELECT object_id, dependency_id FROM mz_internal.mz_maintained_compute_dependencies
+UNION ALL
+SELECT runtime.id, dependency_id
+FROM mz_internal.mz_subscriptions_raw runtime,
+     unnest(runtime.physical_dependency_ids) AS dependencies(dependency_id)
+WHERE dependency_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM mz_internal.mz_subscriptions live WHERE live.id = runtime.id)",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "compute_dependency",
@@ -451,6 +569,56 @@ pub static MZ_COMPUTE_DEPENDENCIES: LazyLock<BuiltinSource> = LazyLock::new(|| B
             ]
         },
     }),
+});
+
+pub static MZ_MAINTAINED_COMPUTE_DEPENDENCIES: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
+        name: "mz_maintained_compute_dependencies",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::SOURCE_MZ_COMPUTE_DEPENDENCIES_OID,
+        desc: RelationDesc::builder()
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_column("dependency_id", SqlScalarType::String.nullable(false))
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            (
+                "object_id",
+                "The global ID of a maintained compute object. Corresponds to `mz_internal.mz_object_global_ids.global_id`.",
+            ),
+            (
+                "dependency_id",
+                "The global ID of a physical compute dependency. Corresponds to `mz_internal.mz_object_global_ids.global_id`.",
+            ),
+        ]),
+        sql: Box::leak(
+            format!(
+                "
+WITH dependencies AS (
+SELECT
+    placement.object_id,
+    mz_internal.parse_catalog_id(d.id) AS dependency_id
+FROM mz_internal.mz_catalog_shared p
+JOIN mz_internal.mz_frontier_object_placement placement
+  ON placement.object_id = CASE WHEN p.data->>'kind' = 'WrittenPlan'
+                               THEN mz_internal.parse_catalog_id(p.data->'key'->'id')
+                          END
+CROSS JOIN LATERAL jsonb_array_elements(
+    COALESCE(p.data->'value'->'introspection'->'physical_imports', '[]'::jsonb)
+) d(id)
+WHERE p.data->>'kind' = 'WrittenPlan'
+  AND p.data->'key'->>'build_version' = '{}'
+  AND placement.replica_owned
+)
+SELECT object_id, dependency_id
+FROM dependencies
+WHERE object_id IS NOT NULL AND dependency_id IS NOT NULL",
+                crate::expr_cache::PROTOTYPE_SHARED_PLAN_NAMESPACE
+            )
+            .into_boxed_str(),
+        ),
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
 });
 
 pub static MZ_MATERIALIZED_VIEW_REFRESH_STRATEGIES: LazyLock<BuiltinTable> = LazyLock::new(|| {
@@ -547,7 +715,7 @@ SELECT
     mz_internal.parse_catalog_id(data->'value'->'owner_id') AS owner_id,
     mz_internal.parse_catalog_privileges(data->'value'->'privileges') AS privileges,
     (data->'value'->>'oid')::oid AS oid
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE data->>'kind' = 'NetworkPolicy'",
         is_retained_metrics_object: false,
         access: vec![PUBLIC_SELECT],
@@ -619,7 +787,7 @@ SELECT
     rule->>'address' AS address,
     lower(rule->>'direction') AS direction
 FROM
-    mz_internal.mz_catalog_raw,
+    mz_internal.mz_catalog_shared,
     jsonb_array_elements(data->'value'->'rules') AS rule
 WHERE data->>'kind' = 'NetworkPolicy'",
         is_retained_metrics_object: false,
@@ -700,7 +868,7 @@ SELECT
     CASE WHEN data->'value'->'config'->'workload_class' != 'null'
          THEN data->'value'->'config'->>'workload_class'
     END AS workload_class
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE data->>'kind' = 'Cluster'",
         is_retained_metrics_object: false,
         access: vec![PUBLIC_SELECT],
@@ -770,7 +938,7 @@ SELECT
                 || ' microseconds'
             )::interval
     END AS refresh_hydration_time_estimate
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE
     data->>'kind' = 'Cluster' AND
     jsonb_typeof(data->'value'->'config'->'variant') = 'object'",
@@ -863,7 +1031,7 @@ WITH
         SELECT
             mz_internal.parse_catalog_id(data->'key'->'id') AS cluster_id,
             data->'value'->'config'->'variant'->'Managed' AS config
-        FROM mz_internal.mz_catalog_raw
+        FROM mz_internal.mz_catalog_shared
         WHERE
             data->>'kind' = 'Cluster' AND
             data->'value'->'config'->'variant'->'Managed' IS NOT NULL
@@ -965,6 +1133,7 @@ pub static MZ_CLUSTER_AUTO_SCALING_STRATEGIES: LazyLock<BuiltinMaterializedView>
             // Absent fields serialize as JSON `null`. `state` is keyed by
             // strategy so a future strategy's state is another key, not a
             // schema change.
+            // Shared policy is paired with the active deployment's realization.
             sql: "
 IN CLUSTER mz_catalog_server
 WITH (
@@ -977,16 +1146,29 @@ WITH
             mz_internal.parse_catalog_id(data->'key'->'id') AS cluster_id,
             data->'value'->'config'->'variant'->'Managed'->'auto_scaling_strategy' AS strategy,
             data->'value'->'config'->'variant'->'Managed'->'burst' AS burst
-        FROM mz_internal.mz_catalog_raw
+        FROM mz_internal.mz_catalog_shared
         WHERE
             data->>'kind' = 'Cluster' AND
             data->'value'->'config'->'variant'->'Managed' IS NOT NULL
+    ),
+    active_runtime AS (
+        SELECT
+            mz_internal.parse_catalog_id(r.data->'key'->'cluster_id') AS cluster_id,
+            r.data->'value'->'burst' AS burst
+        FROM (SELECT data FROM mz_internal.mz_catalog_shared WHERE data->>'kind' = 'ClusterRuntime') r
+        JOIN mz_internal.mz_catalog_deployment_authority f
+            ON (r.data->'key'->>'deployment_generation')::uint8 = f.active_deployment_generation
+    ),
+    visible AS (
+        SELECT m.cluster_id, m.strategy,
+            CASE WHEN r.cluster_id IS NULL THEN m.burst ELSE r.burst END AS burst
+        FROM managed m LEFT JOIN active_runtime r USING (cluster_id)
     )
 SELECT
     m.cluster_id,
     COALESCE(m.strategy, 'null'::jsonb) AS strategy,
     CASE WHEN m.burst != 'null' THEN jsonb_build_object('burst', m.burst) END AS state
-FROM managed m
+FROM visible m
 WHERE m.strategy != 'null' OR m.burst != 'null'",
             is_retained_metrics_object: false,
             access: vec![PUBLIC_SELECT],
@@ -1036,7 +1218,7 @@ WITH (
     ASSERT NOT NULL id
 ) AS
 SELECT mz_internal.parse_catalog_id(data->'key'->'id') AS id
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE
     data->>'kind' = 'ClusterReplica' AND
     (data->'value'->'config'->'location'->'Managed'->>'internal')::bool = true",
@@ -1064,7 +1246,7 @@ WITH (
     ASSERT NOT NULL id
 ) AS
 SELECT mz_internal.parse_catalog_id(data->'key'->'id') AS id
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE
     data->>'kind' = 'ClusterReplica' AND
     (data->'value'->'config'->'location'->'Managed'->>'pending')::bool = true",
@@ -1135,6 +1317,10 @@ pub static MZ_CLUSTER_REPLICA_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock
         data_source: IntrospectionType::ReplicaStatusHistory.into(),
         desc: REPLICA_STATUS_HISTORY_DESC.clone(),
         column_comments: BTreeMap::from_iter([
+            (
+                "deployment_generation",
+                "The deployment of the native replica event, or `NULL` for legacy execution.",
+            ),
             ("replica_id", "The ID of a cluster replica."),
             ("process_id", "The ID of a process within the replica."),
             (
@@ -1171,6 +1357,97 @@ pub static MZ_CLUSTER_REPLICA_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock
         }),
     }
 });
+
+/// Last controller observations, qualified by the deployment that observed them.
+pub static MZ_ADAPTER_STATUSES: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
+    BuiltinMaterializedView {
+    name: "mz_adapter_statuses",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::MV_MZ_ADAPTER_STATUSES_OID,
+    desc: RelationDesc::builder()
+        .with_column("adapter_id", SqlScalarType::String.nullable(false))
+        .with_column("deployment_generation", SqlScalarType::UInt64.nullable(false))
+        .with_column("status", SqlScalarType::String.nullable(true))
+        .with_column("reason", SqlScalarType::String.nullable(true))
+        .with_column("restart_count", SqlScalarType::UInt64.nullable(true))
+        .with_column("status_changed_at", SqlScalarType::TimestampTz { precision: None }.nullable(true))
+        .with_column("ready", SqlScalarType::Bool.nullable(true))
+        .with_column("readiness_error", SqlScalarType::String.nullable(true))
+        .with_column("readiness_changed_at", SqlScalarType::TimestampTz { precision: None }.nullable(true))
+        .with_column("provisioning_error", SqlScalarType::String.nullable(true))
+        .with_key(vec![0, 1])
+        .finish(),
+    column_comments: BTreeMap::from_iter([
+        ("status", "Last observed backend process status, not SQL readiness."),
+        ("ready", "Last observed /api/readyz result. NULL means readiness could not be observed. This is not a guarantee about a future connection."),
+        ("status_changed_at", "Time of the last observed status or reason change, not a heartbeat."),
+        ("readiness_changed_at", "Time of the last observed readiness result or error change, not a heartbeat."),
+    ]),
+    sql: "
+IN CLUSTER mz_catalog_server
+WITH (ASSERT NOT NULL adapter_id, ASSERT NOT NULL deployment_generation) AS
+SELECT
+    'a' || (data->'key'->>'adapter_id') AS adapter_id,
+    (data->'key'->>'deployment_generation')::uint8 AS deployment_generation,
+    data->'value'->>'status' AS status,
+    data->'value'->>'reason' AS reason,
+    (data->'value'->>'restart_count')::uint8 AS restart_count,
+    to_timestamp((data->'value'->>'status_changed_at')::double precision / 1000.0) AS status_changed_at,
+    (data->'value'->>'ready')::boolean AS ready,
+    data->'value'->>'readiness_error' AS readiness_error,
+    to_timestamp((data->'value'->>'readiness_changed_at')::double precision / 1000.0) AS readiness_changed_at,
+    data->'value'->>'provisioning_error' AS provisioning_error
+FROM mz_internal.mz_catalog_shared
+WHERE data->>'kind' = 'AdapterRuntime'",
+    is_retained_metrics_object: false,
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+}
+});
+
+pub static MZ_ADAPTER_ENDPOINTS: LazyLock<BuiltinMaterializedView> =
+    LazyLock::new(|| BuiltinMaterializedView {
+        name: "mz_adapter_endpoints",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_ADAPTER_ENDPOINTS_OID,
+        desc: RelationDesc::builder()
+            .with_column("adapter_id", SqlScalarType::String.nullable(false))
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(false),
+            )
+            .with_column("listener", SqlScalarType::String.nullable(false))
+            .with_column("kind", SqlScalarType::String.nullable(false))
+            .with_column("address", SqlScalarType::String.nullable(false))
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            (
+                "listener",
+                "Configured listener name, not its backend ordinal port name.",
+            ),
+            ("kind", "Listener protocol: sql or http."),
+            (
+                "address",
+                "Backend-assigned address. Assignment alone does not establish readiness.",
+            ),
+        ]),
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (ASSERT NOT NULL adapter_id, ASSERT NOT NULL deployment_generation,
+      ASSERT NOT NULL listener, ASSERT NOT NULL kind, ASSERT NOT NULL address) AS
+SELECT
+    'a' || (data->'key'->>'adapter_id') AS adapter_id,
+    (data->'key'->>'deployment_generation')::uint8 AS deployment_generation,
+    endpoint.value->>'listener' AS listener,
+    endpoint.value->>'kind' AS kind,
+    endpoint.value->>'address' AS address
+FROM mz_internal.mz_catalog_shared
+CROSS JOIN LATERAL jsonb_array_elements(data->'value'->'endpoints') AS endpoint(value)
+WHERE data->>'kind' = 'AdapterRuntime'",
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
 
 pub static MZ_CLUSTER_REPLICA_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_cluster_replica_statuses",
@@ -1219,6 +1496,10 @@ SELECT
     occurred_at as updated_at
 FROM mz_internal.mz_cluster_replica_status_history
 JOIN mz_cluster_replicas r ON r.id = replica_id
+WHERE deployment_generation = (
+        SELECT active_deployment_generation
+        FROM mz_internal.mz_catalog_deployment_authority
+    )
 ORDER BY replica_id, process_id, occurred_at DESC",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
@@ -1245,6 +1526,18 @@ ORDER BY replica_id, process_id, occurred_at DESC",
     }),
 });
 
+pub static MZ_STORAGE_STATUSES_RAW: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
+    name: "mz_storage_statuses_raw",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::SOURCE_MZ_STORAGE_STATUSES_RAW_OID,
+    data_source: IntrospectionType::StorageStatuses.into(),
+    desc: mz_storage_client::healthcheck::MZ_STORAGE_STATUSES_RAW_DESC.clone(),
+    column_comments: BTreeMap::new(),
+    is_retained_metrics_object: false,
+    access: vec![],
+    ontology: None,
+});
+
 pub static MZ_SOURCE_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
     name: "mz_source_status_history",
     schema: MZ_INTERNAL_SCHEMA,
@@ -1252,6 +1545,10 @@ pub static MZ_SOURCE_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| 
     data_source: IntrospectionType::SourceStatusHistory.into(),
     desc: MZ_SOURCE_STATUS_HISTORY_DESC.clone(),
     column_comments: BTreeMap::from_iter([
+        (
+            "deployment_generation",
+            "The deployment of the native replica event, or `NULL` for legacy execution and source/sink-global events with `NULL` replica ID.",
+        ),
         (
             "occurred_at",
             "Wall-clock timestamp of the source status change.",
@@ -2084,7 +2381,8 @@ pub static MZ_STATEMENT_LIFECYCLE_HISTORY: LazyLock<BuiltinSource> = LazyLock::n
     }
 });
 
-pub static MZ_SOURCE_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+pub static MZ_SOURCE_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
     name: "mz_source_statuses",
     schema: MZ_INTERNAL_SCHEMA,
     oid: oid::VIEW_MZ_SOURCE_STATUSES_OID,
@@ -2109,11 +2407,11 @@ pub static MZ_SOURCE_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinV
         ("type", "The type of the source."),
         (
             "last_status_change_at",
-            "Wall-clock timestamp of the source status change.",
+            "Wall-clock timestamp of the source status change. `NULL` when unavailable.",
         ),
         (
             "status",
-            "The status of the source: one of `created`, `starting`, `running`, `paused`, `stalled`, or `dropped`.",
+            "The status of the source: one of `created`, `starting`, `running`, `paused`, `stalled`, `dropped`, or `unknown`. `unknown` means current health is unavailable, not healthy or failed.",
         ),
         (
             "error",
@@ -2125,47 +2423,52 @@ pub static MZ_SOURCE_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinV
         ),
     ]),
     sql: "
-    WITH
-    -- The status history contains per-replica events and source-global events.
-    -- For the latter, replica_id is NULL. We turn these into '<source>', so that
-    -- we can treat them uniformly below.
-    uniform_status_history AS
-    (
-        SELECT
-            s.source_id,
-            COALESCE(s.replica_id, '<source>') as replica_id,
-            s.occurred_at,
-            s.status,
-            s.error,
-            s.details
-        FROM mz_internal.mz_source_status_history s
+WITH
+    object_placement AS (
+        SELECT id, cluster_id FROM mz_catalog.mz_sources
+        UNION ALL
+        SELECT t.id, s.cluster_id FROM mz_catalog.mz_tables t
+        JOIN mz_catalog.mz_sources s ON t.source_id = s.id
     ),
-    -- For getting the latest events, we first determine the latest per-replica
-    -- events here and then apply precedence rules below.
-    --
-    -- We ignore per-replica events from replicas that no longer exist. A dropped
-    -- replica's last reported status is stale: without this filter a defunct
-    -- replica's lingering 'running' can outrank (see precedence below) a live
-    -- replica's 'stalled', hiding a genuinely broken source. We always retain
-    -- source-global events ('<source>' is the sentinel for replica_id NULL)
-    -- and 'paused' events. A per-replica 'paused' is only written when the
-    -- replica is dropped, so it is a terminal drop marker, not a stale report.
+    -- Native current health is independent of retained history. Catalog placement
+    -- supplies paused state even when a lifecycle-history publication was lost.
+    uniform_statuses AS (
+        SELECT c.id AS source_id, c.replica_id, c.occurred_at, c.status, c.error, c.details
+        FROM mz_internal.mz_storage_statuses_raw c
+        JOIN object_placement p ON p.id = c.id
+        JOIN mz_catalog.mz_cluster_replicas r ON r.id = c.replica_id AND r.cluster_id = p.cluster_id
+        WHERE c.deployment_generation = (
+              SELECT active_deployment_generation
+              FROM mz_internal.mz_catalog_deployment_authority
+          )
+          AND EXISTS (
+              SELECT 1 FROM mz_internal.mz_catalog_shared
+              WHERE data->>'kind' = 'ClientIncarnation'
+                AND (data->'key'->>'id')::uint8 = c.client_incarnation
+                AND data->'value'->'realization'->'Replica' IS NOT NULL
+          )
+        UNION ALL
+        SELECT p.id AS source_id, '<source>' AS replica_id, NULL::timestamptz AS occurred_at,
+               'paused' AS status, NULL::text AS error,
+               jsonb_build_object('hints', jsonb_build_array('There is currently no replica running this source')) AS details
+        FROM object_placement p
+        WHERE p.cluster_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM mz_catalog.mz_cluster_replicas r WHERE r.cluster_id = p.cluster_id
+          )
+    ),
+    -- Select the latest current observation per live replica before applying
+    -- precedence across replicas. Catalog placement supplies the paused row.
     latest_per_replica_events AS
     (
         SELECT DISTINCT ON (source_id, replica_id)
             occurred_at, source_id, replica_id, status, error, details
-        FROM uniform_status_history
-        WHERE replica_id = '<source>'
-            OR replica_id IN (SELECT id FROM mz_catalog.mz_cluster_replicas)
-            OR status = 'paused'
+        FROM uniform_statuses
         ORDER BY source_id, replica_id, occurred_at DESC
     ),
-    -- We have a precedence list that determines the overall status in case
-    -- there is differing per-replica (including source-global) statuses. If
-    -- there is no 'dropped' status, and any replica reports 'running', the
-    -- overall status is 'running' even if there might be some replica that has
-    -- errors or is paused. Precedence ties are broken by recency, so a dropped
-    -- replica's 'paused' wins over an older source-global 'paused'.
+    -- A 'dropped' status takes precedence. Otherwise, any live replica's
+    -- 'running' status wins over errors or paused state on other replicas.
+    -- Precedence ties are broken by recency.
     latest_events AS
     (
        SELECT DISTINCT ON (source_id)
@@ -2268,7 +2571,7 @@ SELECT
             type = 'webhook' OR
             type = 'progress'
         THEN 'running'
-        ELSE COALESCE(status, 'created')
+        ELSE COALESCE(status, 'unknown')
     END AS status,
     error,
     details
@@ -2293,6 +2596,7 @@ WHERE id NOT LIKE 's%';",
             ]
         },
     }),
+}
 });
 
 pub static MZ_SINK_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
@@ -2302,6 +2606,10 @@ pub static MZ_SINK_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| Bu
     data_source: IntrospectionType::SinkStatusHistory.into(),
     desc: MZ_SINK_STATUS_HISTORY_DESC.clone(),
     column_comments: BTreeMap::from_iter([
+        (
+            "deployment_generation",
+            "The deployment of the native replica event, or `NULL` for legacy execution and source/sink-global events with `NULL` replica ID.",
+        ),
         (
             "occurred_at",
             "Wall-clock timestamp of the sink status change.",
@@ -2366,7 +2674,8 @@ pub static MZ_SINK_STATUS_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| Bu
     }),
 });
 
-pub static MZ_SINK_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+pub static MZ_SINK_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
     name: "mz_sink_statuses",
     schema: MZ_INTERNAL_SCHEMA,
     oid: oid::VIEW_MZ_SINK_STATUSES_OID,
@@ -2391,11 +2700,11 @@ pub static MZ_SINK_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinVie
         ("type", "The type of the sink."),
         (
             "last_status_change_at",
-            "Wall-clock timestamp of the sink status change.",
+            "Wall-clock timestamp of the sink status change. `NULL` when unavailable.",
         ),
         (
             "status",
-            "The status of the sink: one of `created`, `starting`, `running`, `paused`, `stalled`, or `dropped`.",
+            "The status of the sink: one of `created`, `starting`, `running`, `paused`, `stalled`, `dropped`, or `unknown`. `unknown` means current health is unavailable, not healthy or failed.",
         ),
         (
             "error",
@@ -2408,46 +2717,48 @@ pub static MZ_SINK_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinVie
     ]),
     sql: "
 WITH
--- The status history contains per-replica events and sink-global events.
--- For the latter, replica_id is NULL. We turn these into '<sink>', so that
--- we can treat them uniformly below.
-uniform_status_history AS
-(
-    SELECT
-        s.sink_id,
-        COALESCE(s.replica_id, '<sink>') as replica_id,
-        s.occurred_at,
-        s.status,
-        s.error,
-        s.details
-    FROM mz_internal.mz_sink_status_history s
-),
--- For getting the latest events, we first determine the latest per-replica
--- events here and then apply precedence rules below.
---
--- We ignore per-replica events from replicas that no longer exist. A dropped
--- replica's last reported status is stale: without this filter a defunct
--- replica's lingering 'running' can outrank (see precedence below) a live
--- replica's 'stalled', hiding a genuinely broken sink. We always retain
--- sink-global events ('<sink>' is the sentinel for replica_id NULL)
--- and 'paused' events. A per-replica 'paused' is only written when the
--- replica is dropped, so it is a terminal drop marker, not a stale report.
+    object_placement AS (
+        SELECT id, cluster_id FROM mz_catalog.mz_sinks
+    ),
+    -- Native current health is independent of retained history. Catalog placement
+    -- supplies paused state even when a lifecycle-history publication was lost.
+    uniform_statuses AS (
+        SELECT c.id AS sink_id, c.replica_id, c.occurred_at, c.status, c.error, c.details
+        FROM mz_internal.mz_storage_statuses_raw c
+        JOIN object_placement p ON p.id = c.id
+        JOIN mz_catalog.mz_cluster_replicas r ON r.id = c.replica_id AND r.cluster_id = p.cluster_id
+        WHERE c.deployment_generation = (
+              SELECT active_deployment_generation
+              FROM mz_internal.mz_catalog_deployment_authority
+          )
+          AND EXISTS (
+              SELECT 1 FROM mz_internal.mz_catalog_shared
+              WHERE data->>'kind' = 'ClientIncarnation'
+                AND (data->'key'->>'id')::uint8 = c.client_incarnation
+                AND data->'value'->'realization'->'Replica' IS NOT NULL
+          )
+        UNION ALL
+        SELECT p.id AS sink_id, '<sink>' AS replica_id, NULL::timestamptz AS occurred_at,
+               'paused' AS status, NULL::text AS error,
+               jsonb_build_object('hints', jsonb_build_array('There is currently no replica running this sink')) AS details
+        FROM object_placement p
+        WHERE p.cluster_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM mz_catalog.mz_cluster_replicas r WHERE r.cluster_id = p.cluster_id
+          )
+    ),
+-- Select the latest current observation per live replica before applying
+-- precedence across replicas. Catalog placement supplies the paused row.
 latest_per_replica_events AS
 (
     SELECT DISTINCT ON (sink_id, replica_id)
         occurred_at, sink_id, replica_id, status, error, details
-    FROM uniform_status_history
-    WHERE replica_id = '<sink>'
-        OR replica_id IN (SELECT id FROM mz_catalog.mz_cluster_replicas)
-        OR status = 'paused'
+    FROM uniform_statuses
     ORDER BY sink_id, replica_id, occurred_at DESC
 ),
--- We have a precedence list that determines the overall status in case
--- there is differing per-replica (including sink-global) statuses. If
--- there is no 'dropped' status, and any replica reports 'running', the
--- overall status is 'running' even if there might be some replica that has
--- errors or is paused. Precedence ties are broken by recency, so a dropped
--- replica's 'paused' wins over an older sink-global 'paused'.
+-- A 'dropped' status takes precedence. Otherwise, any live replica's
+-- 'running' status wins over errors or paused state on other replicas.
+-- Precedence ties are broken by recency.
 latest_events AS
 (
     SELECT DISTINCT ON (sink_id)
@@ -2503,6 +2814,7 @@ WHERE
             ]
         },
     }),
+}
 });
 
 pub static MZ_STORAGE_USAGE_BY_SHARD: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
@@ -2669,7 +2981,7 @@ SELECT
         )
     END AS example_trust_policy
 FROM
-    mz_internal.mz_catalog_raw r,
+    mz_internal.mz_catalog_shared r,
     LATERAL (
         SELECT mz_internal.parse_connection_details(
             r.data->'value'->'definition'->'V1'->>'create_sql')
@@ -2736,6 +3048,10 @@ pub static MZ_CLUSTER_REPLICA_METRICS_HISTORY: LazyLock<BuiltinSource> =
             ),
             ("heap_limit", "Available heap (RAM + swap) space, in bytes."),
             ("swap_bytes", "Approximate swap usage, in bytes."),
+            (
+                "deployment_generation",
+                "The deployment of the native replica observation, or `NULL` for legacy execution.",
+            ),
         ]),
         is_retained_metrics_object: false,
         access: vec![PUBLIC_SELECT],
@@ -2786,6 +3102,10 @@ SELECT
     swap_bytes
 FROM mz_internal.mz_cluster_replica_metrics_history
 JOIN mz_cluster_replicas r ON r.id = replica_id
+WHERE deployment_generation = (
+        SELECT active_deployment_generation
+        FROM mz_internal.mz_catalog_deployment_authority
+    )
 ORDER BY replica_id, process_id, occurred_at DESC",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
@@ -2816,11 +3136,135 @@ ORDER BY replica_id, process_id, occurred_at DESC",
     }),
 });
 
-pub static MZ_FRONTIERS: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
+pub static MZ_FRONTIER_OBJECT_PLACEMENT: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_frontier_object_placement",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_FRONTIER_OBJECT_PLACEMENT_OID,
+    desc: RelationDesc::builder()
+        .with_column("object_id", SqlScalarType::String.nullable(false))
+        .with_column("cluster_id", SqlScalarType::String.nullable(false))
+        .with_column("compute_global", SqlScalarType::Bool.nullable(false))
+        .with_column("replica_owned", SqlScalarType::Bool.nullable(false))
+        .with_column("replica_name", SqlScalarType::String.nullable(true))
+        .finish(),
+    column_comments: BTreeMap::new(),
+    sql: "
+WITH items AS (
+    SELECT mz_internal.parse_catalog_id(data->'key'->'gid') AS id,
+           mz_internal.parse_catalog_id(data->'value'->'global_id') AS global_id,
+           data->'value'->'extra_versions' AS extra_versions
+    FROM mz_internal.mz_catalog_shared WHERE data->>'kind' = 'Item'
+), versions AS (
+    SELECT id, global_id, 0::uint8 AS version FROM items
+    UNION ALL
+    SELECT i.id, mz_internal.parse_catalog_id(v.version->'global_id'),
+           COALESCE((v.version->'version'->>'value')::uint8, 0)
+    FROM items i CROSS JOIN LATERAL jsonb_array_elements(i.extra_versions) AS v(version)
+), writers AS (
+    SELECT DISTINCT ON (id) id, global_id FROM versions ORDER BY id, version DESC
+), placement AS (
+    SELECT id, cluster_id, true AS compute_global, true AS replica_owned,
+           NULL::text AS replica_name FROM mz_catalog.mz_indexes
+    UNION ALL
+    SELECT id, cluster_id, true, true, NULL::text FROM mz_internal.mz_metric_sinks
+    UNION ALL
+    SELECT id, cluster_id, false, true,
+           mz_internal.parse_catalog_create_sql(create_sql)->>'replica_name'
+    FROM mz_catalog.mz_materialized_views
+    UNION ALL
+    SELECT id, cluster_id, false, false, NULL::text
+    FROM mz_catalog.mz_sources WHERE cluster_id IS NOT NULL
+    UNION ALL
+    SELECT id, cluster_id, false, false, NULL::text FROM mz_catalog.mz_sinks
+    UNION ALL
+    SELECT t.id, s.cluster_id, false, false, NULL::text FROM mz_catalog.mz_tables t
+    JOIN mz_catalog.mz_sources s ON s.id = t.source_id WHERE s.cluster_id IS NOT NULL
+)
+SELECT g.global_id AS object_id, p.cluster_id, p.compute_global,
+       p.replica_owned, p.replica_name
+FROM placement p JOIN mz_internal.mz_object_global_ids g ON g.id = p.id
+WHERE p.compute_global OR NOT p.replica_owned OR NOT EXISTS (
+    SELECT 1 FROM writers w WHERE w.id = p.id AND w.global_id <> g.global_id
+)
+",
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+});
+
+pub static MZ_CURRENT_REPLICA_FRONTIERS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_current_replica_frontiers",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_CURRENT_REPLICA_FRONTIERS_OID,
+    desc: RelationDesc::builder()
+        .with_column("object_id", SqlScalarType::String.nullable(false))
+        .with_column("replica_id", SqlScalarType::String.nullable(false))
+        .with_column("read_known", SqlScalarType::Bool.nullable(false))
+        .with_column("read_frontier", SqlScalarType::MzTimestamp.nullable(true))
+        .with_column("write_known", SqlScalarType::Bool.nullable(false))
+        .with_column("write_frontier", SqlScalarType::MzTimestamp.nullable(true))
+        .with_column("compute_global", SqlScalarType::Bool.nullable(false))
+        .finish(),
+    column_comments: BTreeMap::new(),
+    sql: "
+-- Deduplicate catalog execution keys independently of changing observations.
+-- Joining these keys preserves observation multiplicity, including duplicates.
+WITH live_executions AS (
+    SELECT DISTINCT (data->'key'->>'id')::uint8 AS client_incarnation,
+           COALESCE((data->'value'->>'deployment_generation')::uint8, 0) AS deployment_generation,
+           mz_internal.parse_catalog_id(data->'value'->'realization'->'Replica') AS replica_id
+    FROM mz_internal.mz_catalog_shared
+    WHERE data->>'kind' = 'ClientIncarnation'
+)
+SELECT o.object_id, o.replica_id, o.read_known, o.read_frontier,
+       o.write_known, o.write_frontier, p.compute_global
+FROM mz_internal.mz_replica_frontier_observations o
+JOIN mz_internal.mz_frontier_object_placement p ON p.object_id = o.object_id
+JOIN mz_catalog.mz_cluster_replicas r ON r.id = o.replica_id AND r.cluster_id = p.cluster_id
+JOIN live_executions e ON e.client_incarnation = o.client_incarnation
+    AND e.deployment_generation = o.deployment_generation AND e.replica_id = o.replica_id
+WHERE p.replica_owned AND (p.replica_name IS NULL OR p.replica_name = r.name)
+  AND o.deployment_generation = (
+    SELECT active_deployment_generation
+    FROM mz_internal.mz_catalog_deployment_authority
+)",
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+});
+
+pub static MZ_CURRENT_STORAGE_FRONTIERS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_current_storage_frontiers",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_CURRENT_STORAGE_FRONTIERS_OID,
+    desc: RelationDesc::builder()
+        .with_column("object_id", SqlScalarType::String.nullable(false))
+        .with_column("read_known", SqlScalarType::Bool.nullable(false))
+        .with_column("read_frontier", SqlScalarType::MzTimestamp.nullable(true))
+        .with_column("write_known", SqlScalarType::Bool.nullable(false))
+        .with_column("write_frontier", SqlScalarType::MzTimestamp.nullable(true))
+        .finish(),
+    column_comments: BTreeMap::new(),
+    // ID predicates can be pushed into the catalog scan. Other record kinds
+    // use numeric IDs, so the decoder must carry its own kind guard.
+    sql: "
+SELECT o.object_id, o.read_known, o.read_frontier, o.write_known, o.write_frontier
+FROM mz_internal.mz_storage_frontier_observations o
+WHERE EXISTS (SELECT 1 FROM mz_internal.mz_object_global_ids g WHERE g.global_id = o.object_id)
+  AND EXISTS (
+    SELECT 1 FROM mz_internal.mz_catalog_shared c
+    WHERE c.data->>'kind' = 'StorageCollectionMetadata'
+      AND CASE WHEN c.data->>'kind' = 'StorageCollectionMetadata'
+               THEN mz_internal.parse_catalog_id(c.data->'key'->'id')
+          END = o.object_id
+      AND c.data->'value'->>'shard' = o.data_shard
+  )",
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+});
+
+pub static MZ_FRONTIERS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_frontiers",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::SOURCE_MZ_FRONTIERS_OID,
-    data_source: IntrospectionType::Frontiers.into(),
+    oid: oid::VIEW_MZ_FRONTIERS_OID,
     desc: RelationDesc::builder()
         .with_column("object_id", SqlScalarType::String.nullable(false))
         .with_column("read_frontier", SqlScalarType::MzTimestamp.nullable(true))
@@ -2840,7 +3284,27 @@ pub static MZ_FRONTIERS: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSourc
             "The next timestamp at which the output may change.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    // Across replicas, read is a meet (empty is top), write is a join
+    // (empty dominates). Unknown fields do not participate in either reduction.
+    sql: "
+SELECT object_id, read_frontier, write_frontier FROM mz_internal.mz_current_storage_frontiers
+WHERE read_known AND write_known
+UNION ALL
+SELECT object_id,
+       min(CASE WHEN read_known THEN read_frontier END) AS read_frontier,
+       CASE WHEN bool_or(write_known AND write_frontier IS NULL) THEN NULL
+            ELSE max(CASE WHEN write_known THEN write_frontier END) END AS write_frontier
+FROM mz_internal.mz_current_replica_frontiers
+WHERE compute_global
+GROUP BY object_id
+HAVING bool_or(read_known) AND bool_or(write_known)
+UNION ALL
+SELECT object_id,
+       CASE WHEN write_frontier IS NULL THEN NULL
+            WHEN write_frontier = 0::mz_timestamp THEN 0::mz_timestamp
+            ELSE (write_frontier::text::numeric - 1)::mz_timestamp END,
+       write_frontier
+FROM mz_internal.mz_subscription_frontiers WHERE replica_id IS NULL",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "frontier",
@@ -2908,6 +3372,10 @@ pub static MZ_WALLCLOCK_LAG_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| 
         (
             "occurred_at",
             "Wall-clock timestamp at which the event occurred.",
+        ),
+        (
+            "deployment_generation",
+            "The deployment of the native replica observation, or `NULL` for legacy execution and shared observations with `NULL` replica ID.",
         ),
     ]),
     is_retained_metrics_object: false,
@@ -3135,49 +3603,157 @@ GROUP BY period_start, period_end, object_id, lag_seconds, labels",
         ontology: None,
     });
 
-pub static MZ_MATERIALIZED_VIEW_REFRESHES: LazyLock<BuiltinSource> = LazyLock::new(|| {
-    BuiltinSource {
-        name: "mz_materialized_view_refreshes",
-        schema: MZ_INTERNAL_SCHEMA,
-        oid: oid::SOURCE_MZ_MATERIALIZED_VIEW_REFRESHES_OID,
-        data_source: DataSourceDesc::Introspection(
-            IntrospectionType::ComputeMaterializedViewRefreshes,
+pub static MZ_MATERIALIZED_VIEW_REFRESHES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_materialized_view_refreshes",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::SOURCE_MZ_MATERIALIZED_VIEW_REFRESHES_OID,
+    desc: RelationDesc::builder()
+        .with_column(
+            "materialized_view_id",
+            SqlScalarType::String.nullable(false),
+        )
+        .with_column(
+            "last_completed_refresh",
+            SqlScalarType::MzTimestamp.nullable(true),
+        )
+        .with_column("next_refresh", SqlScalarType::MzTimestamp.nullable(true))
+        .finish(),
+    column_comments: BTreeMap::from_iter([
+        (
+            "materialized_view_id",
+            "The global ID of the materialized view's current writer. Corresponds to `mz_internal.mz_object_global_ids.global_id`.",
         ),
-        desc: RelationDesc::builder()
-            .with_column(
-                "materialized_view_id",
-                SqlScalarType::String.nullable(false),
-            )
-            .with_column(
-                "last_completed_refresh",
-                SqlScalarType::MzTimestamp.nullable(true),
-            )
-            .with_column("next_refresh", SqlScalarType::MzTimestamp.nullable(true))
-            .finish(),
-        column_comments: BTreeMap::from_iter([
-            (
-                "materialized_view_id",
-                "The ID of the materialized view. Corresponds to `mz_catalog.mz_materialized_views.id`",
-            ),
-            (
-                "last_completed_refresh",
-                "The time of the last successfully completed refresh. `NULL` if the materialized view hasn't completed any refreshes yet.",
-            ),
-            (
-                "next_refresh",
-                "The time of the next scheduled refresh. `NULL` if the materialized view has no future scheduled refreshes.",
-            ),
-        ]),
-        is_retained_metrics_object: false,
-        access: vec![PUBLIC_SELECT],
-        ontology: None,
-    }
+        (
+            "last_completed_refresh",
+            "The time of the last successfully completed refresh. `NULL` if the materialized view hasn't completed any refreshes yet.",
+        ),
+        (
+            "next_refresh",
+            "The time of the next scheduled refresh. `NULL` if the materialized view has no future scheduled refreshes.",
+        ),
+    ]),
+    sql: Box::leak(
+        format!(
+            "
+WITH selections AS (
+    SELECT CASE WHEN data->>'kind' = 'WrittenPlan'
+                THEN mz_internal.parse_catalog_id(data->'key'->'id')
+           END AS object_id,
+           data->'value'->'introspection'->'refresh_schedule' AS schedule,
+           (data->'value'->'introspection'->>'initial_storage_as_of')::numeric AS initial_as_of
+    FROM mz_internal.mz_catalog_shared
+    WHERE data->>'kind' = 'WrittenPlan'
+      AND data->'key'->>'build_version' = '{}'
+), observed AS (
+    SELECT s.*, f.write_frontier,
+           f.write_frontier::text::numeric AS upper_ts
+    FROM selections s
+    JOIN mz_internal.mz_frontier_object_placement p ON p.object_id = s.object_id
+    JOIN mz_internal.mz_current_storage_frontiers f ON f.object_id = s.object_id
+    WHERE p.replica_owned AND NOT p.compute_global AND f.write_known
+      AND s.schedule IS NOT NULL AND s.schedule <> 'null'::jsonb
+      AND s.initial_as_of IS NOT NULL
+)
+SELECT o.object_id AS materialized_view_id,
+       CASE WHEN o.upper_ts <= o.initial_as_of THEN NULL
+            ELSE r.last_refresh::mz_timestamp END AS last_completed_refresh,
+       CASE WHEN o.write_frontier IS NULL THEN NULL
+            WHEN o.upper_ts <= o.initial_as_of THEN o.initial_as_of::mz_timestamp
+            ELSE o.write_frontier END AS next_refresh
+FROM observed o
+CROSS JOIN LATERAL (
+    SELECT max(candidate) AS last_refresh
+    FROM (
+        SELECT a.value::text::numeric AS candidate
+        FROM jsonb_array_elements(o.schedule->'ats') a(value)
+        WHERE o.upper_ts IS NULL OR a.value::text::numeric < o.upper_ts
+        UNION ALL
+        SELECT CASE WHEN o.upper_ts IS NULL THEN 18446744073709551615::numeric
+                    ELSE greatest(0::numeric,
+                         e.aligned_to + floor((greatest(o.upper_ts - 1, 0::numeric)
+                             - e.aligned_to) / e.interval_ms) * e.interval_ms)
+               END
+        FROM (
+            SELECT (e.value->>'aligned_to')::numeric AS aligned_to,
+                   (e.value->'interval'->>'secs')::numeric * 1000
+                     + floor((e.value->'interval'->>'nanos')::numeric / 1000000) AS interval_ms
+            FROM jsonb_array_elements(o.schedule->'everies') e(value)
+        ) e
+    ) candidates
+) r
+WHERE o.object_id IS NOT NULL",
+            crate::expr_cache::PROTOTYPE_SHARED_PLAN_NAMESPACE
+        )
+        .into_boxed_str(),
+    ),
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
 });
 
-pub static MZ_SUBSCRIPTIONS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+/// Adapter-owned subscription progress. NULL replica identifies merged progress.
+/// Absence means unknown or withdrawn, while NULL write_frontier means complete.
+pub static MZ_SUBSCRIPTION_FRONTIERS_RAW: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+    name: "mz_subscription_frontiers_raw",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::TABLE_MZ_SUBSCRIPTION_FRONTIERS_RAW_OID,
+    desc: RelationDesc::builder()
+        .with_column("object_id", SqlScalarType::String.nullable(false))
+        .with_column("replica_id", SqlScalarType::String.nullable(true))
+        .with_column("write_frontier", SqlScalarType::MzTimestamp.nullable(true))
+        .with_column("client_incarnation", SqlScalarType::UInt64.nullable(false))
+        .finish(),
+    column_comments: BTreeMap::new(),
+    is_retained_metrics_object: false,
+    access: vec![],
+    ontology: None,
+});
+
+pub static MZ_SUBSCRIPTION_FRONTIERS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_subscription_frontiers",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_SUBSCRIPTION_FRONTIERS_OID,
+    desc: MZ_SUBSCRIPTION_FRONTIERS_RAW.desc.clone(),
+    column_comments: BTreeMap::new(),
+    sql: "SELECT f.* FROM mz_internal.mz_subscription_frontiers_raw f
+WHERE EXISTS (SELECT 1 FROM mz_internal.mz_subscriptions s WHERE s.id = f.object_id)
+  AND EXISTS (SELECT 1 FROM mz_internal.mz_catalog_shared c
+      WHERE c.data->>'kind' = 'ClientIncarnation'
+        AND (c.data->'key'->>'id')::uint8 = f.client_incarnation
+        AND c.data->'value'->'realization'->'Adapter' IS NOT NULL)",
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+});
+
+pub static MZ_SUBSCRIPTIONS_RAW: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+    name: "mz_subscriptions_raw",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::TABLE_MZ_SUBSCRIPTIONS_RAW_OID,
+    desc: MZ_SUBSCRIPTIONS.desc.clone().concat(
+        RelationDesc::builder()
+            .with_column("client_incarnation", SqlScalarType::UInt64.nullable(true))
+            .with_column(
+                "physical_dependency_ids",
+                SqlScalarType::List {
+                    element_type: Box::new(SqlScalarType::String),
+                    custom_id: None,
+                }
+                .nullable(false),
+            )
+            .finish(),
+    ),
+    column_comments: BTreeMap::from_iter([(
+        "client_incarnation",
+        "The publishing adapter execution, or NULL for legacy execution.",
+    )]),
+    is_retained_metrics_object: false,
+    access: vec![],
+    ontology: None,
+});
+
+pub static MZ_SUBSCRIPTIONS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_subscriptions",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_SUBSCRIPTIONS_OID,
+    oid: oid::VIEW_MZ_SUBSCRIPTIONS_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("session_id", SqlScalarType::Uuid.nullable(false))
@@ -3196,7 +3772,10 @@ pub static MZ_SUBSCRIPTIONS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTa
         )
         .finish(),
     column_comments: BTreeMap::from_iter([
-        ("id", "The ID of the subscription."),
+        (
+            "id",
+            "The execution-qualified ID of the subscription, formatted as t<local_id>@a<adapter_execution>. Stable for its lifetime, including promotion.",
+        ),
         (
             "session_id",
             "The ID of the session that runs the subscription. Corresponds to `mz_sessions.id`.",
@@ -3214,7 +3793,16 @@ pub static MZ_SUBSCRIPTIONS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTa
             "The IDs of objects referenced by the subscription. Corresponds to `mz_objects.id`",
         ),
     ]),
-    is_retained_metrics_object: false,
+    sql: "
+SELECT id, session_id, cluster_id, created_at, referenced_object_ids
+FROM mz_internal.mz_subscriptions_raw AS runtime
+-- Live adapter incarnations remain visible across admitted deployments.
+WHERE EXISTS (
+    SELECT 1 FROM mz_internal.mz_catalog_shared
+    WHERE data->>'kind' = 'ClientIncarnation'
+      AND (data->'key'->>'id')::uint8 = runtime.client_incarnation
+      AND data->'value'->'realization'->'Adapter' IS NOT NULL
+)",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "subscription",
@@ -3251,10 +3839,28 @@ pub static MZ_SUBSCRIPTIONS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTa
     }),
 });
 
-pub static MZ_SESSIONS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_SESSIONS_RAW: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+    name: "mz_sessions_raw",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::TABLE_MZ_SESSIONS_RAW_OID,
+    desc: MZ_SESSIONS.desc.clone().concat(
+        RelationDesc::builder()
+            .with_column("client_incarnation", SqlScalarType::UInt64.nullable(true))
+            .finish(),
+    ),
+    column_comments: BTreeMap::from_iter([(
+        "client_incarnation",
+        "The publishing adapter execution, or NULL for legacy execution.",
+    )]),
+    is_retained_metrics_object: false,
+    access: vec![],
+    ontology: None,
+});
+
+pub static MZ_SESSIONS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_sessions",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_SESSIONS_OID,
+    oid: oid::VIEW_MZ_SESSIONS_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::Uuid.nullable(false))
         .with_column("connection_id", SqlScalarType::UInt32.nullable(false))
@@ -3284,7 +3890,16 @@ pub static MZ_SESSIONS: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
             "The time at which the session connected to the system.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    sql: "
+SELECT id, connection_id, role_id, client_ip, connected_at
+FROM mz_internal.mz_sessions_raw AS runtime
+-- Live adapter incarnations remain visible across admitted deployments.
+WHERE EXISTS (
+    SELECT 1 FROM mz_internal.mz_catalog_shared
+    WHERE data->>'kind' = 'ClientIncarnation'
+      AND (data->'key'->>'id')::uint8 = runtime.client_incarnation
+      AND data->'value'->'realization'->'Adapter' IS NOT NULL
+)",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "active_session",
@@ -3331,7 +3946,7 @@ WITH (
 SELECT
     data->'key'->>'name' AS name,
     data->'value'->>'value' AS value
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE data->>'kind' = 'ServerConfiguration'",
         is_retained_metrics_object: false,
         access: vec![PUBLIC_SELECT],
@@ -3375,7 +3990,7 @@ SELECT
     mz_internal.parse_catalog_id(data->'key'->'cluster_id') AS cluster_id,
     data->'key'->>'name' AS name,
     data->'value'->>'value' AS value
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE data->>'kind' = 'ClusterSystemConfiguration'",
         is_retained_metrics_object: false,
         access: vec![PUBLIC_SELECT],
@@ -3430,7 +4045,7 @@ SELECT
     mz_internal.parse_catalog_id(data->'key'->'replica_id') AS replica_id,
     data->'key'->>'name' AS name,
     data->'value'->>'value' AS value
-FROM mz_internal.mz_catalog_raw
+FROM mz_internal.mz_catalog_shared
 WHERE data->>'kind' = 'ReplicaSystemConfiguration'",
         is_retained_metrics_object: false,
         access: vec![PUBLIC_SELECT],
@@ -3485,9 +4100,10 @@ pub static MZ_COMMENTS: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
         //
         // Schema and ClusterReplica are nested structs in `mz_catalog_raw`.
         // We reach one level deeper for them: Schema picks `schema.Id` and
-        // drops the database, ClusterReplica picks `replica_id` and drops
-        // the cluster. That matches what `mz_objects.id` holds for those
-        // rows.
+        // drops the database. Replica comments name the logical replica, with
+        // visibility matching the active membership in mz_cluster_replicas.
+        // Shared authority makes this projection materializable rather than
+        // dependent on the deployment evaluating it.
         //
         // New variants on `proto::CommentObject` need branches in both CASE
         // expressions below.
@@ -3502,8 +4118,16 @@ WITH commented AS (
     SELECT data->'key'->'object' AS obj,
            data->'key'->'sub_component' AS sub,
            data->'value'->>'comment' AS comment
-    FROM mz_internal.mz_catalog_raw
+    FROM mz_internal.mz_catalog_shared
     WHERE data->>'kind' = 'Comment'
+), active_replicas AS (
+    SELECT
+        mz_internal.parse_catalog_id(r.data->'key'->'id') AS id,
+        r.data->'value'->'cluster_id' AS cluster_id,
+        r.data->'key'->'id' AS comment_id
+    FROM (SELECT data FROM mz_internal.mz_catalog_shared WHERE data->>'kind' = 'ClusterReplica') r
+    JOIN mz_internal.mz_catalog_deployment_authority f
+        ON COALESCE((r.data->'key'->>'deployment_generation')::uint8, 0) = f.active_deployment_generation
 )
 SELECT
     CASE
@@ -3521,7 +4145,7 @@ SELECT
         WHEN obj ? 'Database'         THEN mz_internal.parse_catalog_id(obj->'Database')
         WHEN obj ? 'Schema'           THEN mz_internal.parse_catalog_id(obj->'Schema'->'schema'->'Id')
         WHEN obj ? 'Cluster'          THEN mz_internal.parse_catalog_id(obj->'Cluster')
-        WHEN obj ? 'ClusterReplica'   THEN mz_internal.parse_catalog_id(obj->'ClusterReplica'->'replica_id')
+        WHEN obj ? 'ClusterReplica'   THEN active_replicas.id
         WHEN obj ? 'NetworkPolicy'    THEN mz_internal.parse_catalog_id(obj->'NetworkPolicy')
     END                                                              AS id,
     CASE
@@ -3544,7 +4168,11 @@ SELECT
     END                                                              AS object_type,
     (sub->'ColumnPos')::int4                                          AS object_sub_id,
     comment
-FROM commented",
+FROM commented
+LEFT JOIN active_replicas
+    ON obj->'ClusterReplica'->'replica_id' = active_replicas.comment_id
+    AND obj->'ClusterReplica'->'cluster_id' = active_replicas.cluster_id
+WHERE NOT (obj ? 'ClusterReplica') OR active_replicas.id IS NOT NULL",
         is_retained_metrics_object: false,
         access: vec![PUBLIC_SELECT],
         ontology: Some(Ontology {
@@ -3608,7 +4236,7 @@ WITH refs AS (
         to_timestamp(((data->'value'->'updated_at'->>'millis')::double) / 1000.0) AS updated_at,
         reference
     FROM
-        mz_internal.mz_catalog_raw,
+        mz_internal.mz_catalog_shared,
         jsonb_array_elements(data->'value'->'references') AS reference
     WHERE data->>'kind' = 'SourceReferences'
 )
@@ -3732,7 +4360,7 @@ SELECT
     parsed->>'cluster_id' AS cluster_id,
     mz_internal.parse_catalog_id(data->'value'->'owner_id') AS owner_id
 FROM
-    mz_internal.mz_catalog_raw
+    mz_internal.mz_catalog_shared
     CROSS JOIN LATERAL (
         SELECT mz_internal.parse_catalog_create_sql(data->'value'->'definition'->'V1'->>'create_sql')
     ) AS l(parsed)
@@ -3900,7 +4528,7 @@ SELECT
     mz_internal.parse_catalog_id(data->'key'->'gid') AS id,
     parsed->>'replacement_target' AS target_id
 FROM
-    mz_internal.mz_catalog_raw
+    mz_internal.mz_catalog_shared
     CROSS JOIN LATERAL (
         SELECT mz_internal.parse_catalog_create_sql(data->'value'->'definition'->'V1'->>'create_sql')
     ) AS l(parsed)
@@ -3956,17 +4584,36 @@ pub static MZ_SINK_STATISTICS_RAW: LazyLock<BuiltinSource> = LazyLock::new(|| Bu
     ontology: None,
 });
 
-pub static MZ_STORAGE_SHARDS: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
+pub static MZ_STORAGE_SHARDS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_storage_shards",
     schema: MZ_INTERNAL_SCHEMA,
     oid: oid::SOURCE_MZ_STORAGE_SHARDS_OID,
-    data_source: IntrospectionType::ShardMapping.into(),
     desc: RelationDesc::builder()
         .with_column("object_id", SqlScalarType::String.nullable(false))
         .with_column("shard_id", SqlScalarType::String.nullable(false))
         .finish(),
     column_comments: BTreeMap::new(),
-    is_retained_metrics_object: false,
+    // Dropped collections can retain metadata while clients still need their
+    // shards. Public mappings follow live objects, including retained versions.
+    // Keep the guard distinct from the indexed text predicate. Sharing that
+    // expression lets contextual simplification erase the decoder's guard.
+    sql: "
+WITH mappings AS (
+SELECT
+    CASE WHEN c.data->'kind' = '\"StorageCollectionMetadata\"'::jsonb
+         THEN mz_internal.parse_catalog_id(c.data->'key'->'id')
+    END AS object_id,
+    c.data->'value'->>'shard' AS shard_id
+FROM mz_internal.mz_catalog_shared c
+WHERE c.data->>'kind' = 'StorageCollectionMetadata'
+)
+SELECT object_id, shard_id
+FROM mappings m
+WHERE object_id IS NOT NULL AND shard_id IS NOT NULL
+  AND EXISTS (
+    SELECT 1 FROM mz_internal.mz_object_global_ids g
+    WHERE g.global_id = m.object_id
+  )",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "storage_shard",
@@ -4237,7 +4884,7 @@ WITH
             mz_internal.parse_catalog_id(data->'key'->'gid') AS id,
             mz_internal.parse_catalog_id(data->'value'->'global_id') AS global_id,
             data->'value'->'extra_versions' AS extra_versions
-        FROM mz_internal.mz_catalog_raw
+        FROM mz_internal.mz_catalog_shared
         WHERE data->>'kind' = 'Item'
     ),
     -- Create a one to many mapping between an object and its global IDs. Tables and
@@ -4251,7 +4898,7 @@ WITH
         SELECT
             's' || (data->'value'->>'catalog_id') AS id,
             's' || (data->'value'->>'global_id') AS global_id
-        FROM mz_internal.mz_catalog_raw
+        FROM mz_internal.mz_catalog_shared
         WHERE
             data->>'kind' = 'GidMapping' AND
             -- Exclude runtime-alterable builtins since they're already included in `items`
@@ -4261,7 +4908,7 @@ WITH
         SELECT
             'si' || (data->'value'->>'catalog_id') AS id,
             'si' || (data->'value'->>'global_id') AS global_id
-        FROM mz_internal.mz_catalog_raw
+        FROM mz_internal.mz_catalog_shared
         WHERE data->>'kind' = 'ClusterIntrospectionSourceIndex'
     )
 SELECT id, global_id FROM items
@@ -5033,9 +5680,36 @@ ON mz_internal.pg_attrdef_all_databases (oid, adrelid, adnum, adbin, adsrc)",
     is_retained_metrics_object: false,
 };
 
-pub static MZ_COMPUTE_ERROR_COUNTS_RAW_UNIFIED: LazyLock<BuiltinSource> =
+pub static MZ_COMPUTE_ERROR_COUNTS_BY_DEPLOYMENT: LazyLock<BuiltinSource> =
     LazyLock::new(|| BuiltinSource {
-        // TODO(database-issues#8173): Rename this source to `mz_compute_error_counts_raw`.
+        name: "mz_compute_error_counts_by_deployment",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::SOURCE_MZ_COMPUTE_ERROR_COUNTS_BY_DEPLOYMENT_OID,
+        desc: RelationDesc::builder()
+            .with_column("replica_id", SqlScalarType::String.nullable(false))
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_column(
+                "count",
+                SqlScalarType::Numeric { max_scale: None }.nullable(false),
+            )
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
+            .finish(),
+        data_source: IntrospectionType::ComputeErrorCounts.into(),
+        column_comments: BTreeMap::from_iter([(
+            "deployment_generation",
+            "The exact deployment generation of native execution, or NULL for legacy execution.",
+        )]),
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
+
+pub static MZ_COMPUTE_ERROR_COUNTS_RAW_UNIFIED: LazyLock<BuiltinView> =
+    LazyLock::new(|| BuiltinView {
+        // TODO(database-issues#8173): Rename this relation to `mz_compute_error_counts_raw`.
         // Currently this causes a naming conflict because the resolver stumbles over the
         // source with the same name in `mz_introspection` due to the automatic schema
         // translation.
@@ -5050,25 +5724,65 @@ pub static MZ_COMPUTE_ERROR_COUNTS_RAW_UNIFIED: LazyLock<BuiltinSource> =
                 SqlScalarType::Numeric { max_scale: None }.nullable(false),
             )
             .finish(),
-        data_source: IntrospectionType::ComputeErrorCounts.into(),
         column_comments: BTreeMap::new(),
-        is_retained_metrics_object: false,
+        // Public observations follow shared catalog authority, not the querying
+        // process's deployment.
+        sql: "
+SELECT replica_id, object_id, count
+FROM mz_internal.mz_compute_error_counts_by_deployment
+WHERE deployment_generation = (
+        SELECT active_deployment_generation
+        FROM mz_internal.mz_catalog_deployment_authority
+    )",
         access: vec![PUBLIC_SELECT],
         ontology: None,
     });
 
-pub static MZ_COMPUTE_HYDRATION_TIMES: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
+pub static MZ_COMPUTE_HYDRATION_TIMES_RAW: LazyLock<BuiltinSource> =
+    LazyLock::new(|| BuiltinSource {
+        name: "mz_compute_hydration_times_raw",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::SOURCE_MZ_COMPUTE_HYDRATION_TIMES_RAW_OID,
+        desc: RelationDesc::builder()
+            .with_column("replica_id", SqlScalarType::String.nullable(false))
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_column("time_ns", SqlScalarType::UInt64.nullable(true))
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
+            .finish(),
+        data_source: IntrospectionType::ComputeHydrationTimes.into(),
+        column_comments: BTreeMap::from_iter([(
+            "deployment_generation",
+            "The exact deployment generation of native execution, or NULL for legacy execution.",
+        )]),
+        is_retained_metrics_object: true,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
+
+pub static MZ_COMPUTE_HYDRATION_TIMES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_compute_hydration_times",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::SOURCE_MZ_COMPUTE_HYDRATION_TIMES_OID,
+    oid: oid::VIEW_MZ_COMPUTE_HYDRATION_TIMES_OID,
     desc: RelationDesc::builder()
         .with_column("replica_id", SqlScalarType::String.nullable(false))
         .with_column("object_id", SqlScalarType::String.nullable(false))
         .with_column("time_ns", SqlScalarType::UInt64.nullable(true))
         .finish(),
-    data_source: IntrospectionType::ComputeHydrationTimes.into(),
     column_comments: BTreeMap::new(),
-    is_retained_metrics_object: true,
+    // Public observations follow shared catalog authority, not the querying
+    // process's deployment.
+    // One catalog input lets its authority predicate reach the source. Retained
+    // metrics must not replay unrelated catalog updates through logical backpressure.
+    sql: "
+SELECT replica_id, object_id, time_ns
+FROM mz_internal.mz_compute_hydration_times_raw
+WHERE deployment_generation = (
+        SELECT active_deployment_generation
+        FROM mz_internal.mz_catalog_deployment_authority
+    )",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "compute_hydration_time",
@@ -5093,18 +5807,26 @@ pub static MZ_COMPUTE_HYDRATION_TIMES_IND: LazyLock<BuiltinIndex> =
         is_retained_metrics_object: true,
     });
 
-pub static MZ_OBJECT_ARRANGEMENT_SIZES_UNIFIED: LazyLock<BuiltinSource> = LazyLock::new(|| {
+pub static MZ_OBJECT_ARRANGEMENT_SIZES_RAW: LazyLock<BuiltinSource> = LazyLock::new(|| {
     BuiltinSource {
-        name: "mz_object_arrangement_sizes",
+        name: "mz_object_arrangement_sizes_raw",
         schema: MZ_INTERNAL_SCHEMA,
-        oid: oid::SOURCE_MZ_OBJECT_ARRANGEMENT_SIZES_OID,
+        oid: oid::SOURCE_MZ_OBJECT_ARRANGEMENT_SIZES_RAW_OID,
         desc: RelationDesc::builder()
             .with_column("replica_id", SqlScalarType::String.nullable(false))
             .with_column("object_id", SqlScalarType::String.nullable(false))
             .with_column("size", SqlScalarType::Int64.nullable(true))
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
             .finish(),
         data_source: IntrospectionType::ComputeObjectArrangementSizes.into(),
         column_comments: BTreeMap::from_iter([
+            (
+                "deployment_generation",
+                "The exact deployment generation of native execution, or NULL for legacy execution.",
+            ),
             (
                 "replica_id",
                 "The ID of the cluster replica. Corresponds to `mz_cluster_replicas.id`.",
@@ -5121,6 +5843,46 @@ pub static MZ_OBJECT_ARRANGEMENT_SIZES_UNIFIED: LazyLock<BuiltinSource> = LazyLo
             ),
         ]),
         is_retained_metrics_object: true,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
+});
+
+pub static MZ_OBJECT_ARRANGEMENT_SIZES_UNIFIED: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
+        name: "mz_object_arrangement_sizes",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::VIEW_MZ_OBJECT_ARRANGEMENT_SIZES_OID,
+        desc: RelationDesc::builder()
+            .with_column("replica_id", SqlScalarType::String.nullable(false))
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_column("size", SqlScalarType::Int64.nullable(true))
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            (
+                "replica_id",
+                "The ID of the cluster replica. Corresponds to `mz_cluster_replicas.id`.",
+            ),
+            (
+                "object_id",
+                "The ID of the compute object (index or materialized view). Corresponds to `mz_objects.id`.",
+            ),
+            (
+                "size",
+                "The total arrangement heap and batcher size in bytes for this object on this replica, \
+                 rounded to the nearest 10 MiB boundary to reduce per-byte churn in the differential \
+                 collection. Objects with less than 5 MiB of arrangements report a size of 0.",
+            ),
+        ]),
+        // Public observations follow shared catalog authority, not the querying
+        // process's deployment.
+        sql: "
+SELECT replica_id, object_id, size
+FROM mz_internal.mz_object_arrangement_sizes_raw
+WHERE deployment_generation = (
+        SELECT active_deployment_generation
+        FROM mz_internal.mz_catalog_deployment_authority
+    )",
         access: vec![PUBLIC_SELECT],
         ontology: None,
     }
@@ -5150,6 +5912,10 @@ pub static MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY: LazyLock<BuiltinTable> = LazyLock
                 SqlScalarType::TimestampTz { precision: None }.nullable(false),
             )
             .with_column("hydration_complete", SqlScalarType::Bool.nullable(false))
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
             .finish(),
         column_comments: BTreeMap::from_iter([
             (
@@ -5177,6 +5943,10 @@ pub static MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY: LazyLock<BuiltinTable> = LazyLock
                 "Whether the arrangement had finished its initial hydration on this replica when \
                  the snapshot was collected. Filter for `true` to consider only stable, post-build \
                  sizes.",
+            ),
+            (
+                "deployment_generation",
+                "The deployment in which the native measurement was collected, or NULL for legacy execution.",
             ),
         ]),
         is_retained_metrics_object: true,
@@ -5232,6 +6002,10 @@ pub static MZ_OBJECT_HYDRATION_HISTORY: LazyLock<BuiltinTable> = LazyLock::new(|
             SqlScalarType::TimestampTz { precision: None }.nullable(true),
         )
         .with_column("status", SqlScalarType::String.nullable(false))
+        .with_column(
+            "deployment_generation",
+            SqlScalarType::UInt64.nullable(true),
+        )
         .finish(),
     column_comments: BTreeMap::from_iter([
         (
@@ -5255,6 +6029,10 @@ pub static MZ_OBJECT_HYDRATION_HISTORY: LazyLock<BuiltinTable> = LazyLock::new(|
         (
             "status",
             "The terminal status. Currently always `hydrated`.",
+        ),
+        (
+            "deployment_generation",
+            "The deployment in which native hydration occurred, or NULL for legacy execution.",
         ),
     ]),
     // Not a retained-metrics object: that would pin a 30 day compaction window,
@@ -5331,6 +6109,10 @@ pub static MZ_REPLICA_HYDRATION_HISTORY: LazyLock<BuiltinTable> = LazyLock::new(
         .with_column("peak_disk_bytes", SqlScalarType::UInt64.nullable(true))
         .with_column("status", SqlScalarType::String.nullable(false))
         .with_column("process_id", SqlScalarType::UInt64.nullable(true))
+        .with_column(
+            "deployment_generation",
+            SqlScalarType::UInt64.nullable(true),
+        )
         .finish(),
     column_comments: BTreeMap::from_iter([
         (
@@ -5365,6 +6147,10 @@ pub static MZ_REPLICA_HYDRATION_HISTORY: LazyLock<BuiltinTable> = LazyLock::new(
         (
             "process_id",
             "The ID of a process within the replica. Episode timing and object_count are replica-wide and repeated for each process.",
+        ),
+        (
+            "deployment_generation",
+            "The deployment in which native hydration occurred, or NULL for legacy execution.",
         ),
     ]),
     // Not a retained-metrics object: that would pin a 30 day compaction window,
@@ -5453,10 +6239,9 @@ WITH
             ((time_ns / 1000) || 'microseconds')::interval AS hydration_time
         FROM mz_internal.mz_compute_hydration_times
     ),
-    -- MVs that have advanced to the empty frontier don't have a dataflow installed anymore and
-    -- therefore don't show up in `mz_compute_hydration_times`. We still want to show them here to
-    -- avoid surprises for people joining `mz_materialized_views` against this relation (like the
-    -- blue-green readiness query does), so we include them as 'hydrated'.
+    -- Completed MVs are hydrated even without runtime measurements. Their status takes
+    -- precedence over any retained measurement for the same object and replica, so joins
+    -- against this relation (including blue-green readiness) see one completed status.
     complete_mvs AS (
         SELECT
             mv.id,
@@ -5468,6 +6253,11 @@ WITH
         WHERE f.write_frontier IS NULL
     )
 SELECT * FROM dataflows
+WHERE NOT EXISTS (
+    SELECT 1 FROM complete_mvs
+    WHERE complete_mvs.id = dataflows.object_id
+      AND complete_mvs.replica_id = dataflows.replica_id
+)
 UNION ALL
 SELECT * FROM complete_mvs",
     access: vec![PUBLIC_SELECT],
@@ -5484,11 +6274,11 @@ SELECT * FROM complete_mvs",
     }),
 });
 
-pub static MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES: LazyLock<BuiltinSource> = LazyLock::new(|| {
-    BuiltinSource {
-        name: "mz_compute_operator_hydration_statuses",
+pub static MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES_RAW: LazyLock<BuiltinSource> = LazyLock::new(
+    || BuiltinSource {
+        name: "mz_compute_operator_hydration_statuses_raw",
         schema: MZ_INTERNAL_SCHEMA,
-        oid: oid::SOURCE_MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES_OID,
+        oid: oid::SOURCE_MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES_RAW_OID,
         desc: RelationDesc::builder()
             .with_column("replica_id", SqlScalarType::String.nullable(false))
             .with_column("object_id", SqlScalarType::String.nullable(false))
@@ -5497,10 +6287,18 @@ pub static MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES: LazyLock<BuiltinSource> = Laz
                 SqlScalarType::UInt64.nullable(false),
             )
             .with_column("hydrated", SqlScalarType::Bool.nullable(false))
-            .with_key(vec![0, 1, 2])
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
+            .with_key(vec![0, 1, 2, 4])
             .finish(),
         data_source: IntrospectionType::ComputeOperatorHydrationStatus.into(),
         column_comments: BTreeMap::from_iter([
+            (
+                "deployment_generation",
+                "The exact deployment generation of native execution, or NULL for legacy execution.",
+            ),
             ("replica_id", "The ID of a cluster replica."),
             (
                 "object_id",
@@ -5513,6 +6311,46 @@ pub static MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES: LazyLock<BuiltinSource> = Laz
             ("hydrated", "Whether the node is hydrated on the replica."),
         ]),
         is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    },
+);
+
+pub static MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
+        name: "mz_compute_operator_hydration_statuses",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::SOURCE_MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES_OID,
+        desc: RelationDesc::builder()
+            .with_column("replica_id", SqlScalarType::String.nullable(false))
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_column(
+                "physical_plan_node_id",
+                SqlScalarType::UInt64.nullable(false),
+            )
+            .with_column("hydrated", SqlScalarType::Bool.nullable(false))
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            ("replica_id", "The ID of a cluster replica."),
+            (
+                "object_id",
+                "The ID of a compute object. Corresponds to `mz_catalog.mz_indexes.id` or `mz_catalog.mz_materialized_views.id`.",
+            ),
+            (
+                "physical_plan_node_id",
+                "The ID of a node in the physical plan of the compute object. Corresponds to a `node_id` displayed in the output of `EXPLAIN PHYSICAL PLAN WITH (node identifiers)`.",
+            ),
+            ("hydrated", "Whether the node is hydrated on the replica."),
+        ]),
+        // Public observations follow shared catalog authority, not the querying
+        // process's deployment.
+        sql: "
+SELECT replica_id, object_id, physical_plan_node_id, hydrated
+FROM mz_internal.mz_compute_operator_hydration_statuses_raw
+WHERE deployment_generation = (
+        SELECT active_deployment_generation
+        FROM mz_internal.mz_catalog_deployment_authority
+    )",
         access: vec![PUBLIC_SELECT],
         ontology: Some(Ontology {
             entity_name: "compute_hydration_status",
@@ -5615,10 +6453,18 @@ pub static MZ_CLUSTER_REPLICA_UTILIZATION_HISTORY: LazyLock<BuiltinView> =
                 "occurred_at",
                 SqlScalarType::TimestampTz { precision: None }.nullable(false),
             )
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
             .finish(),
         column_comments: BTreeMap::from_iter([
             ("replica_id", "The ID of a cluster replica."),
             ("process_id", "The ID of a process within the replica."),
+            (
+                "deployment_generation",
+                "The deployment of the native replica observation, or `NULL` for legacy execution.",
+            ),
             (
                 "cpu_percent",
                 "Approximate CPU usage, in percent of the total allocation.",
@@ -5653,7 +6499,8 @@ SELECT
     m.disk_bytes::float8 / NULLIF(s.disk_bytes, 0) * 100 AS disk_percent,
     m.heap_bytes::float8 / NULLIF(m.heap_limit, 0) * 100 AS heap_percent,
     m.swap_bytes::float8 / NULLIF(m.heap_limit, 0) * 100 AS swap_percent,
-    m.occurred_at
+    m.occurred_at,
+    m.deployment_generation
 FROM
     mz_catalog.mz_cluster_replicas AS r
         JOIN mz_catalog.mz_cluster_replica_sizes AS s ON r.size = s.size
@@ -8125,6 +8972,7 @@ replica_metrics_history AS (
   SELECT
     m.occurred_at,
     m.replica_id,
+    m.deployment_generation,
     r.size,
     (SUM(m.cpu_nano_cores::float8) / NULLIF(s.cpu_nano_cores, 0) / NULLIF(s.processes, 0)) AS cpu_percent,
     (SUM(m.memory_bytes::float8) / NULLIF(s.memory_bytes, 0) / NULLIF(s.processes, 0)) AS memory_percent,
@@ -8150,6 +8998,7 @@ replica_metrics_history AS (
   GROUP BY
     m.occurred_at,
     m.replica_id,
+    m.deployment_generation,
     r.size,
     s.cpu_nano_cores,
     s.memory_bytes,
@@ -8323,12 +9172,14 @@ fn console_cluster_utilization_unbinned_3h_desc() -> RelationDesc {
             "memory_and_disk_percent",
             SqlScalarType::Float64.nullable(true),
         )
+        .with_key(vec![0, 1, 2, 4])
         .finish()
 }
 
 /// Builds the SQL for the un-binned 3-hour console cluster utilization base: one
-/// row per (replica, metric sample) over `retention`, with no `date_bin`/top-k,
-/// so the Console bins it client-side. The binned `_overview*` views handle the
+/// row per (replica, sample timestamp) over `retention`, collapsing coincident
+/// deployment samples to chart peaks so the Console can bin client-side without
+/// duplicate SUBSCRIBE keys. The binned `_overview*` views handle the
 /// longer windows. A temporal `mz_now()` filter bounds the maintained
 /// arrangement. Kept in sync with the Console
 /// (`buildConsoleClusterUtilizationUnbinned3hQuery` in
@@ -8338,8 +9189,7 @@ fn console_cluster_utilization_unbinned_3h_sql(retention: &str) -> String {
         r#"WITH replica_history AS (
   -- Dedup to one row per replica (prefer the current size). Size is fixed per
   -- replica so this is normally a no-op, but a stray duplicate size in history
-  -- would fan out the metrics join; with no Top-1 dedup here that would emit two
-  -- rows per (replica_id, occurred_at) and break the Console SUBSCRIBE upsert key.
+  -- would fan out the metrics join and inflate process sums.
   SELECT DISTINCT ON (replica_id) replica_id, size, cluster_id
   FROM (
     -- We union the current set of cluster replicas since mz_cluster_replica_history doesn't include system clusters.
@@ -8355,6 +9205,7 @@ replica_metrics AS (
   SELECT
     m.occurred_at,
     m.replica_id,
+    m.deployment_generation,
     r.cluster_id,
     r.size,
     (SUM(m.cpu_nano_cores::float8) / NULLIF(s.cpu_nano_cores, 0) / NULLIF(s.processes, 0)) AS cpu_percent,
@@ -8373,19 +9224,34 @@ replica_metrics AS (
   FROM replica_history AS r
     INNER JOIN mz_catalog.mz_cluster_replica_sizes AS s ON r.size = s.size
     INNER JOIN mz_internal.mz_cluster_replica_metrics_history AS m ON m.replica_id = r.replica_id
-  -- No aggregation over time: one row per (replica, sample) so the Console bins
-  -- client-side. The temporal mz_now() filter keeps the maintained arrangement
-  -- bounded to the retention window.
+  -- Sum processes only within a deployment, including legacy NULL generations.
+  -- The temporal mz_now() filter bounds the maintained arrangement.
   WHERE mz_now() <= m.occurred_at + INTERVAL '{retention}'
   GROUP BY
     m.occurred_at,
     m.replica_id,
+    m.deployment_generation,
     r.cluster_id,
     r.size,
     s.cpu_nano_cores,
     s.memory_bytes,
     s.disk_bytes,
     s.processes
+),
+-- Independent chart peaks at a timestamp, never sums across deployments.
+sample_peaks AS (
+  SELECT
+    replica_id, occurred_at, cluster_id, size,
+    MAX(cpu_percent) AS cpu_percent,
+    MAX(memory_percent) AS memory_percent,
+    MAX(disk_percent) AS disk_percent,
+    MAX(heap_percent) AS heap_percent,
+    MAX(ram_percent) AS ram_percent,
+    MAX(swap_of_ram_percent) AS swap_of_ram_percent,
+    MAX(heap_limit_percent) AS heap_limit_percent,
+    MAX(memory_and_disk_percent) AS memory_and_disk_percent
+  FROM replica_metrics
+  GROUP BY replica_id, occurred_at, cluster_id, size
 )
 SELECT
   m.replica_id,
@@ -8401,7 +9267,7 @@ SELECT
   m.swap_of_ram_percent,
   m.heap_limit_percent,
   m.memory_and_disk_percent
-FROM replica_metrics AS m
+FROM sample_peaks AS m
 /* Most recent replica name as of the sample time. */
 CROSS JOIN LATERAL (
   SELECT new_name
@@ -8882,7 +9748,11 @@ pub static MZ_SOURCE_STATISTICS_WITH_HISTORY: LazyLock<BuiltinView> =
             .with_column("snapshot_committed", SqlScalarType::Bool.nullable(false))
             .with_column("offset_known", SqlScalarType::UInt64.nullable(true))
             .with_column("offset_committed", SqlScalarType::UInt64.nullable(true))
-            .with_key(vec![0, 1])
+            .with_column(
+                "deployment_generation",
+                SqlScalarType::UInt64.nullable(true),
+            )
+            .with_key(vec![0, 1, 14])
             .finish(),
         column_comments: BTreeMap::new(),
         sql: "
@@ -8945,10 +9815,11 @@ SELECT
     bool_and(snapshot_committed) as snapshot_committed,
     -- Gauges
     MAX(offset_known)::uint8 AS offset_known,
-    MIN(offset_committed)::uint8 AS offset_committed
+    MIN(offset_committed)::uint8 AS offset_committed,
+    deployment_generation
 FROM mz_internal.mz_source_statistics_raw
     JOIN report_paths USING (id)
-GROUP BY report_paths.report_id, replica_id",
+GROUP BY report_paths.report_id, replica_id, deployment_generation",
         access: vec![PUBLIC_SELECT],
         ontology: None,
     });
@@ -8994,7 +9865,8 @@ pub static MZ_SOURCE_STATISTICS: LazyLock<BuiltinView> = LazyLock::new(|| {
             .with_column("snapshot_committed", SqlScalarType::Bool.nullable(false))
             .with_column("offset_known", SqlScalarType::UInt64.nullable(true))
             .with_column("offset_committed", SqlScalarType::UInt64.nullable(true))
-            .with_key(vec![0, 1])
+            // Projection hides the deployment qualifier of the input key. The
+            // optimizer does not infer uniqueness through the namespace selector.
             .finish(),
         column_comments: BTreeMap::from_iter([
             (
@@ -9054,17 +9926,42 @@ pub static MZ_SOURCE_STATISTICS: LazyLock<BuiltinView> = LazyLock::new(|| {
                 "The offset of the the data that Materialize has durably ingested. See below to learn what constitutes an offset.",
             ),
         ]),
-        sql: "SELECT * FROM mz_internal.mz_source_statistics_with_history WHERE length(id) > 0",
+        sql: "
+SELECT id, replica_id, messages_received, bytes_received, updates_staged,
+       updates_committed, records_indexed, bytes_indexed, rehydration_latency,
+       snapshot_records_known, snapshot_records_staged, snapshot_committed,
+       offset_known, offset_committed
+FROM mz_internal.mz_source_statistics_with_history
+WHERE length(id) > 0
+  -- Webhook statistics belong to the shared, replica-free partition.
+  AND (
+      (replica_id IS NULL AND deployment_generation IS NULL)
+      OR (replica_id IS NOT NULL AND deployment_generation = (
+          SELECT active_deployment_generation
+          FROM mz_internal.mz_catalog_deployment_authority
+      ))
+  )",
         access: vec![PUBLIC_SELECT],
         ontology: Some(Ontology {
             entity_name: "source_statistics",
             description: "Aggregated source ingestion statistics",
             links: &const {
-                [OntologyLink {
-                    name: "statistics_of_source",
-                    target: "source",
-                    properties: LinkProperties::measures("id", "id", "ingestion_statistics"),
-                }]
+                [
+                    OntologyLink {
+                        name: "statistics_of_source",
+                        target: "source",
+                        properties: LinkProperties::measures("id", "id", "ingestion_statistics"),
+                    },
+                    OntologyLink {
+                        name: "on_replica",
+                        target: "replica",
+                        properties: LinkProperties::fk_nullable(
+                            "replica_id",
+                            "id",
+                            Cardinality::ManyToOne,
+                        ),
+                    },
+                ]
             },
             column_semantic_types: &const {
                 [
@@ -9141,6 +10038,10 @@ SELECT
     SUM(bytes_staged)::uint8 AS bytes_staged,
     SUM(bytes_committed)::uint8 AS bytes_committed
 FROM mz_internal.mz_sink_statistics_raw
+WHERE deployment_generation = (
+        SELECT active_deployment_generation
+        FROM mz_internal.mz_catalog_deployment_authority
+    )
 GROUP BY id, replica_id",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
@@ -9280,6 +10181,27 @@ pub const MZ_OBJECT_GRAPH_EDGES_IND: BuiltinIndex = BuiltinIndex {
     oid: oid::INDEX_MZ_OBJECT_GRAPH_EDGES_IND_OID,
     sql: "IN CLUSTER mz_catalog_server
 ON mz_internal.mz_object_graph_edges (object_id)",
+    is_retained_metrics_object: false,
+};
+
+// Share validated observations between the public frontier indexes. These
+// arrangements do not request metrics-history retention from their catalog
+// inputs. The deployment authority remains durable.
+pub const MZ_CURRENT_REPLICA_FRONTIERS_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_current_replica_frontiers_ind",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::INDEX_MZ_CURRENT_REPLICA_FRONTIERS_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_internal.mz_current_replica_frontiers (object_id)",
+    is_retained_metrics_object: false,
+};
+
+pub const MZ_CURRENT_STORAGE_FRONTIERS_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_current_storage_frontiers_ind",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::INDEX_MZ_CURRENT_STORAGE_FRONTIERS_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_internal.mz_current_storage_frontiers (object_id)",
     is_retained_metrics_object: false,
 };
 

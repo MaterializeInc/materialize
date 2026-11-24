@@ -864,14 +864,12 @@ pub static MZ_REPLICA_HYDRATION_HISTORY_DESCRIPTION: LazyLock<SystemObjectDescri
         object_name: MZ_REPLICA_HYDRATION_HISTORY.name.to_string(),
     });
 
-/// Identifies [`MZ_CLUSTER_REPLICA_FRONTIERS`] for the schema-migration guard in
-/// `builtin_schema_migration.rs`, which forbids migrating this source because the 0dt
-/// caught-up gate reads the leader's shard for it to learn the live frontiers.
-pub static MZ_CLUSTER_REPLICA_FRONTIERS_DESCRIPTION: LazyLock<SystemObjectDescription> =
+/// Native active-deployment reference progress must survive candidate bootstrap.
+pub static MZ_REPLICA_FRONTIER_OBSERVATIONS_DESCRIPTION: LazyLock<SystemObjectDescription> =
     LazyLock::new(|| SystemObjectDescription {
-        schema_name: MZ_CLUSTER_REPLICA_FRONTIERS.schema.to_string(),
+        schema_name: MZ_REPLICA_FRONTIER_OBSERVATIONS.schema.to_string(),
         object_type: CatalogItemType::Source,
-        object_name: MZ_CLUSTER_REPLICA_FRONTIERS.name.to_string(),
+        object_name: MZ_REPLICA_FRONTIER_OBSERVATIONS.name.to_string(),
     });
 pub const MZ_SYSTEM_ROLE: BuiltinRole = BuiltinRole {
     id: MZ_SYSTEM_ROLE_ID,
@@ -1113,6 +1111,9 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
 
     let mut builtin_items = vec![
         Builtin::Source(&MZ_CATALOG_RAW),
+        Builtin::View(&MZ_CATALOG_SHARED),
+        Builtin::Index(&MZ_CATALOG_SHARED_IND),
+        Builtin::MaterializedView(&MZ_CATALOG_DEPLOYMENT_AUTHORITY),
         Builtin::Log(&MZ_ARRANGEMENT_SHARING_RAW),
         Builtin::Log(&MZ_ARRANGEMENT_BATCHES_RAW),
         Builtin::Log(&MZ_ARRANGEMENT_RECORDS_RAW),
@@ -1183,6 +1184,9 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::Table(&MZ_AGGREGATES),
         Builtin::Table(&MZ_CLUSTER_REPLICA_SIZES),
         Builtin::Table(&MZ_CLUSTER_REPLICA_SIZE_INTERNAL),
+        Builtin::MaterializedView(&MZ_ADAPTERS),
+        Builtin::MaterializedView(&MZ_ADAPTER_STATUSES),
+        Builtin::MaterializedView(&MZ_ADAPTER_ENDPOINTS),
         Builtin::MaterializedView(&MZ_CLUSTERS),
         Builtin::MaterializedView(&MZ_CLUSTER_WORKLOAD_CLASSES),
         Builtin::MaterializedView(&MZ_CLUSTER_SCHEDULES),
@@ -1203,8 +1207,12 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::Table(&MZ_EGRESS_IPS),
         Builtin::MaterializedView(&MZ_AWS_PRIVATELINK_CONNECTIONS),
         Builtin::MaterializedView(&MZ_AWS_CONNECTIONS),
-        Builtin::Table(&MZ_SUBSCRIPTIONS),
-        Builtin::Table(&MZ_SESSIONS),
+        Builtin::Table(&MZ_SUBSCRIPTIONS_RAW),
+        Builtin::View(&MZ_SUBSCRIPTIONS),
+        Builtin::Table(&MZ_SUBSCRIPTION_FRONTIERS_RAW),
+        Builtin::View(&MZ_SUBSCRIPTION_FRONTIERS),
+        Builtin::Table(&MZ_SESSIONS_RAW),
+        Builtin::View(&MZ_SESSIONS),
         Builtin::MaterializedView(&MZ_OVERRIDDEN_SYSTEM_PARAMETERS),
         Builtin::MaterializedView(&MZ_CLUSTER_SYSTEM_PARAMETERS),
         Builtin::MaterializedView(&MZ_REPLICA_SYSTEM_PARAMETERS),
@@ -1371,6 +1379,9 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::View(&MZ_SHOW_ALL_MY_PRIVILEGES),
         Builtin::View(&MZ_SHOW_DEFAULT_PRIVILEGES),
         Builtin::View(&MZ_SHOW_MY_DEFAULT_PRIVILEGES),
+        Builtin::Source(&MZ_STORAGE_STATUSES_RAW),
+        Builtin::Source(&MZ_REPLICA_FRONTIER_OBSERVATIONS),
+        Builtin::Source(&MZ_STORAGE_FRONTIER_OBSERVATIONS),
         Builtin::Source(&MZ_SINK_STATUS_HISTORY),
         Builtin::View(&MZ_SINK_STATUSES),
         Builtin::Source(&MZ_SOURCE_STATUS_HISTORY),
@@ -1392,7 +1403,7 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::Index(&MZ_RECENT_ACTIVITY_LOG_THINNED_IND),
         Builtin::View(&MZ_SOURCE_STATUSES),
         Builtin::Source(&MZ_STATEMENT_LIFECYCLE_HISTORY),
-        Builtin::Source(&MZ_STORAGE_SHARDS),
+        Builtin::View(&MZ_STORAGE_SHARDS),
         Builtin::Source(&MZ_SOURCE_STATISTICS_RAW),
         Builtin::Source(&MZ_SINK_STATISTICS_RAW),
         Builtin::View(&MZ_SOURCE_STATISTICS_WITH_HISTORY),
@@ -1402,7 +1413,10 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::View(&MZ_SINK_STATISTICS),
         Builtin::Index(&MZ_SINK_STATISTICS_IND),
         Builtin::View(&MZ_STORAGE_USAGE),
-        Builtin::Source(&MZ_FRONTIERS),
+        Builtin::View(&MZ_FRONTIER_OBJECT_PLACEMENT),
+        Builtin::View(&MZ_CURRENT_REPLICA_FRONTIERS),
+        Builtin::View(&MZ_CURRENT_STORAGE_FRONTIERS),
+        Builtin::View(&MZ_FRONTIERS),
         Builtin::View(&MZ_GLOBAL_FRONTIERS),
         Builtin::Source(&MZ_WALLCLOCK_LAG_HISTORY),
         Builtin::View(&MZ_WALLCLOCK_GLOBAL_LAG_HISTORY),
@@ -1410,8 +1424,9 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::View(&MZ_WALLCLOCK_GLOBAL_LAG),
         Builtin::Source(&MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW),
         Builtin::View(&MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM),
-        Builtin::Source(&MZ_MATERIALIZED_VIEW_REFRESHES),
-        Builtin::Source(&MZ_COMPUTE_DEPENDENCIES),
+        Builtin::View(&MZ_MATERIALIZED_VIEW_REFRESHES),
+        Builtin::View(&MZ_MAINTAINED_COMPUTE_DEPENDENCIES),
+        Builtin::View(&MZ_COMPUTE_DEPENDENCIES),
         Builtin::View(&MZ_MATERIALIZATION_DEPENDENCIES),
         Builtin::View(&MZ_OBJECT_GRAPH_EDGES),
         Builtin::View(&MZ_MATERIALIZATION_LAG),
@@ -1420,17 +1435,21 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::View(&MZ_CONSOLE_CLUSTER_UTILIZATION_OVERVIEW_24H),
         Builtin::View(&MZ_COMPUTE_ERROR_COUNTS_PER_WORKER),
         Builtin::View(&MZ_COMPUTE_ERROR_COUNTS),
-        Builtin::Source(&MZ_COMPUTE_ERROR_COUNTS_RAW_UNIFIED),
-        Builtin::Source(&MZ_COMPUTE_HYDRATION_TIMES),
-        Builtin::Source(&MZ_OBJECT_ARRANGEMENT_SIZES_UNIFIED),
+        Builtin::Source(&MZ_COMPUTE_ERROR_COUNTS_BY_DEPLOYMENT),
+        Builtin::View(&MZ_COMPUTE_ERROR_COUNTS_RAW_UNIFIED),
+        Builtin::Source(&MZ_COMPUTE_HYDRATION_TIMES_RAW),
+        Builtin::View(&MZ_COMPUTE_HYDRATION_TIMES),
+        Builtin::Source(&MZ_OBJECT_ARRANGEMENT_SIZES_RAW),
+        Builtin::View(&MZ_OBJECT_ARRANGEMENT_SIZES_UNIFIED),
         Builtin::Index(&MZ_OBJECT_ARRANGEMENT_SIZES_IND),
         Builtin::Table(&MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY),
         Builtin::Index(&MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY_OBJECT_IND),
         Builtin::Index(&MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY_TS_IND),
         Builtin::Log(&MZ_COMPUTE_LIR_MAPPING_PER_WORKER),
         Builtin::View(&MZ_LIR_MAPPING),
-        Builtin::Source(&MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES),
-        Builtin::Source(&MZ_CLUSTER_REPLICA_FRONTIERS),
+        Builtin::Source(&MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES_RAW),
+        Builtin::View(&MZ_COMPUTE_OPERATOR_HYDRATION_STATUSES),
+        Builtin::View(&MZ_CLUSTER_REPLICA_FRONTIERS),
         Builtin::View(&MZ_COMPUTE_HYDRATION_STATUSES),
         Builtin::View(&MZ_HYDRATION_STATUSES),
         Builtin::Index(&MZ_HYDRATION_STATUSES_IND),
@@ -1509,6 +1528,8 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::View(&MZ_MCP_DATA_PRODUCT_DETAILS),
         Builtin::Table(&MZ_OBJECT_HYDRATION_HISTORY),
         Builtin::Table(&MZ_REPLICA_HYDRATION_HISTORY),
+        Builtin::Index(&MZ_CURRENT_REPLICA_FRONTIERS_IND),
+        Builtin::Index(&MZ_CURRENT_STORAGE_FRONTIERS_IND),
     ];
 
     builtin_items.extend(notice::builtins());

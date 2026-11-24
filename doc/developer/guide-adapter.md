@@ -258,6 +258,24 @@ unless the backing store is also consulted or the invariant is otherwise
 guaranteed system-wide. Always ask: "does this still work if another node is
 running the same code against the same backing store?"
 
+### History retention must not restore superseded current state
+
+Filtering retained observations by a live process incarnation does not distinguish
+successive execution attempts within that process. Selecting the greatest attempt
+among retained rows is insufficient when pruning keeps rows by wall-clock time.
+A late predecessor event, or a backward clock adjustment, can make pruning delete
+the successor's row while retaining the predecessor's. The predecessor must not
+become current again merely because that history was pruned.
+
+Current-state authority must survive the applicable history-retention policy.
+Preserve genuine historical transitions and their retention semantics rather than
+discarding old-attempt events or changing the pruning order to satisfy a
+current-state query.
+
+Health reporting can move between workers across execution attempts. Per-worker
+FIFO and producer-local admission do not order those streams. Recheck execution
+ownership at the receiving endpoint, and retire current rows by execution rather
+than bare object ID. Preserve rejected predecessor transitions as history.
 
 ### Checklist for timestamp-related changes
 
