@@ -14,7 +14,6 @@ use std::sync::mpsc;
 use mz_repr::{GlobalId, Row};
 use mz_rocksdb::config::SharedWriteBufferManager;
 use mz_storage_types::controller::CollectionMetadata;
-use mz_storage_types::oneshot_sources::OneshotIngestionRequest;
 use mz_storage_types::parameters::StorageParameters;
 use mz_storage_types::sinks::StorageSinkDesc;
 use mz_storage_types::sources::IngestionDescription;
@@ -66,8 +65,44 @@ impl DataflowParameters {
 /// on them.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum InternalStorageCommand {
+    /// Native maintained ingress, ordered before worker bookkeeping and async work.
+    Replica(crate::replica::ReplicaCommand),
+    /// Ask the native owner to revalidate immediately before Kafka fencing.
+    KafkaPreOpen {
+        /// Unique callback identity, generated on the requesting worker.
+        request: uuid::Uuid,
+        /// Run sequence.
+        execution: u64,
+        /// Sink identity.
+        id: GlobalId,
+    },
+    /// Worker zero sequences query opens, commands and retirement together, so a
+    /// delayed process endpoint cannot resurrect retired work.
+    Query {
+        /// Connection identity shared by all replica processes.
+        nonce: uuid::Uuid,
+        /// A missing command retires the connection and its unfinished work.
+        command: Option<mz_storage_client::client::StorageCommand>,
+    },
+    /// Initial lifecycle configuration has entered the common command order.
+    QueryReady,
+    /// Lifecycle catalog marker, ordered after rendering-stage configuration
+    /// and retirement commands emitted by the same worker.
+    ApplyCatalogPosition(Box<mz_cluster_client::CatalogPosition>),
+    /// One worker has produced its terminal result. Tokens can be released only
+    /// after every worker has finished, so local shutdown cannot stop a sibling's
+    /// progress. The nonce fences notifications from cancelled connections.
+    QueryFinished {
+        /// The connection that owns this ingestion.
+        nonce: uuid::Uuid,
+        /// The completed ingestion.
+        ingestion_id: uuid::Uuid,
+    },
+
     /// Suspend and restart the dataflow identified by the `GlobalId`.
     SuspendAndRestart {
+        /// Native execution that observed the failure.
+        execution: u64,
         /// The id of the dataflow that should be restarted.
         id: GlobalId,
         /// The reason for the restart request.
@@ -75,6 +110,8 @@ pub enum InternalStorageCommand {
     },
     /// Render an ingestion dataflow at the given resumption frontier.
     CreateIngestionDataflow {
+        /// Native admission sequence, retained across async startup.
+        execution: u64,
         /// ID of the ingestion/sourve.
         id: GlobalId,
         /// The description of the ingestion/source.
@@ -89,29 +126,12 @@ pub enum InternalStorageCommand {
         /// have already been durably ingested.
         source_resume_uppers: BTreeMap<GlobalId, Vec<Row>>,
     },
-    /// Render a oneshot ingestion dataflow that fetches data from an external system and stages
-    /// batches in Persist, that can later be appended to the shard.
-    RunOneshotIngestion {
-        /// ID of the running dataflow that is doing the ingestion.
-        ingestion_id: uuid::Uuid,
-        /// ID of the collection we'll create batches for.
-        collection_id: GlobalId,
-        /// Metadata of the collection we'll create batches for.
-        collection_meta: CollectionMetadata,
-        /// Description of the oneshot ingestion.
-        request: OneshotIngestionRequest,
-    },
     /// Render a sink dataflow.
     RunSinkDataflow(
+        u64,
         GlobalId,
         StorageSinkDesc<CollectionMetadata, mz_repr::Timestamp>,
     ),
-    /// Drop all state and operators for a dataflow. This is a vec because some
-    /// dataflows have their state spread over multiple IDs (i.e. sources that
-    /// spawn subsources); this means that actions taken in response to this
-    /// command should be permissive about missing state.
-    DropDataflow(Vec<GlobalId>),
-
     /// Update the configuration for rendering dataflows.
     UpdateConfiguration {
         /// The new configuration parameters.
