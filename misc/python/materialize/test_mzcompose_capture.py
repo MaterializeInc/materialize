@@ -28,7 +28,6 @@ def test_capture_releases_descriptors(
     capsys: pytest.CaptureFixture[str],
     exit_code: int,
 ) -> None:
-    monkeypatch.delenv("MZCOMPOSE_CGROUP_PARENT", raising=False)
     (tmp_path / "mzcompose.py").write_text("SERVICES = []\n")
     docker = tmp_path / "docker"
     docker.write_text("""#!/usr/bin/env python3
