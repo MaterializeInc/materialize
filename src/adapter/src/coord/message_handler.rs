@@ -305,85 +305,17 @@ impl Coordinator {
             Message::DdlCommitStageReady { ctx, span, stage } => {
                 self.sequence_staged(ctx, span, stage).boxed_local().await;
             }
-            Message::CatalogCommitStageReady { ctx, span, stage } => {
-                self.defer_catalog_retry(
-                    ctx,
-                    super::PlanStatement::CatalogCommit {
-                        stage: Box::new(stage),
-                        span,
-                    },
-                );
-            }
             Message::CreateIndexStageReady { ctx, span, stage } => {
-                // Only allocation/commit backoff releases admission. Optimizer
-                // completion and transient EXPLAIN keep their existing routes.
-                if matches!(
-                    &stage,
-                    super::CreateIndexStage::Commit(_)
-                        | super::CreateIndexStage::Optimize(super::CreateIndexOptimize {
-                            explain_ctx: super::ExplainContext::None,
-                            ..
-                        })
-                ) {
-                    self.defer_catalog_retry(
-                        ctx,
-                        super::PlanStatement::CreateIndex {
-                            stage: Box::new(stage),
-                            span,
-                        },
-                    );
-                } else {
-                    self.sequence_staged(ctx, span, stage).boxed_local().await;
-                }
+                self.sequence_staged(ctx, span, stage).boxed_local().await;
             }
             Message::CreateMetricSinkStageReady { ctx, span, stage } => {
                 self.sequence_staged(ctx, span, stage).boxed_local().await;
             }
             Message::CreateViewStageReady { ctx, span, stage } => {
-                // Only these Ready messages follow backoff that released DDL
-                // admission. EXPLAIN shares allocation but does not acquire it.
-                if matches!(
-                    &stage,
-                    super::CreateViewStage::Commit(_)
-                        | super::CreateViewStage::Optimize(super::CreateViewOptimize {
-                            explain_ctx: super::ExplainContext::None,
-                            ..
-                        })
-                ) {
-                    self.defer_catalog_retry(
-                        ctx,
-                        super::PlanStatement::CreateView {
-                            stage: Box::new(stage),
-                            span,
-                        },
-                    );
-                } else {
-                    self.sequence_staged(ctx, span, stage).boxed_local().await;
-                }
+                self.sequence_staged(ctx, span, stage).boxed_local().await;
             }
             Message::CreateMaterializedViewStageReady { ctx, span, stage } => {
-                // Allocation/commit backoff releases admission. Fixed-birth
-                // protection waits and transient EXPLAIN retain their own paths.
-                if matches!(
-                    &stage,
-                    super::CreateMaterializedViewStage::Commit(_)
-                        | super::CreateMaterializedViewStage::Optimize(
-                            super::CreateMaterializedViewOptimize {
-                                explain_ctx: super::ExplainContext::None,
-                                ..
-                            }
-                        )
-                ) {
-                    self.defer_catalog_retry(
-                        ctx,
-                        super::PlanStatement::CreateMaterializedView {
-                            stage: Box::new(stage),
-                            span,
-                        },
-                    );
-                } else {
-                    self.sequence_staged(ctx, span, stage).boxed_local().await;
-                }
+                self.sequence_staged(ctx, span, stage).boxed_local().await;
             }
             Message::SubscribeStageReady { ctx, span, stage } => {
                 self.sequence_staged(ctx, span, stage).boxed_local().await;

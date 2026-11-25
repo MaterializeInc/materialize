@@ -755,8 +755,9 @@ stickiness separately if this handover cost warrants shared placement metadata.
 
 ## Deferred inline retry ownership after the M3 cut
 
-M3 retains the completed staged owners and finishes MV allocation. Further
-scheduling conversions are deferred, not considered solved by acceptance tests.
+Explicit COMMIT and background publication retain their own scheduling.
+Ordinary DDL with bounded catalog commits or user ID refills can return
+`40001` on metadata contention. This does not bound the older inline paths.
 The current source inventory is in
 ~/.local/share/aj/m3-evidence/native-only/native-ci-recovery/remaining-inline-owner-inventory.md.
 

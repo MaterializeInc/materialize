@@ -780,10 +780,9 @@ revalidation, replanning or a conflict, and loss of execution authority is termi
 
 Stagger periodic publications across participants, including at startup. Conflicts
 permit bounded immediate retry work, followed by randomized backoff. Retry delays
-and repeated attempts must not monopolize the coordinator: pending operations
-leave it available for other requests, cancellation and maintenance. Where retry
-suspension releases local DDL admission, retain preparation and reacquire and
-revalidate before resuming. Preserve completion ownership and resolve submitted
+for periodic publications leave the coordinator available for other requests.
+Ordinary SQL catalog commits and user ID refills for VIEW, INDEX, MV and TYPE
+can instead return a serialization failure after bounded inline attempts. Preserve completion ownership and resolve submitted
 writes before releasing admission. Scheduling and task placement remain
 implementation choices. New protection still commits before use, and delayed
 advancement retains committed protection.

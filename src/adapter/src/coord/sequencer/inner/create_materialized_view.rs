@@ -135,7 +135,6 @@ impl Staged for CreateMaterializedViewStage {
         match self {
             Self::Optimize(stage) => &mut stage.validity,
             Self::Finish(stage) => &mut stage.validity,
-            Self::Commit(stage) => &mut stage.validity,
             Self::Explain(stage) => &mut stage.validity,
         }
     }
@@ -151,9 +150,6 @@ impl Staged for CreateMaterializedViewStage {
             }
             CreateMaterializedViewStage::Finish(stage) => {
                 coord.create_materialized_view_finish(ctx, stage).await
-            }
-            CreateMaterializedViewStage::Commit(stage) => {
-                coord.create_materialized_view_commit(ctx, stage).await
             }
             CreateMaterializedViewStage::Explain(stage) => {
                 coord
@@ -577,7 +573,9 @@ impl Coordinator {
             can_revalidate,
         )?;
         let (item_id, global_id) = if matches!(stage.explain_ctx, ExplainContext::None) {
-            let ids = self.try_allocate_user_id().await?;
+            let ids = self
+                .allocate_ordinary_ddl_id(stage.planning_revision)
+                .await?;
             if let Err(error) = revalidate_materialized_view_revision(
                 self.catalog(),
                 &mut stage.validity,
@@ -588,14 +586,6 @@ impl Coordinator {
                 self.release_ddl_lock(ctx.session().conn_id());
                 return Err(error);
             }
-            let Some(ids) = ids else {
-                self.release_ddl_lock(ctx.session().conn_id());
-                let delay = self.read_protection_conflict_delay();
-                return Ok(StageResult::Await(Box::pin(async move {
-                    tokio::time::sleep(delay).await;
-                    Ok(Box::new(CreateMaterializedViewStage::Optimize(stage)))
-                })));
-            };
             ids
         } else {
             self.allocate_transient_id()
@@ -1226,43 +1216,35 @@ impl Coordinator {
             .await?;
         ops.extend(selection);
 
-        if automatic_birth {
-            return Ok(StageResult::Immediate(Box::new(
-                CreateMaterializedViewStage::Commit(crate::coord::CreateMaterializedViewCommit {
-                    validity,
-                    planning_revision,
-                    ops,
-                    prepared: None,
-                    raw_df_meta,
-                    item_name: name.item,
-                    if_not_exists,
-                }),
-            )));
-        }
-
-        // Catch-up may have changed ACLs or role memberships without changing
-        // input definitions. Recheck before committing, using the same policy
-        // as initial planning. Do not refresh between this check and entering
-        // catalog_transact: its captured revision must fence later changes.
-        revalidate_materialized_view_revision(
-            self.catalog(),
-            &mut validity,
-            &mut planning_revision,
-            true,
-            can_revalidate,
-        )?;
-        mz_sql::rbac::check_create_materialized_view(
-            &self.catalog().for_session(ctx.session()),
-            ctx.session(),
-            &name,
-            cluster_id,
-            replaced_item.into_iter().chain(replacement_target),
-            &authorization_ids,
-        )?;
-
-        let transact_result = self
-            .catalog_transact_with_context(None, Some(ctx), ops)
-            .await;
+        let transact_result = if automatic_birth {
+            if self.catalog().transient_revision() != planning_revision {
+                self.release_ddl_lock(ctx.session().conn_id());
+                return Err(AdapterError::CatalogSnapshotChanged);
+            }
+            self.commit_ordinary_ddl(ctx, &ops).await
+        } else {
+            // Catch-up may have changed ACLs or role memberships without changing
+            // input definitions. Recheck before committing, using the same policy
+            // as initial planning. Do not refresh between this check and entering
+            // catalog_transact: its captured revision must fence later changes.
+            revalidate_materialized_view_revision(
+                self.catalog(),
+                &mut validity,
+                &mut planning_revision,
+                true,
+                can_revalidate,
+            )?;
+            mz_sql::rbac::check_create_materialized_view(
+                &self.catalog().for_session(ctx.session()),
+                ctx.session(),
+                &name,
+                cluster_id,
+                replaced_item.into_iter().chain(replacement_target),
+                &authorization_ids,
+            )?;
+            self.catalog_transact_with_context(None, Some(ctx), ops)
+                .await
+        };
         drop(physical_read_holds);
 
         match transact_result {
@@ -1293,68 +1275,13 @@ impl Coordinator {
                     });
                 Ok(ExecuteResponse::CreatedMaterializedView)
             }
-            Err(err) => Err(err),
-        }
-        .map(StageResult::Response)
-    }
-
-    async fn create_materialized_view_commit(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        mut stage: crate::coord::CreateMaterializedViewCommit,
-    ) -> Result<StageResult<Box<CreateMaterializedViewStage>>, AdapterError> {
-        if self.catalog().transient_revision() != stage.planning_revision {
-            // No attempt has run in this reacquired turn. Replan within it.
-            return Err(AdapterError::CatalogSnapshotChanged);
-        }
-        let transact_result = self
-            .try_catalog_transact_with_context(ctx, &stage.ops, &mut stage.prepared)
-            .await;
-
-        match transact_result {
-            Ok(false) => {
-                self.release_ddl_lock(ctx.session().conn_id());
-                let delay = self.read_protection_conflict_delay();
-                Ok(StageResult::Await(Box::pin(async move {
-                    tokio::time::sleep(delay).await;
-                    Ok(Box::new(CreateMaterializedViewStage::Commit(stage)))
-                })))
-            }
-            Ok(true) => {
-                // Only emit optimizer notices to the user now that the
-                // catalog transaction has succeeded. If the transaction had
-                // failed, emitting notices would confuse the user with
-                // information about an item that wasn't actually created.
-                // Optimizer-only dependencies are not covered by SQL plan validity.
-                stage.raw_df_meta.optimizer_notices.retain(|notice| {
-                    notice
-                        .dependencies()
-                        .iter()
-                        .all(|id| self.catalog().try_get_entry_by_global_id(id).is_some())
-                });
-                self.emit_raw_optimizer_notices_to_user(ctx, &stage.raw_df_meta.optimizer_notices);
-                Ok(StageResult::Response(
-                    ExecuteResponse::CreatedMaterializedView,
-                ))
-            }
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if stage.if_not_exists => {
-                ctx.session()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: stage.item_name,
-                        ty: "materialized view",
-                    });
-                Ok(StageResult::Response(
-                    ExecuteResponse::CreatedMaterializedView,
-                ))
-            }
-            Err(AdapterError::CatalogSnapshotChanged) => {
+            Err(AdapterError::CatalogSnapshotChanged) if automatic_birth => {
                 self.release_ddl_lock(ctx.session().conn_id());
                 Err(AdapterError::CatalogSnapshotChanged)
             }
             Err(err) => Err(err),
         }
+        .map(StageResult::Response)
     }
 
     /// Select the initial `dataflow_as_of`, `storage_as_of`, and `until` frontiers for a

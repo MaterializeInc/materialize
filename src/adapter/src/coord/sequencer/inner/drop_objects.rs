@@ -15,14 +15,14 @@ use mz_sql::plan;
 
 use super::{DropOps, return_if_err};
 use crate::command::ExecuteResponse;
-use crate::coord::{CatalogCommitEffect, CatalogCommitOps, Coordinator};
+use crate::coord::Coordinator;
 use crate::{AdapterNotice, ExecuteContext};
 
 impl Coordinator {
     #[instrument]
     pub(crate) async fn sequence_drop_objects(
         &mut self,
-        ctx: ExecuteContext,
+        mut ctx: ExecuteContext,
         plan::DropObjectsPlan {
             drop_ids,
             object_type,
@@ -46,7 +46,7 @@ impl Coordinator {
             ctx.session()
                 .add_notice(AdapterNotice::CascadeDroppedObject { objects });
         }
-        let expr_cache_invalidate_ids = drop_ids
+        let expr_cache_invalidate_ids: std::collections::BTreeSet<_> = drop_ids
             .iter()
             .filter_map(|id| match id {
                 ObjectId::Item(item_id) => Some(self.catalog().get_entry(item_id).global_ids()),
@@ -59,16 +59,27 @@ impl Coordinator {
             dropped_active_db,
             dropped_active_cluster,
         } = return_if_err!(self.sequence_drop_common(ctx.session(), drop_ids), ctx);
-        self.sequence_catalog_commit_ops(
-            ctx,
-            CatalogCommitOps::Ready(ops),
-            ExecuteResponse::DroppedObject(object_type),
-            Some(CatalogCommitEffect::Dropped {
-                dropped_active_db,
-                dropped_active_cluster,
+        return_if_err!(self.commit_ordinary_ddl(&mut ctx, &ops).await, ctx);
+        if !expr_cache_invalidate_ids.is_empty() {
+            let _fut = self.catalog().update_expression_cache(
+                Default::default(),
+                Default::default(),
                 expr_cache_invalidate_ids,
-            }),
-        )
-        .await;
+            );
+        }
+        fail::fail_point!("after_sequencer_drop_replica");
+        if dropped_active_db {
+            ctx.session()
+                .add_notice(AdapterNotice::DroppedActiveDatabase {
+                    name: ctx.session().vars().database().to_string(),
+                });
+        }
+        if dropped_active_cluster {
+            ctx.session()
+                .add_notice(AdapterNotice::DroppedActiveCluster {
+                    name: ctx.session().vars().cluster().to_string(),
+                });
+        }
+        ctx.retire(Ok(ExecuteResponse::DroppedObject(object_type)));
     }
 }

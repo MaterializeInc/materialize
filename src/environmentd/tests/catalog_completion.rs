@@ -234,7 +234,7 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
             Authenticated,
         );
         let client = complete_under_catalog_contention(
-            server,
+            Some(server),
             &mut *peer,
             CatalogConflict::Progress,
             "login",
@@ -270,15 +270,7 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
         sql!("CREATE VIEW retry_view AS SELECT 17 AS n"),
         sql!("CREATE OR REPLACE VIEW retry_view AS SELECT 19 AS n"),
     ] {
-        complete_under_catalog_contention(
-            server,
-            &mut *peer,
-            CatalogConflict::Progress,
-            "view commit",
-            batch_execute(&admin, statement),
-        )
-        .await
-        .unwrap();
+        retry_contended_ddl(&admin, &mut *peer, CatalogConflict::Progress, statement).await;
     }
     batch_execute(
         &admin,
@@ -292,15 +284,13 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
         .get(0);
     assert_eq!(value, 19);
 
-    complete_under_catalog_contention(
-        server,
+    retry_contended_ddl(
+        &admin,
         &mut *peer,
         CatalogConflict::IdAllocation,
-        "view ID pool refill",
-        batch_execute(&admin, sql!("CREATE VIEW refill_view AS SELECT 23 AS n")),
+        sql!("CREATE VIEW refill_view AS SELECT 23 AS n"),
     )
-    .await
-    .unwrap();
+    .await;
     let value: i32 = query_one(&admin, sql!("SELECT n FROM refill_view"), &[])
         .await
         .unwrap()
@@ -310,19 +300,22 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
     batch_execute(&admin, sql!("BEGIN READ ONLY"))
         .await
         .unwrap();
-    let explanation = complete_under_catalog_contention(
-        server,
+    let explain =
+        sql!("EXPLAIN LOCALLY OPTIMIZED PLAN FOR CREATE VIEW explained_view AS SELECT 31 AS n");
+    let result = complete_under_catalog_contention(
+        None,
         &mut *peer,
         CatalogConflict::IdAllocation,
         "EXPLAIN ID pool refill",
-        query_one(
-            &admin,
-            sql!("EXPLAIN LOCALLY OPTIMIZED PLAN FOR CREATE VIEW explained_view AS SELECT 31 AS n"),
-            &[],
-        ),
+        query_one(&admin, explain.clone(), &[]),
     )
-    .await
-    .unwrap();
+    .await;
+    assert_serialization_failure(result.unwrap_err());
+    batch_execute(&admin, sql!("ROLLBACK")).await.unwrap();
+    batch_execute(&admin, sql!("BEGIN READ ONLY"))
+        .await
+        .unwrap();
+    let explanation = query_one(&admin, explain, &[]).await.unwrap();
     assert!(explanation.get::<_, String>(0).contains("Constant"));
     batch_execute(&admin, sql!("COMMIT")).await.unwrap();
     peer.sync_to_current_updates().await.unwrap();
@@ -340,18 +333,13 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
     batch_execute(&admin, sql!("INSERT INTO existing_table VALUES (41), (43)"))
         .await
         .unwrap();
-    complete_under_catalog_contention(
-        server,
+    retry_contended_ddl(
+        &admin,
         &mut *peer,
         CatalogConflict::IdAllocation,
-        "index ID pool refill",
-        batch_execute(
-            &admin,
-            sql!("CREATE INDEX refill_index ON existing_table (a)"),
-        ),
+        sql!("CREATE INDEX refill_index ON existing_table (a)"),
     )
-    .await
-    .unwrap();
+    .await;
     let sum: i64 = query_one(&admin, sql!("SELECT sum(a) FROM existing_table"), &[])
         .await
         .unwrap()
@@ -415,18 +403,13 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
     batch_execute(&admin, sql!("SET cluster = quickstart"))
         .await
         .unwrap();
-    complete_under_catalog_contention(
-        server,
+    retry_contended_ddl(
+        &admin,
         &mut *peer,
         CatalogConflict::IdAllocation,
-        "MV ID pool refill",
-        batch_execute(
-            &admin,
-            sql!("CREATE MATERIALIZED VIEW refill_mv AS SELECT sum(a) AS n FROM existing_table"),
-        ),
+        sql!("CREATE MATERIALIZED VIEW refill_mv AS SELECT sum(a) AS n FROM existing_table"),
     )
-    .await
-    .unwrap();
+    .await;
     let sum: i64 = query_one(&admin, sql!("SELECT n FROM refill_mv"), &[])
         .await
         .unwrap()
@@ -439,29 +422,6 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
     batch_execute(&admin, sql!("INSERT INTO refresh_input VALUES (5)"))
         .await
         .unwrap();
-    let writer = server.connect().internal().await.unwrap();
-    complete_under_catalog_contention_with_probe(
-        &mut *peer, CatalogConflict::IdAllocation, "fixed-refresh MV ID pool refill",
-        batch_execute(&admin, sql!("CREATE MATERIALIZED VIEW refill_refresh_mv WITH (REFRESH AT CREATION) AS SELECT a FROM refresh_input")),
-        async {
-            batch_execute(&writer, sql!("UPDATE refresh_input SET a = 9"))
-                .await.unwrap();
-        },
-    ).await.unwrap();
-    let refreshed: i32 = query_one(&admin, sql!("SELECT a FROM refill_refresh_mv"), &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        refreshed, 5,
-        "fixed refresh must retain its pre-write snapshot across allocation backoff"
-    );
-    let current: i32 = query_one(&writer, sql!("SELECT a FROM refresh_input"), &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(current, 9);
-
     batch_execute(
         &admin,
         sql!("CREATE TYPE mv_input_list AS LIST (ELEMENT TYPE = int)"),
@@ -503,35 +463,25 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
         sql!("CREATE MATERIALIZED VIEW stale_mv AS SELECT LIST[a]::mv_input_list AS xs FROM existing_table"),
     ).await;
 
-    complete_under_catalog_contention(
-        server,
+    retry_contended_ddl(
+        &admin,
         &mut *peer,
         CatalogConflict::Progress,
-        "type commit",
-        batch_execute(
-            &admin,
-            sql!("CREATE TYPE retry_list AS LIST (ELEMENT TYPE = int)"),
-        ),
+        sql!("CREATE TYPE retry_list AS LIST (ELEMENT TYPE = int)"),
     )
-    .await
-    .unwrap();
+    .await;
     let value: i32 = query_one(&admin, sql!("SELECT (LIST[7, 8]::retry_list)[1]"), &[])
         .await
         .unwrap()
         .get(0);
     assert_eq!(value, 7);
-    complete_under_catalog_contention(
-        server,
+    retry_contended_ddl(
+        &admin,
         &mut *peer,
         CatalogConflict::IdAllocation,
-        "ID pool refill",
-        batch_execute(
-            &admin,
-            sql!("CREATE TYPE refill_list AS LIST (ELEMENT TYPE = int)"),
-        ),
+        sql!("CREATE TYPE refill_list AS LIST (ELEMENT TYPE = int)"),
     )
-    .await
-    .unwrap();
+    .await;
     let value: i32 = query_one(&admin, sql!("SELECT (LIST[9, 10]::refill_list)[2]"), &[])
         .await
         .unwrap()
@@ -576,15 +526,13 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
             "ALTER NETWORK POLICY retry_policy SET (RULES (r1 (address='127.0.0.1/32', action='allow', direction='ingress')))"
         ),
     ] {
-        complete_under_catalog_contention(
-            server,
+        retry_contended_ddl(
+            &policy_client,
             &mut *peer,
             CatalogConflict::Progress,
-            "network policy",
-            batch_execute(&policy_client, statement),
+            statement,
         )
-        .await
-        .unwrap();
+        .await;
     }
     let rule = query_one(
         &admin,
@@ -742,6 +690,19 @@ async fn check_catalog_contention(server: &test_util::TestServer) {
         )
         .await;
     }
+    let refreshed: i32 = query_one(&admin, sql!("SELECT a FROM fixed_admission_mv"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    let current: i32 = query_one(&admin, sql!("SELECT a FROM refresh_input"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        (refreshed, current),
+        (5, 9),
+        "fixed birth must retain its pre-write snapshot"
+    );
     peer.expire().await;
 }
 
@@ -859,7 +820,7 @@ async fn yield_after_invalidated_optimization(
             .unwrap();
     }
     let waiter_client = server.connect().await.unwrap();
-    let observer = server.connect().await.unwrap();
+    let observer = server.connect().internal().await.unwrap();
     batch_execute(&creator, setup).await.unwrap();
     let type_id = query_one(
         &creator,
@@ -911,8 +872,7 @@ async fn yield_after_invalidated_optimization(
             }
         })
         .unwrap();
-        // Check before allocation can conflict and release admission itself.
-        // Otherwise allocator backoff could mask a missing Finish release.
+        // Observe the waiter before the creator makes its next allocation.
         let replanned = Mutex::new(Some(replanned_tx));
         fail::cfg_callback("user_id_pool_before_allocate", move || {
             replan_attempts.fetch_add(1, Ordering::SeqCst);
@@ -931,6 +891,11 @@ async fn yield_after_invalidated_optimization(
         let exercise = async {
             queued_rx.await.expect("waiter did not join the DDL queue");
             drop(enqueue_hook);
+            if fixed_birth {
+                batch_execute(&observer, sql!("UPDATE refresh_input SET a = 9"))
+                    .await
+                    .unwrap();
+            }
             drop_standalone_type(peer, type_id).await;
             // Certification catches up the coordinator, not only a detached
             // SQL snapshot. None of the creator's dependencies have changed.
@@ -950,7 +915,6 @@ async fn yield_after_invalidated_optimization(
             drop(admission_hook);
         };
         // Admission, rather than acknowledgement ordering, is the contract.
-        // A legitimate write conflict may make the waiter yield its own turn.
         let ((), result) = tokio::join!(exercise, batch_execute(&waiter_client, waiter));
         result
     };
@@ -1016,27 +980,48 @@ impl CatalogConflict {
     }
 }
 
-/// Defeat prepared catalog candidates with real peer progress while checking that
-/// the coordinator still serves unrelated commands. The caller checks the result.
-async fn complete_under_catalog_contention<T, E: std::fmt::Debug>(
-    server: &test_util::TestServer,
-    peer: &mut dyn DurableCatalogState,
-    conflict: CatalogConflict,
-    name: &str,
-    operation: impl std::future::Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    complete_under_catalog_contention_with_probe(peer, conflict, name, operation, async {
-        server.inner.adapter_client().get_system_vars().await;
-    })
-    .await
+fn assert_serialization_failure(error: mz_postgres_util::PostgresError) {
+    let mz_postgres_util::PostgresError::Postgres(error) = error else {
+        panic!("expected SQL error, got {error:?}");
+    };
+    assert_eq!(
+        error.code(),
+        Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
+    );
 }
 
-async fn complete_under_catalog_contention_with_probe<T, E: std::fmt::Debug>(
+async fn retry_contended_ddl(
+    client: &tokio_postgres::Client,
+    peer: &mut dyn DurableCatalogState,
+    conflict: CatalogConflict,
+    statement: Sql,
+) {
+    peer.sync_to_current_updates().await.unwrap();
+    let before = peer.snapshot().await.unwrap();
+    let result = complete_under_catalog_contention(
+        None,
+        peer,
+        conflict,
+        statement.as_str(),
+        batch_execute(client, statement.clone()),
+    )
+    .await;
+    assert_serialization_failure(result.unwrap_err());
+    peer.sync_to_current_updates().await.unwrap();
+    let after = peer.snapshot().await.unwrap();
+    assert_eq!(before.items, after.items);
+    assert_eq!(before.network_policies, after.network_policies);
+    batch_execute(client, statement).await.unwrap();
+}
+
+/// Keep defeating SQL candidates until a definitive error. For startup, instead
+/// probe coordinator responsiveness, release contention, and require recovery.
+async fn complete_under_catalog_contention<T, E: std::fmt::Debug>(
+    startup_server: Option<&test_util::TestServer>,
     peer: &mut dyn DurableCatalogState,
     conflict: CatalogConflict,
     name: &str,
     operation: impl std::future::Future<Output = Result<T, E>>,
-    probe: impl std::future::Future<Output = ()>,
 ) -> Result<T, E> {
     let (candidate_tx, mut candidates) = tokio::sync::mpsc::unbounded_channel();
     let hook = RemoveCatalogHook(conflict.failpoint());
@@ -1062,6 +1047,17 @@ async fn complete_under_catalog_contention_with_probe<T, E: std::fmt::Debug>(
     };
     let frontend = async {
         let mut operation = Box::pin(operation);
+        let Some(server) = startup_server else {
+            let result = tokio::time::timeout(Duration::from_secs(30), operation)
+                .await
+                .unwrap_or_else(|_| panic!("{name} did not finish under contention"));
+            assert!(
+                conflicts.load(Ordering::SeqCst) > 0,
+                "{name} missed peer interference"
+            );
+            drop(hook);
+            return result;
+        };
         assert!(futures::poll!(&mut operation).is_pending());
         // Extended-protocol operations must keep polling through preparation
         // before they can submit the execution that encounters contention.
@@ -1081,7 +1077,11 @@ async fn complete_under_catalog_contention_with_probe<T, E: std::fmt::Debug>(
         }
         assert!(futures::poll!(&mut operation).is_pending());
 
-        let responsive = tokio::time::timeout(Duration::from_secs(5), probe).await;
+        let responsive = tokio::time::timeout(
+            Duration::from_secs(5),
+            server.inner.adapter_client().get_system_vars(),
+        )
+        .await;
         drop(hook);
         let result = tokio::time::timeout(Duration::from_secs(30), operation)
             .await

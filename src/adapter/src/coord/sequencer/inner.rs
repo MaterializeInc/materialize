@@ -15,8 +15,8 @@ use std::{future, iter};
 
 use anyhow::anyhow;
 use differential_dataflow::lattice::Lattice;
+use futures::Future;
 use futures::future::BoxFuture;
-use futures::{Future, FutureExt};
 use itertools::Itertools;
 use maplit::btreemap;
 use mz_adapter_types::connection::ConnectionId;
@@ -104,10 +104,10 @@ use crate::coord::appends::{PendingWriteTxn, UserWriteResponder};
 use crate::coord::sequencer::emit_optimizer_notices;
 use crate::coord::{
     AlterConnectionValidationReady, AlterMaterializedViewReadyContext, AlterSinkReadyContext,
-    CatalogCommitOps, Coordinator, CreateConnectionValidationReady, DeferredPlanStatement,
-    ExecuteContext, ExplainContext, Message, NetworkPolicyError, PendingReadTxn, PendingTxn,
-    PendingTxnResponse, PlanValidity, StageResult, Staged, StagedContext, TargetCluster,
-    WatchSetResponse, validate_ip_with_policy_rules,
+    Coordinator, CreateConnectionValidationReady, DeferredPlanStatement, ExecuteContext,
+    ExplainContext, Message, NetworkPolicyError, PendingReadTxn, PendingTxn, PendingTxnResponse,
+    PlanValidity, StageResult, Staged, StagedContext, TargetCluster, WatchSetResponse,
+    validate_ip_with_policy_rules,
 };
 use crate::error::AdapterError;
 use crate::notice::AdapterNotice;
@@ -1302,36 +1302,13 @@ impl Coordinator {
             ctx.retire(Err(error.into()));
             return;
         }
-        self.sequence_catalog_commit_ops(
-            ctx,
-            CatalogCommitOps::CreateType {
-                plan: Box::new(plan),
-                resolved_ids,
-            },
-            ExecuteResponse::CreatedType,
-            None,
-        )
-        .await;
-    }
-
-    /// Returns true only once IDs have been assigned and catalog ops are ready.
-    /// The stage owns revision validation and any retry backoff.
-    async fn prepare_catalog_commit_ops(
-        &mut self,
-        ops: &mut CatalogCommitOps,
-        session: &Session,
-    ) -> Result<bool, AdapterError> {
-        if matches!(ops, CatalogCommitOps::Ready(_)) {
-            return Ok(true);
+        let revision = self.catalog().transient_revision();
+        let (item_id, global_id) =
+            return_if_err!(self.allocate_ordinary_ddl_id(revision).await, ctx);
+        if self.catalog().transient_revision() != revision {
+            self.release_ddl_lock(ctx.session().conn_id());
+            return ctx.handle_error(AdapterError::CatalogSnapshotChanged);
         }
-        let Some((item_id, global_id)) = self.try_allocate_user_id().await? else {
-            return Ok(false);
-        };
-        let CatalogCommitOps::CreateType { plan, resolved_ids } =
-            std::mem::replace(ops, CatalogCommitOps::Ready(Vec::new()))
-        else {
-            unreachable!("only type preparation needs an ID");
-        };
         let typ = Type {
             create_sql: Some(plan.typ.create_sql),
             global_id,
@@ -1346,10 +1323,10 @@ impl Coordinator {
             id: item_id,
             name: plan.name,
             item: CatalogItem::Type(typ),
-            owner_id: *session.current_role_id(),
+            owner_id: *ctx.session().current_role_id(),
         };
-        *ops = CatalogCommitOps::Ready(vec![op]);
-        Ok(true)
+        self.sequence_catalog_commit(ctx, vec![op], ExecuteResponse::CreatedType)
+            .await;
     }
 
     #[instrument]
@@ -4240,34 +4217,6 @@ impl Coordinator {
         Ok(ops)
     }
 
-    /// Reenter ordinary DDL admission after a definitive failed attempt.
-    /// The continuation owns its preparation and holds, not a submitted write.
-    pub(in crate::coord) fn defer_catalog_retry(
-        &mut self,
-        ctx: ExecuteContext,
-        ps: crate::coord::PlanStatement,
-    ) {
-        let conn_id = ctx.session().conn_id();
-        let Some(conn) = self.active_conns.get(conn_id) else {
-            ctx.retire(Err(AdapterError::Canceled));
-            return;
-        };
-        // Cancellation may have arrived after backoff completed but before the
-        // ready message. Do not park that already-canceled request behind DDL.
-        if self
-            .connection_cancel_watches
-            .get(conn_id)
-            .is_some_and(|(_, rx)| *rx.borrow())
-        {
-            ctx.retire(Err(AdapterError::Canceled));
-            return;
-        }
-        assert!(conn.deferred_lock.is_none(), "retry must release admission");
-        self.serialized_ddl
-            .push_back(DeferredPlanStatement { ctx, ps });
-        let _ = self.internal_cmd_tx.send(Message::DeferredStatementReady);
-    }
-
     #[instrument]
     pub(crate) async fn handle_deferred_statement(&mut self) {
         // It is possible Message::DeferredStatementReady was sent but then a session cancellation
@@ -4286,7 +4235,7 @@ impl Coordinator {
             break (ctx, ps, guard);
         };
         // Transaction-end plans own their original acquisition/extraction path.
-        // Statements and prepared retries reserve admission through freshness
+        // Statements reserve admission through freshness
         // validation, without repeating transaction setup or statement logging.
         if matches!(&ps, crate::coord::PlanStatement::Plan { .. }) {
             drop(guard);
@@ -4298,12 +4247,6 @@ impl Coordinator {
                 .deferred_lock
                 .replace(guard);
             assert!(previous.is_none(), "connection already owns the DDL guard");
-            if !matches!(&ps, crate::coord::PlanStatement::Statement { .. }) {
-                tracing::debug!(target: "mz_adapter::frontend_read_then_write",
-                    session_id = %ctx.session().uuid(), conn_id = %ctx.session().conn_id(),
-                    transaction_id = ?ctx.session().transaction().inner().map(|txn| txn.id),
-                    "DDL retry lock acquired");
-            }
         }
         match ps {
             crate::coord::PlanStatement::Statement { stmt, params } => {
@@ -4328,18 +4271,6 @@ impl Coordinator {
             } => {
                 self.sequence_plan(ctx, plan, resolved_ids, sql_impl_resolved_ids)
                     .await;
-            }
-            crate::coord::PlanStatement::CatalogCommit { stage, span } => {
-                self.sequence_staged(ctx, span, *stage).boxed_local().await;
-            }
-            crate::coord::PlanStatement::CreateIndex { stage, span } => {
-                self.sequence_staged(ctx, span, *stage).boxed_local().await;
-            }
-            crate::coord::PlanStatement::CreateView { stage, span } => {
-                self.sequence_staged(ctx, span, *stage).boxed_local().await;
-            }
-            crate::coord::PlanStatement::CreateMaterializedView { stage, span } => {
-                self.sequence_staged(ctx, span, *stage).boxed_local().await;
             }
         }
     }

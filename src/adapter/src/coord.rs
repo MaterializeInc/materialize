@@ -219,6 +219,8 @@ mod catalog_reads;
 mod caught_up;
 mod command_handler;
 mod ddl;
+
+const ORDINARY_DDL_ATTEMPTS: usize = 2;
 pub(crate) mod group_sync;
 mod hydration_history;
 mod indexes;
@@ -409,11 +411,6 @@ pub enum Message {
         span: Span,
         stage: DdlCommitStage,
     },
-    CatalogCommitStageReady {
-        ctx: ExecuteContext,
-        span: Span,
-        stage: CatalogCommitStage,
-    },
     CreateIndexStageReady {
         ctx: ExecuteContext,
         span: Span,
@@ -555,7 +552,6 @@ impl Message {
             Message::PeekStageReady { .. } => "peek_stage_ready",
             Message::ExplainTimestampStageReady { .. } => "explain_timestamp_stage_ready",
             Message::DdlCommitStageReady { .. } => "ddl_commit_stage_ready",
-            Message::CatalogCommitStageReady { .. } => "catalog_commit_stage_ready",
             Message::CreateIndexStageReady { .. } => "create_index_stage_ready",
             Message::CreateMetricSinkStageReady { .. } => "create_metric_sink_stage_ready",
             Message::CreateViewStageReady { .. } => "create_view_stage_ready",
@@ -780,42 +776,10 @@ impl std::fmt::Debug for DdlCommitStage {
     }
 }
 
-/// SQL work completed by a retryable catalog commit.
-#[derive(Debug)]
-pub struct CatalogCommitStage {
-    validity: PlanValidity,
-    planning_revision: u64,
-    ops: CatalogCommitOps,
-    prepared: Option<ddl::CatalogTransactionState>,
-    response: ExecuteResponse,
-    effect: Option<CatalogCommitEffect>,
-}
-
-/// Preparation that must survive metadata contention before catalog ops exist.
-#[derive(Debug)]
-enum CatalogCommitOps {
-    Ready(Vec<crate::catalog::Op>),
-    CreateType {
-        plan: Box<mz_sql::plan::CreateTypePlan>,
-        resolved_ids: ResolvedIds,
-    },
-}
-
-#[derive(Debug)]
-enum CatalogCommitEffect {
-    AlreadyExists(AdapterNotice),
-    Dropped {
-        dropped_active_db: bool,
-        dropped_active_cluster: bool,
-        expr_cache_invalidate_ids: BTreeSet<GlobalId>,
-    },
-}
-
 #[derive(Debug)]
 pub enum CreateIndexStage {
     Optimize(CreateIndexOptimize),
     Finish(CreateIndexFinish),
-    Commit(CreateIndexCommit),
     Explain(CreateIndexExplain),
 }
 
@@ -841,17 +805,6 @@ pub struct CreateIndexFinish {
     global_mir_plan: optimize::index::GlobalMirPlan,
     global_lir_plan: optimize::index::GlobalLirPlan,
     optimizer_features: OptimizerFeatures,
-}
-
-#[derive(Debug)]
-pub struct CreateIndexCommit {
-    validity: PlanValidity,
-    planning_revision: u64,
-    ops: Vec<crate::catalog::Op>,
-    prepared: Option<ddl::CatalogTransactionState>,
-    raw_df_meta: DataflowMetainfo,
-    item_name: String,
-    if_not_exists: bool,
 }
 
 #[derive(Debug)]
@@ -892,7 +845,6 @@ pub struct CreateMetricSinkFinish {
 pub enum CreateViewStage {
     Optimize(CreateViewOptimize),
     Finish(CreateViewFinish),
-    Commit(CreateViewCommit),
     Explain(CreateViewExplain),
 }
 
@@ -919,16 +871,6 @@ pub struct CreateViewFinish {
     /// IDs of objects resolved during name resolution.
     resolved_ids: ResolvedIds,
     optimized_expr: OptimizedMirRelationExpr,
-}
-
-#[derive(Debug)]
-pub struct CreateViewCommit {
-    validity: PlanValidity,
-    planning_revision: u64,
-    ops: Vec<crate::catalog::Op>,
-    prepared: Option<ddl::CatalogTransactionState>,
-    item_name: String,
-    if_not_exists: bool,
 }
 
 #[derive(Debug)]
@@ -1082,7 +1024,6 @@ pub struct ExplainPlanContext {
 pub enum CreateMaterializedViewStage {
     Optimize(CreateMaterializedViewOptimize),
     Finish(CreateMaterializedViewFinish),
-    Commit(CreateMaterializedViewCommit),
     Explain(CreateMaterializedViewExplain),
 }
 
@@ -1112,17 +1053,6 @@ pub struct CreateMaterializedViewFinish {
     global_lir_plan: optimize::materialized_view::GlobalLirPlan,
     optimizer_features: OptimizerFeatures,
     read_protection: Option<read_protection::ReadProtectionRequest>,
-}
-
-#[derive(Debug)]
-pub struct CreateMaterializedViewCommit {
-    validity: PlanValidity,
-    planning_revision: u64,
-    ops: Vec<crate::catalog::Op>,
-    prepared: Option<ddl::CatalogTransactionState>,
-    raw_df_meta: DataflowMetainfo,
-    item_name: String,
-    if_not_exists: bool,
 }
 
 #[derive(Debug)]
@@ -4828,6 +4758,23 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Retry a definitive refill conflict inline. The caller must still validate
+    /// its plan after success: acquiring the reservation can apply peer DDL.
+    async fn allocate_ordinary_ddl_id(
+        &mut self,
+        revision: u64,
+    ) -> Result<(CatalogItemId, GlobalId), AdapterError> {
+        for _ in 0..ORDINARY_DDL_ATTEMPTS {
+            if let Some(ids) = self.try_allocate_user_id().await? {
+                return Ok(ids);
+            }
+            if self.catalog().transient_revision() != revision {
+                break;
+            }
+        }
+        Err(AdapterError::DDLTransactionRace)
+    }
+
     /// Attempts one pool refill for an owner that can retain preparation and yield.
     /// The owner must revalidate its original planning revision after this call:
     /// even successful allocation can have followed unapplied peer definitions.
@@ -6125,24 +6072,6 @@ enum PlanStatement {
         plan: mz_sql::plan::Plan,
         resolved_ids: ResolvedIds,
         sql_impl_resolved_ids: ResolvedIds,
-    },
-    // Definitively failed catalog attempts retain their preparation while
-    // yielding admission. These continuations revalidate after reacquiring it.
-    CatalogCommit {
-        stage: Box<CatalogCommitStage>,
-        span: Span,
-    },
-    CreateIndex {
-        stage: Box<CreateIndexStage>,
-        span: Span,
-    },
-    CreateView {
-        stage: Box<CreateViewStage>,
-        span: Span,
-    },
-    CreateMaterializedView {
-        stage: Box<CreateMaterializedViewStage>,
-        span: Span,
     },
 }
 

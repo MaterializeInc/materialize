@@ -21,13 +21,12 @@ use mz_catalog::durable::{
 use mz_catalog::expr_cache::ExpressionCacheHandle;
 use mz_environmentd::test_util::TestHarness;
 use mz_postgres_util::{PostgresError, batch_execute, query_one, sql};
-use tokio::io::AsyncReadExt;
 use tokio_postgres::error::SqlState;
 
 #[derive(Clone, Copy)]
 enum Conflict {
     Metadata,
-    Cancellation,
+    RepeatedMetadata,
     Structural,
 }
 
@@ -37,8 +36,8 @@ async fn metadata_conflict_preserves_prepared_mv_rewrite() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
-async fn repeated_metadata_conflicts_allow_ddl_progress_and_rewrite_cancellation() {
-    run(Conflict::Cancellation).await;
+async fn repeated_metadata_conflicts_leave_prepared_mv_rewrite_uncommitted() {
+    run(Conflict::RepeatedMetadata).await;
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
@@ -219,11 +218,6 @@ async fn run_inner(conflict: Conflict) {
         .await
         .expect("advance the timeline window before preparation");
 
-    let contender = if matches!(conflict, Conflict::Cancellation) {
-        Some(server.connect().await.unwrap())
-    } else {
-        None
-    };
     let observations = Arc::new(Mutex::new(Vec::new()));
     let (prepared_tx, mut prepared_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -238,7 +232,7 @@ async fn run_inner(conflict: Conflict) {
                 observations.push(observation.clone());
                 observations.len() == 1
             };
-            if first || matches!(conflict, Conflict::Cancellation) {
+            if first || matches!(conflict, Conflict::RepeatedMetadata) {
                 if prepared_tx.send(observation.clone()).is_ok() {
                     // Never leave the coordinator parked if the peer task fails.
                     if release_rx
@@ -255,8 +249,7 @@ async fn run_inner(conflict: Conflict) {
     });
 
     // No SELECT or open read transaction on the input can mask a missing
-    // preparation hold. The cancellation case also runs an unrelated no-op DDL
-    // to require admission progress while every target commit loses.
+    // preparation hold.
     let drop_index = batch_execute(&client, sql!("DROP INDEX rewrite_idx"));
     tokio::pin!(drop_index);
     let prepared = tokio::select! {
@@ -313,7 +306,7 @@ async fn run_inner(conflict: Conflict) {
             "unrelated holds must not mask preparation protection at {required}: {prepared:?}"
         );
         let successor = match conflict {
-            Conflict::Metadata | Conflict::Cancellation => {
+            Conflict::Metadata | Conflict::RepeatedMetadata => {
                 // Execution replacement is metadata-only, but cannot be absorbed
                 // as a compatible peer-grant prefix at transaction open.
                 let (replica, incarnation) = peer_execution.unwrap();
@@ -352,45 +345,14 @@ async fn run_inner(conflict: Conflict) {
     };
     let commit_started = std::time::Instant::now();
     release_tx.send(()).expect("release prepared commit");
-    let result = if matches!(conflict, Conflict::Cancellation) {
-        let other_ddl = batch_execute(
-            contender.as_ref().expect("cancellation contender"),
-            sql!("DROP INDEX IF EXISTS rewrite_missing"),
-        );
-        tokio::pin!(other_ddl);
-        let mut other_completed = false;
-        let mut cancel_queued = false;
+    let result = if matches!(conflict, Conflict::RepeatedMetadata) {
         loop {
             tokio::select! {
-                result = &mut other_ddl, if !other_completed => {
-                    result.expect("unrelated DDL must make progress during retries");
-                    other_completed = true;
-                    continue;
-                }
                 prepared = prepared_rx.recv() => {
                     prepared.expect("DROP observer must remain installed");
                 }
-                result = &mut drop_index => {
-                    assert!(cancel_queued, "DROP must retry before cancellation");
-                    break result;
-                }
+                result = &mut drop_index => break result,
             }
-            if other_completed && !cancel_queued {
-                let mut stream = tokio::net::TcpStream::connect(server.sql_local_addr())
-                    .await
-                    .unwrap();
-                client
-                    .cancel_token()
-                    .cancel_query_raw(&mut stream, tokio_postgres::NoTls)
-                    .await
-                    .unwrap();
-                // Pgwire synchronously enqueues CancelRequest before closing
-                // this stream, even while the observer parks the coordinator.
-                stream.read_to_end(&mut Vec::new()).await.unwrap();
-                cancel_queued = true;
-            }
-            // Every attempted commit must lose, including retries that race
-            // the queued cancellation. No particular backoff must service it.
             loop {
                 peer.sync_to_current_updates().await.unwrap();
                 let mut txn = match peer.transaction().await {
@@ -437,20 +399,30 @@ async fn run_inner(conflict: Conflict) {
         "peer commit rendezvous timed out"
     );
 
-    match conflict {
-        Conflict::Metadata => result.unwrap(),
-        Conflict::Cancellation => match result.unwrap_err() {
-            PostgresError::Postgres(error) => {
-                assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
-            }
-            error => panic!("expected query cancellation: {error}"),
-        },
-        Conflict::Structural => match result.unwrap_err() {
-            PostgresError::Postgres(error) => {
-                assert_eq!(error.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE));
-            }
-            error => panic!("expected DDL transaction race: {error}"),
-        },
+    let committed = match result {
+        Ok(()) => {
+            assert!(
+                matches!(conflict, Conflict::Metadata),
+                "DROP committed despite interference"
+            );
+            true
+        }
+        Err(PostgresError::Postgres(error)) => {
+            assert_eq!(error.code(), Some(&SqlState::T_R_SERIALIZATION_FAILURE));
+            false
+        }
+        Err(error) => panic!("expected SQL serialization failure: {error}"),
+    };
+    assert_eq!(committed, matches!(conflict, Conflict::Metadata));
+    for observation in observations.lock().unwrap().iter() {
+        assert_eq!(observation.selections[&mv], revision);
+        assert!(
+            observation
+                .active_holds
+                .get(&input)
+                .is_some_and(|held| *held <= required),
+            "protection must survive commit retries: {observation:?}"
+        );
     }
     // Read the committed outcome directly through the peer.
     loop {
@@ -462,37 +434,18 @@ async fn run_inner(conflict: Conflict) {
         };
         let actual = txn.get_written_plan(mv, &selection.build_version).unwrap();
         let index_exists = txn.get_items().any(|item| item.global_id == index);
-        match conflict {
-            Conflict::Metadata => {
-                assert!(!index_exists);
-                // Identity, not callback count, proves that the preparation
-                // made before the peer commit was the one durably selected.
-                assert_eq!(actual, prepared.selections[&mv]);
-                for observation in observations.lock().unwrap().iter() {
-                    assert!(
-                        observation
-                            .active_holds
-                            .get(&input)
-                            .is_some_and(|held| *held <= required),
-                        "protection must survive commit retries: {observation:?}"
-                    );
-                }
-            }
-            Conflict::Cancellation | Conflict::Structural => {
-                assert!(index_exists);
-                assert_eq!(actual, selection.revision);
-                if matches!(conflict, Conflict::Structural) {
-                    assert!(
-                        txn.get_databases()
-                            .any(|database| database.name == "rewrite_renamed")
-                    );
-                } else {
-                    assert!(
-                        txn.get_databases()
-                            .any(|database| database.name == "rewrite_unrelated")
-                    );
-                }
-            }
+        if committed {
+            assert!(!index_exists);
+            assert_eq!(actual, revision);
+        } else {
+            assert!(index_exists);
+            assert_eq!(actual, selection.revision);
+            let name = if matches!(conflict, Conflict::Structural) {
+                "rewrite_renamed"
+            } else {
+                "rewrite_unrelated"
+            };
+            assert!(txn.get_databases().any(|database| database.name == name));
         }
         break;
     }
@@ -500,7 +453,12 @@ async fn run_inner(conflict: Conflict) {
         "prepared rewrite durable outcome checked after {:?}",
         commit_started.elapsed()
     );
-    if matches!(conflict, Conflict::Metadata) {
+    if !matches!(conflict, Conflict::Structural) {
+        if !committed {
+            batch_execute(&client, sql!("DROP INDEX rewrite_idx"))
+                .await
+                .unwrap();
+        }
         let total: i64 = query_one(&client, sql!("SELECT total FROM rewrite_mv"), &[])
             .await
             .unwrap()

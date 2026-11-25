@@ -360,9 +360,31 @@ impl Coordinator {
         Box::pin(self.complete_catalog_transaction(None, committed, start)).await
     }
 
+    /// Retry only a definitive noncommit. Never abandon a submitted write or
+    /// replay completion effects. On exhaustion the client can retry the SQL.
+    pub(super) async fn commit_ordinary_ddl(
+        &mut self,
+        ctx: &mut ExecuteContext,
+        ops: &[Op],
+    ) -> Result<(), AdapterError> {
+        let revision = self.catalog().transient_revision();
+        let mut prepared = None;
+        for _ in 0..super::ORDINARY_DDL_ATTEMPTS {
+            if self
+                .try_catalog_transact_with_context(ctx, ops, &mut prepared)
+                .await?
+            {
+                return Ok(());
+            }
+            if self.catalog().transient_revision() != revision {
+                break;
+            }
+        }
+        Err(AdapterError::DDLTransactionRace)
+    }
+
     /// Attempts DDL once, retaining prepared selections and holds on metadata
-    /// contention. `false` means no write committed and the owner must yield
-    /// before calling again. A submitted write always reaches a definitive outcome.
+    /// contention. `false` means no write committed. A submitted write always reaches a definitive outcome.
     pub(super) async fn try_catalog_transact_with_context(
         &mut self,
         ctx: &mut ExecuteContext,
