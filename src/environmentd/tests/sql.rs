@@ -61,8 +61,6 @@ mod catalog_certification;
 mod comment_id_collision;
 #[path = "sql/index_timeline.rs"]
 mod index_timeline;
-#[path = "sql/prepared_rewrites.rs"]
-mod prepared_rewrites;
 
 /// A peer index selected only in another namespace must not block unrelated compute
 /// installation or SQL. Both indexes are admitted at birth, and retention advances

@@ -3727,6 +3727,14 @@ impl<'a> Transaction<'a> {
         index
     }
 
+    /// Index identities touched by the batch that have no surviving definition.
+    pub(crate) fn retired_index_ids(&self) -> impl Iterator<Item = GlobalId> + use<> {
+        let (index, touched) = self.pending_index_identities();
+        touched
+            .into_iter()
+            .filter(move |id| !index.contains_index(*id))
+    }
+
     /// Retires sparse bounds for index identities absent from the final batch.
     ///
     /// Call after staging all lifetime changes, before extracting adapter updates,
@@ -3734,13 +3742,11 @@ impl<'a> Transaction<'a> {
     /// Repeated calls are safe without intervening lifetime changes. Storage bound
     /// cleanup belongs to `delete_collection_metadata`.
     pub fn finalize_index_compaction_bounds(&mut self) {
-        let (index, touched) = self.pending_index_identities();
-        let retired = touched
-            .into_iter()
+        let retired = self
+            .retired_index_ids()
             .filter(|id| {
                 let key = StorageCollectionMetadataKey { id: *id };
-                !index.contains_index(*id)
-                    && self.storage_collection_metadata.get(&key).is_none()
+                self.storage_collection_metadata.get(&key).is_none()
                     && !self.storage_collection_metadata.initial.contains_key(&key)
             })
             .map(|id| CollectionCompactionBoundKey { id })

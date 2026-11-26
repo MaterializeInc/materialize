@@ -21,6 +21,7 @@ use mz_environmentd::test_util::TestHarness;
 use mz_postgres_util::{Sql, batch_execute, query, query_one, sql};
 use mz_repr::AdapterId;
 use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
 
 const POLL: Duration = Duration::from_millis(100);
 
@@ -200,6 +201,16 @@ async fn assert_contents(client: &Client, expected: i64) {
     assert_eq!(actual, expected, "actual scheduled MV contents");
 }
 
+async fn assert_drop_rejected(client: &Client, statement: Sql) {
+    let error = batch_execute(client, statement)
+        .await
+        .expect_err("DROP cannot remove a surviving writer's physical import");
+    let mz_postgres_util::PostgresError::Postgres(error) = error else {
+        panic!("expected SQL error, got {error}");
+    };
+    assert_eq!(error.code(), Some(&SqlState::DEPENDENT_OBJECTS_STILL_EXIST));
+}
+
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
 async fn real_plan_introspection() {
     tokio::time::timeout(Duration::from_secs(180), run())
@@ -287,6 +298,8 @@ async fn run() {
         "physical imports, one refresh, table/MV shards, no index shard"
     );
 
+    assert_drop_rejected(&client, sql!("DROP INDEX plan_idx")).await;
+
     batch_execute(&client, sql!("CREATE ADAPTER plan_peer (SIZE '1')"))
         .await
         .expect("declare distinct peer adapter");
@@ -343,40 +356,18 @@ async fn run() {
     assert_eq!(selection(&client, &writer).await, original);
     wait_for_refresh(&client, &writer, &original.birth).await;
 
-    // An index DROP must select a new physical plan without replacing storage.
-    batch_execute(&client, sql!("DROP INDEX plan_idx"))
-        .await
-        .expect("force real MV replan");
-    let replanned = selection(&client, &writer).await;
-    assert_eq!(
-        global_id(&client, "plan_mv").await,
-        writer,
-        "replan retains writer"
-    );
-    assert_ne!(
-        replanned.revision, original.revision,
-        "replan changes selected revision"
-    );
-    assert_eq!(
-        replanned.birth, original.birth,
-        "recovery must not replace birth"
-    );
-    assert_eq!(
-        replanned.schedule, original.schedule,
-        "replan retains schedule"
-    );
-    expected.retain(|r| r.0 != "dependency");
-    expected.push(("dependency".into(), writer.clone(), table.clone()));
-    expected.sort();
-    for c in [&client, &peer_client] {
+    // CASCADE follows logical dependencies. It does not remove this MV,
+    // whose SQL references the table rather than the index.
+    for c in [&peer_client, &client] {
+        assert_drop_rejected(c, sql!("DROP INDEX plan_idx CASCADE")).await;
+        assert_eq!(selection(c, &writer).await, original);
         assert_rows(
             c,
             &statement,
             &expected,
-            "direct MV-to-table import after DROP INDEX",
+            "rejection preserves imports and storage",
         )
         .await;
-        wait_for_refresh(c, &writer, &original.birth).await;
         assert_contents(c, 6).await;
     }
 
@@ -408,7 +399,8 @@ async fn run() {
         .expect("replacement refresh row")
         .clone();
     let mut expected = vec![
-        ("dependency".into(), replacement.clone(), table.clone()),
+        ("dependency".into(), index.clone(), table.clone()),
+        ("dependency".into(), replacement.clone(), index.clone()),
         refresh,
         ("shard".into(), table.clone(), table_shard),
         ("shard".into(), replacement.clone(), new_shard),
@@ -458,4 +450,13 @@ async fn run() {
         replaced
     );
     assert_contents(&peer_client, 7).await;
+
+    // Dropping the input and its logical dependents removes the reader and
+    // its physical import in the same statement.
+    batch_execute(&client, sql!("DROP TABLE plan_input CASCADE"))
+        .await
+        .expect("co-drop MV and index");
+    for c in [&client, &peer_client] {
+        assert_rows(c, &statement, &[], "co-drop removes all public rows").await;
+    }
 }

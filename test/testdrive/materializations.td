@@ -156,10 +156,15 @@ true
 
 > RESET cluster_replica
 
-# Unmaterialize data view.
-> DROP INDEX data_view_primary_idx
+! DROP INDEX data_view_primary_idx
+contains:cannot drop index "materialize.public.data_view_primary_idx": still depended upon by materialized view "materialize.public.test4"
 
-# Can continue to select from view that depends on the unmaterialized view.
+# Rebuild the reader without the index.
+> DROP MATERIALIZED VIEW test4
+> DROP INDEX data_view_primary_idx
+> CREATE MATERIALIZED VIEW test4 AS
+  SELECT b, max(a) FROM data_view GROUP BY b
+
 > SELECT * FROM test4
 b  max
 ------
@@ -229,8 +234,13 @@ b  c
 contains:index materialize.public.idx1 cannot be depended upon
 
 # If there exists a second primary index, dropping one primary index will not
-# unmaterialize the view.
+# unmaterialize the view. idx1 reads from test5_primary_idx, so it is dropped
+# first and recreated once test5_primary_idx is gone.
+> DROP INDEX idx1
+
 > DROP INDEX test5_primary_idx
+
+> CREATE INDEX idx1 ON test5(c)
 
 ? EXPLAIN OPTIMIZED PLAN AS VERBOSE TEXT FOR SELECT * FROM test5
 Explained Query (fast path):
@@ -369,9 +379,11 @@ true
 
 > RESET cluster_replica
 
-# Delete the first copy of the same index and ensure everything selects as
-# normal.
-> DROP INDEX data_view_idx
+# Even with its wrapper gone, the duplicate still reads the original trace.
+! DROP INDEX data_view_idx
+contains:cannot drop index "materialize.public.data_view_idx": still depended upon by index "materialize.public.data_view_idx2"
+
+> DROP INDEX data_view_idx2
 
 > SELECT * from data_view
 a b
@@ -436,7 +448,9 @@ mat_data          kafka     ${arg.single-replica-cluster}  ""
 
 > CREATE DEFAULT INDEX ON mat_data
 
-> DROP INDEX mat_data_primary_idx
+# mat_data_primary_idx1 reads from mat_data_primary_idx, so it is the one
+# dropped here.
+> DROP INDEX mat_data_primary_idx1
 
 > SELECT a+b from mat_data_tbl
 -1
@@ -464,7 +478,7 @@ c  d
 -2 -1
 
 # Unmaterialize source.
-> DROP INDEX mat_data_primary_idx1
+> DROP INDEX mat_data_primary_idx
 
 # Still works.
 > SELECT * from mat_data_tbl
@@ -528,9 +542,6 @@ c    d
 
 # Check arrangements, seeing new arrangements can mean a significant increase
 # in memory consumptions and should be understood before adapting the values.
-# Include retained physical dataflows even after their catalog exports are dropped.
-# data_view_idx2 retains data_view_idx's trace. test4 consumes its producer as a
-# stream, so dropping data_view_primary_idx releases its last trace-sharing handle.
 # Live MVs also need their export identities: their internal build IDs are transient.
 > SET cluster_replica = r1
 

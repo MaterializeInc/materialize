@@ -29,7 +29,7 @@ use mz_ore::retry::Retry;
 use mz_ore::task;
 use mz_repr::adt::numeric::Numeric;
 use mz_repr::{CatalogItemId, GlobalId};
-use mz_sql::catalog::CatalogSchema;
+use mz_sql::catalog::{CatalogItem as _, CatalogSchema};
 use mz_sql::names::ResolvedDatabaseSpecifier;
 use mz_sql::plan::ConnectionDetails;
 use mz_sql::session::metadata::SessionMetadata;
@@ -67,50 +67,24 @@ type CommittedCatalogTransaction = (
     crate::ReadHolds,
 );
 
-/// Retained DDL preparation and input holds, but no unfinished catalog publication.
+/// Retained DDL preparation, but no unfinished catalog publication.
 /// Reuse requires the same planning revision and protection incarnation. Each
 /// commit attempt rebuilds creator protection against the current catalog.
 pub(super) struct CatalogTransactionState {
     preparation: CatalogPreparation,
     ops: Vec<Op>,
-    _protection: Vec<crate::ReadHolds>,
     revision: u64,
     incarnation: Option<u64>,
     initial_write_ts: Option<mz_catalog::durable::CatalogCommitTimestamp>,
     rewritten_objects: Vec<String>,
     webhook_sources_to_restart: BTreeSet<CatalogItemId>,
-    observer: Option<(
-        crate::test_util::Observer,
-        BTreeMap<GlobalId, mz_repr::Timestamp>,
-    )>,
 }
 
 // Preparation owns candidate plans, unselected immutable publication and granted
 // tokens, never an unfinished catalog publication. Only Complete may enter the commit path.
 enum CatalogPreparation {
-    Rewrites(Option<Box<WrittenPlanRewrites>>),
     ReplicaMetrics(Option<super::metric_sink::ReplicaMetricPreparation>),
     Complete,
-}
-
-struct WrittenPlanRewrites {
-    candidate: Arc<catalog::CatalogState>,
-    build: String,
-    revisions: BTreeMap<GlobalId, uuid::Uuid>,
-    plans: BTreeMap<GlobalId, mz_catalog::expr_cache::GlobalExpressions>,
-    replacements: BTreeMap<GlobalId, mz_catalog::expr_cache::GlobalExpressions>,
-    protection: Vec<crate::ReadHolds>,
-    current: Option<WrittenPlanRewrite>,
-}
-
-struct WrittenPlanRewrite {
-    id: GlobalId,
-    cluster: ClusterId,
-    required: Option<mz_repr::Timestamp>,
-    indexes: BTreeSet<GlobalId>,
-    config: crate::optimize::OptimizerConfig,
-    replacement: Option<mz_catalog::expr_cache::GlobalExpressions>,
-    request: Option<super::read_protection::ReadProtectionRequest>,
 }
 
 impl std::fmt::Debug for CatalogTransactionState {
@@ -127,21 +101,15 @@ impl CatalogTransactionState {
     }
 
     #[cfg(test)]
-    pub(super) fn with_test_protection(
-        ops: Vec<Op>,
-        protection: crate::ReadHolds,
-        revision: u64,
-    ) -> Self {
+    pub(super) fn for_test(ops: Vec<Op>, revision: u64) -> Self {
         Self {
             preparation: CatalogPreparation::Complete,
             ops,
-            _protection: vec![protection],
             revision,
             incarnation: None,
             initial_write_ts: None,
             rewritten_objects: Vec::new(),
             webhook_sources_to_restart: BTreeSet::new(),
-            observer: None,
         }
     }
 }
@@ -399,8 +367,7 @@ impl Coordinator {
         else {
             return Ok(false);
         };
-        // Keep the selected plans' input holds through committed completion.
-        let _prepared = prepared.take();
+        prepared.take();
         Box::pin(self.complete_catalog_transaction(Some(ctx), committed, start)).await?;
         Ok(true)
     }
@@ -421,7 +388,7 @@ impl Coordinator {
             return Ok(false);
         };
         // Effects are consumed only after a definitive commit. A retry retains
-        // both the closures and the prepared plans' input protection.
+        // both the closures and the prepared catalog operations.
         let _prepared = prepared.take();
         let side_effects = std::mem::take(side_effects);
         Box::pin(self.complete_catalog_transaction_with_side_effects(
@@ -872,14 +839,14 @@ impl Coordinator {
         }
     }
 
-    /// Prepare own-build replacements against the post-DDL catalog. These selections
-    /// change recovery and EXPLAIN state, not the running dataflows.
-    async fn begin_written_plan_rewrites(
+    /// Check surviving selections against the post-DDL catalog. Only item versions
+    /// and optimizer notices may change without creating a new execution plan.
+    async fn update_written_plan_metadata(
         &self,
         conn_id: Option<&ConnectionId>,
-        ops: &[Op],
+        ops: &mut Vec<Op>,
         write_ts: mz_repr::Timestamp,
-    ) -> Result<Option<Box<WrittenPlanRewrites>>, AdapterError> {
+    ) -> Result<Vec<String>, AdapterError> {
         if !self.catalog().state().catalog_read_protection_enabled()
             || !ops.iter().any(|op| match op {
                 Op::DropObjects(objects) => objects.iter().any(|object| {
@@ -906,10 +873,8 @@ impl Coordinator {
                 _ => false,
             })
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        // Selections are validated after their plans have been repaired. A new
-        // object's first candidate can itself import something removed by this DDL.
         let candidate_ops = ops
             .iter()
             .filter(|op| !matches!(op, Op::SetWrittenPlan { .. }))
@@ -934,7 +899,7 @@ impl Coordinator {
                 write_ts,
             )
             .await?;
-        let candidate = Arc::new(candidate);
+
         let build = candidate.written_plan_namespace();
         let mut revisions: BTreeMap<_, _> = candidate
             .written_plans()
@@ -960,7 +925,7 @@ impl Coordinator {
         }
         revisions.retain(|id, _| candidate.try_get_entry_by_global_id(id).is_some());
         if revisions.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let plans = self
             .catalog()
@@ -973,343 +938,106 @@ impl Coordinator {
             .await?;
         if plans.len() != revisions.len() {
             return Err(AdapterError::internal(
-                "rewrite maintained plans",
+                "validate selected plans",
                 "selected plan is missing",
             ));
         }
-        Ok(Some(Box::new(WrittenPlanRewrites {
-            candidate,
-            build,
-            revisions,
-            plans,
-            replacements: BTreeMap::new(),
-            protection: Vec::new(),
-            current: None,
-        })))
-    }
-
-    async fn resume_written_plan_rewrites(
-        &mut self,
-        ops: &mut Vec<Op>,
-        planning_revision: u64,
-        rewrites: &mut WrittenPlanRewrites,
-    ) -> Result<bool, AdapterError> {
-        use crate::optimize::{OptimizerConfig, dataflows::ComputeInstanceSnapshot};
-        use mz_repr::optimize::OverrideFrom;
-
-        let candidate = Arc::clone(&rewrites.candidate);
-        let build = &rewrites.build;
-        let revisions = &rewrites.revisions;
-        let replacements = &mut rewrites.replacements;
-        let protection = &mut rewrites.protection;
-        let client = self
-            .query_client
-            .clone()
-            .expect("protected writer has a query client");
-        loop {
-            let mut current = if let Some(current) = rewrites.current.take() {
-                current
-            } else {
-                let Some((id, mut plan)) = rewrites.plans.pop_first() else {
-                    return Ok(true);
-                };
-                let entry = candidate.get_entry_by_global_id(&id);
-                if let CatalogItem::MaterializedView(mv) = entry.item()
-                    && mv.global_id_writes() != id
-                {
-                    ops.push(Op::SetWrittenPlan {
-                        introspection: Default::default(),
-                        id,
-                        build_version: build.clone(),
-                        expected_revision: Some(revisions[&id]),
-                        revision: None,
-                        imports: BTreeSet::new(),
-                        replica_owner: None,
-                    });
-                    continue;
-                }
-                let version = match entry.item() {
-                    CatalogItem::MaterializedView(mv) => {
-                        mz_catalog::expr_cache::latest_item_version(&mv.collections)
-                    }
-                    _ => mz_repr::RelationVersion::root(),
-                };
-                let version_changed = plan.item_version != version;
-                plan.item_version = version;
-                if plan
-                    .collection_imports()
-                    .all(|input| candidate.try_get_entry_by_global_id(input).is_some())
-                {
-                    let previous = plan.dataflow_metainfos.optimizer_notices.len();
-                    plan.dataflow_metainfos.optimizer_notices.retain(|notice| {
-                        notice.dependencies.iter().all(|input| {
-                            candidate
-                                .try_get_entry_by_global_id(input)
-                                .is_some_and(|current| {
-                                    // Replacement can retain a GlobalId under another item.
-                                    // The writer has both catalog states and retracts the
-                                    // old item's notices while committing the replacement.
-                                    self.catalog()
-                                        .try_get_entry_by_global_id(input)
-                                        .is_none_or(|previous| previous.id() == current.id())
-                                })
-                        })
-                    });
-                    if version_changed
-                        || plan.dataflow_metainfos.optimizer_notices.len() != previous
-                    {
-                        replacements.insert(id, plan);
-                    }
-                    continue;
-                }
-                let (cluster, required) = match entry.item() {
-                    CatalogItem::Index(index) => {
-                        let bound = candidate.collection_compaction_bounds().get(&id);
-                        if bound.is_none()
-                            && self.catalog().try_get_entry_by_global_id(&id).is_some()
-                        {
-                            return Err(AdapterError::internal(
-                                "rewrite index plan",
-                                format!("index {id} has no admitted compaction bound"),
-                            ));
-                        }
-                        // A new index can lose an optimizer-only import before its
-                        // creation commits. Its replacement plan is admitted at birth.
-                        (
-                            index.cluster_id,
-                            bound.and_then(|bound| bound.as_option().copied()),
-                        )
-                    }
-                    CatalogItem::MaterializedView(mv) => (
-                        mv.cluster_id,
-                        candidate
-                            .maintained_read_requirements()
-                            .get(&id)
-                            .and_then(|r| r.frontier),
-                    ),
-                    CatalogItem::MetricSink(sink) => (sink.cluster_id, None),
-                    _ => continue,
-                };
-                let indexes = if let Some(required) = required {
-                    let target = match entry.item() {
-                        CatalogItem::MaterializedView(mv) => mv.target_replica,
-                        _ => None,
-                    };
-                    client.maintained_indexes_at(&candidate, cluster, target, required)
-                } else {
-                    let use_catalog_candidates = matches!(entry.item(), CatalogItem::Index(_));
-                    let observed = client.observed_instance_snapshot(self.catalog(), cluster);
-                    candidate
-                        .get_entries()
-                        .filter_map(|(_, entry)| match entry.item() {
-                            CatalogItem::Index(index) if index.cluster_id == cluster => {
-                                Some(index.global_id())
-                            }
-                            _ => None,
-                        })
-                        .filter(|id| use_catalog_candidates || observed.contains_collection(id))
-                        .collect()
-                };
-                let mut config = OptimizerConfig::from(candidate.system_config())
-                    .override_from(&candidate.get_cluster(cluster).config.features())
-                    .override_from(&candidate.cluster_scoped_optimizer_overrides(cluster));
-                if matches!(entry.item(), CatalogItem::Index(_)) {
-                    // A set of rewritten indexes must not select themselves or each
-                    // other cyclically. Reuse the optimizer's reconstruction ordering.
-                    config.replan = Some(id);
-                }
-                WrittenPlanRewrite {
-                    id,
-                    cluster,
-                    required,
-                    indexes,
-                    config,
-                    replacement: None,
-                    request: None,
-                }
-            };
-            let id = current.id;
-            let cluster = current.cluster;
+        let mut blocked = BTreeMap::<String, BTreeSet<(String, String)>>::new();
+        let mut replacements = BTreeMap::new();
+        for (id, mut plan) in plans {
             let entry = candidate.get_entry_by_global_id(&id);
-            loop {
-                let mut required = current.required;
-                let indexes = &mut current.indexes;
-                if current.replacement.is_none() {
-                    let snapshot =
-                        ComputeInstanceSnapshot::new_from_parts(cluster, indexes.clone());
-                    let replacement = match entry.item() {
-                        CatalogItem::Index(index) => self.build_index_dataflow_plan(
-                            Arc::clone(&candidate),
-                            entry.name(),
-                            index,
-                            snapshot,
-                            current.config.clone(),
-                        )?,
-                        CatalogItem::MaterializedView(mv) => self
-                            .build_materialized_view_dataflow_plan(
-                                Arc::clone(&candidate),
-                                entry.name(),
-                                mv,
-                                snapshot,
-                                current.config.clone(),
-                            )?,
-                        CatalogItem::MetricSink(sink) => self.build_metric_sink_dataflow_plan(
-                            Arc::clone(&candidate),
-                            entry.name(),
-                            sink,
-                            snapshot,
-                            current.config.clone(),
-                        )?,
-                        _ => unreachable!("filtered maintained object"),
-                    };
-                    current.replacement = Some(replacement);
+            if let CatalogItem::MaterializedView(mv) = entry.item()
+                && mv.global_id_writes() != id
+            {
+                ops.push(Op::SetWrittenPlan {
+                    introspection: Default::default(),
+                    id,
+                    build_version: build.clone(),
+                    expected_revision: Some(revisions[&id]),
+                    revision: None,
+                    imports: BTreeSet::new(),
+                    replica_owner: None,
+                });
+                continue;
+            }
+            let version = match entry.item() {
+                CatalogItem::MaterializedView(mv) => {
+                    mz_catalog::expr_cache::latest_item_version(&mv.collections)
                 }
-                if let Some(required_ts) = required {
-                    if current.request.is_none() {
-                        let replacement = current.replacement.as_ref().expect("optimized above");
-                        let mut imports = crate::optimize::dataflows::dataflow_import_id_bundle(
-                            &replacement.physical_plan,
-                            cluster,
-                        );
-                        // Match the dependency metadata stored with the selection.
-                        imports.extend(&crate::optimize::dataflows::dataflow_import_id_bundle(
-                            &replacement.global_mir,
-                            cluster,
-                        ));
-                        // Collections born in this transaction cannot be opened through
-                        // the live catalog. Their birth permissions and the consumer's
-                        // requirement commit together. Only existing inputs need a
-                        // client grant across preparation and commit.
-                        imports
-                            .storage_ids
-                            .retain(|id| self.catalog().try_get_entry_by_global_id(id).is_some());
-                        if imports.is_empty() {
-                            replacements
-                                .insert(id, current.replacement.take().expect("optimized above"));
-                            break;
-                        }
-                        current.request = Some(super::read_protection::ReadProtectionRequest::new(
-                            client.protection.incarnation(),
-                            imports,
-                            Some(required_ts),
-                        ));
-                    }
-                    let request = current.request.as_mut().expect("request initialized above");
-                    let grant = self.try_client_read_protection(request, || false).await?;
-                    // Even a successful acquisition can refresh definitions. Never
-                    // use a candidate planned against a different structural prefix.
-                    if self.catalog().transient_revision() != planning_revision {
+                _ => mz_repr::RelationVersion::root(),
+            };
+            let version_changed = plan.item_version != version;
+            plan.item_version = version;
+            for input in plan.collection_imports() {
+                if candidate.try_get_entry_by_global_id(input).is_none() {
+                    let Some(index) = self.catalog().try_get_entry_by_global_id(input) else {
+                        return Err(AdapterError::DDLTransactionRace);
+                    };
+                    if !matches!(index.item(), CatalogItem::Index(_)) {
                         return Err(AdapterError::DDLTransactionRace);
                     }
-                    let Some((holds, _)) = grant else {
-                        rewrites.current = Some(current);
-                        return Ok(false);
-                    };
-                    let since = holds.least_valid_read();
-                    let mut readable = since.as_option().is_some_and(|since| *since <= required_ts);
-                    if !readable {
-                        // Acquisition can observe compaction after the candidate
-                        // snapshot. Only the owner's committed requirement may
-                        // justify newer history, never the import's readable floor.
-                        self.refresh_catalog(None).await?;
-                        if self.catalog().transient_revision() != planning_revision {
-                            return Err(AdapterError::DDLTransactionRace);
-                        }
-                        required = match entry.item() {
-                            CatalogItem::Index(_) => self
-                                .catalog()
-                                .state()
-                                .collection_compaction_bounds()
-                                .get(&id)
-                                .ok_or_else(|| {
-                                    AdapterError::internal(
-                                        "rewrite index plan",
-                                        format!("index {id} has no admitted compaction bound"),
-                                    )
-                                })?
-                                .as_option()
-                                .copied(),
-                            CatalogItem::MaterializedView(_) => {
-                                self.catalog()
-                                    .state()
-                                    .maintained_read_requirements()
-                                    .get(&id)
-                                    .ok_or_else(|| {
-                                        AdapterError::internal(
-                                            "rewrite materialized view plan",
-                                            format!(
-                                                "materialized view {id} has no read requirement"
-                                            ),
-                                        )
-                                    })?
-                                    .frontier
-                            }
-                            _ => unreachable!("protected rewrite owner"),
-                        };
-                        readable = required.is_none_or(|required| {
-                            since.as_option().is_some_and(|since| *since <= required)
-                        });
-                    }
-                    if !readable {
-                        let previous = indexes.len();
-                        let target = match entry.item() {
-                            CatalogItem::MaterializedView(mv) => mv.target_replica,
-                            _ => None,
-                        };
-                        let eligible = client.maintained_indexes_at(
-                            self.catalog().state(),
-                            cluster,
-                            target,
-                            required.expect("an unreadable rewrite has a required frontier"),
-                        );
-                        indexes.retain(|id| eligible.contains(id));
-                        if indexes.len() == previous {
-                            return Err(AdapterError::DDLTransactionRace);
-                        }
-                        current.required = required;
-                        current.replacement = None;
-                        current.request = None;
-                        continue;
-                    }
-                    protection.push(holds);
+                    blocked
+                        .entry(
+                            self.catalog()
+                                .resolve_full_name(index.name(), conn_id)
+                                .to_string(),
+                        )
+                        .or_default()
+                        .insert((
+                            entry.item_type().to_string(),
+                            candidate
+                                .resolve_full_name(entry.name(), conn_id)
+                                .to_string(),
+                        ));
                 }
-                replacements.insert(id, current.replacement.take().expect("optimized above"));
-                break;
+            }
+            let previous = plan.dataflow_metainfos.optimizer_notices.len();
+            plan.dataflow_metainfos.optimizer_notices.retain(|notice| {
+                notice.dependencies.iter().all(|input| {
+                    candidate
+                        .try_get_entry_by_global_id(input)
+                        .is_some_and(|current| {
+                            // Replacement can retain a GlobalId under another item.
+                            // The writer has both catalog states and retracts the
+                            // old item's notices while committing the replacement.
+                            self.catalog()
+                                .try_get_entry_by_global_id(input)
+                                .is_none_or(|previous| previous.id() == current.id())
+                        })
+                })
+            });
+            if version_changed || plan.dataflow_metainfos.optimizer_notices.len() != previous {
+                replacements.insert(id, plan);
             }
         }
-    }
-
-    async fn finish_written_plan_rewrites(
-        &self,
-        conn_id: Option<&ConnectionId>,
-        ops: &mut Vec<Op>,
-        rewrites: WrittenPlanRewrites,
-    ) -> Result<(Vec<crate::ReadHolds>, Vec<String>), AdapterError> {
-        let rewritten_objects = rewrites
-            .replacements
+        if !blocked.is_empty() {
+            return Err(AdapterError::IndexInUse {
+                blocked: blocked
+                    .into_iter()
+                    .map(|(name, readers)| (name, readers.into_iter().collect()))
+                    .collect(),
+            });
+        }
+        let rewritten_objects = replacements
             .keys()
             .map(|id| {
-                rewrites
-                    .candidate
-                    .resolve_full_name(
-                        rewrites.candidate.get_entry_by_global_id(id).name(),
-                        conn_id,
-                    )
+                candidate
+                    .resolve_full_name(candidate.get_entry_by_global_id(id).name(), conn_id)
                     .to_string()
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        if !rewrites.replacements.is_empty() {
+        if !replacements.is_empty() {
             ops.retain(|op| match op {
                 Op::SetWrittenPlan {
                     id, build_version, ..
-                } => build_version != &rewrites.build || !rewrites.replacements.contains_key(id),
+                } => build_version != &build || !replacements.contains_key(id),
                 _ => true,
             });
-            ops.extend(self.catalog().write_plans(rewrites.replacements).await?);
+            ops.extend(self.catalog().write_plans(replacements).await?);
         }
-        Ok((rewrites.protection, rewritten_objects))
+        Ok(rewritten_objects)
     }
 
     async fn begin_catalog_transaction(
@@ -1402,20 +1130,10 @@ impl Coordinator {
             }
         }
 
-        let prepared_observer =
-            crate::test_util::prepared_rewrite_observer(&self.catalog().config().environment_id)
-                .map(|observer| {
-                    let baseline = self
-                        .query_client
-                        .as_ref()
-                        .map(|client| client.protection.active_frontiers())
-                        .unwrap_or_default();
-                    (observer, baseline)
-                });
         let revision = self.catalog().transient_revision();
-        let rewrites = Box::pin(self.begin_written_plan_rewrites(
+        let rewritten_objects = Box::pin(self.update_written_plan_metadata(
             conn_id,
-            &ops,
+            &mut ops,
             oracle_write_ts.lower_bound(),
         ))
         .wall_time()
@@ -1423,18 +1141,16 @@ impl Coordinator {
         .await?;
 
         Ok(CatalogTransactionState {
-            preparation: CatalogPreparation::Rewrites(rewrites),
+            preparation: CatalogPreparation::ReplicaMetrics(None),
             ops,
-            _protection: Vec::new(),
             revision,
             incarnation: self
                 .query_client
                 .as_ref()
                 .map(|client| client.protection.incarnation()),
             initial_write_ts: Some(oracle_write_ts),
-            rewritten_objects: Vec::new(),
+            rewritten_objects,
             webhook_sources_to_restart,
-            observer: prepared_observer,
         })
     }
 
@@ -1445,25 +1161,11 @@ impl Coordinator {
         if self.catalog().transient_revision() != prepared.revision {
             return Err(AdapterError::DDLTransactionRace);
         }
-        // Incarnation validity is needed when retaining rewrite work or grants.
-        // Unprotected and metadata-only initialization keep their own admission.
-        if prepared._protection.is_empty()
-            && !matches!(prepared.preparation, CatalogPreparation::Rewrites(Some(_)))
-        {
-            return Ok(());
-        }
-        if let Some(incarnation) = prepared.incarnation {
-            let client = self.query_client.as_ref().ok_or(AdapterError::ReadOnly)?;
-            if client.protection.incarnation() != incarnation {
-                return Err(AdapterError::CatalogSnapshotChanged);
-            }
-            self.validate_query_client_execution();
-        }
         Ok(())
     }
 
     async fn resume_catalog_preparation(
-        &mut self,
+        &self,
         conn_id: Option<&ConnectionId>,
         prepared: &mut CatalogTransactionState,
         retry_inline: bool,
@@ -1473,38 +1175,8 @@ impl Coordinator {
         }
         self.validate_catalog_preparation(prepared)?;
         let phase_seconds = self.metrics.catalog_transact_phase_seconds.clone();
-        if let CatalogPreparation::Rewrites(rewrites) = &mut prepared.preparation {
-            if let Some(rewrites) = rewrites
-                && !Box::pin(self.resume_written_plan_rewrites(
-                    &mut prepared.ops,
-                    prepared.revision,
-                    rewrites,
-                ))
-                .wall_time()
-                .observe(phase_seconds.with_label_values(&["written_plan_preparation"]))
-                .await?
-            {
-                return Ok(false);
-            }
-            self.validate_catalog_preparation(prepared)?;
-            let CatalogPreparation::Rewrites(rewrites) = std::mem::replace(
-                &mut prepared.preparation,
-                CatalogPreparation::ReplicaMetrics(None),
-            ) else {
-                unreachable!("rewrites phase checked above")
-            };
-            if let Some(rewrites) = rewrites {
-                let (holds, names) = self
-                    .finish_written_plan_rewrites(conn_id, &mut prepared.ops, *rewrites)
-                    .wall_time()
-                    .observe(phase_seconds.with_label_values(&["written_plan_preparation"]))
-                    .await?;
-                prepared._protection = holds;
-                prepared.rewritten_objects = names;
-            }
-        }
         let CatalogPreparation::ReplicaMetrics(retained) = &mut prepared.preparation else {
-            unreachable!("rewrites completed above")
+            unreachable!("complete preparation returned above");
         };
         let complete = Box::pin(
             self.prepare_replica_metric_sinks(
@@ -1712,7 +1384,6 @@ impl Coordinator {
 
         let rewritten_objects = &mut prepared.rewritten_objects;
         let webhook_sources_to_restart = &mut prepared.webhook_sources_to_restart;
-        let prepared_observer = &prepared.observer;
 
         // Metadata publication does not invalidate immutable plans or their
         // held inputs. Retry commit validation against the refreshed prefix,
@@ -1720,34 +1391,6 @@ impl Coordinator {
         // return to the outer loop's planning-conflict policy.
         let prepared_revision = prepared.revision;
         let result = loop {
-            if !rewritten_objects.is_empty()
-                && let Some((observer, baseline)) = prepared_observer
-            {
-                let selections = ops
-                    .iter()
-                    .filter_map(|op| match op {
-                        Op::SetWrittenPlan {
-                            id,
-                            revision: Some(revision),
-                            ..
-                        } => Some((*id, *revision)),
-                        _ => None,
-                    })
-                    .collect();
-                observer(&crate::test_util::PreparedRewriteObservation {
-                    selections,
-                    active_holds_before_preparation: baseline.clone(),
-                    incarnation: self
-                        .query_client
-                        .as_ref()
-                        .map(|client| client.protection.incarnation()),
-                    active_holds: self
-                        .query_client
-                        .as_ref()
-                        .map(|client| client.protection.active_frontiers())
-                        .unwrap_or_default(),
-                });
-            }
             let incarnation = self
                 .query_client
                 .as_ref()

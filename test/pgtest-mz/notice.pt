@@ -14,8 +14,7 @@ ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"DROP ROLE"}
 ReadyForQuery {"status":"I"}
 
-# Assert notice severity and SQLSTATE. Rewritten object lists can depend on
-# which access paths remain in use.
+# Refused drops report SQLSTATE 2BP01 and name the live readers.
 # Keep the indexes needed by MVs readable at their logical-input timestamps,
 # not just at the current time when the readiness check completes.
 
@@ -66,9 +65,11 @@ send
 Query {"query": "create materialized view mv1 as select * from t where b=7"}
 Query {"query": "create view v1 as select * from t union select * from t"}
 Query {"query": "create index v1_idx_a on v1(a)"}
+Query {"query": "drop index t_idx_a"}
 Query {"query": "drop index v1_idx_a"}
 Query {"query": "drop index t_idx_a"}
 Query {"query": "drop materialized view mv1"}
+Query {"query": "drop index t_idx_a"}
 Query {"query": "create index v1_idx_a on v1(a)"}
 Query {"query": "create materialized view mv2 as select * from t where a=5"}
 Query {"query": "drop index v1_idx_a"}
@@ -76,7 +77,9 @@ Query {"query": "drop materialized view mv2"}
 Query {"query": "create index t_idx_a on t(a) with (retain history = for '1h')"}
 ----
 
-until err_field_typs=SC
+until err_field_typs=SCM
+ReadyForQuery
+ReadyForQuery
 ReadyForQuery
 ReadyForQuery
 ReadyForQuery
@@ -95,12 +98,15 @@ CommandComplete {"tag":"CREATE VIEW"}
 ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"CREATE INDEX"}
 ReadyForQuery {"status":"I"}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"2BP01"},{"typ":"M","value":"cannot drop index \"materialize.public.t_idx_a\": still depended upon by index \"materialize.public.v1_idx_a\", materialized view \"materialize.public.mv1\""}]}
+ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"DROP INDEX"}
 ReadyForQuery {"status":"I"}
-NoticeResponse {"fields":[{"typ":"S","value":"NOTICE"},{"typ":"C","value":"00000"}]}
-CommandComplete {"tag":"DROP INDEX"}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"2BP01"},{"typ":"M","value":"cannot drop index \"materialize.public.t_idx_a\": still depended upon by materialized view \"materialize.public.mv1\""}]}
 ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"DROP MATERIALIZED VIEW"}
+ReadyForQuery {"status":"I"}
+CommandComplete {"tag":"DROP INDEX"}
 ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"CREATE INDEX"}
 ReadyForQuery {"status":"I"}
@@ -145,13 +151,15 @@ ReadyForQuery {"status":"I"}
 send
 Query {"query": "create materialized view mv2 as select * from t where a=5"}
 Query {"query": "drop index t_idx_a"}
-Query {"query": "create index t_idx_a on t(a)"}
+Query {"query": "drop materialized view mv2"}
 Query {"query": "create index v1_idx_a on v1(a)"}
 Query {"query": "drop index t_idx_a"}
 Query {"query": "drop index v1_idx_a"}
+Query {"query": "drop index t_idx_a"}
 ----
 
-until err_field_typs=SC
+until err_field_typs=SCM
+ReadyForQuery
 ReadyForQuery
 ReadyForQuery
 ReadyForQuery
@@ -161,14 +169,14 @@ ReadyForQuery
 ----
 CommandComplete {"tag":"CREATE MATERIALIZED VIEW"}
 ReadyForQuery {"status":"I"}
-NoticeResponse {"fields":[{"typ":"S","value":"NOTICE"},{"typ":"C","value":"00000"}]}
-CommandComplete {"tag":"DROP INDEX"}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"2BP01"},{"typ":"M","value":"cannot drop index \"materialize.public.t_idx_a\": still depended upon by materialized view \"materialize.public.mv2\""}]}
+ReadyForQuery {"status":"I"}
+CommandComplete {"tag":"DROP MATERIALIZED VIEW"}
 ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"CREATE INDEX"}
 ReadyForQuery {"status":"I"}
-CommandComplete {"tag":"CREATE INDEX"}
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"2BP01"},{"typ":"M","value":"cannot drop index \"materialize.public.t_idx_a\": still depended upon by index \"materialize.public.v1_idx_a\""}]}
 ReadyForQuery {"status":"I"}
-NoticeResponse {"fields":[{"typ":"S","value":"NOTICE"},{"typ":"C","value":"00000"}]}
 CommandComplete {"tag":"DROP INDEX"}
 ReadyForQuery {"status":"I"}
 CommandComplete {"tag":"DROP INDEX"}

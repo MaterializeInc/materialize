@@ -1519,15 +1519,9 @@ fn memory_burst(
 mod tests {
     use super::*;
 
-    fn apply_fixture() -> (
-        Vec<Decision>,
-        Box<PreparedClusterApply>,
-        mpsc::UnboundedReceiver<(mz_repr::GlobalId, timely::progress::ChangeBatch<Timestamp>)>,
-    ) {
+    fn apply_fixture() -> (Vec<Decision>, Box<PreparedClusterApply>) {
         use mz_adapter_types::cluster_state::ClusterSchedule;
         use mz_compute_types::config::ComputeReplicaLogging;
-        use mz_storage_types::read_holds::ReadHold;
-        use timely::progress::Antichain;
 
         let cluster_id = ClusterId::User(1);
         let replica_id = ReplicaId::User(2);
@@ -1561,14 +1555,7 @@ mod tests {
                 replica_id,
             },
         ];
-        let (changes, rx) = mpsc::unbounded_channel();
-        let id = mz_repr::GlobalId::User(3);
-        let mut holds = crate::ReadHolds::new();
-        holds.storage_holds.insert(
-            id,
-            ReadHold::with_channel(id, Antichain::from_elem(Timestamp::from(42)), changes),
-        );
-        let transaction = CatalogTransactionState::with_test_protection(ops.clone(), holds, 17);
+        let transaction = CatalogTransactionState::for_test(ops.clone(), 17);
         (
             decisions,
             Box::new(PreparedClusterApply {
@@ -1576,13 +1563,12 @@ mod tests {
                 ops,
                 transaction: Some(transaction),
             }),
-            rx,
         )
     }
 
     #[mz_ore::test(tokio::test(start_paused = true))]
     async fn policy_apply_retains_preparation_between_turns() {
-        let (decisions, mut prepared, mut changes) = apply_fixture();
+        let (decisions, mut prepared) = apply_fixture();
         let (internal_cmd_tx, mut requests) = mpsc::unbounded_channel();
         let mut ctx = CoordCtx {
             internal_cmd_tx,
@@ -1619,7 +1605,6 @@ mod tests {
                 requests.try_recv().is_err(),
                 "backoff must yield instead of spinning"
             );
-            assert!(changes.try_recv().is_err(), "input hold remains owned");
             tokio::time::advance(Duration::from_millis(1)).await;
             let Some(Message::ClusterControllerRequest(ClusterControllerRequest::Apply {
                 work: ClusterApplyWork::Prepared(retained),
@@ -1652,18 +1637,8 @@ mod tests {
                     }
                 ]
             ));
-            assert!(
-                changes.try_recv().is_err(),
-                "transferring preparation must not release or reacquire holds"
-            );
         }
         drop(prepared);
-        let (id, mut release) = changes.try_recv().expect("owner drop releases input hold");
-        assert_eq!(id, mz_repr::GlobalId::User(3));
-        assert_eq!(
-            release.drain().collect::<Vec<_>>(),
-            vec![(Timestamp::from(42), -1)]
-        );
         tx.send(ClusterApplyResponse::Complete(ApplyOutcome::Applied))
             .expect("live policy owner");
         assert_eq!(task.await, ApplyOutcome::Applied);
@@ -1673,7 +1648,7 @@ mod tests {
     #[mz_ore::test(tokio::test(start_paused = true))]
     async fn policy_apply_stops_on_shutdown_or_lost_reply() {
         for during_backoff in [false, true] {
-            let (decisions, prepared, mut changes) = apply_fixture();
+            let (decisions, prepared) = apply_fixture();
             let (internal_cmd_tx, mut requests) = mpsc::unbounded_channel();
             let mut ctx = CoordCtx {
                 internal_cmd_tx,
@@ -1707,12 +1682,6 @@ mod tests {
                 now,
                 "shutdown must not wait out backoff"
             );
-            if during_backoff {
-                assert!(
-                    changes.try_recv().is_ok(),
-                    "shutdown releases retained holds"
-                );
-            }
         }
     }
 

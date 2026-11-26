@@ -26,6 +26,7 @@ from textwrap import dedent
 import requests
 from psycopg import Error as PsycopgError
 from psycopg.errors import (
+    DependentObjectsStillExist,
     InternalError_,
     OperationalError,
 )
@@ -1046,6 +1047,7 @@ def workflow_dataflows_without_expression_cache(c: Composition) -> None:
                 """),
         )
 
+        c.sql("DROP MATERIALIZED VIEW uncached_mv CASCADE", reuse_connection=False)
         c.sql("DROP INDEX uncached_arrangement", reuse_connection=False)
         notices = c.sql_query(
             f"SELECT count(*) FROM mz_internal.mz_optimizer_notices "
@@ -1063,7 +1065,7 @@ def workflow_dataflows_without_expression_cache(c: Composition) -> None:
 
 
 def workflow_selected_plan_explain(c: Composition) -> None:
-    """EXPLAIN follows selected import rewrites, not the still-running dataflows."""
+    """EXPLAIN preserves the selected imports across a refused drop and restart."""
     c.down(destroy_volumes=True)
     with c.override(
         Materialized(
@@ -1081,26 +1083,32 @@ def workflow_selected_plan_explain(c: Composition) -> None:
             input=dedent("""
                 > CREATE TABLE selected_t (a int);
                 > INSERT INTO selected_t VALUES (1), (2);
+                > CREATE MATERIALIZED VIEW selected_storage_mv AS
+                  SELECT sum(a) FROM selected_t WHERE a > 0;
                 > CREATE INDEX selected_import ON selected_t ();
                 """),
         )
+
         # EXPLAIN may describe an index before it is installed. Wait for actual
         # query observations before freezing consumers' executable plans.
-        deadline = time.monotonic() + 60
-        while True:
-            observed = c.sql_query(
-                """SELECT EXISTS (
-                    SELECT 1 FROM mz_internal.mz_frontiers f
-                    JOIN mz_internal.mz_object_global_ids g ON g.global_id = f.object_id
-                    JOIN mz_indexes i ON i.id = g.id
-                    WHERE i.name = 'selected_import' AND f.read_frontier IS NOT NULL
-                )""",
-                reuse_connection=False,
-            )
-            if observed == [(True,)]:
-                break
-            assert time.monotonic() < deadline, observed
-            time.sleep(0.1)
+        def wait_for_index(name: str) -> None:
+            deadline = time.monotonic() + 60
+            while True:
+                observed = c.sql_query(
+                    f"""SELECT EXISTS (
+                        SELECT 1 FROM mz_internal.mz_frontiers f
+                        JOIN mz_internal.mz_object_global_ids g ON g.global_id = f.object_id
+                        JOIN mz_indexes i ON i.id = g.id
+                        WHERE i.name = '{name}' AND f.read_frontier IS NOT NULL
+                    )""",
+                    reuse_connection=False,
+                )
+                if observed == [(True,)]:
+                    break
+                assert time.monotonic() < deadline, observed
+                time.sleep(0.1)
+
+        wait_for_index("selected_import")
         c.testdrive(
             service="testdrive_no_reset",
             input=dedent("""
@@ -1178,36 +1186,33 @@ def workflow_selected_plan_explain(c: Composition) -> None:
                     plan,
                 ), (object_name, plan)
 
-        # Dropping an import repairs the durable selection without reinstalling
-        # either consumer. EXPLAIN must already show the repaired storage read.
-        notices = sql_notices("DROP INDEX selected_import")
-        assert notices == [
-            (
-                "Rewrote plans for the following objects: "
-                "materialize.public.selected_consumer, materialize.public.selected_mv.",
-                None,
-            )
-        ], notices
-        assert notice_count("selected_import") == 0
-        assert notice_count("selected_consumer") == 1
-        rewritten = plans()
-        for (object_name, stage), plan in rewritten.items():
-            assert plan != original[object_name, stage], (object_name, stage, plan)
-            if stage == "OPTIMIZED":
-                assert "ReadStorage materialize.public.selected_t" in plan, (
-                    object_name,
-                    plan,
-                )
-                assert "ReadIndex" not in plan, (object_name, plan)
+        def assert_import_protected() -> None:
+            try:
+                sql_notices("DROP INDEX selected_import")
+            except DependentObjectsStillExist as exc:
+                assert "selected_consumer" in str(exc), exc
+                assert "selected_mv" in str(exc), exc
+            else:
+                raise AssertionError("dropped the selected import")
+            assert plans() == original
+            assert notice_count("selected_import") == 1
+            assert notice_count("selected_consumer") == 1
 
-        # Pushdown describes the selected storage import, not the index still
-        # retained by the unchanged running MV. Part counts can vary with compaction.
+        assert_import_protected()
+
         def verify_pushdown() -> None:
             rows = c.sql_query(
                 "EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW selected_mv",
                 reuse_connection=False,
             )
-            assert [row[0] for row in rows] == ["materialize.public.selected_t"], rows
+            assert rows == [], rows  # The selected plan imports no storage.
+            storage_rows = c.sql_query(
+                "EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW selected_storage_mv",
+                reuse_connection=False,
+            )
+            assert [row[0] for row in storage_rows] == [
+                "materialize.public.selected_t"
+            ], storage_rows
 
         verify_pushdown()
         c.testdrive(
@@ -1224,12 +1229,11 @@ def workflow_selected_plan_explain(c: Composition) -> None:
                 > CREATE INDEX selected_new_import ON selected_t (a);
                 """),
         )
-        assert plans() == rewritten
+        assert plans() == original
         c.kill("materialized")
         c.up("materialized")
-        assert plans() == rewritten
+        assert_import_protected()
         verify_pushdown()
-        assert notice_count("selected_consumer") == 1
         c.testdrive(
             service="testdrive_no_reset",
             input=dedent("""
@@ -1252,26 +1256,33 @@ def workflow_selected_plan_explain(c: Composition) -> None:
         )
         notices = sql_notices("DROP INDEX selected_new_import")
         assert notices == [], notices
-        assert plans() == rewritten
+        assert plans() == original
+        # The third identical index reads the first. Its notice about the
+        # second is not a physical import and must not prevent that drop.
+        c.sql(
+            "CREATE INDEX selected_duplicate ON selected_v ()", reuse_connection=False
+        )
+        wait_for_index("selected_duplicate")
         c.sql("CREATE INDEX selected_spare ON selected_v ()", reuse_connection=False)
-        index_ids["selected_spare"] = c.sql_query(
-            "SELECT id FROM mz_indexes WHERE name = 'selected_spare'",
-            reuse_connection=False,
-        )[0][0]
+        index_ids.update(
+            c.sql_query(
+                "SELECT name, id FROM mz_indexes WHERE name IN ('selected_duplicate', 'selected_spare')",
+                reuse_connection=False,
+            )
+        )
         duplicate_notice = "An identical index already exists"
-        assert notice_count("selected_spare", duplicate_notice) == 1
-        # The dependency drop and selected-plan rewrite must retract this notice
-        # exactly once, while preserving the surviving index's own notice.
-        notices = sql_notices("DROP INDEX selected_consumer")
+        assert notice_count("selected_spare", duplicate_notice) == 2
+        notices = sql_notices("DROP INDEX selected_duplicate")
         assert notices == [
             (
                 "Rewrote plans for the following objects: materialize.public.selected_spare.",
                 None,
             )
         ], notices
-        assert notice_count("selected_consumer") == 0
-        assert notice_count("selected_spare", duplicate_notice) == 0
+        assert notice_count("selected_duplicate", duplicate_notice) == 0
+        assert notice_count("selected_spare", duplicate_notice) == 1
         assert notice_count("selected_spare") == 1
+        assert plans() == original
 
 
 def _catalog_protection_metrics(text: str, shard: str) -> dict:
@@ -3564,12 +3575,13 @@ def workflow_arrangement_sizes_stale_snapshot_after_restart(c: Composition) -> N
         wait_for_full_sample(remaining)
 
         for round_num in range(5):
-            dropped, remaining = remaining[:2], remaining[2:]
+            # Only newer indexes can read older arrangements.
+            dropped, remaining = remaining[-2:], remaining[:-2]
 
             # Kill right after the drops: their retractions cannot reach the
             # storage collections before the process dies, so the retained
             # shard contents keep rows for the now-nonexistent indexes.
-            c.sql(";".join(f"DROP INDEX {name}" for name in dropped))
+            c.sql(f"DROP INDEX {', '.join(dropped)}")
             c.kill("materialized")
             c.up("materialized")
 

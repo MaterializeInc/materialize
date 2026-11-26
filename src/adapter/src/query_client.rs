@@ -280,35 +280,6 @@ impl QueryClient {
         ComputeInstanceSnapshot::new_from_catalog(catalog, cluster)
     }
 
-    /// Maintained-plan repair restricts ordinary indexes to observed traces.
-    /// Logging sources have no storage access path and retain their catalog indexes.
-    pub(crate) fn observed_instance_snapshot(
-        &self,
-        catalog: &Catalog,
-        cluster: ComputeInstanceId,
-    ) -> ComputeInstanceSnapshot {
-        let mut ids = BTreeSet::new();
-        if let Some(instance) = catalog.try_get_cluster(cluster) {
-            ids.extend(instance.log_indexes.values().copied());
-        }
-        for client in self.replica_clients(cluster, None) {
-            if let Ok(frontiers) = client.frontiers() {
-                ids.extend(frontiers.into_iter().filter_map(|(id, frontiers)| {
-                    let readable = frontiers
-                        .read_frontier
-                        .as_ref()
-                        .is_some_and(|f| !f.is_empty());
-                    (readable
-                        && catalog
-                            .try_get_entry_by_global_id(&id)
-                            .is_some_and(|entry| matches!(entry.item(), CatalogItem::Index(_))))
-                    .then_some(id)
-                }));
-            }
-        }
-        ComputeInstanceSnapshot::new_from_parts(cluster, ids)
-    }
-
     /// Whether this replica has hydrated every expected collection and caught up
     /// to the hosting reference replicas within the optional output-lag allowance.
     /// Missing observations are not readiness.
@@ -1639,11 +1610,6 @@ mod tests {
                 .instance_snapshot(catalog, builtin_index.cluster_id)
                 .contains_collection(&builtin_entry.latest_global_id()),
             "builtin declarations are candidates independently of installation"
-        );
-        assert!(
-            !client
-                .observed_instance_snapshot(catalog, cluster)
-                .contains_collection(&index)
         );
         let domain = DataflowBuilder::new(catalog.state(), candidates)
             .sufficient_collections(BTreeSet::from([input]));

@@ -3213,6 +3213,27 @@ impl CatalogState {
             .map(|(_, owner, build)| (*owner, build.as_str()))
     }
 
+    /// Physical importers across builds whose SQL writer or replica still exists.
+    /// Foreign build selections can outlive their owners. In particular an old MV
+    /// version may still be readable without being the writing version.
+    pub fn live_written_plan_importers(
+        &self,
+        input: GlobalId,
+    ) -> impl Iterator<Item = (GlobalId, &str)> + '_ {
+        self.written_plan_importers(input).filter(|(owner, build)| {
+            if let Some(replica) = self.written_plan_replica_owner(*owner, build) {
+                self.replica_membership
+                    .contains_key(&(replica.deployment_generation, replica.replica_id))
+            } else if let Some(entry) = self.try_get_entry_by_global_id(owner)
+                && let CatalogItem::MaterializedView(mv) = entry.item()
+            {
+                mv.global_id_writes() == *owner
+            } else {
+                self.contains_live_collection(owner)
+            }
+        })
+    }
+
     /// Returns the deployment with committed output-write authority at this prefix.
     pub fn active_deployment_generation(&self) -> Option<u64> {
         self.active_deployment_generation

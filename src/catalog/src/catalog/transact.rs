@@ -1567,6 +1567,18 @@ impl Catalog {
         }
 
         if matches!(mode, TransactInnerMode::Commit) {
+            // A selector racing after a DROP is covered above. In the opposite
+            // order the importer is already committed and absent from selected_plans.
+            // Check the final candidate so dropping its owner in this batch is OK.
+            // Dry runs intentionally expose this state for named dependency errors.
+            if tx.retired_index_ids().any(|id| {
+                preliminary_state
+                    .live_written_plan_importers(id)
+                    .next()
+                    .is_some()
+            }) {
+                return Err(CatalogError::DDLTransactionRace);
+            }
             for id in born_indexes {
                 if preliminary_state.try_get_entry_by_global_id(&id).is_some()
                     && !admitted_plans.contains(&id)
@@ -5355,7 +5367,7 @@ mod tests {
         use mz_repr::GlobalId;
         use uuid::Uuid;
 
-        Catalog::with_debug(|catalog| async move {
+        Catalog::with_debug(|mut catalog| async move {
             let base = catalog.state().clone();
             let index_id = base.resolve_builtin_object(&crate::builtin::Builtin::<
                 mz_sql::catalog::IdReference,
@@ -5457,19 +5469,6 @@ mod tests {
                 item: CatalogItem::Index(input),
                 owner_id: *entry.owner_id(),
             };
-            catalog
-                .transact_incremental_dry_run(
-                    &base,
-                    vec![
-                        create_input.clone(),
-                        select(None, Some(revision), BTreeSet::from([input_gid])),
-                    ],
-                    None,
-                    None,
-                    1.into(),
-                )
-                .await
-                .expect("a surviving index import is valid");
             for selection_first in [true, false] {
                 let selection = select(None, Some(Uuid::new_v4()), BTreeSet::from([input_gid]));
                 let drop_input = Op::DropObjects(vec![super::DropObjectInfo::Item(input_id)]);
@@ -5487,6 +5486,37 @@ mod tests {
                     "selection_first={selection_first}: {result:?}"
                 );
             }
+
+            // Exercise both serial orders at the commit boundary. A stale peer
+            // either loses the upper CAS or has to build against one of these prefixes.
+            let selection = select(None, Some(revision), BTreeSet::from([input_gid]));
+            let drop_input = Op::DropObjects(vec![super::DropObjectInfo::Item(input_id)]);
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact(None, None, ts, None, vec![create_input, selection.clone()])
+                .await
+                .expect("commit the importer first");
+            let ts = catalog.current_upper().await;
+            assert!(matches!(
+                catalog
+                    .transact(None, None, ts, None, vec![drop_input.clone()])
+                    .await,
+                Err(CatalogError::DDLTransactionRace)
+            ));
+
+            let unselect = select(Some(revision), None, BTreeSet::new());
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact(None, None, ts, None, vec![drop_input, unselect])
+                .await
+                .expect("the import edge need not survive removal of its selection");
+            let ts = catalog.current_upper().await;
+            assert!(matches!(
+                catalog
+                    .transact(None, None, ts, None, vec![selection])
+                    .await,
+                Err(CatalogError::DDLTransactionRace)
+            ));
         })
         .await;
     }

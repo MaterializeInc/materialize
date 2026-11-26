@@ -2231,8 +2231,8 @@ def workflow_test_compute_dependents_after_index_drop_and_restart(
     c: Composition,
 ) -> None:
     """
-    Test that dependent results remain correct and advance after dropping a base
-    index and restarting environmentd while clusterd stays running.
+    Test that dependent results remain correct and advance after a refused base
+    index drop and restarting environmentd while clusterd stays running.
 
     Regression test for database-issues#8444.
     """
@@ -2285,7 +2285,22 @@ def workflow_test_compute_dependents_after_index_drop_and_restart(
             CREATE TABLE t (a int);
             CREATE INDEX idx ON t (a);
             INSERT INTO t VALUES (1), (2);
+            """)
 
+        # The refusal requires an actual selected import, not just a catalog index.
+        c.testdrive(
+            args=["--no-reset"],
+            input=dedent("""
+            > SELECT EXISTS (
+                SELECT 1 FROM mz_internal.mz_frontiers f
+                JOIN mz_internal.mz_object_global_ids g ON g.global_id = f.object_id
+                JOIN mz_indexes i ON i.id = g.id
+                WHERE i.name = 'idx' AND f.read_frontier IS NOT NULL)
+            true
+            """),
+        )
+        c.sql("""
+            SET cluster = cluster1;
             CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
 
             CREATE VIEW v1 AS SELECT a + 1 AS b FROM t;
@@ -2309,7 +2324,12 @@ def workflow_test_compute_dependents_after_index_drop_and_restart(
             """),
         )
 
-        c.sql("DROP INDEX idx")
+        try:
+            c.sql("DROP INDEX idx")
+        except psycopg.errors.DependentObjectsStillExist:
+            pass
+        else:
+            raise AssertionError("dropped an index imported by a surviving plan")
 
         # Keep clusterd running while environmentd restarts and reconnects.
         c.kill("materialized")
@@ -3134,8 +3154,8 @@ def workflow_test_replica_metrics(c: Composition) -> None:
 
         # Check that collection metrics update when collections are dropped.
         c.sql("""
-            DROP INDEX idx;
             DROP MATERIALIZED VIEW mv;
+            DROP INDEX idx;
             """)
 
         time.sleep(2)
@@ -3205,8 +3225,8 @@ def workflow_test_compute_controller_metrics(c: Composition) -> None:
 
     # Drop the dataflows.
     c.sql("""
-        DROP INDEX idx;
         DROP MATERIALIZED VIEW mv;
+        DROP INDEX idx;
         """)
 
     # Native frontier reporting retires public metrics with dropped exports.

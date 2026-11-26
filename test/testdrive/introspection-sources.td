@@ -301,7 +301,7 @@ true true true true true
 
 > DROP TABLE t5 CASCADE
 
-# Test that `mz_dataflow_arrangement_sizes` shows dataflows not contained in the catalog.
+# A refused drop leaves both arrangements visible until the indexes are dropped.
 
 > CREATE TABLE t6 (a int)
 > INSERT INTO t6 SELECT generate_series(1, 1000)
@@ -333,11 +333,17 @@ true
   )
 true
 
-> DROP INDEX ii_t6
+! DROP INDEX ii_t6
+contains:cannot drop index "materialize.public.ii_t6": still depended upon by index "materialize.public.ii_t6_plus_1"
 
 > SELECT name, records > 0 FROM mz_introspection.mz_dataflow_arrangement_sizes WHERE name LIKE '%ii_t6%'
 "Dataflow: materialize.public.ii_t6"        true
 "Dataflow: materialize.public.ii_t6_plus_1" true
+
+> DROP INDEX ii_t6_plus_1
+> DROP INDEX ii_t6
+
+> SELECT name FROM mz_introspection.mz_dataflow_arrangement_sizes WHERE name LIKE '%ii_t6%'
 
 # Test that `mz_dataflow_arrangement_sizes` produces sensible results with accumulable reductions.
 

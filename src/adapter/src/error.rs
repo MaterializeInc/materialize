@@ -283,6 +283,14 @@ pub enum AdapterError {
     ///
     /// The map keys are role names and values are detailed error messages.
     DependentObject(BTreeMap<String, Vec<String>>),
+    /// A statement tried to drop indexes while materialized views, indexes, or metric sinks
+    /// read from them.
+    ///
+    /// `blocked` is never empty. Each entry pairs a blocked index's name with its readers as
+    /// `(object type, name)` pairs.
+    IndexInUse {
+        blocked: Vec<(String, Vec<(String, String)>)>,
+    },
     /// When performing an `ALTER` of some variety, re-planning the statement
     /// errored.
     InvalidAlter(&'static str, PlanError),
@@ -639,6 +647,29 @@ impl AdapterError {
             )),
             AdapterError::PlanError(e) => e.detail(),
             AdapterError::Unauthorized(unauthorized) => unauthorized.detail(),
+            AdapterError::IndexInUse { blocked } => match &blocked[..] {
+                [(index_name, _)] => Some(format!(
+                    "The dependent objects are live dataflows that read from index {}, so the \
+                     index cannot be dropped while they exist.",
+                    index_name.quoted()
+                )),
+                blocked => {
+                    let per_index = blocked
+                        .iter()
+                        .map(|(index_name, dependents)| {
+                            format!(
+                                "Index {} is read by {}.",
+                                index_name.quoted(),
+                                fmt_dependents(dependents.iter())
+                            )
+                        })
+                        .join(" ");
+                    Some(format!(
+                        "{per_index} The dependent objects are live dataflows that read from \
+                         these indexes, so the indexes cannot be dropped while they exist."
+                    ))
+                }
+            },
             AdapterError::DependentObject(dependent_objects) => Some(
                 dependent_objects
                     .iter()
@@ -871,6 +902,12 @@ impl AdapterError {
                  `compute_peek_row_iteration_limit`."
                     .into(),
             ),
+            AdapterError::IndexInUse { .. } => Some(
+                "Drop the dependent objects first, then drop the index and recreate the \
+                 dependents. To replace them in production without downtime, use a blue/green \
+                 deployment."
+                    .to_string(),
+            ),
             AdapterError::PlanError(e) => e.hint(),
             AdapterError::UnallowedOnCluster { cluster, .. } => {
                 (cluster != MZ_CATALOG_SERVER_CLUSTER.name).then(||
@@ -1082,6 +1119,7 @@ impl AdapterError {
             AdapterError::Storage(_) | AdapterError::Compute(_) | AdapterError::Orchestrator(_) => {
                 SqlState::INTERNAL_ERROR
             }
+            AdapterError::IndexInUse { .. } => SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
             AdapterError::DependentObject(_) => SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
             AdapterError::InvalidAlter(_, _) => SqlState::FEATURE_NOT_SUPPORTED,
             AdapterError::ConnectionValidation(_) => SqlState::SYSTEM_ERROR,
@@ -1403,6 +1441,23 @@ impl fmt::Display for AdapterError {
                     "{role_str} \"{}\" cannot be dropped because some objects depend on it",
                     dependent_objects.keys().join(", ")
                 )
+            }
+            AdapterError::IndexInUse { blocked } => {
+                // Mirrors `PlanError::DependentObjectsStillExist` so clients see one shape of
+                // RESTRICT failure regardless of which layer detected the dependency.
+                let dependents = fmt_dependents(blocked.iter().flat_map(|(_, deps)| deps).unique());
+                match &blocked[..] {
+                    [(index_name, _)] => write!(
+                        f,
+                        "cannot drop index {}: still depended upon by {dependents}",
+                        index_name.quoted()
+                    ),
+                    blocked => write!(
+                        f,
+                        "cannot drop indexes {}: still depended upon by {dependents}",
+                        blocked.iter().map(|(name, _)| name.quoted()).join(", ")
+                    ),
+                }
             }
             AdapterError::InvalidAlter(t, e) => {
                 write!(f, "invalid ALTER {t}: {e}")
@@ -1745,6 +1800,15 @@ impl From<ConnectionValidationError> for AdapterError {
 }
 
 impl Error for AdapterError {}
+
+/// Renders `(object type, name)` pairs as `materialized view "mv", index "i"`.
+fn fmt_dependents<'a>(dependents: impl Iterator<Item = &'a (String, String)>) -> String {
+    dependents
+        .map(|(dependent_type, dependent_name)| {
+            format!("{} {}", dependent_type, dependent_name.quoted())
+        })
+        .join(", ")
+}
 
 #[cfg(test)]
 mod tests {

@@ -707,9 +707,9 @@ required for M3.
 
 The writer that commits a maintained object also writes its optimized plan and
 notices. Lifecycle components install what is written and do not plan. EXPLAIN
-and `mz_notices` read and hold that written state. DDL that removes something a
-selected plan imports rewrites the affected selections in the same transaction
-without reinstalling running dataflows. A plan whose import is gone is not
+and `mz_notices` read and hold that written state. DDL cannot remove an index that a surviving selected plan imports. Dropping
+the index and its readers together is allowed. Notice-only references do not
+block a drop. A plan whose import is gone is not
 installable. A new index does not change existing plans.
 
 The M3 native prototype assumes both demonstration builds understand the same

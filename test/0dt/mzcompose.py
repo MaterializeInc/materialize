@@ -282,6 +282,9 @@ def workflow_candidate_without_active_processes(c: Composition) -> None:
 
         > INSERT INTO t VALUES (1, 2);
         > CREATE INDEX t_idx ON t (a, b);
+        # Rotate the handoff index without removing the index used by mv.
+        > CREATE VIEW handoff_t AS SELECT a, b FROM t;
+        > CREATE INDEX handoff_idx ON handoff_t (a, b);
         > CREATE MATERIALIZED VIEW mv AS SELECT sum(a) FROM t;
         > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
         > SELECT * FROM mv;
@@ -481,8 +484,8 @@ def workflow_candidate_without_active_processes(c: Composition) -> None:
             > INSERT INTO t VALUES (5, 6);
             > SELECT * FROM mv;
             1
-            > DROP INDEX t_idx
-            > CREATE INDEX t_idx2 ON t (a, b)
+            > DROP INDEX handoff_idx
+            > CREATE INDEX t_idx2 ON handoff_t (a, b)
             > CREATE MATERIALIZED VIEW mv2 AS SELECT sum(a) FROM t;
             # Its output is checked after promotion, not before it can write.
             > SELECT max(b) FROM t;
@@ -700,6 +703,9 @@ def workflow_basic(c: Composition) -> None:
 
         > INSERT INTO t VALUES (1, 2);
         > CREATE INDEX t_idx ON t (a, b);
+        # Rotate the handoff index without removing the index used by mv.
+        > CREATE VIEW handoff_t AS SELECT a, b FROM t;
+        > CREATE INDEX handoff_idx ON handoff_t (a, b);
         > CREATE MATERIALIZED VIEW mv AS SELECT sum(a) FROM t;
         > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
         > SELECT * FROM mv;
@@ -876,8 +882,8 @@ def workflow_basic(c: Composition) -> None:
             > INSERT INTO t VALUES (5, 6);
             > SELECT * FROM mv;
             9
-            > DROP INDEX t_idx
-            > CREATE INDEX t_idx2 ON t (a, b)
+            > DROP INDEX handoff_idx
+            > CREATE INDEX t_idx2 ON handoff_t (a, b)
             > CREATE MATERIALIZED VIEW mv2 AS SELECT sum(a) FROM t;
 
             $ set-regex match=(s\\d+|\\d{{13}}|[ ]{{12}}0|u\\d{{1,3}}|\\(\\d+-\\d\\d-\\d\\d\\s\\d\\d:\\d\\d:\\d\\d\\.\\d\\d\\d\\)) replacement=<>
@@ -960,7 +966,7 @@ def workflow_basic(c: Composition) -> None:
         > SELECT * FROM mv;
         25
         > DROP INDEX t_idx2
-        > CREATE INDEX t_idx_peer ON t (a, b)
+        > CREATE INDEX t_idx_peer ON handoff_t (a, b)
         > CREATE MATERIALIZED VIEW mv_peer AS SELECT sum(a) FROM t;
         > SELECT * FROM mv2;
         25
@@ -3813,10 +3819,13 @@ def workflow_ddl(c: Composition) -> None:
             with c.sql_connection(service=service) as conn:
                 conn.execute("SET cluster = cluster")
                 plan = conn.execute(
-                    "EXPLAIN PHYSICAL PLAN FOR SELECT * FROM t"
+                    "EXPLAIN PHYSICAL PLAN FOR SELECT * FROM handoff_t"
                 ).fetchone()
                 assert plan and index in plan[0], (service, plan)
-                assert conn.execute("SELECT * FROM t ORDER BY a").fetchall() == expected
+                assert (
+                    conn.execute("SELECT * FROM handoff_t ORDER BY a").fetchall()
+                    == expected
+                )
 
     def warmed_indexes(services: Sequence[str]) -> dict[str, Any]:
         observed = {}
@@ -3844,10 +3853,10 @@ def workflow_ddl(c: Composition) -> None:
                     # this replica serve the indexed relation before recording
                     # the execution identity that must survive promotion.
                     plan = conn.execute(
-                        "EXPLAIN PHYSICAL PLAN FOR SELECT * FROM t"
+                        "EXPLAIN PHYSICAL PLAN FOR SELECT * FROM handoff_t"
                     ).fetchone()
                     assert plan and "t_idx_peer" in plan[0], (service, replica, plan)
-                    assert conn.execute("SELECT * FROM t").fetchall()
+                    assert conn.execute("SELECT * FROM handoff_t").fetchall()
                     deadline = time.monotonic() + 60
                     while True:
                         rows = conn.execute("""
@@ -4050,6 +4059,9 @@ def workflow_ddl(c: Composition) -> None:
 
         > INSERT INTO t VALUES (1, 2);
         > CREATE INDEX t_idx ON t (a, b);
+        # Rotate the handoff index without removing the index used by mv.
+        > CREATE VIEW handoff_t AS SELECT a, b FROM t;
+        > CREATE INDEX handoff_idx ON handoff_t (a, b);
         > CREATE MATERIALIZED VIEW mv AS SELECT sum(a) FROM t;
         > SET TRANSACTION_ISOLATION TO 'SERIALIZABLE';
         > SELECT * FROM mv;
@@ -4227,8 +4239,8 @@ def workflow_ddl(c: Composition) -> None:
             > INSERT INTO t VALUES (5, 6);
             > SELECT * FROM mv;
             9
-            > DROP INDEX t_idx
-            > CREATE INDEX t_idx2 ON t (a, b)
+            > DROP INDEX handoff_idx
+            > CREATE INDEX t_idx2 ON handoff_t (a, b)
             > CREATE MATERIALIZED VIEW mv2 AS SELECT sum(a) FROM t;
 
             $ set-regex match=(s\\d+|\\d{{13}}|[ ]{{12}}0|u\\d{{1,3}}|\\(\\d+-\\d\\d-\\d\\d\\s\\d\\d:\\d\\d:\\d\\d\\.\\d\\d\\d\\)) replacement=<>
@@ -4317,7 +4329,7 @@ def workflow_ddl(c: Composition) -> None:
         > SELECT * FROM mv;
         25
         > DROP INDEX t_idx2
-        > CREATE INDEX t_idx_peer ON t (a, b)
+        > CREATE INDEX t_idx_peer ON handoff_t (a, b)
         > CREATE MATERIALIZED VIEW mv_peer AS SELECT sum(a) FROM t;
 
         $ set-regex match=(s\\d+|\\d{{13}}|[ ]{{12}}0|u\\d{{1,3}}|\\(\\d+-\\d\\d-\\d\\d\\s\\d\\d:\\d\\d:\\d\\d\\.\\d\\d\\d\\)) replacement=<>

@@ -167,9 +167,16 @@ NULL
 NULL
 
 
-# Drop the catalog item associated with the notice.
-statement ok
+# Rebuild the duplicate as the only index on t. Its new plan should no
+# longer carry the identical-index notice.
+statement error cannot drop index "materialize.notices.t_idx1": still depended upon by index "materialize.notices.t_idx3"
 DROP INDEX t_idx1;
+
+statement ok
+DROP INDEX t_idx3, t_idx1;
+
+statement ok
+CREATE INDEX t_idx3 ON t(a + 7);
 
 
 # Verify that the notice is no longer shown in EXPLAIN.

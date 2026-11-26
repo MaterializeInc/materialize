@@ -45,6 +45,7 @@ impl ClientReadProtection {
         self.inner.incarnation()
     }
 
+    #[cfg(test)]
     pub(crate) fn active_frontiers(&self) -> BTreeMap<GlobalId, Timestamp> {
         self.inner.active_frontiers()
     }

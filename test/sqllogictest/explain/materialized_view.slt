@@ -164,13 +164,20 @@ Target cluster: quickstart
 EOF
 
 
-# drop the index
+# Drop the reader first, then rebuild it without the index.
+statement error cannot drop index "materialize.public.accounts_balance_index": still depended upon by materialized view "materialize.public.mv"
+DROP INDEX accounts_balance_index;
+
+statement ok
+DROP MATERIALIZED VIEW mv;
+
 statement ok
 DROP INDEX accounts_balance_index;
 
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT * FROM accounts WHERE balance = 100;
 
-# EXPLAIN reads the written recovery plan, which cannot import a dropped index.
-# The running dataflow may retain its original index import.
+# Both plans now read storage.
 query T multiline
 EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR MATERIALIZED VIEW mv;
 ----

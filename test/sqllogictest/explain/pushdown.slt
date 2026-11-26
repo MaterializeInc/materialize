@@ -256,8 +256,8 @@ EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW big_numbers
 ----
 materialize.public.numbers  1313  0  1  0
 
-# EXPLAIN FILTER PUSHDOWN must remain valid after an imported index is dropped.
-# It describes the written recovery plan, independently of the running dataflow.
+# An indexed MV imports no storage sources. A replacement built after the
+# index is dropped reports pushdown against the underlying table.
 
 statement ok
 CREATE INDEX numbers_value_idx ON numbers (value);
@@ -265,10 +265,22 @@ CREATE INDEX numbers_value_idx ON numbers (value);
 statement ok
 CREATE MATERIALIZED VIEW indexed_numbers AS SELECT * FROM numbers WHERE value > 10000;
 
+statement error cannot drop index "materialize.public.numbers_value_idx": still depended upon by materialized view "materialize.public.indexed_numbers"
+DROP INDEX numbers_value_idx;
+
+query TIIII
+EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW indexed_numbers
+----
+
+statement ok
+DROP MATERIALIZED VIEW indexed_numbers;
+
 statement ok
 DROP INDEX numbers_value_idx;
 
-# The written plan imports storage rather than the dropped index.
+statement ok
+CREATE MATERIALIZED VIEW indexed_numbers AS SELECT * FROM numbers WHERE value > 10000;
+
 query TIIII
 EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW indexed_numbers
 ----

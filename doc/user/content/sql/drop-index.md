@@ -18,13 +18,15 @@ Syntax element | Description
 ---------------|------------
 **IF EXISTS** | Optional. If specified, do not return an error if the specified index does not exist.
 `<index_name>` | Index to drop.
-**CASCADE** | Optional. If specified, remove the index and its dependent objects.
+**CASCADE** | Optional. Equivalent to `RESTRICT`.
 **RESTRICT** | Optional. Remove the index. _(Default.)_
 
 {{< note >}}
 
-Since indexes do not have dependent objects, `DROP INDEX`, `DROP INDEX
-RESTRICT`, and `DROP INDEX CASCADE` are equivalent.
+If a surviving materialized view, index, or metric sink reads from the index,
+the statement fails with SQLSTATE `2BP01` and names the readers. Drop the
+readers first, or include them in the same drop. `CASCADE` on the index itself
+does not drop these readers.
 
 {{< /note >}}
 
