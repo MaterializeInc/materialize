@@ -18,9 +18,6 @@ use mz_storage_client::controller::StorageMetadata;
 use mz_storage_client::read_protection::{self, CriticalSinceHandle};
 use timely::progress::Antichain;
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Default)]
 pub(super) struct Compaction {
     handles: BTreeMap<ShardId, (CriticalSinceHandle, Antichain<Timestamp>)>,

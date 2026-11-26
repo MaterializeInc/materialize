@@ -27,9 +27,6 @@ use mz_storage_types::sources::SourceData;
 use timely::progress::Antichain;
 use uuid::Uuid;
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Pending {
     Definition,

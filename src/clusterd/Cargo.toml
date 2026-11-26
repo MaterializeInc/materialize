@@ -60,16 +60,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
-bytes.workspace = true
-hex.workspace = true
-mz-catalog = { path = "../catalog", features = ["test"] }
-mz-expr = { path = "../expr" }
-mz-persist = { path = "../persist" }
 mz-persist-client = { path = "../persist-client", features = ["test"] }
-mz-proto = { path = "../proto" }
-mz-sql-parser = { path = "../sql-parser" }
-prost.workspace = true
 
 [build-dependencies]
 custom-labels.workspace = true

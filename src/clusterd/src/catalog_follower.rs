@@ -37,9 +37,6 @@ mod execution;
 mod storage_metadata;
 mod time_dependence;
 
-#[cfg(test)]
-mod tests;
-
 /// The committed catalog no longer contains this replica.
 #[derive(Debug)]
 pub(crate) struct ReplicaRemoved;

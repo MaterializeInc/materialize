@@ -23,9 +23,6 @@ use mz_repr::{GlobalId, RelationVersion};
 use mz_storage_types::sources::{GenericSourceConnection, Timeline};
 use mz_storage_types::time_dependence::TimeDependence;
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Clone)]
 struct Inputs {
     ids: BTreeSet<GlobalId>,

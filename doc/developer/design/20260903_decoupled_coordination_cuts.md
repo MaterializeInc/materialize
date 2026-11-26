@@ -8,3 +8,8 @@
 | Remove mzcompose fixture-wide cgroup parent injection (`03c98f59e0`) | Approved and committed | 166 |
 | Replace ordinary DDL retry continuations with bounded inline attempts and SQLSTATE 40001 on definitive contention | Approved and committed | 889 |
 | Reject DDL that removes a surviving selected plan’s physical import instead of reoptimizing the dependent plan | Approved and committed | 1258 |
+| Remove the standalone native Persist relay and use durable fallback by default | Denied | 0 |
+| Keep live adapter inventory in controller HTTP only; remove durable AdapterRuntime observations and their two SQL projections | Set aside for adapter and catalog hunt | 0 |
+| Run each query-owned transient dataflow on one replica instead of merging redundant executions (15cff860a8) | Denied | 0 |
+| Remove the cluster, limits and upsert mock simulations of native replica launch, keeping the live workflows | Set aside for broader test cuts | 0 |
+| Remove the ten branch-added clusterd catalog-follower test modules and their private harnesses, retaining live integration workflows | Approved and committed | 5036 |

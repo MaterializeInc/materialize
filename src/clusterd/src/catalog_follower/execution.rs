@@ -99,17 +99,6 @@ fn is_catalog_conflict(error: &anyhow::Error) -> bool {
 mod frontiers;
 mod storage;
 
-#[cfg(test)]
-mod lag_tests;
-#[cfg(test)]
-mod liveness_tests;
-#[cfg(test)]
-mod metric_tests;
-#[cfg(test)]
-mod source_tests;
-#[cfg(test)]
-mod tests;
-
 /// Drains runtime progress even while catalog/Persist operations are outstanding.
 /// Frontiers coalesce by field, so slow metadata I/O does not accumulate a queue
 /// proportional to elapsed time. Unobserved fields remain unknown.
