@@ -1203,9 +1203,3 @@ fn spawn_channel_adapter(
         },
     );
 }
-
-#[cfg(test)]
-mod query_wire_tests;
-
-#[cfg(test)]
-mod replica_tests;

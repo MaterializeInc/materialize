@@ -13,3 +13,4 @@
 | Run each query-owned transient dataflow on one replica instead of merging redundant executions (15cff860a8) | Denied | 0 |
 | Remove the cluster, limits and upsert mock simulations of native replica launch, keeping the live workflows | Set aside for broader test cuts | 0 |
 | Remove the ten branch-added clusterd catalog-follower test modules and their private harnesses, retaining live integration workflows | Approved and committed | 5036 |
+| Remove four branch-added compute query worker and wire test modules, keeping live peek and subscription workflows | Approved and committed | 2575 |

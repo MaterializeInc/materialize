@@ -12,9 +12,6 @@
 use super::*;
 use mz_compute_client::protocol::response::SubscribeBatch;
 
-#[cfg(test)]
-mod tests;
-
 /// Source admission is independent of snapshot completion and scheduling.
 pub(crate) struct Admission {
     pending_sources: BTreeSet<GlobalId>,
