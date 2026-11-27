@@ -25,3 +25,4 @@
 | Remove four branch-added catalog transaction fixtures for replica and temporary-item identity, keeping live DDL and restart workflows | Approved and committed | 1002 |
 | Remove the branch-added environmentd catalog completion and contention test, retaining live DDL workflows | Approved and committed | 1108 |
 | Remove the controller reconciliation test fixture, retaining live provisioning and restart workflows | Approved and committed | 673 |
+| Remove three branch-added Python test modules for deployment preflight, deferral and platform lifecycle, keeping live workflows | Approved and committed | 625 |
