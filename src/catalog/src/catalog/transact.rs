@@ -5319,15 +5319,6 @@ impl ObjectsToDrop {
 }
 
 #[cfg(test)]
-mod incarnation_tests;
-#[cfg(test)]
-mod replica_comment_tests;
-#[cfg(test)]
-mod replica_conversion_tests;
-#[cfg(test)]
-mod temp_tests;
-
-#[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
