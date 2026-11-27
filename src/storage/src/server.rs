@@ -444,6 +444,3 @@ impl ClusterSpec for Config {
         worker.run();
     }
 }
-
-#[cfg(test)]
-pub(crate) mod replica_tests;

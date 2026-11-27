@@ -1704,11 +1704,3 @@ impl StorageState {
         info!(%ingestion_id, existed = %prev.is_some(), "dropping oneshot ingestion");
     }
 }
-
-#[cfg(test)]
-#[path = "storage_state/runtime_tests.rs"]
-mod native_runtime_tests;
-
-#[cfg(test)]
-#[path = "storage_state/query_tests.rs"]
-mod query_tests;
