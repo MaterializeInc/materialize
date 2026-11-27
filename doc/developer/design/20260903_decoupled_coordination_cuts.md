@@ -26,3 +26,4 @@
 | Remove the branch-added environmentd catalog completion and contention test, retaining live DDL workflows | Approved and committed | 1108 |
 | Remove the controller reconciliation test fixture, retaining live provisioning and restart workflows | Approved and committed | 673 |
 | Remove three branch-added Python test modules for deployment preflight, deferral and platform lifecycle, keeping live workflows | Approved and committed | 625 |
+| Remove all five workload-specific Python simulations of native launch and restart, retaining their live mzcompose workflows | Approved and committed | 579 |
