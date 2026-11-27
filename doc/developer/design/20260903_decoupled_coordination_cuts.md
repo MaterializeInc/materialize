@@ -29,3 +29,4 @@
 | Remove all five workload-specific Python simulations of native launch and restart, retaining their live mzcompose workflows | Approved and committed | 579 |
 | Remove the branch-added frontier semijoin SQL equivalence fixture, keeping production-view checks | Approved and committed | 151 |
 | Remove branch-added storage collection compaction and recovery tests and their private fixture, retaining the inherited snapshot-stats test and live workflows | Approved and committed; kept ported finalization and alias regressions | 2329 |
+| Remove the two catalog unit scenarios for storage retained across native client retirement, preserving inherited ephemeral-item cleanup tests | Approved and committed | 747 |
