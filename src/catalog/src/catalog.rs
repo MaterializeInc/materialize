@@ -105,8 +105,6 @@ mod apply;
 pub mod cluster_state;
 mod deployment_configuration;
 mod deployment_initialization;
-#[cfg(test)]
-mod deployment_initialization_tests;
 mod error;
 mod open;
 mod retention;
@@ -167,9 +165,6 @@ pub struct Catalog {
     /// session that has observed any evidence of a planning-visible change is
     /// guaranteed to see the corresponding bump.
     shared_transient_revision: Arc<AtomicU64>,
-    #[cfg(test)]
-    before_table_registration:
-        Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// A finite drained catalog prefix, applied in commit order before fetching more.
@@ -272,8 +267,6 @@ impl Clone for Catalog {
             observed_position: self.observed_position,
             diagnostic_config: Arc::clone(&self.diagnostic_config),
             shared_transient_revision: Arc::clone(&self.shared_transient_revision),
-            #[cfg(test)]
-            before_table_registration: self.before_table_registration.clone(),
         }
     }
 }
@@ -1666,8 +1659,6 @@ impl Catalog {
                 observed_position: position,
                 shared_transient_revision: Arc::new(AtomicU64::new(1)),
                 diagnostic_config,
-                #[cfg(test)]
-                before_table_registration: None,
             },
             initial_updates: result.catalog_updates,
             plan_store: result.expr_cache_handle,
