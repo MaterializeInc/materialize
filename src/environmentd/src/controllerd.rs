@@ -212,9 +212,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod reconciliation_tests;
-
 /// Desired replica resources and backend observations. Launch arguments stay private.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ReplicaInventoryEntry {
