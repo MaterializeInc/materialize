@@ -385,7 +385,6 @@ impl Coordinator {
                         }
                     };
 
-                    fail::fail_point!("create_view_optimization_complete");
                     Ok(Box::new(stage))
                 })
             },

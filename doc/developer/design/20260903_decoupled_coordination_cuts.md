@@ -23,3 +23,4 @@
 | Remove the standalone catalog oracle race tests, retaining the parent read/write suite and live lifecycle workflows | Approved and committed | 1019 |
 | Remove the branch-added durable transaction lifecycle test module, retaining catalog open, read/write, and live lifecycle workflows | Approved and committed | 915 |
 | Remove four branch-added catalog transaction fixtures for replica and temporary-item identity, keeping live DDL and restart workflows | Approved and committed | 1002 |
+| Remove the branch-added environmentd catalog completion and contention test, retaining live DDL workflows | Approved and committed | 1108 |

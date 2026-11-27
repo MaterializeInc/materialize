@@ -4781,7 +4781,6 @@ impl Coordinator {
     async fn try_allocate_user_id(
         &mut self,
     ) -> Result<Option<(CatalogItemId, GlobalId)>, AdapterError> {
-        fail::fail_point!("user_id_pool_before_allocate");
         if let Some(id) = self.user_id_pool.allocate() {
             return Ok(Some((CatalogItemId::User(id), GlobalId::User(id))));
         }
@@ -4798,7 +4797,6 @@ impl Coordinator {
                 // A completed reservation belongs to the pool, even if the
                 // requesting statement is invalidated during catch-up.
                 self.adopt_user_id_range(&ids)?;
-                fail::fail_point!("user_id_pool_after_refill");
                 self.refresh_catalog(None).await?;
                 let id = self.user_id_pool.allocate().expect("ID pool just refilled");
                 Ok(Some((CatalogItemId::User(id), GlobalId::User(id))))

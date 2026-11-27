@@ -1110,8 +1110,6 @@ impl Catalog {
             .await;
             let new_state = new_state?;
 
-            fail::fail_point!("catalog_before_commit");
-
             // Only a definitive conflict permits rebuilding. Submitted writes retain
             // completion ownership through all other outcomes.
 
@@ -2088,7 +2086,6 @@ impl Catalog {
                 name,
                 owner_id: _owner_id,
             } => {
-                fail::fail_point!("alter_network_policy_before_apply");
                 let existing_policy = state.get_network_policy(&id).clone();
                 let mut policy: NetworkPolicy = existing_policy.into();
                 policy.rules = rules;
