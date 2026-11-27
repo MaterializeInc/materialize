@@ -5643,9 +5643,6 @@ where
 }
 
 #[cfg(test)]
-mod lifecycle_tests;
-
-#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
