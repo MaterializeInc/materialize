@@ -20,3 +20,4 @@
 | Remove the branch-added replica plan transaction suite, retaining live selected-plan and catalog open tests | Approved and committed | 1814 |
 | Remove the branch-added Python tests of mzcompose workflow behavior in test_mzcompose_results.py, retaining the workflows themselves | Approved and committed | 1506 |
 | Remove the five branch-added adapter query-client test modules, retaining live query and subscription workflows | Approved and committed | 2970 |
+| Remove the standalone catalog oracle race tests, retaining the parent read/write suite and live lifecycle workflows | Approved and committed | 1019 |
