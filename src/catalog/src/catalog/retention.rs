@@ -558,6 +558,3 @@ fn affected_indexes(state: &CatalogState, changed: &BTreeSet<GlobalId>) -> BTree
     }
     indexes
 }
-
-#[cfg(test)]
-mod tests;

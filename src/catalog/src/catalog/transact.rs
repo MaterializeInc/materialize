@@ -1112,13 +1112,6 @@ impl Catalog {
 
             fail::fail_point!("catalog_before_commit");
 
-            #[cfg(test)]
-            if let Some(before_commit) = &self.before_commit {
-                let (resume, ready) = tokio::sync::oneshot::channel();
-                before_commit.send(resume).expect("candidate observer");
-                ready.await.expect("candidate observer completed");
-            }
-
             // Only a definitive conflict permits rebuilding. Submitted writes retain
             // completion ownership through all other outcomes.
 

@@ -168,8 +168,6 @@ pub struct Catalog {
     /// guaranteed to see the corresponding bump.
     shared_transient_revision: Arc<AtomicU64>,
     #[cfg(test)]
-    before_commit: Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
-    #[cfg(test)]
     before_table_registration:
         Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
 }
@@ -274,8 +272,6 @@ impl Clone for Catalog {
             observed_position: self.observed_position,
             diagnostic_config: Arc::clone(&self.diagnostic_config),
             shared_transient_revision: Arc::clone(&self.shared_transient_revision),
-            #[cfg(test)]
-            before_commit: self.before_commit.clone(),
             #[cfg(test)]
             before_table_registration: self.before_table_registration.clone(),
         }
@@ -1670,8 +1666,6 @@ impl Catalog {
                 observed_position: position,
                 shared_transient_revision: Arc::new(AtomicU64::new(1)),
                 diagnostic_config,
-                #[cfg(test)]
-                before_commit: None,
                 #[cfg(test)]
                 before_table_registration: None,
             },

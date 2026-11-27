@@ -1006,8 +1006,6 @@ impl Catalog {
                 shared_transient_revision: Arc::new(AtomicU64::new(1)),
                 storage: Arc::new(tokio::sync::Mutex::new(storage)),
                 #[cfg(test)]
-                before_commit: None,
-                #[cfg(test)]
                 before_table_registration: None,
             };
 
