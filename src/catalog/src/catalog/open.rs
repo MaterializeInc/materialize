@@ -127,11 +127,6 @@ pub struct OpenCatalogResult {
 }
 
 impl Catalog {
-    #[cfg(test)]
-    pub(super) fn latest_builtin_schema_migration_version() -> Version {
-        builtin_schema_migration::latest_migration_version()
-    }
-
     pub(super) fn diagnostic_state_config(config: &StateConfig) -> StateConfig {
         StateConfig {
             unsafe_mode: config.unsafe_mode,
@@ -255,10 +250,6 @@ impl Catalog {
         let mut last_seen_version_override = None;
         loop {
             updates.extend(storage.sync_to_current_updates().await?);
-            fail::fail_point!(&format!(
-                "catalog_initialize_before_transaction_{}",
-                config.environment_id.organization_id()
-            ));
             let mut txn = match storage.transaction().await {
                 Ok(txn) => txn,
                 Err(
@@ -387,10 +378,6 @@ impl Catalog {
                     // Retired-index bounds can add retractions to the replay input.
                     txn.finalize_index_compaction_bounds();
                     let mut own_updates = txn.get_and_commit_op_updates();
-                    fail::fail_point!(&format!(
-                        "catalog_initialize_before_commit_{}",
-                        config.environment_id.organization_id()
-                    ));
                     match txn.commit_with_upper(boot_ts).await {
                         Ok(upper) => {
                             for update in &mut own_updates {
@@ -429,10 +416,6 @@ impl Catalog {
             // changes are therefore represented by snapshot equality.
             let before = separate_replay.then(|| txn.current_snapshot());
             let mut upper = txn.upper();
-            fail::fail_point!(&format!(
-                "catalog_initialize_before_replay_{}",
-                config.environment_id.organization_id()
-            ));
             let (mut result, cleanup) = Self::initialize_state_from_updates(
                 config,
                 updates,

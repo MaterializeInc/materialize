@@ -17,3 +17,4 @@
 | Remove four branch-added storage worker and transport test modules, keeping live source and sink workflows | Approved and committed | 2117 |
 | Remove the branch-added catalog retention and compute read-protection test suites, keeping live protection workflows | Approved and committed (test-only; local checks passed) | 3940 |
 | Remove the branch-added deployment initialization tests and their private table-registration pause | Approved and committed | 1242 |
+| Remove the branch-added replica plan transaction suite, retaining live selected-plan and catalog open tests | Approved and committed | 1814 |
