@@ -36,3 +36,4 @@
 | Remove the branch-added storage frontier publisher test module while retaining live frontier workflows | Approved and committed | 839 |
 | Remove five branch-added collection write contention tests and their fixture, preserving the five inherited row tests | Approved and committed | 708 |
 | Remove the five branch-added adapter storage facade tests, retaining storage integration workflows | Approved and committed | 374 |
+| Remove two branch-added durable catalog append-conflict tests, preserving the version-step and coexistence tests | Approved and committed | 184 |
