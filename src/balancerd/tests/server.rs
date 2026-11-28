@@ -1032,6 +1032,34 @@ async fn test_failed_tls_handshake_is_counted() {
     .await;
 }
 
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[cfg_attr(miri, ignore)] // too slow
+async fn test_encrypted_cancel_request_closes_tls_cleanly() {
+    let ca = Ca::new_root("test ca").unwrap();
+    let (cert, key) = ca
+        .request_cert("server", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        .unwrap();
+    // Forwarding the cancel to this upstream fails, which balancerd only logs.
+    let balancer = start_balancer_to(
+        "127.0.0.1:1".to_string(),
+        vec![],
+        Some(TlsCertConfig { cert, key }),
+    )
+    .await;
+
+    // The client blocks, and balancerd serves on this runtime's only worker thread.
+    let addr = balancer.pgwire;
+    let close_notify = task::spawn_blocking(
+        || "encrypted cancel",
+        move || test_util::encrypted_cancel_ends_with_close_notify(addr),
+    )
+    .await;
+    assert!(
+        close_notify,
+        "balancerd closed an encrypted cancel request without a TLS close_notify",
+    );
+}
+
 /// A client that is rejected during startup is told why, rather than having the connection
 /// closed under it. `FramedConn::send` only enqueues, so these paths are only correct if the
 /// rejection is flushed before the connection is dropped.
