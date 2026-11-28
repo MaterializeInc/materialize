@@ -298,10 +298,10 @@ fn rewrite_sources_to_tables(
 ) -> Result<(), anyhow::Error> {
     use mz_sql::ast::{
         CreateSourceConnection, CreateSourceStatement, CreateSubsourceOptionName,
-        CreateSubsourceStatement, CreateTableFromSourceStatement, Ident,
-        KafkaSourceConfigOptionName, LoadGenerator, MySqlConfigOptionName, PgConfigOptionName,
-        RawItemName, TableFromSourceColumns, TableFromSourceOption, TableFromSourceOptionName,
-        UnresolvedItemName, Value, WithOptionValue,
+        CreateSubsourceStatement, CreateTableFromSourceStatement, LoadGenerator,
+        MySqlConfigOptionName, PgConfigOptionName, RawItemName, TableFromSourceColumns,
+        TableFromSourceOption, TableFromSourceOptionName, UnresolvedItemName, Value,
+        WithOptionValue,
     };
 
     let mut updated_items = BTreeMap::new();
@@ -490,16 +490,7 @@ fn rewrite_sources_to_tables(
                             details.into_proto().encode_to_vec(),
                         )))),
                     }];
-                    // The external reference for a kafka source is the just the topic name
-                    let topic_option = options
-                        .iter()
-                        .find(|o| matches!(o.name, KafkaSourceConfigOptionName::Topic))
-                        .expect("kafka sources must have a topic");
-                    let topic = match &topic_option.value {
-                        Some(WithOptionValue::Value(Value::String(topic))) => topic,
-                        _ => unreachable!("topic must be a string"),
-                    };
-                    let external_reference = UnresolvedItemName::qualified(&[Ident::new(topic)?]);
+                    let external_reference = kafka_source_external_reference(&options)?;
 
                     let new_source_stmt =
                         Statement::CreateTableFromSource(CreateTableFromSourceStatement {
@@ -740,6 +731,25 @@ fn rewrite_sources_to_tables(
     tx.update_items(updated_items)?;
 
     Ok(())
+}
+
+/// Returns the external reference of the table that a Kafka source with these connection options
+/// migrates to: the source's topic, as a one-part name.
+fn kafka_source_external_reference(
+    options: &[mz_sql::ast::KafkaSourceConfigOption<Raw>],
+) -> Result<mz_sql::ast::UnresolvedItemName, anyhow::Error> {
+    use mz_sql::ast::{Ident, KafkaSourceConfigOptionName, UnresolvedItemName};
+    use mz_sql::plan::TryFromValue;
+
+    let topic_option = options
+        .iter()
+        .find(|o| matches!(o.name, KafkaSourceConfigOptionName::Topic))
+        .expect("kafka sources must have a topic");
+    // Planning accepts any value that converts to a string, an identifier such as
+    // `TOPIC = "t"` included, and the catalog stores the value as written.
+    let topic = String::try_from_value(topic_option.value.clone())
+        .map_err(|e| anyhow::anyhow!("invalid TOPIC on kafka source: {e}"))?;
+    Ok(UnresolvedItemName::qualified(&[Ident::new(topic)?]))
 }
 
 // Durable migrations
@@ -1378,5 +1388,29 @@ mod tests {
             out.contains(r#"DOC ON TYPE [u4 AS "materialize"."public"."point"]"#),
             "id reference altered: {out}"
         );
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rust_psm_stack_pointer` (SQL parser stack growth)
+    fn kafka_source_external_reference_is_the_topic() {
+        use mz_sql::ast::{CreateSourceConnection, Ident, UnresolvedItemName};
+
+        let expected = UnresolvedItemName::qualified(&[Ident::new("some-topic").expect("valid")]);
+        for topic in ["'some-topic'", r#""some-topic""#] {
+            let sql =
+                format!("CREATE SOURCE s FROM KAFKA CONNECTION kc (TOPIC = {topic}) FORMAT TEXT");
+            let stmt = mz_sql::parse::parse(&sql)
+                .expect("test sql parses")
+                .into_element()
+                .ast;
+            let Statement::CreateSource(stmt) = stmt else {
+                panic!("not a CREATE SOURCE: {sql}");
+            };
+            let CreateSourceConnection::Kafka { options, .. } = stmt.connection else {
+                panic!("not a kafka source: {sql}");
+            };
+            let reference = kafka_source_external_reference(&options).expect("topic converts");
+            assert_eq!(reference, expected, "wrong external reference for {sql}");
+        }
     }
 }

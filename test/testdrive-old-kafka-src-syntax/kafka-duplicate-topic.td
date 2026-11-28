@@ -35,6 +35,16 @@ $ kafka-ingest format=avro topic=topic1 schema=${schema} repeat=1
   FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
   ENVELOPE NONE
 
+# A topic written as an identifier instead of a string literal.
+> CREATE SOURCE source0_ident
+  IN CLUSTER source0_cluster
+  FROM KAFKA CONNECTION kafka_conn (TOPIC = "testdrive-topic0-${testdrive.seed}")
+  FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
+  ENVELOPE NONE
+
+> SELECT * FROM source0_ident
+1
+
 > CREATE CLUSTER source1_cluster SIZE '${arg.default-storage-size}';
 > CREATE SOURCE source1
   IN CLUSTER source1_cluster
