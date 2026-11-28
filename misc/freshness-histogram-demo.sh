@@ -27,7 +27,7 @@ if [[ ! $wait_seconds =~ ^[1-9][0-9]*$ ]]; then
     echo 'WAIT_SECONDS must be a positive integer' >&2
     exit 1
 fi
-psql_cmd=(psql -X "$url" -v ON_ERROR_STOP=1)
+psql_cmd=(psql -X -q "$url" -P pager=off -v ON_ERROR_STOP=1)
 cluster=${MZ_CLUSTER:-$("${psql_cmd[@]}" -Atc "SHOW cluster")}
 created=false
 writer_pid=
@@ -53,11 +53,6 @@ created=true
 CREATE TABLE :"schema".input_rows (observed_at timestamptz);
 CREATE MATERIALIZED VIEW :"schema".running_total IN CLUSTER :"cluster"
     AS SELECT count(*) AS rows_seen FROM :"schema".input_rows;
-SELECT * FROM :"schema".running_total;
-SELECT o.id AS object_id, s.name AS schema_name, o.name
-FROM mz_catalog.mz_objects o
-JOIN mz_catalog.mz_schemas s ON s.id = o.schema_id
-WHERE s.name = :'schema';
 SQL
 object_id=$("${psql_cmd[@]}" -At -v schema="$schema" <<'SQL'
 SELECT o.id FROM mz_catalog.mz_objects o
@@ -104,6 +99,12 @@ GROUP BY o.name
 ORDER BY o.name;
 SQL
 for resolution in minute day; do
+    echo
+    if [[ $resolution == minute ]]; then
+        echo 'Recent freshness: last hour, including the current minute.'
+    else
+        echo 'Longer history: last 30 complete UTC days. A new object has none yet.'
+    fi
     "${psql_cmd[@]}" -v object_id="$object_id" -v resolution="$resolution" \
         -f "$root/freshness-histogram-demo.sql"
 done

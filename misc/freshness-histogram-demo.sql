@@ -19,7 +19,9 @@
 -- NULL quantile bounds mean no finite bound (or no observations).
 -- Closed periods can still receive late samples within the acceptance window.
 \set ON_ERROR_STOP on
-\pset null '(none/infinite)'
+\set QUIET on
+\pset pager off
+\pset null 'unknown'
 \if :{?object_id}
 \else
   \echo 'Pass -v object_id=<catalog object id>'
@@ -46,6 +48,8 @@ SELECT CASE WHEN :'resolution' = 'day' THEN INTERVAL '24 hours'
 \gset
 
 \echo 'Does at least 99.9% of recorded freshness fall strictly below 5 seconds?'
+\echo 'One sample per object-second, not minute maxima. Missing samples are not successes.'
+\pset expanded on
 -- The 5000ms boundary makes this fraction exact for recorded samples, even
 -- across bucket schema changes. Never combine minute and daily counts.
 WITH samples AS (
@@ -84,13 +88,15 @@ SELECT :'object_id' AS object_id, :'resolution' AS resolution,
        :'window_end'::timestamptz AS requested_end,
        first_observed_period, last_observed_period_end, observed_periods,
        n AS recorded_samples, unreadable,
-       100.0 * good / nullif(n, 0) AS percent_below_5s,
+       round(100.0 * good / nullif(n, 0), 2) AS percent_below_5s,
        good >= 0.999 * n AS meets_sampled_99_9_percent_slo,
        (SELECT min(lower_bound_ms) FROM lower_cdf
         WHERE cumulative >= ceil(0.999 * totals.n)) AS p999_lower_inclusive_ms,
        (SELECT min(upper_bound_ms) FROM upper_cdf
         WHERE cumulative >= ceil(0.999 * totals.n)) AS p999_upper_exclusive_ms
 FROM totals;
+\pset expanded off
+\echo 'Unknown p99.9 bounds mean no finite bound or no samples. Bounds are not exact measurements.'
 
 \echo 'Trend at one resolution. The current period is explicitly partial.'
 -- Daily trends include today separately from the closed-day summary above.
@@ -98,8 +104,8 @@ SELECT period_start, period_end,
        period_end > now() AS partial_current_period,
        sum(count) AS recorded_samples,
        coalesce(sum(count) FILTER (WHERE lower_bound_ms IS NULL), 0) AS unreadable,
-       100.0 * coalesce(sum(count) FILTER (WHERE upper_bound_ms <= 5000), 0)
-           / nullif(sum(count), 0) AS percent_below_5s
+       round(100.0 * coalesce(sum(count) FILTER (WHERE upper_bound_ms <= 5000), 0)
+           / nullif(sum(count), 0), 2) AS percent_below_5s
 FROM mz_internal.mz_wallclock_global_lag_histogram
 WHERE object_id = :'object_id'
   AND period_end - period_start = :'period_width'::interval
@@ -110,11 +116,14 @@ WHERE object_id = :'object_id'
 GROUP BY period_start, period_end
 ORDER BY period_start;
 
-\echo 'Explicit millisecond bounds and workload labels for the selected window.'
-SELECT period_start, period_end, lower_bound_ms, upper_bound_ms, labels, count
+\echo 'Distribution across the selected window: [lower, upper) millisecond bounds and workload labels.'
+\echo 'A missing upper bound means overflow. Both bounds missing means unreadable, counted against the SLO.'
+\pset null 'unbounded'
+SELECT lower_bound_ms, upper_bound_ms, labels, sum(count) AS recorded_samples
 FROM mz_internal.mz_wallclock_global_lag_histogram
 WHERE object_id = :'object_id'
   AND period_end - period_start = :'period_width'::interval
   AND period_start >= :'window_start'::timestamptz
   AND period_end <= :'window_end'::timestamptz
-ORDER BY period_start, lower_bound_ms NULLS LAST, upper_bound_ms NULLS LAST, labels;
+GROUP BY lower_bound_ms, upper_bound_ms, labels
+ORDER BY lower_bound_ms NULLS LAST, upper_bound_ms NULLS LAST, labels;
