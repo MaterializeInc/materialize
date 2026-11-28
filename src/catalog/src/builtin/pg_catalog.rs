@@ -1756,7 +1756,7 @@ SELECT
     adbin,
     adsrc
 FROM mz_internal.pg_attrdef_all_databases
-    JOIN mz_catalog.mz_databases d ON (d.id IS NULL OR d.name = pg_catalog.current_database());",
+WHERE database_name IS NULL OR database_name = pg_catalog.current_database();",
     access: vec![PUBLIC_SELECT],
     ontology: None,
 });

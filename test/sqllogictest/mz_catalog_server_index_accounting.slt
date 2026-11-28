@@ -993,6 +993,7 @@ pg_attrdef_all_databases  adbin
 pg_attrdef_all_databases  adnum
 pg_attrdef_all_databases  adrelid
 pg_attrdef_all_databases  adsrc
+pg_attrdef_all_databases  database_name
 pg_attrdef_all_databases  oid
 pg_attribute_all_databases  attcollation
 pg_attribute_all_databases  attgenerated

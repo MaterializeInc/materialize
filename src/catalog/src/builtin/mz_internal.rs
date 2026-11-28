@@ -5295,6 +5295,8 @@ ON mz_internal.pg_attribute_all_databases (attrelid)",
 /// Peeled version of `PG_ATTRDEF`:
 /// - This doesn't check `mz_schemas.database_id IS NULL OR d.name = pg_catalog.current_database()`,
 ///   in order to make this view indexable.
+/// - This has the database name as an extra column, so that downstream views can check it against
+///   `current_database()`.
 pub static PG_ATTRDEF_ALL_DATABASES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "pg_attrdef_all_databases",
     schema: MZ_INTERNAL_SCHEMA,
@@ -5305,6 +5307,7 @@ pub static PG_ATTRDEF_ALL_DATABASES: LazyLock<BuiltinView> = LazyLock::new(|| Bu
         .with_column("adnum", SqlScalarType::Int64.nullable(false))
         .with_column("adbin", SqlScalarType::String.nullable(false))
         .with_column("adsrc", SqlScalarType::String.nullable(false))
+        .with_column("database_name", SqlScalarType::String.nullable(true))
         .finish(),
     column_comments: BTreeMap::new(),
     sql: "
@@ -5313,9 +5316,12 @@ SELECT
     mz_objects.oid AS adrelid,
     mz_columns.position::int8 AS adnum,
     mz_columns.default AS adbin,
-    mz_columns.default AS adsrc
+    mz_columns.default AS adsrc,
+    d.name AS database_name
 FROM mz_catalog.mz_columns
     JOIN mz_catalog.mz_objects ON mz_columns.id = mz_objects.id
+    JOIN mz_catalog.mz_schemas ON mz_schemas.id = mz_objects.schema_id
+    LEFT JOIN mz_catalog.mz_databases d ON d.id = mz_schemas.database_id
 WHERE default IS NOT NULL",
     access: vec![PUBLIC_SELECT],
     ontology: None,
