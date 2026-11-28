@@ -476,7 +476,7 @@ pub const ENABLE_UPSERT_PAGED_SPILL: Config<bool> = Config::new(
 pub const STORAGE_ROCKSDB_CLEANUP_TRIES: Config<usize> = Config::new(
     "storage_rocksdb_cleanup_tries",
     5,
-    "How many times to try to cleanup old RocksDB DB's on disk before giving up.",
+    "How many times to try to cleanup old RocksDB DB's on disk before giving up. Values below 1 are treated as 1.",
     ParameterScope::Replica,
 );
 

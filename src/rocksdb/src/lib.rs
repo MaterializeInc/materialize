@@ -108,7 +108,7 @@ pub struct InstanceOptions<O, V, F> {
     /// path before starting.
     pub cleanup_on_new: bool,
 
-    /// If `cleanup_on_new`, how many times to try.
+    /// If `cleanup_on_new`, how many times to try. Zero counts as one.
     pub cleanup_tries: usize,
 
     /// Whether or not to write writes
@@ -603,7 +603,7 @@ fn rocksdb_core_loop<K, V, M, O, IM, F>(
         // incorrect data. Because of races with dataflow shutdown, we retry a few times here.
         // 1s with a 2x backoff is ~30s after 5 tries.
         let retry = mz_ore::retry::Retry::default()
-            .max_tries(options.cleanup_tries)
+            .max_tries(options.cleanup_tries.max(1))
             // Large DB's could take multiple seconds to run.
             .initial_backoff(std::time::Duration::from_secs(1));
 
