@@ -32,3 +32,4 @@
 | Remove the two catalog unit scenarios for storage retained across native client retirement, preserving inherited ephemeral-item cleanup tests | Approved and committed | 747 |
 | Remove two native catalog progress observation and conflict scheduling tests, keeping inherited revision and multi-subscriber tests | Approved and committed | 313 |
 | Remove the nine branch-added catalog state read-protection projection tests and their local fixture, preserving the inherited deep-chain regression | Approved and committed | 863 |
+| Remove four branch-added retirement preparation race tests, keeping the two-version explicit retirement contract test | Approved and committed | 392 |
