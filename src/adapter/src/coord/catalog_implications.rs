@@ -2120,8 +2120,8 @@ mod tests {
         use mz_controller::clusters::ClusterStatus;
         use mz_orchestrator::OfflineReason;
 
-        let cluster_id = ClusterId::user(1).unwrap();
-        let empty_cluster_id = ClusterId::user(2).unwrap();
+        let cluster_id = ClusterId::user(1).expect("valid cluster ID");
+        let empty_cluster_id = ClusterId::user(2).expect("valid cluster ID");
         let cluster = status_test_cluster(cluster_id);
         let empty_cluster = status_test_cluster(empty_cluster_id);
         let old = status_test_replica(cluster_id, 1, 2);
@@ -2211,7 +2211,7 @@ mod tests {
         use mz_catalog::memory::objects::ClusterReplicaProcessStatus;
         use mz_controller::clusters::ClusterStatus;
 
-        let cluster_id = ClusterId::user(1).unwrap();
+        let cluster_id = ClusterId::user(1).expect("valid cluster ID");
         let cluster = status_test_cluster(cluster_id);
         let replica = status_test_replica(cluster_id, 1, 1);
         let mut statuses = ClusterReplicaStatuses::new();
