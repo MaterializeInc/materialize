@@ -318,6 +318,23 @@ async fn replica_replay_rebinds_target_owner_and_authority() {
         )
         .await;
         allocate_requested(&catalog, &mut revoked, 1).await;
+        let ast = mz_sql_parser::parser::parse_statements(
+            "ALTER CLUSTER replica_target SET (MANAGED true)",
+        )
+        .expect("parse owner ALTER")
+        .remove(0)
+        .ast;
+        let mut revoked_alter =
+            alter::AlterClusterStatement::new(Arc::new(ast), Params::empty(), owner_session.meta());
+        assert!(
+            !revoked_alter
+                .compile(catalog.state())
+                .expect("owner can prepare ALTER")
+                .take_ops()
+                .is_empty()
+        );
+        let before_alter = catalog.get_cluster(replacement_id).config.clone();
+
         let ts = catalog.current_upper().await;
         catalog
             .transact(
@@ -350,6 +367,26 @@ async fn replica_replay_rebinds_target_owner_and_authority() {
             "a prepared replica must not bypass current ownership"
         );
         assert_eq!(catalog.get_cluster(replacement_id).replicas().count(), 1);
+        let ts = catalog.current_upper().await;
+        let failure = catalog
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut [CatalogCommand::AlterCluster(Arc::new(revoked_alter))],
+                &mut BTreeMap::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                failure,
+                Err(CommandExecutionError::Error(AdapterError::Unauthorized(_)))
+            ),
+            "a prepared ALTER must not bypass current ownership"
+        );
+        assert_eq!(catalog.get_cluster(replacement_id).config, before_alter);
+
         catalog.expire().await;
     })
     .await;
@@ -869,6 +906,170 @@ async fn scoped_replica_creation_uses_candidate_parent_and_baseline() {
         }
         let expected = scoped.clone();
         assert_eq!(durable_scoped_rows(&catalog).await, expected);
+        catalog.expire().await;
+    })
+    .await;
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn alter_cluster_replay_rebinds_noop_and_uses_latest_default() {
+    Catalog::with_debug(|mut catalog| async move {
+        let mut session = Session::dummy();
+        session.initialize_role_metadata(MZ_SYSTEM_ROLE_ID);
+        session
+            .start_transaction(mz_ore::now::to_datetime(1000), None, None)
+            .expect("transaction");
+        let size = catalog
+            .cluster_replica_sizes()
+            .0
+            .iter()
+            .find(|(_, size)| !size.disabled)
+            .expect("enabled size")
+            .0
+            .clone();
+        catalog
+            .state
+            .system_config_mut()
+            .set("default_cluster_replication_factor", VarInput::Flat("1"))
+            .expect("RF one");
+        let mut original = statement(
+            &catalog,
+            &session,
+            &format!("CREATE CLUSTER alter_target SIZE '{size}', REPLICATION FACTOR 1, INTROSPECTION INTERVAL '5s'"),
+        )
+        .await;
+        let mut replacement = statement(
+            &catalog,
+            &session,
+            &format!("CREATE CLUSTER alter_replacement SIZE '{size}', REPLICATION FACTOR 1, INTROSPECTION INTERVAL '5s'"),
+        )
+        .await;
+        allocate_requested(&catalog, &mut original, 1).await;
+        allocate_requested(&catalog, &mut replacement, 1).await;
+        let original_id = original.cluster_id.expect("original ID");
+        let replacement_id = replacement.cluster_id.expect("replacement ID");
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut [
+                    CatalogCommand::CreateCluster(Arc::new(original)),
+                    CatalogCommand::CreateCluster(Arc::new(replacement)),
+                ],
+                &mut BTreeMap::new(),
+            )
+            .await
+            .expect("create clusters");
+
+        let ast = mz_sql_parser::parser::parse_statements(
+            "ALTER CLUSTER alter_target RESET (REPLICATION FACTOR)",
+        )
+        .expect("parse ALTER")
+        .remove(0)
+        .ast;
+        let mut command =
+            alter::AlterClusterStatement::new(Arc::new(ast), Params::empty(), session.meta());
+        assert!(
+            command
+                .compile(catalog.state())
+                .expect("initial no-op")
+                .take_ops()
+                .is_empty()
+        );
+        assert!(command.wait().is_none());
+
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact(
+                None,
+                ts,
+                None,
+                vec![
+                    Op::RenameCluster {
+                        id: original_id,
+                        name: "alter_target".into(),
+                        to_name: "alter_old".into(),
+                        check_reserved_names: true,
+                    },
+                    Op::RenameCluster {
+                        id: replacement_id,
+                        name: "alter_replacement".into(),
+                        to_name: "alter_target".into(),
+                        check_reserved_names: true,
+                    },
+                ],
+            )
+            .await
+            .expect("rebind target name");
+        catalog
+            .state
+            .system_config_mut()
+            .set("default_cluster_replication_factor", VarInput::Flat("2"))
+            .expect("RF two");
+        let mut commands = [CatalogCommand::AlterCluster(Arc::new(command))];
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut commands,
+                &mut BTreeMap::new(),
+            )
+            .await
+            .expect("replay retained ALTER");
+        for (id, expected_rf) in [(original_id, 1), (replacement_id, 2)] {
+            let ClusterVariant::Managed(managed) = &catalog.get_cluster(id).config.variant else {
+                panic!("managed cluster");
+            };
+            assert_eq!(managed.replication_factor, expected_rf);
+            assert!(managed.reconfiguration.is_none());
+        }
+        let CatalogCommand::AlterCluster(command) = &commands[0] else {
+            unreachable!()
+        };
+        assert!(
+            command.wait().is_none(),
+            "RF-only changes have no foreground waiter"
+        );
+        catalog.state.system_config_mut().set("enable_background_alter_cluster", VarInput::Flat("false")).expect("foreground ALTER");
+        catalog.state.system_config().sync_dyncfgs();
+        assert!(
+            !mz_adapter_types::dyncfgs::ENABLE_BACKGROUND_ALTER_CLUSTER
+                .get(catalog.state.system_config().dyncfgs())
+        );
+        let ast = mz_sql_parser::parser::parse_statements("ALTER CLUSTER alter_target SET (INTROSPECTION INTERVAL '2s')").expect("parse reshape").remove(0).ast;
+        let mut reshape = alter::AlterClusterStatement::new(
+            Arc::new(ast),
+            Params::empty(),
+            session.meta(),
+        );
+        reshape.compile(catalog.state()).expect("prepare foreground reshape");
+        let (wait_id, target) = reshape.wait().expect("foreground target");
+        assert_eq!(wait_id, replacement_id);
+        assert_eq!(target.logging.interval, Some(std::time::Duration::from_secs(2)));
+        catalog.state.system_config_mut().set("enable_background_alter_cluster", VarInput::Flat("true")).expect("background ALTER");
+        catalog.state.system_config().sync_dyncfgs();
+        assert!(
+            mz_adapter_types::dyncfgs::ENABLE_BACKGROUND_ALTER_CLUSTER
+                .get(catalog.state.system_config().dyncfgs())
+        );
+        let mut commands = [CatalogCommand::AlterCluster(Arc::new(reshape))];
+        let ts = catalog.current_upper().await;
+        catalog.transact_commands(None, Default::default(), ts, None, &mut commands, &mut BTreeMap::new()).await.expect("commit background reshape");
+        let CatalogCommand::AlterCluster(command) = &commands[0] else { unreachable!() };
+        assert!(command.wait().is_none(), "discard foreground outcome from the earlier attempt");
+        let ClusterVariant::Managed(managed) = &catalog.get_cluster(replacement_id).config.variant
+        else {
+            unreachable!()
+        };
+        assert_eq!(managed.logging.interval, Some(std::time::Duration::from_secs(5)), "realized configuration waits for controller cutover");
+        assert_eq!(managed.reconfiguration.as_ref().expect("durable target").target, target);
         catalog.expire().await;
     })
     .await;

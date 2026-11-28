@@ -1493,6 +1493,10 @@ impl Coordinator {
                 .await;
             return;
         }
+        if matches!(&*stmt, Statement::AlterCluster(_)) {
+            self.sequence_alter_cluster_command(ctx, stmt, params).await;
+            return;
+        }
         if matches!(
             &*stmt,
             Statement::CreateCluster(_) | Statement::CreateClusterReplica(_)

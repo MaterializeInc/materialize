@@ -576,6 +576,41 @@ impl Coordinator {
     }
 
     #[instrument]
+    pub(super) async fn sequence_alter_cluster_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let mut command = catalog::command::cluster::alter::AlterClusterStatement::new(
+            statement,
+            params,
+            ctx.session().meta(),
+        );
+        let prepared = command
+            .plan(self.catalog().state())
+            .and_then(|plan| self.prepare_command_execution(&mut ctx, &plan));
+        if let Err(error) = prepared {
+            ctx.session().add_notices(
+                command
+                    .notices()
+                    .iter()
+                    .cloned()
+                    .map(crate::AdapterNotice::PlanNotice),
+            );
+            return ctx.retire(Err(error));
+        }
+        self.sequence_ddl_commit(PendingDdlCommit::statement(
+            ctx,
+            crate::ExecuteResponse::AlteredObject(mz_sql::catalog::ObjectType::Cluster),
+            vec![catalog::command::CatalogCommand::AlterCluster(Arc::new(
+                command,
+            ))],
+        ))
+        .await;
+    }
+
     pub(super) async fn sequence_create_cluster_command(
         &mut self,
         mut ctx: ExecuteContext,
@@ -1222,6 +1257,9 @@ impl Coordinator {
                 );
             }
         }
+        if let catalog::command::CatalogCommand::AlterCluster(command) = command {
+            session.add_notices(command.success_notices().iter().cloned());
+        }
         if let catalog::command::CatalogCommand::CreateCluster(command) = command {
             if let Some(notice) = command.skipped_notice() {
                 session.add_notice(notice);
@@ -1442,7 +1480,7 @@ impl Coordinator {
         let (table_updates, catalog_updates) =
             Box::pin(self.catalog_transact_inner(conn_id, ops)).await?;
 
-        self.finish_catalog_transaction(ctx, table_updates, catalog_updates)
+        self.finish_catalog_transaction(ctx, Some(table_updates), catalog_updates)
             .await;
 
         self.metrics
@@ -1458,6 +1496,7 @@ impl Coordinator {
         mut ctx: ExecuteContext,
         result: Result<crate::ExecuteResponse, AdapterError>,
     ) {
+        fail::fail_point!("ddl_statement_retiring");
         if let Some(visibility) = self.pending_catalog_visibility() {
             let start = Instant::now();
             let metric = self
@@ -1487,7 +1526,8 @@ impl Coordinator {
             .as_ref()
             .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
         {
-            self.finish_ddl_commit(pending, Err(AdapterError::Canceled));
+            self.finish_ddl_commit(pending, Err(AdapterError::Canceled))
+                .await;
             return;
         }
         if let Some(visibility) = self.pending_catalog_visibility() {
@@ -1643,6 +1683,7 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::CreateMaterializedView(_)
                             | catalog::command::CatalogCommand::DropObjects(_)
                             | catalog::command::CatalogCommand::CreateNamespace(_)
+                            | catalog::command::CatalogCommand::AlterCluster(_)
                             | catalog::command::CatalogCommand::CreateCluster(_)
                             | catalog::command::CatalogCommand::Metadata(_)
                             | catalog::command::CatalogCommand::AlterSink(_)
@@ -1738,11 +1779,11 @@ impl Coordinator {
                 },
             }
         };
-        self.finish_ddl_commit(pending, result);
+        self.finish_ddl_commit(pending, result).await;
     }
 
-    pub(super) fn finish_ddl_commit(
-        &self,
+    pub(super) async fn finish_ddl_commit(
+        &mut self,
         mut pending: PendingDdlCommit,
         result: Result<(), AdapterError>,
     ) {
@@ -1783,6 +1824,17 @@ impl Coordinator {
                         );
                     }
                 }
+                if let catalog::command::CatalogCommand::AlterCluster(command) = command {
+                    if result.is_err() {
+                        pending.context.context_mut().session().add_notices(
+                            command
+                                .notices()
+                                .iter()
+                                .cloned()
+                                .map(crate::AdapterNotice::PlanNotice),
+                        );
+                    }
+                }
                 if let catalog::command::CatalogCommand::CreateCluster(command) = command {
                     if result.is_err() {
                         pending.context.context_mut().session().add_notices(
@@ -1810,6 +1862,48 @@ impl Coordinator {
                         }
                     }
                 }
+            }
+        }
+        if result.is_ok() {
+            let wait = pending.commands.iter().find_map(|command| match command {
+                catalog::command::CatalogCommand::AlterCluster(command) => command.wait(),
+                _ => None,
+            });
+            if let Some((cluster_id, target)) = wait {
+                assert_eq!(
+                    pending.commands.len(),
+                    1,
+                    "cluster alterations are single-statement only"
+                );
+                assert!(cleanup_ids.is_empty());
+                let DdlCommitContext::Statement { ctx, .. } = pending.context else {
+                    unreachable!("cluster alterations are single-statement only");
+                };
+                // Publication has completed. Cancellation now stops only the waiter.
+                if pending
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+                {
+                    ctx.retire(Err(AdapterError::Canceled));
+                    return;
+                }
+                let validity = super::PlanValidity::new(
+                    self.catalog(),
+                    BTreeSet::new(),
+                    Some(cluster_id),
+                    None,
+                    ctx.session().role_metadata().clone(),
+                );
+                let stage = super::ClusterStage::AwaitReconfiguration(
+                    super::AlterClusterAwaitReconfiguration {
+                        validity,
+                        cluster_id,
+                        target,
+                    },
+                );
+                Box::pin(self.sequence_staged(ctx, tracing::Span::current(), stage)).await;
+                return;
             }
         }
         if cleanup_ids.is_empty() {
@@ -1910,7 +2004,7 @@ impl Coordinator {
         phase_seconds
             .with_label_values(&["stage_builtin"])
             .observe(stage_start.elapsed().as_secs_f64());
-        self.finish_catalog_transaction(Some(ctx), table_updates, catalog_updates)
+        self.finish_catalog_transaction(Some(ctx), Some(table_updates), catalog_updates)
             .await;
         self.metrics
             .catalog_transact_seconds
@@ -1919,10 +2013,28 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Commit system catalog operations and apply their implications, returning
+    /// the builtin visibility completion that the caller must await before acknowledgement.
+    pub(super) async fn catalog_transact_deferred_visibility(
+        &mut self,
+        ops: Vec<catalog::Op>,
+    ) -> Result<BuiltinTableAppendNotify, AdapterError> {
+        let start = Instant::now();
+        let (table_updates, catalog_updates) =
+            Box::pin(self.catalog_transact_inner(None, ops)).await?;
+        self.finish_catalog_transaction(None, None, catalog_updates)
+            .await;
+        self.metrics
+            .catalog_transact_seconds
+            .with_label_values(&["catalog_transact_deferred_visibility"])
+            .observe(start.elapsed().as_secs_f64());
+        Ok(table_updates)
+    }
+
     async fn finish_catalog_transaction(
         &mut self,
         ctx: Option<&mut ExecuteContext>,
-        table_updates: BuiltinTableAppendNotify,
+        table_updates: Option<BuiltinTableAppendNotify>,
         catalog_updates: Vec<ParsedStateUpdate>,
     ) {
         let table_updates_wait = self
@@ -1932,7 +2044,7 @@ impl Coordinator {
         let defer_visibility = ctx
             .as_ref()
             .is_some_and(|ctx| ctx.finish_ddl_on_coordinator);
-        let table_updates = (!defer_visibility).then_some(table_updates);
+        let table_updates = table_updates.filter(|_| !defer_visibility);
         let apply_catalog_implications_fut =
             Box::pin(self.apply_catalog_implications(ctx, catalog_updates));
 
@@ -2694,26 +2806,6 @@ impl Coordinator {
             .await?;
         drop(holds);
         Ok(())
-    }
-
-    pub(crate) fn validate_resource_limit<F>(
-        &self,
-        current_amount: usize,
-        new_instances: i64,
-        resource_limit: F,
-        resource_type: &str,
-        limit_name: &str,
-    ) -> Result<(), AdapterError>
-    where
-        F: Fn(&SystemVars) -> u32,
-    {
-        self.catalog().state().validate_resource_limit(
-            || current_amount,
-            new_instances,
-            resource_limit,
-            resource_type,
-            limit_name,
-        )
     }
 
     pub(crate) fn validate_resource_limit_numeric<F>(

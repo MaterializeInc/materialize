@@ -1261,16 +1261,6 @@ impl Catalog {
         )
     }
 
-    pub(crate) fn ensure_valid_replica_size(
-        &self,
-        allowed_sizes: &[String],
-        size: &String,
-        allow_disabled: bool,
-    ) -> Result<(), Error> {
-        self.state
-            .ensure_valid_replica_size(allowed_sizes, size, allow_disabled)
-    }
-
     pub fn cluster_replica_sizes(&self) -> &ClusterReplicaSizeMap {
         self.state.cluster_replica_sizes()
     }
