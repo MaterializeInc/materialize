@@ -35,3 +35,4 @@
 | Remove four branch-added retirement preparation race tests, keeping the two-version explicit retirement contract test | Approved and committed | 392 |
 | Remove the branch-added storage frontier publisher test module while retaining live frontier workflows | Approved and committed | 839 |
 | Remove five branch-added collection write contention tests and their fixture, preserving the five inherited row tests | Approved and committed | 708 |
+| Remove the five branch-added adapter storage facade tests, retaining storage integration workflows | Approved and committed | 374 |
