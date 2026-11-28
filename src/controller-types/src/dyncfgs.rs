@@ -35,10 +35,17 @@ pub const WALLCLOCK_LAG_RECORDING_INTERVAL: Config<Duration> = Config::new(
     ParameterScope::Environment,
 );
 
-pub const WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL: Config<Duration> = Config::new(
-    "wallclock_lag_histogram_period_interval",
-    Duration::from_secs(24 * 60 * 60),
-    "The period interval of histograms in `WallclockLagHistogram` introspection.",
+pub const WALLCLOCK_LAG_HISTOGRAM_ENABLED: Config<bool> = Config::new(
+    "wallclock_lag_histogram_enabled",
+    true,
+    "Whether to sample wallclock lag histograms at a fixed one-second cadence.",
+    ParameterScope::Environment,
+);
+
+pub const WALLCLOCK_LAG_HISTOGRAM_FLUSH_INTERVAL: Config<Duration> = Config::new(
+    "wallclock_lag_histogram_flush_interval",
+    Duration::from_secs(60),
+    "The interval at which to flush wallclock lag histogram samples, clamped to 1 through 60 seconds.",
     ParameterScope::Environment,
 );
 
@@ -99,7 +106,8 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&CONTROLLER_PAST_GENERATION_REPLICA_CLEANUP_RETRY_INTERVAL)
         .add(&ENABLE_0DT_DEPLOYMENT_SOURCES)
         .add(&WALLCLOCK_LAG_RECORDING_INTERVAL)
-        .add(&WALLCLOCK_LAG_HISTOGRAM_PERIOD_INTERVAL)
+        .add(&WALLCLOCK_LAG_HISTOGRAM_ENABLED)
+        .add(&WALLCLOCK_LAG_HISTOGRAM_FLUSH_INTERVAL)
         .add(&ENABLE_TIMELY_ZERO_COPY)
         .add(&ENABLE_TIMELY_ZERO_COPY_LGALLOC)
         .add(&TIMELY_ZERO_COPY_LIMIT)

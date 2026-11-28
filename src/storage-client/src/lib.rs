@@ -12,6 +12,7 @@
 pub mod client;
 pub mod controller;
 pub mod healthcheck;
+pub mod lag_histogram;
 pub mod metrics;
 pub mod sink;
 pub mod statistics;

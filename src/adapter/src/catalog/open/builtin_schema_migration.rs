@@ -603,6 +603,15 @@ static MIGRATIONS: LazyLock<Vec<MigrationStep>> = LazyLock::new(|| {
             MZ_INTERNAL_SCHEMA,
             "mz_comments",
         ),
+        // Histogram counts now share their shard with acceptance receipts and
+        // a durable cutoff. Old power-of-two-second counts cannot be upgraded
+        // into the finer distribution or deduplicated sampling history.
+        MigrationStep::replacement(
+            "26.54.0-dev.0",
+            CatalogItemType::Source,
+            MZ_INTERNAL_SCHEMA,
+            "mz_wallclock_global_lag_histogram_raw",
+        ),
     ]
 });
 

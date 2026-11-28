@@ -88,7 +88,7 @@ use mz_storage_client::client::{AppendOnlyUpdate, Status, TimestamplessUpdate};
 use mz_storage_client::controller::{IntrospectionType, MonotonicAppender, StorageWriteOp};
 use mz_storage_client::healthcheck::{
     MZ_SINK_STATUS_HISTORY_DESC, MZ_SOURCE_STATUS_HISTORY_DESC, REPLICA_METRICS_HISTORY_DESC,
-    WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW_DESC, WALLCLOCK_LAG_HISTORY_DESC,
+    WALLCLOCK_LAG_HISTORY_DESC,
 };
 use mz_storage_client::metrics::StorageControllerMetrics;
 use mz_storage_client::statistics::ControllerSinkStatistics;
@@ -96,8 +96,7 @@ use mz_storage_client::storage_collections::StorageCollections;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::controller::InvalidUpper;
 use mz_storage_types::dyncfgs::{
-    REPLICA_METRICS_HISTORY_RETENTION_INTERVAL, WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL,
-    WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL,
+    REPLICA_METRICS_HISTORY_RETENTION_INTERVAL, WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL,
 };
 use mz_storage_types::parameters::{
     STORAGE_MANAGED_COLLECTIONS_BATCH_DURATION_DEFAULT, StorageParameters,
@@ -168,6 +167,19 @@ pub struct CollectionManager {
     append_only_collections:
         Arc<Mutex<BTreeMap<GlobalId, (AppendOnlyWriteChannel, WriteTask, ShutdownSender)>>>,
 
+    histogram_collections: Arc<
+        Mutex<
+            BTreeMap<
+                GlobalId,
+                (
+                    mz_storage_client::lag_histogram::HistogramSender,
+                    WriteTask,
+                    ShutdownSender,
+                ),
+            >,
+        >,
+    >,
+
     /// Amount of time we'll wait before sending a batch of inserts to Persist, for user
     /// collections.
     user_batch_duration_ms: Arc<AtomicU64>,
@@ -194,6 +206,7 @@ impl CollectionManager {
             read_only,
             differential_collections: Arc::new(Mutex::new(BTreeMap::new())),
             append_only_collections: Arc::new(Mutex::new(BTreeMap::new())),
+            histogram_collections: Arc::new(Mutex::new(BTreeMap::new())),
             user_batch_duration_ms: Arc::new(AtomicU64::new(batch_duration_ms)),
             now,
         }
@@ -312,6 +325,39 @@ impl CollectionManager {
         }
     }
 
+    pub(super) fn register_histogram_collection<R>(
+        &self,
+        id: GlobalId,
+        write_handle: WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+        read_handle_fn: R,
+        force_writable: bool,
+        config: Arc<ConfigSet>,
+        stats_metrics: Arc<mz_persist_types::stats::PartStatsMetrics>,
+        dropped_samples: mz_ore::metrics::IntCounter,
+    ) where
+        R: FnMut() -> BoxFuture<'static, ReadHandle<SourceData, (), Timestamp, StorageDiff>>
+            + Send
+            + 'static,
+    {
+        let mut collections = self.histogram_collections.lock().expect("poisoned");
+        if collections
+            .get(&id)
+            .is_some_and(|(_, task, _)| !task.is_finished())
+        {
+            return;
+        }
+        let handles = crate::histogram::spawn(
+            write_handle,
+            read_handle_fn,
+            self.get_read_only(id, force_writable),
+            self.now.clone(),
+            config,
+            stats_metrics,
+            dropped_samples,
+        );
+        collections.insert(id, handles);
+    }
+
     /// Unregisters the given collection.
     ///
     /// Also waits until the `CollectionManager` has completed all outstanding work to ensure that
@@ -348,7 +394,30 @@ impl CollectionManager {
             return Box::pin(prev_task.map(|_| ()));
         }
 
+        let prev = self
+            .histogram_collections
+            .lock()
+            .expect("poisoned")
+            .remove(&id);
+        if let Some((_, task, shutdown)) = prev {
+            let _ = shutdown.send(());
+            return Box::pin(task.map(|_| ()));
+        }
+
         Box::pin(futures::future::ready(()))
+    }
+
+    pub(super) fn histogram_sender(
+        &self,
+        id: GlobalId,
+    ) -> mz_storage_client::lag_histogram::HistogramSender {
+        self.histogram_collections
+            .lock()
+            .expect("poisoned")
+            .get(&id)
+            .expect("histogram registered")
+            .0
+            .clone()
     }
 
     /// Returns a sender for writes to the given append-only collection.
@@ -388,6 +457,16 @@ impl CollectionManager {
         }
 
         if updates.is_empty() {
+            return;
+        }
+
+        if let Some((sender, _, _)) = self
+            .histogram_collections
+            .lock()
+            .expect("poisoned")
+            .get(&id)
+        {
+            sender.send(updates);
             return;
         }
 
@@ -1142,9 +1221,7 @@ impl AppendOnlyWriteTask {
             return;
         };
         let initial_statuses = match introspection_type {
-            IntrospectionType::ReplicaMetricsHistory
-            | IntrospectionType::WallclockLagHistory
-            | IntrospectionType::WallclockLagHistogram => {
+            IntrospectionType::ReplicaMetricsHistory | IntrospectionType::WallclockLagHistory => {
                 let result = partially_truncate_metrics_history(
                     self.id,
                     introspection_type,
@@ -1160,6 +1237,10 @@ impl AppendOnlyWriteTask {
                     );
                 }
                 Vec::new()
+            }
+
+            IntrospectionType::WallclockLagHistogram => {
+                unreachable!("histograms require the concurrent histogram writer")
             }
 
             IntrospectionType::PrivatelinkConnectionStatusHistory => {
@@ -1486,13 +1567,6 @@ async fn partially_truncate_metrics_history(
                 .expect("schema has not changed")
                 .0,
         ),
-        IntrospectionType::WallclockLagHistogram => (
-            WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL.get(&config_set),
-            WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW_DESC
-                .get_by_name(&ColumnName::from("period_start"))
-                .expect("schema has not changed")
-                .0,
-        ),
         _ => panic!("not a metrics history: {introspection_type:?}"),
     };
 
@@ -1770,7 +1844,7 @@ async fn add_updates_yielding(
     }
 }
 
-async fn monotonic_append(
+pub(super) async fn monotonic_append(
     write_handle: &mut WriteHandle<SourceData, (), Timestamp, StorageDiff>,
     updates: Vec<TimestamplessUpdate>,
     at_least: Timestamp,

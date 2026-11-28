@@ -3323,8 +3323,8 @@ pub static MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW: LazyLock<BuiltinSource> =
         ontology: None,
     });
 
-pub static MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM: LazyLock<BuiltinView> =
-    LazyLock::new(|| BuiltinView {
+pub static MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
         name: "mz_wallclock_global_lag_histogram",
         schema: MZ_INTERNAL_SCHEMA,
         oid: oid::VIEW_MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM_OID,
@@ -3338,19 +3338,49 @@ pub static MZ_WALLCLOCK_GLOBAL_LAG_HISTOGRAM: LazyLock<BuiltinView> =
                 SqlScalarType::TimestampTz { precision: None }.nullable(false),
             )
             .with_column("object_id", SqlScalarType::String.nullable(false))
-            .with_column("lag_seconds", SqlScalarType::UInt64.nullable(true))
+            .with_column("lower_bound_ms", SqlScalarType::UInt64.nullable(true))
+            .with_column("upper_bound_ms", SqlScalarType::UInt64.nullable(true))
             .with_column("labels", SqlScalarType::Jsonb.nullable(false))
             .with_column("count", SqlScalarType::Int64.nullable(false))
-            .with_key(vec![0, 1, 2, 3, 4])
+            .with_key(vec![0, 1, 2, 3, 4, 5])
             .finish(),
-        column_comments: BTreeMap::new(),
+        column_comments: BTreeMap::from_iter([
+            (
+                "period_start",
+                "Inclusive start of a UTC-aligned minute or day. Select one resolution when combining counts.",
+            ),
+            ("period_end", "Exclusive end of the histogram period."),
+            (
+                "object_id",
+                "The collection whose write frontier was sampled.",
+            ),
+            (
+                "lower_bound_ms",
+                "Inclusive lag bound in milliseconds. NULL identifies an unreadable observation.",
+            ),
+            (
+                "upper_bound_ms",
+                "Exclusive lag bound in milliseconds. NULL identifies overflow when the lower bound is non-NULL, otherwise unreadability.",
+            ),
+            (
+                "labels",
+                "Labels attached to the accepted observations, including workload_class when configured.",
+            ),
+            (
+                "count",
+                "Number of accepted object-second observations in this bucket, not input records.",
+            ),
+        ]),
         sql: "
-SELECT *, count(*) AS count
+SELECT period_start, period_end, object_id, lower_bound_ms, upper_bound_ms, labels,
+       count(*) AS count
 FROM mz_internal.mz_wallclock_global_lag_histogram_raw
-GROUP BY period_start, period_end, object_id, lag_seconds, labels",
+WHERE kind IN ('minute', 'day')
+GROUP BY period_start, period_end, object_id, lower_bound_ms, upper_bound_ms, labels",
         access: vec![PUBLIC_SELECT],
         ontology: None,
-    });
+    }
+});
 
 pub static MZ_MATERIALIZED_VIEW_REFRESHES: LazyLock<BuiltinSource> = LazyLock::new(|| {
     BuiltinSource {

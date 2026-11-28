@@ -20,6 +20,7 @@ use mz_ore::metrics::{
     CounterVec, DeleteOnDropCounter, DeleteOnDropGauge, IntCounterVec, MetricsRegistry,
     UIntGaugeVec,
 };
+use mz_persist_types::stats::PartStatsMetrics;
 use mz_repr::GlobalId;
 use mz_service::transport;
 use mz_storage_types::instances::StorageInstanceId;
@@ -33,6 +34,8 @@ pub type UIntGauge = DeleteOnDropGauge<AtomicU64, Vec<String>>;
 /// Storage controller metrics
 #[derive(Debug, Clone)]
 pub struct StorageControllerMetrics {
+    pub histogram_part_stats: Arc<PartStatsMetrics>,
+    pub histogram_dropped_samples: prometheus::IntCounter,
     // storage protocol
     commands_total: IntCounterVec,
     command_message_bytes_total: IntCounterVec,
@@ -54,6 +57,16 @@ pub struct StorageControllerMetrics {
 impl StorageControllerMetrics {
     pub fn new(metrics_registry: &MetricsRegistry, shared: ControllerMetrics) -> Self {
         Self {
+            histogram_dropped_samples: metrics_registry.register(metric!(
+                name: "mz_storage_histogram_dropped_samples_total",
+                help: "Histogram sample proposals dropped because the writer queue is full or closed.",
+            )),
+            histogram_part_stats: Arc::new(PartStatsMetrics {
+                mismatched_count: metrics_registry.register(metric!(
+                    name: "mz_storage_histogram_stats_mismatch_total",
+                    help: "Histogram persistence parts with unusable column statistics.",
+                )),
+            }),
             commands_total: metrics_registry.register(metric!(
                 name: "mz_storage_commands_total",
                 help: "The total number of storage commands sent.",

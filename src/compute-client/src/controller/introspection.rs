@@ -55,7 +55,7 @@ struct IntrospectionSink {
     /// Sender for [`IntrospectionType::WallclockLagHistory`] updates.
     wallclock_lag_history_tx: AppendOnlySender,
     /// Sender for [`IntrospectionType::WallclockLagHistogram`] updates.
-    wallclock_lag_histogram_tx: AppendOnlySender,
+    wallclock_lag_histogram_tx: mz_storage_client::lag_histogram::HistogramSender,
 }
 
 impl IntrospectionSink {
@@ -72,8 +72,7 @@ impl IntrospectionSink {
                 .differential_introspection_tx(ComputeMaterializedViewRefreshes),
             wallclock_lag_history_tx: storage_controller
                 .append_only_introspection_tx(WallclockLagHistory),
-            wallclock_lag_histogram_tx: storage_controller
-                .append_only_introspection_tx(WallclockLagHistogram),
+            wallclock_lag_histogram_tx: storage_controller.histogram_introspection_tx(),
         }
     }
 
@@ -99,7 +98,9 @@ impl IntrospectionSink {
                 send_differential(&self.compute_materialized_view_refreshes_tx, updates);
             }
             WallclockLagHistory => send_append_only(&self.wallclock_lag_history_tx, updates),
-            WallclockLagHistogram => send_append_only(&self.wallclock_lag_histogram_tx, updates),
+            WallclockLagHistogram => self
+                .wallclock_lag_histogram_tx
+                .send(updates.into_iter().map(AppendOnlyUpdate::Row).collect()),
             _ => panic!("unexpected introspection type: {type_:?}"),
         }
     }
