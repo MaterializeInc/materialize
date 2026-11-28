@@ -27,13 +27,11 @@ use mz_controller_types::ClusterId;
 use mz_ore::cast::CastFrom;
 use mz_ore::instrument;
 use mz_ore::metrics::MetricsFutureExt;
-use mz_ore::now::to_datetime;
 use mz_ore::retry::Retry;
 use mz_ore::task;
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_repr::adt::numeric::Numeric;
 use mz_repr::{CatalogItemId, GlobalId, Timestamp};
-use mz_sql::catalog::CatalogClusterReplica;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{self, DEFAULT_TIMESTAMP_INTERVAL, SystemVars, Var};
 use mz_storage_client::controller::{CollectionDescription, DataSource, ExportDescription};
@@ -1007,10 +1005,6 @@ impl Coordinator {
         let phase_seconds = self.metrics.catalog_transact_phase_seconds.clone();
         let phase_start = Instant::now();
 
-        let mut clusters_to_drop = vec![];
-        let mut cluster_replicas_to_drop = vec![];
-        let mut clusters_to_create = vec![];
-        let mut cluster_replicas_to_create = vec![];
         let mut update_metrics_config = false;
         let mut update_tracing_config = false;
         let mut update_controller_config = false;
@@ -1027,31 +1021,6 @@ impl Coordinator {
 
         for op in &ops {
             match op {
-                catalog::Op::DropObjects {
-                    objects: drop_object_infos,
-                    ..
-                } => {
-                    for drop_object_info in drop_object_infos {
-                        match &drop_object_info {
-                            catalog::DropObjectInfo::Item(_) => {
-                                // Nothing to do, these will be handled by
-                                // applying the side effects that we return.
-                            }
-                            catalog::DropObjectInfo::Cluster(id) => {
-                                clusters_to_drop.push(*id);
-                            }
-                            catalog::DropObjectInfo::ClusterReplica((
-                                cluster_id,
-                                replica_id,
-                                _reason,
-                            )) => {
-                                // Drop the cluster replica itself.
-                                cluster_replicas_to_drop.push((*cluster_id, *replica_id));
-                            }
-                            _ => (),
-                        }
-                    }
-                }
                 catalog::Op::ResetSystemConfiguration { name }
                 | catalog::Op::UpdateSystemConfiguration { name, .. } => {
                     update_metrics_config |= self
@@ -1103,21 +1072,6 @@ impl Coordinator {
                     update_optimizer_e2e_latency_warning_threshold = true;
                     reconcile_metric_sinks = true;
                 }
-                catalog::Op::CreateCluster { id, .. } => {
-                    clusters_to_create.push(*id);
-                }
-                catalog::Op::CreateClusterReplica {
-                    cluster_id,
-                    name,
-                    config,
-                    ..
-                } => {
-                    cluster_replicas_to_create.push((
-                        *cluster_id,
-                        name.clone(),
-                        config.location.num_processes(),
-                    ));
-                }
                 _ => (),
             }
         }
@@ -1151,7 +1105,6 @@ impl Coordinator {
             catalog,
             active_conns,
             controller,
-            cluster_replica_statuses,
             ..
         } = self;
         let catalog = Arc::make_mut(catalog);
@@ -1190,29 +1143,6 @@ impl Coordinator {
             .wall_time()
             .observe(phase_seconds.with_label_values(&["transact"]))
             .await?;
-
-        for (cluster_id, replica_id) in &cluster_replicas_to_drop {
-            cluster_replica_statuses.remove_cluster_replica_statuses(cluster_id, replica_id);
-        }
-        for cluster_id in &clusters_to_drop {
-            cluster_replica_statuses.remove_cluster_statuses(cluster_id);
-        }
-        for cluster_id in clusters_to_create {
-            cluster_replica_statuses.initialize_cluster_statuses(cluster_id);
-        }
-        let now = to_datetime((catalog.config().now)());
-        for (cluster_id, replica_name, num_processes) in cluster_replicas_to_create {
-            let replica_id = catalog
-                .resolve_replica_in_cluster(&cluster_id, &replica_name)
-                .expect("just created")
-                .replica_id();
-            cluster_replica_statuses.initialize_cluster_replica_statuses(
-                cluster_id,
-                replica_id,
-                num_processes,
-                now,
-            );
-        }
 
         // Append our builtin table updates, then return the notify so we can run other tasks in
         // parallel.
