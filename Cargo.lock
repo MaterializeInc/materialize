@@ -9033,6 +9033,7 @@ dependencies = [
  "mz-storage-types",
  "mz-timely-util",
  "mz-txn-wal",
+ "proptest",
  "serde_json",
  "timely",
  "tokio",
