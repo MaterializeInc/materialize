@@ -17,6 +17,7 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use mz_ore::cast::CastLossy;
 use mz_ore::metrics::MetricsRegistry;
 use mz_persist::location::{Blob, Consensus};
 use mz_persist::mem::{MemBlob, MemBlobConfig, MemConsensus};
@@ -33,6 +34,7 @@ use mz_storage_client::healthcheck::WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW_DESC;
 use mz_storage_client::lag_histogram::HistogramObservation;
 use mz_storage_types::sources::SourceData;
 use proptest::prelude::*;
+use proptest::strategy::Union;
 use timely::progress::Antichain;
 
 const WIDTHS: [u64; 2] = [MINUTE_MS, DAY_MS];
@@ -66,14 +68,14 @@ impl Observation {
 fn observation() -> impl Strategy<Value = Observation> {
     (
         0u8..3,
-        prop_oneof![
-            prop::sample::select(vec![0, 1, 58, 59, 60, 61, 659, 660, 661, 86399, 86400]),
-            0u64..86401,
-        ],
-        prop::option::of(prop_oneof![
-            0u64..600001,
-            prop::sample::select(vec![0, 1, 4999, 5000, 5001, 599999, 600000, u64::MAX,])
+        Union::new(vec![
+            prop::sample::select(vec![0, 1, 58, 59, 60, 61, 659, 660, 661, 86399, 86400]).boxed(),
+            (0u64..86401).boxed(),
         ]),
+        prop::option::of(Union::new(vec![
+            (0u64..600001).boxed(),
+            prop::sample::select(vec![0, 1, 4999, 5000, 5001, 599999, 600000, u64::MAX]).boxed(),
+        ])),
         any::<bool>(),
     )
         .prop_map(|(object, second, lag, label)| Observation {
@@ -109,36 +111,91 @@ enum Command {
 }
 
 fn command() -> impl Strategy<Value = Command> {
-    prop_oneof![
-        5 => (0usize..3, prop::collection::vec(observation(), 0..8))
-            .prop_map(|(w, batch)| Command::Prepare(w, batch)),
-        5 => (0usize..3, prop::collection::vec(observation(), 1..8))
-            .prop_map(|(w, batch)| Command::Fresh(w, batch)),
-        4 => (0usize..3).prop_map(Command::Commit),
-        2 => (0usize..3).prop_map(Command::Replay),
-        2 => (0usize..3).prop_map(Command::Sync),
-        1 => (0usize..3).prop_map(Command::Restart),
-        3 => (0usize..3, prop_oneof![0u64..2 * DAY_MS, prop::sample::select(vec![
-            0, MINUTE_MS - 1, MINUTE_MS, MINUTE_MS + 1,
-            11 * MINUTE_MS - 1, 11 * MINUTE_MS, 11 * MINUTE_MS + 1,
-            DAY_MS - 1, DAY_MS, 31 * DAY_MS - 1, 31 * DAY_MS,
-        ])]).prop_map(|(w, time)| Command::Clock(w, time)),
-        2 => (0usize..3, prop::sample::select(vec![0, MINUTE_MS, DAY_MS, u64::MAX]),
-            prop::sample::select(vec![0, DAY_MS, 30 * DAY_MS]),
-            prop::sample::select(vec![0, 10 * MINUTE_MS, DAY_MS]),
-            prop::sample::select(vec![1, 16, 32]),
-            prop::sample::select(vec![5000, 600_000]))
-            .prop_map(|(w, minute_retention_ms, daily_retention_ms,
-                acceptance_ms, subdivisions, max_ms)| Command::Configure(w, Policy {
-                    minute_retention_ms, daily_retention_ms, acceptance_ms, subdivisions, max_ms
-                })),
-        3 => (0usize..3).prop_map(Command::StageGc),
-        3 => (0usize..3).prop_map(Command::CommitGc),
-    ]
+    Union::new_weighted(vec![
+        (
+            5,
+            (0usize..3, prop::collection::vec(observation(), 0..8))
+                .prop_map(|(w, batch)| Command::Prepare(w, batch))
+                .boxed(),
+        ),
+        (
+            5,
+            (0usize..3, prop::collection::vec(observation(), 1..8))
+                .prop_map(|(w, batch)| Command::Fresh(w, batch))
+                .boxed(),
+        ),
+        (4, (0usize..3).prop_map(Command::Commit).boxed()),
+        (2, (0usize..3).prop_map(Command::Replay).boxed()),
+        (2, (0usize..3).prop_map(Command::Sync).boxed()),
+        (1, (0usize..3).prop_map(Command::Restart).boxed()),
+        (
+            3,
+            (
+                0usize..3,
+                Union::new(vec![
+                    (0u64..2 * DAY_MS).boxed(),
+                    prop::sample::select(vec![
+                        0,
+                        MINUTE_MS - 1,
+                        MINUTE_MS,
+                        MINUTE_MS + 1,
+                        11 * MINUTE_MS - 1,
+                        11 * MINUTE_MS,
+                        11 * MINUTE_MS + 1,
+                        DAY_MS - 1,
+                        DAY_MS,
+                        31 * DAY_MS - 1,
+                        31 * DAY_MS,
+                    ])
+                    .boxed(),
+                ]),
+            )
+                .prop_map(|(w, time)| Command::Clock(w, time))
+                .boxed(),
+        ),
+        (
+            2,
+            (
+                0usize..3,
+                prop::sample::select(vec![0, MINUTE_MS, DAY_MS, u64::MAX]),
+                prop::sample::select(vec![0, DAY_MS, 30 * DAY_MS]),
+                prop::sample::select(vec![0, 10 * MINUTE_MS, DAY_MS]),
+                prop::sample::select(vec![1, 16, 32]),
+                prop::sample::select(vec![5000, 600_000]),
+            )
+                .prop_map(
+                    |(
+                        w,
+                        minute_retention_ms,
+                        daily_retention_ms,
+                        acceptance_ms,
+                        subdivisions,
+                        max_ms,
+                    )| {
+                        Command::Configure(
+                            w,
+                            Policy {
+                                minute_retention_ms,
+                                daily_retention_ms,
+                                acceptance_ms,
+                                subdivisions,
+                                max_ms,
+                            },
+                        )
+                    },
+                )
+                .boxed(),
+        ),
+        (3, (0usize..3).prop_map(Command::StageGc).boxed()),
+        (3, (0usize..3).prop_map(Command::CommitGc).boxed()),
+    ])
 }
 
 fn schedule() -> impl Strategy<Value = Vec<Command>> {
-    prop_oneof![seeded_schedule(), prop::collection::vec(command(), 1..120),]
+    Union::new(vec![
+        seeded_schedule().boxed(),
+        prop::collection::vec(command(), 1..120).boxed(),
+    ])
 }
 
 fn seeded_schedule() -> impl Strategy<Value = Vec<Command>> {
@@ -265,7 +322,9 @@ fn bounds(lag: Option<u64>, policy: &Policy) -> (Option<u64>, Option<u64>) {
     let subdivisions = policy.subdivisions.clamp(1, 256);
     let mut edges = BTreeSet::from([0, 1, 5000, max]);
     for n in 0..=64 * subdivisions {
-        edges.insert((2f64.powf(f64::from(n) / f64::from(subdivisions)).ceil() as u64).min(max));
+        edges.insert(
+            u64::cast_lossy(2f64.powf(f64::from(n) / f64::from(subdivisions)).ceil()).min(max),
+        );
     }
     (
         edges.range(..=lag).next_back().copied(),

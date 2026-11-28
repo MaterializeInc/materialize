@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use mz_ore::cast::CastLossy;
 use mz_repr::{Datum, GlobalId, Row};
 
 pub const MINUTE_MS: u64 = 60_000;
@@ -88,10 +89,13 @@ pub fn bucket_bounds(
     }
 
     let bound = |index: u32| {
-        (2_f64
-            .powf(f64::from(index) / f64::from(subdivisions))
-            .ceil() as u64)
-            .min(max_ms)
+        // The search can probe 2^64, which must saturate before the configured clamp.
+        u64::cast_lossy(
+            2_f64
+                .powf(f64::from(index) / f64::from(subdivisions))
+                .ceil(),
+        )
+        .min(max_ms)
     };
     // Find the first strictly greater bound, skipping duplicate rounded bounds.
     let mut lo = 0;
