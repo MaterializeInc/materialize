@@ -332,3 +332,12 @@ contains:Must specify both AVRO KEY FULLNAME and AVRO VALUE FULLNAME when specif
   FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn (AVRO VALUE FULLNAME = 'some.neat.class.bar')
   ENVELOPE DEBEZIUM
 contains:Must specify both AVRO KEY FULLNAME and AVRO VALUE FULLNAME when specifying generated schema names
+
+# The Debezium envelope's nested record is also named `row`.
+! CREATE SINK bad_sink
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM input
+  INTO KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-input-sink-${testdrive.seed}')
+  FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn (AVRO VALUE FULLNAME = 'row')
+  ENVELOPE DEBEZIUM
+contains:Sub-schema with name .row encountered multiple times
