@@ -34,3 +34,4 @@
 | Remove the nine branch-added catalog state read-protection projection tests and their local fixture, preserving the inherited deep-chain regression | Approved and committed | 863 |
 | Remove four branch-added retirement preparation race tests, keeping the two-version explicit retirement contract test | Approved and committed | 392 |
 | Remove the branch-added storage frontier publisher test module while retaining live frontier workflows | Approved and committed | 839 |
+| Remove five branch-added collection write contention tests and their fixture, preserving the five inherited row tests | Approved and committed | 708 |
