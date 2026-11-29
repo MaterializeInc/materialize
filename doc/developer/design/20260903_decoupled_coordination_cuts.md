@@ -46,3 +46,4 @@
 | Remove two branch-added retired write-target tests, retaining group-commit ordering and inherited retry coverage | Approved and committed | 184 |
 | Remove the branch-added group-commit ordering test and its private event and payload recordings | Approved and committed | 119 |
 | Remove seven branch-added caught-up readiness tests while retaining the four inherited replica-health tests and live deployment workflows | Approved and committed | 380 |
+| Remove the branch-added written metric plan test fixture while retaining the production plan builder and live workflows | Approved and committed | 386 |

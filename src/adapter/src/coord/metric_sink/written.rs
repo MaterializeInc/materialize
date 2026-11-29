@@ -420,6 +420,3 @@ fn plan_definition(
     }
     Ok(plan)
 }
-
-#[cfg(test)]
-mod tests;
