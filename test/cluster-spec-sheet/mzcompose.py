@@ -2665,6 +2665,7 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         tail_size: int | None = None,
         tail_duration: float = 0,
         responsiveness_seconds: float = 0,
+        read_diagnostic_only: bool = False,
     ):
         super().__init__()
         if (
@@ -2686,6 +2687,11 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         self.tail_size = tail_size
         self.tail_duration = tail_duration
         self.responsiveness_duration = responsiveness_duration(responsiveness_seconds)
+        if read_diagnostic_only and not self.responsiveness_duration:
+            raise ValueError(
+                "read diagnostics require a positive responsiveness duration"
+            )
+        self.read_diagnostic_only = read_diagnostic_only
         self.expected_configuration = expected_configuration
         self.configuration: str | None = None
 
@@ -2807,6 +2813,7 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                         "padding": self.padding,
                         "padding_objects": self._current_n,
                         "catalog_objects": runner.scale,
+                        "read_diagnostic_only": self.read_diagnostic_only,
                         **phase_context,
                         **event,
                     }
@@ -2849,7 +2856,10 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                         "elapsed_seconds": time.perf_counter() - idle_clock,
                     }
                 )
-                for concurrency in self.concurrencies:
+                measurement_concurrencies = (
+                    [] if self.read_diagnostic_only else self.concurrencies
+                )
+                for concurrency in measurement_concurrencies:
                     driver = DdlMeasurement(
                         runner.target.new_connection,
                         concurrency,
@@ -2906,11 +2916,16 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                     finally:
                         driver.close()
                 if self.responsiveness_duration:
+                    conditions = responsiveness_conditions(self.concurrencies)
+                    if self.read_diagnostic_only:
+                        conditions = [
+                            (condition, concurrency)
+                            for condition, concurrency in conditions
+                            if condition != "view_load_replan"
+                        ]
                     for repetition in range(self.repeats):
                         phase_context = {"repetition": repetition, "warmup": False}
-                        for condition, concurrency in responsiveness_conditions(
-                            self.concurrencies
-                        ):
+                        for condition, concurrency in conditions:
                             run_responsiveness(
                                 runner.target.new_connection,
                                 self.PROBE_SCHEMA,
@@ -4354,6 +4369,11 @@ def workflow_default(composition: Composition, parser: WorkflowArgumentParser) -
         help="Separate responsiveness phases at each catalog size. Zero disables them.",
     )
     parser.add_argument(
+        "--ddl-read-diagnostic-only",
+        action="store_true",
+        help="Run only read probes without DDL and with view DDL at each configured concurrency. Requires a positive --ddl-responsiveness-duration. Skips ordinary DDL batches, cycles, tails and replan probes.",
+    )
+    parser.add_argument(
         "--ddl-configuration-sha256",
         help="Reject a DDL run whose captured configuration differs from this fingerprint.",
     )
@@ -4850,6 +4870,7 @@ SCENARIOS: list[ScenarioSpec] = [
                 a.ddl_tail_size,
                 a.ddl_tail_duration,
                 a.ddl_responsiveness_duration,
+                a.ddl_read_diagnostic_only,
             ),
             sizes=a.envd_objects_scalability_sizes,
         ),

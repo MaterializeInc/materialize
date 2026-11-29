@@ -385,9 +385,16 @@ def test_responsiveness_cli_rejects_invalid_duration(harness, monkeypatch, env, 
 
 
 @pytest.mark.parametrize("duration,size", [(0, 5000), (20, 5000), (20, 60)])
+@pytest.mark.parametrize("diagnostic_only", [False, True])
 def test_responsiveness_runs_only_after_normal_matrix(
-    harness, monkeypatch, tmp_path, duration, size
+    harness, monkeypatch, tmp_path, duration, size, diagnostic_only
 ):
+    if diagnostic_only and not duration:
+        with pytest.raises(ValueError, match="positive responsiveness duration"):
+            harness["DdlCatalogScalingScenario"](
+                "views", [1, 8], 20, 3, read_diagnostic_only=True
+            )
+        return
     scenario = harness["DdlCatalogScalingScenario"](
         "views",
         [1, 8],
@@ -396,6 +403,7 @@ def test_responsiveness_runs_only_after_normal_matrix(
         tail_size=size,
         tail_duration=30,
         responsiveness_seconds=duration,
+        read_diagnostic_only=diagnostic_only,
     )
     scenario.record_configuration = Mock()
     runner = Mock(scale=size)
@@ -429,9 +437,21 @@ def test_responsiveness_runs_only_after_normal_matrix(
     monkeypatch.chdir(tmp_path)
     (tmp_path / "test/cluster-spec-sheet").mkdir(parents=True)
     scenario.run(runner)
-    # Six kind/concurrency pairs, each with warmup, three batches/cycles and tail.
-    assert len(calls[:66]) == 66
-    assert all(call[0] != "responsiveness" for call in calls[:66])
-    assert len(calls) == (81 if duration else 66)
-    assert runner.add_result.call_count == 36
+    if diagnostic_only:
+        assert calls == [
+            ("responsiveness", (condition, concurrency))
+            for _ in range(3)
+            for condition, concurrency in [
+                ("probes_only", 0),
+                ("view_load", 1),
+                ("view_load", 8),
+            ]
+        ]
+        runner.add_result.assert_not_called()
+    else:
+        # Six kind/concurrency pairs, each with warmup, three batches/cycles and tail.
+        assert len(calls[:66]) == 66
+        assert all(call[0] != "responsiveness" for call in calls[:66])
+        assert len(calls) == (81 if duration else 66)
+        assert runner.add_result.call_count == 36
     assert scenario.record_configuration.call_args.args[-1] == "after-measurement"
