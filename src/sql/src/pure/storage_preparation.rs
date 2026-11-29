@@ -13,12 +13,14 @@ use std::sync::{Arc, OnceLock};
 use mz_storage_types::configuration::StorageConfiguration;
 
 use super::{
-    AlterSourcePreparation, CreateSourcePreparation, CsrAvroPreparation, CsrProtobufPreparation,
-    GlueAvroPreparation, PreparedCreateSource, PurifiedSourceExport, PurifiedStatement,
-    SourceFormatOptions, TableFromSourcePreparation, execute_alter_source_preparation,
-    execute_create_source_preparation, execute_table_from_source_preparation,
-    finish_table_from_source, prepare_alter_source, prepare_csr_connection_avro,
-    prepare_csr_connection_proto, prepare_glue_connection_avro, prepare_table_from_source,
+    AlterSourcePreparation, CreateSinkPreparation, CreateSourcePreparation, CsrAvroPreparation,
+    CsrProtobufPreparation, GlueAvroPreparation, PreparedCreateSource, PurifiedSourceExport,
+    PurifiedStatement, SourceFormatOptions, TableFromSourcePreparation,
+    execute_alter_source_preparation, execute_create_source_preparation,
+    execute_table_from_source_preparation, finish_table_from_source, prepare_alter_source,
+    prepare_create_sink, prepare_csr_connection_avro, prepare_csr_connection_proto,
+    prepare_glue_connection_avro, prepare_table_from_source,
+    purify_create_sink_avro_doc_on_options,
 };
 use crate::ast::{
     AvroSchema, CsrSeedAvro, CsrSeedProtobuf, Format, FormatSpecifier, GlueAvroSeed,
@@ -30,36 +32,35 @@ use crate::plan::PlanError;
 
 /// Statement-local external results, reusable only for matching current requests.
 #[derive(Clone, Debug)]
-pub struct SourcePreparation {
+pub struct StoragePreparation {
     now: u64,
     clock_as_of: OnceLock<u64>,
-    inputs: BTreeMap<usize, PreparedSourceInput>,
+    inputs: BTreeMap<usize, PreparedStorageInput>,
 }
 
-/// The result of resolving source preparation against a catalog.
+/// The result of resolving storage preparation against a catalog.
 #[derive(Debug)]
-pub enum SourcePreparationStatus {
+pub enum StoragePreparationStatus {
     Ready(Box<PurifiedStatement>),
-    Pending(SourcePreparationRequest),
+    Pending(StoragePreparationRequest),
 }
 
 /// An external request derived from the current catalog and submitted statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourcePreparationRequest {
+pub struct StoragePreparationRequest {
     position: usize,
     kind: RequestKind,
 }
 
-/// Catalog-derived inputs used by external source preparation.
+/// Catalog-derived inputs used by external storage preparation.
 ///
 /// Equal requests reuse cached results, so each variant must include every
 /// catalog-derived input its external reads depend on.
-/// Each request carries every catalog-derived input its upstream reads use. Equal requests reuse a cached result,
-/// so an input missing here would let a stale result be reused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RequestKind {
     Alter(Box<AlterSourcePreparation>),
     Source(Box<CreateSourcePreparation>),
+    Sink(Box<CreateSinkPreparation>),
     Table(Box<TableFromSourcePreparation>),
     Protobuf(Box<CsrProtobufPreparation>),
     Avro(Box<CsrAvroPreparation>),
@@ -68,16 +69,16 @@ enum RequestKind {
 
 /// An external result paired with the exact request that produced it.
 #[derive(Clone, Debug)]
-struct PreparedSourceInput {
-    request: SourcePreparationRequest,
+struct PreparedStorageInput {
+    request: StoragePreparationRequest,
     value: Arc<PreparationValue>,
 }
 
 /// An external completion whose success or failure must be checked against current inputs.
 #[derive(Debug)]
-#[must_use = "pass completions to SourcePreparation::finish to validate their inputs"]
-pub struct SourcePreparationResponse {
-    request: SourcePreparationRequest,
+#[must_use = "pass completions to StoragePreparation::finish to validate their inputs"]
+pub struct StoragePreparationResponse {
+    request: StoragePreparationRequest,
     result: Result<Arc<PreparationValue>, PlanError>,
 }
 
@@ -85,6 +86,7 @@ pub struct SourcePreparationResponse {
 enum PreparationValue {
     Alter(Box<PurifiedStatement>),
     Source(Box<PreparedCreateSource>),
+    Sink,
     Table(Box<(PurifiedSourceExport, SourceFormatOptions)>),
     Protobuf(CsrSeedProtobuf),
     Avro(CsrSeedAvro),
@@ -93,7 +95,7 @@ enum PreparationValue {
 
 enum ResolveError {
     Plan(Box<PlanError>),
-    Pending(SourcePreparationRequest),
+    Pending(StoragePreparationRequest),
 }
 
 impl From<PlanError> for ResolveError {
@@ -102,7 +104,7 @@ impl From<PlanError> for ResolveError {
     }
 }
 
-impl SourcePreparation {
+impl StoragePreparation {
     pub fn new(now: u64) -> Self {
         Self {
             now,
@@ -116,14 +118,14 @@ impl SourcePreparation {
         &self,
         catalog: &dyn SessionCatalog,
         statement: Statement<Aug>,
-    ) -> Result<SourcePreparationStatus, PlanError> {
+    ) -> Result<StoragePreparationStatus, PlanError> {
         let mut cursor = Cursor {
             preparation: self,
             next: 0,
         };
         match cursor.resolve(catalog, statement) {
-            Ok(statement) => Ok(SourcePreparationStatus::Ready(Box::new(statement))),
-            Err(ResolveError::Pending(request)) => Ok(SourcePreparationStatus::Pending(request)),
+            Ok(statement) => Ok(StoragePreparationStatus::Ready(Box::new(statement))),
+            Err(ResolveError::Pending(request)) => Ok(StoragePreparationStatus::Pending(request)),
             Err(ResolveError::Plan(error)) => Err(*error),
         }
     }
@@ -133,12 +135,12 @@ impl SourcePreparation {
         &mut self,
         catalog: &dyn SessionCatalog,
         statement: Statement<Aug>,
-        response: SourcePreparationResponse,
-    ) -> Result<SourcePreparationStatus, PlanError> {
+        response: StoragePreparationResponse,
+    ) -> Result<StoragePreparationStatus, PlanError> {
         let status = self.resolve(catalog, statement.clone())?;
         let required = matches!(
             &status,
-            SourcePreparationStatus::Pending(request) if *request == response.request
+            StoragePreparationStatus::Pending(request) if *request == response.request
         );
         if !required {
             return Ok(status);
@@ -146,7 +148,7 @@ impl SourcePreparation {
         let value = response.result?;
         self.inputs.insert(
             response.request.position,
-            PreparedSourceInput {
+            PreparedStorageInput {
                 request: response.request,
                 value,
             },
@@ -155,13 +157,13 @@ impl SourcePreparation {
     }
 }
 
-impl SourcePreparationRequest {
+impl StoragePreparationRequest {
     /// Execute external reads without access to the catalog.
     pub async fn execute(
         &self,
         storage_configuration: &StorageConfiguration,
-    ) -> SourcePreparationResponse {
-        SourcePreparationResponse {
+    ) -> StoragePreparationResponse {
+        StoragePreparationResponse {
             request: self.clone(),
             result: self.execute_inner(storage_configuration).await,
         }
@@ -172,6 +174,10 @@ impl SourcePreparationRequest {
         storage_configuration: &StorageConfiguration,
     ) -> Result<Arc<PreparationValue>, PlanError> {
         let value = match &self.kind {
+            RequestKind::Sink(request) => {
+                request.execute(storage_configuration).await?;
+                PreparationValue::Sink
+            }
             RequestKind::Alter(request) => PreparationValue::Alter(Box::new(
                 execute_alter_source_preparation((**request).clone(), storage_configuration)
                     .await?,
@@ -199,13 +205,13 @@ impl SourcePreparationRequest {
 }
 
 struct Cursor<'a> {
-    preparation: &'a SourcePreparation,
+    preparation: &'a StoragePreparation,
     next: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn request(&mut self, kind: RequestKind) -> Result<&'a PreparationValue, ResolveError> {
-        let request = SourcePreparationRequest {
+        let request = StoragePreparationRequest {
             position: self.next,
             kind,
         };
@@ -234,6 +240,20 @@ impl<'a> Cursor<'a> {
                     unreachable!("the result kind is determined by its request");
                 };
                 Ok((**prepared).clone())
+            }
+            Statement::CreateSink(mut statement) => {
+                let request = prepare_create_sink(catalog, &statement)?;
+                let PreparationValue::Sink =
+                    self.request(RequestKind::Sink(Box::new(request)))?
+                else {
+                    unreachable!("the result kind is determined by its request");
+                };
+                purify_create_sink_avro_doc_on_options(
+                    catalog,
+                    *statement.from.item_id(),
+                    &mut statement.format,
+                )?;
+                Ok(PurifiedStatement::PurifiedCreateSink(statement))
             }
             Statement::CreateSource(statement) => {
                 let request = CreateSourcePreparation::new(
@@ -284,7 +304,7 @@ impl<'a> Cursor<'a> {
                 Ok(finish_table_from_source(catalog, statement, export)?)
             }
             _ => Err(internal_err!(
-                "source preparation requires CREATE SOURCE, CREATE TABLE FROM SOURCE, or ALTER SOURCE"
+                "storage preparation requires CREATE SOURCE, CREATE SINK, CREATE TABLE FROM SOURCE, or ALTER SOURCE"
             )
             .into()),
         }
@@ -384,12 +404,12 @@ pub(super) async fn purify(
     statement: Statement<Aug>,
     storage_configuration: &StorageConfiguration,
 ) -> Result<PurifiedStatement, PlanError> {
-    let mut preparation = SourcePreparation::new(now);
+    let mut preparation = StoragePreparation::new(now);
     let mut status = preparation.resolve(catalog, statement.clone())?;
     loop {
         match status {
-            SourcePreparationStatus::Ready(statement) => return Ok(*statement),
-            SourcePreparationStatus::Pending(request) => {
+            StoragePreparationStatus::Ready(statement) => return Ok(*statement),
+            StoragePreparationStatus::Pending(request) => {
                 let response = request.execute(storage_configuration).await;
                 status = preparation.finish(catalog, statement.clone(), response)?;
             }

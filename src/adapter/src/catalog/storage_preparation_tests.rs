@@ -14,14 +14,14 @@ use itertools::Itertools;
 use mz_ore::now::NowFn;
 use mz_sql::plan::PlanError;
 use mz_sql::pure::{
-    PurifiedStatement, SourcePreparation, SourcePreparationResponse, SourcePreparationStatus,
+    PurifiedStatement, StoragePreparation, StoragePreparationResponse, StoragePreparationStatus,
 };
 use mz_sql::session::vars::VarInput;
 use mz_storage_types::configuration::StorageConfiguration;
 
 use crate::catalog::{Catalog, CatalogState};
 
-fn source_statement(
+fn storage_statement(
     state: &CatalogState,
     sql: &str,
 ) -> Result<mz_sql::ast::Statement<mz_sql::names::Aug>, PlanError> {
@@ -36,23 +36,23 @@ fn source_statement(
 const CLOCK_SOURCE: &str = "CREATE SOURCE clock_src FROM LOAD GENERATOR CLOCK";
 
 fn resolve(
-    preparation: &SourcePreparation,
+    preparation: &StoragePreparation,
     state: &CatalogState,
-) -> Result<SourcePreparationStatus, PlanError> {
+) -> Result<StoragePreparationStatus, PlanError> {
     preparation.resolve(
         &state.for_system_session(),
-        source_statement(state, CLOCK_SOURCE)?,
+        storage_statement(state, CLOCK_SOURCE)?,
     )
 }
 
 fn finish(
-    preparation: &mut SourcePreparation,
+    preparation: &mut StoragePreparation,
     state: &CatalogState,
-    response: SourcePreparationResponse,
-) -> Result<SourcePreparationStatus, PlanError> {
+    response: StoragePreparationResponse,
+) -> Result<StoragePreparationStatus, PlanError> {
     preparation.finish(
         &state.for_system_session(),
-        source_statement(state, CLOCK_SOURCE)?,
+        storage_statement(state, CLOCK_SOURCE)?,
         response,
     )
 }
@@ -81,15 +81,15 @@ async fn source_preparation_checks_current_inputs() {
             state.config.connection_context.clone(),
             mz_storage_types::dyncfgs::all_dyncfgs(Default::default()),
         );
-        let mut preparation = SourcePreparation::new(1000);
-        let SourcePreparationStatus::Pending(request) =
+        let mut preparation = StoragePreparation::new(1000);
+        let StoragePreparationStatus::Pending(request) =
             resolve(&preparation, &state).expect("resolve source preparation")
         else {
             panic!("metadata preparation must be requested");
         };
         let original_input = request.execute(&storage).await;
         let late_input = request.execute(&storage).await;
-        let SourcePreparationStatus::Ready(original) =
+        let StoragePreparationStatus::Ready(original) =
             finish(&mut preparation, &state, original_input).expect("accept source preparation")
         else {
             panic!("matching metadata must be reused");
@@ -100,7 +100,7 @@ async fn source_preparation_checks_current_inputs() {
             .system_config_mut()
             .set("max_tables", VarInput::Flat("999"))
             .expect("set catalog parameter");
-        let SourcePreparationStatus::Ready(reused) =
+        let StoragePreparationStatus::Ready(reused) =
             resolve(&preparation, &state).expect("resolve source preparation")
         else {
             panic!("unrelated catalog changes must not require metadata preparation");
@@ -127,20 +127,20 @@ async fn source_preparation_checks_current_inputs() {
             .system_config_mut()
             .set("force_source_table_syntax", VarInput::Flat("true"))
             .expect("set catalog parameter");
-        let SourcePreparationStatus::Pending(changed) =
+        let StoragePreparationStatus::Pending(changed) =
             resolve(&preparation, &state).expect("resolve source preparation")
         else {
             panic!("changed preparation inputs must not reuse old metadata");
         };
         assert_ne!(changed, request);
         let changed_input = changed.execute(&storage).await;
-        let SourcePreparationStatus::Ready(current) =
+        let StoragePreparationStatus::Ready(current) =
             finish(&mut preparation, &state, changed_input).expect("accept current metadata")
         else {
             panic!("matching current metadata must be reused");
         };
 
-        let SourcePreparationStatus::Ready(after_obsolete) =
+        let StoragePreparationStatus::Ready(after_obsolete) =
             finish(&mut preparation, &state, late_input).expect("ignore obsolete metadata")
         else {
             panic!("obsolete completion must not evict valid current metadata");
@@ -186,11 +186,11 @@ async fn source_preparation_checks_failure_inputs() {
             mz_storage_types::dyncfgs::all_dyncfgs(Default::default()),
         );
         let sql = "CREATE SOURCE auction_src FROM LOAD GENERATOR AUCTION";
-        let mut preparation = SourcePreparation::new(1000);
-        let SourcePreparationStatus::Pending(request) = preparation
+        let mut preparation = StoragePreparation::new(1000);
+        let StoragePreparationStatus::Pending(request) = preparation
             .resolve(
                 &state.for_system_session(),
-                source_statement(&state, sql).expect("resolve auction"),
+                storage_statement(&state, sql).expect("resolve auction"),
             )
             .expect("request auction metadata")
         else {
@@ -201,7 +201,7 @@ async fn source_preparation_checks_failure_inputs() {
             preparation
                 .finish(
                     &state.for_system_session(),
-                    source_statement(&state, sql).expect("resolve auction"),
+                    storage_statement(&state, sql).expect("resolve auction"),
                     response,
                 )
                 .is_err(),
@@ -213,10 +213,10 @@ async fn source_preparation_checks_failure_inputs() {
             .system_config_mut()
             .set("enable_create_table_from_source", VarInput::Flat("true"))
             .expect("allow exports to be created separately");
-        let SourcePreparationStatus::Pending(current) = preparation
+        let StoragePreparationStatus::Pending(current) = preparation
             .finish(
                 &state.for_system_session(),
-                source_statement(&state, sql).expect("resolve auction"),
+                storage_statement(&state, sql).expect("resolve auction"),
                 obsolete_failure,
             )
             .expect("an obsolete failure must not abort current preparation")
@@ -229,11 +229,11 @@ async fn source_preparation_checks_failure_inputs() {
             preparation
                 .finish(
                     &state.for_system_session(),
-                    source_statement(&state, sql).expect("resolve auction"),
+                    storage_statement(&state, sql).expect("resolve auction"),
                     response,
                 )
                 .expect("accept current auction metadata"),
-            SourcePreparationStatus::Ready(_)
+            StoragePreparationStatus::Ready(_)
         ));
         catalog.expire().await;
     })
@@ -259,22 +259,22 @@ async fn source_planning_retains_ids_when_exports_change() {
             mz_storage_types::dyncfgs::all_dyncfgs(Default::default()),
         );
         let sql = "CREATE SOURCE materialize.public.auction_src FROM LOAD GENERATOR AUCTION FOR ALL TABLES";
-        let mut preparation = SourcePreparation::new(1000);
+        let mut preparation = StoragePreparation::new(1000);
         let mut status = preparation
             .resolve(
                 &state.for_system_session(),
-                source_statement(&state, sql).expect("resolve auction"),
+                storage_statement(&state, sql).expect("resolve auction"),
             )
             .expect("resolve preparation");
         let mut purified = loop {
             match status {
-                SourcePreparationStatus::Ready(statement) => break *statement,
-                SourcePreparationStatus::Pending(request) => {
+                StoragePreparationStatus::Ready(statement) => break *statement,
+                StoragePreparationStatus::Pending(request) => {
                     let response = request.execute(&storage).await;
                     status = preparation
                         .finish(
                             &state.for_system_session(),
-                            source_statement(&state, sql).expect("resolve auction"),
+                            storage_statement(&state, sql).expect("resolve auction"),
                             response,
                         )
                         .expect("prepare auction exports");
@@ -340,8 +340,8 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
 
     use crate::AdapterError;
     use crate::catalog::command::CatalogCommand;
-    use crate::catalog::command::source_statement::{
-        SourceCommand, SourceCompilation, SourceResolution, SourceStatement,
+    use crate::catalog::command::storage_statement::{
+        StorageCommand, StorageCompilation, StorageResolution, StorageStatement,
     };
     use crate::catalog::{CommandExecutionError, CommandWork};
     use crate::session::Session;
@@ -357,12 +357,12 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
         catalog: &Catalog,
         session: &Session,
         sql: &str,
-    ) -> (SourceStatement, Box<SourceCompilation>) {
+    ) -> (StorageStatement, Box<StorageCompilation>) {
         let raw = mz_sql_parser::parser::parse_statements(sql)
             .expect("parse source")
             .remove(0)
             .ast;
-        let mut statement = SourceStatement::new(
+        let mut statement = StorageStatement::new(
             Arc::new(raw),
             mz_sql::plan::Params::empty(),
             session.meta(),
@@ -375,11 +375,11 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
                 None => statement.resolve(catalog.state()),
             };
             match resolution.expect("prepare source") {
-                SourceResolution::Ready(compiled) => return (statement, compiled),
-                SourceResolution::Prepare(request) => {
+                StorageResolution::Ready(compiled) => return (statement, compiled),
+                StorageResolution::Prepare(request) => {
                     response = Some(request.execute(&storage(catalog)).await);
                 }
-                SourceResolution::Allocate(keys) => {
+                StorageResolution::Allocate(keys) => {
                     let ts = catalog.current_upper().await;
                     let ids = catalog
                         .allocate_user_ids(u64::try_from(keys.len()).expect("ID count"), ts)
@@ -391,12 +391,12 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
         }
     }
 
-    async fn stage(catalog: &Catalog, session: &Session, sql: &str) -> SourceCommand {
+    async fn stage(catalog: &Catalog, session: &Session, sql: &str) -> StorageCommand {
         let (statement, compiled) = prepare(catalog, session, sql).await;
         let (state, snapshot) = catalog.ddl_transaction_snapshot().await;
         let ts = catalog.current_upper().await;
         catalog
-            .stage_source_statement(statement, *compiled, (&state, &snapshot), None, ts)
+            .stage_storage_statement(statement, *compiled, (&state, &snapshot), None, ts)
             .await
             .expect("stage source")
             .command
@@ -404,9 +404,9 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
 
     async fn apply(
         catalog: &mut Catalog,
-        command: SourceCommand,
-    ) -> Result<SourceCommand, AdapterError> {
-        let mut commands = [CatalogCommand::Source(Arc::new(command))];
+        command: StorageCommand,
+    ) -> Result<StorageCommand, AdapterError> {
+        let mut commands = [CatalogCommand::Storage(Arc::new(command))];
         let mut responses = BTreeMap::new();
         loop {
             let ts = catalog.current_upper().await;
@@ -415,7 +415,7 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
                 .await
             {
                 Ok(_) => {
-                    let [CatalogCommand::Source(command)] = commands else {
+                    let [CatalogCommand::Storage(command)] = commands else {
                         unreachable!()
                     };
                     return Ok(Arc::unwrap_or_clone(command));
@@ -433,7 +433,7 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
                     CommandWork::Prepare(request) => {
                         responses.insert(
                             index,
-                            crate::catalog::CommandResponse::Source(
+                            crate::catalog::CommandResponse::Storage(
                                 request.execute(&storage(catalog)).await,
                             ),
                         );
@@ -443,7 +443,7 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
                             .allocate_user_ids(u64::try_from(keys.len()).expect("ID count"), ts)
                             .await
                             .expect("allocate source IDs");
-                        let CatalogCommand::Source(command) = &mut commands[index] else {
+                        let CatalogCommand::Storage(command) = &mut commands[index] else {
                             unreachable!()
                         };
                         Arc::make_mut(command).record_ids(keys, ids);
@@ -479,9 +479,9 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
         let sql = "CREATE SOURCE IF NOT EXISTS materialize.public.ddl_outcome IN CLUSTER source_cluster FROM LOAD GENERATOR AUCTION FOR ALL TABLES";
         let staged = stage(&catalog, &session, sql).await;
         let (statement, compiled) = prepare(&catalog, &session, sql).await;
-        let standalone = SourceCommand::unobserved(statement, *compiled);
+        let standalone = StorageCommand::unobserved(statement, *compiled);
         let (statement, compiled) = prepare(&catalog, &session, &sql.replace(" IF NOT EXISTS", "")).await;
-        let competing = SourceCommand::unobserved(statement, *compiled);
+        let competing = StorageCommand::unobserved(statement, *compiled);
         let competing_ids: Vec<_> = competing.item_ids().collect();
         apply(&mut catalog, competing).await.expect("commit competing source");
         assert!(competing_ids.iter().any(|id| catalog.get_entry(id).is_progress_source()),
@@ -514,6 +514,128 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
         assert!(matches!(error,
             AdapterError::PlanError(PlanError::InvalidTimestampInterval { .. })));
         assert_eq!(catalog.ddl_transaction_snapshot().await.1, before);
+        catalog.expire().await;
+    }).await;
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn sink_preparation_tracks_connection_changes() {
+    use crate::catalog::Op;
+    use mz_catalog::memory::objects::{CatalogItem, Connection, Table};
+    use mz_ore::collections::CollectionExt;
+    use mz_repr::CatalogItemId;
+    use mz_sql::plan::{Params, Plan};
+    use mz_sql::session::metadata::SessionMetadata;
+
+    async fn install(
+        catalog: &mut Catalog,
+        sql: &str,
+        replace: Option<CatalogItemId>,
+    ) -> CatalogItemId {
+        let ts = catalog.current_upper().await;
+        let (id, global_id) = match replace {
+            Some(id) => (id, catalog.get_entry(&id).latest_global_id()),
+            None => catalog
+                .allocate_user_ids(1, ts)
+                .await
+                .expect("allocate fixture ID")
+                .into_element(),
+        };
+        let mut conn_catalog = catalog.state().for_system_session();
+        if let Some(id) = replace {
+            conn_catalog.mark_id_unresolvable_for_replanning(id);
+        }
+        let raw = mz_sql_parser::parser::parse_statements(sql)
+            .expect("parse fixture statement")
+            .remove(0)
+            .ast;
+        let (statement, resolved_ids) =
+            mz_sql::names::resolve(&conn_catalog, raw).expect("resolve fixture statement");
+        let (plan, _) = mz_sql::plan::plan(
+            None,
+            &conn_catalog,
+            statement,
+            &Params::empty(),
+            &resolved_ids,
+        )
+        .expect("plan fixture statement");
+        let (name, item) = match plan {
+            Plan::CreateConnection(plan) => (
+                plan.name,
+                CatalogItem::Connection(Connection {
+                    create_sql: plan.connection.create_sql,
+                    global_id,
+                    details: plan.connection.details,
+                    resolved_ids,
+                }),
+            ),
+            Plan::CreateTable(plan) => (
+                plan.name,
+                CatalogItem::Table(Table::from_plan(
+                    plan.table,
+                    global_id,
+                    crate::session::Session::dummy().conn_id().clone(),
+                    resolved_ids,
+                )),
+            ),
+            _ => panic!("unexpected fixture statement"),
+        };
+        let op = if replace.is_some() {
+            Op::UpdateItem {
+                id,
+                name,
+                to_item: item,
+            }
+        } else {
+            Op::CreateItem {
+                id,
+                name,
+                item,
+                owner_id: mz_sql::session::user::MZ_SYSTEM_ROLE_ID,
+            }
+        };
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact(None, ts, None, vec![op])
+            .await
+            .expect("install fixture item");
+        id
+    }
+
+    fn request(
+        catalog: &Catalog,
+        preparation: &StoragePreparation,
+    ) -> mz_sql::pure::StoragePreparationRequest {
+        let statement = storage_statement(catalog.state(),
+            "CREATE SINK materialize.public.output FROM materialize.public.input INTO KAFKA CONNECTION materialize.public.broker (TOPIC 'output') FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION materialize.public.registry ENVELOPE DEBEZIUM"
+        ).expect("resolve sink statement");
+        let StoragePreparationStatus::Pending(request) = preparation
+            .resolve(&catalog.state().for_system_session(), statement)
+            .expect("resolve sink preparation")
+        else {
+            panic!("sink connectivity must be prepared externally");
+        };
+        request
+    }
+
+    Catalog::with_debug(|mut catalog| async move {
+        install(&mut catalog, "CREATE TABLE materialize.public.input (a int)", None).await;
+        let broker = install(&mut catalog,
+            "CREATE CONNECTION materialize.public.broker TO KAFKA (BROKER 'localhost:9092') WITH (VALIDATE = false)", None).await;
+        let registry = install(&mut catalog,
+            "CREATE CONNECTION materialize.public.registry TO CONFLUENT SCHEMA REGISTRY (URL 'http://localhost:8081') WITH (VALIDATE = false)", None).await;
+        let preparation = StoragePreparation::new(1000);
+        let original = request(&catalog, &preparation);
+        install(&mut catalog, "CREATE TABLE materialize.public.unrelated (a int)", None).await;
+        assert_eq!(request(&catalog, &preparation), original);
+        install(&mut catalog,
+            "CREATE CONNECTION materialize.public.broker TO KAFKA (BROKER 'localhost:9093') WITH (VALIDATE = false)", Some(broker)).await;
+        let changed_broker = request(&catalog, &preparation);
+        assert_ne!(changed_broker, original);
+        install(&mut catalog,
+            "CREATE CONNECTION materialize.public.registry TO CONFLUENT SCHEMA REGISTRY (URL 'http://localhost:8082') WITH (VALIDATE = false)", Some(registry)).await;
+        assert_ne!(request(&catalog, &preparation), changed_broker);
         catalog.expire().await;
     }).await;
 }

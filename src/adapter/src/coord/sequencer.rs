@@ -239,14 +239,12 @@ impl Coordinator {
                 Plan::CreateSecret(plan) => {
                     self.sequence_create_secret(ctx, plan).await;
                 }
-                Plan::CreateSink(plan) => {
-                    self.sequence_create_sink(ctx, plan, resolved_ids).await;
-                }
                 Plan::CreateView(_)
+                | Plan::CreateSink(_)
                 | Plan::CreateIndex(_)
                 | Plan::CreateMetricSink(_)
                 | Plan::CreateMaterializedView(_) => {
-                    let msg = "CREATE VIEW, CREATE MATERIALIZED VIEW, CREATE INDEX and CREATE METRIC SINK must execute as catalog commands";
+                    let msg = "CREATE VIEW, CREATE MATERIALIZED VIEW, CREATE INDEX, CREATE SINK and CREATE METRIC SINK must execute as catalog commands";
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }

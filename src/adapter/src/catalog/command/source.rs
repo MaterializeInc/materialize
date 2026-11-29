@@ -29,7 +29,7 @@ use crate::catalog::ConnCatalog;
 
 /// Stable allocation keys, independent of metadata enumeration order.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum SourceObject {
+pub(crate) enum StorageObject {
     Progress,
     Primary,
     Export(UnresolvedItemName),
@@ -37,7 +37,7 @@ pub(crate) enum SourceObject {
 
 #[derive(Debug)]
 pub(crate) enum SourcePlanning<T = Vec<CreateSourcePlanBundle>> {
-    NeedsIds(Vec<SourceObject>),
+    NeedsIds(Vec<StorageObject>),
     Ready(T),
 }
 
@@ -46,7 +46,7 @@ pub(crate) fn plan_create_source(
     pcx: &PlanContext,
     params: &Params,
     purified: PurifiedStatement,
-    ids: &BTreeMap<SourceObject, (CatalogItemId, GlobalId)>,
+    ids: &BTreeMap<StorageObject, (CatalogItemId, GlobalId)>,
 ) -> Result<SourcePlanning, AdapterError> {
     let PurifiedStatement::PurifiedCreateSource {
         create_progress_subsource,
@@ -68,8 +68,8 @@ pub(crate) fn plan_create_source(
         };
         // The primary source references the progress collection, so emit it first.
         assert_none!(progress_stmt.of_source);
-        let Some(&(item_id, global_id)) = ids.get(&SourceObject::Progress) else {
-            return Ok(SourcePlanning::NeedsIds(vec![SourceObject::Progress]));
+        let Some(&(item_id, global_id)) = ids.get(&StorageObject::Progress) else {
+            return Ok(SourcePlanning::NeedsIds(vec![StorageObject::Progress]));
         };
         let progress_plan =
             super::plan_subsource(catalog, pcx, params, progress_stmt, item_id, global_id)?;
@@ -112,8 +112,8 @@ pub(crate) fn plan_create_source(
         (p, _) => unreachable!("s must be CreateSourcePlan but got {:?}", p),
     };
 
-    let Some(&(item_id, global_id)) = ids.get(&SourceObject::Primary) else {
-        return Ok(SourcePlanning::NeedsIds(vec![SourceObject::Primary]));
+    let Some(&(item_id, global_id)) = ids.get(&StorageObject::Primary) else {
+        return Ok(SourcePlanning::NeedsIds(vec![StorageObject::Primary]));
     };
 
     let source_full_name = catalog.resolve_full_name(&source_plan.name);
@@ -157,7 +157,7 @@ pub(crate) fn plan_alter_source_add_subsources(
     pcx: &PlanContext,
     params: &Params,
     purified: PurifiedStatement,
-    ids: &BTreeMap<SourceObject, (CatalogItemId, GlobalId)>,
+    ids: &BTreeMap<StorageObject, (CatalogItemId, GlobalId)>,
 ) -> Result<SourcePlanning<Plan>, AdapterError> {
     let PurifiedStatement::PurifiedAlterSourceAddSubsources {
         source_name,
@@ -222,11 +222,11 @@ fn plan_source_exports(
     pcx: &PlanContext,
     params: &Params,
     statements: Vec<CreateSubsourceStatement<Aug>>,
-    ids: &BTreeMap<SourceObject, (CatalogItemId, GlobalId)>,
+    ids: &BTreeMap<StorageObject, (CatalogItemId, GlobalId)>,
 ) -> Result<SourcePlanning, AdapterError> {
     let missing: Vec<_> = statements
         .iter()
-        .map(|stmt| SourceObject::Export(stmt.name.clone()))
+        .map(|stmt| StorageObject::Export(stmt.name.clone()))
         .filter(|key| !ids.contains_key(key))
         .collect();
     if !missing.is_empty() {
@@ -235,7 +235,7 @@ fn plan_source_exports(
     let plans = statements
         .into_iter()
         .map(|stmt| {
-            let (item_id, global_id) = ids[&SourceObject::Export(stmt.name.clone())];
+            let (item_id, global_id) = ids[&StorageObject::Export(stmt.name.clone())];
             super::plan_subsource(catalog, pcx, params, stmt, item_id, global_id)
         })
         .collect::<Result<_, _>>()?;

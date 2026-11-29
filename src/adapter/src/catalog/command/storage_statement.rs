@@ -7,52 +7,57 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+//! Semantic commands for source and sink creation, source tables, and prepared source alterations.
+//!
+//! Replay resolves the submitted SQL against the candidate catalog. External results are
+//! reused only for matching requests, while planning, authorization, and limits are checked anew.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use itertools::Itertools;
-use mz_catalog::memory::objects::{CatalogItem, Source, Table};
+use mz_catalog::memory::objects::{CatalogItem, Sink, Source, Table};
 use mz_repr::{CatalogItemId, GlobalId};
 use mz_sql::ast::{Raw, Statement};
 use mz_sql::names::{Aug, QualifiedItemName, ResolvedIds};
 use mz_sql::plan::{Params, Plan, PlanNotice};
 use mz_sql::pure::{
-    PurifiedStatement, SourcePreparation, SourcePreparationRequest, SourcePreparationResponse,
-    SourcePreparationStatus,
+    PurifiedStatement, StoragePreparation, StoragePreparationRequest, StoragePreparationResponse,
+    StoragePreparationStatus,
 };
 use mz_sql::session::metadata::SessionMetadata;
 use tokio::sync::mpsc;
 
-use super::source::{SourceObject, SourcePlanning, plan_create_source};
+use super::source::{SourcePlanning, StorageObject, plan_create_source};
 use crate::catalog::{CatalogState, ConnCatalog, Op};
 use crate::session::SessionMeta;
 use crate::{AdapterError, AdapterNotice};
 
 #[derive(Clone, Debug)]
-pub(crate) struct SourceStatement {
+pub(crate) struct StorageStatement {
     statement: Arc<Statement<Raw>>,
     params: Params,
     session: Arc<SessionMeta>,
-    preparation: SourcePreparation,
-    ids: BTreeMap<SourceObject, (CatalogItemId, GlobalId)>,
+    preparation: StoragePreparation,
+    ids: BTreeMap<StorageObject, (CatalogItemId, GlobalId)>,
 }
 
 #[derive(Debug)]
-pub(crate) enum SourceResolution {
-    Prepare(SourcePreparationRequest),
-    Allocate(Vec<SourceObject>),
-    Ready(Box<SourceCompilation>),
+pub(crate) enum StorageResolution {
+    Prepare(StoragePreparationRequest),
+    Allocate(Vec<StorageObject>),
+    Ready(Box<StorageCompilation>),
 }
 
 #[derive(Debug)]
-pub(crate) struct SourceCompilation {
+pub(crate) struct StorageCompilation {
     pub plan: Plan,
     pub(in crate::catalog) ops: Vec<Op>,
     pub(in crate::catalog) if_not_exists: BTreeMap<CatalogItemId, QualifiedItemName>,
     pub(in crate::catalog) notices: Vec<PlanNotice>,
 }
 
-impl SourceStatement {
+impl StorageStatement {
     pub(crate) fn new(
         statement: Arc<Statement<Raw>>,
         params: Params,
@@ -63,7 +68,7 @@ impl SourceStatement {
             statement,
             params,
             session: Arc::new(session),
-            preparation: SourcePreparation::new(now),
+            preparation: StoragePreparation::new(now),
             ids: BTreeMap::new(),
         }
     }
@@ -74,7 +79,7 @@ impl SourceStatement {
 
     pub(crate) fn record_ids(
         &mut self,
-        keys: Vec<SourceObject>,
+        keys: Vec<StorageObject>,
         ids: Vec<(CatalogItemId, GlobalId)>,
     ) {
         for (key, id) in keys.into_iter().zip_eq(ids) {
@@ -82,7 +87,7 @@ impl SourceStatement {
         }
     }
 
-    pub(crate) fn resolve(&self, state: &CatalogState) -> Result<SourceResolution, AdapterError> {
+    pub(crate) fn resolve(&self, state: &CatalogState) -> Result<StorageResolution, AdapterError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (catalog, statement) = self.input(state, tx)?;
         let status = self.preparation.resolve(&catalog, statement)?;
@@ -92,8 +97,8 @@ impl SourceStatement {
     pub(crate) fn finish(
         &mut self,
         state: &CatalogState,
-        response: SourcePreparationResponse,
-    ) -> Result<SourceResolution, AdapterError> {
+        response: StoragePreparationResponse,
+    ) -> Result<StorageResolution, AdapterError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (catalog, statement) = self.input(state, tx)?;
         let status = self.preparation.finish(&catalog, statement, response)?;
@@ -129,14 +134,14 @@ impl SourceStatement {
     fn compile(
         &self,
         catalog: &ConnCatalog<'_>,
-        status: SourcePreparationStatus,
+        status: StoragePreparationStatus,
         mut notices_rx: mpsc::UnboundedReceiver<AdapterNotice>,
-    ) -> Result<SourceResolution, AdapterError> {
+    ) -> Result<StorageResolution, AdapterError> {
         let purified = match status {
-            SourcePreparationStatus::Pending(request) => {
-                return Ok(SourceResolution::Prepare(request));
+            StoragePreparationStatus::Pending(request) => {
+                return Ok(StorageResolution::Prepare(request));
             }
-            SourcePreparationStatus::Ready(statement) => *statement,
+            StoragePreparationStatus::Ready(statement) => *statement,
         };
         let (plan, mut resolved_ids, sql_impl_ids) = match purified {
             source @ PurifiedStatement::PurifiedCreateSource { .. } => {
@@ -148,7 +153,7 @@ impl SourceStatement {
                     &self.ids,
                 )? {
                     SourcePlanning::NeedsIds(keys) => {
-                        return Ok(SourceResolution::Allocate(keys));
+                        return Ok(StorageResolution::Allocate(keys));
                     }
                     SourcePlanning::Ready(plans) => (
                         Plan::CreateSources(plans),
@@ -177,7 +182,7 @@ impl SourceStatement {
                     source,
                     &self.ids,
                 )? {
-                    SourcePlanning::NeedsIds(keys) => return Ok(SourceResolution::Allocate(keys)),
+                    SourcePlanning::NeedsIds(keys) => return Ok(StorageResolution::Allocate(keys)),
                     SourcePlanning::Ready(plan) => {
                         (plan, ResolvedIds::empty(), ResolvedIds::empty())
                     }
@@ -195,8 +200,17 @@ impl SourceStatement {
                 ResolvedIds::empty(),
                 ResolvedIds::empty(),
             ),
-            PurifiedStatement::PurifiedAlterSource { alter_source_stmt } => {
-                let statement = Statement::AlterSource(alter_source_stmt);
+            purified @ (PurifiedStatement::PurifiedAlterSource { .. }
+            | PurifiedStatement::PurifiedCreateSink(_)) => {
+                let statement = match purified {
+                    PurifiedStatement::PurifiedAlterSource { alter_source_stmt } => {
+                        Statement::AlterSource(alter_source_stmt)
+                    }
+                    PurifiedStatement::PurifiedCreateSink(statement) => {
+                        Statement::CreateSink(statement)
+                    }
+                    _ => unreachable!("matched source alteration or sink creation"),
+                };
                 let resolved_ids = mz_sql::names::visit_dependencies(catalog, &statement);
                 let (plan, sql_impl_ids) = mz_sql::plan::plan(
                     Some(self.session.pcx()),
@@ -207,7 +221,6 @@ impl SourceStatement {
                 )?;
                 (plan, resolved_ids, sql_impl_ids)
             }
-            _ => return Err(AdapterError::Unsupported("unsupported source command")),
         };
         let mut altered_source = match &plan {
             Plan::AlterSource(mz_sql::plan::AlterSourcePlan {
@@ -274,12 +287,38 @@ impl SourceStatement {
                 &[]
             }
 
+            Plan::CreateSink(plan) => {
+                let Some(&(id, global_id)) = self.ids.get(&StorageObject::Primary) else {
+                    return Ok(StorageResolution::Allocate(vec![StorageObject::Primary]));
+                };
+                if plan.if_not_exists {
+                    if_not_exists.insert(id, plan.name.clone());
+                }
+                ops.push(Op::CreateItem {
+                    id,
+                    name: plan.name.clone(),
+                    item: CatalogItem::Sink(Sink {
+                        create_sql: plan.sink.create_sql.clone(),
+                        global_id,
+                        from: plan.sink.from,
+                        connection: plan.sink.connection.clone(),
+                        envelope: plan.sink.envelope,
+                        version: plan.sink.version,
+                        with_snapshot: plan.with_snapshot,
+                        resolved_ids,
+                        cluster_id: plan.in_cluster,
+                        commit_interval: plan.sink.commit_interval,
+                    }),
+                    owner_id,
+                });
+                &[]
+            }
             Plan::CreateTable(plan) => {
                 if plan.table.temporary {
                     return Err(AdapterError::Unsupported("temporary source table command"));
                 }
-                let Some(&(id, global_id)) = self.ids.get(&SourceObject::Primary) else {
-                    return Ok(SourceResolution::Allocate(vec![SourceObject::Primary]));
+                let Some(&(id, global_id)) = self.ids.get(&StorageObject::Primary) else {
+                    return Ok(StorageResolution::Allocate(vec![StorageObject::Primary]));
                 };
                 if plan.if_not_exists {
                     if_not_exists.insert(id, plan.name.clone());
@@ -346,7 +385,7 @@ impl SourceStatement {
         catalog
             .state()
             .validate_resource_limits(&ops, self.connection_id())?;
-        Ok(SourceResolution::Ready(Box::new(SourceCompilation {
+        Ok(StorageResolution::Ready(Box::new(StorageCompilation {
             plan,
             ops,
             if_not_exists,
@@ -356,23 +395,23 @@ impl SourceStatement {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SourceOutcome {
+pub(crate) struct StorageOutcome {
     skipped_name: Option<String>,
     notices: Vec<PlanNotice>,
 }
 
 #[derive(Clone, Debug)]
-pub struct SourceCommand {
-    pub(in crate::catalog) statement: SourceStatement,
-    pub(in crate::catalog) outcome: SourceOutcome,
+pub struct StorageCommand {
+    pub(in crate::catalog) statement: StorageStatement,
+    pub(in crate::catalog) outcome: StorageOutcome,
     pub(in crate::catalog) observed: bool,
 }
 
-impl SourceCompilation {
+impl StorageCompilation {
     pub(in crate::catalog) fn classify_result<T>(
         &self,
         result: Result<T, AdapterError>,
-    ) -> Result<(Option<T>, SourceOutcome), AdapterError> {
+    ) -> Result<(Option<T>, StorageOutcome), AdapterError> {
         match result {
             Ok(value) => Ok((Some(value), self.created())),
             Err(error) => match self.skipped(&error) {
@@ -382,14 +421,14 @@ impl SourceCompilation {
         }
     }
 
-    pub(in crate::catalog) fn created(&self) -> SourceOutcome {
-        SourceOutcome {
+    pub(in crate::catalog) fn created(&self) -> StorageOutcome {
+        StorageOutcome {
             skipped_name: None,
             notices: self.notices.clone(),
         }
     }
 
-    pub(in crate::catalog) fn skipped(&self, error: &AdapterError) -> Option<SourceOutcome> {
+    pub(in crate::catalog) fn skipped(&self, error: &AdapterError) -> Option<StorageOutcome> {
         let AdapterError::Catalog(mz_catalog::memory::error::Error {
             kind:
                 mz_catalog::memory::error::ErrorKind::Sql(
@@ -399,20 +438,20 @@ impl SourceCompilation {
         else {
             return None;
         };
-        self.if_not_exists.get(id).map(|name| SourceOutcome {
+        self.if_not_exists.get(id).map(|name| StorageOutcome {
             skipped_name: Some(name.item.clone()),
             notices: self.notices.clone(),
         })
     }
 }
 
-impl SourceCommand {
-    pub(in crate::catalog) fn needs_collision_probe(&self, compiled: &SourceCompilation) -> bool {
+impl StorageCommand {
+    pub(in crate::catalog) fn needs_collision_probe(&self, compiled: &StorageCompilation) -> bool {
         self.skipped_name().is_some() || (!self.observed && !compiled.if_not_exists.is_empty())
     }
 
     /// Creates a command whose outcome is determined by final execution.
-    pub(crate) fn unobserved(statement: SourceStatement, compiled: SourceCompilation) -> Self {
+    pub(crate) fn unobserved(statement: StorageStatement, compiled: StorageCompilation) -> Self {
         Self {
             statement,
             outcome: compiled.created(),
@@ -430,6 +469,7 @@ impl SourceCommand {
                 name: name.to_owned(),
                 ty: match &*self.statement.statement {
                     Statement::CreateSource(_) => "source",
+                    Statement::CreateSink(_) => "sink",
                     Statement::CreateTableFromSource(_) => "table",
                     _ => unreachable!("source command statement"),
                 },
@@ -438,7 +478,7 @@ impl SourceCommand {
 
     pub(crate) fn record_ids(
         &mut self,
-        keys: Vec<SourceObject>,
+        keys: Vec<StorageObject>,
         ids: Vec<(CatalogItemId, GlobalId)>,
     ) {
         self.statement.record_ids(keys, ids);
@@ -454,7 +494,7 @@ impl SourceCommand {
 
     pub(in crate::catalog) fn check_outcome(
         &mut self,
-        outcome: SourceOutcome,
+        outcome: StorageOutcome,
     ) -> Result<(), AdapterError> {
         if self.observed && self.outcome != outcome {
             return Err(AdapterError::DDLTransactionOutcomeChanged);
@@ -465,8 +505,8 @@ impl SourceCommand {
 }
 
 #[derive(Debug)]
-pub(crate) struct StagedSourceStatement {
-    pub command: SourceCommand,
+pub(crate) struct StagedStorageStatement {
+    pub command: StorageCommand,
     pub state: CatalogState,
     pub snapshot: mz_catalog::durable::Snapshot,
 }
