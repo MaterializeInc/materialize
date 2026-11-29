@@ -41,6 +41,7 @@ SERVICES = [
                 "../../mzdata/tempo:/tmp/tempo",
             ],
             "command": ["-config.file=/etc/tempo.yml"],
+            "user": "root",
             "allow_host_ports": True,
         },
     ),

@@ -15,6 +15,7 @@ distributor:
     otlp:
       protocols:
         grpc:
+          endpoint: 0.0.0.0:4317
           max_recv_msg_size_mib: 20
 
 ingester:
