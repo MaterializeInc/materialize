@@ -93,14 +93,14 @@ toCSS | fingerprint }}
  </script>
 
 {{/* Algolia DocSearch */}}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@docsearch/css@3" />
-<script src="https://cdn.jsdelivr.net/npm/@docsearch/js@3"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@docsearch/css@5" />
+<script src="https://cdn.jsdelivr.net/npm/@docsearch/js@5"></script>
 <script defer>
   addEventListener("DOMContentLoaded", () => {
     docsearch({
       appId: "MB06X1VH88",
       apiKey: "d3aa325086974cdfb3912f28e5a8c168",
-      indexName: "materialize",
+      indices: ["materialize"],
       insights: true,
       container: "#docsearch",
     });
