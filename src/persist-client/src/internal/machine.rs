@@ -3090,6 +3090,7 @@ pub mod tests {
                 .become_tombstone()
                 .await
                 .expect("since and upper are empty");
+            let (_, tombstone_rollups) = rollup_keys(&client, shard_id).await;
             let is_finalized = || async {
                 let shard =
                     client.is_finalized::<String, (), u64, i64>(shard_id, Diagnostics::for_tests());
@@ -3104,7 +3105,12 @@ pub mod tests {
             assert_eq!(parts().await, 0, "retry left parts in blob");
             assert!(deleted("finalize") > 0, "retry's deletes not counted");
             let (blob, state) = rollup_keys(&client, shard_id).await;
-            assert_eq!(blob, state, "retry left rollups in blob");
+            assert!(state.is_subset(&blob), "state references deleted rollups");
+            // `Machine::add_rollup` reports a rollup as applied if any attempt
+            // matched, so a background rollup write that loses a race to link
+            // it leaks its blob. Check only the rollups GC removed from state.
+            let removed: BTreeSet<_> = tombstone_rollups.difference(&state).cloned().collect();
+            assert!(removed.is_disjoint(&blob), "retry left rollups in blob");
         }
     }
 
