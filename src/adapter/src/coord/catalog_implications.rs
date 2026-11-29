@@ -250,6 +250,7 @@ impl Coordinator {
         let mut sources_to_drop = vec![];
         let mut replication_slots_to_drop: Vec<(PostgresConnection, String)> = vec![];
         let mut storage_sink_gids_to_drop = vec![];
+        let mut storage_sinks_to_create = vec![];
         let mut indexes_to_drop = vec![];
         let mut indexes_to_create = vec![];
         let mut metric_sinks_to_create = vec![];
@@ -417,7 +418,7 @@ impl Coordinator {
                     }
                 }
                 CatalogImplication::Sink(CatalogImplicationKind::Added(sink)) => {
-                    tracing::debug!(?sink, "not handling AddSink in here yet");
+                    storage_sinks_to_create.push((catalog_id, sink));
                 }
                 CatalogImplication::Sink(CatalogImplicationKind::Altered {
                     prev: prev_sink,
@@ -1254,6 +1255,15 @@ impl Coordinator {
             if mv.replacement_target.is_none() {
                 self.allow_writes(mv.cluster_id, global_id);
             }
+        }
+
+        // Install sinks after their input collections.
+        for (item_id, sink) in storage_sinks_to_create {
+            self.create_storage_export(sink.global_id(), &sink)
+                .await
+                .unwrap_or_terminate("cannot fail to create exports");
+            self.initialize_storage_read_policies([item_id].into(), CompactionWindow::Default)
+                .await;
         }
 
         Ok(())
