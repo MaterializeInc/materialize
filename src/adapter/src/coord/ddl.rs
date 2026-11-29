@@ -2394,6 +2394,51 @@ impl Coordinator {
         Ok(res?)
     }
 
+    /// Publishes a committed sink definition to storage.
+    ///
+    /// The caller must retain the preparation hold, below the export's write
+    /// frontier, until this call returns.
+    pub(crate) async fn alter_storage_export(&mut self, sink: &Sink) -> Result<(), AdapterError> {
+        let inputs = crate::CollectionIdBundle {
+            storage_ids: btreeset! {sink.from},
+            compute_ids: btreemap! {},
+        };
+        // Reacquisition cannot advance beyond the preparation hold, preserving
+        // readiness until storage installs the replacement capabilities.
+        let holds = self.acquire_read_holds(&inputs);
+        let input = self.catalog().get_entry_by_global_id(&sink.from);
+        let description = mz_storage_types::sinks::StorageSinkDesc {
+            from: sink.from,
+            from_desc: input
+                .relation_desc()
+                .expect("sink input has a description")
+                .into_owned(),
+            connection: sink
+                .connection
+                .clone()
+                .into_inline_connection(self.catalog().state()),
+            envelope: sink.envelope,
+            as_of: holds.least_valid_read(),
+            with_snapshot: sink.with_snapshot,
+            version: sink.version,
+            from_storage_metadata: (),
+            to_storage_metadata: (),
+            commit_interval: sink.commit_interval,
+        };
+        self.controller
+            .storage
+            .alter_export(
+                sink.global_id,
+                ExportDescription {
+                    sink: description,
+                    instance_id: sink.cluster_id,
+                },
+            )
+            .await?;
+        drop(holds);
+        Ok(())
+    }
+
     pub(crate) fn validate_resource_limit<F>(
         &self,
         current_amount: usize,
