@@ -1488,7 +1488,7 @@ impl Coordinator {
             self.sequence_metadata_command(ctx, stmt, params).await;
             return;
         }
-        if matches!(&*stmt, Statement::DropObjects(_)) {
+        if matches!(&*stmt, Statement::DropObjects(_) | Statement::DropOwned(_)) {
             self.sequence_drop_objects_command(ctx, stmt, params).await;
             return;
         }
