@@ -1692,7 +1692,7 @@ async fn test_role_command_preserves_rbac_warning() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
-async fn test_semantic_drop_cluster_status_cleanup() {
+async fn test_cluster_status_publication_and_cleanup() {
     use mz_postgres_util::{Sql, batch_execute};
 
     let server = test_util::TestHarness::default().start().await;
@@ -1700,6 +1700,10 @@ async fn test_semantic_drop_cluster_status_cleanup() {
     let http = reqwest::Client::new();
     for sql in [
         "CREATE CLUSTER drop_status_cluster REPLICAS (r1 (SIZE 'scale=1,workers=1'), r2 (SIZE 'scale=1,workers=1'))",
+        "CREATE CLUSTER REPLICA drop_status_cluster.r3 (SIZE 'scale=1,workers=1')",
+        "CREATE CLUSTER REPLICA IF NOT EXISTS drop_status_cluster.r3 (SIZE 'scale=1,workers=1')",
+        "ALTER CLUSTER REPLICA drop_status_cluster.r3 RENAME TO r4",
+        "DROP CLUSTER REPLICA drop_status_cluster.r4",
         "DROP CLUSTER REPLICA drop_status_cluster.r1",
         "DROP CLUSTER REPLICA IF EXISTS drop_status_cluster.r1",
         "DROP CLUSTER drop_status_cluster",

@@ -30,13 +30,11 @@ use mz_controller_types::ClusterId;
 use mz_ore::cast::CastFrom;
 use mz_ore::instrument;
 use mz_ore::metrics::MetricsFutureExt;
-use mz_ore::now::to_datetime;
 use mz_ore::retry::Retry;
 use mz_ore::task;
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_repr::adt::numeric::Numeric;
 use mz_repr::{CatalogItemId, GlobalId, Timestamp};
-use mz_sql::catalog::CatalogClusterReplica;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{self, DEFAULT_TIMESTAMP_INTERVAL, SystemVars, Var};
 use mz_storage_client::controller::{CollectionDescription, DataSource, ExportDescription};
@@ -1646,30 +1644,6 @@ impl Coordinator {
         let phase_seconds = self.metrics.catalog_transact_phase_seconds.clone();
         let phase_start = Instant::now();
 
-        let mut clusters_to_create = vec![];
-        let mut cluster_replicas_to_create = vec![];
-
-        for op in &ops {
-            match op {
-                catalog::Op::CreateCluster { id, .. } => {
-                    clusters_to_create.push(*id);
-                }
-                catalog::Op::CreateClusterReplica {
-                    cluster_id,
-                    name,
-                    config,
-                    ..
-                } => {
-                    cluster_replicas_to_create.push((
-                        *cluster_id,
-                        name.clone(),
-                        config.location.num_processes(),
-                    ));
-                }
-                _ => (),
-            }
-        }
-
         // Observe before propagating, so a transaction rejected on resource
         // limits still accounts for the op scan it burned on the loop.
         let validate_res = self
@@ -1699,7 +1673,6 @@ impl Coordinator {
             catalog,
             active_conns,
             controller,
-            cluster_replica_statuses,
             ..
         } = self;
         let copy_start = Instant::now();
@@ -1737,23 +1710,6 @@ impl Coordinator {
             .wall_time()
             .observe(phase_seconds.with_label_values(&["transact"]))
             .await?;
-
-        for cluster_id in clusters_to_create {
-            cluster_replica_statuses.initialize_cluster_statuses(cluster_id);
-        }
-        let now = to_datetime((catalog.config().now)());
-        for (cluster_id, replica_name, num_processes) in cluster_replicas_to_create {
-            let replica_id = catalog
-                .resolve_replica_in_cluster(&cluster_id, &replica_name)
-                .expect("just created")
-                .replica_id();
-            cluster_replica_statuses.initialize_cluster_replica_statuses(
-                cluster_id,
-                replica_id,
-                num_processes,
-                now,
-            );
-        }
 
         // Append our builtin table updates, then return the notify so we can run other tasks in
         // parallel.
