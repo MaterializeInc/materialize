@@ -472,6 +472,14 @@ impl Coordinator {
             Err(error) => return ctx.retire(Err(error)),
         };
         command.allocate_create(ids);
+        let request = match command.initial_preparation(
+            self.catalog().state(),
+            &self.controller.compute,
+            &compiled,
+        ) {
+            Ok(request) => request,
+            Err(error) => return ctx.retire(Err(error)),
+        };
         let (tx, rx) = tokio::sync::watch::channel(false);
         if let Some((_, previous)) = self
             .connection_cancel_watches
@@ -489,7 +497,7 @@ impl Coordinator {
             ))],
         );
         pending.cancellation = Some(rx);
-        self.sequence_ddl_commit(pending).await;
+        self.prepare_compute_command(pending, 0, request);
     }
 
     fn prepare_compute_command(
