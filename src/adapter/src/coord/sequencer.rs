@@ -429,19 +429,12 @@ impl Coordinator {
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
-                Plan::AlterSystemSet(plan) => {
-                    let result = self.sequence_alter_system_set(ctx.session(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::AlterSystemReset(plan) => {
-                    let result = self.sequence_alter_system_reset(ctx.session(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::AlterSystemResetAll(plan) => {
-                    let result = self
-                        .sequence_alter_system_reset_all(ctx.session(), plan)
-                        .await;
-                    ctx.retire(result);
+                Plan::AlterSystemSet(_)
+                | Plan::AlterSystemReset(_)
+                | Plan::AlterSystemResetAll(_) => {
+                    let msg = "ALTER SYSTEM must execute as a catalog command";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
                 Plan::AlterTableAddColumn(plan) => {
                     let result = self.sequence_alter_table(&mut ctx, plan).await;
