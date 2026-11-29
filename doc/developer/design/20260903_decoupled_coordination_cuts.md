@@ -44,3 +44,4 @@
 | Remove the branch-added Iceberg competing-catalog fixture and its five commit-race tests, preserving live commit-conflict and fenced-writer workflows | Approved and committed | 687 |
 | Remove the adapter registration retry race fixture, preserving inherited transaction-write retry coverage | Approved and committed | 343 |
 | Remove two branch-added retired write-target tests, retaining group-commit ordering and inherited retry coverage | Approved and committed | 184 |
+| Remove the branch-added group-commit ordering test and its private event and payload recordings | Approved and committed | 119 |

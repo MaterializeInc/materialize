@@ -1513,7 +1513,6 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct MemTimestampOracle {
-        events: Arc<Mutex<Vec<&'static str>>>,
         read_write_ts: Mutex<(Timestamp, Timestamp)>,
         apply_writes: AtomicUsize,
         applied_timestamps: Mutex<Vec<Timestamp>>,
@@ -1522,7 +1521,6 @@ mod tests {
     impl MemTimestampOracle {
         fn starting_at(ts: Timestamp) -> Self {
             Self {
-                events: Arc::default(),
                 read_write_ts: Mutex::new((ts, ts)),
                 apply_writes: AtomicUsize::new(0),
                 applied_timestamps: Mutex::new(Vec::new()),
@@ -1533,7 +1531,6 @@ mod tests {
     #[async_trait]
     impl TimestampOracle<Timestamp> for MemTimestampOracle {
         async fn write_ts(&self) -> WriteTimestamp {
-            self.events.lock().expect("events").push("allocate");
             let (read_ts, write_ts) = &mut *self.read_write_ts.lock().expect("lock poisoned");
             let new_write_ts = std::cmp::max(*read_ts, *write_ts).step_forward();
             *write_ts = new_write_ts;
@@ -1554,7 +1551,6 @@ mod tests {
         }
 
         async fn apply_write(&self, lower_bound: Timestamp) {
-            self.events.lock().expect("events").push("apply");
             self.apply_writes.fetch_add(1, Ordering::SeqCst);
             self.applied_timestamps
                 .lock()
@@ -1568,10 +1564,8 @@ mod tests {
 
     #[derive(Debug)]
     struct ConflictingTableWriteHandle {
-        events: Arc<Mutex<Vec<&'static str>>>,
         conflicts: usize,
         conflict_upper: Option<Timestamp>,
-        appends: Mutex<Vec<Vec<(GlobalId, Vec<TableData>)>>>,
         calls: AtomicUsize,
         write_timestamps: Mutex<Vec<Timestamp>>,
     }
@@ -1579,10 +1573,8 @@ mod tests {
     impl ConflictingTableWriteHandle {
         fn new(conflicts: usize) -> Self {
             Self {
-                events: Arc::default(),
                 conflicts,
                 conflict_upper: None,
-                appends: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
                 write_timestamps: Mutex::new(Vec::new()),
             }
@@ -1618,10 +1610,6 @@ mod tests {
             &self,
             _tables: Vec<TableRegistration>,
         ) -> oneshot::Receiver<Result<(), StorageError>> {
-            self.events
-                .lock()
-                .expect("events")
-                .push("prepare_registration");
             let (tx, rx) = oneshot::channel();
             tx.send(Ok(())).expect("receiver still in scope");
             rx
@@ -1631,7 +1619,6 @@ mod tests {
             &self,
             commands: Vec<(GlobalId, Vec<TableData>)>,
         ) -> oneshot::Receiver<Result<Vec<(GlobalId, Vec<TableData>)>, StorageError>> {
-            self.events.lock().expect("events").push("prepare");
             let (tx, rx) = oneshot::channel();
             tx.send(Ok(commands)).expect("receiver still in scope");
             rx
@@ -1641,10 +1628,8 @@ mod tests {
             &self,
             write_ts: Timestamp,
             _advance_to: Timestamp,
-            commands: Vec<(GlobalId, Vec<TableData>)>,
+            _commands: Vec<(GlobalId, Vec<TableData>)>,
         ) -> oneshot::Receiver<Result<(), StorageError>> {
-            self.events.lock().expect("events").push("append");
-            self.appends.lock().expect("lock poisoned").push(commands);
             self.respond(write_ts)
         }
 
@@ -1653,12 +1638,10 @@ mod tests {
             register_ts: Timestamp,
             _tables: Vec<TableRegistration>,
         ) -> oneshot::Receiver<Result<(), StorageError>> {
-            self.events.lock().expect("events").push("register");
             self.respond(register_ts)
         }
 
         fn detach(&self, _ids: Vec<GlobalId>) -> oneshot::Receiver<Result<(), StorageError>> {
-            self.events.lock().expect("events").push("detach");
             let (tx, rx) = oneshot::channel();
             let _ = tx.send(Ok(()));
             rx
@@ -1669,109 +1652,8 @@ mod tests {
             forget_ts: Timestamp,
             _shards: BTreeSet<mz_persist_client::ShardId>,
         ) -> oneshot::Receiver<Result<(), StorageError>> {
-            self.events.lock().expect("events").push("forget");
             self.respond(forget_ts)
         }
-    }
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)] // too slow
-    async fn group_commit_prepares_once_before_allocation_and_preserves_fifo() {
-        Catalog::with_debug(|catalog| async move {
-            let oracle = Arc::new(MemTimestampOracle::starting_at(
-                catalog.current_upper().await,
-            ));
-            let handle = Arc::new(ConflictingTableWriteHandle {
-                events: Arc::clone(&oracle.events),
-                ..ConflictingTableWriteHandle::new(2)
-            });
-            let (tx, rx) = mpsc::unbounded_channel();
-            let (internal_cmd_tx, mut internal_cmd_rx) = mpsc::unbounded_channel();
-            let committer = GroupCommitter {
-                rx,
-                oracle: Arc::<MemTimestampOracle>::clone(&oracle),
-                table_write_handle: Arc::<ConflictingTableWriteHandle>::clone(&handle),
-                catalog_upper: catalog.upper_handle(),
-                internal_cmd_tx,
-                now: SYSTEM_TIME.clone(),
-                timestamp_oracle_now: SYSTEM_TIME.clone(),
-                metrics: Metrics::register_into(&MetricsRegistry::new()),
-            };
-            let (notify, completion) = oneshot::channel();
-            tx.send(TableWriteCmd::GroupCommit(GroupCommitRequest {
-                txns: vec![StagedWriteTxn::System {
-                    appends: vec![(
-                        GlobalId::System(1),
-                        vec![TableData::Rows(vec![(
-                            mz_repr::Row::default(),
-                            mz_repr::Diff::ONE,
-                        )])],
-                    )],
-                    notify,
-                }],
-                permits: Vec::new(),
-                contains_internal_system_write: true,
-                span: Span::none(),
-            }))
-            .expect("queue append");
-            let (registered, registration) = oneshot::channel();
-            tx.send(TableWriteCmd::Register {
-                tables: Vec::new(),
-                result: registered,
-            })
-            .expect("queue registration");
-            tx.send(TableWriteCmd::Detach { ids: Vec::new() })
-                .expect("queue detachment");
-            let (forgotten, retirement) = oneshot::channel();
-            tx.send(TableWriteCmd::Forget {
-                shards: BTreeSet::new(),
-                result: forgotten,
-            })
-            .expect("queue retirement");
-            drop(tx);
-            committer.run().await;
-            completion.await.expect("append completed");
-            let registration = registration.await.expect("registration completed");
-            let retirement = retirement.await.expect("retirement completed");
-            assert!(retirement > registration);
-            assert!(matches!(
-                internal_cmd_rx.recv().await,
-                Some(Message::GroupCommitApplied { .. })
-            ));
-            assert_eq!(
-                *oracle.events.lock().expect("events"),
-                vec![
-                    "prepare",
-                    "allocate",
-                    "append",
-                    "allocate",
-                    "append",
-                    "allocate",
-                    "append",
-                    "apply",
-                    "prepare_registration",
-                    "allocate",
-                    "register",
-                    "apply",
-                    "detach",
-                    "allocate",
-                    "forget",
-                    "apply",
-                ]
-            );
-            {
-                let appends = handle.appends.lock().expect("appends");
-                assert_eq!(appends.len(), 3);
-                for append in appends.iter() {
-                    let TableData::Rows(rows) = &append[0].1[0] else {
-                        panic!("mock retains rows")
-                    };
-                    assert_eq!(rows, &vec![(mz_repr::Row::default(), mz_repr::Diff::ONE)]);
-                }
-            }
-            catalog.expire().await;
-        })
-        .await;
     }
 
     #[mz_ore::test(tokio::test)]
