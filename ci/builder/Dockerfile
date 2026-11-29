@@ -322,9 +322,7 @@ RUN npx pyright@$(sh /workdir/pyright-version.sh) --help \
 # renovate: datasource=rubygems depName=deb-s3
 ARG DEB_S3_VERSION=26.1.0
 
-RUN curl -fsSL https://github.com/deb-s3/deb-s3/releases/download/${DEB_S3_VERSION}/deb-s3-${DEB_S3_VERSION}.gem > deb-s3.gem \
-    && gem install ./deb-s3.gem --no-document \
-    && rm deb-s3.gem \
+RUN gem install deb-s3 --version ${DEB_S3_VERSION} --no-document \
     && rm -rf /root/.local/share/gem/cache
 
 # Install the AWS CLI.
