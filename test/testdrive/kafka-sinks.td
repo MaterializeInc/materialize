@@ -154,6 +154,13 @@ name               type   cluster   comment
   FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
   ENVELOPE DEBEZIUM
 
+> CREATE SINK IF NOT EXISTS snk3
+  IN CLUSTER snk3_cluster
+  FROM v3
+  INTO KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-snk3-${testdrive.seed}')
+  FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
+  ENVELOPE DEBEZIUM
+
 > SHOW SINKS
 name               type   cluster       comment
 -----------------------------------------------
