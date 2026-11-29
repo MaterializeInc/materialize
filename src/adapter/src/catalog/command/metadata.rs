@@ -30,6 +30,8 @@ use crate::{AdapterError, AdapterNotice};
 
 use super::CommandExecution;
 
+mod system;
+
 #[derive(Clone, Debug)]
 pub struct MetadataStatement {
     statement: Arc<Statement<Raw>>,
@@ -46,6 +48,9 @@ impl MetadataStatement {
             statement,
             Statement::CreateRole(_)
                 | Statement::AlterRole(_)
+                | Statement::AlterSystemSet(_)
+                | Statement::AlterSystemReset(_)
+                | Statement::AlterSystemResetAll(_)
                 | Statement::AlterIndex(_)
                 | Statement::AlterRetainHistory(_)
                 | Statement::Comment(_)
@@ -81,6 +86,9 @@ impl MetadataStatement {
         match plan {
             Plan::CreateRole(_)
             | Plan::AlterRole(_)
+            | Plan::AlterSystemSet(_)
+            | Plan::AlterSystemReset(_)
+            | Plan::AlterSystemResetAll(_)
             | Plan::AlterRetainHistory(_)
             | Plan::AlterNoop(_)
             | Plan::Comment(_)
@@ -110,6 +118,13 @@ impl MetadataStatement {
                 value: plan.value,
                 window: plan.window,
             },
+            plan @ (Plan::AlterSystemSet(_)
+            | Plan::AlterSystemReset(_)
+            | Plan::AlterSystemResetAll(_)) => {
+                let (op, notices) = system::compile(state, &self.session, plan)?;
+                adapter_notices = notices;
+                op
+            }
             Plan::AlterRole(plan) => {
                 let (op, notices) = compile_alter_role(state, &self.session, plan)?;
                 adapter_notices = notices;
@@ -382,6 +397,101 @@ mod tests {
                 .remove(0)
                 .ast,
         )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn system_reset_notices_follow_current_values() {
+        Catalog::with_debug(|mut catalog| async move {
+            let mut session = Session::dummy();
+            session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
+            session
+                .start_transaction(mz_ore::now::to_datetime(1000), None, None)
+                .expect("start transaction");
+            let name = vars::MAX_CONCURRENT_OCC_WRITES.name();
+            catalog
+                .state
+                .system_config_mut()
+                .reset(name)
+                .expect("restore default");
+            let initial = catalog
+                .state()
+                .system_config()
+                .get(name)
+                .expect("registered parameter")
+                .value()
+                .parse::<usize>()
+                .expect("integer parameter");
+            let mut command = MetadataStatement::new(
+                statement("ALTER SYSTEM RESET ALL"),
+                Params::empty(),
+                session.meta(),
+            );
+            for changed in [false, true, false] {
+                if changed {
+                    catalog
+                        .state
+                        .system_config_mut()
+                        .set(name, VarInput::Flat(&(initial + 1).to_string()))
+                        .expect("override parameter");
+                } else {
+                    catalog
+                        .state
+                        .system_config_mut()
+                        .reset(name)
+                        .expect("restore default");
+                }
+                let ops = command.compile(catalog.state()).expect("compile reset").ops;
+                assert!(matches!(ops.as_slice(), [Op::ResetAllSystemConfiguration]));
+                assert_eq!(
+                    command
+                        .adapter_notices()
+                        .iter()
+                        .any(|notice| matches!(notice,
+                    AdapterNotice::StartupOnlyVarUpdated { var_name } if var_name == name)),
+                    changed
+                );
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn system_set_rechecks_network_policy_existence() {
+        Catalog::with_debug(|mut catalog| async move {
+            catalog.state.system_config_mut()
+                .set("enable_network_policies", VarInput::Flat("true"))
+                .expect("enable network policies");
+            let mut session = Session::dummy();
+            session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
+            session.start_transaction(mz_ore::now::to_datetime(1000), None, None)
+                .expect("start transaction");
+            let create = MetadataStatement::new(
+                statement("CREATE NETWORK POLICY replay_policy (RULES (r1 (address='0.0.0.0/0', action='allow', direction='ingress')))"),
+                Params::empty(), session.meta());
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None,
+                &mut [CatalogCommand::Metadata(Arc::new(create))], &mut BTreeMap::new())
+                .await.expect("create policy");
+            let mut command = MetadataStatement::new(
+                statement("ALTER SYSTEM SET network_policy = 'replay_policy'"),
+                Params::empty(), session.meta());
+            command.compile(catalog.state()).expect("policy exists during preparation");
+            let drop = DropStatement::new(statement("DROP NETWORK POLICY replay_policy"),
+                Params::empty(), session.meta());
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None,
+                &mut [CatalogCommand::DropObjects(Arc::new(drop))], &mut BTreeMap::new())
+                .await.expect("drop policy before replay");
+            let error = match command.compile(catalog.state()) {
+                Err(error) => error,
+                Ok(_) => panic!("replay accepted a removed policy"),
+            };
+            assert!(error.to_string().contains("no network policy with such name exists"), "{error}");
+            catalog.expire().await;
+        }).await;
     }
 
     #[mz_ore::test(tokio::test)]

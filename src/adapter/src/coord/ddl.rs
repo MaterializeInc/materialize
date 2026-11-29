@@ -383,6 +383,11 @@ impl Coordinator {
         let response = match plan {
             mz_sql::plan::Plan::CreateRole(_) => crate::ExecuteResponse::CreatedRole,
             mz_sql::plan::Plan::AlterRole(_) => crate::ExecuteResponse::AlteredRole,
+            mz_sql::plan::Plan::AlterSystemSet(_)
+            | mz_sql::plan::Plan::AlterSystemReset(_)
+            | mz_sql::plan::Plan::AlterSystemResetAll(_) => {
+                crate::ExecuteResponse::AlteredSystemConfiguration
+            }
             mz_sql::plan::Plan::AlterRetainHistory(plan) => {
                 crate::ExecuteResponse::AlteredObject(plan.object_type)
             }
