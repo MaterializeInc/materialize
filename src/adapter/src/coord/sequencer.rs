@@ -402,15 +402,15 @@ impl Coordinator {
                     let result = self.sequence_alter_set_cluster(ctx.session(), plan).await;
                     ctx.retire(result);
                 }
-                Plan::AlterRetainHistory(plan) => {
-                    let result = self.sequence_alter_retain_history(&mut ctx, plan).await;
-                    ctx.retire(result);
+                Plan::AlterRetainHistory(_) => {
+                    let msg = "retention changes must execute as catalog commands";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.to_owned())));
                 }
-                Plan::AlterSourceTimestampInterval(plan) => {
-                    let result = self
-                        .sequence_alter_source_timestamp_interval(&mut ctx, plan)
-                        .await;
-                    ctx.retire(result);
+                Plan::AlterSourceTimestampInterval(_) => {
+                    let msg = "timestamp interval changes must execute as catalog commands";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.to_owned())));
                 }
                 Plan::AlterRole(_) => {
                     let msg = "ALTER ROLE must execute as a catalog command";

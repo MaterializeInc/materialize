@@ -379,6 +379,12 @@ impl Coordinator {
         let response = match plan {
             mz_sql::plan::Plan::CreateRole(_) => crate::ExecuteResponse::CreatedRole,
             mz_sql::plan::Plan::AlterRole(_) => crate::ExecuteResponse::AlteredRole,
+            mz_sql::plan::Plan::AlterRetainHistory(plan) => {
+                crate::ExecuteResponse::AlteredObject(plan.object_type)
+            }
+            mz_sql::plan::Plan::AlterNoop(plan) => {
+                crate::ExecuteResponse::AlteredObject(plan.object_type)
+            }
             mz_sql::plan::Plan::Comment(_) => crate::ExecuteResponse::Comment,
             mz_sql::plan::Plan::CreateType(_) => {
                 let ids = match self.allocate_user_id().await {

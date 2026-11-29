@@ -340,7 +340,9 @@ impl Plan {
             StatementKind::Subscribe => &[PlanKind::Subscribe],
             StatementKind::Update => &[PlanKind::ReadThenWrite],
             StatementKind::ValidateConnection => &[PlanKind::ValidateConnection],
-            StatementKind::AlterRetainHistory => &[PlanKind::AlterRetainHistory],
+            StatementKind::AlterRetainHistory => {
+                &[PlanKind::AlterRetainHistory, PlanKind::AlterNoop]
+            }
             StatementKind::ExecuteUnitTest => &[],
         }
     }
