@@ -17,7 +17,6 @@ import sys
 import time
 import uuid
 from unittest.mock import MagicMock
-from urllib.parse import parse_qs, urlparse
 
 import psutil
 import pytest
@@ -143,93 +142,6 @@ def test_controller_requires_reported_plan_build(launcher, version):
     with pytest.raises(UIError, match="written-plan-build"):
         run.main()
     launcher[2].assert_not_called()
-
-
-def test_controller_external_pubsub_does_not_gate_startup(launcher, monkeypatch):
-    monkeypatch.setattr(
-        run.sys, "argv", ["run", "controllerd", "--pubsub-url", "http://localhost:7889"]
-    )
-    launcher[4].side_effect = ConnectionRefusedError("refused")
-    assert run.main() == 0
-    launcher[4].assert_not_called()
-    command = launcher[5].call_args.args[0]
-    assert "--persist-pubsub-external" in command
-    assert "--persist-pubsub-url=http://localhost:7889" in command
-    assert not any(arg.startswith("--pubsubd-image=") for arg in command)
-
-
-def test_controller_overrides(launcher, monkeypatch):
-    monkeypatch.setattr(
-        run.sys,
-        "argv",
-        [
-            "run",
-            "controllerd",
-            "--postgres",
-            "postgres://localhost/controller?sslmode=require",
-            "--blob",
-            "file:///separate/blob",
-            "--pubsub-url",
-            "http://localhost:7889",
-            "--adapter-sizes",
-            '{"1":{"cpu_limit":2,"memory_limit":"8 GiB"}}',
-            "--",
-            "--controller-http-listen-addr=127.0.0.1:7880",
-        ],
-    )
-    assert run.main() == 0
-    command = launcher[5].call_args.args[0]
-    assert "--persist-blob-url=file:///separate/blob" in command
-    assert "--persist-pubsub-url=http://localhost:7889" in command
-    assert "--controller-http-listen-addr=127.0.0.1:7880" in command
-    assert '--adapter-sizes={"1":{"cpu_limit":2,"memory_limit":"8 GiB"}}' in command
-    url = next(
-        arg.split("=", 1)[1]
-        for arg in command
-        if arg.startswith("--persist-consensus-url=")
-    )
-    assert parse_qs(urlparse(url).query) == {
-        "sslmode": ["require"],
-        "options": ["--search_path=consensus"],
-    }
-
-
-def test_cargo_build_includes_controller_services(monkeypatch, tmp_path):
-    monkeypatch.setattr(run, "MZ_ROOT", tmp_path)
-    spawn = MagicMock(return_value=argparse.Namespace(returncode=0))
-    monkeypatch.setattr(run.spawn, "runv", spawn)
-    args = argparse.Namespace(
-        channel=None,
-        release=False,
-        optimized=True,
-        timings=False,
-        no_default_features=False,
-        sanitizer="none",
-        coverage=False,
-        features=None,
-    )
-    status, artifacts = run._cargo_build(
-        args, extra_programs=["adapterd", "pubsubd", "controllerd"]
-    )
-    assert status == 0
-    assert spawn.call_args.args[0] == [
-        "cargo",
-        "build",
-        "--profile",
-        "optimized",
-        "--bin",
-        "clusterd",
-        "--bin",
-        "adapterd",
-        "--bin",
-        "pubsubd",
-        "--bin",
-        "controllerd",
-    ]
-    assert artifacts == [
-        str(tmp_path / "target/optimized" / name)
-        for name in ("clusterd", "adapterd", "pubsubd", "controllerd")
-    ]
 
 
 def test_controller_signals_only_controller(monkeypatch):

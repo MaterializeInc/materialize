@@ -40,3 +40,4 @@
 | Remove the branch-added cached collection certification test, keeping live frontier and durable read-protection coverage | Approved and committed | 212 |
 | Remove the two branch-added catalog initialization flag tests, retaining version-step and explicit retirement coverage | Approved and committed | 89 |
 | Remove five mocked CLI launch, listener and prebuilt binary tests while preserving stop and reset safeguards | Approved and committed | 139 |
+| Remove three branch-added command construction tests for pubsub, overrides and Cargo service selection | Approved and committed | 88 |
