@@ -358,6 +358,51 @@ impl Coordinator {
         .await;
     }
 
+    pub(super) async fn sequence_alter_sink_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let mut command = catalog::command::sink::AlterSinkStatement::new(
+            statement,
+            params,
+            ctx.session().meta(),
+        );
+        let plan = match command.plan(self.catalog().state()) {
+            Ok(plan) => plan,
+            Err(error) => {
+                ctx.session().add_notices(
+                    command
+                        .notices()
+                        .iter()
+                        .cloned()
+                        .map(crate::AdapterNotice::PlanNotice),
+                );
+                return ctx.retire(Err(error));
+            }
+        };
+        if let Err(error) = self.prepare_command_execution(&mut ctx, &plan) {
+            ctx.session().add_notices(
+                command
+                    .notices()
+                    .iter()
+                    .cloned()
+                    .map(crate::AdapterNotice::PlanNotice),
+            );
+            return ctx.retire(Err(error));
+        }
+        self.sequence_ddl_commit(PendingDdlCommit::statement(
+            ctx,
+            crate::ExecuteResponse::AlteredObject(mz_sql::catalog::ObjectType::Sink),
+            vec![catalog::command::CatalogCommand::AlterSink(Arc::new(
+                command,
+            ))],
+        ))
+        .await;
+    }
+
     #[instrument]
     pub(super) async fn sequence_metadata_command(
         &mut self,
@@ -747,7 +792,9 @@ impl Coordinator {
                     }
                 }
                 duration.observe(started.elapsed().as_secs_f64());
-                if let Err(error) = tx.send(Message::DdlCommandsReady { pending, otel_ctx }) {
+                if let Err(error) =
+                                tx.send(Message::DdlCommandsReady { pending, otel_ctx })
+                            {
                     warn!(
                         "internal_cmd_rx dropped before materialized view preparation completed: {error:?}"
                     );
@@ -1345,6 +1392,70 @@ impl Coordinator {
                 Ok(()) => break Ok(()),
                 Err(catalog::CommandExecutionError::Error(error)) => break Err(error),
                 Err(catalog::CommandExecutionError::Pending { index, work }) => match work {
+                    catalog::CommandWork::SinkFrontier(request) => {
+                        assert!(matches!(
+                            pending.context,
+                            DdlCommitContext::Statement { .. }
+                        ));
+                        assert_eq!(pending.commands.len(), 1);
+                        let inputs = crate::CollectionIdBundle {
+                            storage_ids: BTreeSet::from([request.input]),
+                            compute_ids: BTreeMap::new(),
+                        };
+                        let mut holds = self
+                            .txn_read_holds
+                            .get(pending.conn_id())
+                            .map(|holds| holds.subset(&inputs))
+                            .unwrap_or_default();
+                        let missing = inputs.difference(&holds.id_bundle());
+                        let additional = self.acquire_read_holds(&missing);
+                        holds.storage_holds.extend(additional.storage_holds);
+                        holds.compute_holds.extend(additional.compute_holds);
+                        let Some(read_ts) = holds.least_valid_read().into_option() else {
+                            break Err(AdapterError::UnreadableSinkCollection);
+                        };
+                        self.txn_read_holds.insert(pending.conn_id().clone(), holds);
+                        let ready = self
+                            .controller
+                            .storage
+                            .export(request.global_id)
+                            .expect("candidate sink export exists")
+                            .write_frontier
+                            .iter()
+                            .all(|t| read_ts < *t);
+                        if ready {
+                            pending
+                                .responses
+                                .insert(index, catalog::CommandResponse::SinkFrontier(request));
+                            continue;
+                        }
+                        let (wake, wait) = tokio::sync::oneshot::channel();
+                        self.install_storage_watch_set(
+                            pending.conn_id().clone(),
+                            BTreeSet::from([request.global_id]),
+                            read_ts,
+                            super::WatchSetResponse::DdlFrontier {
+                                object_id: request.global_id,
+                                wake,
+                            },
+                        )
+                        .expect("candidate sink export exists");
+                        let tx = self.internal_cmd_tx.clone();
+                        let otel_ctx = OpenTelemetryContext::obtain();
+                        task::spawn(|| "ddl_sink_frontier", async move {
+                            let mut cancellation = pending.cancellation.clone().expect("statement preparation is cancelable");
+                            tokio::select! {
+                                _ = wait => {},
+                                _ = cancellation.wait_for(|canceled| *canceled) => {},
+                            }
+                            if let Err(error) =
+                                tx.send(Message::DdlCommandsReady { pending, otel_ctx })
+                            {
+                                warn!("internal_cmd_rx dropped before sink frontier resumed: {error:?}");
+                            }
+                        }.instrument(tracing::Span::current()));
+                        return;
+                    }
                     catalog::CommandWork::MaterializedView(request) => {
                         self.prepare_materialized_view_command(pending, index, *request);
                         return;
@@ -1409,7 +1520,8 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::DropObjects(_)
                             | catalog::command::CatalogCommand::CreateNamespace(_)
                             | catalog::command::CatalogCommand::CreateCluster(_)
-                            | catalog::command::CatalogCommand::Metadata(_) => {
+                            | catalog::command::CatalogCommand::Metadata(_)
+                            | catalog::command::CatalogCommand::AlterSink(_) => {
                                 unreachable!("this command does not allocate IDs");
                             }
                         }
@@ -1523,7 +1635,10 @@ impl Coordinator {
                 if result.is_ok() && is_drop {
                     fail::fail_point!("after_sequencer_drop_replica");
                 }
-                if (result.is_ok() && !is_drop) || failed_drop {
+                let failed_sink = matches!(command, catalog::command::CatalogCommand::AlterSink(_))
+                    && result.is_err()
+                    && !matches!(&result, Err(AdapterError::Canceled));
+                if (result.is_ok() && !is_drop) || failed_drop || failed_sink {
                     self.emit_command_notices(pending.context.context_mut().session(), command);
                 }
                 if let catalog::command::CatalogCommand::CreateCluster(command) = command {

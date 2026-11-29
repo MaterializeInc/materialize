@@ -460,6 +460,7 @@ pub struct TransactionResult {
 
 #[derive(Debug)]
 pub(crate) enum CommandWork {
+    SinkFrontier(super::command::sink::SinkFrontierRequest),
     AllocateClusterReplicas {
         cluster_id: mz_controller_types::ClusterId,
         count: usize,
@@ -476,6 +477,7 @@ pub(crate) enum CommandWork {
 
 #[derive(Debug)]
 pub(crate) enum CommandResponse {
+    SinkFrontier(super::command::sink::SinkFrontierRequest),
     MaterializedView(super::command::materialized_view::MaterializedViewResponse),
     Compute(super::command::compute::ComputePreparationResponse),
     View(super::command::view::ViewPreparationResponse),
