@@ -31,7 +31,7 @@ class Toxiproxy(Service):
                 "command": ["-host=0.0.0.0", f"-seed={seed}"],
                 "ports": [port],
                 "healthcheck": {
-                    "test": ["CMD", "nc", "-z", "localhost", "8474"],
+                    "test": ["CMD", "/toxiproxy-cli", "list"],
                     "interval": "1s",
                     "start_period": "30s",
                 },
