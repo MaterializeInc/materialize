@@ -265,6 +265,14 @@ impl SourceStatement {
                 }
             },
             Plan::AlterNoop(_) => &[],
+            Plan::AlterSourceTimestampInterval(plan) => {
+                ops.push(Op::AlterSourceTimestampInterval {
+                    id: plan.id,
+                    value: plan.value.clone(),
+                    interval: plan.interval,
+                });
+                &[]
+            }
 
             Plan::CreateTable(plan) => {
                 if plan.table.temporary {
