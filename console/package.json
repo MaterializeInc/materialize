@@ -214,9 +214,9 @@
   ],
   "volta": {
     "node": "26.13.1",
-    "yarn": "4.18.1"
+    "yarn": "4.19.0"
   },
-  "packageManager": "yarn@4.18.1",
+  "packageManager": "yarn@4.19.0",
   "lint-staged": {
     "*.{ts,tsx,js,jsx}": [
       "eslint --fix --max-warnings 0"
