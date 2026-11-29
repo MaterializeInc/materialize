@@ -4356,6 +4356,68 @@ fn webhook_concurrency_limit() {
     // We send 5 more requests than our limit, but we assert only at least 3 get
     // rate limited to reduce test flakiness.
     assert!(rate_limited >= 3);
+
+    let adapter = server.inner().adapter_client();
+    let session = adapter.new_session(
+        SessionConfig {
+            conn_id: adapter.new_conn_id().unwrap(),
+            uuid: Uuid::new_v4(),
+            user: SYSTEM_USER.name.to_string(),
+            client_ip: None,
+            external_metadata_rx: None,
+            helm_chart_version: None,
+            authenticator_kind: AuthenticatorKind::None,
+            groups: None,
+        },
+        Authenticated,
+    );
+    let mut session = server.runtime().block_on(adapter.startup(session)).unwrap();
+    server
+        .runtime()
+        .block_on(
+            session.set_system_vars(
+                [(
+                    "WEBHOOK_CONCURRENT_REQUEST_LIMIT".to_string(),
+                    "0".to_string(),
+                )]
+                .into(),
+            ),
+        )
+        .unwrap();
+    // Reducing permits runs asynchronously after the configuration commit.
+    Retry::default()
+        .max_duration(Duration::from_secs(20))
+        .retry(|_| {
+            let status = server.runtime().block_on(async {
+                http_client
+                    .post(&webhook_url)
+                    .body("a")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+            if status != StatusCode::TOO_MANY_REQUESTS {
+                bail!("zero limit has not taken effect: {status}");
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    mz_client.batch_execute("ALTER SYSTEM RESET ALL").unwrap();
+    let status = server.runtime().block_on(async {
+        http_client
+            .post(&webhook_url)
+            .body("a")
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert!(
+        status.is_success(),
+        "reset must restore runtime admission: {status}"
+    );
 }
 
 #[mz_ore::test]
