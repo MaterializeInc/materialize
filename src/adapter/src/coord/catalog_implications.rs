@@ -921,9 +921,8 @@ impl Coordinator {
                 .unwrap_or_terminate("cannot fail to alter ingestion source desc");
         }
 
-        // Apply source drop overwrites.
-        sources_to_drop.retain(|(_, gid)| !source_gids_to_keep.contains(gid));
-
+        // Replacement preserves readable target versions but changes their
+        // definition. Reclaim their cached expressions before filtering retained IDs.
         let expression_cache_invalidations: BTreeSet<_> = view_gids_to_drop
             .iter()
             .copied()
@@ -931,6 +930,7 @@ impl Coordinator {
             .chain(sources_to_drop.iter().map(|(_, gid)| *gid))
             .chain(compute_sinks_to_drop.iter().map(|(_, gid)| *gid))
             .collect();
+        sources_to_drop.retain(|(_, gid)| !source_gids_to_keep.contains(gid));
         if !expression_cache_invalidations.is_empty() {
             let _completion = self.catalog().update_expression_cache(
                 Vec::new(),

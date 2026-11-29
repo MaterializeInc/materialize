@@ -391,9 +391,10 @@ impl Coordinator {
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
-                Plan::AlterMaterializedViewApplyReplacement(plan) => {
-                    self.sequence_alter_materialized_view_apply_replacement_prepare(ctx, plan)
-                        .await;
+                Plan::AlterMaterializedViewApplyReplacement(_) => {
+                    ctx.retire(Err(AdapterError::Internal(
+                        "APPLY REPLACEMENT must execute as a catalog command".into(),
+                    )));
                 }
                 Plan::AlterNetworkPolicy(plan) => {
                     let res = self

@@ -803,9 +803,8 @@ impl Coordinator {
                         WatchSetResponse::DdlFrontier { wake, .. } => {
                             let _ = wake.send(());
                         }
-                        WatchSetResponse::AlterMaterializedViewReady(ctx) => {
-                            self.sequence_alter_materialized_view_apply_replacement_finish(ctx)
-                                .await;
+                        WatchSetResponse::ReplacementFrontier { wake } => {
+                            let _ = wake.send(true);
                         }
                     }
                 }

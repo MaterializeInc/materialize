@@ -34,7 +34,6 @@ use mz_sql::catalog::{
     ErrorMessageObjectDescription, ObjectType,
 };
 use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds};
-use mz_sql::plan::AlterMaterializedViewApplyReplacementPlan;
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
     AlterConnectionAction, AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee,
@@ -53,7 +52,7 @@ use mz_transform::notice::{OptimizerNotice, RawOptimizerNotice};
 use smallvec::SmallVec;
 use timely::progress::Antichain;
 use tokio::sync::watch;
-use tracing::{Instrument, Span, info, warn};
+use tracing::{Instrument, Span, warn};
 
 use crate::active_compute_sink::ActiveComputeSink;
 use crate::catalog::command::drop::DropOps;
@@ -62,9 +61,8 @@ use crate::command::ExecuteResponse;
 use crate::coord::appends::{BuiltinTableAppendNotify, PendingWriteTxn, UserWriteResponder};
 use crate::coord::sequencer::emit_optimizer_notices;
 use crate::coord::{
-    AlterMaterializedViewReadyContext, Coordinator, ExecuteContext, Message, PendingReadTxn,
-    PendingTxn, PendingTxnResponse, PlanValidity, StageResult, Staged, StagedContext,
-    WatchSetResponse,
+    Coordinator, ExecuteContext, Message, PendingReadTxn, PendingTxn, PendingTxnResponse,
+    StageResult, Staged, StagedContext,
 };
 use crate::error::AdapterError;
 use crate::notice::{AdapterNotice, DroppedInUseIndex, InFlightIndexReaders};
@@ -1321,150 +1319,6 @@ impl Coordinator {
                 soft_panic_or_log!("{msg}");
                 ctx.retire(Err(AdapterError::Internal(msg.into())));
             }
-        }
-    }
-
-    /// Prepares to apply a replacement materialized view.
-    #[instrument]
-    pub(super) async fn sequence_alter_materialized_view_apply_replacement_prepare(
-        &mut self,
-        ctx: ExecuteContext,
-        plan: AlterMaterializedViewApplyReplacementPlan,
-    ) {
-        // To ensure there is no time gap in the output, we can only apply a replacement if the
-        // target's write frontier has caught up to the replacement dataflow's write frontier. This
-        // might not be the case initially, so we have to wait. To this end, we install a watch set
-        // waiting for the target MV's write frontier to advance sufficiently.
-        //
-        // Note that the replacement's dataflow is not performing any writes, so it can only be
-        // ahead of the target initially due to as-of selection. Once the target has caught up, the
-        // replacement's write frontier is always <= the target's.
-
-        let AlterMaterializedViewApplyReplacementPlan { id, replacement_id } = plan.clone();
-
-        let plan_validity = PlanValidity::new(
-            self.catalog(),
-            BTreeSet::from_iter([id, replacement_id]),
-            None,
-            None,
-            ctx.session().role_metadata().clone(),
-        );
-
-        let target = self.catalog.get_entry(&id);
-        let target_gid = target.latest_global_id();
-
-        let replacement = self.catalog.get_entry(&replacement_id);
-        let replacement_gid = replacement.latest_global_id();
-
-        let target_upper = self
-            .controller
-            .storage_collections
-            .collection_frontiers(target_gid)
-            .expect("target MV exists")
-            .write_frontier;
-        let replacement_upper = self
-            .controller
-            .compute
-            .collection_frontiers(replacement_gid, replacement.cluster_id())
-            .expect("replacement MV exists")
-            .write_frontier;
-
-        info!(
-            %id, %replacement_id, ?target_upper, ?replacement_upper,
-            "preparing materialized view replacement application",
-        );
-
-        // Once the target's write frontier is empty, its contents are final for all times and the
-        // replacement could never write to it. The replacement's write frontier then becomes
-        // empty too, but the frontiers are reported independently, so either one can be observed
-        // first.
-        //
-        // NOTE: `_finish` checks the target again, but checking it here is needed too. If only
-        // compute has seen the seal so far, the watch set below never resolves: installing it
-        // reads the storage frontier, and compute doesn't report the target's frontier again.
-        let replacement_upper_ts = match replacement_upper.into_option() {
-            Some(ts) if !self.materialized_view_sealed(target) => ts,
-            _ => {
-                ctx.retire(Err(AdapterError::ReplaceMaterializedViewSealed {
-                    name: target.name().item.clone(),
-                }));
-                return;
-            }
-        };
-
-        // A watch set resolves when the watched objects' frontier becomes _greater_ than the
-        // specified timestamp. Since we only need to wait until the target frontier is >= the
-        // replacement's frontier, we can step back the timestamp.
-        let replacement_upper_ts = replacement_upper_ts.step_back().unwrap_or(Timestamp::MIN);
-
-        // TODO(database-issues#9820): If the target MV is dropped while we are waiting for
-        // progress, the watch set never completes and neither does the `ALTER MATERIALIZED VIEW`
-        // command.
-        self.install_storage_watch_set(
-            ctx.session().conn_id().clone(),
-            BTreeSet::from_iter([target_gid]),
-            replacement_upper_ts,
-            WatchSetResponse::AlterMaterializedViewReady(AlterMaterializedViewReadyContext {
-                ctx: Some(ctx),
-                otel_ctx: OpenTelemetryContext::obtain(),
-                plan,
-                plan_validity,
-            }),
-        )
-        .expect("target collection exists");
-    }
-
-    /// Finishes applying a replacement materialized view after the frontier wait completed.
-    #[instrument]
-    pub async fn sequence_alter_materialized_view_apply_replacement_finish(
-        &mut self,
-        mut ctx: AlterMaterializedViewReadyContext,
-    ) {
-        ctx.otel_ctx.attach_as_parent();
-
-        let AlterMaterializedViewApplyReplacementPlan { id, replacement_id } = ctx.plan;
-
-        if let Err(err) = ctx.plan_validity.check(self.catalog()) {
-            ctx.retire(Err(err));
-            return;
-        }
-
-        // The target can also seal while we wait, which resolves the watch set as well. The
-        // compute controller records a frontier before reporting it, so this check sees that seal.
-        //
-        // NOTE: The target can still seal after this check, until its old dataflow is dropped.
-        // The replacement then never writes.
-        let target = self.catalog().get_entry(&id);
-        if self.materialized_view_sealed(target) {
-            let name = target.name().item.clone();
-            ctx.retire(Err(AdapterError::ReplaceMaterializedViewSealed { name }));
-            return;
-        }
-
-        info!(
-            %id, %replacement_id,
-            "finishing materialized view replacement application",
-        );
-
-        // Applying a replacement changes the target's definition while it
-        // keeps its GlobalIds, so the cached expressions under those ids are
-        // stale. Entries record the item's version and `ExpressionCache::open`
-        // drops them on the next boot; invalidating here only reclaims them
-        // eagerly.
-        let invalidate_ids = self.catalog().get_entry(&id).global_ids().collect();
-        self.catalog()
-            .update_expression_cache(Vec::new(), Vec::new(), invalidate_ids)
-            .await;
-
-        let ops = vec![catalog::Op::AlterMaterializedViewApplyReplacement { id, replacement_id }];
-        match self
-            .catalog_transact(Some(ctx.ctx().session_mut()), ops)
-            .await
-        {
-            Ok(()) => ctx.retire(Ok(ExecuteResponse::AlteredObject(
-                ObjectType::MaterializedView,
-            ))),
-            Err(err) => ctx.retire(Err(err)),
         }
     }
 

@@ -437,6 +437,7 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
                     | CommandWork::FinalizeMaterializedView(_)
                     | CommandWork::Compute(_)
                     | CommandWork::SinkFrontier(_)
+                    | CommandWork::ReplacementFrontier(_)
                     | CommandWork::Webhook(_) => {
                         unreachable!("source command")
                     }

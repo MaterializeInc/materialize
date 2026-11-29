@@ -450,6 +450,51 @@ impl Coordinator {
         );
     }
 
+    pub(super) async fn sequence_apply_replacement_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let mut command = catalog::command::replacement::ReplacementStatement::new(
+            statement,
+            params,
+            ctx.session().meta(),
+        );
+        let plan = match command.plan(self.catalog().state()) {
+            Ok(plan) => plan,
+            Err(error) => {
+                ctx.session().add_notices(
+                    command
+                        .notices()
+                        .iter()
+                        .cloned()
+                        .map(crate::AdapterNotice::PlanNotice),
+                );
+                return ctx.retire(Err(error));
+            }
+        };
+        if let Err(error) = self.prepare_command_execution(&mut ctx, &plan) {
+            ctx.session().add_notices(
+                command
+                    .notices()
+                    .iter()
+                    .cloned()
+                    .map(crate::AdapterNotice::PlanNotice),
+            );
+            return ctx.retire(Err(error));
+        }
+        self.sequence_ddl_commit(PendingDdlCommit::statement(
+            ctx,
+            crate::ExecuteResponse::AlteredObject(mz_sql::catalog::ObjectType::MaterializedView),
+            vec![catalog::command::CatalogCommand::ApplyReplacement(
+                Arc::new(command),
+            )],
+        ))
+        .await;
+    }
+
     pub(super) async fn sequence_alter_sink_command(
         &mut self,
         mut ctx: ExecuteContext,
@@ -1550,6 +1595,65 @@ impl Coordinator {
                 Ok(()) => break Ok(()),
                 Err(catalog::CommandExecutionError::Error(error)) => break Err(error),
                 Err(catalog::CommandExecutionError::Pending { index, work }) => match work {
+                    catalog::CommandWork::ReplacementFrontier(request) => {
+                        assert!(matches!(
+                            pending.context,
+                            DdlCommitContext::Statement { .. }
+                        ));
+                        assert_eq!(pending.commands.len(), 1);
+                        let upper = self
+                            .controller
+                            .compute
+                            .collection_frontiers(
+                                request.replacement.write_id(),
+                                Some(request.replacement.cluster_id),
+                            )
+                            .expect("replacement materialized view exists")
+                            .write_frontier;
+                        let Some(upper) = upper.into_option() else {
+                            break Err(AdapterError::ReplaceMaterializedViewSealed {
+                                name: self
+                                    .catalog()
+                                    .get_entry(&request.target.id)
+                                    .name()
+                                    .item
+                                    .clone(),
+                            });
+                        };
+                        // Watch completion is strictly greater than this timestamp.
+                        let threshold = upper.step_back().unwrap_or(Timestamp::MIN);
+                        let (wake, wait) = tokio::sync::oneshot::channel();
+                        self.install_storage_watch_set(
+                            pending.conn_id().clone(),
+                            BTreeSet::from([request.target.write_id()]),
+                            threshold,
+                            super::WatchSetResponse::ReplacementFrontier { wake },
+                        )
+                        .expect("target materialized view exists");
+                        let tx = self.internal_cmd_tx.clone();
+                        let otel_ctx = OpenTelemetryContext::obtain();
+                        task::spawn(|| "ddl_replacement_frontier", async move {
+                            let mut cancellation = pending.cancellation.clone().expect("statement preparation is cancelable");
+                            let completed = tokio::select! {
+                                result = wait => result.unwrap_or(false),
+                                _ = cancellation.wait_for(|canceled| *canceled) => false,
+                            };
+                            if completed {
+                                pending.responses.insert(
+                                    index,
+                                    catalog::CommandResponse::ReplacementFrontier(request),
+                                );
+                                fail::fail_point!("catalog_replacement_frontier_complete");
+                                catalog_preparation_test_pause("catalog_replacement_frontier_ready").await;
+                            }
+                            if let Err(error) = tx.send(Message::DdlCommandsReady {
+                                pending, otel_ctx, enqueued_at: Instant::now(),
+                            }) {
+                                warn!("internal_cmd_rx dropped before replacement frontier resumed: {error:?}");
+                            }
+                        }.instrument(tracing::Span::current()));
+                        return;
+                    }
                     catalog::CommandWork::SinkFrontier(request) => {
                         assert!(matches!(
                             pending.context,
@@ -1687,6 +1791,7 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::CreateCluster(_)
                             | catalog::command::CatalogCommand::Metadata(_)
                             | catalog::command::CatalogCommand::AlterSink(_)
+                            | catalog::command::CatalogCommand::ApplyReplacement(_)
                             | catalog::command::CatalogCommand::CreateWebhook(_) => {
                                 unreachable!("this command does not allocate IDs");
                             }
@@ -1968,6 +2073,7 @@ impl Coordinator {
         {
             catalog.register_temporary_namespace(conn.conn_id(), conn.uuid());
         }
+        let storage_collections = Arc::clone(&controller.storage_collections);
         let TransactionResult {
             builtin_table_updates,
             catalog_updates,
@@ -1976,6 +2082,7 @@ impl Coordinator {
             Some(&mut controller.storage_collections),
             catalog::command::CommandContext {
                 compute: Some(&controller.compute),
+                storage_collections: Some(storage_collections.as_ref()),
                 scoped_frontend: scoped_frontend.as_deref(),
             },
             oracle_write_ts,
@@ -2071,6 +2178,7 @@ impl Coordinator {
         // then failed to apply implications. Easiest thing to do is panic and
         // let restart/bootstrap handle it.
         combined_apply_res.expect("cannot fail to apply catalog implications");
+        self.wake_replacement_frontiers();
 
         // Consistency checks can scan the catalog but compile out without soft
         // assertions. Keep the timer outside the macro to record both cases.

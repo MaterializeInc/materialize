@@ -522,6 +522,7 @@ async fn scoped_creates_replay_and_publish_atomically() {
         ];
         let context = CommandContext {
             compute: None,
+            storage_collections: None,
             scoped_frontend: Some(&frontend),
         };
         let before_scoped = catalog.state().scoped_system_parameters().clone();
@@ -834,6 +835,7 @@ async fn scoped_replica_creation_uses_candidate_parent_and_baseline() {
         ];
         let context = CommandContext {
             compute: None,
+            storage_collections: None,
             scoped_frontend: Some(&frontend),
         };
         for expected_index in [2, 3] {
