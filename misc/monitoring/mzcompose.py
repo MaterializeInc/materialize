@@ -16,7 +16,7 @@ SERVICES = [
         "prometheus",
         {
             # renovate: datasource=docker depName=prom/prometheus versioning=docker
-            "image": "prom/prometheus:v2.46.0@sha256:d6ead9daf2355b9923479e24d7e93f246253ee6a5eb18a61b0f607219f341a80",
+            "image": "prom/prometheus:v2.55.1@sha256:2659f4c2ebb718e7695cb9b25ffa7d6be64db013daba13e05c875451cf51b0d3",
             "ports": ["9090:9090"],
             "volumes": [
                 "./prometheus.yml:/etc/prometheus/prometheus.yml",

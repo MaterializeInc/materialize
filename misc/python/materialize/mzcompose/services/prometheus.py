@@ -20,7 +20,7 @@ class Prometheus(Service):
             name=name,
             config={
                 # renovate: datasource=docker depName=prom/prometheus versioning=docker
-                "image": "prom/prometheus:v3.11.3@sha256:e4254400b85610324913f0dc4acf92603d9984e7519414c5a12811aa6146acc3",
+                "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
                 "ports": ["9090"],
                 "volumes": [
                     str(
