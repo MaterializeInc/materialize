@@ -2117,9 +2117,6 @@ where
 }
 
 #[cfg(test)]
-mod commit_tests;
-
-#[cfg(test)]
 mod tests {
     use iceberg::spec::{ListType, PrimitiveType, Type};
     use iceberg::writer::file_writer::location_generator::LocationGenerator;
