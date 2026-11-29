@@ -448,8 +448,9 @@ def test_logging_variants_are_uploaded_separately(monkeypatch, tmp_path):
     "version,expected",
     [(None, "current-version"), ("baseline-version", "baseline-version")],
 )
+@pytest.mark.parametrize("endpoint", [None, "http://collector:4317"])
 def test_staging_runtime_selection_preserves_harness(
-    monkeypatch, tmp_path, version, expected
+    monkeypatch, tmp_path, version, expected, endpoint
 ):
     from materialize.mzcompose import loader
 
@@ -457,10 +458,33 @@ def test_staging_runtime_selection_preserves_harness(
     module = composition_module()
     calls = []
     composition = SimpleNamespace(run=lambda *args, **kwargs: calls.append(args))
-    target = module.CloudTarget(composition, "user", "", "aws/us-east-1", True, version)
+    target = module.CloudTarget(
+        composition,
+        "user",
+        "",
+        "aws/us-east-1",
+        True,
+        version,
+        opentelemetry_endpoint=endpoint,
+    )
     monkeypatch.setattr(module, "staging_version", lambda: "current-version")
     module.enable_region(target, 2)
     assert calls[0][calls[0].index("--version") + 1] == expected
+    trace_args = [arg for arg in calls[0] if "opentelemetry" in arg]
+    assert trace_args == (
+        [
+            f"--environmentd-extra-arg=--opentelemetry-endpoint={endpoint}",
+            "--environmentd-extra-arg=--startup-opentelemetry-filter=off",
+            "--environmentd-extra-arg=--system-parameter-default=opentelemetry_filter=off",
+        ]
+        if endpoint
+        else []
+    )
+    for target_name in ("docker", "cloud-production"):
+        with pytest.raises(module.UIError, match="requires --target=cloud-staging"):
+            module.make_target(
+                composition, target_name, opentelemetry_endpoint="http://collector:4317"
+            )
     with pytest.raises(module.UIError, match="requires --target=cloud-staging"):
         module.make_target(composition, "cloud-production", "baseline-version")
     with pytest.raises(module.UIError, match="must not be empty"):

@@ -3855,6 +3855,12 @@ def enable_region(target: "CloudTarget", envd_cpus: int | None = None) -> None:
             "--version",
             target.staging_runtime_version or staging_version(),
         ]
+        if target.opentelemetry_endpoint:
+            args += [
+                f"--environmentd-extra-arg=--opentelemetry-endpoint={target.opentelemetry_endpoint}",
+                "--environmentd-extra-arg=--startup-opentelemetry-filter=off",
+                "--environmentd-extra-arg=--system-parameter-default=opentelemetry_filter=off",
+            ]
 
     target.composition.run("mz", "region", "enable", *args, rm=True)
 
@@ -4206,9 +4212,19 @@ def add_target_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def make_target(
-    composition: Composition, target: str, staging_runtime_version: str | None = None
+    composition: Composition,
+    target: str,
+    staging_runtime_version: str | None = None,
+    opentelemetry_endpoint: str | None = None,
 ) -> tuple["BenchTarget", Mz]:
     """The bench target for `--target`, with the `mz` service configured for it."""
+    if opentelemetry_endpoint is not None:
+        if not opentelemetry_endpoint:
+            raise UIError("--ddl-opentelemetry-endpoint must not be empty")
+        if target != "cloud-staging":
+            raise UIError(
+                "--ddl-opentelemetry-endpoint requires --target=cloud-staging"
+            )
     if staging_runtime_version is not None:
         if not staging_runtime_version:
             raise UIError("--staging-version must not be empty")
@@ -4235,6 +4251,7 @@ def make_target(
             region=STAGING_REGION,
             is_staging=True,
             staging_runtime_version=staging_runtime_version,
+            opentelemetry_endpoint=opentelemetry_endpoint,
         )
         mz = Mz(
             region=STAGING_REGION,
@@ -4374,6 +4391,10 @@ def workflow_default(composition: Composition, parser: WorkflowArgumentParser) -
         help="Run only read probes without DDL and with view DDL at each configured concurrency. Requires a positive --ddl-responsiveness-duration. Skips ordinary DDL batches, cycles, tails and replan probes.",
     )
     parser.add_argument(
+        "--ddl-opentelemetry-endpoint",
+        help="Staging OTLP gRPC endpoint for read diagnostics. Starts with trace export filtered off.",
+    )
+    parser.add_argument(
         "--ddl-configuration-sha256",
         help="Reject a DDL run whose captured configuration differs from this fingerprint.",
     )
@@ -4455,7 +4476,16 @@ def workflow_default(composition: Composition, parser: WorkflowArgumentParser) -
             f"{', '.join(sorted(cluster_object_limits_requested))}."
         )
 
-    target, mz = make_target(composition, args.target, args.staging_version)
+    if (
+        args.ddl_opentelemetry_endpoint is not None
+        and not args.ddl_read_diagnostic_only
+    ):
+        raise UIError(
+            "--ddl-opentelemetry-endpoint requires --ddl-read-diagnostic-only"
+        )
+    target, mz = make_target(
+        composition, args.target, args.staging_version, args.ddl_opentelemetry_endpoint
+    )
 
     with composition.override(mz):
         target_max = target.max_scale()
@@ -4590,6 +4620,7 @@ class CloudTarget(BenchTarget):
         region: str,
         is_staging: bool = False,
         staging_runtime_version: str | None = None,
+        opentelemetry_endpoint: str | None = None,
     ) -> None:
         self.composition = composition
         self.username = username
@@ -4598,6 +4629,7 @@ class CloudTarget(BenchTarget):
         self.new_app_password: str | None = None
         self.is_staging = is_staging
         self.staging_runtime_version = staging_runtime_version
+        self.opentelemetry_endpoint = opentelemetry_endpoint
 
     def qps_connection_flags(self) -> list[str]:
         assert self.new_app_password is not None
