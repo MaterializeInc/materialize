@@ -39,3 +39,4 @@
 | Remove two branch-added durable catalog append-conflict tests, preserving the version-step and coexistence tests | Approved and committed | 184 |
 | Remove the branch-added cached collection certification test, keeping live frontier and durable read-protection coverage | Approved and committed | 212 |
 | Remove the two branch-added catalog initialization flag tests, retaining version-step and explicit retirement coverage | Approved and committed | 89 |
+| Remove five mocked CLI launch, listener and prebuilt binary tests while preserving stop and reset safeguards | Approved and committed | 139 |

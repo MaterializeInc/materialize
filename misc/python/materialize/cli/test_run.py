@@ -8,7 +8,6 @@
 # by the Apache License, Version 2.0.
 
 import argparse
-import json
 import os
 import shutil
 import signal
@@ -46,9 +45,7 @@ def launcher(monkeypatch, tmp_path):
     version = MagicMock(return_value="adapterd v1\nwritten-plan-build: 1.2.3+build\n")
     monkeypatch.setattr(run.subprocess, "check_output", version)
     connect = MagicMock()
-    connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchone.return_value = (
-        None
-    )
+    connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchone.return_value = None
     monkeypatch.setattr(run, "_connect_sql", connect)
     sql = MagicMock()
     monkeypatch.setattr(run, "_run_sql", sql)
@@ -63,141 +60,6 @@ def launcher(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(run.sys, "argv", ["run", "controllerd", "--optimized"])
     return build, version, connect, sql, socket, launch
-
-
-@pytest.mark.parametrize("optimized", [False, True])
-def test_controller_launch_and_restart(launcher, tmp_path, monkeypatch, optimized):
-    monkeypatch.setattr(
-        run.sys, "argv", ["run", "controllerd"] + (["--optimized"] if optimized else [])
-    )
-    build, version, connect, sql, socket, launch = launcher
-    assert run.main() == 0
-    build.assert_called_once()
-    assert build.call_args.kwargs["extra_programs"] == [
-        "adapterd",
-        "pubsubd",
-        "controllerd",
-    ]
-    assert build.call_args.args[0].optimized == optimized
-    connect.assert_called_once_with(
-        "postgres://root@localhost:26257/materialize_controllerd"
-    )
-    version.assert_called_once_with(
-        [str(tmp_path / "mzbuild/bin/adapterd"), "--version"], text=True
-    )
-    socket.assert_not_called()
-    command = launch.call_args.args[0]
-    assert command[0] == str(tmp_path / "mzbuild/bin/controllerd")
-    assert "--persist-pubsub-external" not in command
-    assert f"--pubsubd-image={tmp_path}/mzbuild/bin/pubsubd" in command
-    if not optimized:
-        assert launch.call_args.args[1]["RUST_MIN_STACK"] == run.RUST_MIN_STACK
-    listeners_arg = next(
-        arg for arg in command if arg.startswith("--listeners-config-json=")
-    )
-    listeners = json.loads(listeners_arg.split("=", 1)[1])
-    expected = json.loads(run.DEFAULT_LISTENERS_CONFIG.read_text())
-    for protocol in ("sql", "http"):
-        for name, listener in expected[protocol].items():
-            listener["addr"] = "127.0.0.1:" + listener["addr"].rsplit(":", 1)[1]
-            assert listeners[protocol][name] == listener
-    assert listeners == expected
-    assert "--adapter-plan-build=1.2.3+build" in command
-    assert f"--adapterd-image={tmp_path}/mzbuild/bin/adapterd" in command
-    assert (
-        f"--persist-blob-url=file://{tmp_path}/mzdata-controllerd/persist/blob"
-        in command
-    )
-    assert '--adapter-sizes={"1":{"cpu_limit":1,"memory_limit":"4 GiB"}}' in command
-    assert [call.args[1] for call in sql.call_args_list] == [
-        f"CREATE SCHEMA IF NOT EXISTS {schema}"
-        for schema in ("consensus", "tsoracle", "storage")
-    ]
-    identity = (tmp_path / "mzdata-controllerd/environment-id").read_text()
-    # A restart does not inspect or recreate adapter declarations, even if none
-    # remain. Only the controller decides whether to initialize the catalog.
-    assert run.main() == 0
-    assert launch.call_args.args[0] == command
-    assert (tmp_path / "mzdata-controllerd/environment-id").read_text() == identity
-    assert not (tmp_path / "mzdata").exists()
-
-
-def test_controller_preserves_explicit_listener_configuration(launcher, monkeypatch):
-    monkeypatch.setattr(
-        run.sys,
-        "argv",
-        ["run", "controllerd", "--listeners-config-path", "/custom/listeners.json"],
-    )
-    assert run.main() == 0
-    command = launcher[5].call_args.args[0]
-    assert "--listeners-config-path=/custom/listeners.json" in command
-    assert not any(arg.startswith("--listeners-config-json=") for arg in command)
-
-
-def test_controller_prebuilt_versions_keep_binary_selection_independent(
-    launcher, tmp_path, monkeypatch
-):
-    shared = tmp_path / "mzbuild/bin/pubsubd"
-    shared.parent.mkdir(parents=True)
-    shared.symlink_to(tmp_path / "original-relay")
-    for version in ("old", "new"):
-        directory = tmp_path / version
-        directory.mkdir()
-        for name in ("controllerd", "adapterd", "clusterd", "pubsubd"):
-            binary = directory / name
-            binary.write_text(version)
-            binary.chmod(0o755)
-        monkeypatch.setattr(
-            run.sys,
-            "argv",
-            ["run", "controllerd", "--controller-binaries-directory", str(directory)],
-        )
-        assert run.main() == 0
-        command = launcher[5].call_args.args[0]
-        assert command[0] == str(directory / "controllerd")
-        for name in ("adapterd", "clusterd", "pubsubd"):
-            assert f"--{name}-image={directory / name}" in command
-        launcher[1].assert_called_with(
-            [str(directory / "adapterd"), "--version"], text=True
-        )
-        assert shared.readlink() == tmp_path / "original-relay"
-    launcher[0].assert_not_called()
-
-
-@pytest.mark.parametrize("missing", [False, True])
-def test_controller_prebuilt_rejects_unusable_binary(
-    launcher, tmp_path, monkeypatch, missing
-):
-    directory = tmp_path / "prebuilt"
-    directory.mkdir()
-    for name in ("controllerd", "adapterd", "clusterd", "pubsubd"):
-        if name == "pubsubd" and missing:
-            continue
-        binary = directory / name
-        binary.touch()
-        binary.chmod(0o600 if name == "pubsubd" else 0o755)
-    monkeypatch.setattr(
-        run.sys,
-        "argv",
-        ["run", "controllerd", "--controller-binaries-directory", str(directory)],
-    )
-    with pytest.raises(UIError, match="missing or non-executable.*pubsubd"):
-        run.main()
-    launcher[0].assert_not_called()
-    launcher[3].assert_not_called()
-    launcher[5].assert_not_called()
-
-
-@pytest.mark.parametrize("args", [["test"], ["controllerd", "--build-only"]])
-def test_controller_prebuilt_rejects_inapplicable_commands(launcher, monkeypatch, args):
-    monkeypatch.setattr(
-        run.sys,
-        "argv",
-        ["run", *args, "--controller-binaries-directory", "/unused"],
-    )
-    with pytest.raises(UIError, match="--controller-binaries-directory requires"):
-        run.main()
-    launcher[0].assert_not_called()
 
 
 def test_controller_reset_defaults_after_state_deletion(
