@@ -442,7 +442,7 @@ mysql_async = { version = "0.37.1", default-features = false, features = ["aws-l
 # the `mz` CLI and with `system-configuration` (used by `hyper-util`).
 native-tls = { version = "=0.2.18", features = ["alpn"] }
 # os_info also requires nix 0.31.
-nix = { version = "0.31.4", features = ["fs", "signal"] }
+nix = { version = "0.32.0", features = ["fs", "signal"] }
 num = "0.4.3"
 num-traits = "0.2.15"
 num_cpus = "1.17.0"
@@ -505,7 +505,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["blocking"
 reqwest-0-12 = { package = "reqwest", version = "0.12.28", default-features = false, features = ["charset", "http2", "json", "native-tls-vendored"] }
 reqwest-middleware = { version = "0.5.2", features = ["json"] }
 reqwest-retry = "0.9.1"
-rlimit = "0.11.0"
+rlimit = "0.12.0"
 rocksdb = { version = "0.25.0", default-features = false, features = ["bindgen-runtime", "lz4", "snappy", "zstd"] }
 ropey = "1.6.1"
 rustls = "0.23.46"
