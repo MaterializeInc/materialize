@@ -28,8 +28,6 @@ use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{soft_assert_or_log, soft_panic_or_log, task};
 use mz_persist_client::usage::ShardsUsageReferenced;
 use mz_repr::{Datum, Diff, Row, Timestamp};
-use mz_sql::ast::Statement;
-use mz_sql::pure::PurifiedStatement;
 use mz_storage_client::controller::IntrospectionType;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::sources::Timeline;
@@ -39,15 +37,14 @@ use serde_json::json;
 use tracing::{Instrument, Level, event, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+use crate::AdapterNotice;
 use crate::active_compute_sink::{ActiveComputeSink, ActiveComputeSinkRetireReason};
 use crate::catalog::BuiltinTableUpdate;
 use crate::command::Command;
 use crate::coord::{
-    ArrangementSizeRecord, ClusterReplicaStatuses, Coordinator, Message, PurifiedStatementReady,
-    WatchSetResponse,
+    ArrangementSizeRecord, ClusterReplicaStatuses, Coordinator, Message, WatchSetResponse,
 };
 use crate::telemetry::{EventDetails, SegmentClientExt};
-use crate::{AdapterError, AdapterNotice};
 
 /// How long an introspection subscribe must have been delivering data before
 /// the arrangement sizes snapshot trusts its replica's rows.
@@ -87,13 +84,13 @@ impl Coordinator {
                     self.message_controller(m).boxed_local().await
                 }
             }
-            Message::SourceStatementReady {
+            Message::StorageStatementReady {
                 pending,
                 response,
                 otel_ctx,
             } => {
                 otel_ctx.attach_as_parent();
-                self.sequence_source_statement_ready(pending, Some(response))
+                self.sequence_storage_statement_ready(pending, Some(response))
                     .boxed_local()
                     .await;
             }
@@ -108,11 +105,6 @@ impl Coordinator {
             } => {
                 otel_ctx.attach_as_parent();
                 self.finish_ddl_statement(ctx, result);
-            }
-            Message::PurifiedStatementReady(ready) => {
-                self.message_purified_statement_ready(ready)
-                    .boxed_local()
-                    .await
             }
             Message::GroupCommitInitiate(span, permit) => {
                 // Add an OpenTelemetry link to our current span.
@@ -813,71 +805,6 @@ impl Coordinator {
                     }
                 }
             }
-        }
-    }
-
-    #[mz_ore::instrument(level = "debug")]
-    async fn message_purified_statement_ready(
-        &mut self,
-        PurifiedStatementReady {
-            ctx,
-            result,
-            params,
-            mut plan_validity,
-            original_stmt,
-            otel_ctx,
-        }: PurifiedStatementReady,
-    ) {
-        otel_ctx.attach_as_parent();
-
-        // Ensure that all dependencies still exist after purification, as a
-        // `DROP CONNECTION` or other `DROP` may have sneaked in. If any have gone missing, we
-        // repurify the original statement. This will either produce a nice
-        // "unknown connector" error, or pick up a new connector that has
-        // replaced the dropped connector.
-        //
-        // n.b. an `ALTER CONNECTION` occurring during purification is OK
-        // because we always look up/populate a connection's state after
-        // committing to the catalog, so are guaranteed to see the connection's
-        // most recent version.
-        if plan_validity.check(self.catalog()).is_err() {
-            self.handle_execute_inner(original_stmt, params, ctx).await;
-            return;
-        }
-
-        let purified_statement = match result {
-            Ok(ok) => ok,
-            Err(e) => return ctx.retire(Err(e)),
-        };
-
-        let plan = match purified_statement {
-            PurifiedStatement::PurifiedCreateSource { .. }
-            | PurifiedStatement::PurifiedAlterSource { .. }
-            | PurifiedStatement::PurifiedAlterSourceAddSubsources { .. }
-            | PurifiedStatement::PurifiedAlterSourceRefreshReferences { .. }
-            | PurifiedStatement::PurifiedCreateTableFromSource { .. } => {
-                let msg = "source preparation must execute as a catalog command";
-                soft_panic_or_log!("{msg}");
-                Err(AdapterError::Internal(msg.into()))
-            }
-            PurifiedStatement::PurifiedCreateSink(stmt) => {
-                let stmt = Statement::CreateSink(stmt);
-
-                // Determine all dependencies, not just those in the statement
-                // itself.
-                let catalog = self.catalog().for_session(ctx.session());
-                let resolved_ids = mz_sql::names::visit_dependencies(&catalog, &stmt);
-                self.plan_statement(ctx.session(), stmt, &params, &resolved_ids)
-                    .map(|(plan, sql_impl_ids)| (plan, resolved_ids, sql_impl_ids))
-            }
-        };
-
-        match plan {
-            Ok((plan, resolved_ids, sql_impl_ids)) => {
-                self.sequence_plan(ctx, plan, resolved_ids, sql_impl_ids)
-                    .await
-            }
-            Err(e) => ctx.retire(Err(e)),
         }
     }
 

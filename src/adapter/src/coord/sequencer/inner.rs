@@ -607,68 +607,6 @@ impl Coordinator {
         }
     }
 
-    #[instrument]
-    pub(super) async fn sequence_create_sink(
-        &mut self,
-        ctx: ExecuteContext,
-        plan: plan::CreateSinkPlan,
-        resolved_ids: ResolvedIds,
-    ) {
-        let plan::CreateSinkPlan {
-            name,
-            sink,
-            with_snapshot,
-            if_not_exists,
-            in_cluster,
-        } = plan;
-
-        // First try to allocate an ID and an OID. If either fails, we're done.
-        let (item_id, global_id) = return_if_err!(self.allocate_user_id().await, ctx);
-
-        let catalog_sink = Sink {
-            create_sql: sink.create_sql,
-            global_id,
-            from: sink.from,
-            connection: sink.connection,
-            envelope: sink.envelope,
-            version: sink.version,
-            with_snapshot,
-            resolved_ids,
-            cluster_id: in_cluster,
-            commit_interval: sink.commit_interval,
-        };
-
-        let ops = vec![catalog::Op::CreateItem {
-            id: item_id,
-            name: name.clone(),
-            item: CatalogItem::Sink(catalog_sink),
-            owner_id: *ctx.session().current_role_id(),
-        }];
-
-        let result = self.catalog_transact(Some(ctx.session()), ops).await;
-
-        match result {
-            Ok(()) => {}
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if if_not_exists => {
-                ctx.session()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: name.item,
-                        ty: "sink",
-                    });
-                ctx.retire(Ok(ExecuteResponse::CreatedSink));
-                return;
-            }
-            Err(e) => {
-                ctx.retire(Err(e));
-                return;
-            }
-        };
-
-        ctx.retire(Ok(ExecuteResponse::CreatedSink))
-    }
-
     /// Validates that a view definition does not contain any expressions that may lead to
     /// ambiguous column references to system tables. For example `NATURAL JOIN` or `SELECT *`.
     ///

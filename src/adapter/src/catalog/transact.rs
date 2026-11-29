@@ -466,8 +466,8 @@ pub(crate) enum CommandWork {
     View(super::command::view::ViewPreparation),
     Connection(super::command::connection::ConnectionPreparation),
     ConnectionSecret(super::command::connection::ConnectionSecret),
-    Prepare(mz_sql::pure::SourcePreparationRequest),
-    Allocate(Vec<super::command::source::SourceObject>),
+    Prepare(mz_sql::pure::StoragePreparationRequest),
+    Allocate(Vec<super::command::source::StorageObject>),
 }
 
 #[derive(Debug)]
@@ -475,7 +475,7 @@ pub(crate) enum CommandResponse {
     MaterializedView(super::command::materialized_view::MaterializedViewResponse),
     Compute(super::command::compute::ComputePreparationResponse),
     View(super::command::view::ViewPreparationResponse),
-    Source(mz_sql::pure::SourcePreparationResponse),
+    Storage(mz_sql::pure::StoragePreparationResponse),
     Connection(super::command::connection::ConnectionPreparationResponse),
     ConnectionSecret(super::command::connection::ConnectionSecretResponse),
 }
@@ -868,15 +868,15 @@ impl Catalog {
     /// Applies a compiled source statement to a DDL transaction's speculative catalog.
     ///
     /// The compilation must be resolved against `base`.
-    pub(crate) async fn stage_source_statement(
+    pub(crate) async fn stage_storage_statement(
         &self,
-        statement: super::command::source_statement::SourceStatement,
-        mut compiled: super::command::source_statement::SourceCompilation,
+        statement: super::command::storage_statement::StorageStatement,
+        mut compiled: super::command::storage_statement::StorageCompilation,
         base: (&CatalogState, &Snapshot),
         session: Option<&ConnMeta>,
         oracle_write_ts: mz_repr::Timestamp,
-    ) -> Result<super::command::source_statement::StagedSourceStatement, AdapterError> {
-        use super::command::source_statement::{SourceCommand, StagedSourceStatement};
+    ) -> Result<super::command::storage_statement::StagedStorageStatement, AdapterError> {
+        use super::command::storage_statement::{StagedStorageStatement, StorageCommand};
 
         let (state, snapshot) = base;
         let ops = std::mem::take(&mut compiled.ops);
@@ -891,8 +891,8 @@ impl Catalog {
             .await;
         let (prepared_state, outcome) = compiled.classify_result(result)?;
         let (state, snapshot) = prepared_state.unwrap_or_else(|| (state.clone(), snapshot.clone()));
-        Ok(StagedSourceStatement {
-            command: SourceCommand {
+        Ok(StagedStorageStatement {
+            command: StorageCommand {
                 statement,
                 outcome,
                 observed: true,

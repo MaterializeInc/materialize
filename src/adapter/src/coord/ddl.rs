@@ -59,9 +59,9 @@ use crate::util::ResultExt;
 use crate::{AdapterError, ExecuteContext, catalog, flags};
 
 #[derive(Debug)]
-pub struct PendingSourceStatement {
+pub struct PendingStorageStatement {
     ctx: ExecuteContext,
-    statement: catalog::command::source_statement::SourceStatement,
+    statement: catalog::command::storage_statement::StorageStatement,
     cancellation: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -806,13 +806,13 @@ impl Coordinator {
         .await;
     }
 
-    pub(super) async fn sequence_source_statement(
+    pub(super) async fn sequence_storage_statement(
         &mut self,
         ctx: ExecuteContext,
         statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
         params: mz_sql::plan::Params,
     ) {
-        let statement = catalog::command::source_statement::SourceStatement::new(
+        let statement = catalog::command::storage_statement::StorageStatement::new(
             statement,
             params,
             ctx.session().meta(),
@@ -822,20 +822,20 @@ impl Coordinator {
             .connection_cancel_watches
             .entry(ctx.session().conn_id().clone())
             .or_insert_with(|| tokio::sync::watch::channel(false));
-        let pending = PendingSourceStatement {
+        let pending = PendingStorageStatement {
             ctx,
             statement,
             cancellation: cancellation.clone(),
         };
-        self.sequence_source_statement_ready(pending, None).await;
+        self.sequence_storage_statement_ready(pending, None).await;
     }
 
-    pub(super) async fn sequence_source_statement_ready(
+    pub(super) async fn sequence_storage_statement_ready(
         &mut self,
-        mut pending: PendingSourceStatement,
-        mut response: Option<mz_sql::pure::SourcePreparationResponse>,
+        mut pending: PendingStorageStatement,
+        mut response: Option<mz_sql::pure::StoragePreparationResponse>,
     ) {
-        use catalog::command::source_statement::{SourceCommand, SourceResolution};
+        use catalog::command::storage_statement::{StorageCommand, StorageResolution};
         if *pending.cancellation.borrow() || pending.cancellation.has_changed().is_err() {
             return pending.ctx.retire(Err(AdapterError::Canceled));
         }
@@ -855,15 +855,15 @@ impl Coordinator {
             };
             match result {
                 Err(error) => return pending.ctx.retire(Err(error)),
-                Ok(SourceResolution::Ready(compiled)) => break compiled,
-                Ok(SourceResolution::Allocate(keys)) => {
+                Ok(StorageResolution::Ready(compiled)) => break compiled,
+                Ok(StorageResolution::Allocate(keys)) => {
                     let ids = match self.allocate_user_ids(u64::cast_from(keys.len())).await {
                         Ok(ids) => ids,
                         Err(error) => return pending.ctx.retire(Err(error)),
                     };
                     pending.statement.record_ids(keys, ids);
                 }
-                Ok(SourceResolution::Prepare(request)) => {
+                Ok(StorageResolution::Prepare(request)) => {
                     let conn_id = pending.ctx.session().conn_id().clone();
                     let config = self.controller.storage.config().clone();
                     let tx = self.internal_cmd_tx.clone();
@@ -875,7 +875,7 @@ impl Coordinator {
                             %conn_id, kind = "purification", "catalog preparation complete"
                         );
                         catalog_preparation_test_pause("catalog_purification_ready").await;
-                        if let Err(error) = tx.send(Message::SourceStatementReady {
+                        if let Err(error) = tx.send(Message::StorageStatementReady {
                             pending, response, otel_ctx,
                         }) {
                             warn!("internal_cmd_rx dropped before source preparation completed: {error:?}");
@@ -891,6 +891,7 @@ impl Coordinator {
         }
         let response = match &compiled.plan {
             mz_sql::plan::Plan::CreateSources(_) => crate::ExecuteResponse::CreatedSource,
+            mz_sql::plan::Plan::CreateSink(_) => crate::ExecuteResponse::CreatedSink,
             mz_sql::plan::Plan::CreateTable(_) => crate::ExecuteResponse::CreatedTable,
             mz_sql::plan::Plan::AlterSource(_)
             | mz_sql::plan::Plan::AlterSourceTimestampInterval(_) => {
@@ -918,7 +919,7 @@ impl Coordinator {
             };
             let staged = match self
                 .catalog()
-                .stage_source_statement(
+                .stage_storage_statement(
                     pending.statement,
                     *compiled,
                     (state, snapshot),
@@ -930,7 +931,7 @@ impl Coordinator {
                 Ok(staged) => staged,
                 Err(error) => return ctx.retire(Err(error)),
             };
-            let command = catalog::command::CatalogCommand::Source(Arc::new(staged.command));
+            let command = catalog::command::CatalogCommand::Storage(Arc::new(staged.command));
             if let Err(error) = ctx
                 .session_mut()
                 .transaction_mut()
@@ -945,8 +946,8 @@ impl Coordinator {
             self.emit_command_notices(ctx.session(), &command);
             ctx.retire(Ok(response));
         } else {
-            let command = catalog::command::CatalogCommand::Source(Arc::new(
-                SourceCommand::unobserved(pending.statement, *compiled),
+            let command = catalog::command::CatalogCommand::Storage(Arc::new(
+                StorageCommand::unobserved(pending.statement, *compiled),
             ));
             self.sequence_ddl_commit(PendingDdlCommit::statement(ctx, response, vec![command]))
                 .await;
@@ -1015,7 +1016,7 @@ impl Coordinator {
                 });
             }
         }
-        let catalog::command::CatalogCommand::Source(command) = command else {
+        let catalog::command::CatalogCommand::Storage(command) = command else {
             return;
         };
         if let Some(notice) = command.skipped_notice() {
@@ -1318,7 +1319,7 @@ impl Coordinator {
                             Err(error) => break Err(error),
                         };
                         match &mut pending.commands[index] {
-                            catalog::command::CatalogCommand::Source(command) => {
+                            catalog::command::CatalogCommand::Storage(command) => {
                                 Arc::make_mut(command).record_ids(keys, ids);
                             }
                             catalog::command::CatalogCommand::Rename(_)
@@ -1406,7 +1407,7 @@ impl Coordinator {
                             );
                             catalog_preparation_test_pause("catalog_purification_ready").await;
                             pending.responses.insert(
-                                index, catalog::CommandResponse::Source(response),
+                                index, catalog::CommandResponse::Storage(response),
                             );
                             if let Err(error) =
                                 tx.send(Message::DdlCommandsReady { pending, otel_ctx })

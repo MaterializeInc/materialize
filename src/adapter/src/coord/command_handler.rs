@@ -47,7 +47,6 @@ use mz_sql::plan::{
 use mz_sql::pure::{
     materialized_view_option_contains_temporal, purify_create_materialized_view_options,
 };
-use mz_sql::rbac;
 use mz_sql::session::user::User;
 use mz_sql::session::vars::{
     EndTransactionAction, NETWORK_POLICY, OwnedVarInput, STATEMENT_LOGGING_SAMPLE_RATE,
@@ -69,10 +68,7 @@ use crate::command::{
     SASLVerifyProofResponse, StartupResponse, SuperuserAttribute,
 };
 use crate::coord::appends::{PendingWriteTxn, UserWriteResponder, WriteResult};
-use crate::coord::{
-    ConnMeta, Coordinator, DeferredDdl, Message, PendingTxn, PlanValidity, PurifiedStatementReady,
-    validate_ip_with_policy_rules,
-};
+use crate::coord::{ConnMeta, Coordinator, DeferredDdl, PendingTxn, validate_ip_with_policy_rules};
 use crate::error::{AdapterError, AuthenticationError};
 use crate::notice::AdapterNotice;
 use crate::session::{Session, TransactionOps, TransactionStatus};
@@ -1612,13 +1608,8 @@ impl Coordinator {
             return;
         }
 
-        if matches!(
-            &*stmt,
-            Statement::CreateSource(_) | Statement::CreateTableFromSource(_)
-        ) || (matches!(&*stmt, Statement::AlterSource(_))
-            && Self::must_spawn_purification(&stmt))
-        {
-            self.sequence_source_statement(ctx, stmt, params).await;
+        if Self::uses_storage_preparation(&stmt) {
+            self.sequence_storage_statement(ctx, stmt, params).await;
             return;
         }
 
@@ -1631,79 +1622,7 @@ impl Coordinator {
             Ok(resolved) => resolved,
             Err(e) => return ctx.retire(Err(e.into())),
         };
-        // N.B. The catalog can change during purification so we must validate that the dependencies still exist after
-        // purification.  This should be done back on the main thread.
-        // We do the validation:
-        //   - In the handler for `Message::PurifiedStatementReady`, before we handle the purified statement.
-        // If we add special handling for more types of `Statement`s, we'll need to ensure similar verification
-        // occurs.
         let (stmt, resolved_ids) = match stmt {
-            // Various statements must be purified off the main coordinator thread of control.
-            stmt if Self::must_spawn_purification(&stmt) => {
-                let internal_cmd_tx = self.internal_cmd_tx.clone();
-                let conn_id = ctx.session().conn_id().clone();
-                let catalog = self.owned_catalog();
-                let now = self.now();
-                let otel_ctx = OpenTelemetryContext::obtain();
-                let current_storage_configuration = self.controller.storage.config().clone();
-                task::spawn(|| format!("purify:{conn_id}"), async move {
-                    let conn_catalog = catalog.for_session(ctx.session());
-
-                    let statement_source = mz_sql::pure::statement_source(&conn_catalog, &stmt);
-
-                    // Authorization is usually checked after planning, but purification
-                    // happens before planning and may use connections and secrets, so it
-                    // gets its own check.
-                    if let Err(e) = rbac::check_purification(
-                        &conn_catalog,
-                        ctx.session(),
-                        statement_source,
-                        &resolved_ids,
-                    ) {
-                        return ctx.retire(Err(e.into()));
-                    }
-
-                    let (result, cluster_id) = mz_sql::pure::purify_statement(
-                        conn_catalog,
-                        now,
-                        stmt,
-                        &current_storage_configuration,
-                    )
-                    .await;
-                    let result = result.map_err(|e| e.into());
-                    // `ALTER SOURCE` carries its target as an unresolved name, so name
-                    // resolution never records it and `resolved_ids` does not cover it.
-                    // Without it a source dropped while purification ran off-thread
-                    // passes the validity check below and then panics the coordinator
-                    // on the missing catalog entry ("catalog out of sync") during
-                    // planning.
-                    let mut dependency_ids: BTreeSet<_> = resolved_ids.items().copied().collect();
-                    dependency_ids.extend(statement_source.map(|source| source.id()));
-                    let plan_validity = PlanValidity::new(
-                        &catalog,
-                        dependency_ids,
-                        cluster_id,
-                        None,
-                        ctx.session().role_metadata().clone(),
-                    );
-                    // It is not an error for purification to complete after `internal_cmd_rx` is dropped.
-                    let result = internal_cmd_tx.send(Message::PurifiedStatementReady(
-                        PurifiedStatementReady {
-                            ctx,
-                            result,
-                            params,
-                            plan_validity,
-                            original_stmt,
-                            otel_ctx,
-                        },
-                    ));
-                    if let Err(e) = result {
-                        tracing::warn!("internal_cmd_rx dropped before we could send: {:?}", e);
-                    }
-                });
-                return;
-            }
-
             // `CREATE SUBSOURCE` statements are disallowed for users and are only generated
             // automatically as part of purification
             Statement::CreateSubsource(_) => {
@@ -1818,9 +1737,8 @@ impl Coordinator {
             return false;
         }
         // External preparation can perform arbitrarily slow network calls, so it must not
-        // hold the DDL lock. Source commands re-execute against the current catalog at commit.
-        // CREATE SINK and the remaining purified ALTER SOURCE forms use PlanValidity.
-        if Self::must_spawn_purification(stmt) {
+        // hold the DDL lock. Storage commands re-resolve their inputs before committing.
+        if Self::uses_storage_preparation(stmt) {
             return false;
         }
 
@@ -1890,14 +1808,13 @@ impl Coordinator {
         }
     }
 
-    /// Whether the statement must be purified off of the Coordinator thread.
+    /// Whether the statement uses the storage preparation protocol.
     ///
-    /// Every statement listed here is authorized by [`rbac::check_purification`]
+    /// Every statement listed here is authorized by [`mz_sql::rbac::check_purification`]
     /// before purification runs, against the source that
     /// [`mz_sql::pure::statement_source`] resolves for it.
-    fn must_spawn_purification<A: AstInfo>(stmt: &Statement<A>) -> bool {
-        // `CREATE` and `ALTER` `SOURCE` and `SINK` statements must be purified off the main
-        // coordinator thread.
+    fn uses_storage_preparation<A: AstInfo>(stmt: &Statement<A>) -> bool {
+        // Storage commands use catalog-derived requests for external preparation.
         if !matches!(
             stmt,
             Statement::CreateSource(_)

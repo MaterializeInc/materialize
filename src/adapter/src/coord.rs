@@ -362,10 +362,9 @@ pub enum Message {
     ControllerReady {
         controller: ControllerReadiness,
     },
-    PurifiedStatementReady(PurifiedStatementReady),
-    SourceStatementReady {
-        pending: ddl::PendingSourceStatement,
-        response: mz_sql::pure::SourcePreparationResponse,
+    StorageStatementReady {
+        pending: ddl::PendingStorageStatement,
+        response: mz_sql::pure::StoragePreparationResponse,
         otel_ctx: OpenTelemetryContext,
     },
     DdlCommandsReady {
@@ -534,8 +533,7 @@ impl Message {
             Message::ControllerReady {
                 controller: ControllerReadiness::Internal,
             } => "controller_ready(internal)",
-            Message::PurifiedStatementReady(_) => "purified_statement_ready",
-            Message::SourceStatementReady { .. } => "source_statement_ready",
+            Message::StorageStatementReady { .. } => "storage_statement_ready",
             Message::DdlCommandsReady { .. } => "ddl_commands_ready",
             Message::GroupCommitInitiate(..) => "group_commit_initiate",
             Message::GroupCommitApplied { .. } => "group_commit_applied",
@@ -590,20 +588,6 @@ pub enum ControllerReadiness {
     /// An internally-generated message is ready to be returned.
     Internal,
 }
-
-#[derive(Derivative)]
-#[derivative(Debug)]
-pub struct BackgroundWorkResult<T> {
-    #[derivative(Debug = "ignore")]
-    pub ctx: ExecuteContext,
-    pub result: Result<T, AdapterError>,
-    pub params: Params,
-    pub plan_validity: PlanValidity,
-    pub original_stmt: Arc<Statement<Raw>>,
-    pub otel_ctx: OpenTelemetryContext,
-}
-
-pub type PurifiedStatementReady = BackgroundWorkResult<mz_sql::pure::PurifiedStatement>;
 
 #[derive(Debug)]
 pub struct CopyToContext {

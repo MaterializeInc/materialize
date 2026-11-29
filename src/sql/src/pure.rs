@@ -95,10 +95,11 @@ use self::error::{
 
 pub(crate) mod error;
 mod references;
-mod source_preparation;
+mod storage_preparation;
 
-pub use source_preparation::{
-    SourcePreparation, SourcePreparationRequest, SourcePreparationResponse, SourcePreparationStatus,
+pub use storage_preparation::{
+    StoragePreparation, StoragePreparationRequest, StoragePreparationResponse,
+    StoragePreparationStatus,
 };
 
 pub mod mysql;
@@ -346,7 +347,7 @@ pub async fn purify_statement(
 ) -> (Result<PurifiedStatement, PlanError>, Option<ClusterId>) {
     match stmt {
         Statement::AlterSource(stmt) => (
-            source_preparation::purify(
+            storage_preparation::purify(
                 &catalog,
                 now,
                 Statement::AlterSource(stmt),
@@ -358,7 +359,13 @@ pub async fn purify_statement(
         Statement::CreateSink(stmt) => {
             let cluster_id = stmt.in_cluster.as_ref().map(|cluster| cluster.id.clone());
             (
-                purify_create_sink(catalog, stmt, storage_configuration).await,
+                storage_preparation::purify(
+                    &catalog,
+                    now,
+                    Statement::CreateSink(stmt),
+                    storage_configuration,
+                )
+                .await,
                 cluster_id,
             )
         }
@@ -491,13 +498,28 @@ pub(crate) fn purify_create_sink_avro_doc_on_options(
     Ok(())
 }
 
-/// Checks that the sink described in the statement can connect to its external
-/// resources.
-async fn purify_create_sink(
-    catalog: impl SessionCatalog,
-    mut create_sink_stmt: CreateSinkStatement<Aug>,
-    storage_configuration: &StorageConfiguration,
-) -> Result<PurifiedStatement, PlanError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreateSinkPreparation {
+    connection: SinkConnectionPreparation,
+    csr_connections: Vec<mz_storage_types::connections::CsrConnection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SinkConnectionPreparation {
+    Kafka(mz_storage_types::connections::KafkaConnection),
+    Iceberg {
+        connection: mz_storage_types::connections::IcebergCatalogConnection,
+        aws: Option<(
+            CatalogItemId,
+            mz_storage_types::connections::aws::AwsConnection,
+        )>,
+    },
+}
+
+fn prepare_create_sink(
+    catalog: &dyn SessionCatalog,
+    create_sink_stmt: &CreateSinkStatement<Aug>,
+) -> Result<CreateSinkPreparation, PlanError> {
     // General purification
     let CreateSinkStatement {
         connection,
@@ -506,10 +528,10 @@ async fn purify_create_sink(
         name: _,
         in_cluster: _,
         if_not_exists: _,
-        from,
+        from: _,
         envelope: _,
         mode: _,
-    } = &mut create_sink_stmt;
+    } = create_sink_stmt;
 
     // The list of options that the user is allowed to specify.
     const USER_ALLOWED_WITH_OPTIONS: &[CreateSinkOptionName] = &[
@@ -527,7 +549,7 @@ async fn purify_create_sink(
         )
     }
 
-    match &connection {
+    let connection = match connection {
         CreateSinkConnection::Kafka {
             connection,
             options,
@@ -538,7 +560,7 @@ async fn purify_create_sink(
             // we can connect. This means we don't ensure that we can create the topic and
             // introduces TOCTOU errors, but creating an inoperable sink is infinitely
             // preferable to leaking state in users' environments.
-            let scx = StatementContext::new(None, &catalog);
+            let scx = StatementContext::new(None, catalog);
             let connection = {
                 let item = scx.get_item_by_resolved_name(connection)?;
                 // Get Kafka connection
@@ -559,44 +581,14 @@ async fn purify_create_sink(
                 sql_bail!("LEGACY IDs option is not supported");
             }
 
-            let client: AdminClient<_> = connection
-                .create_with_context(
-                    storage_configuration,
-                    MzClientContext::default(),
-                    &BTreeMap::new(),
-                    InTask::No,
-                )
-                .await
-                .map_err(|e| {
-                    // anyhow doesn't support Clone, so not trivial to move into PlanError
-                    KafkaSinkPurificationError::AdminClientError(Arc::new(e))
-                })?;
-
-            let metadata = client
-                .inner()
-                .fetch_metadata(
-                    None,
-                    storage_configuration
-                        .parameters
-                        .kafka_timeout_config
-                        .fetch_metadata_timeout,
-                )
-                .map_err(|e| {
-                    KafkaSinkPurificationError::AdminClientError(Arc::new(
-                        ContextCreationError::KafkaError(e),
-                    ))
-                })?;
-
-            if metadata.brokers().len() == 0 {
-                Err(KafkaSinkPurificationError::ZeroBrokers)?;
-            }
+            SinkConnectionPreparation::Kafka(connection)
         }
         CreateSinkConnection::Iceberg {
             catalog_connection,
             aws_connection,
             ..
         } => {
-            let scx = StatementContext::new(None, &catalog);
+            let scx = StatementContext::new(None, catalog);
             let connection = {
                 let item = scx.get_item_by_resolved_name(catalog_connection)?;
                 // Get Iceberg connection
@@ -639,51 +631,23 @@ async fn purify_create_sink(
                 }
             }
 
-            // Validate the sink's (optional) AWS connection even though we never use it.
-            // TODO(kynan): If we do start using the sink's creds, check again that this validation
-            //   accurately reflects what we need.
-            //   Consider rolling the storage creds validation into the catalog connection's "connect" fn,
-            //   which already validates the catalog creds (currently also used for the storage layer).
-            if let Some(aws_connection) = aws_connection {
-                let aws_conn_id = aws_connection.item_id();
-                let aws_connection = {
-                    let item = scx.get_item_by_resolved_name(aws_connection)?;
-                    // Get AWS connection
-                    match item.connection()? {
-                        Connection::Aws(aws_connection) => aws_connection.clone(),
-                        _ => sql_bail!(
-                            "{} is not an aws connection",
-                            scx.catalog.resolve_full_name(item.name())
-                        ),
-                    }
+            let aws = if let Some(aws_connection) = aws_connection {
+                let item = scx.get_item_by_resolved_name(aws_connection)?;
+                let Connection::Aws(connection) = item.connection()? else {
+                    sql_bail!(
+                        "{} is not an aws connection",
+                        scx.catalog.resolve_full_name(item.name())
+                    );
                 };
-
-                let _sdk_config = aws_connection
-                    .load_sdk_config(
-                        &storage_configuration.connection_context,
-                        aws_conn_id.clone(),
-                        InTask::No,
-                        mz_storage_types::dyncfgs::ENFORCE_EXTERNAL_ADDRESSES
-                            .get(storage_configuration.config_set()),
-                    )
-                    .await
-                    .map_err(|e| IcebergSinkPurificationError::AwsSdkContextError(Arc::new(e)))?;
-            }
-
-            // Now that we've validated the sink's storage creds (if they exist)
-            // we _could_ use them to build a complete Iceberg client (both catalog and storage).
-            // TODO(kynan): Actually use those sink-specific creds here instead of ignoring them.
-            // Purification only proves the catalog is reachable, so it needs no table-scoped
-            // storage credentials.
-            let _catalog = connection
-                .connect(storage_configuration, InTask::No, None)
-                .await
-                .map_err(|e| IcebergSinkPurificationError::CatalogError(Arc::new(e)))?;
+                Some((item.id(), connection.clone()))
+            } else {
+                None
+            };
+            SinkConnectionPreparation::Iceberg { connection, aws }
         }
-    }
-
+    };
     let mut csr_connection_ids = BTreeSet::new();
-    for_each_format(format, |_, fmt| match fmt {
+    let mut collect_connection = |fmt: &Format<Aug>| match fmt {
         Format::Avro(AvroSchema::InlineSchema { .. })
         | Format::Avro(AvroSchema::Glue { .. })
         | Format::Bytes
@@ -700,35 +664,113 @@ async fn purify_create_sink(
         }) => {
             csr_connection_ids.insert(*connection.connection.item_id());
         }
-    });
+    };
+    match format {
+        None => (),
+        Some(FormatSpecifier::Bare(format)) => collect_connection(format),
+        Some(FormatSpecifier::KeyValue { key, value }) => {
+            collect_connection(key);
+            collect_connection(value);
+        }
+    }
 
-    let scx = StatementContext::new(None, &catalog);
+    let scx = StatementContext::new(None, catalog);
+    let mut csr_connections = Vec::new();
     for csr_connection_id in csr_connection_ids {
         let connection = {
             let item = scx.get_item(&csr_connection_id);
             // Get Kafka connection
             match item.connection()? {
-                Connection::Csr(connection) => connection.clone().into_inline_connection(&catalog),
+                Connection::Csr(connection) => connection.clone().into_inline_connection(catalog),
                 _ => Err(CsrPurificationError::NotCsrConnection(
                     scx.catalog.resolve_full_name(item.name()),
                 ))?,
             }
         };
 
-        let client = connection
-            .connect(storage_configuration, InTask::No)
-            .await
-            .map_err(|e| CsrPurificationError::ClientError(Arc::new(e)))?;
-
-        client
-            .list_subjects()
-            .await
-            .map_err(|e| CsrPurificationError::ListSubjectsError(Arc::new(e)))?;
+        csr_connections.push(connection);
     }
+    Ok(CreateSinkPreparation {
+        connection,
+        csr_connections,
+    })
+}
 
-    purify_create_sink_avro_doc_on_options(&catalog, *from.item_id(), format)?;
+impl CreateSinkPreparation {
+    async fn execute(&self, storage_configuration: &StorageConfiguration) -> Result<(), PlanError> {
+        match &self.connection {
+            SinkConnectionPreparation::Kafka(connection) => {
+                let client: AdminClient<_> = connection
+                    .create_with_context(
+                        storage_configuration,
+                        MzClientContext::default(),
+                        &BTreeMap::new(),
+                        InTask::No,
+                    )
+                    .await
+                    .map_err(|e| {
+                        // anyhow doesn't support Clone, so not trivial to move into PlanError
+                        KafkaSinkPurificationError::AdminClientError(Arc::new(e))
+                    })?;
 
-    Ok(PurifiedStatement::PurifiedCreateSink(create_sink_stmt))
+                let metadata = client
+                    .inner()
+                    .fetch_metadata(
+                        None,
+                        storage_configuration
+                            .parameters
+                            .kafka_timeout_config
+                            .fetch_metadata_timeout,
+                    )
+                    .map_err(|e| {
+                        KafkaSinkPurificationError::AdminClientError(Arc::new(
+                            ContextCreationError::KafkaError(e),
+                        ))
+                    })?;
+
+                if metadata.brokers().len() == 0 {
+                    Err(KafkaSinkPurificationError::ZeroBrokers)?;
+                }
+            }
+            SinkConnectionPreparation::Iceberg { connection, aws } => {
+                if let Some((id, connection)) = aws {
+                    let _sdk_config = connection
+                        .load_sdk_config(
+                            &storage_configuration.connection_context,
+                            *id,
+                            InTask::No,
+                            mz_storage_types::dyncfgs::ENFORCE_EXTERNAL_ADDRESSES
+                                .get(storage_configuration.config_set()),
+                        )
+                        .await
+                        .map_err(|e| {
+                            IcebergSinkPurificationError::AwsSdkContextError(Arc::new(e))
+                        })?;
+                }
+                // Now that we've validated the sink's storage creds (if they exist)
+                // we _could_ use them to build a complete Iceberg client (both catalog and storage).
+                // TODO(kynan): Actually use those sink-specific creds here instead of ignoring them.
+                // Purification only proves the catalog is reachable, so it needs no table-scoped
+                // storage credentials.
+                let _catalog = connection
+                    .connect(storage_configuration, InTask::No, None)
+                    .await
+                    .map_err(|e| IcebergSinkPurificationError::CatalogError(Arc::new(e)))?;
+            }
+        }
+        for connection in &self.csr_connections {
+            let client = connection
+                .connect(storage_configuration, InTask::No)
+                .await
+                .map_err(|e| CsrPurificationError::ClientError(Arc::new(e)))?;
+
+            client
+                .list_subjects()
+                .await
+                .map_err(|e| CsrPurificationError::ListSubjectsError(Arc::new(e)))?;
+        }
+        Ok(())
+    }
 }
 
 /// Runs a function on each format within the format specifier.

@@ -33,7 +33,7 @@ pub(crate) mod materialized_view;
 pub(crate) mod metadata;
 pub(crate) mod namespace;
 pub(crate) mod source;
-pub(crate) mod source_statement;
+pub(crate) mod storage_statement;
 pub(crate) mod table;
 pub(crate) mod view;
 
@@ -45,8 +45,8 @@ use mz_sql::plan::{Params, Plan, PlanNotice};
 use mz_sql::session::metadata::SessionMetadata;
 use tokio::sync::mpsc;
 
-use crate::catalog::command::source_statement::{
-    SourceCommand, SourceCompilation, SourceResolution,
+use crate::catalog::command::storage_statement::{
+    StorageCommand, StorageCompilation, StorageResolution,
 };
 use crate::catalog::{CatalogState, CommandExecutionError, CommandResponse, CommandWork, Op};
 use crate::session::SessionMeta;
@@ -66,7 +66,7 @@ pub enum CatalogCommand {
     CreateMaterializedView(Arc<materialized_view::MaterializedViewStatement>),
     CreateNamespace(Arc<namespace::NamespaceStatement>),
     Metadata(Arc<metadata::MetadataStatement>),
-    Source(Arc<source_statement::SourceCommand>),
+    Storage(Arc<storage_statement::StorageCommand>),
 }
 
 impl CatalogCommand {
@@ -187,7 +187,7 @@ impl CatalogCommand {
                     Some(CommandResponse::Connection(response)) => (Some(response), None),
                     Some(CommandResponse::ConnectionSecret(response)) => (None, Some(response)),
                     Some(
-                        CommandResponse::Source(_)
+                        CommandResponse::Storage(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_),
@@ -243,7 +243,7 @@ impl CatalogCommand {
                 let response = match response {
                     Some(CommandResponse::Connection(response)) => Some(response),
                     Some(
-                        CommandResponse::Source(_)
+                        CommandResponse::Storage(_)
                         | CommandResponse::ConnectionSecret(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
@@ -289,10 +289,10 @@ impl CatalogCommand {
                 command.applied(compiled.notices);
                 Ok(CommandExecution::raw(ops))
             }
-            Self::Source(command) => {
+            Self::Storage(command) => {
                 let command = Arc::make_mut(command);
                 let resolution = match response {
-                    Some(CommandResponse::Source(response)) => {
+                    Some(CommandResponse::Storage(response)) => {
                         command.statement.finish(state, response)?
                     }
                     Some(
@@ -307,17 +307,17 @@ impl CatalogCommand {
                     None => command.statement.resolve(state)?,
                 };
                 match resolution {
-                    SourceResolution::Prepare(request) => Err(CommandExecutionError::Pending {
+                    StorageResolution::Prepare(request) => Err(CommandExecutionError::Pending {
                         index,
                         work: CommandWork::Prepare(request),
                     }),
-                    SourceResolution::Allocate(keys) => Err(CommandExecutionError::Pending {
+                    StorageResolution::Allocate(keys) => Err(CommandExecutionError::Pending {
                         index,
                         work: CommandWork::Allocate(keys),
                     }),
-                    SourceResolution::Ready(mut compiled) => Ok(CommandExecution {
+                    StorageResolution::Ready(mut compiled) => Ok(CommandExecution {
                         ops: std::mem::take(&mut compiled.ops),
-                        outcome: Some(ExecutionOutcome::Source(command, compiled)),
+                        outcome: Some(ExecutionOutcome::Storage(command, compiled)),
                     }),
                 }
             }
@@ -331,7 +331,7 @@ impl CatalogCommand {
             Self::CatalogResult(command) => &command.notices,
             Self::Description(_) => &[],
             Self::AlterConnection(command) | Self::CreateConnection(command) => command.notices(),
-            Self::Source(command) => command.notices(),
+            Self::Storage(command) => command.notices(),
             Self::CreateView(command) => command.notices(),
             Self::CreateTable(command) => command.notices(),
             Self::CreateCompute(command) => command.notices(),
@@ -364,7 +364,7 @@ enum ExecutionOutcome<'a> {
         id: mz_repr::CatalogItemId,
         name: String,
     },
-    Source(&'a mut SourceCommand, Box<SourceCompilation>),
+    Storage(&'a mut StorageCommand, Box<StorageCompilation>),
 }
 
 impl<'a> CommandExecution<'a> {
@@ -392,7 +392,7 @@ impl<'a> CommandExecution<'a> {
 
     pub(super) fn collision_probe_ops(&self) -> Option<&[Op]> {
         match &self.outcome {
-            Some(ExecutionOutcome::Source(command, compiled)) => command
+            Some(ExecutionOutcome::Storage(command, compiled)) => command
                 .needs_collision_probe(compiled)
                 .then_some(self.ops.as_slice()),
             Some(
@@ -456,7 +456,7 @@ impl<'a> CommandExecution<'a> {
                 }
                 Err(error) => return Err(error),
             },
-            ExecutionOutcome::Source(command, compiled) => {
+            ExecutionOutcome::Storage(command, compiled) => {
                 let (_, outcome) = compiled.classify_result(result)?;
                 command.check_outcome(outcome)?;
                 command.skipped_name().is_some()
@@ -471,7 +471,7 @@ impl<'a> CommandExecution<'a> {
 
     /// Checks the observed outcome and propagates the result unless that outcome changed.
     pub(super) fn finish<T>(self, result: Result<T, AdapterError>) -> Result<T, AdapterError> {
-        if let Some(ExecutionOutcome::Source(command, compiled)) = self.outcome {
+        if let Some(ExecutionOutcome::Storage(command, compiled)) = self.outcome {
             match &result {
                 Ok(_) => command.check_outcome(compiled.created())?,
                 Err(error) => {
