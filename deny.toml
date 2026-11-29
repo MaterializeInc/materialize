@@ -17,6 +17,9 @@ multiple-versions = "deny"
 # dependencies.
 
 skip = [
+    # hickory-resolver uses 0.8 on macOS. Remove this once hyper-util ships
+    # https://github.com/hyperium/hyper-util/pull/343 and we update to it.
+    { name = "system-configuration", version = "=0.7.0" },
     # Materialize uses tower-http 0.7.1. reqwest still requires
     # 0.6, which currently resolves to 0.6.11. Temporarily exempt that exact
     # version from duplicate checks. Remove this exception once those
