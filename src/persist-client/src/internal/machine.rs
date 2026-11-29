@@ -3061,7 +3061,9 @@ pub mod tests {
 
             read.expire().await;
             let deleted = |caller| client.metrics.gc.tombstone_deleted_blobs(caller);
-            let rollups_before = rollup_keys(&client, shard_id).await.0.len();
+            // Rollup maintenance from the writes above can still link a rollup
+            // during the loop below, so compare keys rather than counts.
+            let (_, rollups_before) = rollup_keys(&client, shard_id).await;
             // The second GC deletes the rollup blobs that the first GC removed
             // from state.
             for _ in 0..2 {
@@ -3075,8 +3077,11 @@ pub mod tests {
                     .gc_and_truncate_background(req, GcCaller::Maintenance);
                 let _ = done.expect("gc running").await;
             }
-            let rollups_after = rollup_keys(&client, shard_id).await.0.len();
-            assert!(rollups_after < rollups_before, "live GC deleted nothing");
+            let (rollups_after, _) = rollup_keys(&client, shard_id).await;
+            assert!(
+                rollups_before.is_disjoint(&rollups_after),
+                "live GC left rollups in blob"
+            );
             assert_eq!(deleted("maintenance"), 0, "counted a live shard");
 
             // Crash after the tombstone commit, before its GC.
