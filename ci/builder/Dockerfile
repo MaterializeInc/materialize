@@ -70,9 +70,9 @@ RUN apt-get update --fix-missing && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-ge
     && sed -i 's/^UID_MIN.*/UID_MIN\t500/' /etc/login.defs
 
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_AMD64=v3.99.9@12050095c8063bf4d34f9f6cbce6ba9fa8d0deea9d503d0570364feba093658e
+ARG TRUFFLEHOG_AMD64=v3.100.1@b2460688116f29ce33f1afe16d14fef3fa3db928e74ba55a6c9fed392c60ad69
 # renovate: datasource=github-release-attachments depName=trufflesecurity/trufflehog
-ARG TRUFFLEHOG_ARM64=v3.99.9@778b1913196dc9b9234e8fd366f64387efeb08c01930a1d2110dcb2ffd07e68b
+ARG TRUFFLEHOG_ARM64=v3.100.1@017b4f2124199c164579caff85c07839be1c79f6e5908b0f1dd3bccc775c6452
 
 RUN TRUFFLEHOG_VERSION=${TRUFFLEHOG_AMD64%@*} \
     && curl -fsSL https://github.com/trufflesecurity/trufflehog/releases/download/${TRUFFLEHOG_VERSION}/trufflehog_${TRUFFLEHOG_VERSION#v}_linux_$ARCH_GO.tar.gz > trufflehog.tar.gz \
