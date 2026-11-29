@@ -10,33 +10,30 @@
 use std::collections::BTreeMap;
 
 use maplit::btreemap;
-use mz_catalog::memory::error::ErrorKind;
-use mz_catalog::memory::objects::{CatalogItem, View};
+use mz_catalog::memory::objects::CatalogItem;
 use mz_expr::CollectionPlan;
 use mz_ore::instrument;
 use mz_repr::explain::{ExprHumanizerExt, TransientItem};
 use mz_repr::optimize::{OptimizerFeatures, OverrideFrom};
-use mz_repr::{Datum, RelationDesc, Row};
+use mz_repr::{Datum, Row};
 use mz_sql::ast::ExplainStage;
-use mz_sql::catalog::CatalogError;
 use mz_sql::names::ResolvedIds;
 use mz_sql::plan::{self};
 use mz_sql::session::metadata::SessionMetadata;
 use tracing::Span;
 
+use crate::ExecuteContext;
 use crate::command::ExecuteResponse;
 use crate::coord::sequencer::inner::return_if_err;
 use crate::coord::{
-    Coordinator, CreateViewExplain, CreateViewFinish, CreateViewOptimize, CreateViewStage,
-    ExplainContext, ExplainPlanContext, Message, PlanValidity, StageResult, Staged,
-    infer_sql_type_for_catalog,
+    Coordinator, CreateViewExplain, CreateViewOptimize, CreateViewStage, ExplainContext,
+    ExplainPlanContext, Message, PlanValidity, StageResult, Staged,
 };
 use crate::error::AdapterError;
 use crate::explain::explain_plan;
 use crate::explain::optimizer_trace::OptimizerTrace;
 use crate::optimize::{self, Optimize};
 use crate::session::Session;
-use crate::{AdapterNotice, ExecuteContext, catalog};
 
 impl Staged for CreateViewStage {
     type Ctx = ExecuteContext;
@@ -44,7 +41,6 @@ impl Staged for CreateViewStage {
     fn validity(&mut self) -> &mut PlanValidity {
         match self {
             Self::Optimize(stage) => &mut stage.validity,
-            Self::Finish(stage) => &mut stage.validity,
             Self::Explain(stage) => &mut stage.validity,
         }
     }
@@ -56,7 +52,6 @@ impl Staged for CreateViewStage {
     ) -> Result<StageResult<Box<Self>>, AdapterError> {
         match self {
             CreateViewStage::Optimize(stage) => coord.create_view_optimize(stage).await,
-            CreateViewStage::Finish(stage) => coord.create_view_finish(ctx, stage).await,
             CreateViewStage::Explain(stage) => {
                 coord.create_view_explain(ctx.session(), stage).await
             }
@@ -106,7 +101,7 @@ impl Coordinator {
         // Not used in the EXPLAIN path so it's OK to generate a dummy value.
         let resolved_ids = ResolvedIds::empty();
 
-        let explain_ctx = ExplainContext::Plan(ExplainPlanContext {
+        let explain_ctx = ExplainPlanContext {
             broken,
             config,
             format,
@@ -114,7 +109,7 @@ impl Coordinator {
             replan: None,
             desc: None,
             optimizer_trace,
-        });
+        };
         let stage = return_if_err!(
             self.create_view_validate(ctx.session(), plan, resolved_ids, explain_ctx),
             ctx
@@ -159,7 +154,7 @@ impl Coordinator {
         // executing the optimizer pipeline.
         let optimizer_trace = OptimizerTrace::new(stage.paths());
 
-        let explain_ctx = ExplainContext::Plan(ExplainPlanContext {
+        let explain_ctx = ExplainPlanContext {
             broken,
             config,
             format,
@@ -167,7 +162,7 @@ impl Coordinator {
             replan: Some(gid),
             desc: None,
             optimizer_trace,
-        });
+        };
         let stage = return_if_err!(
             self.create_view_validate(ctx.session(), plan, resolved_ids, explain_ctx),
             ctx
@@ -235,9 +230,7 @@ impl Coordinator {
         session: &Session,
         plan: plan::CreateViewPlan,
         resolved_ids: ResolvedIds,
-        // An optional context set iff the state machine is initiated from
-        // sequencing an EXPLAIN for this statement.
-        explain_ctx: ExplainContext,
+        explain_ctx: ExplainPlanContext,
     ) -> Result<CreateViewStage, AdapterError> {
         let plan::CreateViewPlan {
             view: plan::View { expr, .. },
@@ -254,9 +247,7 @@ impl Coordinator {
             .validate_timeline_context(expr_depends_on.iter().copied())?;
         self.validate_system_column_references(*ambiguous_columns, &expr_depends_on)?;
 
-        // Track resolved dependencies so concurrent drops are caught between
-        // stages instead of panicking later when the persisted SQL is
-        // re-parsed during catalog application.
+        // Concurrent dependency drops invalidate the staged EXPLAIN.
         let validity = PlanValidity::new(
             self.catalog(),
             resolved_ids.items().copied().collect(),
@@ -268,27 +259,25 @@ impl Coordinator {
         Ok(CreateViewStage::Optimize(CreateViewOptimize {
             validity,
             plan,
-            resolved_ids,
             explain_ctx,
         }))
     }
 
     #[instrument]
     async fn create_view_optimize(
-        &mut self,
+        &self,
         CreateViewOptimize {
             validity,
             plan,
-            resolved_ids,
             explain_ctx,
         }: CreateViewOptimize,
     ) -> Result<StageResult<Box<CreateViewStage>>, AdapterError> {
-        let (item_id, global_id) = self.allocate_user_id().await?;
+        let (_, global_id) = self.allocate_transient_id();
+        let explain_ctx = ExplainContext::Plan(explain_ctx);
 
         // Collect optimizer parameters.
         let optimizer_config = optimize::OptimizerConfig::from(self.catalog().system_config())
             .override_from(&explain_ctx);
-        let optimizer_features = optimizer_config.features.clone();
 
         // Build an optimizer for this VIEW.
         let mut optimizer =
@@ -310,141 +299,26 @@ impl Coordinator {
                             Ok(optimized_expr)
                         };
 
-                    let stage = match pipeline() {
-                        Ok(optimized_expr) => {
-                            if let ExplainContext::Plan(explain_ctx) = explain_ctx {
-                                CreateViewStage::Explain(CreateViewExplain {
-                                    validity,
-                                    id: global_id,
-                                    plan,
-                                    explain_ctx,
-                                })
-                            } else {
-                                CreateViewStage::Finish(CreateViewFinish {
-                                    validity,
-                                    item_id,
-                                    global_id,
-                                    plan,
-                                    optimized_expr,
-                                    resolved_ids,
-                                    optimizer_features,
-                                })
-                            }
-                        }
-                        // Internal optimizer errors are handled differently
-                        // depending on the caller.
-                        Err(err) => {
-                            let ExplainContext::Plan(explain_ctx) = explain_ctx else {
-                                // In `sequence_~` contexts, immediately return the error.
-                                return Err(err);
-                            };
-
-                            if explain_ctx.broken {
-                                // In `EXPLAIN BROKEN` contexts, just log the error
-                                // and move to the next stage with default
-                                // parameters.
-                                tracing::error!("error while handling EXPLAIN statement: {}", err);
-                                CreateViewStage::Explain(CreateViewExplain {
-                                    validity,
-                                    id: global_id,
-                                    plan,
-                                    explain_ctx,
-                                })
-                            } else {
-                                // In regular `EXPLAIN` contexts, immediately return the error.
-                                return Err(err);
-                            }
-                        }
+                    let result = pipeline();
+                    let ExplainContext::Plan(explain_ctx) = explain_ctx else {
+                        unreachable!("constructed an EXPLAIN context above");
                     };
-
-                    Ok(Box::new(stage))
+                    match result {
+                        Ok(_) => {}
+                        Err(error) if explain_ctx.broken => {
+                            tracing::error!("error while handling EXPLAIN statement: {error}");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    Ok(Box::new(CreateViewStage::Explain(CreateViewExplain {
+                        validity,
+                        id: global_id,
+                        plan,
+                        explain_ctx,
+                    })))
                 })
             },
         )))
-    }
-
-    #[instrument]
-    async fn create_view_finish(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        CreateViewFinish {
-            item_id,
-            global_id,
-            plan:
-                plan::CreateViewPlan {
-                    name,
-                    view:
-                        plan::View {
-                            create_sql,
-                            expr: raw_expr,
-                            dependencies,
-                            column_names,
-                            temporary,
-                        },
-                    drop_ids,
-                    if_not_exists,
-                    ..
-                },
-            optimized_expr,
-            resolved_ids,
-            optimizer_features,
-            ..
-        }: CreateViewFinish,
-    ) -> Result<StageResult<Box<CreateViewStage>>, AdapterError> {
-        let typ = infer_sql_type_for_catalog(&raw_expr, &optimized_expr);
-
-        // Populate the durable expression cache before the catalog transaction and await the write.
-        if !temporary {
-            self.catalog()
-                .cache_local_expression(global_id, optimized_expr.clone(), optimizer_features)
-                .await;
-        }
-        let ops = vec![
-            catalog::Op::DropObjects {
-                objects: drop_ids
-                    .iter()
-                    .map(|id| catalog::DropObjectInfo::Item(*id))
-                    .collect(),
-                cascade: false,
-            },
-            catalog::Op::CreateItem {
-                id: item_id,
-                name: name.clone(),
-                item: CatalogItem::View(View {
-                    create_sql: create_sql.clone(),
-                    global_id,
-                    raw_expr: raw_expr.into(),
-                    desc: RelationDesc::new(typ, column_names.clone()),
-                    locally_optimized_expr: optimized_expr.into(),
-                    conn_id: if temporary {
-                        Some(ctx.session().conn_id().clone())
-                    } else {
-                        None
-                    },
-                    resolved_ids: resolved_ids.clone(),
-                    dependencies: dependencies.clone(),
-                }),
-                owner_id: *ctx.session().current_role_id(),
-            },
-        ];
-
-        match self
-            .catalog_transact_with_context(None, Some(ctx), ops)
-            .await
-        {
-            Ok(()) => Ok(StageResult::Response(ExecuteResponse::CreatedView)),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if if_not_exists => {
-                ctx.session()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: name.item,
-                        ty: "view",
-                    });
-                Ok(StageResult::Response(ExecuteResponse::CreatedView))
-            }
-            Err(err) => Err(err),
-        }
     }
 
     #[instrument]

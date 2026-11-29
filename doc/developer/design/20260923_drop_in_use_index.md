@@ -119,18 +119,17 @@ objects, the planner's catalog dependency check already refuses the drop or its
 load-bearing if a future change lets an index live in a different schema, or
 have a different owner, than the relation it indexes.
 
-### Why the sequencer owns the check
+### Why the commit compiler owns the check
 
 The planner works from a catalog snapshot and cannot see index imports. The
-compute controller is the only owner of "who reads this index", and the
-sequencer already queries it to build the `DroppedInUseIndex` notice. The check
-is synchronous and runs on the coordinator loop before the catalog transaction,
-so it has the same consistency as the existing notice and as every other
-sequencer-side validation.
+compute controller is the only owner of "who reads this index". The semantic
+drop compiler queries it against the commit candidate to validate the drop and
+build its notices. The coordinator retains ordered commit and publication after
+the check, without returning to the message loop.
 
 ### Algorithm
 
-`Coordinator::check_index_dependents(session, drop_ids)` makes one pass over the
+`catalog::command::drop::check_index_dependents` makes one pass over the
 indexes in `drop_ids`, with one `collection_reverse_dependencies` call per
 index:
 

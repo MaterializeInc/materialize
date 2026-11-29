@@ -9,34 +9,30 @@
 
 use std::collections::BTreeMap;
 
-use std::sync::Arc;
-
 use maplit::btreemap;
-use mz_catalog::memory::error::ErrorKind;
-use mz_catalog::memory::objects::{CatalogItem, Index};
+use mz_catalog::memory::objects::CatalogItem;
 use mz_ore::instrument;
 use mz_repr::explain::{ExprHumanizerExt, TransientItem};
 use mz_repr::optimize::{OptimizerFeatures, OverrideFrom};
 use mz_repr::{Datum, Row};
 use mz_sql::ast::ExplainStage;
-use mz_sql::catalog::CatalogError;
 use mz_sql::names::ResolvedIds;
 use mz_sql::plan;
 use mz_sql::session::metadata::SessionMetadata;
 use tracing::Span;
 
+use crate::ExecuteContext;
 use crate::command::ExecuteResponse;
 use crate::coord::sequencer::inner::return_if_err;
 use crate::coord::{
-    Coordinator, CreateIndexExplain, CreateIndexFinish, CreateIndexOptimize, CreateIndexStage,
-    ExplainContext, ExplainPlanContext, Message, PlanValidity, StageResult, Staged,
+    Coordinator, CreateIndexExplain, CreateIndexOptimize, CreateIndexStage, ExplainContext,
+    ExplainPlanContext, Message, PlanValidity, StageResult, Staged,
 };
 use crate::error::AdapterError;
 use crate::explain::explain_dataflow;
 use crate::explain::optimizer_trace::OptimizerTrace;
 use crate::optimize::{self, Optimize};
 use crate::session::Session;
-use crate::{AdapterNotice, ExecuteContext, catalog};
 
 impl Staged for CreateIndexStage {
     type Ctx = ExecuteContext;
@@ -44,7 +40,6 @@ impl Staged for CreateIndexStage {
     fn validity(&mut self) -> &mut PlanValidity {
         match self {
             Self::Optimize(stage) => &mut stage.validity,
-            Self::Finish(stage) => &mut stage.validity,
             Self::Explain(stage) => &mut stage.validity,
         }
     }
@@ -56,7 +51,6 @@ impl Staged for CreateIndexStage {
     ) -> Result<StageResult<Box<Self>>, AdapterError> {
         match self {
             CreateIndexStage::Optimize(stage) => coord.create_index_optimize(stage).await,
-            CreateIndexStage::Finish(stage) => coord.create_index_finish(ctx, stage).await,
             CreateIndexStage::Explain(stage) => {
                 coord.create_index_explain(ctx.session(), stage).await
             }
@@ -106,7 +100,7 @@ impl Coordinator {
         // Not used in the EXPLAIN path so it's OK to generate a dummy value.
         let resolved_ids = ResolvedIds::empty();
 
-        let explain_ctx = ExplainContext::Plan(ExplainPlanContext {
+        let explain_ctx = ExplainPlanContext {
             broken,
             config,
             format,
@@ -114,7 +108,7 @@ impl Coordinator {
             replan: None,
             desc: None,
             optimizer_trace,
-        });
+        };
         let stage = return_if_err!(
             self.create_index_validate(ctx.session(), plan, resolved_ids, explain_ctx),
             ctx
@@ -159,7 +153,7 @@ impl Coordinator {
         // executing the optimizer pipeline.
         let optimizer_trace = OptimizerTrace::new(stage.paths());
 
-        let explain_ctx = ExplainContext::Plan(ExplainPlanContext {
+        let explain_ctx = ExplainPlanContext {
             broken,
             config,
             format,
@@ -167,7 +161,7 @@ impl Coordinator {
             replan: Some(id),
             desc: None,
             optimizer_trace,
-        });
+        };
         let stage = return_if_err!(
             self.create_index_validate(ctx.session(), plan, resolved_ids, explain_ctx),
             ctx
@@ -263,19 +257,15 @@ impl Coordinator {
         Ok(Self::send_immediate_rows(row))
     }
 
-    // `explain_ctx` is an optional context set iff the state machine is initiated from
-    // sequencing an EXPLAIN for this statement.
     #[instrument]
     fn create_index_validate(
         &self,
         session: &Session,
         plan: plan::CreateIndexPlan,
         resolved_ids: ResolvedIds,
-        explain_ctx: ExplainContext,
+        explain_ctx: ExplainPlanContext,
     ) -> Result<CreateIndexStage, AdapterError> {
-        // Track the target cluster and resolved dependencies so concurrent
-        // drops are caught between stages instead of panicking later when the
-        // persisted SQL is re-parsed during catalog application.
+        // Concurrent cluster or dependency drops invalidate the staged EXPLAIN.
         let validity = PlanValidity::new(
             self.catalog(),
             resolved_ids.items().copied().collect(),
@@ -286,18 +276,16 @@ impl Coordinator {
         Ok(CreateIndexStage::Optimize(CreateIndexOptimize {
             validity,
             plan,
-            resolved_ids,
             explain_ctx,
         }))
     }
 
     #[instrument]
     async fn create_index_optimize(
-        &mut self,
+        &self,
         CreateIndexOptimize {
             validity,
             plan,
-            resolved_ids,
             explain_ctx,
         }: CreateIndexOptimize,
     ) -> Result<StageResult<Box<CreateIndexStage>>, AdapterError> {
@@ -310,17 +298,13 @@ impl Coordinator {
         let compute_instance = self
             .instance_snapshot(*cluster_id)
             .expect("compute instance does not exist");
-        let (item_id, global_id) = if let ExplainContext::None = explain_ctx {
-            self.allocate_user_id().await?
-        } else {
-            self.allocate_transient_id()
-        };
+        let (_, global_id) = self.allocate_transient_id();
+        let explain_ctx = ExplainContext::Plan(explain_ctx);
 
         let optimizer_config = optimize::OptimizerConfig::from(self.catalog().system_config())
             .override_from(&self.catalog.get_cluster(*cluster_id).config.features())
             .override_from(&self.cluster_scoped_optimizer_overrides(*cluster_id))
             .override_from(&explain_ctx);
-        let optimizer_features = optimizer_config.features.clone();
 
         // Build an optimizer for this INDEX.
         let mut optimizer = optimize::index::Optimizer::new(
@@ -355,163 +339,28 @@ impl Coordinator {
                     Ok((global_mir_plan, global_lir_plan))
                 };
 
-                    let stage = match pipeline() {
-                        Ok((global_mir_plan, global_lir_plan)) => {
-                            if let ExplainContext::Plan(explain_ctx) = explain_ctx {
-                                let (_, df_meta) = global_lir_plan.unapply();
-                                CreateIndexStage::Explain(CreateIndexExplain {
-                                    validity,
-                                    exported_index_id: global_id,
-                                    plan,
-                                    df_meta,
-                                    explain_ctx,
-                                })
-                            } else {
-                                CreateIndexStage::Finish(CreateIndexFinish {
-                                    validity,
-                                    item_id,
-                                    global_id,
-                                    plan,
-                                    resolved_ids,
-                                    global_mir_plan,
-                                    global_lir_plan,
-                                    optimizer_features,
-                                })
-                            }
-                        }
-                        // Internal optimizer errors are handled differently
-                        // depending on the caller.
-                        Err(err) => {
-                            let ExplainContext::Plan(explain_ctx) = explain_ctx else {
-                                // In `sequence_~` contexts, immediately error.
-                                return Err(err);
-                            };
-
-                            if explain_ctx.broken {
-                                // In `EXPLAIN BROKEN` contexts, just log the error
-                                // and move to the next stage with default
-                                // parameters.
-                                tracing::error!("error while handling EXPLAIN statement: {}", err);
-                                CreateIndexStage::Explain(CreateIndexExplain {
-                                    validity,
-                                    exported_index_id: global_id,
-                                    plan,
-                                    df_meta: Default::default(),
-                                    explain_ctx,
-                                })
-                            } else {
-                                // In regular `EXPLAIN` contexts, immediately error.
-                                return Err(err);
-                            }
-                        }
+                    let result = pipeline();
+                    let ExplainContext::Plan(explain_ctx) = explain_ctx else {
+                        unreachable!("constructed an EXPLAIN context above");
                     };
-                    Ok(Box::new(stage))
+                    let df_meta = match result {
+                        Ok((_, lir)) => lir.unapply().1,
+                        Err(error) if explain_ctx.broken => {
+                            tracing::error!("error while handling EXPLAIN statement: {error}");
+                            Default::default()
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    Ok(Box::new(CreateIndexStage::Explain(CreateIndexExplain {
+                        validity,
+                        exported_index_id: global_id,
+                        plan,
+                        df_meta,
+                        explain_ctx,
+                    })))
                 })
             },
         )))
-    }
-
-    #[instrument]
-    async fn create_index_finish(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        stage: CreateIndexFinish,
-    ) -> Result<StageResult<Box<CreateIndexStage>>, AdapterError> {
-        let CreateIndexFinish {
-            item_id,
-            global_id,
-            plan:
-                plan::CreateIndexPlan {
-                    name,
-                    index:
-                        plan::Index {
-                            create_sql,
-                            on,
-                            keys,
-                            cluster_id,
-                            compaction_window,
-                        },
-                    if_not_exists,
-                },
-            resolved_ids,
-            global_mir_plan,
-            global_lir_plan,
-            optimizer_features,
-            ..
-        } = stage;
-
-        let on_entry = self.catalog().get_entry_by_global_id(&on);
-        let owner_id = *on_entry.owner_id();
-
-        // We keep `raw_df_meta` live so that on success we can emit its raw
-        // notices to the user session (rendered against the user's
-        // session-aware humanizer).
-        let (df_desc, raw_df_meta) = global_lir_plan.unapply();
-        let on_desc = on_entry
-            .relation_desc()
-            .expect("can only create indexes on items with a valid description");
-        let df_meta = self.render_create_item_notices(&name, global_id, &on_desc, &raw_df_meta);
-
-        // Populate the durable expression cache before the catalog
-        // transaction and await the write. This way any other envd (or a
-        // subsequent bootstrap here) will observe the cached plans +
-        // rendered notices as soon as the item becomes visible.
-        self.catalog()
-            .cache_expressions(
-                global_id,
-                None,
-                global_mir_plan.df_desc().clone(),
-                df_desc.clone(),
-                df_meta.clone(),
-                optimizer_features,
-            )
-            .await;
-
-        let ops = vec![catalog::Op::CreateItem {
-            id: item_id,
-            name: name.clone(),
-            item: CatalogItem::Index(Index {
-                create_sql,
-                global_id,
-                keys: keys.into(),
-                on,
-                conn_id: None,
-                resolved_ids,
-                cluster_id,
-                is_retained_metrics_object: false,
-                custom_logical_compaction_window: compaction_window,
-                optimized_plan: Some(Arc::new(global_mir_plan.df_desc().clone())),
-                physical_plan: Some(Arc::new(df_desc)),
-                dataflow_metainfo: Some(df_meta),
-            }),
-            owner_id,
-        }];
-
-        let transact_result = self
-            .catalog_transact_with_context(None, Some(ctx), ops)
-            .await;
-
-        match transact_result {
-            Ok(_) => {
-                // Only emit optimizer notices to the user now that the
-                // catalog transaction has succeeded. If the transaction had
-                // failed, emitting notices would confuse the user with
-                // information about an item that wasn't actually created.
-                self.emit_raw_optimizer_notices_to_user(ctx, &raw_df_meta.optimizer_notices);
-                Ok(StageResult::Response(ExecuteResponse::CreatedIndex))
-            }
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if if_not_exists => {
-                ctx.session()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: name.item,
-                        ty: "index",
-                    });
-                Ok(StageResult::Response(ExecuteResponse::CreatedIndex))
-            }
-            Err(err) => Err(err),
-        }
     }
 
     #[instrument]
