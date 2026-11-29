@@ -40,46 +40,10 @@ use timely::progress::Antichain;
 // ctx vocabulary, so re-export them here.
 pub use mz_adapter_types::cluster_state::{
     AutoScalingPolicy, AvailabilityZones, BurstAudit, BurstFinishCause, BurstRecord,
-    ClusterSchedule, ExpectedClusterState, OnHydrationPolicy, OnTimeout, ReconfigurationAudit,
-    ReconfigurationRecord, ReconfigurationStatus, ReconfigurationTarget, ReplicaShape,
+    ClusterSchedule, ExpectedClusterState, ObservedReplica, OnHydrationPolicy, OnTimeout,
+    ReconfigurationAudit, ReconfigurationRecord, ReconfigurationStatus, ReconfigurationTarget,
+    ReplicaShape,
 };
-
-/// A replica that actually exists on a cluster, as observed through the ctx.
-/// Every replica physically on the cluster appears here, whether or not the
-/// controller owns it; [`Self::owned_shape`] is the ownership test.
-#[derive(Clone, Debug)]
-pub struct ObservedReplica {
-    pub replica_id: ReplicaId,
-    pub name: String,
-    /// `None` for a replica with an unmanaged location, which has no managed
-    /// shape to reconcile against.
-    pub shape: Option<ReplicaShape>,
-    /// Created with `INTERNAL`.
-    pub internal: bool,
-    /// Carries a `BILLED AS` override.
-    pub billed_as: bool,
-    /// Durably marked `pending`. Vestigial: no path creates one anymore, but a
-    /// crash on an older version could have left one behind.
-    pub pending: bool,
-}
-
-impl ObservedReplica {
-    /// The replica's shape if the controller owns it, `None` otherwise.
-    ///
-    /// INTERNAL / BILLED AS replicas are manually managed: a user can attach
-    /// one to any managed cluster, outside the replication-factor domain. A
-    /// durably `pending` replica is stranded state from an older version, reaped
-    /// by the catalog-open migration rather than here. The controller must
-    /// neither count such a replica toward a desired shape nor drop it as
-    /// excess, but their names still block the name generator, since every
-    /// replica observed here occupies a name.
-    pub fn owned_shape(&self) -> Option<&ReplicaShape> {
-        if self.internal || self.billed_as || self.pending {
-            return None;
-        }
-        self.shape.as_ref()
-    }
-}
 
 /// One REFRESH materialized view bound to a scheduled cluster, as the on-refresh
 /// strategy needs to see it.
@@ -268,6 +232,11 @@ impl ClusterState {
             auto_scaling_policy: self.auto_scaling_policy.clone(),
             reconfiguration: self.reconfiguration.clone(),
             burst: self.burst.clone(),
+            replicas: self
+                .replicas
+                .iter()
+                .map(|replica| (replica.replica_id, replica.clone()))
+                .collect(),
         }
     }
 }

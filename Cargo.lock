@@ -6365,6 +6365,7 @@ version = "0.0.0"
 dependencies = [
  "mz-adapter-dyncfgs",
  "mz-compute-types",
+ "mz-controller-types",
  "mz-ore",
  "mz-repr",
  "mz-storage-types",
