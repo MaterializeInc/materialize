@@ -551,23 +551,12 @@ impl Coordinator {
                         .add_notice(AdapterNotice::UserRequested { severity });
                     ctx.retire(Ok(ExecuteResponse::Raised));
                 }
-                Plan::GrantPrivileges(plan) => {
-                    let result = self
-                        .sequence_grant_privileges(ctx.session_mut(), plan)
-                        .await;
-                    ctx.retire(result);
-                }
-                Plan::RevokePrivileges(plan) => {
-                    let result = self
-                        .sequence_revoke_privileges(ctx.session_mut(), plan)
-                        .await;
-                    ctx.retire(result);
-                }
-                Plan::AlterDefaultPrivileges(plan) => {
-                    let result = self
-                        .sequence_alter_default_privileges(ctx.session_mut(), plan)
-                        .await;
-                    ctx.retire(result);
+                Plan::GrantPrivileges(_)
+                | Plan::RevokePrivileges(_)
+                | Plan::AlterDefaultPrivileges(_) => {
+                    let msg = "privilege updates must execute as catalog commands";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
                 Plan::GrantRole(plan) => {
                     let result = self.sequence_grant_role(ctx.session_mut(), plan).await;

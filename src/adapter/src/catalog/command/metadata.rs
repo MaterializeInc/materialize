@@ -30,6 +30,7 @@ use crate::{AdapterError, AdapterNotice};
 
 use super::CommandExecution;
 
+mod privileges;
 mod system;
 
 #[derive(Clone, Debug)]
@@ -48,6 +49,9 @@ impl MetadataStatement {
             statement,
             Statement::CreateRole(_)
                 | Statement::AlterRole(_)
+                | Statement::GrantPrivileges(_)
+                | Statement::RevokePrivileges(_)
+                | Statement::AlterDefaultPrivileges(_)
                 | Statement::AlterSystemSet(_)
                 | Statement::AlterSystemReset(_)
                 | Statement::AlterSystemResetAll(_)
@@ -86,6 +90,9 @@ impl MetadataStatement {
         match plan {
             Plan::CreateRole(_)
             | Plan::AlterRole(_)
+            | Plan::GrantPrivileges(_)
+            | Plan::RevokePrivileges(_)
+            | Plan::AlterDefaultPrivileges(_)
             | Plan::AlterSystemSet(_)
             | Plan::AlterSystemReset(_)
             | Plan::AlterSystemResetAll(_)
@@ -112,87 +119,95 @@ impl MetadataStatement {
             return Ok(CommandExecution::raw(Vec::new()));
         }
         let mut adapter_notices = Vec::new();
-        let op = match plan {
-            Plan::AlterRetainHistory(plan) => Op::AlterRetainHistory {
-                id: plan.id,
-                value: plan.value,
-                window: plan.window,
-            },
-            plan @ (Plan::AlterSystemSet(_)
-            | Plan::AlterSystemReset(_)
-            | Plan::AlterSystemResetAll(_)) => {
-                let (op, notices) = system::compile(state, &self.session, plan)?;
+        let ops = match plan {
+            plan @ (Plan::GrantPrivileges(_)
+            | Plan::RevokePrivileges(_)
+            | Plan::AlterDefaultPrivileges(_)) => {
+                let (ops, notices) = privileges::compile(state, &self.session, plan)?;
                 adapter_notices = notices;
-                op
+                ops
             }
-            Plan::AlterRole(plan) => {
-                let (op, notices) = compile_alter_role(state, &self.session, plan)?;
-                adapter_notices = notices;
-                op
-            }
-            Plan::CreateRole(plan) => {
-                validate_role_attributes(state, &plan.attributes)?;
-                Op::CreateRole {
-                    name: plan.name,
-                    attributes: plan.attributes,
-                }
-            }
-            Plan::CreateType(plan) => {
-                let (id, global_id) = self.type_ids.expect("type IDs allocated before commit");
-                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-                let catalog = state.for_session_metadata(&*self.session, tx);
-                plan.typ.inner.desc(&catalog)?;
-                Op::CreateItem {
-                    id,
-                    name: plan.name,
-                    item: CatalogItem::Type(Type {
-                        create_sql: Some(plan.typ.create_sql),
-                        global_id,
-                        details: CatalogTypeDetails {
-                            array_id: None,
-                            typ: plan.typ.inner,
-                            pg_metadata: None,
-                        },
-                        resolved_ids,
-                    }),
-                    owner_id: *self.session.current_role_id(),
-                }
-            }
-            Plan::Comment(plan) => Op::Comment {
-                object_id: plan.object_id,
-                sub_component: plan.sub_component,
-                comment: plan.comment,
-            },
-            Plan::CreateQueryPolicy(plan) => Op::CreateQueryPolicy {
-                name: plan.name,
-                mode: plan.mode,
-                rules: plan.rules,
-                owner_id: *self.session.current_role_id(),
-            },
-            Plan::AlterQueryPolicy(plan) => Op::AlterQueryPolicy {
-                id: plan.id,
-                mode: plan.mode,
-                rules: plan.rules,
-            },
-            Plan::CreateNetworkPolicy(plan) => Op::CreateNetworkPolicy {
-                name: plan.name,
-                rules: plan.rules,
-                owner_id: *self.session.current_role_id(),
-            },
-            Plan::AlterNetworkPolicy(plan) => {
-                if state.system_config().default_network_policy_name() == plan.name {
-                    validate_network_policy_change(&self.session, &plan.rules)?;
-                }
-                Op::AlterNetworkPolicy {
+            plan => vec![match plan {
+                Plan::AlterRetainHistory(plan) => Op::AlterRetainHistory {
                     id: plan.id,
+                    value: plan.value,
+                    window: plan.window,
+                },
+                plan @ (Plan::AlterSystemSet(_)
+                | Plan::AlterSystemReset(_)
+                | Plan::AlterSystemResetAll(_)) => {
+                    let (op, notices) = system::compile(state, &self.session, plan)?;
+                    adapter_notices = notices;
+                    op
+                }
+                Plan::AlterRole(plan) => {
+                    let (op, notices) = compile_alter_role(state, &self.session, plan)?;
+                    adapter_notices = notices;
+                    op
+                }
+                Plan::CreateRole(plan) => {
+                    validate_role_attributes(state, &plan.attributes)?;
+                    Op::CreateRole {
+                        name: plan.name,
+                        attributes: plan.attributes,
+                    }
+                }
+                Plan::CreateType(plan) => {
+                    let (id, global_id) = self.type_ids.expect("type IDs allocated before commit");
+                    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                    let catalog = state.for_session_metadata(&*self.session, tx);
+                    plan.typ.inner.desc(&catalog)?;
+                    Op::CreateItem {
+                        id,
+                        name: plan.name,
+                        item: CatalogItem::Type(Type {
+                            create_sql: Some(plan.typ.create_sql),
+                            global_id,
+                            details: CatalogTypeDetails {
+                                array_id: None,
+                                typ: plan.typ.inner,
+                                pg_metadata: None,
+                            },
+                            resolved_ids,
+                        }),
+                        owner_id: *self.session.current_role_id(),
+                    }
+                }
+                Plan::Comment(plan) => Op::Comment {
+                    object_id: plan.object_id,
+                    sub_component: plan.sub_component,
+                    comment: plan.comment,
+                },
+                Plan::CreateQueryPolicy(plan) => Op::CreateQueryPolicy {
+                    name: plan.name,
+                    mode: plan.mode,
+                    rules: plan.rules,
+                    owner_id: *self.session.current_role_id(),
+                },
+                Plan::AlterQueryPolicy(plan) => Op::AlterQueryPolicy {
+                    id: plan.id,
+                    mode: plan.mode,
+                    rules: plan.rules,
+                },
+                Plan::CreateNetworkPolicy(plan) => Op::CreateNetworkPolicy {
                     name: plan.name,
                     rules: plan.rules,
                     owner_id: *self.session.current_role_id(),
+                },
+                Plan::AlterNetworkPolicy(plan) => {
+                    if state.system_config().default_network_policy_name() == plan.name {
+                        validate_network_policy_change(&self.session, &plan.rules)?;
+                    }
+                    Op::AlterNetworkPolicy {
+                        id: plan.id,
+                        name: plan.name,
+                        rules: plan.rules,
+                        owner_id: *self.session.current_role_id(),
+                    }
                 }
-            }
-            _ => unreachable!("metadata plan validated"),
+                _ => unreachable!("metadata plan validated"),
+            }],
         };
-        let ops = vec![op];
         state.validate_resource_limits(&ops, self.session.conn_id())?;
         self.notices = notices;
         self.adapter_notices = adapter_notices;
@@ -397,6 +412,63 @@ mod tests {
                 .remove(0)
                 .ast,
         )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn privilege_replay_uses_current_grants_and_grantees() {
+        Catalog::with_debug(|mut catalog| async move {
+            let mut session = Session::dummy();
+            session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
+            session.start_transaction(mz_ore::now::to_datetime(1000), None, None)
+                .expect("start transaction");
+            let command = |sql: &str| {
+                MetadataStatement::new(statement(sql), Params::empty(), session.meta())
+            };
+            let mut creates = [
+                CatalogCommand::Metadata(Arc::new(command("CREATE ROLE grant_a"))),
+                CatalogCommand::Metadata(Arc::new(command("CREATE ROLE grant_b"))),
+            ];
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None, &mut creates, &mut BTreeMap::new())
+                .await.expect("create grantees");
+            let old_id = catalog.try_get_role_by_name("grant_a").expect("grantee").id;
+            let mut grant = command("GRANT USAGE ON DATABASE materialize TO grant_a, grant_b");
+            let ops = grant.compile(catalog.state()).expect("initial grant").ops;
+            assert!(matches!(ops.as_slice(), [Op::UpdatePrivilege { privileges, .. }] if privileges.len() == 2));
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None,
+                &mut [CatalogCommand::Metadata(Arc::new(grant.clone()))], &mut BTreeMap::new())
+                .await.expect("commit grouped grant");
+            assert!(grant.compile(catalog.state()).expect("replay grant").ops.is_empty());
+
+            let mut revoke = command("REVOKE USAGE ON DATABASE materialize FROM grant_a, grant_b");
+            assert!(matches!(revoke.compile(catalog.state()).expect("initial revoke").ops.as_slice(),
+                [Op::UpdatePrivilege { privileges, .. }] if privileges.len() == 2));
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None,
+                &mut [CatalogCommand::Metadata(Arc::new(revoke.clone()))], &mut BTreeMap::new())
+                .await.expect("commit grouped revoke");
+            assert!(revoke.compile(catalog.state()).expect("replay revoke").ops.is_empty());
+
+            let mut replacement = [
+                CatalogCommand::DropObjects(Arc::new(DropStatement::new(
+                    statement("DROP ROLE grant_a"), Params::empty(), session.meta()))),
+                CatalogCommand::Metadata(Arc::new(command("CREATE ROLE grant_a"))),
+            ];
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None, &mut replacement, &mut BTreeMap::new())
+                .await.expect("replace grantee");
+            let new_id = catalog.try_get_role_by_name("grant_a").expect("replacement grantee").id;
+            assert_ne!(old_id, new_id);
+            let ops = grant.compile(catalog.state()).expect("resolve replacement grantee").ops;
+            let [Op::UpdatePrivilege { privileges, .. }] = ops.as_slice() else {
+                panic!("expected one grouped privilege operation");
+            };
+            assert!(privileges.iter().any(|acl| acl.grantee == new_id));
+            assert!(privileges.iter().all(|acl| acl.grantee != old_id));
+            catalog.expire().await;
+        }).await;
     }
 
     #[mz_ore::test(tokio::test)]
