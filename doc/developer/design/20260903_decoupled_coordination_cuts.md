@@ -38,3 +38,4 @@
 | Remove the five branch-added adapter storage facade tests, retaining storage integration workflows | Approved and committed | 374 |
 | Remove two branch-added durable catalog append-conflict tests, preserving the version-step and coexistence tests | Approved and committed | 184 |
 | Remove the branch-added cached collection certification test, keeping live frontier and durable read-protection coverage | Approved and committed | 212 |
+| Remove the two branch-added catalog initialization flag tests, retaining version-step and explicit retirement coverage | Approved and committed | 89 |
