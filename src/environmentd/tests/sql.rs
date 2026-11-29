@@ -4512,7 +4512,11 @@ fn test_cancel_group_commit_discards_set_local() {
         .retry(|_| if prune_handled() { Ok(()) } else { Err(()) })
         .expect("startup prune of mz_object_arrangement_size_history was handled");
     let mut client = server.connect(postgres::NoTls).unwrap();
-    let client_cancel = client.cancel_token();
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let mut client_cancel = server.connect(postgres::NoTls).unwrap();
     // The prune's handler has staged its group commit. The group committer applies it no later
     // than this DDL's builtin table write, which the DDL waits for.
     client.batch_execute("CREATE TABLE t (a int)").unwrap();
@@ -4560,7 +4564,9 @@ fn test_cancel_group_commit_discards_set_local() {
     let commit_res = Retry::default()
         .max_duration(Duration::from_secs(30))
         .retry(|_| {
-            client_cancel.cancel_query(postgres::NoTls).unwrap();
+            client_cancel
+                .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
+                .unwrap();
             commit_rx.try_recv()
         });
     // Resume before asserting. A panic while the group commit is parked hangs the test, because
