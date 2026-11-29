@@ -179,6 +179,18 @@
       "allowedVersions": "<1.12.2"
     },
     {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["nix"],
+      "allowedVersions": "<0.32"
+    },
+    {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["reqsign-core"],
+      "allowedVersions": "<3.3.4"
+    },
+    {
       "matchManagers": ["cargo"],
       "matchPackageNames": ["tungstenite"],
       "allowedVersions": "<0.30"

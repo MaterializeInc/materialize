@@ -442,7 +442,7 @@ mysql_async = { version = "0.37.1", default-features = false, features = ["aws-l
 # the `mz` CLI and with `system-configuration` (used by `hyper-util`).
 native-tls = { version = "=0.2.18", features = ["alpn"] }
 # os_info also requires nix 0.31.
-nix = { version = "0.32.0", features = ["fs", "signal"] }
+nix = { version = "0.31.4", features = ["fs", "signal"] }
 num = "0.4.3"
 num-traits = "0.2.15"
 num_cpus = "1.17.0"
@@ -497,7 +497,8 @@ rdkafka = { version = "0.29.0", features = ["cmake-build", "libz-static", "ssl-v
 rdkafka-sys = { version = "4.3.0", features = ["cmake-build", "libz-static", "ssl-vendored", "zstd"] }
 regex = "1.12.3"
 regex-syntax = "0.8.10"
-reqsign-core = "3.3.0"
+# reqsign-core 3.3.4 requires jiff 1.x. opendal-core still requires jiff 0.2.
+reqsign-core = "=3.3.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "charset", "cookies", "http2", "json", "query", "rustls", "stream", "system-proxy"] }
 # The iceberg fork's public API (`with_client`, `OAuth2TokenProvider`) takes
 # reqwest 0.12 types, so the iceberg connection code in mz-storage-types uses
