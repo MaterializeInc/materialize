@@ -51,17 +51,11 @@ The migration into the implications framework is incremental and unfinished.
 These older patterns still exist and are legacy. Do not add new side-effect
 logic to them. Extend the implications framework instead.
 
-- The op-scan plus the block guarded by "No error returns are allowed after this
-  point" in `catalog_transact_inner` (for example `update_compute_config` /
-  `update_storage_config`) is keyed off the input ops, so it cannot fire for a
-  follower observing a committed diff. It is not where new controller pushes
-  belong, even though existing system-config pushes happen there today.
-- Several `StateUpdateKind`s are not yet represented as implications.
-  `parse_state_update` returns `None` for them via its catch-all arm (this
-  covers the environment-wide and cluster-scoped system-config kinds, among
-  others; the replica-scoped kind is represented as a `ParsedStateUpdateKind`).
-  Representing a new kind may require extending `ParsedStateUpdate` /
-  `ParsedStateUpdateKind` first.
+- Cluster status bookkeeping in `catalog_transact_inner` still scans input
+  operations. New downstream effects belong in committed implications.
+- Environment-wide and replica-scoped configuration changes are parsed updates.
+  Runtime configuration refreshes and callbacks consume committed configuration
+  changes, including retractions that restore defaults.
 
 ### Index imports are not catalog dependencies
 

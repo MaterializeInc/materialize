@@ -66,9 +66,8 @@ pub enum ParsedStateUpdateKind {
     ReplicaSystemConfiguration {
         durable: durable::objects::ReplicaSystemConfiguration,
     },
-    /// An environment-wide system-parameter changed. The implication re-runs the
-    /// `SystemVars` callbacks against the committed values, so it does not
-    /// consume `durable`. We keep the row only for the `tracing::trace!`.
+    /// An environment-wide system parameter changed. Its name selects runtime
+    /// refreshes, which read the committed catalog, including after a reset.
     SystemConfiguration {
         durable: durable::objects::SystemConfiguration,
     },
