@@ -364,6 +364,8 @@ pub enum Message {
     DdlCommandsReady {
         pending: ddl::PendingDdlCommit,
         otel_ctx: OpenTelemetryContext,
+        /// Measures worker-completion queue wait, excluding preparation and commit.
+        enqueued_at: Instant,
     },
     /// Initiates a group commit.
     GroupCommitInitiate(Span, Option<GroupCommitPermit>),
