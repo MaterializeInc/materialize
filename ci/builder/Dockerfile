@@ -485,9 +485,9 @@ RUN curl -fsSL https://amazon-inspector-sbomgen.s3.amazonaws.com/$INSPECTOR_SBOM
     && rm -rf inspector-sbomgen.zip inspector-sbomgen-$INSPECTOR_SBOMGEN_VERSION
 
 # renovate: datasource=github-release-attachments depName=zizmorcore/zizmor
-ARG ZIZMOR_AMD64=v1.32.0@bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b
+ARG ZIZMOR_AMD64=v1.33.1@3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
 # renovate: datasource=github-release-attachments depName=zizmorcore/zizmor
-ARG ZIZMOR_ARM64=v1.32.0@cb152b207f815116d7fa1c1ee4614f61578803351395052908095e79adfd9fd0
+ARG ZIZMOR_ARM64=v1.33.1@aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35
 
 RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && ZIZMOR_VERSION=${ZIZMOR_AMD64%@*} \
