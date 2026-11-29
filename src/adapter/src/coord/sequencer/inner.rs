@@ -80,9 +80,9 @@ use crate::command::ExecuteResponse;
 use crate::coord::appends::{BuiltinTableAppendNotify, PendingWriteTxn, UserWriteResponder};
 use crate::coord::sequencer::emit_optimizer_notices;
 use crate::coord::{
-    AlterMaterializedViewReadyContext, AlterSinkReadyContext, Coordinator, DeferredDdl,
-    ExecuteContext, Message, PendingReadTxn, PendingTxn, PendingTxnResponse, PlanValidity,
-    StageResult, Staged, StagedContext, WatchSetResponse,
+    AlterMaterializedViewReadyContext, AlterSinkReadyContext, Coordinator, ExecuteContext, Message,
+    PendingReadTxn, PendingTxn, PendingTxnResponse, PlanValidity, StageResult, Staged,
+    StagedContext, WatchSetResponse,
 };
 use crate::error::AdapterError;
 use crate::notice::{AdapterNotice, DroppedInUseIndex, InFlightIndexReaders};
@@ -1866,11 +1866,6 @@ impl Coordinator {
             reset_options,
         } = ctx.plan.clone();
 
-        // We avoid taking the DDL lock for `ALTER SINK` commands, see
-        // `Coordinator::must_serialize_ddl`. We therefore must assume that the world has
-        // arbitrarily changed since we performed planning, and we must re-assert that it still
-        // matches our requirements.
-        //
         // The `PlanValidity` check ensures that both the sink and the new source relation still
         // exist. Apart from that we have to ensure that nobody else altered the sink in the mean
         // time, which we do by comparing the catalog sink version to the one in the plan.
@@ -2647,24 +2642,6 @@ impl Coordinator {
     }
 
     #[instrument]
-    pub(crate) async fn handle_deferred_statement(&mut self) {
-        // It is possible Message::DeferredStatementReady was sent but then a session cancellation
-        // was processed, removing the single element from deferred_statements, so it is expected
-        // that this is sometimes empty.
-        let Some(deferred) = self.serialized_ddl.pop_front() else {
-            return;
-        };
-        match deferred {
-            DeferredDdl::Statement { ctx, stmt, params } => {
-                self.handle_execute_inner(stmt, params, ctx).await;
-            }
-            DeferredDdl::Commit(pending) => {
-                Box::pin(self.sequence_ddl_commit(pending)).await;
-            }
-        }
-    }
-
-    #[instrument]
     // TODO(parkmycar): Remove this once we have an actual implementation.
     #[allow(clippy::unused_async)]
     pub(super) async fn sequence_alter_table(
@@ -2795,10 +2772,6 @@ impl Coordinator {
 
         let AlterMaterializedViewApplyReplacementPlan { id, replacement_id } = ctx.plan;
 
-        // We avoid taking the DDL lock for `ALTER MATERIALIZED VIEW ... APPLY REPLACEMENT`
-        // commands, see `Coordinator::must_serialize_ddl`. We therefore must assume that the
-        // world has arbitrarily changed since we performed planning, and we must re-assert
-        // that it still matches our requirements.
         if let Err(err) = ctx.plan_validity.check(self.catalog()) {
             ctx.retire(Err(err));
             return;

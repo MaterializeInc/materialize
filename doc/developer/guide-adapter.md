@@ -112,15 +112,14 @@ no queries, but a stall there blocks promotion.
 
 ## Correctness Invariants
 
-### Command replay must respect DDL serialization
+### DDL preparation and ordered publication
 
-Replaying a catalog command validates that command, not another statement's
-already-built plan. DDL that carries planned SQL across off-thread work relies
-on the coordinator's DDL lock to keep names stable. Acquire that same lock for
-each command commit attempt, including attempts resumed after external
-preparation. Release it while preparation runs so unrelated DDL can progress.
-Queue contenders instead of awaiting the mutex on the coordinator, which its
-owner needs to finish. Releasing the guard must also wake the deferred queue.
+Semantic commands re-resolve and authorize against the current catalog on every
+commit attempt, accepting preparation only when its inputs still match. Durable
+commit and downstream publication remain ordered on the coordinator. Do not move
+a raw catalog mutation across coordinator turns without replay or explicit
+validation of its semantic and effect preconditions. Dependency existence alone
+does not validate name resolution or permission changes.
 
 ### Timestamp selection must respect real-time bounds
 
@@ -327,10 +326,9 @@ refresh: under continuous DDL, delaying each refresh response can make it stale
 on arrival and prevent registration indefinitely. Cache the refreshed snapshot
 and its barrier together so the next statement still waits before planning.
 
-DDL that defers builtin visibility releases its serialization lock on the
-coordinator before waiting off-loop. Only terminal retirement can do this.
-An intermediate stage can still have name-dependent work or controller updates
-to finish. No-op and catalog-dependent error responses must wait for the writes
+DDL that defers builtin visibility captures its completion barrier on the
+coordinator at terminal retirement, then waits off-loop. An intermediate stage
+can still have name-dependent work or controller updates to finish. No-op and catalog-dependent error responses must wait for the writes
 represented by the catalog revision they observe.
 
 ### Group commits and generation handover

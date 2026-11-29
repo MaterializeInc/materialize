@@ -259,16 +259,6 @@ impl Coordinator {
             drop(txn_reads);
         }
 
-        if let Some(guard) = self
-            .active_conns
-            .get_mut(conn_id)
-            .expect("must exist for active session")
-            .deferred_lock
-            .take()
-        {
-            self.release_ddl_lock(guard);
-        }
-
         retire_notify
     }
 

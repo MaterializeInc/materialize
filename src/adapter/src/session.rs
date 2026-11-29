@@ -1805,9 +1805,7 @@ pub enum TransactionOps {
         /// The statement params.
         params: mz_sql::plan::Params,
     },
-    /// This transaction has run some _simple_ DDL and must do nothing else. Any statement/plan that
-    /// uses this must return false in `must_serialize_ddl()` because this is serialized instead in
-    /// `sequence_plan()` during `COMMIT`.
+    /// This transaction accumulates semantic DDL commands, replayed atomically at COMMIT.
     DDL {
         /// Commands in statement order, retaining outcomes already exposed to the client.
         commands: Vec<crate::catalog::command::CatalogCommand>,

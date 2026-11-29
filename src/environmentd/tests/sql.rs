@@ -836,6 +836,69 @@ async fn test_create_materialized_view_replay_revoked_privilege() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
+async fn test_ddl_progress_before_other_session_sync() {
+    use mz_adapter::session::{EndTransactionAction, SessionConfig};
+    use mz_auth::{Authenticated, AuthenticatorKind};
+
+    let server = test_util::TestHarness::default().start().await;
+    let adapter = server.inner.adapter_client();
+    let other = server.connect().await.unwrap();
+    other
+        .batch_execute("CREATE ROLE pending_sync_role")
+        .await
+        .unwrap();
+    let session = adapter.new_session(
+        SessionConfig {
+            conn_id: adapter.new_conn_id().unwrap(),
+            uuid: uuid::Uuid::new_v4(),
+            user: "materialize".into(),
+            client_ip: Some(Ipv4Addr::LOCALHOST.into()),
+            external_metadata_rx: None,
+            helm_chart_version: None,
+            authenticator_kind: AuthenticatorKind::None,
+            groups: None,
+        },
+        Authenticated,
+    );
+    let mut session = adapter.startup(session).await.unwrap();
+    session.start_transaction(Some(1)).unwrap();
+    let sql = "ALTER ROLE pending_sync_role SET cluster TO 'quickstart'";
+    let stmt = mz_sql::parse::parse(sql).unwrap().pop().unwrap().ast;
+    session.declare("".into(), stmt, sql.into()).await.unwrap();
+    session
+        .execute("".into(), futures::future::pending(), None)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        session.session().transaction(),
+        mz_adapter::session::TransactionStatus::Started(_)
+    ));
+    // The first session has received its DDL response but has not sent Sync.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        other.batch_execute("CREATE VIEW before_sync AS SELECT 1"),
+    )
+    .await
+    .expect("another session's DDL must not wait for Sync")
+    .unwrap();
+    session
+        .end_transaction(EndTransactionAction::Commit)
+        .await
+        .unwrap();
+    assert_eq!(
+        other
+            .query_one("SELECT * FROM before_sync", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        1
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_implicit_ddl_commit_during_source_preparation() {
     use mz_adapter::session::{EndTransactionAction, SessionConfig};
     use mz_auth::{Authenticated, AuthenticatorKind};
@@ -2381,8 +2444,8 @@ async fn test_ddl_catalog_visibility_and_liveness() {
     reader.query_one("SELECT 1", &[]).await.unwrap();
 
     // COMMIT submits these saved statements directly to the coordinator. Sending
-    // fresh SQL after publication would wait at the frontend snapshot barrier,
-    // and could not distinguish a held DDL lock from a correctly released one.
+    // fresh SQL after publication would wait at the frontend snapshot barrier
+    // and would not exercise coordinator progress during the visibility wait.
     let mut second = pending_ddl(adapter, "CREATE VIEW visibility_second AS SELECT 1").await;
     let mut noop = pending_ddl(
         adapter,
@@ -2390,6 +2453,23 @@ async fn test_ddl_catalog_visibility_and_liveness() {
     )
     .await;
     let mut duplicate = pending_ddl(adapter, "CREATE VIEW visibility_view AS SELECT 3").await;
+    // Declaration resolves secret references. Replace this secret with the view
+    // only after the statement is staged, so commit must resolve it again.
+    writer
+        .batch_execute("CREATE SECRET visibility_view AS 'password'")
+        .await
+        .unwrap();
+    let mut early_error = pending_ddl(
+        adapter,
+        "CREATE CONNECTION visibility_connection TO CONFLUENT SCHEMA REGISTRY \
+         (URL 'https://example.com', USERNAME 'user', \
+          PASSWORD SECRET visibility_view) WITH (VALIDATE = false)",
+    )
+    .await;
+    writer
+        .batch_execute("DROP SECRET visibility_view")
+        .await
+        .unwrap();
     let staged = adapter
         .metrics()
         .catalog_transact_phase_seconds
@@ -2423,8 +2503,12 @@ async fn test_ddl_catalog_visibility_and_liveness() {
         let mut dup_commit = Box::pin(duplicate.end_transaction(EndTransactionAction::Commit));
         assert!(futures::poll!(&mut noop_commit).is_pending());
         assert!(futures::poll!(&mut dup_commit).is_pending());
+        // Resolution sees the published view where a secret is required, before
+        // entering command commit. Its error still observes this catalog revision.
+        let mut early_commit = Box::pin(early_error.end_transaction(EndTransactionAction::Commit));
+        assert!(futures::poll!(&mut early_commit).is_pending());
         // Submit the second mutation after the no-op and error on the same FIFO
-        // command channel, so neither can retain the DDL lock until its response.
+        // command channel, so response waits must not prevent its publication.
         let mut second_commit = Box::pin(second.end_transaction(EndTransactionAction::Commit));
         assert!(futures::poll!(&mut second_commit).is_pending());
         until(|| staged.get_sample_count() > first_stage).await;
@@ -2457,6 +2541,7 @@ async fn test_ddl_catalog_visibility_and_liveness() {
             result = &mut second_commit => panic!("second DDL responded before apply: {result:?}"),
             result = &mut noop_commit => panic!("IF NOT EXISTS responded before apply: {result:?}"),
             result = &mut dup_commit => panic!("duplicate responded before apply: {result:?}"),
+            result = &mut early_commit => panic!("resolution error responded before apply: {result:?}"),
             result = &mut read => panic!("snapshot read completed before apply: {result:?}"),
             result = &mut startup_read => panic!("startup read completed before apply: {result:?}"),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -2465,13 +2550,15 @@ async fn test_ddl_catalog_visibility_and_liveness() {
         create.await.unwrap();
         second_commit.await.unwrap();
         noop_commit.await.unwrap();
+        let early_error = early_commit.await.unwrap_err();
+        assert_contains!(early_error.to_string(), "not a secret");
         let error = dup_commit.await.unwrap_err();
         assert_contains!(error.to_string(), "already exists");
         assert_eq!(read.await.unwrap().get::<_, i64>(0), 1);
         assert_eq!(startup_read.await.unwrap().get::<_, i64>(0), 1);
     })
     .await
-    .expect("DDL visibility or lock-release check timed out");
+    .expect("DDL visibility or coordinator progress check timed out");
 }
 
 // These failpoints are process-global. Run this test in its own process.
@@ -7274,7 +7361,7 @@ async fn test_builtin_schemas() {
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
-async fn test_serialized_ddl_serial() {
+async fn test_concurrent_ddl_serial_outcome() {
     let server = test_util::TestHarness::default().start().await;
     let mut handles = Vec::new();
     let n = 10;
@@ -7310,79 +7397,6 @@ async fn test_serialized_ddl_serial() {
 }
 
 // Test that serial DDLs are cancellable.
-#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
-#[cfg_attr(miri, ignore)] // too slow
-#[allow(clippy::disallowed_methods)]
-async fn test_serialized_ddl_cancel() {
-    let server = test_util::TestHarness::default()
-        .unsafe_mode()
-        .start()
-        .await;
-    server
-        .enable_feature_flags(&["unsafe_enable_unsafe_functions"])
-        .await;
-
-    let client1 = server.connect().await.unwrap();
-    let client2 = server.connect().await.unwrap();
-    let cancel1 = client1.cancel_token();
-    let cancel2 = client2.cancel_token();
-
-    let handle1 = task::spawn(|| "test", async move {
-        let err = client1
-            .batch_execute("create view y as select mz_unsafe.mz_sleep(3)")
-            .await
-            .unwrap_err();
-        err
-    });
-    let handle2 = task::spawn(|| "test", async move {
-        // Encourage client1 to always execute first.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let err = client2
-            .batch_execute("create view z as select mz_unsafe.mz_sleep(3)")
-            .await
-            .unwrap_err();
-        err
-    });
-    // Cancel the pending statement (this uses different cancellation logic, scanning the
-    // `serialized_ddl` queue, and is the actual thing we are trying to test here). There's a race
-    // for when client2's statement is actually enqueued behind client1's DDL lock, and another for
-    // when client1's optimization finishes and releases the lock (after which client2 would be
-    // dequeued and run to completion). Because both views depend on the unstable `mz_unsafe.mz_sleep`,
-    // a statement that escapes the queue fails with "cannot create view with unstable dependencies"
-    // rather than being canceled, which previously made this test flaky. Retry the cancel (as the
-    // `test_cancel_linearize_*` tests above do) until it lands while the statement is still pending.
-    let ((_, handle2), res) = Retry::default()
-        .clamp_backoff(Duration::from_millis(250))
-        .max_duration(Duration::from_secs(30))
-        .retry_async_with_state((cancel2, handle2), |_, (cancel2, handle2)| async move {
-            cancel2.cancel_query(tokio_postgres::NoTls).await.unwrap();
-            let res = if handle2.is_finished() {
-                Ok(())
-            } else {
-                Err("pending statement not yet canceled".to_string())
-            };
-            ((cancel2, handle2), res)
-        })
-        .await;
-    res.unwrap();
-    let err = handle2.await;
-    assert_contains!(
-        err.to_string_with_causes(),
-        "canceling statement due to user request"
-    );
-    // Cancel the in-progress statement.
-    cancel1.cancel_query(tokio_postgres::NoTls).await.unwrap();
-    let err = handle1.await;
-    assert_contains!(
-        err.to_string_with_causes(),
-        "canceling statement due to user request"
-    );
-
-    // The mz_sleep calls above cause this test to not exit until the optimization tasks have fully
-    // run, because spawn_blocking (used by optimization) are waited upon during Drop. Thus, don't
-    // pass very high durations to mz_sleep so that we aren't waiting for long.
-}
-
 // Regression test for SQL-232: `GRANT ALL ON TABLE <view>` must not emit the
 // non-applicable-privilege-types notice. The shorthand expands to the full
 // table privilege set for PostgreSQL compatibility, but the user did not

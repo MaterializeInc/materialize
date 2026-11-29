@@ -52,7 +52,7 @@ use crate::catalog::command::materialized_view;
 use crate::catalog::{DropObjectInfo, Op, TransactionResult};
 use crate::coord::appends::{BuiltinTableAppendCompletion, BuiltinTableAppendNotify};
 use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
-use crate::coord::{Coordinator, DeferredDdl, Message, PendingTxn};
+use crate::coord::{Coordinator, Message, PendingTxn};
 use crate::session::{Session, TransactionOps};
 use crate::telemetry::{EventDetails, SegmentClientExt};
 use crate::util::ResultExt;
@@ -1192,7 +1192,7 @@ impl Coordinator {
     }
 
     pub(super) fn finish_ddl_statement(
-        &mut self,
+        &self,
         mut ctx: ExecuteContext,
         result: Result<crate::ExecuteResponse, AdapterError>,
     ) {
@@ -1207,21 +1207,7 @@ impl Coordinator {
                 metric.observe(start.elapsed().as_secs_f64());
             })));
         }
-        if let Some(guard) = self
-            .active_conns
-            .get_mut(ctx.session().conn_id())
-            .and_then(|connection| connection.deferred_lock.take())
-        {
-            self.release_ddl_lock(guard);
-        }
         ctx.retire(result);
-    }
-
-    pub(super) fn release_ddl_lock(&self, guard: tokio::sync::OwnedMutexGuard<()>) {
-        drop(guard);
-        if !self.serialized_ddl.is_empty() {
-            let _ = self.internal_cmd_tx.send(Message::DeferredStatementReady);
-        }
     }
 
     pub(super) async fn sequence_ddl_commit(&mut self, mut pending: PendingDdlCommit) {
@@ -1242,28 +1228,6 @@ impl Coordinator {
             self.finish_ddl_commit(pending, Err(AdapterError::Canceled));
             return;
         }
-        // Command replay must respect the plans other DDLs hold across off-thread work.
-        // Never await this lock on the coordinator, which its owner needs to finish.
-        let guard = self
-            .active_conns
-            .get_mut(pending.conn_id())
-            .expect("connection must exist")
-            .deferred_lock
-            .take();
-        let guard = match guard {
-            Some(guard) => guard,
-            None => match self.serialized_ddl.try_lock_owned() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    tracing::debug!(
-                        conn_id = %pending.conn_id(),
-                        "deferring catalog commit for DDL lock"
-                    );
-                    self.serialized_ddl.push_back(DeferredDdl::Commit(pending));
-                    return;
-                }
-            },
-        };
         if let Some(visibility) = self.pending_catalog_visibility() {
             pending
                 .context
@@ -1285,7 +1249,6 @@ impl Coordinator {
                 Err(catalog::CommandExecutionError::Error(error)) => break Err(error),
                 Err(catalog::CommandExecutionError::Pending { index, work }) => match work {
                     catalog::CommandWork::MaterializedView(request) => {
-                        self.release_ddl_lock(guard);
                         self.prepare_materialized_view_command(pending, index, *request);
                         return;
                     }
@@ -1304,12 +1267,10 @@ impl Coordinator {
                         );
                     }
                     catalog::CommandWork::Compute(request) => {
-                        self.release_ddl_lock(guard);
                         self.prepare_compute_command(pending, index, *request);
                         return;
                     }
                     catalog::CommandWork::View(request) => {
-                        self.release_ddl_lock(guard);
                         self.prepare_view_command(pending, index, request);
                         return;
                     }
@@ -1339,7 +1300,6 @@ impl Coordinator {
                         }
                     }
                     catalog::CommandWork::ConnectionSecret(request) => {
-                        self.release_ddl_lock(guard);
                         let controller = Arc::clone(&self.secrets_controller);
                         let secrets = self.caching_secrets_reader.clone();
                         let tx = self.internal_cmd_tx.clone();
@@ -1358,7 +1318,6 @@ impl Coordinator {
                         return;
                     }
                     catalog::CommandWork::Connection(request) => {
-                        self.release_ddl_lock(guard);
                         let conn_id = pending.context.context_mut().session().conn_id().clone();
                         let (kind, failpoint) = match &pending.commands[index] {
                             catalog::command::CatalogCommand::CreateConnection(_) => {
@@ -1394,7 +1353,6 @@ impl Coordinator {
                         return;
                     }
                     catalog::CommandWork::Prepare(request) => {
-                        self.release_ddl_lock(guard);
                         let conn_id = pending.context.context_mut().session().conn_id().clone();
                         let config = self.controller.storage.config().clone();
                         let tx = self.internal_cmd_tx.clone();
@@ -1422,7 +1380,6 @@ impl Coordinator {
                 },
             }
         };
-        self.release_ddl_lock(guard);
         self.finish_ddl_commit(pending, result);
     }
 
