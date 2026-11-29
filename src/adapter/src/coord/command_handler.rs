@@ -35,8 +35,8 @@ use mz_ore::{instrument, soft_panic_or_log};
 use mz_repr::role_id::RoleId;
 use mz_repr::{Diff, SqlScalarType, Timestamp};
 use mz_sql::ast::{
-    AlterConnectionAction, AlterConnectionStatement, AlterSourceAction, AstInfo,
-    CreateSourceOptionName, Raw, Statement, StatementKind,
+    AlterConnectionAction, AlterSourceAction, AstInfo, CreateSourceOptionName, Raw, Statement,
+    StatementKind,
 };
 use mz_sql::catalog::RoleAttributesRaw;
 use mz_sql::names::{Aug, PartialItemName, ResolvedIds};
@@ -68,7 +68,7 @@ use crate::command::{
     SASLVerifyProofResponse, StartupResponse, SuperuserAttribute,
 };
 use crate::coord::appends::{PendingWriteTxn, UserWriteResponder, WriteResult};
-use crate::coord::{ConnMeta, Coordinator, DeferredDdl, PendingTxn, validate_ip_with_policy_rules};
+use crate::coord::{ConnMeta, Coordinator, PendingTxn, validate_ip_with_policy_rules};
 use crate::error::{AdapterError, AuthenticationError};
 use crate::notice::AdapterNotice;
 use crate::session::{Session, TransactionOps, TransactionStatus};
@@ -852,7 +852,6 @@ impl Coordinator {
                     client_ip,
                     conn_id: conn_id.clone(),
                     authenticated_role: role_id,
-                    deferred_lock: None,
                 };
                 let update = self.catalog().state().pack_session_update(&conn, Diff::ONE);
                 let update = self.catalog().state().resolve_builtin_table_update(update);
@@ -1259,28 +1258,11 @@ impl Coordinator {
         //    committed to the durable catalog. At `COMMIT`, all accumulated ops are applied in one
         //    catalog transaction. The purpose of this is to allow multiple, atomic renames in the
         //    same transaction.
-        // 3. Some DDLs do off-thread work during purification or sequencing that is expensive or
-        //    makes network calls (interfacing with secrets, optimization of views/indexes, source
-        //    purification). These must guarantee correctness when they return to the main
-        //    coordinator thread because the catalog state could have changed while they were doing
-        //    the off-thread work. Previously we would use `PlanValidity::Checks` to specify a bunch
-        //    of IDs that we needed to exist. We discovered the way we were doing that was not
-        //    always correct. Instead of attempting to get that completely right, we have opted to
-        //    serialize DDL. Getting this right is difficult because catalog changes can affect name
-        //    resolution, planning, sequencing, and optimization. Correctly writing logic that is
-        //    aware of all possible catalog changes that would affect any of those parts is not
-        //    something our current code has been designed to be helpful at. Even if a DDL statement
-        //    is doing off-thread work, another DDL must not yet execute at all. Executing these
-        //    serially will guarantee that no off-thread work has affected the state of the catalog.
-        //    This is done by adding a VecDeque of deferred statements and a lock to the
-        //    Coordinator. When a DDL is run in `handle_execute_inner` (after applying whatever
-        //    transaction ops are needed to the session as described above), it attempts to own the
-        //    lock (a tokio Mutex). If acquired, it stashes the lock in the connection`s `ConnMeta`
-        //    struct in `active_conns` and proceeds. Statements that defer builtin visibility
-        //    release it at terminal completion. Otherwise transaction cleanup releases it.
-        //    Releasing it wakes the Coordinator to execute the next queued DDL.
-        //    If the lock could not be acquired, the DDL is put into the VecDeque where it
-        //    awaits dequeuing caused by the lock being released.
+        // 3. Preparation can run off the coordinator. Semantic commands resolve and
+        //    authorize against the current catalog again before publication. Remaining
+        //    staged effects validate their own dependencies and effect preconditions.
+        //    Raw plans must finish their catalog mutation in this handler unless their
+        //    continuation explicitly validates the state on which the mutation depends.
 
         if StatementKind::from(&*stmt).is_explain() {
             if let Err(error) = ctx.session_mut().transaction_mut().record_explain() {
@@ -1374,7 +1356,6 @@ impl Coordinator {
                     | Statement::Subscribe(_)
                     | Statement::Update(_) => {}
 
-                    // These statements must be kept in-sync with `must_serialize_ddl()`.
                     Statement::AlterObjectRename(_)
                     | Statement::AlterObjectSwap(_)
                     | Statement::CreateTableFromSource(_)
@@ -1481,72 +1462,11 @@ impl Coordinator {
             }
         }
 
-        // DDLs must be planned and sequenced serially. We do not rely on PlanValidity checking
-        // various IDs because we have incorrectly done that in the past. Attempt to acquire the
-        // ddl lock. The lock is stashed in ConnMeta until terminal completion or transaction
-        // cleanup. If acquired, proceed with sequencing. If not, enqueue and return.
-        if Self::must_serialize_ddl(&stmt, &ctx) {
-            if let Ok(guard) = self.serialized_ddl.try_lock_owned() {
-                let prev = self
-                    .active_conns
-                    .get_mut(ctx.session().conn_id())
-                    .expect("connection must exist")
-                    .deferred_lock
-                    .replace(guard);
-                assert!(
-                    prev.is_none(),
-                    "connections should have at most one lock guard"
-                );
-                ctx.finish_ddl_on_coordinator = matches!(
-                    &*stmt,
-                    Statement::CreateTable(_)
-                        | Statement::CreateView(_)
-                        | Statement::CreateIndex(_)
-                ) || matches!(
-                    &*stmt,
-                    Statement::DropObjects(drop) if matches!(
-                        drop.object_type,
-                        mz_sql::ast::ObjectType::Table
-                            | mz_sql::ast::ObjectType::View
-                            | mz_sql::ast::ObjectType::Index
-                    )
-                );
-                if let Some(visibility) = self.pending_catalog_visibility() {
-                    ctx.delay_response_until(
-                        crate::coord::appends::BuiltinTableAppendCompletion::new(Box::pin(
-                            visibility.wait(),
-                        )),
-                    );
-                }
-            } else {
-                if self
-                    .active_conns
-                    .get(ctx.session().conn_id())
-                    .expect("connection must exist")
-                    .deferred_lock
-                    .is_some()
-                {
-                    // This session *already* has the lock, and incorrectly tried to execute another
-                    // DDL while still holding the lock, violating the assumption documented above.
-                    // This is an internal error, probably in some AdapterClient user (pgwire or
-                    // http). Because the session is now in some unexpected state, return an error
-                    // which should cause the AdapterClient user to fail the transaction.
-                    // (Terminating the connection is maybe what we would prefer to do, but is not
-                    // currently a thing we can do from the coordinator: calling handle_terminate
-                    // cleans up Coordinator state for the session but doesn't inform the
-                    // AdapterClient that the session should terminate.)
-                    soft_panic_or_log!(
-                        "session {} attempted to get ddl lock while already owning it",
-                        ctx.session().conn_id()
-                    );
-                    ctx.retire(Err(AdapterError::Internal(
-                        "session attempted to get ddl lock while already owning it".to_string(),
-                    )));
-                    return;
-                }
-                self.serialized_ddl
-                    .push_back(DeferredDdl::Statement { ctx, stmt, params });
-                return;
+        if StatementClassification::from(&*stmt).is_ddl() {
+            if let Some(visibility) = self.pending_catalog_visibility() {
+                ctx.delay_response_until(crate::coord::appends::BuiltinTableAppendCompletion::new(
+                    Box::pin(visibility.wait()),
+                ));
             }
         }
 
@@ -1730,84 +1650,6 @@ impl Coordinator {
         }
     }
 
-    /// Whether the statement must be serialized and is DDL.
-    fn must_serialize_ddl(stmt: &Statement<Raw>, ctx: &ExecuteContext) -> bool {
-        // Non-DDL is not serialized here.
-        if !StatementClassification::from(&*stmt).is_ddl() {
-            return false;
-        }
-        // External preparation can perform arbitrarily slow network calls, so it must not
-        // hold the DDL lock. Storage commands re-resolve their inputs before committing.
-        if Self::uses_storage_preparation(stmt) {
-            return false;
-        }
-
-        // Statements that support multiple DDLs in a single transaction aren't serialized here.
-        // Their operations are serialized when applied to the catalog, guaranteeing that any
-        // off-thread DDLs concurrent with a multiple DDL transaction will have a serial order.
-        if ctx.session.transaction().is_ddl() {
-            return false;
-        }
-
-        // Some DDL is exempt. It is not great that we are matching on Statements here because
-        // different plans can be produced from the same top-level statement type (i.e., `ALTER
-        // CONNECTION ROTATE KEYS`). But the whole point of this is to prevent things from being
-        // planned in the first place, so we accept the abstraction leak.
-        match stmt {
-            Statement::DropObjects(_) => false,
-            // Semantic replay validates the current names, dependencies and permissions.
-            Statement::CreateView(_)
-            | Statement::CreateMaterializedView(_)
-            | Statement::CreateIndex(_)
-            | Statement::CreateMetricSink(_)
-            | Statement::CreateTable(_)
-            | Statement::CreateDatabase(_)
-            | Statement::CreateSchema(_) => false,
-            stmt if catalog::command::metadata::MetadataStatement::supports_statement(stmt) => {
-                false
-            }
-            // Secrets have a small and understood set of dependencies, and their off-thread work
-            // interacts with k8s.
-            Statement::AlterSecret(_) => false,
-            Statement::CreateSecret(_) => false,
-            Statement::AlterConnection(AlterConnectionStatement { actions, .. })
-                if actions
-                    .iter()
-                    .all(|action| matches!(action, AlterConnectionAction::RotateKeys)) =>
-            {
-                false
-            }
-
-            // The off-thread work that altering a cluster may do (waiting for replicas to spin-up),
-            // does not affect its catalog names or ids and so is safe to not serialize. This could
-            // change the set of replicas that exist. For queries that name replicas or use the
-            // current_replica session var, the `replica_id` field of `PlanValidity` serves to
-            // ensure that those replicas exist during the query finish stage. Additionally, that
-            // work can take hours (configured by the user), so would also be a bad experience for
-            // users.
-            Statement::AlterCluster(_) => false,
-
-            // `ALTER SINK` waits for the sink to make enough progress for a clean cutover to the
-            // new configuration. If the sink is stalled, it may block forever. Checks in
-            // sequencing ensure that the operation fails if any one of these happens concurrently:
-            //   * the sink is dropped
-            //   * the source relation is dropped
-            //   * another `ALTER SINK` for the same sink is applied first
-            Statement::AlterSink(_) => false,
-
-            // `ALTER MATERIALIZED VIEW ... APPLY REPLACEMENT` waits for the target MV to make
-            // enough progress for a clean cutover. If the target MV is stalled, it may block
-            // forever. Checks in sequencing ensure the operation fails if any of these happens
-            // concurrently:
-            //   * the target MV is dropped
-            //   * the replacement MV is dropped
-            Statement::AlterMaterializedViewApplyReplacement(_) => false,
-
-            // Everything else must be serialized.
-            _ => true,
-        }
-    }
-
     /// Whether the statement uses the storage preparation protocol.
     ///
     /// Every statement listed here is authorized by [`mz_sql::rbac::check_purification`]
@@ -1984,7 +1826,6 @@ impl Coordinator {
         if let Some(conn) = self.active_conns.get(&conn_id) {
             conn.frontend_cancel_tx.send_replace(());
         }
-        let mut maybe_ctx = None;
         // A COMMIT waiting for group commit or for its read to be linearized.
         let mut maybe_commit_ctx = None;
 
@@ -2026,28 +1867,6 @@ impl Coordinator {
             }
         }
 
-        // Cancel deferred statements.
-        let deferred_ddl_idx = self
-            .serialized_ddl
-            .iter()
-            .position(|deferred| *deferred.conn_id() == conn_id);
-        if let Some(idx) = deferred_ddl_idx {
-            let deferred = self
-                .serialized_ddl
-                .remove(idx)
-                .expect("known to exist from call to `position` above");
-            match deferred {
-                DeferredDdl::Statement {
-                    ctx,
-                    stmt: _,
-                    params: _,
-                } => maybe_ctx = Some(ctx),
-                DeferredDdl::Commit(pending) => {
-                    self.finish_ddl_commit(pending, Err(AdapterError::Canceled));
-                }
-            }
-        }
-
         // Cancel reads waiting on being linearized. There is at most one linearized read per
         // session.
         if let Some(pending_read_txn) = self.pending_linearize_read_txns.remove(&conn_id) {
@@ -2068,9 +1887,6 @@ impl Coordinator {
             )
             .finalize();
             ctx.retire(result);
-        }
-        if let Some(ctx) = maybe_ctx {
-            ctx.retire(Err(AdapterError::Canceled));
         }
 
         self.cancel_pending_watchsets(&conn_id);

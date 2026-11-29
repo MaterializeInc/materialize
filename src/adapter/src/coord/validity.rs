@@ -27,8 +27,7 @@ use crate::catalog::Catalog;
 /// A struct to hold information about the validity of plans and if they should be abandoned after
 /// doing work off of the Coordinator thread.
 ///
-/// Concurrent DDLs (those returning `false` from `must_serialize_ddl()`) can mutate the catalog
-/// while a staged statement is being optimized off-thread. `check` is called at every off-thread
+/// Concurrent DDL can mutate the catalog while a staged statement is optimized off-thread. `check` is called at every off-thread
 /// → on-thread hop in `sequence_staged` so that dropped dependencies / clusters / replicas /
 /// roles surface as a user-facing error instead of panicking later when the persisted SQL is
 /// re-parsed during catalog application.

@@ -67,7 +67,7 @@
 //!
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::num::NonZeroI64;
 use std::ops::Neg;
@@ -150,10 +150,7 @@ use mz_sql::ast::{Raw, Statement};
 use mz_sql::catalog::{CatalogCluster, EnvironmentId};
 use mz_sql::names::{QualifiedItemName, ResolvedIds};
 use mz_sql::optimizer_metrics::OptimizerMetrics;
-use mz_sql::plan::{
-    self, AlterSinkPlan, ConnectionDetails, HirRelationExpr, NetworkPolicyRule, Params,
-};
-use mz_sql::session::metadata::SessionMetadata;
+use mz_sql::plan::{self, AlterSinkPlan, ConnectionDetails, HirRelationExpr, NetworkPolicyRule};
 use mz_sql::session::user::User;
 use mz_sql::session::vars::{MAX_CREDIT_CONSUMPTION_RATE, SystemVars, Var};
 use mz_sql_parser::ast::ExplainStage;
@@ -176,7 +173,7 @@ use thiserror::Error;
 use timely::progress::{Antichain, Timestamp as _};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::select;
-use tokio::sync::{Notify, OwnedMutexGuard, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::time::Interval;
 use tracing::{Instrument, Level, Span, debug, info, info_span, span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -386,7 +383,6 @@ pub enum Message {
         /// The applied write timestamp.
         write_ts: Timestamp,
     },
-    DeferredStatementReady,
     AdvanceTimelines,
     ClusterEvent(ClusterEvent),
     LinearizeReads,
@@ -571,7 +567,6 @@ impl Message {
             Message::DrainStatementLog => "drain_statement_log",
             Message::PrivateLinkVpcEndpointEvents(_) => "private_link_vpc_endpoint_events",
             Message::ClusterControllerRequest(_) => "cluster_controller_request",
-            Message::DeferredStatementReady => "deferred_statement_ready",
         }
     }
 }
@@ -1061,10 +1056,6 @@ pub struct ConnMeta {
     /// any, is cleared.
     drop_sinks: BTreeSet<GlobalId>,
 
-    /// DDL serialization guard, released at terminal completion or transaction cleanup.
-    #[serde(skip)]
-    deferred_lock: Option<OwnedMutexGuard<()>>,
-
     /// Channel on which to send notices to a session.
     #[serde(skip)]
     notice_tx: mpsc::UnboundedSender<AdapterNotice>,
@@ -1510,7 +1501,7 @@ impl ExecuteContext {
     pub fn retire(mut self, result: Result<ExecuteResponse, AdapterError>) {
         if std::mem::take(&mut self.finish_ddl_on_coordinator) {
             // Retirement is the terminal boundary, including errors and off-thread stage
-            // completion. Release the coordinator-owned lock before waiting for visibility.
+            // completion. Capture the published catalog's visibility before waiting off-loop.
             let tx = self.internal_cmd_tx.clone();
             let _ = tx.send(Message::FinishDdlStatement {
                 ctx: self,
@@ -1864,16 +1855,6 @@ pub struct Coordinator {
     /// For non-realtime timelines, nothing pushes the timestamps forward, so we must do
     /// it manually.
     advance_timelines_interval: Interval,
-
-    /// Serialized DDL. DDL must be serialized because:
-    /// - Many of them do off-thread work and need to verify the catalog is in a valid state, but
-    ///   [`PlanValidity`] does not currently support tracking all changes. Doing that correctly
-    ///   seems to be more difficult than it's worth, so we would instead re-plan and re-sequence
-    ///   the statements.
-    /// - Re-planning a statement is hard because Coordinator and Session state is mutated at
-    ///   various points, and we would need to correctly reset those changes before re-planning and
-    ///   re-sequencing.
-    serialized_ddl: LockedVecDeque<DeferredDdl>,
 
     /// Handle to secret manager that can create and delete secrets from
     /// an arbitrary secret storage engine.
@@ -5045,7 +5026,6 @@ pub fn serve(
                     txn_read_holds: Default::default(),
                     peek_registry: Arc::default(),
                     pending_linearize_read_txns: BTreeMap::new(),
-                    serialized_ddl: LockedVecDeque::new(),
                     active_compute_sinks: BTreeMap::new(),
                     active_webhooks: BTreeMap::new(),
                     active_copies: BTreeMap::new(),
@@ -5389,70 +5369,6 @@ impl Drop for AlterMaterializedViewReadyContext {
     fn drop(&mut self) {
         if let Some(ctx) = self.ctx.take() {
             ctx.retire(Err(AdapterError::Canceled));
-        }
-    }
-}
-
-/// A struct for tracking the ownership of a lock and a VecDeque to store to-be-done work after the
-/// lock is freed.
-#[derive(Debug)]
-struct LockedVecDeque<T> {
-    items: VecDeque<T>,
-    lock: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl<T> LockedVecDeque<T> {
-    pub fn new() -> Self {
-        Self {
-            items: VecDeque::new(),
-            lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
-    }
-
-    pub fn try_lock_owned(&self) -> Result<OwnedMutexGuard<()>, tokio::sync::TryLockError> {
-        Arc::clone(&self.lock).try_lock_owned()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub fn push_back(&mut self, value: T) {
-        self.items.push_back(value)
-    }
-
-    pub fn pop_front(&mut self) -> Option<T> {
-        self.items.pop_front()
-    }
-
-    pub fn remove(&mut self, index: usize) -> Option<T> {
-        self.items.remove(index)
-    }
-
-    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
-        self.items.iter()
-    }
-}
-
-#[derive(Debug)]
-enum DeferredDdl {
-    Statement {
-        ctx: ExecuteContext,
-        stmt: Arc<Statement<Raw>>,
-        params: Params,
-    },
-    Commit(ddl::PendingDdlCommit),
-}
-
-impl DeferredDdl {
-    fn conn_id(&self) -> &ConnectionId {
-        match self {
-            Self::Statement {
-                ctx,
-                stmt: _,
-                params: _,
-            } => ctx.session().conn_id(),
-            Self::Commit(pending) => pending.conn_id(),
         }
     }
 }

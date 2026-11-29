@@ -252,9 +252,6 @@ impl Coordinator {
                     .boxed_local()
                     .await;
             }
-            Message::DeferredStatementReady => {
-                self.handle_deferred_statement().boxed_local().await;
-            }
         }
     }
 
