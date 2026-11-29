@@ -460,6 +460,7 @@ pub struct TransactionResult {
 
 #[derive(Debug)]
 pub(crate) enum CommandWork {
+    Webhook(Box<mz_sql::plan::WebhookValidation>),
     SinkFrontier(super::command::sink::SinkFrontierRequest),
     AllocateClusterReplicas {
         cluster_id: mz_controller_types::ClusterId,
@@ -477,6 +478,7 @@ pub(crate) enum CommandWork {
 
 #[derive(Debug)]
 pub(crate) enum CommandResponse {
+    Webhook(Box<super::command::webhook::WebhookResponse>),
     SinkFrontier(super::command::sink::SinkFrontierRequest),
     MaterializedView(super::command::materialized_view::MaterializedViewResponse),
     Compute(super::command::compute::ComputePreparationResponse),
@@ -1104,6 +1106,7 @@ impl Catalog {
 
         let mut cached_exprs = BTreeMap::new();
         let mut prepared_dataflows = BTreeMap::new();
+        let mut prepared_webhook_checks = BTreeMap::new();
 
         let mut storage_collections_to_create = BTreeSet::new();
         let mut storage_collections_to_drop = BTreeSet::new();
@@ -1177,6 +1180,14 @@ impl Catalog {
             }
             for op in &ops {
                 if let Op::CreateItem { id, item, .. } = op {
+                    if let CatalogItem::Source(source) = item
+                        && let DataSourceDesc::Webhook {
+                            validate_using: Some(validation),
+                            ..
+                        } = &source.data_source
+                    {
+                        prepared_webhook_checks.insert(*id, validation.expression.clone());
+                    }
                     if let (Some(mir), Some(lir), Some(metainfo)) = (
                         item.optimized_plan(),
                         item.physical_plan(),
@@ -1321,7 +1332,7 @@ impl Catalog {
             parsed_catalog_updates.extend(op_catalog_updates);
         }
 
-        // Durable SQL reconstructs definitions without their prepared physical plans.
+        // Durable SQL reconstructs definitions without their prepared plans or reduced CHECKs.
         // Install only surviving additions, before the committed diff drives publication.
         for update in parsed_catalog_updates.iter_mut() {
             if update.diff != mz_catalog::memory::objects::StateDiff::Addition {
@@ -1335,6 +1346,11 @@ impl Catalog {
             else {
                 continue;
             };
+            if let Some(expression) = prepared_webhook_checks.remove(&durable_item.id) {
+                let state = state.to_mut();
+                state.set_webhook_check(durable_item.id, expression);
+                *parsed_item = state.get_entry(&durable_item.id).item().clone();
+            }
             let Some((global_id, mir, lir, metainfo)) = prepared_dataflows.remove(&durable_item.id)
             else {
                 continue;
