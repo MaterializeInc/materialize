@@ -28,7 +28,7 @@ RUN apt-get update \
 COPY mysql.asc .
 
 # renovate: datasource=github-tags depName=mysql/mysql-connector-odbc
-ARG MYSQL_ODBC_VERSION=9.7.0
+ARG MYSQL_ODBC_VERSION=26.10.0
 
 RUN arch_mysql=$(echo "$ARCH_GCC" | sed -e "s/x86_64/x86-64bit/") \
     && archive="mysql-connector-odbc-$MYSQL_ODBC_VERSION-linux-glibc2.28-$arch_mysql.tar.gz" \
@@ -39,7 +39,8 @@ RUN arch_mysql=$(echo "$ARCH_GCC" | sed -e "s/x86_64/x86-64bit/") \
     && curl -fsSL "https://dev.mysql.com/downloads/gpg/?file=$archive&p=10" > mysql-odbc.asc \
     && gpg --verify mysql-odbc.asc mysql-odbc.tar.gz \
     && mkdir /mysql-connector-odbc \
-    && tar -xzf mysql-odbc.tar.gz --strip-components=2 -C /mysql-connector-odbc "$directory/lib"
+    && tar -xzf mysql-odbc.tar.gz --strip-components=2 -C /mysql-connector-odbc "$directory/lib" \
+    && mv "/mysql-connector-odbc/libmyodbc${MYSQL_ODBC_VERSION%%.*}a.so" /mysql-connector-odbc/libmyodbca.so
 
 # Build chBenchmark.
 
