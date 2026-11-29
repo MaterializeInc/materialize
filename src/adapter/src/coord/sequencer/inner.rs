@@ -8,9 +8,9 @@
 // by the Apache License, Version 2.0.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{future, iter};
 
 use futures::Future;
 use futures::future::BoxFuture;
@@ -33,8 +33,8 @@ use mz_repr::explain::{ExprHumanizerExt, TransientItem};
 use mz_repr::{CatalogItemId, Datum, GlobalId, RelationDesc, Row, Timestamp};
 use mz_sql::ast::{CreateSinkOption, CreateSinkOptionName};
 use mz_sql::catalog::{
-    CatalogCluster, CatalogClusterReplica, CatalogError, CatalogItem as SqlCatalogItem,
-    CatalogRole, CatalogSchema, CatalogTypeDetails, ErrorMessageObjectDescription, ObjectType,
+    CatalogError, CatalogItem as SqlCatalogItem, CatalogRole, CatalogSchema, CatalogTypeDetails,
+    ErrorMessageObjectDescription, ObjectType,
 };
 use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds, ResolvedItemName};
 use mz_sql::plan::AlterMaterializedViewApplyReplacementPlan;
@@ -1876,102 +1876,6 @@ impl Coordinator {
         self.catalog_transact(Some(session), ops)
             .await
             .map(|_| ExecuteResponse::RevokedRole)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_alter_owner(
-        &mut self,
-        session: &Session,
-        plan::AlterOwnerPlan {
-            id,
-            object_type,
-            new_owner,
-        }: plan::AlterOwnerPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let mut ops = vec![catalog::Op::UpdateOwner {
-            id: id.clone(),
-            new_owner,
-        }];
-
-        match &id {
-            ObjectId::Item(global_id) => {
-                let entry = self.catalog().get_entry(global_id);
-
-                // Cannot directly change the owner of an index.
-                if entry.is_index() {
-                    let name = self
-                        .catalog()
-                        .resolve_full_name(entry.name(), Some(session.conn_id()))
-                        .to_string();
-                    session.add_notice(AdapterNotice::AlterIndexOwner { name });
-                    return Ok(ExecuteResponse::AlteredObject(object_type));
-                }
-
-                // Alter owner cascades down to dependent indexes.
-                let dependent_index_ops = entry
-                    .used_by()
-                    .into_iter()
-                    .filter(|id| self.catalog().get_entry(id).is_index())
-                    .map(|id| catalog::Op::UpdateOwner {
-                        id: ObjectId::Item(*id),
-                        new_owner,
-                    });
-                ops.extend(dependent_index_ops);
-
-                // Alter owner cascades down to progress collections.
-                let dependent_subsources =
-                    entry
-                        .progress_id()
-                        .into_iter()
-                        .map(|item_id| catalog::Op::UpdateOwner {
-                            id: ObjectId::Item(item_id),
-                            new_owner,
-                        });
-                ops.extend(dependent_subsources);
-            }
-            ObjectId::Cluster(cluster_id) => {
-                let cluster = self.catalog().get_cluster(*cluster_id);
-                // Alter owner cascades down to cluster replicas.
-                let managed_cluster_replica_ops =
-                    cluster.replicas().map(|replica| catalog::Op::UpdateOwner {
-                        id: ObjectId::ClusterReplica((cluster.id(), replica.replica_id())),
-                        new_owner,
-                    });
-                ops.extend(managed_cluster_replica_ops);
-            }
-            _ => {}
-        }
-
-        self.catalog_transact(Some(session), ops)
-            .await
-            .map(|_| ExecuteResponse::AlteredObject(object_type))
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_reassign_owned(
-        &mut self,
-        session: &Session,
-        plan::ReassignOwnedPlan {
-            old_roles,
-            new_role,
-            reassign_ids,
-        }: plan::ReassignOwnedPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        for role_id in old_roles.iter().chain(iter::once(&new_role)) {
-            self.catalog().ensure_not_reserved_role(role_id)?;
-        }
-
-        let ops = reassign_ids
-            .into_iter()
-            .map(|id| catalog::Op::UpdateOwner {
-                id,
-                new_owner: new_role,
-            })
-            .collect();
-
-        self.catalog_transact(Some(session), ops)
-            .await
-            .map(|_| ExecuteResponse::ReassignOwned)
     }
 
     #[instrument]

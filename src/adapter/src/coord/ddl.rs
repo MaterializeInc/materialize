@@ -383,6 +383,10 @@ impl Coordinator {
         let response = match plan {
             mz_sql::plan::Plan::CreateRole(_) => crate::ExecuteResponse::CreatedRole,
             mz_sql::plan::Plan::AlterRole(_) => crate::ExecuteResponse::AlteredRole,
+            mz_sql::plan::Plan::AlterOwner(plan) => {
+                crate::ExecuteResponse::AlteredObject(plan.object_type)
+            }
+            mz_sql::plan::Plan::ReassignOwned(_) => crate::ExecuteResponse::ReassignOwned,
             mz_sql::plan::Plan::GrantPrivileges(_) => crate::ExecuteResponse::GrantedPrivilege,
             mz_sql::plan::Plan::RevokePrivileges(_) => crate::ExecuteResponse::RevokedPrivilege,
             mz_sql::plan::Plan::AlterDefaultPrivileges(_) => {
