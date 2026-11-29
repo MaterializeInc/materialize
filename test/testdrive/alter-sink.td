@@ -178,6 +178,15 @@ $ kafka-verify-data format=json sink=materialize.public.same_shape_sink key=fals
 $ kafka-verify-data format=json sink=materialize.public.same_shape_sink key=false
 {"before": null, "after": {"a": 3}}
 
+# Renaming an altered sink preserves its current input and version.
+> ALTER SINK same_shape_sink RENAME TO renamed_shape_sink;
+
+> INSERT INTO same_shape_b VALUES (4);
+> INSERT INTO same_shape_a VALUES (100);
+
+$ kafka-verify-data format=json sink=materialize.public.renamed_shape_sink key=false
+{"before": null, "after": {"a": 4}}
+
 # COMMIT INTERVAL only applies to Iceberg sinks.
 ! ALTER SINK sink SET (COMMIT INTERVAL = '1s');
 contains: COMMIT INTERVAL option is not supported with KAFKA sinks

@@ -38,7 +38,6 @@ use mz_sql::catalog::{
 };
 use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds, ResolvedItemName};
 use mz_sql::plan::AlterMaterializedViewApplyReplacementPlan;
-use mz_storage_types::sinks::StorageSinkDesc;
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
     AlterConnectionAction, AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee,
@@ -51,8 +50,6 @@ use mz_sql::session::vars::{
 use mz_sql::{plan, rbac};
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{Statement, TransactionMode, WithOptionValue};
-use mz_storage_client::controller::ExportDescription;
-use mz_storage_types::connections::inline::IntoInlineConnection;
 use mz_storage_types::controller::StorageError;
 use mz_storage_types::sources::SourceConnection;
 use mz_transform::dataflow::DataflowMetainfo;
@@ -78,7 +75,7 @@ use crate::notice::{AdapterNotice, DroppedInUseIndex, InFlightIndexReaders};
 use crate::session::{
     EndTransactionAction, RequireLinearization, Session, TransactionOps, TransactionStatus, WriteOp,
 };
-use crate::util::{ResultExt, viewable_variables};
+use crate::util::viewable_variables;
 use crate::{CollectionIdBundle, ReadHolds};
 
 /// A future that resolves to a real-time recency timestamp.
@@ -1735,37 +1732,6 @@ impl Coordinator {
                 return;
             }
         }
-
-        let storage_sink_desc = StorageSinkDesc {
-            from: sink_plan.from,
-            from_desc: from_entry
-                .relation_desc()
-                .expect("sinks can only be built on items with descs")
-                .into_owned(),
-            connection: sink_plan
-                .connection
-                .clone()
-                .into_inline_connection(self.catalog().state()),
-            envelope: sink_plan.envelope,
-            as_of,
-            with_snapshot,
-            version: sink_plan.version,
-            from_storage_metadata: (),
-            to_storage_metadata: (),
-            commit_interval: sink_plan.commit_interval,
-        };
-
-        self.controller
-            .storage
-            .alter_export(
-                global_id,
-                ExportDescription {
-                    sink: storage_sink_desc,
-                    instance_id: in_cluster,
-                },
-            )
-            .await
-            .unwrap_or_terminate("cannot fail to alter source desc");
 
         ctx.retire(Ok(ExecuteResponse::AlteredObject(ObjectType::Sink)));
     }

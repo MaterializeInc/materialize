@@ -255,6 +255,7 @@ impl Coordinator {
         let mut replication_slots_to_drop: Vec<(PostgresConnection, String)> = vec![];
         let mut storage_sink_gids_to_drop = vec![];
         let mut storage_sinks_to_create = vec![];
+        let mut storage_sinks_to_alter = vec![];
         let mut indexes_to_drop = vec![];
         let mut indexes_to_create = vec![];
         let mut metric_sinks_to_create = vec![];
@@ -428,7 +429,9 @@ impl Coordinator {
                     prev: prev_sink,
                     new: new_sink,
                 }) => {
-                    tracing::debug!(?prev_sink, ?new_sink, "not handling AlterSink in here yet");
+                    if prev_sink.version != new_sink.version {
+                        storage_sinks_to_alter.push(new_sink);
+                    }
                 }
                 CatalogImplication::Sink(CatalogImplicationKind::Dropped(sink, full_name)) => {
                     storage_sink_gids_to_drop.push(sink.global_id());
@@ -1278,6 +1281,12 @@ impl Coordinator {
                 .unwrap_or_terminate("cannot fail to create exports");
             self.initialize_storage_read_policies([item_id].into(), CompactionWindow::Default)
                 .await;
+        }
+
+        for sink in storage_sinks_to_alter {
+            self.alter_storage_export(&sink)
+                .await
+                .unwrap_or_terminate("cannot fail to alter source desc");
         }
 
         Ok(())
