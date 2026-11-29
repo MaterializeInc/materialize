@@ -383,6 +383,8 @@ impl Coordinator {
         let response = match plan {
             mz_sql::plan::Plan::CreateRole(_) => crate::ExecuteResponse::CreatedRole,
             mz_sql::plan::Plan::AlterRole(_) => crate::ExecuteResponse::AlteredRole,
+            mz_sql::plan::Plan::GrantRole(_) => crate::ExecuteResponse::GrantedRole,
+            mz_sql::plan::Plan::RevokeRole(_) => crate::ExecuteResponse::RevokedRole,
             mz_sql::plan::Plan::AlterOwner(plan) => {
                 crate::ExecuteResponse::AlteredObject(plan.object_type)
             }
@@ -982,6 +984,7 @@ impl Coordinator {
     fn emit_command_notices(&self, session: &Session, command: &catalog::command::CatalogCommand) {
         session.add_notices(command.notices().iter().cloned().map(Into::into));
         if let catalog::command::CatalogCommand::Metadata(command) = command {
+            session.add_notices(command.compilation_notices().iter().cloned());
             session.add_notices(command.adapter_notices().iter().cloned());
         }
         if let catalog::command::CatalogCommand::DropObjects(command) = command {
@@ -1440,6 +1443,14 @@ impl Coordinator {
                     self.emit_command_notices(pending.context.context_mut().session(), command);
                 }
                 if let catalog::command::CatalogCommand::Metadata(command) = command {
+                    if result.is_err() {
+                        pending
+                            .context
+                            .context_mut()
+                            .session()
+                            .add_notices(command.compilation_notices().iter().cloned());
+                    }
+
                     if command.creates_role() && !matches!(&result, Err(AdapterError::Canceled)) {
                         let session = pending.context.context_mut().session();
                         if let Some(notice) = self.should_emit_rbac_notice(session) {

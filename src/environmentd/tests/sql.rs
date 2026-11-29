@@ -1733,6 +1733,84 @@ async fn test_semantic_drop_cluster_status_cleanup() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_membership_preserves_notices_on_failure() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute};
+
+    let server = test_util::TestHarness::default().start().await;
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let client = server
+        .connect()
+        .notice_callback({
+            let notices = Arc::clone(&notices);
+            move |notice| {
+                notices
+                    .lock()
+                    .expect("notice lock")
+                    .push(notice.message().to_string())
+            }
+        })
+        .await
+        .expect("connect membership client");
+    for sql in [
+        "CREATE ROLE membership_parent",
+        "CREATE ROLE membership_child",
+        "CREATE ROLE membership_other",
+        "GRANT membership_parent TO membership_child",
+    ] {
+        batch_execute(&client, Sql::new(sql))
+            .await
+            .expect("set up membership");
+    }
+    for (sql, notice, error_text) in [
+        (
+            "GRANT membership_parent, membership_child TO membership_child",
+            "role \"membership_child\" is already a member of role \"membership_parent\"",
+            "member",
+        ),
+        (
+            "REVOKE membership_parent FROM membership_other, mz_system",
+            "role \"membership_other\" is not a member of role \"membership_parent\"",
+            "reserved",
+        ),
+    ] {
+        notices.lock().expect("notice lock").clear();
+        let error = batch_execute(&client, Sql::new(sql))
+            .await
+            .expect_err("membership change must fail");
+        let PostgresError::Postgres(error) = error else {
+            panic!("expected PostgreSQL error");
+        };
+        let error = error.unwrap_db_error();
+        assert_contains!(error.message(), error_text);
+        assert_eq!(
+            notices
+                .lock()
+                .expect("notice lock")
+                .iter()
+                .filter(|value| *value == notice)
+                .count(),
+            1
+        );
+    }
+    notices.lock().expect("notice lock").clear();
+    batch_execute(
+        &client,
+        Sql::new("GRANT membership_parent TO membership_child"),
+    )
+    .await
+    .expect("original membership remains a no-op");
+    assert_eq!(
+        notices
+            .lock()
+            .expect("notice lock")
+            .iter()
+            .filter(|notice| notice.contains("already a member"))
+            .count(),
+        1
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_drop_preserves_notice_delivery() {
     use mz_postgres_util::{PostgresError, Sql, batch_execute};
 
