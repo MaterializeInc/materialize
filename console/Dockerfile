@@ -37,7 +37,7 @@ RUN yarn build
 
 # Pinned by rolling tag + multi-arch index digest so Renovate refreshes the
 # digest for security fixes.
-FROM nginx/nginx-unprivileged:alpine@sha256:60214a103e6f38e953ff957f34b1f2e97a9db801ab2df3821da955d0fe6cadd6
+FROM nginx/nginx-unprivileged:alpine@sha256:86628f2c9eaa5e84e3b98d25e26563c4a4f9b0ead9cf5656da4731d86e0621de
 
 LABEL maintainer="support@materialize.com" \
     version="1.0" \
