@@ -29,7 +29,12 @@ have changed relative to `main`. You can adjust what runs by adding labels to
 the PR. Labels are read by `mkpipeline.py` when the pipeline is generated, so a
 label change takes effect on the next push.
 
-* `ci-nightly`: also run the "nightly" pipeline on each push. Nightly is trimmed
+If the PR changes the test code of Nightly steps, the test build also runs those
+steps in Nightly and fails if they fail. Starting another Nightly build for the
+branch cancels that one, and the test build then ignores its result.
+
+* `ci-nightly`: also run the "nightly" pipeline on each push, without waiting
+  for it, instead of the blocking Nightly steps above. Nightly is trimmed
   to the steps whose inputs changed, the same way the test pipeline is. Running
   all of Nightly on every push would be too much. Only Nightly builds triggered
   this way are trimmed. Scheduled builds, release builds, and runs triggered

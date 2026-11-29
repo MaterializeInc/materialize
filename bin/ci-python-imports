@@ -9,16 +9,20 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 #
-# ci-python-imports - List all files transitively imported by a mzcompose
-# composition. This is a separate script instead of a module to prevent
+# ci-python-imports - List all files transitively imported by mzcompose
+# compositions. This is a separate script instead of a module to prevent
 # polluting namespaces and inherting a polluted namespace.
 
 import argparse
 import ast
 import os
 import sys
+import tempfile
+import traceback
+from pathlib import Path
 
 from materialize import MZ_ROOT
+from materialize.mzcompose import loader
 
 PY_ROOT = MZ_ROOT / "misc" / "python"
 
@@ -52,20 +56,11 @@ def imported_materialize_modules(tree: ast.AST) -> set[str]:
     return {m for m in modules if m.startswith("materialize")}
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        prog="ci-python-imports",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="""
-ci-python-imports - List all files transitively imported by a mzcompose
-composition. This is a separate script instead of a module to prevent polluting
-namespaces and inherting a polluted namespace.""",
-    )
-    parser.add_argument("path", type=str, help="path to composition")
-    args = parser.parse_args()
-
-    sys.path.insert(1, args.path)
-    import mzcompose  # noqa: F401
+def imported_files(path: str) -> set[str]:
+    sys.path.insert(1, path)
+    with tempfile.TemporaryDirectory() as scratch:
+        loader.composition_path = Path(scratch)
+        import mzcompose  # noqa: F401
 
     files: set[str] = set()
     # Runtime view: modules imported at module scope, including any resolved
@@ -78,27 +73,75 @@ namespaces and inherting a polluted namespace.""",
     # conditionals, which the runtime snapshot above misses. Walk the
     # composition and every reachable materialize file via the AST.
     visited: set[str] = set()
-    stack = [os.path.join(args.path, "mzcompose.py"), *files]
+    stack = [os.path.join(path, "mzcompose.py"), *files]
     while stack:
-        path = os.path.realpath(stack.pop())
-        if path in visited:
+        file = os.path.realpath(stack.pop())
+        if file in visited:
             continue
-        visited.add(path)
+        visited.add(file)
         try:
-            with open(path, encoding="utf-8") as f:
-                tree = ast.parse(f.read(), filename=path)
+            with open(file, encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=file)
         except (OSError, SyntaxError):
             continue
         for module in imported_materialize_modules(tree):
-            file = module_to_file(module)
-            if file is not None:
-                files.add(os.path.realpath(file))
-                stack.append(file)
+            imported = module_to_file(module)
+            if imported is not None:
+                files.add(os.path.realpath(imported))
+                stack.append(imported)
+    return files
 
-    for file in sorted(files):
-        print(os.path.relpath(file, MZ_ROOT))
 
-    return 0
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="ci-python-imports",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="""
+ci-python-imports - List all files transitively imported by mzcompose
+compositions, one tab-separated `<composition path>` `<file>` line each. Each
+composition is imported in a forked child, so none sees the modules another one
+imported.""",
+    )
+    parser.add_argument("paths", nargs="+", help="paths to compositions")
+    args = parser.parse_args()
+
+    # Only results go to the original stdout. Whatever the framework, a
+    # composition, or a subprocess prints goes to stderr.
+    results = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+
+    # Every composition imports the framework, so children inherit it instead
+    # of each importing it again, which halves the CPU time of this tool.
+    import materialize.mzcompose.composition  # noqa: F401
+
+    children = []
+    for path in args.paths:
+        read, write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            rc = 1
+            try:
+                os.close(read)
+                with os.fdopen(write, "w") as out:
+                    for file in sorted(imported_files(path)):
+                        out.write(f"{path}\t{os.path.relpath(file, MZ_ROOT)}\n")
+                rc = 0
+            except BaseException:
+                traceback.print_exc()
+            finally:
+                os._exit(rc)
+        os.close(write)
+        children.append((pid, read))
+
+    rc = 0
+    with results:
+        for pid, read in children:
+            with os.fdopen(read) as f:
+                results.write(f.read())
+            if os.waitpid(pid, 0)[1] != 0:
+                rc = 1
+    return rc
 
 
 if __name__ == "__main__":

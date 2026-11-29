@@ -978,7 +978,7 @@ steps:
 
   - id: nightly
     label: Nightly
-    depends_on: devel-docker-tags
+    depends_on: ["build-x86_64", "build-aarch64"]
     trigger: nightly
     async: true
     build:
