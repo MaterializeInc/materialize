@@ -23,8 +23,10 @@ import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from textwrap import dedent
 from typing import Any, LiteralString, TextIO
 from urllib.parse import parse_qs, urlencode
@@ -48,6 +50,12 @@ from materialize.cluster_spec_sheet_qps import (
     QPS_CONCURRENCIES,
     QpsSweep,
     validate_qps_result,
+)
+from materialize.cluster_spec_sheet_trace import (
+    diagnostic_filters,
+    internal_sql,
+    kubernetes_trace_ports,
+    retrieve_traces,
 )
 from materialize.mz_env_util import print_environment_id
 from materialize.mz_version import MzVersion
@@ -2666,6 +2674,8 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         tail_duration: float = 0,
         responsiveness_seconds: float = 0,
         read_diagnostic_only: bool = False,
+        trace_control_ports: tuple[int, int] | None = None,
+        trace_kubernetes: tuple[str, str, str] | None = None,
     ):
         super().__init__()
         if (
@@ -2692,6 +2702,12 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                 "read diagnostics require a positive responsiveness duration"
             )
         self.read_diagnostic_only = read_diagnostic_only
+        if (trace_control_ports or trace_kubernetes) and not read_diagnostic_only:
+            raise ValueError("trace control requires read diagnostics")
+        self.trace_control_ports = trace_control_ports
+        self.trace_kubernetes = trace_kubernetes
+        self.trace_controls = ExitStack()
+        self.trace_transport_path = Path("test/cluster-spec-sheet/ddl-trace-transports")
         self.expected_configuration = expected_configuration
         self.configuration: str | None = None
 
@@ -2753,21 +2769,60 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         return SCENARIO_DDL_CATALOG_SCALING
 
     def init(self, runner: ScenarioRunner) -> None:
-        super().init(runner)
-        runner.run_query(f"CREATE SCHEMA {self.PROBE_SCHEMA}")
-        runner.run_query(f"CREATE TABLE {self.PROBE_SCHEMA}.base (a int, b text)")
-        for worker in range(max(self.concurrencies)):
-            runner.run_query(
-                f"CREATE TABLE {self.PROBE_SCHEMA}.index_base_{worker} (a int, b text)"
+        try:
+            if self.trace_kubernetes:
+                self.trace_control_ports = self.trace_controls.enter_context(
+                    kubernetes_trace_ports(
+                        *self.trace_kubernetes, self.trace_transport_path
+                    )
+                )
+            if self.trace_control_ports:
+                self.check_trace_runtime(runner)
+            super().init(runner)
+            runner.run_query(f"CREATE SCHEMA {self.PROBE_SCHEMA}")
+            runner.run_query(f"CREATE TABLE {self.PROBE_SCHEMA}.base (a int, b text)")
+            for worker in range(max(self.concurrencies)):
+                runner.run_query(
+                    f"CREATE TABLE {self.PROBE_SCHEMA}.index_base_{worker} (a int, b text)"
+                )
+            if self.responsiveness_duration:
+                for statement in responsiveness_fixture_statements(
+                    self.PROBE_SCHEMA, "c"
+                ):
+                    runner.run_query(statement.as_string(), retries=0)
+            rows = runner.run_query(
+                "SELECT count(*) FROM mz_objects WHERE id LIKE 'u%%'", fetch=True
             )
-        if self.responsiveness_duration:
-            for statement in responsiveness_fixture_statements(self.PROBE_SCHEMA, "c"):
-                runner.run_query(statement.as_string(), retries=0)
-        rows = runner.run_query(
-            "SELECT count(*) FROM mz_objects WHERE id LIKE 'u%%'", fetch=True
-        )
-        assert rows is not None
-        self.base_objects = rows[0][0]
+            assert rows is not None
+            self.base_objects = rows[0][0]
+        except BaseException:
+            self.close_trace_controls()
+            raise
+
+    def close_trace_controls(self) -> None:
+        try:
+            self.trace_controls.close()
+        finally:
+            if (
+                self.trace_kubernetes
+                and buildkite.is_in_buildkite()
+                and self.trace_transport_path.exists()
+            ):
+                buildkite.upload_artifact(
+                    str(self.trace_transport_path / "*"), cwd=MZ_ROOT, quiet=True
+                )
+
+    def check_trace_runtime(self, runner: ScenarioRunner) -> None:
+        assert self.trace_control_ports is not None
+        port, _ = self.trace_control_ports
+        if internal_sql(port, "SELECT current_user") != [["mz_system"]]:
+            raise RuntimeError("trace control requires the internal system identity")
+        statement = "SELECT mz_environment_id(), mz_version()"
+        public = runner.run_query(statement, fetch=True)
+        if public is None or internal_sql(port, statement) != [
+            list(row) for row in public
+        ]:
+            raise RuntimeError("trace control does not match the measured runtime")
 
     def add_objects(self, runner: ScenarioRunner, target_n: int) -> None:
         self.record_configuration(runner, target_n, "before-padding")
@@ -2806,8 +2861,10 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         try:
             with open(path, "w") as output:
                 phase_context: dict = {}
+                trace_ids: set[str] = set()
 
                 def emit(event: dict) -> None:
+                    trace_ids.update(event.get("trace_ids", []))
                     event = {
                         "recorded_at_unix": time.time(),
                         "padding": self.padding,
@@ -2923,29 +2980,61 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                             for condition, concurrency in conditions
                             if condition != "view_load_replan"
                         ]
-                    for repetition in range(self.repeats):
-                        phase_context = {"repetition": repetition, "warmup": False}
-                        for condition, concurrency in conditions:
-                            run_responsiveness(
-                                runner.target.new_connection,
-                                self.PROBE_SCHEMA,
-                                "c",
-                                self.responsiveness_duration,
-                                condition,
-                                concurrency,
-                                emit,
-                                capture_traces=self.read_diagnostic_only,
-                            )
+                    if self.trace_control_ports:
+                        self.check_trace_runtime(runner)
+                    with (
+                        diagnostic_filters(
+                            partial(internal_sql, self.trace_control_ports[0]), emit
+                        )
+                        if self.trace_control_ports
+                        else nullcontext()
+                    ):
+                        for repetition in range(self.repeats):
+                            phase_context = {"repetition": repetition, "warmup": False}
+                            for condition, concurrency in conditions:
+                                trace_ids.clear()
+                                try:
+                                    run_responsiveness(
+                                        runner.target.new_connection,
+                                        self.PROBE_SCHEMA,
+                                        "c",
+                                        self.responsiveness_duration,
+                                        condition,
+                                        concurrency,
+                                        emit,
+                                        capture_traces=self.read_diagnostic_only,
+                                    )
+                                    if self.trace_control_ports and not trace_ids:
+                                        raise RuntimeError(
+                                            "diagnostic condition emitted no trace IDs"
+                                        )
+                                finally:
+                                    if self.trace_control_ports:
+                                        retrieve_traces(
+                                            self.trace_control_ports[1],
+                                            set(trace_ids),
+                                            Path(path + ".traces"),
+                                            emit,
+                                        )
                 self.record_configuration(runner, runner.scale, "after-measurement")
         finally:
             if buildkite.is_in_buildkite():
-                buildkite.upload_artifact(path, cwd=MZ_ROOT, quiet=True)
+                try:
+                    buildkite.upload_artifact(path, cwd=MZ_ROOT, quiet=True)
+                finally:
+                    if self.trace_control_ports and glob.glob(path + ".traces/*.json"):
+                        buildkite.upload_artifact(
+                            path + ".traces/*.json", cwd=MZ_ROOT, quiet=True
+                        )
 
     def teardown(self, runner: ScenarioRunner) -> None:
-        _best_effort_drop(
-            runner, f"DROP SCHEMA {self.PROBE_SCHEMA} CASCADE", self.PROBE_SCHEMA
-        )
-        super().teardown(runner)
+        try:
+            _best_effort_drop(
+                runner, f"DROP SCHEMA {self.PROBE_SCHEMA} CASCADE", self.PROBE_SCHEMA
+            )
+            super().teardown(runner)
+        finally:
+            self.close_trace_controls()
 
 
 class EnvdObjectsScalabilityTablesScenario(EnvdObjectsScalabilityScenario):
@@ -4396,6 +4485,12 @@ def workflow_default(composition: Composition, parser: WorkflowArgumentParser) -
         help="Staging OTLP gRPC endpoint for read diagnostics. Starts with trace export filtered off.",
     )
     parser.add_argument(
+        "--ddl-trace-kubernetes",
+        nargs=3,
+        metavar=("CONTEXT", "ENV_NAMESPACE", "COLLECTOR_NAMESPACE"),
+        help="Open run-owned private forwards after staging runtime initialization. Requires Kubernetes pod-read and port-forward access in both namespaces.",
+    )
+    parser.add_argument(
         "--ddl-configuration-sha256",
         help="Reject a DDL run whose captured configuration differs from this fingerprint.",
     )
@@ -4484,6 +4579,12 @@ def workflow_default(composition: Composition, parser: WorkflowArgumentParser) -
         raise UIError(
             "--ddl-opentelemetry-endpoint requires --ddl-read-diagnostic-only"
         )
+    if args.ddl_trace_kubernetes and (
+        args.target != "cloud-staging"
+        or not args.ddl_read_diagnostic_only
+        or not args.ddl_opentelemetry_endpoint
+    ):
+        raise UIError("trace control requires staging read diagnostics and OTLP export")
     target, mz = make_target(
         composition, args.target, args.staging_version, args.ddl_opentelemetry_endpoint
     )
@@ -4904,6 +5005,9 @@ SCENARIOS: list[ScenarioSpec] = [
                 a.ddl_tail_duration,
                 a.ddl_responsiveness_duration,
                 a.ddl_read_diagnostic_only,
+                trace_kubernetes=(
+                    tuple(a.ddl_trace_kubernetes) if a.ddl_trace_kubernetes else None
+                ),
             ),
             sizes=a.envd_objects_scalability_sizes,
         ),

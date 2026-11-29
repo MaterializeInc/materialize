@@ -546,3 +546,92 @@ def test_responsiveness_runs_only_after_normal_matrix(
         assert len(calls) == (81 if duration else 66)
         assert runner.add_result.call_count == 36
     assert scenario.record_configuration.call_args.args[-1] == "after-measurement"
+
+
+@pytest.mark.parametrize("fail_probe", [False, True])
+def test_diagnostic_exports_before_restoring_and_final_fingerprint(
+    harness, monkeypatch, tmp_path, fail_probe
+):
+    from materialize.test_cluster_spec_sheet_trace import Filters
+
+    scenario = harness["DdlCatalogScalingScenario"](
+        "views",
+        [1],
+        20,
+        1,
+        responsiveness_seconds=20,
+        read_diagnostic_only=True,
+        trace_control_ports=(12345, 12346),
+    )
+    state = Filters({})
+    checkpoints = []
+
+    def fingerprint(*args):
+        assert state.overrides == {}
+        checkpoints.append(args[-1])
+
+    scenario.record_configuration = fingerprint
+    scenario.check_trace_runtime = Mock()
+    runner = Mock(scale=5000)
+    runner.run_query.side_effect = [[("view", 5000)], [(0,)]]
+    namespace = scenario.run.__func__.__globals__
+    monkeypatch.setitem(namespace, "internal_sql", lambda port, sql: state.query(sql))
+    exports = []
+
+    def probe(*args, **kwargs):
+        assert state.overrides["opentelemetry_filter"] == "debug"
+        args[6]({"event": "responsiveness_sample", "trace_ids": ["a" * 32]})
+        if fail_probe:
+            raise RuntimeError("probe failed")
+
+    def export(port, ids, path, emit):
+        assert state.overrides["opentelemetry_filter"] == "debug"
+        exports.append(ids)
+
+    monkeypatch.setitem(namespace, "run_responsiveness", probe)
+    monkeypatch.setitem(namespace, "retrieve_traces", export)
+    monkeypatch.setattr(namespace["time"], "sleep", lambda _: None)
+    monkeypatch.setattr(namespace["buildkite"], "is_in_buildkite", lambda: False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "test/cluster-spec-sheet").mkdir(parents=True)
+    if fail_probe:
+        with pytest.raises(RuntimeError, match="probe failed"):
+            scenario.run(runner)
+        assert checkpoints == ["before-measurement"]
+    else:
+        scenario.run(runner)
+        assert checkpoints == ["before-measurement", "after-measurement"]
+    assert exports
+    assert all(ids == {"a" * 32} for ids in exports)
+    assert state.overrides == {}
+
+
+def test_trace_controls_close_when_workload_initialization_fails(harness, monkeypatch):
+    from contextlib import contextmanager
+
+    scenario = harness["DdlCatalogScalingScenario"](
+        "views",
+        [1],
+        20,
+        1,
+        responsiveness_seconds=20,
+        read_diagnostic_only=True,
+        trace_kubernetes=("test-context", "runtime", "collector"),
+    )
+    events = []
+
+    @contextmanager
+    def forwards(*args):
+        events.append("opened")
+        try:
+            yield (12345, 12346)
+        finally:
+            events.append("closed")
+
+    namespace = scenario.init.__func__.__globals__
+    monkeypatch.setitem(namespace, "kubernetes_trace_ports", forwards)
+    monkeypatch.setattr(namespace["buildkite"], "is_in_buildkite", lambda: False)
+    scenario.check_trace_runtime = Mock(side_effect=RuntimeError("wrong runtime"))
+    with pytest.raises(RuntimeError, match="wrong runtime"):
+        scenario.init(Mock())
+    assert events == ["opened", "closed"]
