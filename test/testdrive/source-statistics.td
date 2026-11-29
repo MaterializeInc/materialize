@@ -283,17 +283,20 @@ ALTER SYSTEM SET compute_prometheus_introspection_scrape_interval = '1s'
   FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn
   ENVELOPE UPSERT
 
-$ set-from-sql var=rerender-tbl-id
-SELECT id FROM mz_tables WHERE name = 'rerender_tbl'
+$ set-from-sql var=rerender-tbl-global-id
+SELECT g.global_id
+FROM mz_tables t
+JOIN mz_internal.mz_object_global_ids g ON t.id = g.id
+WHERE t.name = 'rerender_tbl'
 
 $ set-from-sql var=rerender-tbl-shard
-SELECT shard_id FROM mz_internal.mz_storage_shards WHERE object_id = '${rerender-tbl-id}'
+SELECT shard_id FROM mz_internal.mz_storage_shards WHERE object_id = '${rerender-tbl-global-id}'
 
 > SET cluster = rerender_cluster
 
 > SELECT metric_name FROM mz_introspection.mz_cluster_prometheus_metrics
   WHERE (metric_name = 'mz_source_row_inserts' AND labels->'shard' = '${rerender-tbl-shard}')
-  OR (metric_name = 'mz_storage_upsert_inserts_total' AND labels->'source_id' = '${rerender-tbl-id}')
+  OR (metric_name = 'mz_storage_upsert_inserts_total' AND labels->'source_id' = '${rerender-tbl-global-id}')
 mz_source_row_inserts
 mz_storage_upsert_inserts_total
 
@@ -307,6 +310,6 @@ $ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=5s
 
 > SELECT metric_name FROM mz_introspection.mz_cluster_prometheus_metrics
   WHERE (metric_name = 'mz_source_row_inserts' AND labels->'shard' = '${rerender-tbl-shard}')
-  OR (metric_name = 'mz_storage_upsert_inserts_total' AND labels->'source_id' = '${rerender-tbl-id}')
+  OR (metric_name = 'mz_storage_upsert_inserts_total' AND labels->'source_id' = '${rerender-tbl-global-id}')
 mz_source_row_inserts
 mz_storage_upsert_inserts_total
