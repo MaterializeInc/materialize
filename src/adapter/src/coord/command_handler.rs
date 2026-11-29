@@ -317,7 +317,7 @@ impl Coordinator {
                     // "commit" pgwire command. Thus, we just generate a default statement
                     // execution context (once statement logging is implemented, this will cause nothing to be logged
                     // when the execution finishes.)
-                    let ctx = ExecuteContext::from_parts(
+                    let mut ctx = ExecuteContext::from_parts(
                         tx,
                         self.internal_cmd_tx.clone(),
                         session,
@@ -336,15 +336,12 @@ impl Coordinator {
                         }
                     };
 
-                    let conn_id = ctx.session().conn_id().clone();
+                    // Sequencing can hand COMMIT to an off-loop continuation that owns
+                    // new cancellation state. Clear the preceding transaction first.
+                    let retire_notify = self.clear_connection(ctx.session().conn_id()).await;
+                    ctx.delay_response_until(retire_notify);
                     self.sequence_plan(ctx, plan, ResolvedIds::empty(), ResolvedIds::empty())
                         .await;
-                    // Part of the Command::Commit contract is that the Coordinator guarantees that
-                    // it has cleared its transaction state for the connection.
-                    let retire_notify = self.clear_connection(&conn_id).await;
-                    // `sequence_plan` has already handled the client response.
-                    // This call only satisfies the internal cleanup contract.
-                    drop(retire_notify);
                 }
 
                 Command::CatalogSnapshot { tx } => {
@@ -1749,22 +1746,19 @@ impl Coordinator {
                     &mut resolved_ids,
                 );
 
-                let purified_stmt =
-                    Statement::CreateMaterializedView(CreateMaterializedViewStatement::<Aug> {
-                        if_exists: cmvs.if_exists,
-                        name: cmvs.name,
-                        columns: cmvs.columns,
-                        replacement_for: cmvs.replacement_for,
-                        in_cluster: cmvs.in_cluster,
-                        in_cluster_replica: cmvs.in_cluster_replica,
-                        query: cmvs.query,
-                        with_options: cmvs.with_options,
-                        as_of: None,
-                    });
-
-                // (Purifying CreateMaterializedView doesn't happen async, so no need to send
-                // `Message::PurifiedStatementReady` here.)
-                (purified_stmt, resolved_ids)
+                let command =
+                    match catalog::command::materialized_view::MaterializedViewStatement::new(
+                        &original_stmt,
+                        &cmvs,
+                        params,
+                        ctx.session().meta(),
+                    ) {
+                        Ok(command) => command,
+                        Err(error) => return ctx.retire(Err(error)),
+                    };
+                self.sequence_create_materialized_view_command(ctx, command)
+                    .await;
+                return;
             }
 
             Statement::ExplainPlan(ExplainPlanStatement {
@@ -1847,6 +1841,7 @@ impl Coordinator {
             Statement::DropObjects(_) => false,
             // Semantic replay validates the current names, dependencies and permissions.
             Statement::CreateView(_)
+            | Statement::CreateMaterializedView(_)
             | Statement::CreateIndex(_)
             | Statement::CreateMetricSink(_)
             | Statement::CreateTable(_)

@@ -460,6 +460,8 @@ pub struct TransactionResult {
 
 #[derive(Debug)]
 pub(crate) enum CommandWork {
+    MaterializedView(Box<super::command::materialized_view::MaterializedViewWork>),
+    FinalizeMaterializedView(Box<super::command::materialized_view::MaterializedViewFinalization>),
     Compute(Box<super::command::compute::ComputeWork>),
     View(super::command::view::ViewPreparation),
     Connection(super::command::connection::ConnectionPreparation),
@@ -470,6 +472,7 @@ pub(crate) enum CommandWork {
 
 #[derive(Debug)]
 pub(crate) enum CommandResponse {
+    MaterializedView(super::command::materialized_view::MaterializedViewResponse),
     Compute(super::command::compute::ComputePreparationResponse),
     View(super::command::view::ViewPreparationResponse),
     Source(mz_sql::pure::SourcePreparationResponse),

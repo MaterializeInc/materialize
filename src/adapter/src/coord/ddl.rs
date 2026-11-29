@@ -48,6 +48,7 @@ use serde_json::json;
 use tracing::{Instrument, Level, event, info_span, warn};
 
 use crate::active_compute_sink::{ActiveComputeSink, ActiveComputeSinkRetireReason};
+use crate::catalog::command::materialized_view;
 use crate::catalog::{DropObjectInfo, Op, TransactionResult};
 use crate::coord::appends::{BuiltinTableAppendCompletion, BuiltinTableAppendNotify};
 use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
@@ -61,6 +62,7 @@ use crate::{AdapterError, ExecuteContext, catalog, flags};
 pub struct PendingSourceStatement {
     ctx: ExecuteContext,
     statement: catalog::command::source_statement::SourceStatement,
+    cancellation: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Debug)]
@@ -500,6 +502,179 @@ impl Coordinator {
         self.prepare_compute_command(pending, 0, request);
     }
 
+    pub(super) async fn sequence_create_materialized_view_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        mut command: materialized_view::MaterializedViewStatement,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let compiled = match command.compile_create(self.catalog().state()) {
+            Ok(compiled) => compiled,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        if let Err(error) = self.prepare_command_execution(
+            &mut ctx,
+            &mz_sql::plan::Plan::CreateMaterializedView(compiled.plan.clone()),
+        ) {
+            return ctx.retire(Err(error));
+        }
+        let ids = match self.allocate_user_id().await {
+            Ok(ids) => ids,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        command.allocate_create(ids);
+        let work = match command.initial_preparation(
+            self.catalog().state(),
+            &self.controller.compute,
+            &compiled,
+        ) {
+            Ok(work) => work,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        if let Some((_, previous)) = self
+            .connection_cancel_watches
+            .insert(ctx.session().conn_id().clone(), (tx, rx.clone()))
+        {
+            if *previous.borrow() {
+                return ctx.retire(Err(AdapterError::Canceled));
+            }
+        }
+        let mut pending = PendingDdlCommit::statement(
+            ctx,
+            crate::ExecuteResponse::CreatedMaterializedView,
+            vec![catalog::command::CatalogCommand::CreateMaterializedView(
+                Arc::new(command),
+            )],
+        );
+        pending.cancellation = Some(rx);
+        self.prepare_materialized_view_command(pending, 0, work);
+    }
+
+    fn finalize_materialized_view_command(
+        &mut self,
+        pending: &PendingDdlCommit,
+        work: &materialized_view::MaterializedViewFinalization,
+    ) -> Result<materialized_view::MaterializedViewFrontiers, AdapterError> {
+        // Finalization reads live controllers, so it cannot finalize a candidate
+        // containing earlier, unpublished commands. MV creation is single-statement.
+        assert!(matches!(
+            pending.context,
+            DdlCommitContext::Statement { .. }
+        ));
+        assert_eq!(pending.commands.len(), 1);
+        if let Some(id) = work.plan.materialized_view.replacement_target {
+            let entry = self.catalog().get_entry(&id);
+            let target = entry.materialized_view().ok_or_else(|| {
+                AdapterError::internal(
+                    "create materialized view",
+                    "replacement target is not a materialized view",
+                )
+            })?;
+            if self.materialized_view_sealed(entry) {
+                return Err(AdapterError::ReplaceMaterializedViewSealed {
+                    name: entry.name().item.clone(),
+                });
+            }
+            let diff = target.desc.latest().diff(&work.desc);
+            if !diff.is_empty() {
+                return Err(AdapterError::ReplacementSchemaMismatch(diff));
+            }
+        }
+        let mut holds = self
+            .txn_read_holds
+            .get(pending.conn_id())
+            .map(|holds| holds.subset(&work.imports))
+            .unwrap_or_default();
+        let missing = work.imports.difference(&holds.id_bundle());
+        let additional = self.acquire_read_holds(&missing);
+        holds.storage_holds.extend(additional.storage_holds);
+        holds.compute_holds.extend(additional.compute_holds);
+        let schedule = work.plan.materialized_view.refresh_schedule.as_ref();
+        if let Some(schedule) = schedule {
+            let since = holds.least_valid_read();
+            for timestamp in &schedule.ats {
+                if !since.less_equal(timestamp) {
+                    return Err(AdapterError::InputNotReadableAtRefreshAtTime(
+                        *timestamp, since,
+                    ));
+                }
+            }
+        }
+        let (dataflow_as_of, storage_as_of, until) =
+            self.select_timestamps(work.imports.clone(), schedule, &holds)?;
+        // Acquire the new input holds before releasing obsolete ones. Transaction
+        // cleanup owns these capabilities through publication or cancellation.
+        self.txn_read_holds.insert(pending.conn_id().clone(), holds);
+        Ok(materialized_view::MaterializedViewFrontiers {
+            dataflow_as_of,
+            storage_as_of,
+            until,
+        })
+    }
+
+    fn prepare_materialized_view_command(
+        &self,
+        mut pending: PendingDdlCommit,
+        index: usize,
+        request: materialized_view::MaterializedViewWork,
+    ) {
+        let repeated = !pending.preparations_started.insert(index);
+        let phase = if request.prepared.is_some() {
+            "materialized_view_notice_refresh"
+        } else if repeated {
+            "materialized_view_repreparation"
+        } else {
+            "materialized_view_preparation"
+        };
+        let canceled_phase = "materialized_view_preparation_canceled";
+        let duration = self
+            .metrics
+            .catalog_transact_phase_seconds
+            .with_label_values(&[phase]);
+        let canceled = self
+            .metrics
+            .catalog_transact_phase_seconds
+            .with_label_values(&[canceled_phase]);
+        let started = Instant::now();
+        let future = request.execute(
+            self.catalog(),
+            self.optimizer_metrics(),
+            Arc::clone(&self.transient_id_gen),
+            pending.conn_id().clone(),
+        );
+        let tx = self.internal_cmd_tx.clone();
+        let otel_ctx = OpenTelemetryContext::obtain();
+        task::spawn(
+            || "ddl_materialized_view_preparation",
+            async move {
+                let mut cancellation = pending
+                    .cancellation
+                    .clone()
+                    .expect("materialized view preparation is cancelable");
+                tokio::select! {
+                    response = future => {
+                        pending.responses.insert(
+                            index, catalog::CommandResponse::MaterializedView(
+                                materialized_view::MaterializedViewResponse::Prepared(response),
+                            ),
+                        );
+                    }
+                    _ = cancellation.wait_for(|canceled| *canceled) => {
+                        canceled.observe(started.elapsed().as_secs_f64());
+                    }
+                }
+                duration.observe(started.elapsed().as_secs_f64());
+                if let Err(error) = tx.send(Message::DdlCommandsReady { pending, otel_ctx }) {
+                    warn!(
+                        "internal_cmd_rx dropped before materialized view preparation completed: {error:?}"
+                    );
+                }
+            }
+            .instrument(tracing::Span::current()),
+        );
+    }
+
     fn prepare_compute_command(
         &self,
         mut pending: PendingDdlCommit,
@@ -643,8 +818,16 @@ impl Coordinator {
             ctx.session().meta(),
             (self.catalog().config().now)(),
         );
-        self.sequence_source_statement_ready(PendingSourceStatement { ctx, statement }, None)
-            .await;
+        let (_, cancellation) = self
+            .connection_cancel_watches
+            .entry(ctx.session().conn_id().clone())
+            .or_insert_with(|| tokio::sync::watch::channel(false));
+        let pending = PendingSourceStatement {
+            ctx,
+            statement,
+            cancellation: cancellation.clone(),
+        };
+        self.sequence_source_statement_ready(pending, None).await;
     }
 
     pub(super) async fn sequence_source_statement_ready(
@@ -653,6 +836,9 @@ impl Coordinator {
         mut response: Option<mz_sql::pure::SourcePreparationResponse>,
     ) {
         use catalog::command::source_statement::{SourceCommand, SourceResolution};
+        if *pending.cancellation.borrow() || pending.cancellation.has_changed().is_err() {
+            return pending.ctx.retire(Err(AdapterError::Canceled));
+        }
         if self.controller.read_only() {
             return pending.ctx.retire(Err(AdapterError::ReadOnly));
         }
@@ -776,6 +962,20 @@ impl Coordinator {
                 session.add_notice(crate::AdapterNotice::ObjectAlreadyExists {
                     name: name.to_owned(),
                     ty: command.object_type(),
+                });
+            } else {
+                crate::coord::sequencer::emit_optimizer_notices(
+                    &*self.catalog,
+                    session,
+                    command.optimizer_notices(),
+                );
+            }
+        }
+        if let catalog::command::CatalogCommand::CreateMaterializedView(command) = command {
+            if let Some(name) = command.skipped_name() {
+                session.add_notice(crate::AdapterNotice::ObjectAlreadyExists {
+                    name: name.to_owned(),
+                    ty: "materialized view",
                 });
             } else {
                 crate::coord::sequencer::emit_optimizer_notices(
@@ -1023,6 +1223,13 @@ impl Coordinator {
     }
 
     pub(super) async fn sequence_ddl_commit(&mut self, mut pending: PendingDdlCommit) {
+        if pending.cancellation.is_none() {
+            let (_, rx) = self
+                .connection_cancel_watches
+                .entry(pending.conn_id().clone())
+                .or_insert_with(|| tokio::sync::watch::channel(false));
+            pending.cancellation = Some(rx.clone());
+        }
         // Cancellation can abandon preparation, but must not interrupt publication
         // after this handler starts durable commit.
         if pending
@@ -1075,6 +1282,25 @@ impl Coordinator {
                 Ok(()) => break Ok(()),
                 Err(catalog::CommandExecutionError::Error(error)) => break Err(error),
                 Err(catalog::CommandExecutionError::Pending { index, work }) => match work {
+                    catalog::CommandWork::MaterializedView(request) => {
+                        self.release_ddl_lock(guard);
+                        self.prepare_materialized_view_command(pending, index, *request);
+                        return;
+                    }
+                    catalog::CommandWork::FinalizeMaterializedView(work) => {
+                        let frontiers = self.finalize_materialized_view_command(&pending, &work);
+                        pending.responses.insert(
+                            index,
+                            catalog::CommandResponse::MaterializedView(
+                                materialized_view::MaterializedViewResponse::Finalized(
+                                    materialized_view::MaterializedViewFinalizationResult {
+                                        request: work.request,
+                                        frontiers,
+                                    },
+                                ),
+                            ),
+                        );
+                    }
                     catalog::CommandWork::Compute(request) => {
                         self.release_ddl_lock(guard);
                         self.prepare_compute_command(pending, index, *request);
@@ -1102,6 +1328,7 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::CreateView(_)
                             | catalog::command::CatalogCommand::CreateTable(_)
                             | catalog::command::CatalogCommand::CreateCompute(_)
+                            | catalog::command::CatalogCommand::CreateMaterializedView(_)
                             | catalog::command::CatalogCommand::DropObjects(_)
                             | catalog::command::CatalogCommand::CreateNamespace(_)
                             | catalog::command::CatalogCommand::Metadata(_) => {

@@ -29,6 +29,7 @@ pub(crate) mod connection;
 pub(crate) mod drop;
 #[cfg(test)]
 mod drop_tests;
+pub(crate) mod materialized_view;
 pub(crate) mod metadata;
 pub(crate) mod namespace;
 pub(crate) mod source;
@@ -62,6 +63,7 @@ pub enum CatalogCommand {
     CreateView(Arc<view::ViewStatement>),
     CreateTable(Arc<table::TableStatement>),
     CreateCompute(Arc<compute::ComputeStatement>),
+    CreateMaterializedView(Arc<materialized_view::MaterializedViewStatement>),
     CreateNamespace(Arc<namespace::NamespaceStatement>),
     Metadata(Arc<metadata::MetadataStatement>),
     Source(Arc<source_statement::SourceCommand>),
@@ -87,6 +89,19 @@ impl CatalogCommand {
         response: Option<CommandResponse>,
     ) -> Result<CommandExecution<'_>, CommandExecutionError> {
         match self {
+            Self::CreateMaterializedView(command) => {
+                let response = match response {
+                    Some(CommandResponse::MaterializedView(response)) => Some(response),
+                    None => None,
+                    Some(_) => unreachable!("response belongs to its command"),
+                };
+                let compute = compute.ok_or_else(|| {
+                    AdapterError::Internal(
+                        "materialized view command requires live compute membership".into(),
+                    )
+                })?;
+                Arc::make_mut(command).compile(state, compute, index, response)
+            }
             Self::DropObjects(command) => {
                 assert!(
                     response.is_none(),
@@ -174,7 +189,8 @@ impl CatalogCommand {
                     Some(
                         CommandResponse::Source(_)
                         | CommandResponse::View(_)
-                        | CommandResponse::Compute(_),
+                        | CommandResponse::Compute(_)
+                        | CommandResponse::MaterializedView(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -230,7 +246,8 @@ impl CatalogCommand {
                         CommandResponse::Source(_)
                         | CommandResponse::ConnectionSecret(_)
                         | CommandResponse::View(_)
-                        | CommandResponse::Compute(_),
+                        | CommandResponse::Compute(_)
+                        | CommandResponse::MaterializedView(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -282,7 +299,8 @@ impl CatalogCommand {
                         CommandResponse::Connection(_)
                         | CommandResponse::ConnectionSecret(_)
                         | CommandResponse::View(_)
-                        | CommandResponse::Compute(_),
+                        | CommandResponse::Compute(_)
+                        | CommandResponse::MaterializedView(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -317,6 +335,7 @@ impl CatalogCommand {
             Self::CreateView(command) => command.notices(),
             Self::CreateTable(command) => command.notices(),
             Self::CreateCompute(command) => command.notices(),
+            Self::CreateMaterializedView(command) => command.notices(),
             Self::DropObjects(command) => command.notices(),
             Self::CreateNamespace(command) => command.notices(),
             Self::Metadata(command) => command.notices(),
