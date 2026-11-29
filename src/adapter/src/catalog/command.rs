@@ -52,6 +52,13 @@ use crate::catalog::{CatalogState, CommandExecutionError, CommandResponse, Comma
 use crate::session::SessionMeta;
 use crate::{AdapterError, AdapterNotice};
 
+/// Live services available while compiling against a transaction candidate.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CommandContext<'a> {
+    pub compute: Option<&'a mz_compute_client::controller::ComputeController>,
+    pub scoped_frontend: Option<&'a crate::config::SystemParameterFrontend>,
+}
+
 #[derive(Clone, Debug)]
 pub enum CatalogCommand {
     DropObjects(Arc<drop::DropStatement>),

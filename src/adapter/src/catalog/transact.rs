@@ -506,7 +506,7 @@ enum TransactionOperations<'a> {
     Commands {
         commands: &'a mut [super::command::CatalogCommand],
         responses: &'a mut BTreeMap<usize, CommandResponse>,
-        compute: Option<&'a mz_compute_client::controller::ComputeController>,
+        context: super::command::CommandContext<'a>,
     },
 }
 
@@ -804,7 +804,7 @@ impl Catalog {
     pub(crate) async fn transact_commands(
         &mut self,
         storage_collections: Option<&mut Arc<dyn StorageCollections + Send + Sync>>,
-        compute: Option<&mz_compute_client::controller::ComputeController>,
+        context: super::command::CommandContext<'_>,
         oracle_write_ts: mz_repr::Timestamp,
         session: Option<&ConnMeta>,
         commands: &mut [super::command::CatalogCommand],
@@ -830,7 +830,7 @@ impl Catalog {
             TransactionOperations::Commands {
                 commands,
                 responses,
-                compute,
+                context,
             },
             &mut builtin_table_updates,
             &mut catalog_updates,
@@ -1105,9 +1105,9 @@ impl Catalog {
 
         let mut updates = Vec::new();
 
-        let compute = match &operations {
-            TransactionOperations::Commands { compute, .. } => *compute,
-            TransactionOperations::Raw(_) => None,
+        let context = match &operations {
+            TransactionOperations::Commands { context, .. } => *context,
+            TransactionOperations::Raw(_) => super::command::CommandContext::default(),
         };
         let (groups, mut responses): (std::collections::VecDeque<_>, _) = match operations {
             TransactionOperations::Raw(ops) => {
@@ -1136,7 +1136,7 @@ impl Catalog {
                     let response = responses
                         .as_mut()
                         .and_then(|responses| responses.remove(&index));
-                    command.compile(&preliminary_state, compute, index, response)?
+                    command.compile(&preliminary_state, context.compute, index, response)?
                 }
             };
             if let Some(ops) = execution.collision_probe_ops() {
@@ -1163,7 +1163,12 @@ impl Catalog {
                 };
                 execution = remaining;
             }
-            let ops = execution.take_ops();
+            let mut ops = execution.take_ops();
+            if let Some(scoped_op) =
+                preliminary_state.scoped_overrides_create_op(&ops, context.scoped_frontend)
+            {
+                ops.push(scoped_op);
+            }
             for op in &ops {
                 if let Op::CreateItem { id, item, .. } = op {
                     if let (Some(mir), Some(lir), Some(metainfo)) = (
