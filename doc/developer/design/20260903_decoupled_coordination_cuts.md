@@ -48,3 +48,4 @@
 | Remove seven branch-added caught-up readiness tests while retaining the four inherited replica-health tests and live deployment workflows | Approved and committed | 380 |
 | Remove the branch-added written metric plan test fixture while retaining the production plan builder and live workflows | Approved and committed | 386 |
 | Remove five branch-added standalone table writer tests and their test-only writer constructors, preserving catalog recovery and write-conflict tests | Approved and committed | 495 |
+| Remove eight adapter read-protection publication tests and their synthetic input helpers, retaining the cancellation test and live publication workflows | Approved and committed | 422 |
