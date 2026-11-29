@@ -7,7 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,26 +29,20 @@ use mz_ore::task::{self, JoinHandle, spawn};
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{instrument, soft_panic_or_log};
 use mz_repr::adt::jsonb::Jsonb;
-use mz_repr::adt::mz_acl_item::MzAclItem;
 use mz_repr::explain::{ExprHumanizerExt, TransientItem};
-use mz_repr::role_id::RoleId;
 use mz_repr::{CatalogItemId, Datum, GlobalId, RelationDesc, Row, Timestamp};
 use mz_sql::ast::{CreateSinkOption, CreateSinkOptionName};
 use mz_sql::catalog::{
     CatalogCluster, CatalogClusterReplica, CatalogError, CatalogItem as SqlCatalogItem,
     CatalogRole, CatalogSchema, CatalogTypeDetails, ErrorMessageObjectDescription, ObjectType,
-    SessionCatalog,
 };
-use mz_sql::names::{
-    ObjectId, QualifiedItemName, ResolvedDatabaseSpecifier, ResolvedIds, ResolvedItemName,
-    SchemaSpecifier, SystemObjectId,
-};
+use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds, ResolvedItemName};
 use mz_sql::plan::AlterMaterializedViewApplyReplacementPlan;
 use mz_storage_types::sinks::StorageSinkDesc;
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
     AlterConnectionAction, AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee,
-    ExplaineeStatement, SideEffectingFunc, UpdatePrivilege,
+    ExplaineeStatement, SideEffectingFunc,
 };
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{
@@ -71,7 +64,7 @@ use tracing::{Instrument, Span, info, warn};
 
 use crate::active_compute_sink::ActiveComputeSink;
 use crate::catalog::command::drop::DropOps;
-use crate::catalog::{self, Catalog, CatalogState, UpdatePrivilegeVariant};
+use crate::catalog::{self, Catalog, CatalogState};
 use crate::command::ExecuteResponse;
 use crate::coord::appends::{BuiltinTableAppendNotify, PendingWriteTxn, UserWriteResponder};
 use crate::coord::sequencer::emit_optimizer_notices;
@@ -1793,201 +1786,6 @@ impl Coordinator {
                 ctx.retire(Err(AdapterError::Internal(msg.into())));
             }
         }
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_grant_privileges(
-        &mut self,
-        session: &Session,
-        plan::GrantPrivilegesPlan {
-            update_privileges,
-            grantees,
-        }: plan::GrantPrivilegesPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        self.sequence_update_privileges(
-            session,
-            update_privileges,
-            grantees,
-            UpdatePrivilegeVariant::Grant,
-        )
-        .await
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_revoke_privileges(
-        &mut self,
-        session: &Session,
-        plan::RevokePrivilegesPlan {
-            update_privileges,
-            revokees,
-        }: plan::RevokePrivilegesPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        self.sequence_update_privileges(
-            session,
-            update_privileges,
-            revokees,
-            UpdatePrivilegeVariant::Revoke,
-        )
-        .await
-    }
-
-    #[instrument]
-    async fn sequence_update_privileges(
-        &mut self,
-        session: &Session,
-        update_privileges: Vec<UpdatePrivilege>,
-        grantees: Vec<RoleId>,
-        variant: UpdatePrivilegeVariant,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let mut ops = Vec::with_capacity(update_privileges.len());
-        let mut warnings = Vec::new();
-        let catalog = self.catalog().for_session(session);
-
-        for UpdatePrivilege {
-            acl_mode,
-            target_id,
-            grantor,
-            acl_from_all,
-        } in update_privileges
-        {
-            let actual_object_type = catalog.get_system_object_type(&target_id);
-            // For all relations we allow all applicable table privileges, but send a warning if the
-            // privilege isn't actually applicable to the object type. We skip the warning when the
-            // user used the `ALL [PRIVILEGES]` shorthand: the user did not explicitly name a
-            // non-applicable privilege, and via PostgreSQL-compatible `ON TABLE <view>` syntax
-            // `ALL` deliberately expands to the full table set.
-            if actual_object_type.is_relation() && !acl_from_all {
-                let applicable_privileges = rbac::all_object_privileges(actual_object_type);
-                let non_applicable_privileges = acl_mode.difference(applicable_privileges);
-                if !non_applicable_privileges.is_empty() {
-                    let object_description =
-                        ErrorMessageObjectDescription::from_sys_id(&target_id, &catalog);
-                    warnings.push(AdapterNotice::NonApplicablePrivilegeTypes {
-                        non_applicable_privileges,
-                        object_description,
-                    })
-                }
-            }
-
-            if let SystemObjectId::Object(object_id) = &target_id {
-                self.catalog()
-                    .ensure_not_reserved_object(object_id, session.conn_id())?;
-            }
-
-            let privileges = self
-                .catalog()
-                .get_privileges(&target_id, session.conn_id())
-                // Should be unreachable since the parser will refuse to parse grant/revoke
-                // statements on objects without privileges.
-                .ok_or(AdapterError::Unsupported(
-                    "GRANTs/REVOKEs on an object type with no privileges",
-                ))?;
-
-            // Collect every grantee's change to this target into one op, so a bulk grant/revoke
-            // touching one object is a single durable write rather than one per grantee.
-            let mut target_privileges = Vec::with_capacity(grantees.len());
-            for grantee in &grantees {
-                self.catalog().ensure_not_system_role(grantee)?;
-                self.catalog().ensure_not_predefined_role(grantee)?;
-                let existing_privilege = privileges
-                    .get_acl_item(grantee, &grantor)
-                    .map(Cow::Borrowed)
-                    .unwrap_or_else(|| Cow::Owned(MzAclItem::empty(*grantee, grantor)));
-
-                // Skip grantees for which the grant/revoke would be a no-op.
-                let changes = match variant {
-                    UpdatePrivilegeVariant::Grant => {
-                        !existing_privilege.acl_mode.contains(acl_mode)
-                    }
-                    UpdatePrivilegeVariant::Revoke => !existing_privilege
-                        .acl_mode
-                        .intersection(acl_mode)
-                        .is_empty(),
-                };
-                if changes {
-                    target_privileges.push(MzAclItem {
-                        grantee: *grantee,
-                        grantor,
-                        acl_mode,
-                    });
-                }
-            }
-            if !target_privileges.is_empty() {
-                ops.push(catalog::Op::UpdatePrivilege {
-                    target_id: target_id.clone(),
-                    privileges: target_privileges,
-                    variant,
-                });
-            }
-        }
-
-        if ops.is_empty() {
-            session.add_notices(warnings);
-            return Ok(variant.into());
-        }
-
-        let res = self
-            .catalog_transact(Some(session), ops)
-            .await
-            .map(|_| match variant {
-                UpdatePrivilegeVariant::Grant => ExecuteResponse::GrantedPrivilege,
-                UpdatePrivilegeVariant::Revoke => ExecuteResponse::RevokedPrivilege,
-            });
-        if res.is_ok() {
-            session.add_notices(warnings);
-        }
-        res
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_alter_default_privileges(
-        &mut self,
-        session: &Session,
-        plan::AlterDefaultPrivilegesPlan {
-            privilege_objects,
-            privilege_acl_items,
-            is_grant,
-        }: plan::AlterDefaultPrivilegesPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let mut ops = Vec::with_capacity(privilege_objects.len() * privilege_acl_items.len());
-        let variant = if is_grant {
-            UpdatePrivilegeVariant::Grant
-        } else {
-            UpdatePrivilegeVariant::Revoke
-        };
-        for privilege_object in &privilege_objects {
-            self.catalog()
-                .ensure_not_system_role(&privilege_object.role_id)?;
-            self.catalog()
-                .ensure_not_predefined_role(&privilege_object.role_id)?;
-            if let Some(database_id) = privilege_object.database_id {
-                self.catalog()
-                    .ensure_not_reserved_object(&database_id.into(), session.conn_id())?;
-            }
-            if let Some(schema_id) = privilege_object.schema_id {
-                let database_spec: ResolvedDatabaseSpecifier = privilege_object.database_id.into();
-                let schema_spec: SchemaSpecifier = schema_id.into();
-
-                self.catalog().ensure_not_reserved_object(
-                    &(database_spec, schema_spec).into(),
-                    session.conn_id(),
-                )?;
-            }
-            for privilege_acl_item in &privilege_acl_items {
-                self.catalog()
-                    .ensure_not_system_role(&privilege_acl_item.grantee)?;
-                self.catalog()
-                    .ensure_not_predefined_role(&privilege_acl_item.grantee)?;
-                ops.push(catalog::Op::UpdateDefaultPrivilege {
-                    privilege_object: privilege_object.clone(),
-                    privilege_acl_item: privilege_acl_item.clone(),
-                    variant,
-                })
-            }
-        }
-
-        self.catalog_transact(Some(session), ops).await?;
-        Ok(ExecuteResponse::AlteredDefaultPrivileges)
     }
 
     #[instrument]
