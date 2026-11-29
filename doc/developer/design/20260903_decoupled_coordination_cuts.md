@@ -47,3 +47,4 @@
 | Remove the branch-added group-commit ordering test and its private event and payload recordings | Approved and committed | 119 |
 | Remove seven branch-added caught-up readiness tests while retaining the four inherited replica-health tests and live deployment workflows | Approved and committed | 380 |
 | Remove the branch-added written metric plan test fixture while retaining the production plan builder and live workflows | Approved and committed | 386 |
+| Remove five branch-added standalone table writer tests and their test-only writer constructors, preserving catalog recovery and write-conflict tests | Approved and committed | 495 |
