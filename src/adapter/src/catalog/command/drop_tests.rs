@@ -17,7 +17,7 @@ use mz_sql::catalog::{
     DefaultPrivilegeAclItem, DefaultPrivilegeObject, ObjectType, RoleAttributesRaw,
 };
 use mz_sql::names::{ObjectId, ResolvedDatabaseSpecifier, SystemObjectId};
-use mz_sql::plan::Params;
+use mz_sql::plan::{Params, Plan};
 use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
 
 use super::CatalogCommand;
@@ -429,7 +429,7 @@ async fn failing_drop_rolls_back_prior_creates_and_drops() {
         let plan = drop_statement(&session, "original_table")
             .plan(catalog.state())
             .expect("rolled-back drop preserves original binding");
-        assert_eq!(plan.drop_ids, vec![ObjectId::Item(original_id)]);
+        assert!(matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)]));
         assert!(
             drop_statement(&session, "new_table")
                 .plan(catalog.state())
@@ -449,7 +449,7 @@ async fn drop_replans_reused_name_and_preserves_renamed_original() {
         commit(&mut catalog, &mut [create]).await;
         let mut drop = drop_statement(&session, "reused_table");
         let plan = drop.plan(catalog.state()).expect("plan original drop");
-        assert_eq!(plan.drop_ids, vec![ObjectId::Item(original_id)]);
+        assert!(matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)]));
 
         let current_full_name =
             catalog.resolve_full_name(catalog.get_entry(&original_id).name(), None);
@@ -482,11 +482,109 @@ async fn drop_replans_reused_name_and_preserves_renamed_original() {
         let plan = drop_statement(&session, "renamed_table")
             .plan(catalog.state())
             .expect("renamed original remains addressable");
-        assert_eq!(plan.drop_ids, vec![ObjectId::Item(original_id)]);
+        assert!(matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)]));
         assert!(
             drop_statement(&session, "reused_table")
                 .plan(catalog.state())
                 .is_err()
+        );
+        catalog.expire().await;
+    })
+    .await;
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
+async fn drop_owned_rechecks_ownership_and_privileges() {
+    Catalog::with_debug(|mut catalog| async move {
+        let session = session();
+        transact_ops(
+            &mut catalog,
+            vec![Op::CreateRole {
+                name: "cleanup_role".into(),
+                attributes: RoleAttributesRaw::new(),
+            }],
+        )
+        .await;
+        let role = catalog
+            .try_get_role_by_name("cleanup_role")
+            .expect("cleanup role")
+            .id;
+        let (original, original_id) = table_command(&catalog, &session, "original_owned").await;
+        let (replacement, replacement_id) = table_command(&catalog, &session, "new_owned").await;
+        let (granted, granted_id) = table_command(&catalog, &session, "granted_table").await;
+        commit(&mut catalog, &mut [original, replacement, granted]).await;
+        transact_ops(
+            &mut catalog,
+            vec![Op::UpdateOwner {
+                id: ObjectId::Item(original_id),
+                new_owner: role,
+            }],
+        )
+        .await;
+        let mut drop = drop_sql(&session, "DROP OWNED BY cleanup_role");
+        drop.compile(catalog.state(), None)
+            .expect("capture original owned objects");
+        let privilege = MzAclItem {
+            grantee: role,
+            grantor: MZ_SYSTEM_ROLE_ID,
+            acl_mode: AclMode::SELECT,
+        };
+        transact_ops(
+            &mut catalog,
+            vec![
+                Op::UpdateOwner {
+                    id: ObjectId::Item(original_id),
+                    new_owner: MZ_SYSTEM_ROLE_ID,
+                },
+                Op::UpdateOwner {
+                    id: ObjectId::Item(replacement_id),
+                    new_owner: role,
+                },
+                Op::UpdatePrivilege {
+                    target_id: SystemObjectId::Object(ObjectId::Item(granted_id)),
+                    privileges: vec![privilege],
+                    variant: UpdatePrivilegeVariant::Grant,
+                },
+            ],
+        )
+        .await;
+        let revision = catalog.transient_revision();
+        let ts = catalog.current_upper().await;
+        let mut failed = [
+            CatalogCommand::DropObjects(Arc::new(drop.clone())),
+            CatalogCommand::DropObjects(Arc::new(drop_statement(&session, "missing_after_owned"))),
+        ];
+        let failure = catalog
+            .transact_commands(None, None, ts, None, &mut failed, &mut BTreeMap::new())
+            .await;
+        let Err(CommandExecutionError::Error(error)) = failure else {
+            panic!("missing final target must abort the command batch");
+        };
+        assert!(error.to_string().contains("missing_after_owned"));
+        assert_eq!(catalog.transient_revision(), revision);
+        assert!(catalog.try_get_entry(&replacement_id).is_some());
+        assert!(
+            catalog
+                .get_entry(&granted_id)
+                .privileges()
+                .all_values()
+                .any(|acl| acl == &privilege)
+        );
+
+        commit(
+            &mut catalog,
+            &mut [CatalogCommand::DropObjects(Arc::new(drop))],
+        )
+        .await;
+        assert!(catalog.try_get_entry(&original_id).is_some());
+        assert!(catalog.try_get_entry(&replacement_id).is_none());
+        assert!(
+            !catalog
+                .get_entry(&granted_id)
+                .privileges()
+                .all_values()
+                .any(|acl| acl == &privilege)
         );
         catalog.expire().await;
     })

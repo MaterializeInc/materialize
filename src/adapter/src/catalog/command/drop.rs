@@ -7,14 +7,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! DROP OBJECTS resolves names, dependency expansion, privileges and physical readers at commit.
+//! Drop commands resolve names, dependency expansion, privileges and physical readers at commit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mz_catalog::memory::objects::Index;
 use mz_compute_client::controller::ComputeController;
-use mz_repr::adt::mz_acl_item::PrivilegeMap;
+use mz_repr::adt::mz_acl_item::{MzAclItem, PrivilegeMap};
 use mz_repr::explain::ExprHumanizer;
 use mz_repr::role_id::RoleId;
 use mz_repr::{CatalogItemId, GlobalId};
@@ -24,7 +24,7 @@ use mz_sql::catalog::{
     CatalogSchema, ErrorMessageObjectDescription, SessionCatalog,
 };
 use mz_sql::names::{ObjectId, ResolvedDatabaseSpecifier, SchemaSpecifier, SystemObjectId};
-use mz_sql::plan::{DropObjectsPlan, Params, Plan, PlanNotice};
+use mz_sql::plan::{Params, Plan, PlanNotice};
 use mz_sql::session::metadata::SessionMetadata;
 
 use crate::catalog::{CatalogState, ConnCatalog, DropObjectInfo, Op, UpdatePrivilegeVariant};
@@ -68,7 +68,7 @@ impl DropStatement {
         }
     }
 
-    pub(crate) fn plan(&mut self, state: &CatalogState) -> Result<DropObjectsPlan, AdapterError> {
+    pub(crate) fn plan(&mut self, state: &CatalogState) -> Result<Plan, AdapterError> {
         self.adapter_notices.clear();
         self.committed_notices.clear();
         self.index_notices = IndexDropNotices::default();
@@ -76,10 +76,10 @@ impl DropStatement {
             super::plan_command_with_notices(state, &self.statement, &self.params, &self.session);
         self.notices = notices;
         let (plan, _) = result?;
-        let Plan::DropObjects(plan) = plan else {
-            return Err(AdapterError::Unsupported("non-DROP OBJECTS intent"));
-        };
-        Ok(plan)
+        match plan {
+            Plan::DropObjects(_) | Plan::DropOwned(_) => Ok(plan),
+            _ => Err(AdapterError::Unsupported("non-drop intent")),
+        }
     }
 
     pub(super) fn compile(
@@ -90,24 +90,90 @@ impl DropStatement {
         let plan = self.plan(state)?;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let humanizer = state.for_session_metadata(&*self.session, tx);
-        self.index_notices = check_index_dependents(state, &humanizer, compute, &plan.drop_ids)?;
-        let referenced: BTreeSet<_> = plan.referenced_ids.iter().collect();
-        let objects: Vec<_> = plan
-            .drop_ids
-            .iter()
-            .filter(|id| !referenced.contains(id))
-            .map(|id| ErrorMessageObjectDescription::from_id(id, &humanizer).to_string())
-            .collect();
-        self.adapter_notices.clear();
+        let (drop_ids, cascade, mut ops, objects) = match plan {
+            Plan::DropObjects(plan) => {
+                let referenced: BTreeSet<_> = plan.referenced_ids.iter().collect();
+                let objects: Vec<_> = plan
+                    .drop_ids
+                    .iter()
+                    .filter(|id| !referenced.contains(id))
+                    .map(|id| ErrorMessageObjectDescription::from_id(id, &humanizer).to_string())
+                    .collect();
+                (plan.drop_ids, plan.cascade, Vec::new(), objects)
+            }
+            Plan::DropOwned(plan) => {
+                for role_id in &plan.role_ids {
+                    state.ensure_not_reserved_role(role_id)?;
+                }
+
+                let mut privilege_revokes = plan.privilege_revokes;
+
+                // Make sure this stays in sync with the beginning of `rbac::check_plan`.
+                let session = &*self.session;
+                let session_catalog = &humanizer;
+                if mz_sql::rbac::is_rbac_enabled_for_session(session_catalog.system_vars(), session)
+                    && !session.is_superuser()
+                {
+                    let role_membership =
+                        session_catalog.collect_role_membership(session.current_role_id());
+                    let invalid_revokes: BTreeSet<_> = privilege_revokes
+                        .extract_if(.., |(_, privilege)| {
+                            !role_membership.contains(&privilege.grantor)
+                        })
+                        .map(|(object_id, _)| object_id)
+                        .collect();
+                    for invalid_revoke in invalid_revokes {
+                        let object_description = ErrorMessageObjectDescription::from_sys_id(
+                            &invalid_revoke,
+                            session_catalog,
+                        );
+                        self.adapter_notices
+                            .push(AdapterNotice::CannotRevoke { object_description });
+                    }
+                }
+
+                // Group revokes by target so each object is rewritten once, not once per privilege.
+                let mut privilege_revokes_by_target: BTreeMap<SystemObjectId, Vec<MzAclItem>> =
+                    BTreeMap::new();
+                for (object_id, privilege) in privilege_revokes {
+                    privilege_revokes_by_target
+                        .entry(object_id)
+                        .or_default()
+                        .push(privilege);
+                }
+                let privilege_revoke_ops =
+                    privilege_revokes_by_target
+                        .into_iter()
+                        .map(|(target_id, privileges)| Op::UpdatePrivilege {
+                            target_id,
+                            privileges,
+                            variant: UpdatePrivilegeVariant::Revoke,
+                        });
+                let default_privilege_revoke_ops = plan.default_privilege_revokes.into_iter().map(
+                    |(privilege_object, privilege_acl_item)| Op::UpdateDefaultPrivilege {
+                        privilege_object,
+                        privilege_acl_item,
+                        variant: UpdatePrivilegeVariant::Revoke,
+                    },
+                );
+                let ops = privilege_revoke_ops
+                    .chain(default_privilege_revoke_ops)
+                    .collect();
+                (plan.drop_ids, plan.cascade, ops, Vec::new())
+            }
+            _ => unreachable!("drop plan validated"),
+        };
+        self.index_notices = check_index_dependents(state, &humanizer, compute, &drop_ids)?;
         if !objects.is_empty() {
             self.adapter_notices
                 .push(AdapterNotice::CascadeDroppedObject { objects });
         }
         let DropOps {
-            ops,
+            ops: drop_ops,
             dropped_active_db,
             dropped_active_cluster,
-        } = drop_objects_ops(state, &*self.session, plan.drop_ids, plan.cascade)?;
+        } = drop_objects_ops(state, &*self.session, drop_ids, cascade)?;
+        ops.extend(drop_ops);
         if dropped_active_db {
             self.committed_notices
                 .push(AdapterNotice::DroppedActiveDatabase {

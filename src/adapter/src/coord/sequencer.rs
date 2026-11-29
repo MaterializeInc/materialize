@@ -272,9 +272,10 @@ impl Coordinator {
                     let result = self.sequence_drop_objects(&mut ctx, plan).await;
                     ctx.retire(result);
                 }
-                Plan::DropOwned(plan) => {
-                    let result = self.sequence_drop_owned(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
+                Plan::DropOwned(_) => {
+                    let msg = "DROP OWNED must execute as a catalog command";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.to_owned())));
                 }
                 Plan::EmptyQuery => {
                     ctx.retire(Ok(ExecuteResponse::EmptyQuery));

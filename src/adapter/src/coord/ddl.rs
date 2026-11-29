@@ -305,10 +305,14 @@ impl Coordinator {
                 return ctx.retire(Err(error));
             }
         };
-        let response = crate::ExecuteResponse::DroppedObject(plan.object_type);
-        if let Err(error) =
-            self.prepare_command_execution(&mut ctx, &mz_sql::plan::Plan::DropObjects(plan))
-        {
+        let response = match &plan {
+            mz_sql::plan::Plan::DropObjects(plan) => {
+                crate::ExecuteResponse::DroppedObject(plan.object_type)
+            }
+            mz_sql::plan::Plan::DropOwned(_) => crate::ExecuteResponse::DroppedOwned,
+            _ => unreachable!("drop plan validated"),
+        };
+        if let Err(error) = self.prepare_command_execution(&mut ctx, &plan) {
             ctx.session()
                 .add_notices(command.notices().iter().cloned().map(Into::into));
             return ctx.retire(Err(error));
