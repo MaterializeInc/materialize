@@ -148,6 +148,39 @@ fn json_param_value(value: &JsonValue) -> Option<String> {
 }
 
 impl SystemParameterFrontend {
+    /// Creates an evaluator and its in-memory flag update handle.
+    #[cfg(test)]
+    pub(crate) async fn for_scoped_tests() -> (Self, ld::TestData) {
+        let data = ld::TestData::new();
+        let config = ld::ConfigBuilder::new("scoped-command-test")
+            .data_source(&data)
+            .event_processor(&ld::NullEventProcessorBuilder::new())
+            .build()
+            .expect("test SDK configuration");
+        let client = ld::Client::build(config).expect("test SDK client");
+        client.start_with_default_executor();
+        assert_eq!(
+            client
+                .wait_for_initialization(Duration::from_secs(10))
+                .await,
+            Some(true)
+        );
+        let env_id = EnvironmentId::for_tests();
+        let build_info = &mz_build_info::DUMMY_BUILD_INFO;
+        let frontend = Self {
+            client: SystemParameterFrontendClient::LaunchDarkly {
+                client: Arc::new(client),
+                ctx: ld_ctx(&env_id, build_info, None, None).expect("test environment context"),
+            },
+            key_map: BTreeMap::new(),
+            env_id,
+            build_info,
+            metrics: Metrics::register_into(&mz_ore::metrics::MetricsRegistry::new()),
+            config_file: Mutex::new(None),
+        };
+        (frontend, data)
+    }
+
     /// Create a new [SystemParameterFrontend] initialize.
     ///
     /// This will create and initialize an [ld::Client] instance. The

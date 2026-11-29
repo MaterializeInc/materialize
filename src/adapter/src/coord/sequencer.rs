@@ -208,15 +208,8 @@ impl Coordinator {
                     }
                     ctx.retire(result);
                 }
-                Plan::CreateCluster(plan) => {
-                    let result = self.sequence_create_cluster(ctx.session(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::CreateClusterReplica(plan) => {
-                    let result = self
-                        .sequence_create_cluster_replica(ctx.session(), plan)
-                        .await;
-                    ctx.retire(result);
+                Plan::CreateCluster(_) | Plan::CreateClusterReplica(_) => {
+                    unreachable!("cluster creation uses semantic catalog commands")
                 }
                 Plan::CreateTable(plan) => {
                     if matches!(
