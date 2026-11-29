@@ -51,8 +51,6 @@ The migration into the implications framework is incremental and unfinished.
 These older patterns still exist and are legacy. Do not add new side-effect
 logic to them. Extend the implications framework instead.
 
-- Cluster status bookkeeping in `catalog_transact_inner` still scans input
-  operations. New downstream effects belong in committed implications.
 - Environment-wide and replica-scoped configuration changes are parsed updates.
   Runtime configuration refreshes and callbacks consume committed configuration
   changes, including retractions that restore defaults.
