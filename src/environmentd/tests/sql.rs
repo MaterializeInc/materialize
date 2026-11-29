@@ -1291,6 +1291,67 @@ async fn test_materialized_view_committed_publication() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_cancel_replacement_unregisters_controller_watch() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+    use std::collections::BTreeSet;
+
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        )
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let client = server.connect().await.unwrap();
+        for sql in [
+            "CREATE CLUSTER watch_cluster REPLICAS ()",
+            "CREATE TABLE watch_input (a int)",
+            "CREATE MATERIALIZED VIEW watch_target IN CLUSTER watch_cluster AS SELECT * FROM watch_input",
+            "CREATE REPLACEMENT MATERIALIZED VIEW watch_replacement FOR watch_target IN CLUSTER watch_cluster AS SELECT * FROM watch_input",
+        ] {
+            batch_execute(&client, Sql::new(sql)).await.expect(sql);
+        }
+
+        let http = reqwest::Client::new();
+        let url = format!("http://{}/api/coordinator/dump", server.internal_http_local_addr());
+        let watch_ids = || async {
+            let state: serde_json::Value = http.get(&url)
+                .header("x-materialize-user", "mz_system")
+                .send().await.unwrap().error_for_status().unwrap()
+                .json().await.unwrap();
+            state["controller"]["unfulfilled_watch_sets"].as_object().unwrap()
+                .keys().cloned().collect::<BTreeSet<_>>()
+        };
+        let baseline = watch_ids().await;
+        let cancel = client.cancel_token();
+        let apply = task::spawn(|| "cancel replacement watch", async move {
+            let result = batch_execute(&client, Sql::new(
+                "ALTER MATERIALIZED VIEW watch_target APPLY REPLACEMENT watch_replacement"
+            )).await;
+            (client, result)
+        }).abort_on_drop();
+
+        // With no replicas, neither materialized view can advance its frontier.
+        let registered = loop {
+            let current = watch_ids().await;
+            let added: BTreeSet<_> = current.difference(&baseline).cloned().collect();
+            if !added.is_empty() { break added; }
+            assert!(!apply.is_finished(), "replacement must wait for frontier progress");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        cancel.cancel_query(postgres::NoTls).await.unwrap();
+        let (client, result) = apply.await;
+        let PostgresError::Postgres(error) = result.unwrap_err() else {
+            panic!("expected a PostgreSQL cancellation error");
+        };
+        assert_eq!(error.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);
+        assert!(watch_ids().await.is_disjoint(&registered), "canceled watches must leave the controller without frontier progress");
+        assert_eq!(query_one(&client, Sql::new("SELECT 1"), &[]).await.unwrap().get::<_, i32>(0), 1);
+    }).await.expect("replacement watch cancellation timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_semantic_view_index_execution_routes() {
     use mz_postgres_util::{Sql, batch_execute, query_one};
 

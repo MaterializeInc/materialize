@@ -4244,6 +4244,7 @@ impl Coordinator {
     pub fn cancel_pending_watchsets(&mut self, conn_id: &ConnectionId) {
         if let Some(ws_ids) = self.connection_watch_sets.remove(conn_id) {
             for ws_id in ws_ids {
+                self.controller.uninstall_watch_set(&ws_id);
                 self.installed_watch_sets.remove(&ws_id);
             }
         }
