@@ -4394,7 +4394,8 @@ async fn test_cancel_linearize_commit_discards_set_local() {
         .enable_feature_flags(&["enable_refresh_every_mvs", "allow_real_time_recency"])
         .await;
     let client = server.connect().await.unwrap();
-    let client_cancel = client.cancel_token();
+    let pid = client.backend_pid();
+    let client_cancel = server.connect().await.unwrap();
 
     // This test will break in the year 30,000 after Jan 1st. When that happens, increase the year
     // to fix the test.
@@ -4440,7 +4441,10 @@ async fn test_cancel_linearize_commit_discards_set_local() {
         .retry_async_with_state(
             (client_cancel, rx),
             |_, (client_cancel, mut rx)| async move {
-                client_cancel.cancel_query(postgres::NoTls).await.unwrap();
+                client_cancel
+                    .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
+                    .await
+                    .unwrap();
                 let res = rx.try_recv();
                 ((client_cancel, rx), res)
             },
@@ -4508,7 +4512,11 @@ fn test_cancel_group_commit_discards_set_local() {
         .retry(|_| if prune_handled() { Ok(()) } else { Err(()) })
         .expect("startup prune of mz_object_arrangement_size_history was handled");
     let mut client = server.connect(postgres::NoTls).unwrap();
-    let client_cancel = client.cancel_token();
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let mut client_cancel = server.connect(postgres::NoTls).unwrap();
     // The prune's handler has staged its group commit. The group committer applies it no later
     // than this DDL's builtin table write, which the DDL waits for.
     client.batch_execute("CREATE TABLE t (a int)").unwrap();
@@ -4556,7 +4564,9 @@ fn test_cancel_group_commit_discards_set_local() {
     let commit_res = Retry::default()
         .max_duration(Duration::from_secs(30))
         .retry(|_| {
-            client_cancel.cancel_query(postgres::NoTls).unwrap();
+            client_cancel
+                .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
+                .unwrap();
             commit_rx.try_recv()
         });
     // Resume before asserting. A panic while the group commit is parked hangs the test, because
