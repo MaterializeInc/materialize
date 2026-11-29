@@ -460,6 +460,7 @@ pub struct TransactionResult {
 
 #[derive(Debug)]
 pub(crate) enum CommandWork {
+    ReplacementFrontier(super::command::replacement::ReplacementFrontierRequest),
     Webhook(Box<mz_sql::plan::WebhookValidation>),
     SinkFrontier(super::command::sink::SinkFrontierRequest),
     AllocateClusterReplicas {
@@ -478,6 +479,7 @@ pub(crate) enum CommandWork {
 
 #[derive(Debug)]
 pub(crate) enum CommandResponse {
+    ReplacementFrontier(super::command::replacement::ReplacementFrontierRequest),
     Webhook(Box<super::command::webhook::WebhookResponse>),
     SinkFrontier(super::command::sink::SinkFrontierRequest),
     MaterializedView(super::command::materialized_view::MaterializedViewResponse),
@@ -1145,7 +1147,7 @@ impl Catalog {
                     let response = responses
                         .as_mut()
                         .and_then(|responses| responses.remove(&index));
-                    command.compile(&preliminary_state, context.compute, index, response)?
+                    command.compile(&preliminary_state, context, index, response)?
                 }
             };
             if let Some(ops) = execution.collision_probe_ops() {

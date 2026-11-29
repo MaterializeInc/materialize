@@ -1480,6 +1480,11 @@ impl Coordinator {
             self.sequence_alter_sink_command(ctx, stmt, params).await;
             return;
         }
+        if matches!(&*stmt, Statement::AlterMaterializedViewApplyReplacement(_)) {
+            self.sequence_apply_replacement_command(ctx, stmt, params)
+                .await;
+            return;
+        }
         if matches!(&*stmt, Statement::CreateConnection(_)) {
             self.sequence_create_connection_command(ctx, stmt, params)
                 .await;
@@ -1897,6 +1902,7 @@ impl Coordinator {
         self.cancel_pending_copy(&conn_id);
         if let Some((tx, _rx)) = self.connection_cancel_watches.get_mut(&conn_id) {
             let _ = tx.send(true);
+            fail::fail_point!("catalog_connection_cancel_signaled");
         }
     }
 

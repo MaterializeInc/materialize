@@ -33,6 +33,7 @@ mod drop_tests;
 pub(crate) mod materialized_view;
 pub(crate) mod metadata;
 pub(crate) mod namespace;
+pub(crate) mod replacement;
 pub(crate) mod sink;
 pub(crate) mod source;
 pub(crate) mod storage_statement;
@@ -59,6 +60,8 @@ use crate::{AdapterError, AdapterNotice};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CommandContext<'a> {
     pub compute: Option<&'a mz_compute_client::controller::ComputeController>,
+    pub storage_collections:
+        Option<&'a dyn mz_storage_client::storage_collections::StorageCollections>,
     pub scoped_frontend: Option<&'a crate::config::SystemParameterFrontend>,
 }
 
@@ -70,6 +73,7 @@ pub enum CatalogCommand {
     Description(Arc<DescriptionCommand>),
     AlterConnection(Arc<connection::ConnectionStatement>),
     AlterSink(Arc<sink::AlterSinkStatement>),
+    ApplyReplacement(Arc<replacement::ReplacementStatement>),
     CreateWebhook(Arc<webhook::WebhookStatement>),
     CreateConnection(Arc<connection::ConnectionStatement>),
     CreateView(Arc<view::ViewStatement>),
@@ -98,11 +102,46 @@ impl CatalogCommand {
     pub(super) fn compile(
         &mut self,
         state: &CatalogState,
-        compute: Option<&mz_compute_client::controller::ComputeController>,
+        context: CommandContext<'_>,
         index: usize,
         response: Option<CommandResponse>,
     ) -> Result<CommandExecution<'_>, CommandExecutionError> {
+        let compute = context.compute;
         match self {
+            Self::ApplyReplacement(command) => {
+                let response = match response {
+                    Some(CommandResponse::ReplacementFrontier(response)) => Some(response),
+                    None => None,
+                    Some(_) => unreachable!("response belongs to its command"),
+                };
+                let compute = compute.expect("replacement compilation requires compute frontiers");
+                let storage = context
+                    .storage_collections
+                    .expect("replacement compilation requires storage frontiers");
+                match Arc::make_mut(command).resolve(state, response, |target| {
+                    let id = target.write_id();
+                    compute
+                        .collection_frontiers(id, Some(target.cluster_id))
+                        .expect("target materialized view exists")
+                        .write_frontier
+                        .is_empty()
+                        || storage
+                            .collection_frontiers(id)
+                            .expect("target materialized view exists")
+                            .write_frontier
+                            .is_empty()
+                })? {
+                    replacement::ReplacementResolution::Ready(ops) => {
+                        Ok(CommandExecution::raw(ops))
+                    }
+                    replacement::ReplacementResolution::Pending(request) => {
+                        Err(CommandExecutionError::Pending {
+                            index,
+                            work: CommandWork::ReplacementFrontier(request),
+                        })
+                    }
+                }
+            }
             Self::CreateWebhook(command) => {
                 let response = match response {
                     Some(CommandResponse::Webhook(response)) => Some(*response),
@@ -250,6 +289,7 @@ impl CatalogCommand {
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
                         | CommandResponse::SinkFrontier(_)
+                        | CommandResponse::ReplacementFrontier(_)
                         | CommandResponse::Webhook(_),
                     ) => {
                         unreachable!("response belongs to its command")
@@ -309,6 +349,7 @@ impl CatalogCommand {
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
                         | CommandResponse::SinkFrontier(_)
+                        | CommandResponse::ReplacementFrontier(_)
                         | CommandResponse::Webhook(_),
                     ) => {
                         unreachable!("response belongs to its command")
@@ -364,6 +405,7 @@ impl CatalogCommand {
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
                         | CommandResponse::SinkFrontier(_)
+                        | CommandResponse::ReplacementFrontier(_)
                         | CommandResponse::Webhook(_),
                     ) => {
                         unreachable!("response belongs to its command")
@@ -405,6 +447,7 @@ impl CatalogCommand {
             Self::Metadata(command) => command.notices(),
             Self::CreateCluster(command) => command.notices(),
             Self::AlterSink(command) => command.notices(),
+            Self::ApplyReplacement(command) => command.notices(),
             Self::CreateWebhook(command) => command.notices(),
             Self::AlterCluster(command) => command.notices(),
         }

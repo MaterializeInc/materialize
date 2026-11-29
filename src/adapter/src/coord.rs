@@ -4263,6 +4263,34 @@ impl Coordinator {
         }
     }
 
+    /// Replays pending replacements after catalog publication, without accepting
+    /// their old wait registrations as frontier-completion evidence.
+    pub(super) fn wake_replacement_frontiers(&mut self) {
+        let watches: Vec<_> = self
+            .installed_watch_sets
+            .iter()
+            .filter_map(|(id, (_, response))| {
+                matches!(response, WatchSetResponse::ReplacementFrontier { .. }).then_some(*id)
+            })
+            .collect();
+        for id in watches {
+            self.controller.uninstall_watch_set(&id);
+            let (conn_id, response) = self.installed_watch_sets.remove(&id).expect("watch exists");
+            let watches = self
+                .connection_watch_sets
+                .get_mut(&conn_id)
+                .expect("connection owns watch");
+            watches.remove(&id);
+            if watches.is_empty() {
+                self.connection_watch_sets.remove(&conn_id);
+            }
+            let WatchSetResponse::ReplacementFrontier { wake } = response else {
+                unreachable!("replacement watch")
+            };
+            let _ = wake.send(false);
+        }
+    }
+
     /// Cancels pending watchsets associated with the provided connection id.
     pub fn cancel_pending_watchsets(&mut self, conn_id: &ConnectionId) {
         if let Some(ws_ids) = self.connection_watch_sets.remove(conn_id) {
@@ -5214,36 +5242,10 @@ pub enum WatchSetResponse {
         object_id: GlobalId,
         wake: tokio::sync::oneshot::Sender<()>,
     },
-    AlterMaterializedViewReady(AlterMaterializedViewReadyContext),
-}
-
-#[derive(Debug)]
-pub struct AlterMaterializedViewReadyContext {
-    ctx: Option<ExecuteContext>,
-    otel_ctx: OpenTelemetryContext,
-    plan: plan::AlterMaterializedViewApplyReplacementPlan,
-    plan_validity: PlanValidity,
-}
-
-impl AlterMaterializedViewReadyContext {
-    fn ctx(&mut self) -> &mut ExecuteContext {
-        self.ctx.as_mut().expect("only cleared on drop")
-    }
-
-    fn retire(mut self, result: Result<ExecuteResponse, AdapterError>) {
-        self.ctx
-            .take()
-            .expect("only cleared on drop")
-            .retire(result);
-    }
-}
-
-impl Drop for AlterMaterializedViewReadyContext {
-    fn drop(&mut self) {
-        if let Some(ctx) = self.ctx.take() {
-            ctx.retire(Err(AdapterError::Canceled));
-        }
-    }
+    ReplacementFrontier {
+        /// True denotes frontier completion, false requests current-catalog replay.
+        wake: tokio::sync::oneshot::Sender<bool>,
+    },
 }
 
 #[derive(Debug, Error)]

@@ -1290,6 +1290,29 @@ async fn test_materialized_view_committed_publication() {
     }).await.expect("materialized view committed publication timed out");
 }
 
+async fn unfulfilled_controller_watch_ids(
+    http: &reqwest::Client,
+    url: &str,
+) -> std::collections::BTreeSet<String> {
+    let state: serde_json::Value = http
+        .get(url)
+        .header("x-materialize-user", "mz_system")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    state["controller"]["unfulfilled_watch_sets"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+}
+
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_cancel_replacement_unregisters_controller_watch() {
     use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
@@ -1315,14 +1338,7 @@ async fn test_cancel_replacement_unregisters_controller_watch() {
 
         let http = reqwest::Client::new();
         let url = format!("http://{}/api/coordinator/dump", server.internal_http_local_addr());
-        let watch_ids = || async {
-            let state: serde_json::Value = http.get(&url)
-                .header("x-materialize-user", "mz_system")
-                .send().await.unwrap().error_for_status().unwrap()
-                .json().await.unwrap();
-            state["controller"]["unfulfilled_watch_sets"].as_object().unwrap()
-                .keys().cloned().collect::<BTreeSet<_>>()
-        };
+        let watch_ids = || unfulfilled_controller_watch_ids(&http, &url);
         let baseline = watch_ids().await;
         let cancel = client.cancel_token();
         let apply = task::spawn(|| "cancel replacement watch", async move {
@@ -1349,6 +1365,453 @@ async fn test_cancel_replacement_unregisters_controller_watch() {
         assert!(watch_ids().await.is_disjoint(&registered), "canceled watches must leave the controller without frontier progress");
         assert_eq!(query_one(&client, Sql::new("SELECT 1"), &[]).await.unwrap().get::<_, i32>(0), 1);
     }).await.expect("replacement watch cancellation timed out");
+}
+
+struct ReplacementCompletionGate(Arc<AtomicBool>);
+
+impl ReplacementCompletionGate {
+    fn install() -> Self {
+        let completed = Arc::new(AtomicBool::new(false));
+        fail::cfg("catalog_replacement_frontier_ready", "return")
+            .expect("pause completed frontier");
+        fail::cfg_callback("catalog_replacement_frontier_complete", {
+            let completed = Arc::clone(&completed);
+            move || completed.store(true, Ordering::SeqCst)
+        })
+        .expect("observe real frontier completion");
+        Self(completed)
+    }
+
+    async fn wait(&self) {
+        while !self.0.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl Drop for ReplacementCompletionGate {
+    fn drop(&mut self) {
+        fail::remove("catalog_replacement_frontier_ready");
+        fail::remove("catalog_replacement_frontier_complete");
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_replacement_cancel_or_disconnect_after_frontier_completion() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        )
+        .start()
+        .await;
+    struct RemoveCancellationHook;
+    impl Drop for RemoveCancellationHook {
+        fn drop(&mut self) {
+            fail::remove("catalog_connection_cancel_signaled");
+        }
+    }
+    for disconnect in [false, true] {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let ddl = server.connect().await.expect("connect DDL client");
+            let (client, connection) = server.connect().with_handle().await.expect("connect APPLY client");
+            let mut connection = Some(connection.abort_on_drop());
+            for sql in ["SET statement_timeout = 0", "CREATE TEMP TABLE handoff_marker (a int)"] {
+                batch_execute(&client, Sql::new(sql)).await.expect(sql);
+            }
+            let adapter = server.inner.adapter_client();
+            let catalog = adapter.catalog_snapshot_expensive().await;
+            let owner = catalog.entries().find(|entry| entry.name().item == "handoff_marker")
+                .expect("session marker exists").conn_id().expect("temporary marker owner").clone();
+            drop(catalog);
+            for sql in [
+                "CREATE TABLE handoff_input (a int)",
+                "INSERT INTO handoff_input VALUES (1)",
+                "CREATE MATERIALIZED VIEW handoff_target AS SELECT a FROM handoff_input",
+                "CREATE REPLACEMENT MATERIALIZED VIEW handoff_replacement FOR handoff_target AS SELECT a + 10 AS a FROM handoff_input",
+            ] {
+                batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+            }
+            let identities = "SELECT array_agg(id::text ORDER BY name) FROM mz_materialized_views WHERE name IN ('handoff_target', 'handoff_replacement')";
+            let before: Vec<String> = query_one(&ddl, Sql::new(identities), &[])
+                .await.expect("original identities").get(0);
+            let pid: i32 = query_one(&client, Sql::new("SELECT pg_backend_pid()"), &[])
+                .await.expect("APPLY PID").get(0);
+            let gate = ReplacementCompletionGate::install();
+            let apply = task::spawn(|| "cancel completed replacement", async move {
+                let result = batch_execute(&client, Sql::new(
+                    "ALTER MATERIALIZED VIEW handoff_target APPLY REPLACEMENT handoff_replacement",
+                )).await;
+                (client, result)
+            }).abort_on_drop();
+            gate.wait().await;
+            let client = if disconnect {
+                let _cancellation_hook = RemoveCancellationHook;
+                let canceled = Arc::new(AtomicBool::new(false));
+                fail::cfg_callback("catalog_connection_cancel_signaled", {
+                    let canceled = Arc::clone(&canceled);
+                    move || canceled.store(true, Ordering::SeqCst)
+                }).expect("observe socket-triggered cancellation");
+                connection.take().expect("connection task").abort_and_wait().await;
+                let (_, result) = apply.await;
+                assert!(result.is_err(), "closed socket cannot return APPLY success");
+                while !canceled.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // Pgwire needs the execution context back before it can terminate.
+                drop(gate);
+                loop {
+                    let catalog = adapter.catalog_snapshot_expensive().await;
+                    if !catalog.state().has_temporary_namespace(&owner)
+                        && catalog.state().get_temp_items(&owner).count() == 0 { break; }
+                    drop(catalog);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                server.connect().await.expect("new connection after abandoned APPLY")
+            } else {
+                assert!(query_one(&ddl, Sql::new("SELECT pg_cancel_backend($1::int4)"), &[&pid])
+                    .await.expect("acknowledged cancellation").get::<_, bool>(0));
+                assert!(!apply.is_finished(), "completed command remains parked before acceptance");
+                drop(gate);
+                let (client, result) = apply.await;
+                let PostgresError::Postgres(error) = result.expect_err("completed witness cannot bypass cancellation") else {
+                    panic!("expected PostgreSQL cancellation error");
+                };
+                assert_eq!(error.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);
+                client
+            };
+            let after: Vec<String> = query_one(&ddl, Sql::new(identities), &[])
+                .await.expect("identities after cancellation").get(0);
+            assert_eq!(before, after, "cancellation must not apply the replacement");
+            assert_eq!(query_one(&client, Sql::new("SELECT a FROM handoff_target"), &[])
+                .await.expect("reuse canceled connection").get::<_, i32>(0), 1);
+            batch_execute(&client, Sql::new(
+                "ALTER MATERIALIZED VIEW handoff_target APPLY REPLACEMENT handoff_replacement",
+            )).await.expect("fresh APPLY succeeds");
+            assert_eq!(query_one(&client, Sql::new("SELECT a FROM handoff_target"), &[])
+                .await.expect("replacement result").get::<_, i32>(0), 11);
+            batch_execute(&ddl, Sql::new("DROP TABLE handoff_input CASCADE"))
+                .await.expect("remove pair fixture");
+            batch_execute(&client, Sql::new("DROP TABLE IF EXISTS handoff_marker"))
+                .await.expect("remove session marker");
+        }).await.expect("replacement completion cancellation timed out");
+    }
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_replacement_completed_witness_rebinds_to_stalled_pair() {
+    use mz_postgres_util::{Sql, batch_execute, query_one};
+
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        )
+        .with_system_parameter_default("enable_alter_swap".into(), "true".into())
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let ddl = server.connect().await.expect("connect DDL client");
+        for sql in [
+            "CREATE CLUSTER handoff_stalled REPLICAS ()",
+            "CREATE SCHEMA handoff_left",
+            "CREATE SCHEMA handoff_right",
+            "CREATE TABLE handoff_input (a int)",
+            "INSERT INTO handoff_input VALUES (1)",
+            "CREATE MATERIALIZED VIEW handoff_left.target AS SELECT a FROM handoff_input",
+            "CREATE REPLACEMENT MATERIALIZED VIEW handoff_left.replacement FOR handoff_left.target AS SELECT a + 10 AS a FROM handoff_input",
+            "CREATE MATERIALIZED VIEW handoff_right.target IN CLUSTER handoff_stalled AS SELECT a + 20 AS a FROM handoff_input",
+            "CREATE REPLACEMENT MATERIALIZED VIEW handoff_right.replacement FOR handoff_right.target IN CLUSTER handoff_stalled AS SELECT a + 30 AS a FROM handoff_input",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+        }
+        let http = reqwest::Client::new();
+        let url = format!("http://{}/api/coordinator/dump", server.internal_http_local_addr());
+        let watch_ids = || unfulfilled_controller_watch_ids(&http, &url);
+        let baseline = watch_ids().await;
+        let client = server.connect().await.expect("connect APPLY client");
+        let gate = ReplacementCompletionGate::install();
+        let apply = task::spawn(|| "rebind completed replacement", async move {
+            batch_execute(&client, Sql::new(
+                "ALTER MATERIALIZED VIEW handoff_left.target APPLY REPLACEMENT handoff_left.replacement",
+            )).await
+        }).abort_on_drop();
+        gate.wait().await;
+        batch_execute(&ddl, Sql::new("ALTER SCHEMA handoff_left SWAP WITH handoff_right"))
+            .await.expect("swap after true completion");
+        drop(gate);
+        loop {
+            if !watch_ids().await.is_subset(&baseline) { break; }
+            assert!(!apply.is_finished(), "old completed witness cannot apply the stalled rebound pair");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!apply.is_finished(), "rebound pair must wait for its own progress");
+        assert_eq!(query_one(&ddl, Sql::new(
+            "SELECT count(*) FROM mz_materialized_views m JOIN mz_schemas s ON m.schema_id = s.id WHERE s.name IN ('handoff_left', 'handoff_right')",
+        ), &[]).await.expect("both pairs still exist").get::<_, i64>(0), 4);
+        batch_execute(&ddl, Sql::new(
+            "CREATE CLUSTER REPLICA handoff_stalled.r1 SIZE 'scale=1,workers=1'",
+        )).await.expect("allow rebound frontier progress");
+        apply.await.expect("rebound APPLY succeeds");
+        assert_eq!(query_one(&ddl, Sql::new("SELECT a FROM handoff_left.target"), &[])
+            .await.expect("rebound target result").get::<_, i32>(0), 31);
+        assert_eq!(query_one(&ddl, Sql::new("SELECT a FROM handoff_right.target"), &[])
+            .await.expect("original target unchanged").get::<_, i32>(0), 1);
+        assert_eq!(query_one(&ddl, Sql::new(
+            "SELECT count(*) FROM mz_materialized_views m JOIN mz_schemas s ON m.schema_id = s.id WHERE s.name = 'handoff_right'",
+        ), &[]).await.expect("original pair preserved").get::<_, i64>(0), 2);
+        assert_eq!(watch_ids().await, baseline, "replacement watches must be cleaned up");
+    }).await.expect("completed replacement rebinding timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_replacement_drop_replays_without_frontier_progress() {
+    use mz_adapter::session::SessionConfig;
+    use mz_auth::{Authenticated, AuthenticatorKind};
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+    use std::collections::BTreeSet;
+
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        )
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut ddl = server.connect().await.unwrap();
+        for sql in [
+            "CREATE CLUSTER replay_cluster REPLICAS ()",
+            "CREATE TABLE replay_input (a int)",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+        }
+        // A fresh HTTP observer starts a session and waits for catalog visibility.
+        // Start this observer before the gate and send dumps directly to the coordinator.
+        let adapter = server.inner.adapter_client();
+        let session = adapter.new_session(
+            SessionConfig {
+                conn_id: adapter.new_conn_id().expect("observer connection ID"),
+                uuid: uuid::Uuid::new_v4(),
+                user: "materialize".into(),
+                client_ip: Some(Ipv4Addr::LOCALHOST.into()),
+                external_metadata_rx: None,
+                helm_chart_version: None,
+                authenticator_kind: AuthenticatorKind::None,
+                groups: None,
+            },
+            Authenticated,
+        );
+        let observer = adapter.startup(session).await.expect("observer startup");
+        let watch_ids = || async {
+            let state = observer.dump_coordinator_state().await.expect("coordinator dump");
+            state["controller"]["unfulfilled_watch_sets"]
+                .as_object()
+                .expect("controller watch sets")
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        for (if_exists, drop_target) in [(false, true), (true, true), (true, false)] {
+            for sql in [
+                "CREATE MATERIALIZED VIEW replay_target IN CLUSTER replay_cluster AS SELECT * FROM replay_input",
+                "CREATE REPLACEMENT MATERIALIZED VIEW replay_replacement FOR replay_target IN CLUSTER replay_cluster AS SELECT * FROM replay_input",
+            ] {
+                batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+            }
+            let client = server.connect().await.unwrap();
+            let baseline = watch_ids().await;
+            let apply = task::spawn(|| "replacement drop replay", async move {
+                let sql = if if_exists {
+                    "ALTER MATERIALIZED VIEW IF EXISTS replay_target APPLY REPLACEMENT replay_replacement"
+                } else {
+                    "ALTER MATERIALIZED VIEW replay_target APPLY REPLACEMENT replay_replacement"
+                };
+                let result = batch_execute(&client, Sql::new(sql)).await;
+                (client, result)
+            }).abort_on_drop();
+            let registered = loop {
+                let current = watch_ids().await;
+                let added: BTreeSet<_> = current.difference(&baseline).cloned().collect();
+                if !added.is_empty() { break added; }
+                assert!(!apply.is_finished(), "replacement must wait without replicas");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let drop = if drop_target {
+                "DROP MATERIALIZED VIEW replay_target CASCADE"
+            } else {
+                "DROP MATERIALIZED VIEW replay_replacement"
+            };
+            let (release, parked) = CatalogVisibilityGate::install("group_commit_before_apply_write");
+            let drop = task::spawn(|| "drop replacement operand behind visibility", async move {
+                let result = batch_execute(&ddl, Sql::new(drop)).await;
+                (ddl, result)
+            }).abort_on_drop();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                parked.await.expect("builtin writer parked");
+                while !watch_ids().await.is_disjoint(&registered) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("drop must publish and unregister the obsolete watch before visibility");
+            assert!(tokio::time::timeout(Duration::from_millis(100), async {
+                while !apply.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.is_err(), "APPLY success and errors must wait for the observed catalog's builtin visibility");
+            assert!(!drop.is_finished(), "DROP response must wait for builtin visibility");
+            release.release();
+            let (returned_ddl, result) = drop.await;
+            ddl = returned_ddl;
+            result.expect("drop operand");
+            let (client, result) = tokio::time::timeout(Duration::from_secs(5), apply)
+                .await.expect("catalog drop must wake the stalled APPLY");
+            if if_exists && drop_target {
+                result.expect("missing IF EXISTS target is a no-op");
+            } else {
+                let PostgresError::Postgres(error) = result.expect_err("missing replacement operand") else {
+                    panic!("expected a PostgreSQL error");
+                };
+                let error = error.unwrap_db_error();
+                let missing = if drop_target { "replay_target" } else { "replay_replacement" };
+                assert_eq!(error.message(), format!("unknown catalog item '{missing}'"));
+            }
+            assert!(watch_ids().await.is_disjoint(&registered), "obsolete watches must be uninstalled");
+            assert_eq!(query_one(&client, Sql::new("SELECT 1"), &[]).await.unwrap().get::<_, i32>(0), 1);
+            batch_execute(&ddl, Sql::new("DROP MATERIALIZED VIEW IF EXISTS replay_target CASCADE")).await.unwrap();
+        }
+    }).await.expect("replacement drop replay timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_replacement_rebinds_both_names_after_schema_swap() {
+    use mz_postgres_util::{Sql, batch_execute, query_one};
+    use std::collections::BTreeSet;
+
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default("enable_alter_swap".into(), "true".into())
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        )
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let ddl = server.connect().await.unwrap();
+        for sql in [
+            "CREATE CLUSTER rebind_cluster REPLICAS ()",
+            "CREATE SCHEMA replacement_left",
+            "CREATE SCHEMA replacement_right",
+            "CREATE TABLE rebind_input (a int)",
+            "CREATE MATERIALIZED VIEW replacement_left.target IN CLUSTER rebind_cluster AS SELECT * FROM rebind_input",
+            "CREATE REPLACEMENT MATERIALIZED VIEW replacement_left.replacement FOR replacement_left.target IN CLUSTER rebind_cluster AS SELECT * FROM rebind_input",
+            "CREATE MATERIALIZED VIEW replacement_right.target IN CLUSTER rebind_cluster AS SELECT * FROM rebind_input",
+            "CREATE REPLACEMENT MATERIALIZED VIEW replacement_right.replacement FOR replacement_right.target IN CLUSTER rebind_cluster AS SELECT * FROM rebind_input",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+        }
+        let http = reqwest::Client::new();
+        let url = format!("http://{}/api/coordinator/dump", server.internal_http_local_addr());
+        let watch_ids = || unfulfilled_controller_watch_ids(&http, &url);
+        let baseline = watch_ids().await;
+        let client = server.connect().await.unwrap();
+        let apply = task::spawn(|| "replacement name replay", async move {
+            batch_execute(&client, Sql::new(
+                "ALTER MATERIALIZED VIEW IF EXISTS replacement_left.target APPLY REPLACEMENT replacement_left.replacement"
+            )).await
+        }).abort_on_drop();
+        let original = loop {
+            let added: BTreeSet<_> = watch_ids().await.difference(&baseline).cloned().collect();
+            if !added.is_empty() { break added; }
+            assert!(!apply.is_finished());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        batch_execute(&ddl, Sql::new("ALTER SCHEMA replacement_left SWAP WITH replacement_right")).await.unwrap();
+        loop {
+            let current = watch_ids().await;
+            if current.is_disjoint(&original) && !current.is_subset(&baseline) { break; }
+            assert!(!apply.is_finished(), "a different valid pair must restart preparation");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        batch_execute(&ddl, Sql::new("DROP SCHEMA replacement_right CASCADE")).await.unwrap();
+        assert_eq!(query_one(&ddl, Sql::new(
+            "SELECT count(*) FROM mz_materialized_views m JOIN mz_schemas s ON m.schema_id = s.id WHERE s.name = 'replacement_left'"
+        ), &[]).await.unwrap().get::<_, i64>(0), 2);
+        batch_execute(&ddl, Sql::new("DROP MATERIALIZED VIEW replacement_left.target CASCADE")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), apply).await
+            .expect("rebound target drop must wake APPLY")
+            .expect("IF EXISTS must use the current target name, not the dropped original identity");
+        assert_eq!(watch_ids().await, baseline);
+    }).await.expect("replacement name replay timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_replacement_replay_rechecks_both_owners_while_stalled() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+    use std::collections::BTreeSet;
+
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default("enable_rbac_checks".into(), "true".into())
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        )
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let ddl = server.connect().internal().await.unwrap();
+        for sql in [
+            "CREATE ROLE replacement_owner",
+            "CREATE ROLE replacement_other",
+            "GRANT USAGE ON DATABASE materialize TO replacement_owner",
+            "GRANT USAGE ON SCHEMA public TO replacement_owner",
+            "CREATE CLUSTER owner_cluster REPLICAS ()",
+            "CREATE TABLE owner_input (a int)",
+            "CREATE MATERIALIZED VIEW owner_target IN CLUSTER owner_cluster AS SELECT * FROM owner_input",
+            "CREATE REPLACEMENT MATERIALIZED VIEW owner_replacement FOR owner_target IN CLUSTER owner_cluster AS SELECT * FROM owner_input",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+        }
+        let http = reqwest::Client::new();
+        let url = format!("http://{}/api/coordinator/dump", server.internal_http_local_addr());
+        let watch_ids = || unfulfilled_controller_watch_ids(&http, &url);
+        for revoke in [
+            "ALTER MATERIALIZED VIEW owner_target OWNER TO replacement_other",
+            "ALTER MATERIALIZED VIEW owner_replacement OWNER TO replacement_other",
+        ] {
+            for sql in [
+                "ALTER MATERIALIZED VIEW owner_target OWNER TO replacement_owner",
+                "ALTER MATERIALIZED VIEW owner_replacement OWNER TO replacement_owner",
+            ] {
+                batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+            }
+            let baseline = watch_ids().await;
+            let client = server.connect().user("replacement_owner").await.unwrap();
+            let apply = task::spawn(|| "replacement ownership replay", async move {
+                batch_execute(&client, Sql::new(
+                    "ALTER MATERIALIZED VIEW owner_target APPLY REPLACEMENT owner_replacement"
+                )).await
+            }).abort_on_drop();
+            let registered = loop {
+                let added: BTreeSet<_> = watch_ids().await.difference(&baseline).cloned().collect();
+                if !added.is_empty() { break added; }
+                assert!(!apply.is_finished(), "authorized APPLY must wait without replicas");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            batch_execute(&ddl, Sql::new(revoke)).await.expect(revoke);
+            let result = tokio::time::timeout(Duration::from_secs(5), apply).await
+                .expect("ownership loss must wake stalled APPLY");
+            let PostgresError::Postgres(error) = result.expect_err("ownership is required for both operands") else {
+                panic!("expected a PostgreSQL authorization error");
+            };
+            assert_eq!(error.unwrap_db_error().code(), &SqlState::INSUFFICIENT_PRIVILEGE);
+            assert!(watch_ids().await.is_disjoint(&registered));
+            assert_eq!(query_one(&ddl, Sql::new(
+                "SELECT count(*) FROM mz_materialized_views WHERE name IN ('owner_target', 'owner_replacement')"
+            ), &[]).await.unwrap().get::<_, i64>(0), 2);
+        }
+    }).await.expect("replacement ownership replay timed out");
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
