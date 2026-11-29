@@ -133,15 +133,19 @@ impl ComputeStatement {
         );
     }
 
-    pub(super) fn compile(
-        &mut self,
+    fn preparation_request(
+        &self,
         state: &CatalogState,
         compute: &ComputeController,
-        command_index: usize,
-        response: Option<ComputePreparationResponse>,
-    ) -> Result<CommandExecution<'_>, CommandExecutionError> {
-        let compiled = self.compile_create(state)?;
-        let (id, global_id) = self.create_id.expect("compute IDs allocated at admission");
+        compiled: &ComputeCompilation,
+    ) -> Result<
+        (
+            ComputePreparation,
+            ComputeInstanceSnapshot,
+            mz_sql::names::QualifiedItemName,
+        ),
+        AdapterError,
+    > {
         let (cluster_id, name, on, definition) = match &compiled.plan {
             Plan::CreateIndex(plan) => (
                 plan.index.cluster_id,
@@ -180,7 +184,10 @@ impl ComputeStatement {
             .override_from(&state.get_cluster(cluster_id).config.features())
             .override_from(&state.cluster_scoped_optimizer_overrides(cluster_id));
         let request = ComputePreparation {
-            global_id,
+            global_id: self
+                .create_id
+                .expect("compute IDs allocated at admission")
+                .1,
             on,
             definition,
             cluster_id,
@@ -188,6 +195,37 @@ impl ComputeStatement {
             config,
             inputs: DataflowBuilder::new(state, snapshot.clone()).sufficient_collections([on]),
         };
+        Ok((request, snapshot, name.clone()))
+    }
+
+    /// Builds initial work after ID allocation, using a plan compiled against `state`.
+    pub(crate) fn initial_preparation(
+        &self,
+        state: &CatalogState,
+        compute: &ComputeController,
+        compiled: &ComputeCompilation,
+    ) -> Result<ComputeWork, AdapterError> {
+        let (request, snapshot, name) = self.preparation_request(state, compute, compiled)?;
+        Ok(ComputeWork {
+            request,
+            catalog: Arc::new(state.clone()),
+            compute: snapshot,
+            name,
+            prepared: None,
+        })
+    }
+
+    pub(super) fn compile(
+        &mut self,
+        state: &CatalogState,
+        compute: &ComputeController,
+        command_index: usize,
+        response: Option<ComputePreparationResponse>,
+    ) -> Result<CommandExecution<'_>, CommandExecutionError> {
+        let compiled = self.compile_create(state)?;
+        let (id, global_id) = self.create_id.expect("compute IDs allocated at admission");
+        let (request, snapshot, name) = self.preparation_request(state, compute, &compiled)?;
+        let cluster_id = request.cluster_id;
         if let Some(response) = response {
             if response.request == request {
                 self.prepared = Some((request.clone(), response.result?));
