@@ -30,7 +30,7 @@ junitparser==5.0.3
 jupyterlab==4.6.6
 jupyter-black==0.4.0
 kubernetes==37.0.1
-launchdarkly-api==25.3.0
+launchdarkly-api==26.2.0
 # NOTE matplotlib 3.10.9 is required for Python 3.10 compatibility
 matplotlib==3.10.9; python_version < "3.11"  # renovate: ignore
 matplotlib==3.11.2; python_version >= "3.11"
