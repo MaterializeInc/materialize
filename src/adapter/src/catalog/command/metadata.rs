@@ -30,6 +30,7 @@ use crate::{AdapterError, AdapterNotice};
 
 use super::CommandExecution;
 
+mod ownership;
 mod privileges;
 mod system;
 
@@ -49,6 +50,8 @@ impl MetadataStatement {
             statement,
             Statement::CreateRole(_)
                 | Statement::AlterRole(_)
+                | Statement::AlterOwner(_)
+                | Statement::ReassignOwned(_)
                 | Statement::GrantPrivileges(_)
                 | Statement::RevokePrivileges(_)
                 | Statement::AlterDefaultPrivileges(_)
@@ -90,6 +93,8 @@ impl MetadataStatement {
         match plan {
             Plan::CreateRole(_)
             | Plan::AlterRole(_)
+            | Plan::AlterOwner(_)
+            | Plan::ReassignOwned(_)
             | Plan::GrantPrivileges(_)
             | Plan::RevokePrivileges(_)
             | Plan::AlterDefaultPrivileges(_)
@@ -120,6 +125,11 @@ impl MetadataStatement {
         }
         let mut adapter_notices = Vec::new();
         let ops = match plan {
+            plan @ (Plan::AlterOwner(_) | Plan::ReassignOwned(_)) => {
+                let (ops, notices) = ownership::compile(state, &self.session, plan)?;
+                adapter_notices = notices;
+                ops
+            }
             plan @ (Plan::GrantPrivileges(_)
             | Plan::RevokePrivileges(_)
             | Plan::AlterDefaultPrivileges(_)) => {
@@ -412,6 +422,72 @@ mod tests {
                 .remove(0)
                 .ast,
         )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn ownership_replay_recomputes_owned_objects() {
+        Catalog::with_debug(|mut catalog| async move {
+            catalog.state.system_config_mut()
+                .set("enable_network_policies", VarInput::Flat("true"))
+                .expect("enable network policies");
+            let mut session = Session::dummy();
+            session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
+            session.start_transaction(mz_ore::now::to_datetime(1000), None, None)
+                .expect("start transaction");
+            let command = |sql: &str| {
+                MetadataStatement::new(statement(sql), Params::empty(), session.meta())
+            };
+            let mut setup: Vec<_> = [
+                "CREATE ROLE owner_before",
+                "CREATE ROLE owner_after",
+                "CREATE ROLE owner_unrelated",
+                "CREATE NETWORK POLICY owned_a (RULES (r1 (address='0.0.0.0/0', action='allow', direction='ingress')))",
+                "CREATE NETWORK POLICY owned_b (RULES (r1 (address='0.0.0.0/0', action='allow', direction='ingress')))",
+            ].into_iter().map(|sql| CatalogCommand::Metadata(Arc::new(command(sql)))).collect();
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None, &mut setup, &mut BTreeMap::new())
+                .await.expect("set up owners");
+            let a = catalog.get_network_policy_by_name("owned_a").expect("policy a").id;
+            let b = catalog.get_network_policy_by_name("owned_b").expect("policy b").id;
+            let before = catalog.try_get_role_by_name("owner_before").expect("before role").id;
+            let after = catalog.try_get_role_by_name("owner_after").expect("after role").id;
+            let unrelated = catalog.try_get_role_by_name("owner_unrelated").expect("unrelated role").id;
+            let ts = catalog.current_upper().await;
+            catalog.transact(None, ts, None, vec![
+                Op::UpdateOwner {
+                    id: mz_sql::names::ObjectId::NetworkPolicy(a),
+                    new_owner: before,
+                },
+                Op::UpdateOwner {
+                    id: mz_sql::names::ObjectId::NetworkPolicy(b),
+                    new_owner: after,
+                },
+            ]).await.expect("set fixture ownership");
+            let mut reassign = command("REASSIGN OWNED BY owner_before TO owner_after");
+            assert!(matches!(reassign.compile(catalog.state()).expect("initial reassignment").ops.as_slice(),
+                [Op::UpdateOwner { id: mz_sql::names::ObjectId::NetworkPolicy(id), .. }] if *id == a));
+            let ts = catalog.current_upper().await;
+            catalog.transact(None, ts, None, vec![
+                Op::UpdateOwner {
+                    id: mz_sql::names::ObjectId::NetworkPolicy(a),
+                    new_owner: unrelated,
+                },
+                Op::UpdateOwner {
+                    id: mz_sql::names::ObjectId::NetworkPolicy(b),
+                    new_owner: before,
+                },
+            ]).await.expect("set fixture ownership");
+            let ts = catalog.current_upper().await;
+            catalog.transact_commands(None, None, ts, None,
+                &mut [CatalogCommand::Metadata(Arc::new(reassign))], &mut BTreeMap::new())
+                .await.expect("commit replayed reassignment");
+            for (name, role) in [("owned_a", "owner_unrelated"), ("owned_b", "owner_after")] {
+                let owner = catalog.try_get_role_by_name(role).expect("final owner").id;
+                assert_eq!(catalog.get_network_policy_by_name(name).expect("policy").owner_id, owner);
+            }
+            catalog.expire().await;
+        }).await;
     }
 
     #[mz_ore::test(tokio::test)]

@@ -566,13 +566,10 @@ impl Coordinator {
                     let result = self.sequence_revoke_role(ctx.session_mut(), plan).await;
                     ctx.retire(result);
                 }
-                Plan::AlterOwner(plan) => {
-                    let result = self.sequence_alter_owner(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::ReassignOwned(plan) => {
-                    let result = self.sequence_reassign_owned(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
+                Plan::AlterOwner(_) | Plan::ReassignOwned(_) => {
+                    let msg = "ownership changes must execute as catalog commands";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
                 Plan::ValidateConnection(plan) => {
                     let connection = plan
