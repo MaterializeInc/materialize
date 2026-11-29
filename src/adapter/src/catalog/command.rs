@@ -24,6 +24,7 @@
 //! uses a pinned publication command instead of retrying its external mutation. Catalog
 //! rollback cannot undo either secret writes or changes in external services.
 
+pub(crate) mod cluster;
 pub(crate) mod compute;
 pub(crate) mod connection;
 pub(crate) mod drop;
@@ -72,6 +73,7 @@ pub enum CatalogCommand {
     CreateCompute(Arc<compute::ComputeStatement>),
     CreateMaterializedView(Arc<materialized_view::MaterializedViewStatement>),
     CreateNamespace(Arc<namespace::NamespaceStatement>),
+    CreateCluster(Arc<cluster::ClusterStatement>),
     Metadata(Arc<metadata::MetadataStatement>),
     Storage(Arc<storage_statement::StorageCommand>),
 }
@@ -128,6 +130,13 @@ impl CatalogCommand {
                     )
                 })?;
                 Arc::make_mut(command).compile(state, compute, index, response)
+            }
+            Self::CreateCluster(command) => {
+                assert!(
+                    response.is_none(),
+                    "cluster allocation updates the command directly"
+                );
+                Arc::make_mut(command).compile(state, index)
             }
             Self::Metadata(command) => {
                 assert!(
@@ -346,6 +355,7 @@ impl CatalogCommand {
             Self::DropObjects(command) => command.notices(),
             Self::CreateNamespace(command) => command.notices(),
             Self::Metadata(command) => command.notices(),
+            Self::CreateCluster(command) => command.notices(),
         }
     }
 }
@@ -361,6 +371,11 @@ pub(super) struct CommandExecution<'a> {
 }
 
 enum ExecutionOutcome<'a> {
+    CreateCluster {
+        is_replica: bool,
+        name: String,
+        skipped_notice: &'a mut Option<AdapterNotice>,
+    },
     CreateNamespace {
         kind: namespace::NamespaceKind,
         name: String,
@@ -403,7 +418,9 @@ impl<'a> CommandExecution<'a> {
                 .needs_collision_probe(compiled)
                 .then_some(self.ops.as_slice()),
             Some(
-                ExecutionOutcome::CreateItem { .. } | ExecutionOutcome::CreateNamespace { .. },
+                ExecutionOutcome::CreateItem { .. }
+                | ExecutionOutcome::CreateNamespace { .. }
+                | ExecutionOutcome::CreateCluster { .. },
             ) => Some(self.ops.as_slice()),
             None => None,
         }
@@ -415,6 +432,34 @@ impl<'a> CommandExecution<'a> {
         result: Result<(), AdapterError>,
     ) -> Result<Option<Self>, AdapterError> {
         let skipped = match self.outcome.as_mut().expect("collision probe requested") {
+            ExecutionOutcome::CreateCluster {
+                is_replica,
+                name,
+                skipped_notice,
+            } => match result {
+                Ok(()) => false,
+                Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
+                    kind: mz_catalog::memory::error::ErrorKind::Sql(error),
+                })) if matches!(
+                    (&*is_replica, &error),
+                    (
+                        false,
+                        mz_sql::catalog::CatalogError::ClusterAlreadyExists(_)
+                    ) | (true, mz_sql::catalog::CatalogError::DuplicateReplica(_, _))
+                ) =>
+                {
+                    **skipped_notice = Some(AdapterNotice::ObjectAlreadyExists {
+                        name: name.clone(),
+                        ty: if *is_replica {
+                            "cluster replica"
+                        } else {
+                            "cluster"
+                        },
+                    });
+                    true
+                }
+                Err(error) => return Err(error),
+            },
             ExecutionOutcome::CreateNamespace {
                 kind,
                 name,

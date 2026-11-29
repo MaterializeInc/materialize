@@ -1737,6 +1737,80 @@ async fn test_cluster_status_publication_and_cleanup() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_cluster_planning_notices_survive_failure() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute};
+
+    let server = test_util::TestHarness::default().start().await;
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let client = server
+        .connect()
+        .notice_callback({
+            let notices = Arc::clone(&notices);
+            move |notice| {
+                notices
+                    .lock()
+                    .expect("notice lock")
+                    .push(notice.message().to_string())
+            }
+        })
+        .await
+        .expect("connect cluster client");
+    batch_execute(
+        &client,
+        Sql::new("CREATE CLUSTER notice_cluster REPLICAS (r1 (SIZE 'scale=1,workers=1'))"),
+    )
+    .await
+    .expect("create unmanaged cluster");
+    for (sql, expected_error) in [
+        (
+            "CREATE CLUSTER notice_cluster SIZE 'scale=1,workers=1', DISK = true",
+            "already exists",
+        ),
+        (
+            "CREATE CLUSTER REPLICA notice_cluster.r1 (SIZE 'scale=1,workers=1', DISK = true)",
+            "cannot create multiple replicas named 'r1' on cluster 'notice_cluster'",
+        ),
+    ] {
+        notices.lock().expect("notice lock").clear();
+        let error = batch_execute(&client, Sql::new(sql))
+            .await
+            .expect_err("duplicate must fail");
+        let PostgresError::Postgres(error) = error else {
+            panic!("expected PostgreSQL error, got {error:?}");
+        };
+        let error = error.unwrap_db_error();
+        assert_contains!(error.message(), expected_error);
+        assert_eq!(
+            notices
+                .lock()
+                .expect("notice lock")
+                .iter()
+                .filter(
+                    |notice| notice.as_str() == "the DISK option is deprecated and has no effect"
+                )
+                .count(),
+            1
+        );
+    }
+    notices.lock().expect("notice lock").clear();
+    batch_execute(
+        &client,
+        Sql::new("CREATE CLUSTER notice_success SIZE 'scale=1,workers=1', DISK = true"),
+    )
+    .await
+    .expect("create despite deprecated option");
+    assert_eq!(
+        notices
+            .lock()
+            .expect("notice lock")
+            .iter()
+            .filter(|notice| notice.as_str() == "the DISK option is deprecated and has no effect")
+            .count(),
+        1
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_membership_preserves_notices_on_failure() {
     use mz_postgres_util::{PostgresError, Sql, batch_execute};
 

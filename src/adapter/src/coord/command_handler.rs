@@ -1484,6 +1484,14 @@ impl Coordinator {
                 .await;
             return;
         }
+        if matches!(
+            &*stmt,
+            Statement::CreateCluster(_) | Statement::CreateClusterReplica(_)
+        ) {
+            self.sequence_create_cluster_command(ctx, stmt, params)
+                .await;
+            return;
+        }
         if catalog::command::metadata::MetadataStatement::supports_statement(&stmt) {
             self.sequence_metadata_command(ctx, stmt, params).await;
             return;

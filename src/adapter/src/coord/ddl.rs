@@ -439,6 +439,59 @@ impl Coordinator {
     }
 
     #[instrument]
+    pub(super) async fn sequence_create_cluster_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let mut command = catalog::command::cluster::ClusterStatement::new(
+            statement,
+            params,
+            ctx.session().meta(),
+        );
+        let prepared = async {
+            let plan = command.plan(self.catalog().state())?;
+            self.prepare_command_execution(&mut ctx, &plan)?;
+            let response = match plan {
+                mz_sql::plan::Plan::CreateCluster(_) => {
+                    let ts = self.get_catalog_write_ts().await;
+                    command.allocate_cluster(self.catalog().allocate_user_cluster_id(ts).await?);
+                    crate::ExecuteResponse::CreatedCluster
+                }
+                mz_sql::plan::Plan::CreateClusterReplica(_) => {
+                    crate::ExecuteResponse::CreatedClusterReplica
+                }
+                _ => unreachable!("cluster plan validated"),
+            };
+            Ok::<_, AdapterError>(response)
+        }
+        .await;
+        let response = match prepared {
+            Ok(response) => response,
+            Err(error) => {
+                ctx.session().add_notices(
+                    command
+                        .notices()
+                        .iter()
+                        .cloned()
+                        .map(crate::AdapterNotice::PlanNotice),
+                );
+                return ctx.retire(Err(error));
+            }
+        };
+        self.sequence_ddl_commit(PendingDdlCommit::statement(
+            ctx,
+            response,
+            vec![catalog::command::CatalogCommand::CreateCluster(Arc::new(
+                command,
+            ))],
+        ))
+        .await;
+    }
+
+    #[instrument]
     pub(super) async fn sequence_create_namespace_command(
         &mut self,
         mut ctx: ExecuteContext,
@@ -1020,6 +1073,17 @@ impl Coordinator {
                 );
             }
         }
+        if let catalog::command::CatalogCommand::CreateCluster(command) = command {
+            if let Some(notice) = command.skipped_notice() {
+                session.add_notice(notice);
+            } else if let Some(cluster_id) = command.replica_cluster() {
+                self.notify_single_replica_sources(
+                    session,
+                    self.catalog().get_cluster(cluster_id),
+                    None,
+                );
+            }
+        }
         if let catalog::command::CatalogCommand::CreateNamespace(command) = command {
             if let Some(notice) = command.skipped_notice() {
                 session.add_notice(notice);
@@ -1307,6 +1371,23 @@ impl Coordinator {
                         self.prepare_view_command(pending, index, request);
                         return;
                     }
+                    catalog::CommandWork::AllocateClusterReplicas { cluster_id, count } => {
+                        let ts = self.get_catalog_write_ts().await;
+                        let ids = match self
+                            .catalog()
+                            .allocate_replica_ids(cluster_id, u64::cast_from(count), ts)
+                            .await
+                        {
+                            Ok(ids) => ids,
+                            Err(error) => break Err(error.into()),
+                        };
+                        let catalog::command::CatalogCommand::CreateCluster(command) =
+                            &mut pending.commands[index]
+                        else {
+                            unreachable!("cluster allocation belongs to a cluster command");
+                        };
+                        Arc::make_mut(command).record_replica_ids(cluster_id, ids);
+                    }
                     catalog::CommandWork::Allocate(keys) => {
                         let ids = match self.allocate_user_ids(u64::cast_from(keys.len())).await {
                             Ok(ids) => ids,
@@ -1327,6 +1408,7 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::CreateMaterializedView(_)
                             | catalog::command::CatalogCommand::DropObjects(_)
                             | catalog::command::CatalogCommand::CreateNamespace(_)
+                            | catalog::command::CatalogCommand::CreateCluster(_)
                             | catalog::command::CatalogCommand::Metadata(_) => {
                                 unreachable!("this command does not allocate IDs");
                             }
@@ -1443,6 +1525,17 @@ impl Coordinator {
                 }
                 if (result.is_ok() && !is_drop) || failed_drop {
                     self.emit_command_notices(pending.context.context_mut().session(), command);
+                }
+                if let catalog::command::CatalogCommand::CreateCluster(command) = command {
+                    if result.is_err() {
+                        pending.context.context_mut().session().add_notices(
+                            command
+                                .notices()
+                                .iter()
+                                .cloned()
+                                .map(crate::AdapterNotice::PlanNotice),
+                        );
+                    }
                 }
                 if let catalog::command::CatalogCommand::Metadata(command) = command {
                     if result.is_err() {

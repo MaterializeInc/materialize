@@ -460,6 +460,10 @@ pub struct TransactionResult {
 
 #[derive(Debug)]
 pub(crate) enum CommandWork {
+    AllocateClusterReplicas {
+        cluster_id: mz_controller_types::ClusterId,
+        count: usize,
+    },
     MaterializedView(Box<super::command::materialized_view::MaterializedViewWork>),
     FinalizeMaterializedView(Box<super::command::materialized_view::MaterializedViewFinalization>),
     Compute(Box<super::command::compute::ComputeWork>),

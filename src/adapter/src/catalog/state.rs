@@ -2899,6 +2899,16 @@ impl CatalogState {
         Ok(location)
     }
 
+    pub(crate) fn get_role_allowed_cluster_sizes(&self, role_id: &Option<RoleId>) -> Vec<String> {
+        // Disabled sizes are included; `ensure_valid_replica_size` decides
+        // whether those are allowed.
+        if role_id == &Some(MZ_SYSTEM_ROLE_ID) {
+            self.cluster_replica_sizes().0.keys().cloned().collect()
+        } else {
+            self.system_config().allowed_cluster_replica_sizes()
+        }
+    }
+
     pub(crate) fn ensure_valid_replica_size(
         &self,
         allowed_sizes: &[String],
