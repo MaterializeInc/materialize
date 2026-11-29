@@ -15,14 +15,18 @@ use mz_adapter_types::dyncfgs::ENABLE_PASSWORD_AUTH;
 use mz_catalog::memory::objects::Type;
 use mz_repr::{CatalogItemId, GlobalId};
 use mz_sql::ast::{Raw, Statement};
-use mz_sql::catalog::{CatalogTypeDetails, RoleAttributesRaw};
+use mz_sql::catalog::{CatalogTypeDetails, RoleAttributesRaw, RoleVars, SessionCatalog};
 use mz_sql::names::ResolvedIds;
-use mz_sql::plan::{NetworkPolicyRule, Params, Plan, PlanNotice};
+use mz_sql::plan::{
+    NetworkPolicyRule, Params, Plan, PlanNotice, PlannedAlterRoleOption, PlannedRoleVariable,
+    VariableValue,
+};
 use mz_sql::session::metadata::SessionMetadata;
+use mz_sql::session::vars::{self, OwnedVarInput, Var};
 
-use crate::AdapterError;
 use crate::catalog::{CatalogItem, CatalogState, Op};
 use crate::session::SessionMeta;
+use crate::{AdapterError, AdapterNotice};
 
 use super::CommandExecution;
 
@@ -32,6 +36,7 @@ pub struct MetadataStatement {
     params: Params,
     session: Arc<SessionMeta>,
     notices: Vec<PlanNotice>,
+    adapter_notices: Vec<AdapterNotice>,
     type_ids: Option<(CatalogItemId, GlobalId)>,
 }
 
@@ -40,6 +45,7 @@ impl MetadataStatement {
         matches!(
             statement,
             Statement::CreateRole(_)
+                | Statement::AlterRole(_)
                 | Statement::Comment(_)
                 | Statement::CreateType(_)
                 | Statement::CreateQueryPolicy(_)
@@ -59,6 +65,7 @@ impl MetadataStatement {
             params,
             session: Arc::new(session),
             notices: Vec::new(),
+            adapter_notices: Vec::new(),
             type_ids: None,
         }
     }
@@ -71,6 +78,7 @@ impl MetadataStatement {
             super::plan_command(state, &self.statement, &self.params, &self.session)?;
         match plan {
             Plan::CreateRole(_)
+            | Plan::AlterRole(_)
             | Plan::Comment(_)
             | Plan::CreateType(_)
             | Plan::CreateQueryPolicy(_)
@@ -86,7 +94,13 @@ impl MetadataStatement {
         state: &CatalogState,
     ) -> Result<CommandExecution<'_>, AdapterError> {
         let (plan, resolved_ids, notices) = self.plan(state)?;
+        let mut adapter_notices = Vec::new();
         let op = match plan {
+            Plan::AlterRole(plan) => {
+                let (op, notices) = compile_alter_role(state, &self.session, plan)?;
+                adapter_notices = notices;
+                op
+            }
             Plan::CreateRole(plan) => {
                 validate_role_attributes(state, &plan.attributes)?;
                 Op::CreateRole {
@@ -152,6 +166,7 @@ impl MetadataStatement {
         let ops = vec![op];
         state.validate_resource_limits(&ops, self.session.conn_id())?;
         self.notices = notices;
+        self.adapter_notices = adapter_notices;
         Ok(CommandExecution::raw(ops))
     }
 
@@ -168,9 +183,117 @@ impl MetadataStatement {
         matches!(&*self.statement, Statement::CreateRole(_))
     }
 
+    pub(crate) fn adapter_notices(&self) -> &[AdapterNotice] {
+        &self.adapter_notices
+    }
+
     pub(crate) fn notices(&self) -> &[PlanNotice] {
         &self.notices
     }
+}
+
+fn compile_alter_role(
+    state: &CatalogState,
+    session: &SessionMeta,
+    mz_sql::plan::AlterRolePlan { id, name, option }: mz_sql::plan::AlterRolePlan,
+) -> Result<(Op, Vec<AdapterNotice>), AdapterError> {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let catalog = state.for_session_metadata(session, tx);
+    let role = catalog.get_role(&id);
+    let mut notices = Vec::new();
+    let mut attributes: RoleAttributesRaw = role.attributes().clone().into();
+    let mut vars = role.vars().clone();
+
+    // Whether to set the password to NULL. This is a special case since the existing
+    // password is not stored in the role attributes.
+    let mut nopassword = false;
+
+    match option {
+        PlannedAlterRoleOption::Attributes(attrs) => {
+            validate_role_attributes(state, &attrs.clone().into())?;
+
+            if let Some(inherit) = attrs.inherit {
+                attributes.inherit = inherit;
+            }
+
+            if let Some(password) = attrs.password {
+                attributes.password = Some(password);
+                attributes.scram_iterations = Some(state.system_config().scram_iterations())
+            }
+
+            if let Some(superuser) = attrs.superuser {
+                attributes.superuser = Some(superuser);
+            }
+
+            if let Some(login) = attrs.login {
+                attributes.login = Some(login);
+            }
+
+            if attrs.nopassword.unwrap_or(false) {
+                nopassword = true;
+            }
+
+            if !mz_sql::rbac::is_rbac_enabled_for_session(state.system_config(), session) {
+                notices.push(AdapterNotice::RbacUserDisabled);
+            }
+        }
+        PlannedAlterRoleOption::Variable(variable) => {
+            let session_var = session.vars().inspect(variable.name())?;
+            session_var.visible(session.user(), catalog.system_vars())?;
+
+            // Emit a warning when deprecated variables are used.
+            // TODO(database-issues#8069) remove this after sufficient time has passed
+            if variable.name() == vars::OLD_AUTO_ROUTE_CATALOG_QUERIES {
+                notices.push(AdapterNotice::AutoRouteIntrospectionQueriesUsage);
+            } else if let PlannedRoleVariable::Set {
+                name,
+                value: VariableValue::Values(vals),
+            } = &variable
+            {
+                if name == vars::CLUSTER.name() && vals[0] == vars::OLD_CATALOG_SERVER_CLUSTER {
+                    notices.push(AdapterNotice::IntrospectionClusterUsage);
+                }
+            }
+
+            let var_name = match variable {
+                PlannedRoleVariable::Set { name, value } => {
+                    match &value {
+                        VariableValue::Default => {
+                            vars.remove(&name);
+                        }
+                        VariableValue::Values(vals) => {
+                            let var = match &vals[..] {
+                                [val] => OwnedVarInput::Flat(val.clone()),
+                                vals => OwnedVarInput::SqlSet(vals.to_vec()),
+                            };
+                            session_var.check(var.borrow())?;
+
+                            vars.insert(name.clone(), var);
+                        }
+                    };
+                    name
+                }
+                PlannedRoleVariable::Reset { name } => {
+                    vars.remove(&name);
+                    name
+                }
+            };
+
+            notices.push(AdapterNotice::VarDefaultUpdated {
+                role: Some(name.clone()),
+                var_name: Some(var_name),
+            });
+        }
+    }
+
+    let op = Op::AlterRole {
+        id,
+        name,
+        attributes,
+        nopassword,
+        vars: RoleVars { map: vars },
+    };
+    Ok((op, notices))
 }
 
 pub(crate) fn validate_role_attributes(
@@ -244,6 +367,7 @@ mod tests {
             };
             let mut commands = [
                 command("CREATE ROLE metadata_role"),
+                command("ALTER ROLE metadata_role SET search_path TO original"),
                 command("COMMENT ON ROLE metadata_role IS 'first'"),
             ];
             let ts = catalog.current_upper().await;
@@ -274,6 +398,14 @@ mod tests {
             comment
                 .compile(catalog.state())
                 .expect("initial comment target exists");
+            let mut alter = MetadataStatement::new(
+                statement("ALTER ROLE metadata_role SET cluster TO 'quickstart'"),
+                Params::empty(),
+                session.meta(),
+            );
+            alter
+                .compile(catalog.state())
+                .expect("initial role alteration");
             let mut commands = [
                 CatalogCommand::DropObjects(Arc::new(DropStatement::new(
                     statement("DROP ROLE metadata_role"),
@@ -282,6 +414,8 @@ mod tests {
                 ))),
                 command("CREATE ROLE metadata_role"),
                 CatalogCommand::Metadata(Arc::new(comment)),
+                command("ALTER ROLE metadata_role SET search_path TO replacement"),
+                CatalogCommand::Metadata(Arc::new(alter)),
             ];
             let ts = catalog.current_upper().await;
             catalog
@@ -293,6 +427,25 @@ mod tests {
                 .expect("replacement role")
                 .id;
             assert_ne!(original_id, replacement_id);
+            let role = catalog
+                .try_get_role_by_name("metadata_role")
+                .expect("replacement role");
+            assert_eq!(
+                role.vars.map.get("search_path"),
+                Some(&OwnedVarInput::Flat("replacement".into()))
+            );
+            assert_eq!(
+                role.vars.map.get("cluster"),
+                Some(&OwnedVarInput::Flat("quickstart".into()))
+            );
+            let CatalogCommand::Metadata(alter) = commands.last().expect("alter command") else {
+                panic!("expected metadata command");
+            };
+            assert!(
+                matches!(alter.adapter_notices(), [AdapterNotice::VarDefaultUpdated {
+                role: Some(role), var_name: Some(var),
+            }] if role == "metadata_role" && var == "cluster")
+            );
             assert!(
                 catalog
                     .state()

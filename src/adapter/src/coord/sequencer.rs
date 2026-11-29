@@ -412,9 +412,10 @@ impl Coordinator {
                         .await;
                     ctx.retire(result);
                 }
-                Plan::AlterRole(plan) => {
-                    let result = self.sequence_alter_role(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
+                Plan::AlterRole(_) => {
+                    let msg = "ALTER ROLE must execute as a catalog command";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.to_owned())));
                 }
                 Plan::AlterSecret(plan) => {
                     self.sequence_alter_secret(ctx, plan).await;
