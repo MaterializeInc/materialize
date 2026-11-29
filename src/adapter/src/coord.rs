@@ -810,7 +810,6 @@ pub struct ExplainPlanContext {
 #[derive(Debug)]
 pub enum CreateMaterializedViewStage {
     Optimize(CreateMaterializedViewOptimize),
-    Finish(CreateMaterializedViewFinish),
     Explain(CreateMaterializedViewExplain),
 }
 
@@ -818,25 +817,7 @@ pub enum CreateMaterializedViewStage {
 pub struct CreateMaterializedViewOptimize {
     validity: PlanValidity,
     plan: plan::CreateMaterializedViewPlan,
-    resolved_ids: ResolvedIds,
-    /// An optional context set iff the state machine is initiated from
-    /// sequencing an EXPLAIN for this statement.
-    explain_ctx: ExplainContext,
-}
-
-#[derive(Debug)]
-pub struct CreateMaterializedViewFinish {
-    /// The ID of this Materialized View in the Catalog.
-    item_id: CatalogItemId,
-    /// The ID of the durable pTVC backing this Materialized View.
-    global_id: GlobalId,
-    validity: PlanValidity,
-    plan: plan::CreateMaterializedViewPlan,
-    resolved_ids: ResolvedIds,
-    local_mir_plan: optimize::materialized_view::LocalMirPlan,
-    global_mir_plan: optimize::materialized_view::GlobalMirPlan,
-    global_lir_plan: optimize::materialized_view::GlobalLirPlan,
-    optimizer_features: OptimizerFeatures,
+    explain_ctx: ExplainPlanContext,
 }
 
 #[derive(Debug)]

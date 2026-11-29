@@ -425,6 +425,8 @@ async fn source_command_preserves_only_observed_outcomes() {
                     CommandWork::Connection(_)
                     | CommandWork::ConnectionSecret(_)
                     | CommandWork::View(_)
+                    | CommandWork::MaterializedView(_)
+                    | CommandWork::FinalizeMaterializedView(_)
                     | CommandWork::Compute(_) => {
                         unreachable!("source command")
                     }

@@ -7,49 +7,41 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::sync::Arc;
-
 use anyhow::anyhow;
 use differential_dataflow::lattice::Lattice;
 use maplit::btreemap;
-use mz_catalog::memory::objects::{CatalogItem, MaterializedView};
+use mz_catalog::memory::objects::CatalogItem;
 use mz_expr::{CollectionPlan, ResultSpec};
-use mz_ore::collections::CollectionExt;
 use mz_ore::instrument;
 use mz_ore::soft_panic_or_log;
 use mz_repr::explain::{ExprHumanizerExt, TransientItem};
 use mz_repr::optimize::OptimizerFeatures;
 use mz_repr::optimize::OverrideFrom;
 use mz_repr::refresh_schedule::RefreshSchedule;
-use mz_repr::{CatalogItemId, Datum, RelationVersion, Row, VersionedRelationDesc};
+use mz_repr::{CatalogItemId, Datum, Row};
 use mz_sql::ast::ExplainStage;
-use mz_sql::catalog::CatalogError;
 use mz_sql::names::ResolvedIds;
 use mz_sql::plan;
 use mz_sql::session::metadata::SessionMetadata;
-use mz_sql_parser::ast;
-use mz_sql_parser::ast::display::AstDisplay;
 use std::collections::BTreeMap;
 use timely::progress::Antichain;
 use tracing::Span;
 
 use crate::ReadHolds;
-use crate::catalog::CatalogState;
 use crate::command::ExecuteResponse;
 use crate::coord::sequencer::inner::return_if_err;
 use crate::coord::{
-    Coordinator, CreateMaterializedViewExplain, CreateMaterializedViewFinish,
-    CreateMaterializedViewOptimize, CreateMaterializedViewStage, ExplainContext,
-    ExplainPlanContext, Message, PlanValidity, StageResult, Staged,
+    Coordinator, CreateMaterializedViewExplain, CreateMaterializedViewOptimize,
+    CreateMaterializedViewStage, ExplainContext, ExplainPlanContext, Message, PlanValidity,
+    StageResult, Staged,
 };
 use crate::error::AdapterError;
 use crate::explain::explain_dataflow;
 use crate::explain::explain_plan;
 use crate::explain::optimizer_trace::OptimizerTrace;
-use crate::optimize::dataflows::dataflow_import_id_bundle;
 use crate::optimize::{self, Optimize};
 use crate::session::Session;
-use crate::{AdapterNotice, CollectionIdBundle, ExecuteContext, TimestampProvider, catalog};
+use crate::{CollectionIdBundle, ExecuteContext, TimestampProvider};
 
 impl Staged for CreateMaterializedViewStage {
     type Ctx = ExecuteContext;
@@ -57,7 +49,6 @@ impl Staged for CreateMaterializedViewStage {
     fn validity(&mut self) -> &mut PlanValidity {
         match self {
             Self::Optimize(stage) => &mut stage.validity,
-            Self::Finish(stage) => &mut stage.validity,
             Self::Explain(stage) => &mut stage.validity,
         }
     }
@@ -69,12 +60,7 @@ impl Staged for CreateMaterializedViewStage {
     ) -> Result<StageResult<Box<Self>>, AdapterError> {
         match self {
             CreateMaterializedViewStage::Optimize(stage) => {
-                coord
-                    .create_materialized_view_optimize(ctx.session().conn_id().clone(), stage)
-                    .await
-            }
-            CreateMaterializedViewStage::Finish(stage) => {
-                coord.create_materialized_view_finish(ctx, stage).await
+                coord.create_materialized_view_optimize(ctx.session().conn_id().clone(), stage)
             }
             CreateMaterializedViewStage::Explain(stage) => {
                 coord
@@ -98,25 +84,6 @@ impl Staged for CreateMaterializedViewStage {
 }
 
 impl Coordinator {
-    #[instrument]
-    pub(crate) async fn sequence_create_materialized_view(
-        &mut self,
-        ctx: ExecuteContext,
-        plan: plan::CreateMaterializedViewPlan,
-        resolved_ids: ResolvedIds,
-    ) {
-        let stage = return_if_err!(
-            self.create_materialized_view_validate(
-                ctx.session(),
-                plan,
-                resolved_ids,
-                ExplainContext::None
-            ),
-            ctx
-        );
-        self.sequence_staged(ctx, Span::current(), stage).await;
-    }
-
     #[instrument]
     pub(crate) async fn explain_create_materialized_view(
         &mut self,
@@ -146,7 +113,7 @@ impl Coordinator {
         // Not used in the EXPLAIN path so it's OK to generate a dummy value.
         let resolved_ids = ResolvedIds::empty();
 
-        let explain_ctx = ExplainContext::Plan(ExplainPlanContext {
+        let explain_ctx = ExplainPlanContext {
             broken,
             config,
             format,
@@ -154,7 +121,7 @@ impl Coordinator {
             replan: None,
             desc: None,
             optimizer_trace,
-        });
+        };
         let stage = return_if_err!(
             self.create_materialized_view_validate(ctx.session(), plan, resolved_ids, explain_ctx),
             ctx
@@ -199,7 +166,7 @@ impl Coordinator {
         // executing the optimizer pipeline.
         let optimizer_trace = OptimizerTrace::new(stage.paths());
 
-        let explain_ctx = ExplainContext::Plan(ExplainPlanContext {
+        let explain_ctx = ExplainPlanContext {
             broken,
             config,
             format,
@@ -207,7 +174,7 @@ impl Coordinator {
             replan: Some(gid),
             desc: None,
             optimizer_trace,
-        });
+        };
         let stage = return_if_err!(
             self.create_materialized_view_validate(ctx.session(), plan, resolved_ids, explain_ctx,),
             ctx
@@ -321,9 +288,7 @@ impl Coordinator {
         session: &Session,
         plan: plan::CreateMaterializedViewPlan,
         resolved_ids: ResolvedIds,
-        // An optional context set iff the state machine is initiated from
-        // sequencing an EXPLAIN for this statement.
-        explain_ctx: ExplainContext,
+        explain_ctx: ExplainPlanContext,
     ) -> Result<CreateMaterializedViewStage, AdapterError> {
         let plan::CreateMaterializedViewPlan {
             materialized_view:
@@ -331,7 +296,6 @@ impl Coordinator {
                     expr,
                     cluster_id,
                     target_replica,
-                    refresh_schedule,
                     ..
                 },
             ambiguous_columns,
@@ -374,57 +338,22 @@ impl Coordinator {
             session.role_metadata().clone(),
         );
 
-        // Check whether we can read all inputs at all the REFRESH AT times.
-        if let Some(refresh_schedule) = refresh_schedule {
-            if !refresh_schedule.ats.is_empty() && matches!(explain_ctx, ExplainContext::None) {
-                // Purification has acquired the earliest possible read holds if there are any
-                // REFRESH options.
-                let read_holds = self
-                    .txn_read_holds
-                    .get(session.conn_id())
-                    .expect("purification acquired read holds if there are REFRESH ATs");
-                let least_valid_read = read_holds.least_valid_read();
-                for refresh_at_ts in &refresh_schedule.ats {
-                    if !least_valid_read.less_equal(refresh_at_ts) {
-                        return Err(AdapterError::InputNotReadableAtRefreshAtTime(
-                            *refresh_at_ts,
-                            least_valid_read,
-                        ));
-                    }
-                }
-                // Also check that no new id has appeared in `sufficient_collections` (e.g. a new
-                // index), otherwise we might be missing some read holds.
-                let ids = self
-                    .index_oracle(*cluster_id)
-                    .sufficient_collections(resolved_ids.collections().copied());
-                if !ids.difference(&read_holds.id_bundle()).is_empty() {
-                    return Err(AdapterError::ChangedPlan(
-                        "the set of possible inputs changed during the creation of the \
-                         materialized view"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-
         Ok(CreateMaterializedViewStage::Optimize(
             CreateMaterializedViewOptimize {
                 validity,
                 plan,
-                resolved_ids,
                 explain_ctx,
             },
         ))
     }
 
     #[instrument]
-    async fn create_materialized_view_optimize(
-        &mut self,
+    fn create_materialized_view_optimize(
+        &self,
         conn_id: mz_adapter_types::connection::ConnectionId,
         CreateMaterializedViewOptimize {
             validity,
             plan,
-            resolved_ids,
             explain_ctx,
         }: CreateMaterializedViewOptimize,
     ) -> Result<StageResult<Box<CreateMaterializedViewStage>>, AdapterError> {
@@ -445,11 +374,8 @@ impl Coordinator {
         let compute_instance = self
             .instance_snapshot(*cluster_id)
             .expect("compute instance does not exist");
-        let (item_id, global_id) = if let ExplainContext::None = explain_ctx {
-            self.allocate_user_id().await?
-        } else {
-            self.allocate_transient_id()
-        };
+        let (_, global_id) = self.allocate_transient_id();
+        let explain_ctx = ExplainContext::Plan(explain_ctx);
 
         let (_, view_id) = self.allocate_transient_id();
         let debug_name = self.catalog().resolve_full_name(name, None).to_string();
@@ -457,7 +383,6 @@ impl Coordinator {
             .override_from(&self.catalog.get_cluster(*cluster_id).config.features())
             .override_from(&self.cluster_scoped_optimizer_overrides(*cluster_id))
             .override_from(&explain_ctx);
-        let optimizer_features = optimizer_config.features.clone();
 
         // Build an optimizer for this MATERIALIZED VIEW.
         let mut optimizer = optimize::materialized_view::Optimizer::new(
@@ -475,335 +400,51 @@ impl Coordinator {
 
         let span = Span::current();
         Ok(StageResult::Handle(mz_ore::task::spawn_blocking(
-            || "optimize create materialized view",
+            || "optimize explain materialized view",
             move || {
                 span.in_scope(|| {
-                    let mut pipeline = || -> Result<(
-                        optimize::materialized_view::LocalMirPlan,
-                        optimize::materialized_view::GlobalMirPlan,
-                        optimize::materialized_view::GlobalLirPlan,
-                    ), AdapterError> {
-                        let _dispatch_guard = explain_ctx.dispatch_guard();
-
-                        let raw_expr = plan.materialized_view.expr.clone();
-
-                        // HIR ⇒ MIR lowering and MIR ⇒ MIR optimization (local and global)
-                        let local_mir_plan = optimizer.catch_unwind_optimize(raw_expr)?;
-                        let global_mir_plan =
-                            optimizer.catch_unwind_optimize(local_mir_plan.clone())?;
-                        // MIR ⇒ LIR lowering and LIR ⇒ LIR optimization (global)
-                        let global_lir_plan =
-                            optimizer.catch_unwind_optimize(global_mir_plan.clone())?;
-
-                        Ok((local_mir_plan, global_mir_plan, global_lir_plan))
+                    let mut pipeline =
+                        || -> Result<optimize::materialized_view::GlobalLirPlan, AdapterError> {
+                            let _dispatch_guard = explain_ctx.dispatch_guard();
+                            let local = optimizer
+                                .catch_unwind_optimize(plan.materialized_view.expr.clone())?;
+                            let global = optimizer.catch_unwind_optimize(local)?;
+                            Ok(optimizer.catch_unwind_optimize(global)?)
+                        };
+                    let result = pipeline();
+                    let ExplainContext::Plan(explain_ctx) = explain_ctx else {
+                        unreachable!("constructed an EXPLAIN context above");
                     };
-
-                    let stage = match pipeline() {
-                        Ok((local_mir_plan, global_mir_plan, global_lir_plan)) => {
-                            if let ExplainContext::Plan(explain_ctx) = explain_ctx {
-                                let (_, df_meta) = global_lir_plan.unapply();
-                                CreateMaterializedViewStage::Explain(
-                                    CreateMaterializedViewExplain {
-                                        validity,
-                                        global_id,
-                                        plan,
-                                        df_meta,
-                                        explain_ctx,
-                                    },
-                                )
-                            } else {
-                                CreateMaterializedViewStage::Finish(CreateMaterializedViewFinish {
-                                    item_id,
-                                    global_id,
-                                    validity,
-                                    plan,
-                                    resolved_ids,
-                                    local_mir_plan,
-                                    global_mir_plan,
-                                    global_lir_plan,
-                                    optimizer_features,
-                                })
-                            }
+                    let df_meta = match result {
+                        Ok(lir) => lir.unapply().1,
+                        Err(error) if explain_ctx.broken => {
+                            tracing::error!("error while handling EXPLAIN statement: {error}");
+                            Default::default()
                         }
-                        // Internal optimizer errors are handled differently
-                        // depending on the caller.
-                        Err(err) => {
-                            let ExplainContext::Plan(explain_ctx) = explain_ctx else {
-                                // In `sequence_~` contexts, immediately return the error.
-                                return Err(err);
-                            };
-
-                            if explain_ctx.broken {
-                                // In `EXPLAIN BROKEN` contexts, just log the error
-                                // and move to the next stage with default
-                                // parameters.
-                                tracing::error!("error while handling EXPLAIN statement: {}", err);
-                                CreateMaterializedViewStage::Explain(
-                                    CreateMaterializedViewExplain {
-                                        global_id,
-                                        validity,
-                                        plan,
-                                        df_meta: Default::default(),
-                                        explain_ctx,
-                                    },
-                                )
-                            } else {
-                                // In regular `EXPLAIN` contexts, immediately return the error.
-                                return Err(err);
-                            }
-                        }
+                        Err(error) => return Err(error),
                     };
-
                     tracing::debug!(
                         target: "mz_adapter::catalog_preparation",
-                        %conn_id, kind = "materialized_view", "catalog preparation complete"
+                        %conn_id, kind = "materialized_view_explain", "catalog preparation complete"
                     );
-                    fail::fail_point!("catalog_materialized_view_ready");
-                    Ok(Box::new(stage))
+                    fail::fail_point!("catalog_materialized_view_explain_ready");
+                    Ok(Box::new(CreateMaterializedViewStage::Explain(
+                        CreateMaterializedViewExplain {
+                            global_id,
+                            validity,
+                            plan,
+                            df_meta,
+                            explain_ctx,
+                        },
+                    )))
                 })
             },
         )))
     }
 
-    #[instrument]
-    async fn create_materialized_view_finish(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        stage: CreateMaterializedViewFinish,
-    ) -> Result<StageResult<Box<CreateMaterializedViewStage>>, AdapterError> {
-        let CreateMaterializedViewFinish {
-            item_id,
-            global_id,
-            plan:
-                plan::CreateMaterializedViewPlan {
-                    name,
-                    materialized_view:
-                        plan::MaterializedView {
-                            mut create_sql,
-                            expr: raw_expr,
-                            column_names,
-                            dependencies,
-                            replacement_target,
-                            cluster_id,
-                            target_replica,
-                            non_null_assertions,
-                            compaction_window,
-                            refresh_schedule,
-                            ..
-                        },
-                    drop_ids,
-                    if_not_exists,
-                    ..
-                },
-            resolved_ids,
-            local_mir_plan,
-            global_mir_plan,
-            global_lir_plan,
-            optimizer_features,
-            ..
-        } = stage;
-
-        // Validate the replacement target, if one is given.
-        if let Some(target_id) = replacement_target {
-            let target_entry = self.catalog().get_entry(&target_id);
-            let Some(target) = target_entry.materialized_view() else {
-                return Err(AdapterError::internal(
-                    "create materialized view",
-                    "replacement target not a materialized view",
-                ));
-            };
-
-            // Best-effort: the target can still seal after this check, so `APPLY REPLACEMENT`
-            // checks again.
-            if self.materialized_view_sealed(target_entry) {
-                return Err(AdapterError::ReplaceMaterializedViewSealed {
-                    name: target_entry.name().item.clone(),
-                });
-            }
-
-            // For now, we don't support schema evolution for materialized views.
-            let schema_diff = target.desc.latest().diff(global_lir_plan.desc());
-            if !schema_diff.is_empty() {
-                return Err(AdapterError::ReplacementSchemaMismatch(schema_diff));
-            }
-        }
-
-        // Timestamp selection
-        let id_bundle = dataflow_import_id_bundle(global_lir_plan.df_desc(), cluster_id);
-
-        let read_holds_owned;
-        let read_holds = if let Some(txn_reads) = self.txn_read_holds.get(ctx.session().conn_id()) {
-            // In some cases, for example when REFRESH is used, the preparatory
-            // stages will already have acquired ReadHolds, we can re-use those.
-
-            txn_reads
-        } else {
-            // No one has acquired holds, make sure we can determine an as_of
-            // and render our dataflow below.
-            read_holds_owned = self.acquire_read_holds(&id_bundle);
-            &read_holds_owned
-        };
-
-        let (dataflow_as_of, storage_as_of, until) =
-            self.select_timestamps(id_bundle, refresh_schedule.as_ref(), read_holds)?;
-
-        tracing::info!(
-            dataflow_as_of = ?dataflow_as_of,
-            storage_as_of = ?storage_as_of,
-            until = ?until,
-            "materialized view timestamp selection",
-        );
-
-        let initial_as_of = storage_as_of.clone();
-
-        // Update the `create_sql` with the selected `as_of`. This is how we make sure the `as_of`
-        // is persisted to the catalog and can be relied on during bootstrapping.
-        // This has to be the `storage_as_of`, because bootstrapping uses this in
-        // `bootstrap_storage_collections`.
-        if let Some(storage_as_of_ts) = storage_as_of.as_option() {
-            let stmt = mz_sql::parse::parse(&create_sql)
-                .map_err(|_| {
-                    AdapterError::internal(
-                        "create materialized view",
-                        "original SQL should roundtrip",
-                    )
-                })?
-                .into_element()
-                .ast;
-            let ast::Statement::CreateMaterializedView(mut stmt) = stmt else {
-                panic!("unexpected statement type");
-            };
-            stmt.as_of = Some(storage_as_of_ts.into());
-            create_sql = stmt.to_ast_string_stable();
-        }
-
-        let desc = VersionedRelationDesc::new(global_lir_plan.desc().clone());
-        let collections = [(RelationVersion::root(), global_id)].into_iter().collect();
-
-        let local_mir_for_cache = local_mir_plan.expr();
-
-        // Pre-allocate a vector of transient GlobalIds for each notice.
-        let notice_ids = std::iter::repeat_with(|| self.allocate_transient_id())
-            .map(|(_item_id, global_id)| global_id)
-            .take(global_lir_plan.df_meta().optimizer_notices.len())
-            .collect::<Vec<_>>();
-
-        // Render optimizer notices before the catalog transaction. We wrap
-        // the system-session humanizer with an `ExprHumanizerExt` so that
-        // references to the to-be-created materialized view's own
-        // `global_id` in the persisted notice text resolve to its intended
-        // human-readable name.
-        //
-        // We keep `raw_df_meta` live so that on success we can emit its raw
-        // notices to the user session (rendered against the user's
-        // session-aware humanizer). We deliberately do NOT emit to the user
-        // here, so that if the catalog transaction below fails the user
-        // isn't shown confusing notices about an item that wasn't actually
-        // created.
-        let (mut df_desc, raw_df_meta) = global_lir_plan.unapply();
-        let df_meta = {
-            let system_catalog = self.catalog().for_system_session();
-            let full_name = self.catalog().resolve_full_name(&name, None);
-            let transient_items = btreemap! {
-                global_id => TransientItem::new(
-                    Some(full_name.into_parts()),
-                    Some(column_names.iter().map(|c| c.to_string()).collect()),
-                )
-            };
-            let humanizer = ExprHumanizerExt::new(transient_items, &system_catalog);
-            CatalogState::render_notices_core(
-                &humanizer,
-                (self.catalog().config().now)(),
-                &raw_df_meta,
-                notice_ids,
-                Some(global_id),
-            )
-        };
-
-        self.catalog()
-            .cache_expressions(
-                global_id,
-                Some(local_mir_for_cache),
-                global_mir_plan.df_desc().clone(),
-                df_desc.clone(),
-                df_meta.clone(),
-                optimizer_features,
-            )
-            .await;
-
-        // Keep the input holds alive through committed publication of this finalized plan.
-        df_desc.set_as_of(dataflow_as_of);
-        df_desc.set_initial_as_of(initial_as_of.clone());
-        df_desc.until = until;
-
-        let ops = vec![
-            catalog::Op::DropObjects {
-                objects: drop_ids
-                    .into_iter()
-                    .map(catalog::DropObjectInfo::Item)
-                    .collect(),
-                cascade: false,
-            },
-            catalog::Op::CreateItem {
-                id: item_id,
-                name: name.clone(),
-                item: CatalogItem::MaterializedView(MaterializedView {
-                    create_sql,
-                    raw_expr: raw_expr.into(),
-                    locally_optimized_expr: local_mir_plan.expr().into(),
-                    desc,
-                    collections,
-                    resolved_ids,
-                    dependencies,
-                    replacement_target,
-                    cluster_id,
-                    target_replica,
-                    non_null_assertions,
-                    custom_logical_compaction_window: compaction_window,
-                    refresh_schedule: refresh_schedule.clone(),
-                    initial_as_of: Some(initial_as_of.clone()),
-                    optimized_plan: Some(Arc::new(global_mir_plan.df_desc().clone())),
-                    physical_plan: Some(Arc::new(df_desc)),
-                    dataflow_metainfo: Some(df_meta),
-                }),
-                owner_id: *ctx.session().current_role_id(),
-            },
-        ];
-
-        let transact_result = self
-            .catalog_transact_with_context(None, Some(ctx), ops)
-            .await;
-
-        match transact_result {
-            Ok(_) => {
-                // Only emit optimizer notices to the user now that the
-                // catalog transaction has succeeded. If the transaction had
-                // failed, emitting notices would confuse the user with
-                // information about an item that wasn't actually created.
-                self.emit_raw_optimizer_notices_to_user(ctx, &raw_df_meta.optimizer_notices);
-                Ok(ExecuteResponse::CreatedMaterializedView)
-            }
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind:
-                    mz_catalog::memory::error::ErrorKind::Sql(
-                        CatalogError::ItemAlreadyExists(_, _),
-                    ),
-            })) if if_not_exists => {
-                ctx.session()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: name.item,
-                        ty: "materialized view",
-                    });
-                Ok(ExecuteResponse::CreatedMaterializedView)
-            }
-            Err(err) => Err(err),
-        }
-        .map(StageResult::Response)
-    }
-
     /// Select the initial `dataflow_as_of`, `storage_as_of`, and `until` frontiers for a
     /// materialized view.
-    fn select_timestamps(
+    pub(in crate::coord) fn select_timestamps(
         &self,
         id_bundle: CollectionIdBundle,
         refresh_schedule: Option<&RefreshSchedule>,

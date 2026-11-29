@@ -666,6 +666,514 @@ async fn test_create_view_replay_revoked_privilege() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_create_materialized_view_replay_recreated_dependency() {
+    use mz_postgres_util::{Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = test_util::TestHarness::default().start().await;
+        let creator = server.connect().await.unwrap();
+        let ddl = server.connect().await.unwrap();
+        for sql in ["CREATE TABLE t (a int)", "INSERT INTO t VALUES (1)"] {
+            batch_execute(&ddl, Sql::new(sql)).await.unwrap();
+        }
+
+        let (release, parked) = CatalogVisibilityGate::install("catalog_materialized_view_ready");
+        let create = task::spawn(|| "materialized view dependency replay", async move {
+            batch_execute(
+                &creator,
+                Sql::new("CREATE MATERIALIZED VIEW v AS SELECT * FROM t"),
+            )
+            .await
+        })
+        .abort_on_drop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            parked.await.unwrap();
+            for sql in [
+                "ALTER TABLE t RENAME TO old_t",
+                "CREATE TABLE t (a text, b int)",
+                "INSERT INTO t VALUES ('current', 42)",
+            ] {
+                batch_execute(&ddl, Sql::new(sql)).await.unwrap();
+            }
+            assert!(!create.is_finished());
+        })
+        .await
+        .expect(
+            "dependency replacement must commit while materialized view optimization is blocked",
+        );
+        release.release();
+        create.await.unwrap();
+
+        // RESTRICT also detects a stale dependency on the still-live old ID.
+        batch_execute(&ddl, Sql::new("DROP TABLE old_t RESTRICT"))
+            .await
+            .unwrap();
+        let row = query_one(&ddl, Sql::new("SELECT * FROM v"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.len(), 2);
+        assert_eq!(row.columns()[0].name(), "a");
+        assert_eq!(row.columns()[1].name(), "b");
+        assert_eq!(row.get::<_, String>(0), "current");
+        assert_eq!(row.get::<_, i32>(1), 42);
+    })
+    .await
+    .expect("materialized view dependency replay timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_create_materialized_view_replay_replace_renamed_target() {
+    use mz_postgres_util::{Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = test_util::TestHarness::default().start().await;
+        let creator = server.connect().await.unwrap();
+        let ddl = server.connect().await.unwrap();
+        batch_execute(
+            &ddl,
+            Sql::new("CREATE MATERIALIZED VIEW v AS SELECT 1 AS a"),
+        )
+        .await
+        .unwrap();
+
+        let (release, parked) = CatalogVisibilityGate::install("catalog_materialized_view_ready");
+        let create = task::spawn(|| "replace materialized view replay", async move {
+            batch_execute(
+                &creator,
+                Sql::new("CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 2 AS a"),
+            )
+            .await
+        })
+        .abort_on_drop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            parked.await.unwrap();
+            batch_execute(&ddl, Sql::new("ALTER MATERIALIZED VIEW v RENAME TO w"))
+                .await
+                .unwrap();
+            assert!(!create.is_finished());
+        })
+        .await
+        .expect("rename must commit while materialized view optimization is blocked");
+        release.release();
+        create.await.unwrap();
+
+        let row = query_one(&ddl, Sql::new("SELECT v.a, w.a FROM v, w"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 2);
+        assert_eq!(row.get::<_, i32>(1), 1);
+    })
+    .await
+    .expect("view replacement replay timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_create_materialized_view_replay_revoked_privilege() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = test_util::TestHarness::default()
+            .with_system_parameter_default("enable_rbac_checks".into(), "true".into())
+            .start()
+            .await;
+        let ddl = server.connect().internal().await.unwrap();
+        for sql in [
+            "CREATE ROLE view_creator",
+            "CREATE CLUSTER replay_cluster SIZE 'scale=1,workers=1'",
+            "GRANT CREATE ON CLUSTER replay_cluster TO view_creator",
+            "CREATE SCHEMA view_schema",
+            "GRANT USAGE ON DATABASE materialize TO view_creator",
+            "GRANT USAGE, CREATE ON SCHEMA view_schema TO view_creator",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.unwrap();
+        }
+        let creator = server.connect().user("view_creator").await.unwrap();
+        let (release, parked) = CatalogVisibilityGate::install("catalog_materialized_view_ready");
+        let create = task::spawn(|| "view privilege replay", async move {
+            batch_execute(
+                &creator,
+                Sql::new(
+                    "CREATE MATERIALIZED VIEW view_schema.v IN CLUSTER replay_cluster AS SELECT 1",
+                ),
+            )
+            .await
+        })
+        .abort_on_drop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            parked.await.unwrap();
+            batch_execute(
+                &ddl,
+                Sql::new("REVOKE CREATE ON SCHEMA view_schema FROM view_creator"),
+            )
+            .await
+            .unwrap();
+            assert!(!create.is_finished());
+        })
+        .await
+        .expect("revocation must commit while view optimization is blocked");
+        release.release();
+        let PostgresError::Postgres(error) = create.await.unwrap_err() else {
+            panic!("expected a PostgreSQL privilege error");
+        };
+        assert_eq!(
+            error.unwrap_db_error().code(),
+            &SqlState::INSUFFICIENT_PRIVILEGE
+        );
+        assert_eq!(
+            query_one(
+                &ddl,
+                Sql::new("SELECT count(*) FROM mz_materialized_views WHERE name = 'v'"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+            0
+        );
+    })
+    .await
+    .expect("view privilege replay timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_implicit_ddl_commit_during_source_preparation() {
+    use mz_adapter::session::{EndTransactionAction, SessionConfig};
+    use mz_auth::{Authenticated, AuthenticatorKind};
+    use mz_postgres_util::{Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = test_util::TestHarness::default()
+            .with_system_parameter_default("enable_load_generator_counter".into(), "true".into())
+            .with_system_parameter_default("enable_create_table_from_source".into(), "true".into())
+            .with_system_parameter_default("force_source_table_syntax".into(), "false".into())
+            .start()
+            .await;
+        let adapter = server.inner.adapter_client();
+        let ddl = server.connect().internal().await.unwrap();
+        let session = adapter.new_session(
+            SessionConfig {
+                conn_id: adapter.new_conn_id().unwrap(),
+                uuid: uuid::Uuid::new_v4(),
+                user: "materialize".into(),
+                client_ip: Some(Ipv4Addr::LOCALHOST.into()),
+                external_metadata_rx: None,
+                helm_chart_version: None,
+                authenticator_kind: AuthenticatorKind::None,
+                groups: None,
+            },
+            Authenticated,
+        );
+        let mut session = adapter.startup(session).await.unwrap();
+        session.start_transaction(Some(2)).unwrap();
+        for sql in [
+            "CREATE SOURCE implicit_source FROM LOAD GENERATOR COUNTER",
+            "ALTER SOURCE implicit_source RENAME TO committed_source",
+        ] {
+            let stmt = mz_sql::parse::parse(sql).unwrap().pop().unwrap().ast;
+            session.declare("".into(), stmt, sql.into()).await.unwrap();
+            session
+                .execute("".into(), futures::future::pending(), None)
+                .await
+                .unwrap();
+        }
+        assert!(session.session().transaction().is_implicit());
+        assert!(session.session().transaction().is_ddl());
+        // Changing the reference policy invalidates preparation without changing
+        // this single-output source's definition or requiring an external service.
+        batch_execute(
+            &ddl,
+            Sql::new("ALTER SYSTEM SET force_source_table_syntax = true"),
+        )
+        .await
+        .unwrap();
+        let (release, parked) = CatalogVisibilityGate::install("catalog_purification_ready");
+        let commit = task::spawn(|| "implicit source commit", async move {
+            session.end_transaction(EndTransactionAction::Commit).await
+        })
+        .abort_on_drop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            parked.await.unwrap();
+            // This reply proves the initial COMMIT handler, including its cleanup,
+            // returned while the continuation remains parked.
+            query_one(&ddl, Sql::new("SELECT 1"), &[]).await.unwrap();
+            assert!(!commit.is_finished());
+        })
+        .await
+        .expect("implicit commit must prepare off the coordinator");
+        release.release();
+        assert!(matches!(
+            commit.await.unwrap(),
+            mz_adapter::ExecuteResponse::TransactionCommitted { .. }
+        ));
+        assert_eq!(
+            query_one(
+                &ddl,
+                Sql::new("SELECT count(*) FROM mz_sources WHERE name = 'committed_source'",),
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+            1
+        );
+    })
+    .await
+    .expect("implicit DDL commit timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_source_cancel_during_initial_preparation() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let server = test_util::TestHarness::default()
+            .with_system_parameter_default("enable_load_generator_counter".into(), "true".into())
+            .start()
+            .await;
+        let ddl = server.connect().await.unwrap();
+        for explicit in [false, true] {
+            let creator = server.connect().await.unwrap();
+            let pid: i32 = query_one(&creator, Sql::new("SELECT pg_backend_pid()"), &[])
+                .await
+                .unwrap()
+                .get(0);
+            if explicit {
+                batch_execute(&creator, Sql::new("BEGIN")).await.unwrap();
+            }
+            let (release, parked) = CatalogVisibilityGate::install("catalog_purification_ready");
+            let create = task::spawn(|| "cancel source preparation", async move {
+                let result = batch_execute(
+                    &creator,
+                    Sql::new("CREATE SOURCE canceled_source FROM LOAD GENERATOR COUNTER"),
+                )
+                .await;
+                (creator, result)
+            })
+            .abort_on_drop();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                parked.await.unwrap();
+                assert!(
+                    query_one(
+                        &ddl,
+                        Sql::new("SELECT pg_cancel_backend($1::int4)"),
+                        &[&pid]
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0)
+                );
+            })
+            .await
+            .expect("source preparation must park before cancellation");
+            release.release();
+            let (creator, result) = create.await;
+            let PostgresError::Postgres(error) = result.unwrap_err() else {
+                panic!("expected a PostgreSQL cancellation error");
+            };
+            assert_eq!(error.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);
+            if explicit {
+                let PostgresError::Postgres(error) = batch_execute(&creator, Sql::new("SELECT 1"))
+                    .await
+                    .unwrap_err()
+                else {
+                    panic!("expected an aborted PostgreSQL transaction");
+                };
+                assert_eq!(
+                    error.unwrap_db_error().code(),
+                    &SqlState::IN_FAILED_SQL_TRANSACTION
+                );
+                batch_execute(&creator, Sql::new("COMMIT")).await.unwrap();
+            }
+            assert_eq!(
+                query_one(
+                    &ddl,
+                    Sql::new("SELECT count(*) FROM mz_sources WHERE name = 'canceled_source'",),
+                    &[]
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+                0
+            );
+            batch_execute(&creator, Sql::new("DISCARD ALL"))
+                .await
+                .unwrap();
+            batch_execute(
+                &creator,
+                Sql::new("CREATE SOURCE canceled_source FROM LOAD GENERATOR COUNTER"),
+            )
+            .await
+            .unwrap();
+            batch_execute(&creator, Sql::new("DROP SOURCE canceled_source CASCADE"))
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .expect("source cancellation timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_materialized_view_cancel_during_preparation() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = test_util::TestHarness::default()
+            .with_system_parameter_default("enable_refresh_every_mvs".into(), "true".into()).start().await;
+        let creator = server.connect().await.unwrap();
+        let ddl = server.connect().await.unwrap();
+        batch_execute(&ddl, Sql::new("CREATE TABLE cancel_input (a int)"))
+            .await.unwrap();
+        let pid: i32 = query_one(&creator, Sql::new("SELECT pg_backend_pid()"), &[])
+            .await.unwrap().get(0);
+        let (release, parked) = CatalogVisibilityGate::install("catalog_materialized_view_ready");
+        let create = task::spawn(|| "cancel materialized view preparation", async move {
+            let result = batch_execute(&creator, Sql::new(
+                "CREATE MATERIALIZED VIEW canceled_mv WITH (REFRESH AT CREATION) AS SELECT a FROM cancel_input",
+            )).await;
+            (creator, result)
+        }).abort_on_drop();
+        let creator = tokio::time::timeout(Duration::from_secs(5), async {
+            parked.await.unwrap();
+            assert!(query_one(&ddl, Sql::new("SELECT pg_cancel_backend($1::int4)"), &[&pid])
+                .await.unwrap().get::<_, bool>(0));
+            let (creator, result) = create.await;
+            let PostgresError::Postgres(error) = result.unwrap_err() else {
+                panic!("expected a PostgreSQL cancellation error");
+            };
+            assert_eq!(error.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);
+            let row = query_one(&ddl, Sql::new(
+                "SELECT count(*) FROM mz_materialized_views WHERE name = 'canceled_mv'",
+            ), &[]).await.unwrap();
+            assert_eq!(row.get::<_, i64>(0), 0);
+            batch_execute(&creator, Sql::new("DISCARD ALL")).await.unwrap();
+            creator
+        }).await.expect("cancellation must complete while optimization is parked");
+        release.release();
+        batch_execute(&creator, Sql::new("CREATE MATERIALIZED VIEW canceled_mv AS SELECT 42 AS a"))
+            .await.unwrap();
+        assert_eq!(query_one(&creator, Sql::new("SELECT a FROM canceled_mv"), &[])
+            .await.unwrap().get::<_, i32>(0), 42);
+        batch_execute(&ddl, Sql::new("DROP TABLE cancel_input RESTRICT")).await.unwrap();
+    }).await.expect("materialized view cancellation timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_materialized_view_replay_keeps_refresh_at_creation() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let now = Arc::new(Mutex::new(1000));
+        let clock = Arc::clone(&now);
+        let started = std::time::Instant::now();
+        let server = test_util::TestHarness::default()
+            .with_system_parameter_default("enable_refresh_every_mvs".into(), "true".into())
+            // User commits wait for wall time to catch up with DDL timestamps.
+            .with_now(NowFn::from(move || {
+                *clock.lock().unwrap() + u64::try_from(started.elapsed().as_millis()).unwrap()
+            }))
+            .with_system_parameter_default("enable_logical_compaction_window".into(), "true".into())
+            .start().await;
+        let creator = server.connect().await.unwrap();
+        let ddl = server.connect().await.unwrap();
+        batch_execute(&ddl, Sql::new("CREATE TABLE refresh_input (a int)"))
+            .await.unwrap();
+        let (release, parked) = CatalogVisibilityGate::install("catalog_materialized_view_ready");
+        let create = task::spawn(|| "frozen refresh replay", async move {
+            batch_execute(&creator, Sql::new(
+                "CREATE MATERIALIZED VIEW frozen_mv WITH (REFRESH AT CREATION) AS SELECT a FROM refresh_input",
+            )).await
+        }).abort_on_drop();
+        tokio::time::timeout(Duration::from_secs(7), async {
+            parked.await.unwrap();
+            let explanation = get_explain_timestamp_determination("refresh_input", &ddl).await.unwrap();
+            let before = explanation.determination.timestamp_context.timestamp_or_default();
+            let advanced = u64::from(before) + 1_000_000;
+            *now.lock().unwrap() = advanced;
+            for sql in [
+                "ALTER TABLE refresh_input RENAME TO old_refresh_input",
+                "CREATE TABLE refresh_input (a int) WITH (RETAIN HISTORY FOR '1s')",
+                "INSERT INTO refresh_input VALUES (42)",
+            ] {
+                batch_execute(&ddl, Sql::new(sql)).await.unwrap();
+            }
+            Retry::default().max_duration(Duration::from_secs(5))
+                .retry_async(|_| async {
+                    let explanation = get_explain_timestamp_determination("refresh_input", &ddl).await?;
+                    let since = explanation.sources.into_element().read_frontier.into_element();
+                    if since <= before {
+                        anyhow::bail!("replacement input has not compacted beyond the frozen refresh time");
+                    }
+                    Ok(())
+                }).await.unwrap();
+            assert!(!create.is_finished());
+        }).await.expect("replacement and compaction must finish while optimization is parked");
+        release.release();
+        let PostgresError::Postgres(error) = create.await.unwrap_err() else {
+            panic!("expected a PostgreSQL refresh-readability error");
+        };
+        let error = error.unwrap_db_error();
+        assert_eq!(error.code(), &SqlState::DATA_EXCEPTION);
+        assert_contains!(error.message(), "not all the inputs are readable");
+        let row = query_one(&ddl, Sql::new(
+            "SELECT count(*) FROM mz_materialized_views WHERE name = 'frozen_mv'",
+        ), &[]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 0);
+        batch_execute(&ddl, Sql::new("DROP TABLE old_refresh_input RESTRICT")).await.unwrap();
+    }).await.expect("frozen refresh replay timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_materialized_view_replay_rechecks_quota() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = test_util::TestHarness::default().start().await;
+        let creator = server.connect().await.unwrap();
+        let ddl = server.connect().internal().await.unwrap();
+        let (release, parked) = CatalogVisibilityGate::install("catalog_materialized_view_ready");
+        let create = task::spawn(|| "materialized view quota replay", async move {
+            batch_execute(
+                &creator,
+                Sql::new("CREATE MATERIALIZED VIEW quota_mv AS SELECT 1 AS a"),
+            )
+            .await
+        })
+        .abort_on_drop();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            parked.await.unwrap();
+            batch_execute(
+                &ddl,
+                Sql::new("ALTER SYSTEM SET max_materialized_views = 0"),
+            )
+            .await
+            .unwrap();
+            assert!(!create.is_finished());
+        })
+        .await
+        .expect("quota change must commit while optimization is parked");
+        release.release();
+        let PostgresError::Postgres(error) = create.await.unwrap_err() else {
+            panic!("expected a PostgreSQL resource-limit error");
+        };
+        assert_eq!(
+            error.unwrap_db_error().code(),
+            &SqlState::INSUFFICIENT_RESOURCES
+        );
+        let row = query_one(
+            &ddl,
+            Sql::new("SELECT count(*) FROM mz_materialized_views WHERE name = 'quota_mv'"),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 0);
+    })
+    .await
+    .expect("materialized view quota replay timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_materialized_view_committed_publication() {
     use mz_postgres_util::{Sql, batch_execute, query_one};
 
@@ -699,7 +1207,16 @@ async fn test_materialized_view_committed_publication() {
                 "CREATE MATERIALIZED VIEW IF NOT EXISTS publication_mv AS SELECT 99 AS a",
                 Some(("SELECT a FROM publication_mv", 11)),
             ),
-            ("DROP MATERIALIZED VIEW publication_mv, refresh_publication", None),
+            (
+                "BEGIN; CREATE MATERIALIZED VIEW deferred_publication AS SELECT 7 AS a; COMMIT",
+                Some(("SELECT a FROM deferred_publication", 7)),
+            ),
+            (
+                "EXPLAIN PLAN FOR CREATE MATERIALIZED VIEW explain_only_publication AS SELECT 1 AS a",
+                Some(("SELECT count(*)::int FROM mz_materialized_views WHERE name = 'explain_only_publication'", 0)),
+            ),
+            ("EXPLAIN PLAN FOR MATERIALIZED VIEW publication_mv", None),
+            ("DROP MATERIALIZED VIEW publication_mv, refresh_publication, deferred_publication", None),
         ] {
             batch_execute(&client, Sql::new(sql)).await.expect(sql);
             if let Some((query, expected)) = observation {

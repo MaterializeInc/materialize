@@ -209,7 +209,7 @@ def purification_connection_change(c: Composition) -> None:
     for collision in (False, True):
         final_commit_connection_change(c, collision)
     for swap, cancel in ((False, False), (True, False), (False, True)):
-        commit_waits_for_planned_ddl(c, swap=swap, cancel=cancel)
+        commit_during_materialized_view_preparation(c, swap=swap, cancel=cancel)
 
 
 def final_commit_connection_change(c: Composition, collision: bool) -> None:
@@ -290,50 +290,10 @@ def final_commit_connection_change(c: Composition, collision: bool) -> None:
             ], exports
 
 
-def resume_commit_to_queue(
-    c: Composition, control: Connection, conn: Connection, result: Future[None]
+def commit_during_materialized_view_preparation(
+    c: Composition, *, swap: bool, cancel: bool
 ) -> None:
-    initial_logs = c.invoke(
-        "logs",
-        "--no-color",
-        "materialized",
-        capture=True,
-        capture_stderr=True,
-        silent=True,
-    )
-    initial_stdout_lines = len(initial_logs.stdout.splitlines())
-    initial_stderr_lines = len(initial_logs.stderr.splitlines())
-    execute(control, "SET unsafe_failpoints = 'catalog_purification_ready=off'")
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        logs = c.invoke(
-            "logs",
-            "--no-color",
-            "materialized",
-            capture=True,
-            capture_stderr=True,
-            silent=True,
-        )
-        new_logs = "\n".join(
-            logs.stdout.splitlines()[initial_stdout_lines:]
-            + logs.stderr.splitlines()[initial_stderr_lines:]
-        )
-        lines = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", new_logs).splitlines()
-        if any(
-            "deferring catalog commit for DDL lock" in line
-            and re.search(rf"\bconn_id={conn.info.backend_pid}\b", line)
-            for line in lines
-        ):
-            return
-        if result.done():
-            result.result()
-            raise AssertionError("COMMIT bypassed the DDL lock")
-        time.sleep(0.1)
-    raise AssertionError("COMMIT did not reach the DDL queue")
-
-
-def commit_waits_for_planned_ddl(c: Composition, *, swap: bool, cancel: bool) -> None:
-    schema = f"staged_lock_{int(swap)}_{int(cancel)}"
+    schema = f"staged_mv_replay_{int(swap)}_{int(cancel)}"
     left, right = f"{schema}_left", f"{schema}_right"
     with (
         c.sql_connection(startup_params={"statement_timeout": "60s"}) as txn,
@@ -368,7 +328,7 @@ def commit_waits_for_planned_ddl(c: Composition, *, swap: bool, cancel: bool) ->
         )
         execute(other, f"ALTER CONNECTION {schema}.pg SET (DATABASE 'a')")
         with paused_preparation(c, "purification", "COMMIT", txn) as commit:
-            # The MV owns the DDL lock and its planned SQL names the pre-commit schema.
+            # Preparation captures the old schema, but must not prevent COMMIT.
             with paused_preparation(
                 c,
                 "materialized_view",
@@ -376,35 +336,52 @@ def commit_waits_for_planned_ddl(c: Composition, *, swap: bool, cancel: bool) ->
                 other,
                 action="pause",
             ) as create_view:
-                resume_commit_to_queue(c, control, txn, commit)
-                assert (
-                    not commit.done()
-                ), "COMMIT completed while another DDL held the lock"
                 if cancel:
                     execute(
                         control, f"SELECT pg_cancel_backend({txn.info.backend_pid})"
                     )
+                execute(
+                    control, "SET unsafe_failpoints = 'catalog_purification_ready=off'"
+                )
+                if cancel:
                     try:
                         commit.result(timeout=30)
                     except Error as error:
                         assert error.sqlstate == "57014", error
                     else:
-                        raise AssertionError("queued COMMIT was not canceled")
-            create_view.result()
-        if not cancel:
-            commit.result()
+                        raise AssertionError("canceled COMMIT published its commands")
+                else:
+                    commit.result(timeout=30)
+                assert not create_view.done(), "MV preparation must still be paused"
+            if not swap and not cancel:
+                try:
+                    create_view.result()
+                except Error as error:
+                    assert f"unknown schema '{left}'" in str(error), error
+                else:
+                    raise AssertionError("MV used a schema name removed by COMMIT")
+            else:
+                create_view.result()
         assert execute(txn, "SHOW application_name").fetchall() == original_application
-        target = left if cancel else right
-        assert execute(other, f"SELECT * FROM {target}.mv").fetchall() == [(42,)]
-        create_row = execute(
-            other, f"SHOW CREATE MATERIALIZED VIEW {target}.mv"
-        ).fetchone()
-        assert create_row is not None
-        _, create_sql = create_row
-        assert f"{target}.mv" in create_sql, create_sql
+        target = left if swap or cancel else None
+        if target is None:
+            assert execute(
+                other,
+                "SELECT count(*) FROM mz_materialized_views v "
+                "JOIN mz_schemas s ON s.id = v.schema_id "
+                f"WHERE s.name IN ('{left}', '{right}') AND v.name = 'mv'",
+            ).fetchone() == (0,)
+        else:
+            assert execute(other, f"SELECT * FROM {target}.mv").fetchall() == [(42,)]
+            create_row = execute(
+                other, f"SHOW CREATE MATERIALIZED VIEW {target}.mv"
+            ).fetchone()
+            assert create_row is not None
+            _, create_sql = create_row
+            assert f"{target}.mv" in create_sql, create_sql
         if swap:
-            # Dropping the other schema must not invalidate the MV's persisted SQL.
-            execute(other, f"DROP SCHEMA {left}")
+            # The MV binds to the schema currently named left, not its previous ID.
+            execute(other, f"DROP SCHEMA {right}")
         if cancel:
             assert execute(
                 other,
@@ -412,4 +389,11 @@ def commit_waits_for_planned_ddl(c: Composition, *, swap: bool, cancel: bool) ->
                 f"WHERE n.name = '{schema}'",
             ).fetchone() == (0,)
     c.sanity_restart_mz()
-    assert c.sql_query(f"SELECT * FROM {target}.mv") == [(42,)]
+    if target is not None:
+        assert c.sql_query(f"SELECT * FROM {target}.mv") == [(42,)]
+    else:
+        assert c.sql_query(
+            "SELECT count(*) FROM mz_materialized_views v "
+            "JOIN mz_schemas s ON s.id = v.schema_id "
+            f"WHERE s.name IN ('{left}', '{right}') AND v.name = 'mv'"
+        ) == [(0,)]

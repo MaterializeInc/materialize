@@ -2917,7 +2917,7 @@ impl Coordinator {
     ///
     /// The compute controller and storage collections learn about the frontier independently,
     /// so either one can see it first.
-    fn materialized_view_sealed(&self, entry: &CatalogEntry) -> bool {
+    pub(in crate::coord) fn materialized_view_sealed(&self, entry: &CatalogEntry) -> bool {
         let gid = entry.latest_global_id();
         let compute_upper = self
             .controller
