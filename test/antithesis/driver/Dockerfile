@@ -18,7 +18,7 @@ RUN if [ -n "$ANTITHESIS" ]; then mkdir /symbols && ln -s /usr/local/bin/persist
 COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
-COPY --from=registry.k8s.io/kubectl:v1.34.10@sha256:0c26218cafeff698ededa49656bf158e96a4d4f3b3744ebd552251a23b6a3924 /bin/kubectl /usr/local/bin/
+COPY --from=registry.k8s.io/kubectl:v1.37.3@sha256:82f06779a0dcd86225ffdb96c005418b9716093a39907a5ecf686d7a22e6b788 /bin/kubectl /usr/local/bin/
 
 # Antithesis catalogs the assertions of the Python sources in this directory.
 COPY driver.py persist_audit.py /opt/antithesis/catalog/
