@@ -34,7 +34,7 @@ SERVICES = [
         "tempo",
         {
             # renovate: datasource=docker depName=grafana/tempo versioning=docker
-            "image": "grafana/tempo:2.2.0@sha256:0f77cc5f7a3941a903ddaebe8990c82f43b5021b65ec45cdfc7471defce481ca",
+            "image": "grafana/tempo:2.10.10@sha256:12b0820f13ffa10ce956b6e9acc3b03f3cffded99109be6cc09d106fe56e5d38",
             "ports": ["4317:4317", "3200:3200"],
             "volumes": [
                 "./tempo.yml:/etc/tempo.yml",
