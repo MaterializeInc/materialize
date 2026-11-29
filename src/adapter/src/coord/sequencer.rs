@@ -333,8 +333,8 @@ impl Coordinator {
                 Plan::AlterNoop(plan) => {
                     ctx.retire(Ok(ExecuteResponse::AlteredObject(plan.object_type)));
                 }
-                Plan::AlterCluster(plan) => {
-                    self.sequence_alter_cluster_staged(ctx, plan).await;
+                Plan::AlterCluster(_) => {
+                    unreachable!("cluster alteration uses semantic catalog commands");
                 }
                 Plan::AlterClusterRename(_)
                 | Plan::AlterClusterSwap(_)

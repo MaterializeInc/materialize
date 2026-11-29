@@ -683,18 +683,11 @@ pub struct CreateViewExplain {
 
 #[derive(Debug)]
 pub enum ClusterStage {
-    Alter(AlterCluster),
     /// The foreground wait-shim over a controller-driven background
     /// reconfiguration: poll the durable `reconfiguration` record until it
     /// clears, then report success or timeout depending on whether the realized
     /// config reached the target.
     AwaitReconfiguration(AlterClusterAwaitReconfiguration),
-}
-
-#[derive(Debug)]
-pub struct AlterCluster {
-    validity: PlanValidity,
-    plan: plan::AlterClusterPlan,
 }
 
 #[derive(Debug)]
@@ -932,8 +925,6 @@ pub(crate) enum StageResult<T> {
     Handle(JoinHandle<Result<T, AdapterError>>),
     /// A task was spawned that will return a response for the client.
     HandleRetire(JoinHandle<Result<ExecuteResponse, AdapterError>>),
-    /// The next stage is immediately ready and will execute.
-    Immediate(T),
     /// The final stage was executed and is ready to respond to the client.
     Response(ExecuteResponse),
 }

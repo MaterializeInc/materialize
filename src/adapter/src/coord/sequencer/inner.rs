@@ -125,53 +125,47 @@ impl Coordinator {
         S::Ctx: Send + 'static,
     {
         return_if_err!(stage.validity().check(self.catalog()), ctx);
-        loop {
-            let mut cancel_enabled = stage.cancel_enabled();
-            if let Some(session) = ctx.session() {
-                if cancel_enabled {
-                    // Channel to await cancellation. Insert a new channel, but check if the previous one
-                    // was already canceled.
-                    if let Some((_prev_tx, prev_rx)) = self
-                        .connection_cancel_watches
-                        .insert(session.conn_id().clone(), watch::channel(false))
-                    {
-                        let was_canceled = *prev_rx.borrow();
-                        if was_canceled {
-                            ctx.retire(Err(AdapterError::Canceled));
-                            return;
-                        }
+        let mut cancel_enabled = stage.cancel_enabled();
+        if let Some(session) = ctx.session() {
+            if cancel_enabled {
+                // Channel to await cancellation. Insert a new channel, but check if the previous one
+                // was already canceled.
+                if let Some((_prev_tx, prev_rx)) = self
+                    .connection_cancel_watches
+                    .insert(session.conn_id().clone(), watch::channel(false))
+                {
+                    let was_canceled = *prev_rx.borrow();
+                    if was_canceled {
+                        ctx.retire(Err(AdapterError::Canceled));
+                        return;
                     }
-                } else {
-                    // If no cancel allowed, remove it so handle_spawn doesn't observe any previous value
-                    // when cancel_enabled may have been true on an earlier stage.
-                    self.connection_cancel_watches.remove(session.conn_id());
                 }
             } else {
-                cancel_enabled = false
-            };
-            // Stage implementations can contain large optimizer and DDL futures.
-            // Keep that state out of the generic plan dispatcher's allocation.
-            let next = Box::pin(stage.stage(self, &mut ctx).instrument(parent_span.clone())).await;
-            let res = return_if_err!(next, ctx);
-            stage = match res {
-                StageResult::Handle(handle) => {
-                    let internal_cmd_tx = self.internal_cmd_tx.clone();
-                    self.handle_spawn(ctx, handle, cancel_enabled, move |ctx, next| {
-                        let _ = internal_cmd_tx.send(next.message(ctx, parent_span));
-                    });
-                    return;
-                }
-                StageResult::HandleRetire(handle) => {
-                    self.handle_spawn(ctx, handle, cancel_enabled, move |ctx, resp| {
-                        ctx.retire(Ok(resp));
-                    });
-                    return;
-                }
-                StageResult::Response(resp) => {
+                // If no cancel allowed, remove it so handle_spawn doesn't observe any previous value
+                // when cancel_enabled may have been true on an earlier stage.
+                self.connection_cancel_watches.remove(session.conn_id());
+            }
+        } else {
+            cancel_enabled = false
+        };
+        // Stage implementations can contain large optimizer and DDL futures.
+        // Keep that state out of the generic plan dispatcher's allocation.
+        let next = Box::pin(stage.stage(self, &mut ctx).instrument(parent_span.clone())).await;
+        let res = return_if_err!(next, ctx);
+        match res {
+            StageResult::Handle(handle) => {
+                let internal_cmd_tx = self.internal_cmd_tx.clone();
+                self.handle_spawn(ctx, handle, cancel_enabled, move |ctx, next| {
+                    let _ = internal_cmd_tx.send(next.message(ctx, parent_span));
+                });
+            }
+            StageResult::HandleRetire(handle) => {
+                self.handle_spawn(ctx, handle, cancel_enabled, move |ctx, resp| {
                     ctx.retire(Ok(resp));
-                    return;
-                }
-                StageResult::Immediate(stage) => *stage,
+                });
+            }
+            StageResult::Response(resp) => {
+                ctx.retire(Ok(resp));
             }
         }
     }

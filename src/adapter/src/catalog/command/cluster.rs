@@ -9,6 +9,8 @@
 
 //! Cluster creation compiled against the commit candidate before allocating replica IDs.
 
+pub(crate) mod alter;
+
 use std::sync::Arc;
 
 use itertools::Itertools;

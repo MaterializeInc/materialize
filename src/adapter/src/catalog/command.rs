@@ -78,6 +78,7 @@ pub enum CatalogCommand {
     CreateMaterializedView(Arc<materialized_view::MaterializedViewStatement>),
     CreateNamespace(Arc<namespace::NamespaceStatement>),
     CreateCluster(Arc<cluster::ClusterStatement>),
+    AlterCluster(Arc<cluster::alter::AlterClusterStatement>),
     Metadata(Arc<metadata::MetadataStatement>),
     Storage(Arc<storage_statement::StorageCommand>),
 }
@@ -164,6 +165,13 @@ impl CatalogCommand {
                     )
                 })?;
                 Arc::make_mut(command).compile(state, compute, index, response)
+            }
+            Self::AlterCluster(command) => {
+                assert!(
+                    response.is_none(),
+                    "cluster alteration has no external preparation"
+                );
+                Ok(Arc::make_mut(command).compile(state)?)
             }
             Self::CreateCluster(command) => {
                 assert!(
@@ -398,6 +406,7 @@ impl CatalogCommand {
             Self::CreateCluster(command) => command.notices(),
             Self::AlterSink(command) => command.notices(),
             Self::CreateWebhook(command) => command.notices(),
+            Self::AlterCluster(command) => command.notices(),
         }
     }
 }

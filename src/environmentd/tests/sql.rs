@@ -7983,3 +7983,128 @@ fn test_cancel_select_during_optimization() {
     let rows = client.query("SELECT a + 1 FROM t", &[]).unwrap();
     assert_eq!(rows.len(), 1, "the session works after the cancel");
 }
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+#[cfg_attr(miri, ignore)]
+async fn test_cancel_foreground_cluster_alter_preserves_reconfiguration() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    struct ReadinessHold;
+    impl Drop for ReadinessHold {
+        fn drop(&mut self) {
+            fail::remove("cluster_controller_hold_readiness");
+            fail::remove("ddl_statement_retiring");
+        }
+    }
+
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default("enable_background_alter_cluster".into(), "false".into())
+        .with_system_parameter_default("cluster_alter_check_ready_interval".into(), "100ms".into())
+        .start()
+        .await;
+    let client = server.connect().await.expect("ALTER connection");
+    let observer = server.connect().await.expect("observer connection");
+    batch_execute(
+        &client,
+        Sql::new(
+            "CREATE CLUSTER cancel_alter SIZE 'scale=1,workers=1', INTROSPECTION INTERVAL '5s'",
+        ),
+    )
+    .await
+    .expect("create cluster");
+    fail::cfg("cluster_controller_hold_readiness", "return").expect("hold readiness");
+    let hold = ReadinessHold;
+    let staged = server
+        .inner
+        .adapter_client()
+        .metrics()
+        .catalog_transact_phase_seconds
+        .with_label_values(&["stage_builtin"]);
+    let stage_before = staged.get_sample_count();
+    let (release, parked) = CatalogVisibilityGate::install("group_commit_before_apply_write");
+    let (retired_tx, retired_rx) = oneshot::channel();
+    let retired_tx = Mutex::new(Some(retired_tx));
+    fail::cfg_callback("ddl_statement_retiring", move || {
+        let tx = retired_tx.lock().expect("retirement signal").take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    })
+    .expect("observe terminal retirement");
+    let cancel = client.cancel_token();
+    let mut alter = mz_ore::task::spawn(|| "cancel-foreground-cluster-alter", async move {
+        let result = batch_execute(
+            &client,
+            Sql::new("ALTER CLUSTER cancel_alter SET (INTROSPECTION INTERVAL '2s')"),
+        )
+        .await;
+        (client, result)
+    });
+    let status_sql = "SELECT recon.status FROM mz_internal.mz_cluster_reconfigurations recon JOIN mz_clusters c ON c.id = recon.cluster_id WHERE c.name = 'cancel_alter'";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        parked.await.expect("builtin writer parked");
+        while staged.get_sample_count() == stage_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ALTER stages builtin writes without waiting for visibility");
+    cancel
+        .cancel_query(postgres::NoTls)
+        .await
+        .expect("cancel waiter");
+    tokio::time::timeout(Duration::from_secs(5), retired_rx)
+        .await
+        .expect("cancellation reaches terminal retirement")
+        .expect("retirement observed");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut alter)
+            .await
+            .is_err(),
+        "cancellation response must wait for builtin visibility"
+    );
+    release.release();
+    let (client, result) = tokio::time::timeout(Duration::from_secs(30), alter)
+        .await
+        .expect("cancellation response");
+    let error = result.expect_err("foreground waiter canceled");
+    let PostgresError::Postgres(error) = error else {
+        panic!("expected PostgreSQL error, got {error:?}");
+    };
+    assert_eq!(
+        error.as_db_error().expect("database error").code(),
+        &SqlState::QUERY_CANCELED
+    );
+    let value: i32 = query_one(&client, Sql::new("SELECT 1"), &[])
+        .await
+        .expect("connection reusable without stale cancellation")
+        .get(0);
+    assert_eq!(value, 1);
+    let status: String = query_one(&observer, Sql::new(status_sql), &[])
+        .await
+        .expect("durable reconfiguration after cancellation")
+        .get(0);
+    assert_eq!(status, "in-progress");
+    drop(hold);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status: String = query_one(&observer, Sql::new(status_sql), &[])
+                .await
+                .expect("observe convergence")
+                .get(0);
+            if status == "finalized" {
+                break;
+            }
+            assert_eq!(
+                status, "in-progress",
+                "unexpected terminal reconfiguration status"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("controller completes after caller cancellation");
+    batch_execute(&observer, Sql::new("DROP CLUSTER cancel_alter"))
+        .await
+        .expect("drop cluster");
+}

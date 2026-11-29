@@ -45,12 +45,14 @@ use mz_cluster_controller::strategy::duration_to_ts;
 use mz_compute_types::config::ComputeReplicaConfig;
 use mz_controller::clusters::ClusterStatus;
 use mz_controller_types::{ClusterId, ReplicaId};
+use mz_ore::metrics::MetricsFutureExt;
 use mz_ore::task::spawn;
 use mz_repr::Timestamp;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, info_span, warn};
 
 use crate::catalog::{DropObjectInfo, Op, ReplicaCreateDropReason};
+use crate::coord::appends::BuiltinTableAppendNotify;
 use crate::coord::{ClusterReplicaStatuses, Coordinator, Message};
 use crate::error::AdapterError;
 
@@ -398,12 +400,27 @@ impl Coordinator {
                 });
             }
             ClusterControllerRequest::Apply { decisions, tx } => {
-                let outcome = if active {
+                let (outcome, visibility) = if active {
                     self.apply_cluster_decisions(decisions).await
                 } else {
-                    ApplyOutcome::Rejected
+                    (ApplyOutcome::Rejected, None)
                 };
-                let _ = tx.send(outcome);
+                // Waiting here blocks cancellation and foreground ALTER retirement
+                // while the builtin writer is delayed. Preserve the reply barrier off-loop.
+                let visibility_wait = self
+                    .metrics
+                    .catalog_transact_phase_seconds
+                    .with_label_values(&["controller_visibility_wait"]);
+                spawn(|| "cluster_controller_apply_visibility", async move {
+                    if let Some(visibility) = visibility {
+                        visibility
+                            .wall_time()
+                            .observe(visibility_wait)
+                            .instrument(info_span!("coord::cluster_controller::apply_visibility"))
+                            .await;
+                    }
+                    let _ = tx.send(outcome);
+                });
             }
             ClusterControllerRequest::TickInterval { tx } => {
                 let interval =
@@ -665,23 +682,26 @@ impl Coordinator {
     /// transaction (see [`Self::commit_with_checks`] for why the guard holds).
     /// Any step that finds the batch incoherent rejects it, and the controller
     /// recomputes next tick.
-    async fn apply_cluster_decisions(&mut self, decisions: Vec<Decision>) -> ApplyOutcome {
+    async fn apply_cluster_decisions(
+        &mut self,
+        decisions: Vec<Decision>,
+    ) -> (ApplyOutcome, Option<BuiltinTableAppendNotify>) {
         let checks = Self::partition_checks(&decisions);
 
         // Pre-allocate replica ids before the apply transaction (each allocation
         // is its own durable commit, so it cannot happen inside the transaction).
         let Some(replica_ids) = self.allocate_replica_ids_for_creates(&decisions).await else {
-            return ApplyOutcome::Rejected;
+            return (ApplyOutcome::Rejected, None);
         };
 
         let Some(mutations) = self.build_mutation_ops(decisions, replica_ids) else {
-            return ApplyOutcome::Rejected;
+            return (ApplyOutcome::Rejected, None);
         };
         if mutations.is_empty() {
             // Nothing to apply, so the checks guard nothing. Skip the transaction
             // rather than commit a check-only batch, which would still cost a
             // durable round-trip.
-            return ApplyOutcome::Applied;
+            return (ApplyOutcome::Applied, None);
         }
 
         self.commit_with_checks(checks, mutations).await
@@ -850,7 +870,7 @@ impl Coordinator {
         &mut self,
         checks: Vec<(ClusterId, ExpectedClusterState)>,
         mutations: Vec<Op>,
-    ) -> ApplyOutcome {
+    ) -> (ApplyOutcome, Option<BuiltinTableAppendNotify>) {
         let mut ops: Vec<Op> = checks
             .into_iter()
             .map(|(cluster_id, expected)| Op::CheckClusterState {
@@ -860,13 +880,13 @@ impl Coordinator {
             .collect();
         ops.extend(mutations);
 
-        match self.catalog_transact(None, ops).await {
-            Ok(()) => ApplyOutcome::Applied,
+        match self.catalog_transact_deferred_visibility(ops).await {
+            Ok(visibility) => (ApplyOutcome::Applied, Some(visibility)),
             Err(AdapterError::ClusterStateChanged { .. }) => {
                 // A concurrent `ALTER` moved a cluster's durable state out from
                 // under the decisions. Expected, so the controller recomputes
                 // next tick.
-                ApplyOutcome::Rejected
+                (ApplyOutcome::Rejected, None)
             }
             Err(AdapterError::ReadOnly) => {
                 // The controller is quiesced while read-only (see
@@ -874,17 +894,17 @@ impl Coordinator {
                 // unreachable; if reached it's expected and not actionable, not
                 // a failure to surface.
                 debug!("cluster controller apply skipped in read-only mode");
-                ApplyOutcome::Rejected
+                (ApplyOutcome::Rejected, None)
             }
             Err(AdapterError::ResourceExhaustion { .. }) => {
                 // The batch cannot fit the resource budget. Report the fact and
                 // leave the reaction (what, if anything, to shed) to the kernel.
                 debug!("cluster controller apply exceeded the resource budget");
-                ApplyOutcome::ResourceExhausted
+                (ApplyOutcome::ResourceExhausted, None)
             }
             Err(err) => {
                 warn!("cluster controller apply failed: {err}");
-                ApplyOutcome::Rejected
+                (ApplyOutcome::Rejected, None)
             }
         }
     }
