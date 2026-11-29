@@ -279,6 +279,18 @@ def test_responsiveness_events_and_connections_are_isolated(
         for e in events
     )
     assert events[-1]["failed"] == fail
+    setup = [e for e in events if e["event"] == "responsiveness_probe_setup"]
+    assert [e["probe"] for e in setup] == ["show_create", "indexed_select", "replan"]
+    assert all(e["cluster"] == "c" and e["warmup_seconds"] >= 0 for e in setup)
+    assert all(e["warmup_end_unix"] >= e["warmup_start_unix"] for e in setup)
+    assert setup[1]["sql"] == 'SELECT count(*), sum(a) FROM "probe"."read_table"'
+    assert setup[1]["warmup_result"] == [(1024, 524800)]
+    assert setup[1]["physical_plan"] == [("ReadIndex read_primary_idx",)]
+    assert setup[0]["physical_plan"] is None
+    assert setup[2]["physical_plan"] is None
+    assert max(events.index(e) for e in setup) < next(
+        i for i, e in enumerate(events) if e["event"] == "responsiveness_start"
+    )
     assert {
         e.get("probe") for e in events if e["event"] == "responsiveness_sample"
     } == {

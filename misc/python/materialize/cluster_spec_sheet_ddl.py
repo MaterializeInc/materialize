@@ -322,7 +322,12 @@ def run_responsiveness(
             conn.prepare_threshold = None
             conn.execute(sql.SQL("SET cluster = {}").format(sql.Identifier(cluster)))
             conn.execute("SET statement_timeout = '10s'")
+            warmup_start_unix = time.time()
+            warmup_start = time.perf_counter()
             expected = conn.execute(query).fetchall()
+            warmup_seconds = time.perf_counter() - warmup_start
+            warmup_end_unix = time.time()
+            plan = None
             if name == "indexed_select":
                 if expected != [(1024, 524800)]:
                     raise RuntimeError(f"incorrect read fixture result: {expected}")
@@ -340,6 +345,20 @@ def run_responsiveness(
                     raise RuntimeError(f"incorrect SHOW CREATE result: {expected}")
             elif not expected or not all(row and row[0] for row in expected):
                 raise RuntimeError("empty replan result")
+
+            record(
+                {
+                    "event": "responsiveness_probe_setup",
+                    "probe": name,
+                    "sql": query.as_string(),
+                    "cluster": cluster,
+                    "warmup_start_unix": warmup_start_unix,
+                    "warmup_end_unix": warmup_end_unix,
+                    "warmup_seconds": warmup_seconds,
+                    "warmup_result": expected,
+                    "physical_plan": plan,
+                }
+            )
 
             def execute(conn=conn, query=query, expected=expected, name=name):
                 rows = conn.execute(query).fetchall()
