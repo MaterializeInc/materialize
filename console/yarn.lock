@@ -1855,8 +1855,8 @@ __metadata:
   linkType: hard
 
 "@mswjs/interceptors@npm:^0.45.11, @mswjs/interceptors@npm:^0.45.7":
-  version: 0.45.12
-  resolution: "@mswjs/interceptors@npm:0.45.12"
+  version: 0.45.13
+  resolution: "@mswjs/interceptors@npm:0.45.13"
   dependencies:
     "@open-draft/until": "npm:^3.0.1"
     "@types/debug": "npm:^4.1.13"
@@ -1864,7 +1864,7 @@ __metadata:
     is-node-process: "npm:^1.2.0"
     outvariant: "npm:^1.4.3"
     rettime: "npm:^0.11.12"
-  checksum: 10c0/ef0835ff687b69184333d81fb7d207c91d0540e8f417b63d2eeb994e30d97f193f81148faf06ab99efe7e449c976468d91525dc03c56ddf1e7edfe0a2def6f12
+  checksum: 10c0/95967a41d6a52add22e1b3b21e54ab2bc625f85c2b5a6561f9fb2626c4fb617d1e13d99d75d971943cbe40d3e59e991691cab7710954d2d1c7c596f6e06f8d33
   languageName: node
   linkType: hard
 
