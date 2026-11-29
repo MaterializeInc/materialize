@@ -316,6 +316,92 @@ def test_probe_setup_failure_closes_connections():
     assert conn.closed
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_trace_notices_are_statement_local_and_survive_errors(monkeypatch, fail):
+    from types import SimpleNamespace
+
+    connections = []
+
+    class TracedConnection(ProbeConnection):
+        handler = None
+        sequence = 0
+
+        def add_notice_handler(self, handler):
+            self.handler = handler
+
+        def execute(self, statement):
+            if self.handler is not None:
+                for index in (0, 1):
+                    diag = SimpleNamespace(
+                        message_primary=f"trace id: {self.sequence * 2 + index:032x}",
+                        message_detail=None,
+                        message_hint=None,
+                        sqlstate="00000",
+                    )
+                    self.handler(diag)
+                    diag.message_primary = "expired diagnostic"
+                self.sequence += 1
+                if fail and self.sequence == 2:
+                    raise psycopg.OperationalError("query failed after notice")
+            return super().execute(statement)
+
+    def connect():
+        conn = TracedConnection()
+        connections.append(conn)
+        return cast(psycopg.Connection, conn)
+
+    def probe(execute, emit, *, statement_evidence, **kwargs):
+        for slot in range(2):
+            status = "ok"
+            try:
+                execute()
+            except psycopg.OperationalError:
+                status = "error"
+            emit({"slot": slot, "status": status, **statement_evidence()})
+        if fail:
+            raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(ddl, "fixed_rate_probe", probe)
+    events = []
+
+    def run():
+        ddl.run_responsiveness(
+            connect,
+            "probe",
+            "c",
+            20,
+            "probes_only",
+            0,
+            events.append,
+            capture_traces=True,
+        )
+
+    if fail:
+        with pytest.raises(RuntimeError, match="probe failed"):
+            run()
+    else:
+        run()
+    samples = [e for e in events if e["event"] == "responsiveness_sample"]
+    assert len(samples) == 4
+    for sample in samples:
+        expected = [f"{2 + 2 * sample['slot'] + i:032x}" for i in (0, 1)]
+        assert sample["trace_ids"] == expected
+        assert [n["message_primary"] for n in sample["notices"]] == [
+            f"trace id: {trace_id}" for trace_id in expected
+        ]
+        if sample["status"] == "ok":
+            assert (
+                sample["dispatch_unix"]
+                <= sample["execute_return_unix"]
+                <= sample["fetch_complete_unix"]
+            )
+        else:
+            assert "execute_return_unix" not in sample
+            assert "fetch_complete_unix" not in sample
+    assert events[-1]["failed"] == fail
+    assert all(conn.closed for conn in connections)
+
+
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory):
     from materialize.mzcompose import loader
@@ -427,10 +513,15 @@ def test_responsiveness_runs_only_after_normal_matrix(
 
     namespace = scenario.run.__func__.__globals__
     monkeypatch.setitem(namespace, "DdlMeasurement", Driver)
+
+    def responsiveness(*args, capture_traces):
+        assert capture_traces == diagnostic_only
+        calls.append(("responsiveness", args[4:6]))
+
     monkeypatch.setitem(
         namespace,
         "run_responsiveness",
-        lambda *args: calls.append(("responsiveness", args[4:6])),
+        responsiveness,
     )
     monkeypatch.setattr(namespace["time"], "sleep", lambda _: None)
     monkeypatch.setattr(namespace["buildkite"], "is_in_buildkite", lambda: False)

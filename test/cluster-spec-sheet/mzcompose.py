@@ -2934,6 +2934,7 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                                 condition,
                                 concurrency,
                                 emit,
+                                capture_traces=self.read_diagnostic_only,
                             )
                 self.record_configuration(runner, runner.scale, "after-measurement")
         finally:

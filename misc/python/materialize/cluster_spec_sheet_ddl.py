@@ -10,6 +10,7 @@
 """DDL measurements on persistent connections, without retries or implicit transactions."""
 
 import math
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -210,6 +211,7 @@ def fixed_rate_probe(
     start: float,
     duration: float,
     hz: int,
+    statement_evidence: Callable[[], dict] | None = None,
     clock: Callable[[], float] = time.perf_counter,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -248,6 +250,8 @@ def fixed_rate_probe(
                     service_latency_seconds=completed - dispatched,
                     scheduled_latency_seconds=completed - scheduled,
                 )
+                if statement_evidence is not None:
+                    sample.update(statement_evidence())
         emit(sample)
         slot += 1
     if errors:
@@ -278,6 +282,8 @@ def run_responsiveness(
     condition: str,
     concurrency: int,
     emit: Callable[[dict], None],
+    *,
+    capture_traces: bool = False,
 ) -> None:
     """Run an isolated condition, draining all requests before closing connections.
 
@@ -322,6 +328,16 @@ def run_responsiveness(
             conn.prepare_threshold = None
             conn.execute(sql.SQL("SET cluster = {}").format(sql.Identifier(cluster)))
             conn.execute("SET statement_timeout = '10s'")
+            settings = None
+            if capture_traces:
+                settings = {
+                    setting: conn.execute(f"SHOW {setting}").fetchall()
+                    for setting in (
+                        "cluster",
+                        "transaction_isolation",
+                        "statement_timeout",
+                    )
+                }
             warmup_start_unix = time.time()
             warmup_start = time.perf_counter()
             expected = conn.execute(query).fetchall()
@@ -357,19 +373,72 @@ def run_responsiveness(
                     "warmup_seconds": warmup_seconds,
                     "warmup_result": expected,
                     "physical_plan": plan,
+                    "capture_traces": capture_traces,
+                    "session_settings": settings,
                 }
             )
 
-            def execute(conn=conn, query=query, expected=expected, name=name):
-                rows = conn.execute(query).fetchall()
-                if name == "replan":
-                    # Plan estimates may change without changing the fixture's results.
-                    if not rows or not all(row and row[0] for row in rows):
-                        raise RuntimeError("empty replan result")
-                elif rows != expected:
-                    raise RuntimeError("responsiveness result changed")
+            notices: list[dict] = []
+            evidence: dict = {}
+            if capture_traces:
 
-            probes.append((name, execute, hz))
+                def notice(diag, notices=notices):
+                    # psycopg diagnostics are only valid during this callback.
+                    notices.append(
+                        {
+                            field: getattr(diag, field)
+                            for field in (
+                                "message_primary",
+                                "message_detail",
+                                "message_hint",
+                                "sqlstate",
+                            )
+                        }
+                    )
+
+                conn.add_notice_handler(notice)
+                conn.execute("SET emit_trace_id_notice = true")
+
+            def execute(
+                conn=conn,
+                query=query,
+                expected=expected,
+                name=name,
+                notices=notices,
+                evidence=evidence,
+            ):
+                notices.clear()
+                evidence.clear()
+                if capture_traces:
+                    evidence["dispatch_unix"] = time.time()
+                try:
+                    cursor = conn.execute(query)
+                    if capture_traces:
+                        evidence["execute_return_unix"] = time.time()
+                    rows = cursor.fetchall()
+                    if capture_traces:
+                        evidence["fetch_complete_unix"] = time.time()
+                    if name == "replan":
+                        # Plan estimates may change without changing the fixture's results.
+                        if not rows or not all(row and row[0] for row in rows):
+                            raise RuntimeError("empty replan result")
+                    elif rows != expected:
+                        raise RuntimeError("responsiveness result changed")
+                finally:
+                    if capture_traces:
+                        evidence["notices"] = list(notices)
+                        evidence["trace_ids"] = [
+                            match[1]
+                            for notice in notices
+                            if (
+                                match := re.fullmatch(
+                                    r"trace id: ([0-9a-f]{32})",
+                                    notice["message_primary"] or "",
+                                )
+                            )
+                        ]
+
+            probes.append((name, execute, hz, evidence))
         driver = None
         if concurrency:
             driver = DdlMeasurement(
@@ -391,13 +460,13 @@ def run_responsiveness(
                     "prepare_threshold": None,
                     "probe_statement_timeout_seconds": 10,
                     "ddl_statement_timeout_seconds": 120,
-                    "probe_rates_hz": {name: hz for name, _, hz in probes},
+                    "probe_rates_hz": {name: hz for name, _, hz, _ in probes},
                 }
             )
 
         barrier = Barrier(len(probes) + bool(driver), action=start)
 
-        def probe(name, execute, hz):
+        def probe(name, execute, hz, evidence):
             barrier.wait()
             fixed_rate_probe(
                 execute,
@@ -407,6 +476,7 @@ def run_responsiveness(
                 start=clock["start_monotonic"],
                 duration=duration,
                 hz=hz,
+                statement_evidence=(lambda: dict(evidence)) if capture_traces else None,
             )
 
         def ddl():
