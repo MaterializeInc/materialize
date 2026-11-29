@@ -60,12 +60,9 @@ use mz_persist_client::PersistClient;
 use mz_repr::adt::mz_acl_item::{AclMode, PrivilegeMap};
 use mz_repr::explain::ExprHumanizer;
 use mz_repr::network_policy_id::NetworkPolicyId;
-use mz_repr::optimize::OptimizerFeatures;
 use mz_repr::query_policy_id::QueryPolicyId;
 use mz_repr::role_id::RoleId;
-use mz_repr::{
-    CatalogItemId, Diff, GlobalId, RelationVersion, RelationVersionSelector, SqlScalarType,
-};
+use mz_repr::{CatalogItemId, Diff, GlobalId, RelationVersionSelector, SqlScalarType};
 use mz_secrets::InMemorySecretsController;
 use mz_sql::catalog::{
     CatalogCluster, CatalogClusterReplica, CatalogDatabase, CatalogError as SqlCatalogError,
@@ -1503,78 +1500,6 @@ impl Catalog {
     ) -> Result<(Plan, ResolvedIds), AdapterError> {
         self.state
             .deserialize_plan_with_enable_for_item_parsing(create_sql, force_if_exists_skip)
-    }
-
-    /// Cache global and, optionally, local expressions for the given
-    /// `GlobalId` of an item being created, whose only version is therefore
-    /// the root [`RelationVersion`].
-    ///
-    /// Takes the plans and metainfo directly as parameters (rather than
-    /// fishing them out of catalog state), so this can be called **before**
-    /// the catalog transaction that creates the item. Returns the future
-    /// returned by [`Catalog::update_expression_cache`]; callers should
-    /// `.await` it before the catalog transaction commits, so the durable
-    /// expression cache is observed to contain the entries by the time any
-    /// other process (or a subsequent bootstrap on this process) reads them.
-    pub(crate) fn cache_expressions(
-        &self,
-        id: GlobalId,
-        local_mir: Option<OptimizedMirRelationExpr>,
-        mut global_mir: DataflowDescription<OptimizedMirRelationExpr>,
-        mut physical_plan: mz_compute_types::dataflows::LirDataflowDescription,
-        dataflow_metainfos: DataflowMetainfo<Arc<OptimizerNotice>>,
-        optimizer_features: OptimizerFeatures,
-    ) -> BoxFuture<'static, ()> {
-        // Make sure we're not caching the result of timestamp selection, as
-        // it will almost certainly be wrong if we re-install the dataflow at
-        // a later time.
-        global_mir.as_of = None;
-        global_mir.until = Default::default();
-        physical_plan.as_of = None;
-        physical_plan.until = Default::default();
-
-        let mut local_exprs = Vec::new();
-        if let Some(local_mir) = local_mir {
-            local_exprs.push((
-                id,
-                LocalExpressions {
-                    local_mir,
-                    optimizer_features: optimizer_features.clone(),
-                    item_version: RelationVersion::root(),
-                },
-            ));
-        }
-        let global_exprs = vec![(
-            id,
-            GlobalExpressions {
-                global_mir,
-                physical_plan,
-                dataflow_metainfos,
-                optimizer_features,
-                item_version: RelationVersion::root(),
-            },
-        )];
-        self.update_expression_cache(local_exprs, global_exprs, Default::default())
-    }
-
-    /// Cache the local expression for the given `GlobalId` of an item being
-    /// created, which has no dataflow, such as a view. Otherwise the same as
-    /// [`Catalog::cache_expressions`].
-    pub(crate) fn cache_local_expression(
-        &self,
-        id: GlobalId,
-        local_mir: OptimizedMirRelationExpr,
-        optimizer_features: OptimizerFeatures,
-    ) -> BoxFuture<'static, ()> {
-        let local_exprs = vec![(
-            id,
-            LocalExpressions {
-                local_mir,
-                optimizer_features,
-                item_version: RelationVersion::root(),
-            },
-        )];
-        self.update_expression_cache(local_exprs, Vec::new(), Default::default())
     }
 
     pub(crate) fn update_expression_cache<'a, 'b>(

@@ -116,7 +116,7 @@ use mz_controller::clusters::{ClusterConfig, ClusterEvent, ClusterStatus, Proces
 use mz_controller::{ControllerConfig, Readiness};
 use mz_controller_types::{ClusterId, ReplicaId, WatchSetId};
 use mz_dyncfg::ConfigUpdates;
-use mz_expr::{MirRelationExpr, OptimizedMirRelationExpr};
+use mz_expr::MirRelationExpr;
 use mz_license_keys::{ExpirationBehavior, ValidatedLicenseKey};
 use mz_orchestrator::OfflineReason;
 use mz_ore::cast::{CastFrom, CastInto, CastLossy};
@@ -137,7 +137,7 @@ use mz_persist_client::usage::{ShardsUsageReferenced, StorageUsageClient};
 use mz_repr::adt::numeric::Numeric;
 use mz_repr::explain::{ExplainConfig, ExplainFormat};
 use mz_repr::global_id::TransientIdGen;
-use mz_repr::optimize::{OptimizerFeatureOverrides, OptimizerFeatures, OverrideFrom};
+use mz_repr::optimize::{OptimizerFeatureOverrides, OverrideFrom};
 use mz_repr::role_id::RoleId;
 use mz_repr::{
     CatalogItemId, Diff, GlobalId, RelationDesc, RelationVersion, SqlRelationType, Timestamp,
@@ -146,7 +146,7 @@ use mz_secrets::cache::CachingSecretsReader;
 use mz_secrets::{SecretsController, SecretsReader};
 use mz_sql::ast::{Raw, Statement};
 use mz_sql::catalog::{CatalogCluster, EnvironmentId};
-use mz_sql::names::{QualifiedItemName, ResolvedIds};
+use mz_sql::names::QualifiedItemName;
 use mz_sql::optimizer_metrics::OptimizerMetrics;
 use mz_sql::plan::{self, ConnectionDetails, HirRelationExpr, NetworkPolicyRule};
 use mz_sql::session::user::User;
@@ -607,7 +607,6 @@ pub struct CopyToContext {
 #[derive(Debug)]
 pub enum CreateIndexStage {
     Optimize(CreateIndexOptimize),
-    Finish(CreateIndexFinish),
     Explain(CreateIndexExplain),
 }
 
@@ -615,22 +614,7 @@ pub enum CreateIndexStage {
 pub struct CreateIndexOptimize {
     validity: PlanValidity,
     plan: plan::CreateIndexPlan,
-    resolved_ids: ResolvedIds,
-    /// An optional context set iff the state machine is initiated from
-    /// sequencing an EXPLAIN for this statement.
-    explain_ctx: ExplainContext,
-}
-
-#[derive(Debug)]
-pub struct CreateIndexFinish {
-    validity: PlanValidity,
-    item_id: CatalogItemId,
-    global_id: GlobalId,
-    plan: plan::CreateIndexPlan,
-    resolved_ids: ResolvedIds,
-    global_mir_plan: optimize::index::GlobalMirPlan,
-    global_lir_plan: optimize::index::GlobalLirPlan,
-    optimizer_features: OptimizerFeatures,
+    explain_ctx: ExplainPlanContext,
 }
 
 #[derive(Debug)]
@@ -645,7 +629,6 @@ pub struct CreateIndexExplain {
 #[derive(Debug)]
 pub enum CreateViewStage {
     Optimize(CreateViewOptimize),
-    Finish(CreateViewFinish),
     Explain(CreateViewExplain),
 }
 
@@ -653,24 +636,7 @@ pub enum CreateViewStage {
 pub struct CreateViewOptimize {
     validity: PlanValidity,
     plan: plan::CreateViewPlan,
-    resolved_ids: ResolvedIds,
-    /// An optional context set iff the state machine is initiated from
-    /// sequencing an EXPLAIN for this statement.
-    explain_ctx: ExplainContext,
-}
-
-#[derive(Debug)]
-pub struct CreateViewFinish {
-    validity: PlanValidity,
-    /// ID of this item in the Catalog.
-    item_id: CatalogItemId,
-    /// ID by with Compute will reference this View.
-    global_id: GlobalId,
-    plan: plan::CreateViewPlan,
-    /// IDs of objects resolved during name resolution.
-    resolved_ids: ResolvedIds,
-    optimized_expr: OptimizedMirRelationExpr,
-    optimizer_features: OptimizerFeatures,
+    explain_ctx: ExplainPlanContext,
 }
 
 #[derive(Debug)]

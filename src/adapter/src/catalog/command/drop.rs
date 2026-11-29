@@ -203,6 +203,12 @@ impl DropStatement {
     }
 }
 
+/// Checks live physical readers of dropped indexes and returns warning notices.
+///
+/// Surviving durable readers block the drop unless `enable_drop_in_use_index` is
+/// set. One-shot readers only produce notices. Index drops require a compute
+/// controller. The caller must retain ordered commit/publication after this
+/// check without returning to the coordinator message loop.
 pub(crate) fn check_index_dependents(
     state: &CatalogState,
     humanizer: &ConnCatalog<'_>,

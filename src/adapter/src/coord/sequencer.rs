@@ -44,7 +44,7 @@ use tokio::sync::oneshot;
 use tracing::{Instrument, Level, Span, event, warn};
 
 use crate::ExecuteContext;
-use crate::catalog::Catalog;
+use crate::catalog::{self, Catalog};
 use crate::command::{Command, ExecuteResponse, Response};
 use crate::coord::{Coordinator, Message, TargetCluster, catalog_serving};
 use crate::error::AdapterError;
@@ -166,22 +166,19 @@ impl Coordinator {
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
-                Plan::CreateDatabase(plan) => {
-                    let result = self.sequence_create_database(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::CreateSchema(plan) => {
-                    let result = self.sequence_create_schema(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::CreateRole(plan) => {
-                    let result = self
-                        .sequence_create_role(Some(ctx.session().conn_id()), plan)
-                        .await;
-                    if let Some(notice) = self.should_emit_rbac_notice(ctx.session()) {
-                        ctx.session().add_notice(notice);
-                    }
-                    ctx.retire(result);
+                Plan::CreateDatabase(_)
+                | Plan::CreateSchema(_)
+                | Plan::CreateRole(_)
+                | Plan::CreateType(_)
+                | Plan::CreateNetworkPolicy(_)
+                | Plan::AlterNetworkPolicy(_)
+                | Plan::CreateQueryPolicy(_)
+                | Plan::AlterQueryPolicy(_)
+                | Plan::Comment(_)
+                | Plan::DropObjects(_) => {
+                    let msg = "metadata and DROP statements must execute as catalog commands";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
                 Plan::CreateCluster(_) | Plan::CreateClusterReplica(_) => {
                     unreachable!("cluster creation uses semantic catalog commands")
@@ -197,30 +194,6 @@ impl Coordinator {
                     let msg = "CREATE VIEW, CREATE MATERIALIZED VIEW, CREATE INDEX, CREATE SINK and CREATE METRIC SINK must execute as catalog commands";
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
-                }
-                Plan::CreateType(plan) => {
-                    let result = self
-                        .sequence_create_type(ctx.session(), plan, resolved_ids)
-                        .await;
-                    ctx.retire(result);
-                }
-                Plan::CreateNetworkPolicy(plan) => {
-                    let res = self
-                        .sequence_create_network_policy(ctx.session(), plan)
-                        .await;
-                    ctx.retire(res);
-                }
-                Plan::CreateQueryPolicy(plan) => {
-                    let res = self.sequence_create_query_policy(ctx.session(), plan).await;
-                    ctx.retire(res);
-                }
-                Plan::Comment(plan) => {
-                    let result = self.sequence_comment_on(ctx.session(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::DropObjects(plan) => {
-                    let result = self.sequence_drop_objects(&mut ctx, plan).await;
-                    ctx.retire(result);
                 }
                 Plan::DropOwned(_) => {
                     let msg = "DROP OWNED must execute as a catalog command";
@@ -395,16 +368,6 @@ impl Coordinator {
                     ctx.retire(Err(AdapterError::Internal(
                         "APPLY REPLACEMENT must execute as a catalog command".into(),
                     )));
-                }
-                Plan::AlterNetworkPolicy(plan) => {
-                    let res = self
-                        .sequence_alter_network_policy(ctx.session(), plan)
-                        .await;
-                    ctx.retire(res);
-                }
-                Plan::AlterQueryPolicy(plan) => {
-                    let res = self.sequence_alter_query_policy(ctx.session(), plan).await;
-                    ctx.retire(res);
                 }
                 Plan::DiscardTemp => {
                     self.drop_temp_items(ctx.session().conn_id()).await;
@@ -632,7 +595,15 @@ impl Coordinator {
         // user field. This seems fine because it is indeed the system that is creating this role,
         // not a user request, and the user name is still recorded in the plan, so we aren't losing
         // information.
-        self.sequence_create_role(None, plan).await
+        let CreateRolePlan { name, attributes } = plan;
+        catalog::command::metadata::validate_role_attributes(self.catalog().state(), &attributes)?;
+        self.catalog_transact_with_context(
+            None,
+            None,
+            vec![catalog::Op::CreateRole { name, attributes }],
+        )
+        .await
+        .map(|_| ExecuteResponse::CreatedRole)
     }
 
     pub(crate) fn allocate_transient_id(&self) -> (CatalogItemId, GlobalId) {

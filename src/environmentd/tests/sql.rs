@@ -1911,6 +1911,9 @@ async fn test_semantic_view_index_execution_routes() {
             "BEGIN; CREATE INDEX deferred_index ON deferred_view (a); COMMIT",
             "EXPLAIN LOCALLY OPTIMIZED PLAN FOR CREATE VIEW explain_only_view AS SELECT 3 AS a",
             "EXPLAIN PLAN FOR CREATE INDEX explain_only_index ON routed_view (a)",
+            "EXPLAIN LOCALLY OPTIMIZED PLAN FOR CREATE OR REPLACE VIEW routed_view AS SELECT 9 AS a",
+            "EXPLAIN LOCALLY OPTIMIZED PLAN FOR REPLAN VIEW routed_view",
+            "EXPLAIN PLAN FOR REPLAN INDEX routed_index",
         ] {
             batch_execute(&client, Sql::new(sql)).await.unwrap();
         }

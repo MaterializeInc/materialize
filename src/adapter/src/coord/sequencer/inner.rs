@@ -14,26 +14,20 @@ use std::time::{Duration, Instant};
 
 use futures::Future;
 use futures::future::BoxFuture;
-use maplit::btreemap;
 use mz_adapter_types::connection::ConnectionId;
 use mz_catalog::memory::error::ErrorKind;
-use mz_catalog::memory::objects::{CatalogEntry, CatalogItem, Type};
+use mz_catalog::memory::objects::{CatalogEntry, CatalogItem};
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::LirDataflowDescription;
 use mz_compute_types::plan::scalar::LirScalarExpr;
 use mz_expr::{MfpPlan, ResultSpec};
-use mz_ore::collections::{CollectionExt, HashSet};
+use mz_ore::collections::CollectionExt;
 use mz_ore::task::{self, JoinHandle, spawn};
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{instrument, soft_panic_or_log};
 use mz_repr::adt::jsonb::Jsonb;
-use mz_repr::explain::{ExprHumanizerExt, TransientItem};
-use mz_repr::{CatalogItemId, Datum, GlobalId, RelationDesc, Row, Timestamp};
-use mz_sql::catalog::{
-    CatalogError, CatalogItem as SqlCatalogItem, CatalogSchema, CatalogTypeDetails,
-    ErrorMessageObjectDescription, ObjectType,
-};
-use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds};
+use mz_repr::{CatalogItemId, Datum, GlobalId, Row, Timestamp};
+use mz_sql::catalog::{CatalogError, CatalogItem as SqlCatalogItem, CatalogSchema};
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
     AlterConnectionAction, AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee,
@@ -47,19 +41,15 @@ use mz_sql::{plan, rbac};
 use mz_sql_parser::ast::TransactionMode;
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_storage_types::controller::StorageError;
-use mz_transform::dataflow::DataflowMetainfo;
-use mz_transform::notice::{OptimizerNotice, RawOptimizerNotice};
 use smallvec::SmallVec;
 use timely::progress::Antichain;
 use tokio::sync::watch;
 use tracing::{Instrument, Span, warn};
 
 use crate::active_compute_sink::ActiveComputeSink;
-use crate::catalog::command::drop::DropOps;
-use crate::catalog::{self, Catalog, CatalogState};
+use crate::catalog::{self, Catalog};
 use crate::command::ExecuteResponse;
 use crate::coord::appends::{BuiltinTableAppendNotify, PendingWriteTxn, UserWriteResponder};
-use crate::coord::sequencer::emit_optimizer_notices;
 use crate::coord::{
     Coordinator, ExecuteContext, Message, PendingReadTxn, PendingTxn, PendingTxnResponse,
     StageResult, Staged, StagedContext,
@@ -97,7 +87,7 @@ macro_rules! return_if_err {
 
 pub(super) use return_if_err;
 
-/// The outcome of [`Coordinator::check_index_dependents`].
+/// Index-drop notices after classifying in-flight readers.
 struct IndexDropNotices {
     /// Indexes dropped while durable readers survive. Non-empty only when
     /// `enable_drop_in_use_index` let the drop through.
@@ -228,141 +218,6 @@ impl Coordinator {
         Ok(())
     }
 
-    #[instrument]
-    pub(super) async fn sequence_create_database(
-        &mut self,
-        session: &Session,
-        plan: plan::CreateDatabasePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let ops = vec![catalog::Op::CreateDatabase {
-            name: plan.name.clone(),
-            owner_id: *session.current_role_id(),
-        }];
-        match self.catalog_transact(Some(session), ops).await {
-            Ok(_) => Ok(ExecuteResponse::CreatedDatabase),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::DatabaseAlreadyExists(_)),
-            })) if plan.if_not_exists => {
-                session.add_notice(AdapterNotice::DatabaseAlreadyExists { name: plan.name });
-                Ok(ExecuteResponse::CreatedDatabase)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_schema(
-        &mut self,
-        session: &Session,
-        plan: plan::CreateSchemaPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let op = catalog::Op::CreateSchema {
-            database_id: plan.database_spec,
-            schema_name: plan.schema_name.clone(),
-            owner_id: *session.current_role_id(),
-        };
-        match self.catalog_transact(Some(session), vec![op]).await {
-            Ok(_) => Ok(ExecuteResponse::CreatedSchema),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::SchemaAlreadyExists(_)),
-            })) if plan.if_not_exists => {
-                session.add_notice(AdapterNotice::SchemaAlreadyExists {
-                    name: plan.schema_name,
-                });
-                Ok(ExecuteResponse::CreatedSchema)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_role(
-        &mut self,
-        conn_id: Option<&ConnectionId>,
-        plan::CreateRolePlan { name, attributes }: plan::CreateRolePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        catalog::command::metadata::validate_role_attributes(self.catalog().state(), &attributes)?;
-        let op = catalog::Op::CreateRole { name, attributes };
-        self.catalog_transact_with_context(conn_id, None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::CreatedRole)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_query_policy(
-        &mut self,
-        session: &Session,
-        plan::CreateQueryPolicyPlan { name, mode, rules }: plan::CreateQueryPolicyPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let op = catalog::Op::CreateQueryPolicy {
-            name,
-            mode,
-            rules,
-            owner_id: *session.current_role_id(),
-        };
-        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::CreatedQueryPolicy)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_alter_query_policy(
-        &mut self,
-        session: &Session,
-        plan::AlterQueryPolicyPlan {
-            id,
-            name: _,
-            mode,
-            rules,
-        }: plan::AlterQueryPolicyPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let op = catalog::Op::AlterQueryPolicy { id, mode, rules };
-        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::AlteredObject(ObjectType::QueryPolicy))
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_network_policy(
-        &mut self,
-        session: &Session,
-        plan::CreateNetworkPolicyPlan { name, rules }: plan::CreateNetworkPolicyPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let op = catalog::Op::CreateNetworkPolicy {
-            rules,
-            name,
-            owner_id: *session.current_role_id(),
-        };
-        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::CreatedNetworkPolicy)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_alter_network_policy(
-        &mut self,
-        session: &Session,
-        plan::AlterNetworkPolicyPlan { id, name, rules }: plan::AlterNetworkPolicyPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        // TODO(network_policy): Consider role based network policies here.
-        let current_network_policy_name =
-            self.catalog().system_config().default_network_policy_name();
-        // Check if the way we're alerting the policy is still valid for the current connection.
-        if current_network_policy_name == name {
-            catalog::command::metadata::validate_network_policy_change(&session.meta(), &rules)?;
-        }
-
-        let op = catalog::Op::AlterNetworkPolicy {
-            id,
-            rules,
-            name,
-            owner_id: *session.current_role_id(),
-        };
-        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
-            .await
-            .map(|_| ExecuteResponse::AlteredObject(ObjectType::NetworkPolicy))
-    }
-
     /// Validates that a view definition does not contain any expressions that may lead to
     /// ambiguous column references to system tables. For example `NATURAL JOIN` or `SELECT *`.
     ///
@@ -393,147 +248,6 @@ impl Coordinator {
         self.catalog()
             .state()
             .validate_system_column_references(uses_ambiguous_columns, depends_on)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_type(
-        &mut self,
-        session: &Session,
-        plan: plan::CreateTypePlan,
-        resolved_ids: ResolvedIds,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let (item_id, global_id) = self.allocate_user_id().await?;
-        // Validate the type definition (e.g., composite columns) before storing.
-        plan.typ
-            .inner
-            .desc(&self.catalog().for_session(session))
-            .map_err(AdapterError::from)?;
-        let typ = Type {
-            create_sql: Some(plan.typ.create_sql),
-            global_id,
-            details: CatalogTypeDetails {
-                array_id: None,
-                typ: plan.typ.inner,
-                pg_metadata: None,
-            },
-            resolved_ids,
-        };
-        let op = catalog::Op::CreateItem {
-            id: item_id,
-            name: plan.name,
-            item: CatalogItem::Type(typ),
-            owner_id: *session.current_role_id(),
-        };
-        match self.catalog_transact(Some(session), vec![op]).await {
-            Ok(()) => Ok(ExecuteResponse::CreatedType),
-            Err(err) => Err(err),
-        }
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_comment_on(
-        &mut self,
-        session: &Session,
-        plan: plan::CommentPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let op = catalog::Op::Comment {
-            object_id: plan.object_id,
-            sub_component: plan.sub_component,
-            comment: plan.comment,
-        };
-        self.catalog_transact(Some(session), vec![op]).await?;
-        Ok(ExecuteResponse::Comment)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_drop_objects(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        plan::DropObjectsPlan {
-            cascade,
-            drop_ids,
-            object_type,
-            referenced_ids,
-        }: plan::DropObjectsPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let IndexDropNotices {
-            orphaned,
-            in_flight,
-        } = self.check_index_dependents(ctx.session(), &drop_ids)?;
-
-        let referenced_ids_hashset = referenced_ids.iter().collect::<HashSet<_>>();
-        let mut objects = Vec::new();
-        for obj_id in &drop_ids {
-            if !referenced_ids_hashset.contains(obj_id) {
-                let object_info = ErrorMessageObjectDescription::from_id(
-                    obj_id,
-                    &self.catalog().for_session(ctx.session()),
-                )
-                .to_string();
-                objects.push(object_info);
-            }
-        }
-
-        if !objects.is_empty() {
-            ctx.session()
-                .add_notice(AdapterNotice::CascadeDroppedObject { objects });
-        }
-
-        let DropOps {
-            ops,
-            dropped_active_db,
-            dropped_active_cluster,
-        } = self.sequence_drop_common(ctx.session(), drop_ids, cascade)?;
-
-        self.catalog_transact_with_context(None, Some(ctx), ops)
-            .await?;
-
-        fail::fail_point!("after_sequencer_drop_replica");
-
-        if dropped_active_db {
-            ctx.session()
-                .add_notice(AdapterNotice::DroppedActiveDatabase {
-                    name: ctx.session().vars().database().to_string(),
-                });
-        }
-        if dropped_active_cluster {
-            ctx.session()
-                .add_notice(AdapterNotice::DroppedActiveCluster {
-                    name: ctx.session().vars().cluster().to_string(),
-                });
-        }
-        self.emit_index_drop_notices(ctx.session(), orphaned, in_flight);
-        Ok(ExecuteResponse::DroppedObject(object_type))
-    }
-
-    /// Refuses to drop indexes that a surviving materialized view, index, or metric sink reads
-    /// from, naming every blocked index in one error.
-    ///
-    /// A reader survives unless it is itself in `drop_ids`. With `enable_drop_in_use_index`
-    /// set, the drop proceeds instead and the orphaned indexes are reported for a warning.
-    ///
-    /// One-shot dataflows (`SUBSCRIBE`, `COPY TO`, slow-path `SELECT`, and system dataflows
-    /// such as curated metric sinks) never block a drop. They finish on their own or are
-    /// reinstalled, and are reported only for a notice.
-    ///
-    /// TODO: once pinned LIR makes a dataflow's index imports a durable property, record them
-    /// as catalog dependencies so the planner can do this with its regular dependency walk.
-    ///
-    /// The caller must retain ordered commit/publication after this check, without
-    /// handing control back to the coordinator message loop.
-    fn check_index_dependents(
-        &self,
-        session: &Session,
-        drop_ids: &[ObjectId],
-    ) -> Result<IndexDropNotices, AdapterError> {
-        let humanizer = self.catalog().for_session(session);
-        let notices = catalog::command::drop::check_index_dependents(
-            self.catalog().state(),
-            &humanizer,
-            Some(&self.controller.compute),
-            drop_ids,
-        )?;
-        Ok(self.classify_index_drop_notices(notices))
     }
 
     pub(crate) fn emit_command_index_drop_notices(
@@ -581,7 +295,7 @@ impl Coordinator {
         }
     }
 
-    /// Reports the outcome of [`Coordinator::check_index_dependents`] to the session.
+    /// Reports index-drop warnings to the session.
     ///
     /// An orphaned index is loud on purpose: it only happens under `enable_drop_in_use_index`,
     /// and every occurrence should be visible to us as well as to the user.
@@ -608,15 +322,6 @@ impl Coordinator {
                 .into_iter()
                 .map(AdapterNotice::DroppedIndexReadByInFlightStatements),
         );
-    }
-
-    fn sequence_drop_common(
-        &self,
-        session: &Session,
-        ids: Vec<ObjectId>,
-        cascade: bool,
-    ) -> Result<DropOps, AdapterError> {
-        catalog::command::drop::drop_objects_ops(self.catalog().state(), session, ids, cascade)
     }
 
     pub(super) fn sequence_explain_schema(
@@ -1345,60 +1050,6 @@ impl Coordinator {
 }
 
 impl Coordinator {
-    /// Emit the raw optimizer notices in `notices` to the user's session, if
-    /// any.
-    ///
-    /// This intentionally consumes `RawOptimizerNotice`s (not pre-rendered
-    /// ones) because the user-facing rendering goes through the user's
-    /// session-aware humanizer, which produces e.g. schema-qualified names
-    /// relative to the user's current database/schema.
-    pub(crate) fn emit_raw_optimizer_notices_to_user(
-        &self,
-        ctx: &ExecuteContext,
-        notices: &[RawOptimizerNotice],
-    ) {
-        emit_optimizer_notices(&*self.catalog, ctx.session(), notices);
-    }
-
-    /// Renders `raw_df_meta`'s optimizer notices against a humanizer that resolves the
-    /// about-to-be-created item's own `global_id` to `name`, rather than to the bare transient id
-    /// a system-session humanizer would produce. `source_desc` supplies the column names the
-    /// notices humanize against, and is the desc of the relation the new item reads.
-    ///
-    /// Callers render before the catalog transaction that creates the item, so the persisted
-    /// notice text can already refer to the item by its intended name. The raw notices stay with
-    /// the caller: they go to the user session only once the transaction succeeds, so a failed
-    /// transaction does not tell the user about an item that was never created.
-    fn render_create_item_notices(
-        &self,
-        name: &QualifiedItemName,
-        global_id: GlobalId,
-        source_desc: &RelationDesc,
-        raw_df_meta: &DataflowMetainfo,
-    ) -> DataflowMetainfo<Arc<OptimizerNotice>> {
-        let notice_ids = std::iter::repeat_with(|| self.allocate_transient_id())
-            .map(|(_item_id, notice_id)| notice_id)
-            .take(raw_df_meta.optimizer_notices.len())
-            .collect::<Vec<_>>();
-
-        let system_catalog = self.catalog().for_system_session();
-        let full_name = self.catalog().resolve_full_name(name, None);
-        let transient_items = btreemap! {
-            global_id => TransientItem::new(
-                Some(full_name.into_parts()),
-                Some(source_desc.iter_names().map(|c| c.to_string()).collect()),
-            )
-        };
-        let humanizer = ExprHumanizerExt::new(transient_items, &system_catalog);
-        CatalogState::render_notices_core(
-            &humanizer,
-            (self.catalog().config().now)(),
-            raw_df_meta,
-            notice_ids,
-            Some(global_id),
-        )
-    }
-
     /// Sets `df_desc`'s as-of from a read hold on `id_bundle`, ships the dataflow, and drops the
     /// hold once compute has taken its own (compute puts in its own read holds during
     /// `create_dataflow`, so it is safe to release this one right after shipping).

@@ -2712,7 +2712,6 @@ async fn test_single_statement_commit_after_role_drop() {
         // SessionClient::send_with_cancel enqueues synchronously before awaiting its
         // response. Both clients use the same FIFO coordinator command channel, so
         // this poll puts COMMIT authorization and the off-loop pause before DROP ROLE.
-        // The saved DDL has not acquired the DDL lock, so DROP ROLE can complete.
         assert!(futures::poll!(&mut commit).is_pending());
         batch_execute(&admin, sql!("DROP ROLE single_statement_writer"))
             .await
