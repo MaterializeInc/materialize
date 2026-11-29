@@ -133,9 +133,9 @@ skip = [
     { name = "hashbrown", version = "0.16.1" },
     { name = "hashbrown", version = "0.17.1" },
     # base64 0.22 is still used by arrow, axum, eventsource-client, gcp_auth,
-    # headers, iceberg, jsonwebtoken, mysql_common, parquet, pem 3,
-    # postgres-protocol, prost-reflect, reqwest 0.12, tonic, tower-http,
-    # tower-sessions-core and typespec.
+    # headers, iceberg, mysql_common, parquet, postgres-protocol,
+    # prost-reflect, reqwest 0.12, tonic, tower-http, tower-sessions-core and
+    # typespec.
     { name = "base64", version = "0.22.1" },
     # The previous generation of the RustCrypto crates is still used by
     # apache-avro, aws-config, axum, azure_core, crc-fast, headers,
@@ -152,11 +152,9 @@ skip = [
     { name = "sha1", version = "0.10.6" },
     { name = "sha2", version = "0.10.9" },
     { name = "spki", version = "0.7.3" },
-    # reqsign-azure-storage 3.2 moved to pem 4, while jsonwebtoken, and so most
-    # of the workspace, is still on pem 3. The ADLS credential loader needs the
-    # `expires_at` field that 3.2 added to `Credential::SasToken`, so the older
-    # reqsign that would converge here is not an option.
-    { name = "pem", version = "4.0.0" },
+    # jsonwebtoken 12 moved to signature 3, while ecdsa, rsa and ssh-key are
+    # still on signature 2.
+    { name = "signature", version = "2.2.0" },
     # Held back by parquet 58. parquet 60 moves to 0.14.
     { name = "lz4_flex", version = "0.13.1" },
     # gcp_auth → hyper-rustls → rustls-native-certs pulls newer versions
