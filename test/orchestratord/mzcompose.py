@@ -6285,7 +6285,7 @@ def post_run_check_balancer(definition: dict[str, Any], expect_fail: bool) -> No
 
 OIDC_HYDRA_NAMESPACE = "hydra"
 # renovate: datasource=docker depName=oryd/hydra versioning=docker
-OIDC_HYDRA_IMAGE = "oryd/hydra:v2.2.0@sha256:2c93beb5e5f260cb5ed5ab579d8a1c133b0ec503c933244370522a2a53695ce7"
+OIDC_HYDRA_IMAGE = "oryd/hydra:v2.3.0@sha256:b94007e19a1f7f78157e7f4ea340da8a55b5f104a0f1198755c256f38ef32b4b"
 OIDC_HYDRA_PUBLIC_PORT = 4444
 OIDC_HYDRA_ADMIN_PORT = 4445
 OIDC_HYDRA_ISSUER = f"http://hydra-public.{OIDC_HYDRA_NAMESPACE}.svc.cluster.local:{OIDC_HYDRA_PUBLIC_PORT}"
