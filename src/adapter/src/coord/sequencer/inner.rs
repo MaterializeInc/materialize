@@ -18,7 +18,7 @@ use maplit::btreemap;
 use mz_adapter_types::connection::ConnectionId;
 use mz_catalog::memory::error::ErrorKind;
 use mz_catalog::memory::objects::{
-    CatalogEntry, CatalogItem, DataSourceDesc, Sink, Source, Table, TableDataSource, Type,
+    CatalogEntry, CatalogItem, DataSourceDesc, Source, Table, TableDataSource, Type,
 };
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::LirDataflowDescription;
@@ -31,12 +31,11 @@ use mz_ore::{instrument, soft_panic_or_log};
 use mz_repr::adt::jsonb::Jsonb;
 use mz_repr::explain::{ExprHumanizerExt, TransientItem};
 use mz_repr::{CatalogItemId, Datum, GlobalId, RelationDesc, Row, Timestamp};
-use mz_sql::ast::{CreateSinkOption, CreateSinkOptionName};
 use mz_sql::catalog::{
     CatalogError, CatalogItem as SqlCatalogItem, CatalogSchema, CatalogTypeDetails,
     ErrorMessageObjectDescription, ObjectType,
 };
-use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds, ResolvedItemName};
+use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds};
 use mz_sql::plan::AlterMaterializedViewApplyReplacementPlan;
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
@@ -48,8 +47,8 @@ use mz_sql::session::vars::{
     self, IsolationLevel, SCHEMA_ALIAS, TRANSACTION_ISOLATION_VAR_NAME, Var, VarInput,
 };
 use mz_sql::{plan, rbac};
+use mz_sql_parser::ast::TransactionMode;
 use mz_sql_parser::ast::display::AstDisplay;
-use mz_sql_parser::ast::{Statement, TransactionMode, WithOptionValue};
 use mz_storage_types::controller::StorageError;
 use mz_storage_types::sources::SourceConnection;
 use mz_transform::dataflow::DataflowMetainfo;
@@ -66,9 +65,9 @@ use crate::command::ExecuteResponse;
 use crate::coord::appends::{BuiltinTableAppendNotify, PendingWriteTxn, UserWriteResponder};
 use crate::coord::sequencer::emit_optimizer_notices;
 use crate::coord::{
-    AlterMaterializedViewReadyContext, AlterSinkReadyContext, Coordinator, ExecuteContext, Message,
-    PendingReadTxn, PendingTxn, PendingTxnResponse, PlanValidity, StageResult, Staged,
-    StagedContext, WatchSetResponse,
+    AlterMaterializedViewReadyContext, Coordinator, ExecuteContext, Message, PendingReadTxn,
+    PendingTxn, PendingTxnResponse, PlanValidity, StageResult, Staged, StagedContext,
+    WatchSetResponse,
 };
 use crate::error::AdapterError;
 use crate::notice::{AdapterNotice, DroppedInUseIndex, InFlightIndexReaders};
@@ -1532,208 +1531,6 @@ impl Coordinator {
             imports,
         )
         .await
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_alter_sink_prepare(
-        &mut self,
-        ctx: ExecuteContext,
-        plan: plan::AlterSinkPlan,
-    ) {
-        // Put a read hold on the new relation
-        let id_bundle = crate::CollectionIdBundle {
-            storage_ids: BTreeSet::from_iter([plan.sink.from]),
-            compute_ids: BTreeMap::new(),
-        };
-        let read_hold = self.acquire_read_holds(&id_bundle);
-
-        let Some(read_ts) = read_hold.least_valid_read().into_option() else {
-            ctx.retire(Err(AdapterError::UnreadableSinkCollection));
-            return;
-        };
-
-        let otel_ctx = OpenTelemetryContext::obtain();
-        let from_item_id = self.catalog().resolve_item_id(&plan.sink.from);
-
-        let plan_validity = PlanValidity::new(
-            self.catalog(),
-            BTreeSet::from_iter([plan.item_id, from_item_id]),
-            Some(plan.in_cluster),
-            None,
-            ctx.session().role_metadata().clone(),
-        );
-
-        info!(
-            "preparing alter sink for {}: frontiers={:?} export={:?}",
-            plan.global_id,
-            self.controller
-                .storage_collections
-                .collections_frontiers(vec![plan.global_id, plan.sink.from]),
-            self.controller.storage.export(plan.global_id)
-        );
-
-        // Now we must wait for the sink to make enough progress such that there is overlap between
-        // the new `from` collection's read hold and the sink's write frontier.
-        //
-        // TODO(database-issues#9820): If the sink is dropped while we are waiting for progress,
-        // the watch set never completes and neither does the `ALTER SINK` command.
-        self.install_storage_watch_set(
-            ctx.session().conn_id().clone(),
-            BTreeSet::from_iter([plan.global_id]),
-            read_ts,
-            WatchSetResponse::AlterSinkReady(AlterSinkReadyContext {
-                ctx: Some(ctx),
-                otel_ctx,
-                plan,
-                plan_validity,
-                read_hold,
-            }),
-        ).expect("plan validity verified above; we are on the coordinator main task, so they couldn't have gone away since then");
-    }
-
-    #[instrument]
-    pub async fn sequence_alter_sink_finish(&mut self, mut ctx: AlterSinkReadyContext) {
-        ctx.otel_ctx.attach_as_parent();
-
-        let plan::AlterSinkPlan {
-            item_id,
-            global_id,
-            sink: sink_plan,
-            with_snapshot,
-            in_cluster,
-            set_options,
-            reset_options,
-        } = ctx.plan.clone();
-
-        // The `PlanValidity` check ensures that both the sink and the new source relation still
-        // exist. Apart from that we have to ensure that nobody else altered the sink in the mean
-        // time, which we do by comparing the catalog sink version to the one in the plan.
-        match ctx.plan_validity.check(self.catalog()) {
-            Ok(()) => {}
-            Err(err) => {
-                ctx.retire(Err(err));
-                return;
-            }
-        }
-
-        let entry = self.catalog().get_entry(&item_id);
-        let CatalogItem::Sink(old_sink) = entry.item() else {
-            panic!("invalid item kind for `AlterSinkPlan`");
-        };
-
-        if sink_plan.version != old_sink.version + 1 {
-            ctx.retire(Err(AdapterError::ChangedPlan(
-                "sink was altered concurrently".into(),
-            )));
-            return;
-        }
-
-        info!(
-            "finishing alter sink for {global_id}: frontiers={:?} export={:?}",
-            self.controller
-                .storage_collections
-                .collections_frontiers(vec![global_id, sink_plan.from]),
-            self.controller.storage.export(global_id),
-        );
-
-        // Assert that we can recover the updates that happened at the timestamps of the write
-        // frontier. This must be true in this call.
-        let write_frontier = &self
-            .controller
-            .storage
-            .export(global_id)
-            .expect("sink known to exist")
-            .write_frontier;
-        let as_of = ctx.read_hold.least_valid_read();
-        assert!(
-            write_frontier.iter().all(|t| as_of.less_than(t)),
-            "{:?} should be strictly less than {:?}",
-            &*as_of,
-            &**write_frontier
-        );
-
-        // Parse the `create_sql` so we can update it to the new sink definition.
-        //
-        // Note that we need to use the `create_sql` from the catalog here, not the one from the
-        // sink plan. Even though we ensure that the sink version didn't change since planning, the
-        // names in the `create_sql` may have changed, for example due to a schema swap.
-        let create_sql = &old_sink.create_sql;
-        let parsed = mz_sql::parse::parse(create_sql).expect("valid create_sql");
-        let Statement::CreateSink(mut stmt) = parsed.into_element().ast else {
-            unreachable!("invalid statement kind for sink");
-        };
-
-        // Update the sink version.
-        plan::apply_sink_option_edits(
-            &mut stmt.with_options,
-            &[CreateSinkOption {
-                name: CreateSinkOptionName::Version,
-                value: Some(WithOptionValue::Value(mz_sql::ast::Value::Number(
-                    sink_plan.version.to_string(),
-                ))),
-            }],
-            &[],
-        );
-
-        let conn_catalog = self.catalog().for_system_session();
-        let (mut stmt, resolved_ids) =
-            mz_sql::names::resolve(&conn_catalog, stmt).expect("resolvable create_sql");
-
-        // Re-apply the option edits requested by the `ALTER SINK`.
-        plan::apply_sink_option_edits(&mut stmt.with_options, &set_options, &reset_options);
-
-        // Update the `from` relation.
-        let from_entry = self.catalog().get_entry_by_global_id(&sink_plan.from);
-        let full_name = self.catalog().resolve_full_name(from_entry.name(), None);
-        stmt.from = ResolvedItemName::Item {
-            id: from_entry.id(),
-            qualifiers: from_entry.name.qualifiers.clone(),
-            full_name,
-            print_id: true,
-            version: from_entry.version,
-        };
-
-        // `resolved_ids` was derived from the old `create_sql`, so it still
-        // references the old input. `create_sql` and `from` above already
-        // point at the new input, so sync the dependency set to match.
-        // Otherwise the in-memory catalog disagrees with `create_sql` until
-        // the next reload, and the temporary-dependency check in
-        // `Op::UpdateItem` (which reads `uses()`) would not see the new input.
-        let mut resolved_ids = resolved_ids;
-        resolved_ids.remove_item(&self.catalog().resolve_item_id(&old_sink.from));
-        resolved_ids.add_item(from_entry.id());
-
-        let new_sink = Sink {
-            create_sql: stmt.to_ast_string_stable(),
-            global_id,
-            from: sink_plan.from,
-            connection: sink_plan.connection.clone(),
-            envelope: sink_plan.envelope,
-            version: sink_plan.version,
-            with_snapshot,
-            resolved_ids,
-            cluster_id: in_cluster,
-            commit_interval: sink_plan.commit_interval,
-        };
-
-        let ops = vec![catalog::Op::UpdateItem {
-            id: item_id,
-            name: entry.name().clone(),
-            to_item: CatalogItem::Sink(new_sink),
-        }];
-
-        match self
-            .catalog_transact(Some(ctx.ctx().session_mut()), ops)
-            .await
-        {
-            Ok(()) => {}
-            Err(err) => {
-                ctx.retire(Err(err));
-                return;
-            }
-        }
-
-        ctx.retire(Ok(ExecuteResponse::AlteredObject(ObjectType::Sink)));
     }
 
     #[instrument]

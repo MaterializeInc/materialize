@@ -148,7 +148,7 @@ use mz_sql::ast::{Raw, Statement};
 use mz_sql::catalog::{CatalogCluster, EnvironmentId};
 use mz_sql::names::{QualifiedItemName, ResolvedIds};
 use mz_sql::optimizer_metrics::OptimizerMetrics;
-use mz_sql::plan::{self, AlterSinkPlan, ConnectionDetails, HirRelationExpr, NetworkPolicyRule};
+use mz_sql::plan::{self, ConnectionDetails, HirRelationExpr, NetworkPolicyRule};
 use mz_sql::session::user::User;
 use mz_sql::session::vars::{MAX_CREDIT_CONSUMPTION_RATE, SystemVars, Var};
 use mz_sql_parser::ast::ExplainStage;
@@ -4240,6 +4240,36 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Resumes semantic DDL waiting on a collection removed by committed publication.
+    pub(super) fn wake_dropped_ddl_frontier(&mut self, object_id: GlobalId) {
+        let watches: Vec<_> = self
+            .installed_watch_sets
+            .iter()
+            .filter_map(|(id, (_, response))| match response {
+                WatchSetResponse::DdlFrontier {
+                    object_id: watched, ..
+                } if *watched == object_id => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for id in watches {
+            self.controller.uninstall_watch_set(&id);
+            let (conn_id, response) = self.installed_watch_sets.remove(&id).expect("watch exists");
+            let watches = self
+                .connection_watch_sets
+                .get_mut(&conn_id)
+                .expect("connection owns watch");
+            watches.remove(&id);
+            if watches.is_empty() {
+                self.connection_watch_sets.remove(&conn_id);
+            }
+            let WatchSetResponse::DdlFrontier { wake, .. } = response else {
+                unreachable!("semantic DDL watch")
+            };
+            let _ = wake.send(());
+        }
+    }
+
     /// Cancels pending watchsets associated with the provided connection id.
     pub fn cancel_pending_watchsets(&mut self, conn_id: &ConnectionId) {
         if let Some(ws_ids) = self.connection_watch_sets.remove(conn_id) {
@@ -5187,38 +5217,11 @@ pub struct RemoteSystemParameters {
 #[derive(Debug)]
 pub enum WatchSetResponse {
     StatementDependenciesReady(StatementLoggingId, StatementLifecycleEvent),
-    AlterSinkReady(AlterSinkReadyContext),
+    DdlFrontier {
+        object_id: GlobalId,
+        wake: tokio::sync::oneshot::Sender<()>,
+    },
     AlterMaterializedViewReady(AlterMaterializedViewReadyContext),
-}
-
-#[derive(Debug)]
-pub struct AlterSinkReadyContext {
-    ctx: Option<ExecuteContext>,
-    otel_ctx: OpenTelemetryContext,
-    plan: AlterSinkPlan,
-    plan_validity: PlanValidity,
-    read_hold: ReadHolds,
-}
-
-impl AlterSinkReadyContext {
-    fn ctx(&mut self) -> &mut ExecuteContext {
-        self.ctx.as_mut().expect("only cleared on drop")
-    }
-
-    fn retire(mut self, result: Result<ExecuteResponse, AdapterError>) {
-        self.ctx
-            .take()
-            .expect("only cleared on drop")
-            .retire(result);
-    }
-}
-
-impl Drop for AlterSinkReadyContext {
-    fn drop(&mut self) {
-        if let Some(ctx) = self.ctx.take() {
-            ctx.retire(Err(AdapterError::Canceled));
-        }
-    }
 }
 
 #[derive(Debug)]

@@ -434,6 +434,7 @@ impl Coordinator {
                     }
                 }
                 CatalogImplication::Sink(CatalogImplicationKind::Dropped(sink, full_name)) => {
+                    self.wake_dropped_ddl_frontier(sink.global_id());
                     storage_sink_gids_to_drop.push(sink.global_id());
                     dropped_item_names.insert(sink.global_id(), full_name);
                 }

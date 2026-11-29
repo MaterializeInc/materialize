@@ -414,8 +414,8 @@ impl Coordinator {
                 Plan::AlterSecret(plan) => {
                     self.sequence_alter_secret(ctx, plan).await;
                 }
-                Plan::AlterSink(plan) => {
-                    self.sequence_alter_sink_prepare(ctx, plan).await;
+                Plan::AlterSink(_) => {
+                    ctx.retire(Err(AdapterError::Internal("ALTER SINK must execute as a catalog command".into())));
                 }
                 Plan::AlterSource(_) => {
                     let msg = "ALTER SOURCE must execute as a catalog command";

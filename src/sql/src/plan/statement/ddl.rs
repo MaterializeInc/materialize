@@ -8152,16 +8152,6 @@ pub fn plan_alter_sink(
             // no-op instead. The values are compared as ASTs, so spelling
             // the same value differently (`'60s'` vs `'1m'`) still counts
             // as a change.
-            //
-            // NOTE: This check races with other `ALTER SINK` statements,
-            // because `ALTER SINK` does not take the DDL lock. Example: the
-            // interval is '1s', we plan `SET (COMMIT INTERVAL = '1s')` as a
-            // no-op, and before we respond a concurrent `ALTER SINK` changes
-            // the interval to '2s'. We then report success even though the
-            // interval is now '2s', not the '1s' we were asked for. An alter
-            // that is not a no-op detects this in sequencing by checking the
-            // sink's version, but a no-op is never re-checked. We accept this
-            // because alters are last-writer-wins anyway.
             if options.iter().all(|o| stmt.with_options.contains(o)) {
                 return Ok(Plan::AlterNoop(AlterNoopPlan { object_type }));
             }

@@ -33,6 +33,7 @@ mod drop_tests;
 pub(crate) mod materialized_view;
 pub(crate) mod metadata;
 pub(crate) mod namespace;
+pub(crate) mod sink;
 pub(crate) mod source;
 pub(crate) mod storage_statement;
 pub(crate) mod table;
@@ -67,6 +68,7 @@ pub enum CatalogCommand {
     CatalogResult(Arc<CatalogResultCommand>),
     Description(Arc<DescriptionCommand>),
     AlterConnection(Arc<connection::ConnectionStatement>),
+    AlterSink(Arc<sink::AlterSinkStatement>),
     CreateConnection(Arc<connection::ConnectionStatement>),
     CreateView(Arc<view::ViewStatement>),
     CreateTable(Arc<table::TableStatement>),
@@ -98,6 +100,20 @@ impl CatalogCommand {
         response: Option<CommandResponse>,
     ) -> Result<CommandExecution<'_>, CommandExecutionError> {
         match self {
+            Self::AlterSink(command) => {
+                let response = match response {
+                    Some(CommandResponse::SinkFrontier(response)) => Some(response),
+                    None => None,
+                    Some(_) => unreachable!("response belongs to its command"),
+                };
+                match Arc::make_mut(command).resolve(state, response)? {
+                    sink::SinkResolution::Ready(ops) => Ok(CommandExecution::raw(ops)),
+                    sink::SinkResolution::Pending(request) => Err(CommandExecutionError::Pending {
+                        index,
+                        work: CommandWork::SinkFrontier(request),
+                    }),
+                }
+            }
             Self::CreateMaterializedView(command) => {
                 let response = match response {
                     Some(CommandResponse::MaterializedView(response)) => Some(response),
@@ -206,7 +222,8 @@ impl CatalogCommand {
                         CommandResponse::Storage(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
-                        | CommandResponse::MaterializedView(_),
+                        | CommandResponse::MaterializedView(_)
+                        | CommandResponse::SinkFrontier(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -263,7 +280,8 @@ impl CatalogCommand {
                         | CommandResponse::ConnectionSecret(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
-                        | CommandResponse::MaterializedView(_),
+                        | CommandResponse::MaterializedView(_)
+                        | CommandResponse::SinkFrontier(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -316,7 +334,8 @@ impl CatalogCommand {
                         | CommandResponse::ConnectionSecret(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
-                        | CommandResponse::MaterializedView(_),
+                        | CommandResponse::MaterializedView(_)
+                        | CommandResponse::SinkFrontier(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -356,6 +375,7 @@ impl CatalogCommand {
             Self::CreateNamespace(command) => command.notices(),
             Self::Metadata(command) => command.notices(),
             Self::CreateCluster(command) => command.notices(),
+            Self::AlterSink(command) => command.notices(),
         }
     }
 }

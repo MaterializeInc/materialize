@@ -108,6 +108,100 @@ SELECT pg_cancel_backend(CAST(${backend-pid} AS int4));
 ! ALTER SINK wedged_sink SET FROM post_alter;
 contains:canceling statement due to user request
 
+# With the source still unable to advance, DROP must wake the frontier wait.
+# Like the cancellation case above, the delay gives the foreground ALTER time
+# to install its wait. Testdrive has no barrier for observing that installation.
+$ postgres-execute background=true connection=postgres://materialize:materialize@${testdrive.materialize-sql-addr}
+SELECT mz_unsafe.mz_sleep(3);
+DROP SINK wedged_sink;
+
+! ALTER SINK wedged_sink SET FROM post_alter;
+contains:unknown catalog item 'wedged_sink'
+
+> CREATE SINK dropped_if_exists_sink
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM counter
+  INTO KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-alter-sink-drop-if-exists-${testdrive.seed}')
+  FORMAT JSON
+  ENVELOPE DEBEZIUM;
+
+$ postgres-execute background=true connection=postgres://materialize:materialize@${testdrive.materialize-sql-addr}
+SELECT mz_unsafe.mz_sleep(3);
+DROP SINK dropped_if_exists_sink;
+
+> ALTER SINK IF EXISTS dropped_if_exists_sink SET FROM post_alter;
+
+> SELECT count(*) FROM mz_sinks WHERE name IN ('wedged_sink', 'dropped_if_exists_sink');
+0
+
+# The connections are owned by another role so their owner privileges cannot
+# mask a missing USAGE grant. Neither connection is named in ALTER SINK, but
+# both remain dependencies of its final definition.
+$ postgres-execute connection=mz_system
+ALTER SYSTEM SET enable_rbac_checks TO true;
+CREATE CONNECTION alter_auth_kafka TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT);
+CREATE CONNECTION alter_auth_csr TO CONFLUENT SCHEMA REGISTRY (URL '${testdrive.schema-registry-url}');
+GRANT USAGE ON CONNECTION alter_auth_kafka, alter_auth_csr TO materialize;
+
+# The source needs a data export to advance once its replica starts.
+> CREATE TABLE alter_auth_counter FROM SOURCE counter (REFERENCE "counter");
+
+> CREATE TABLE alter_auth_input (a int);
+
+> CREATE SINK alter_auth_sink
+  IN CLUSTER ${arg.single-replica-cluster}
+  FROM alter_auth_counter
+  INTO KAFKA CONNECTION alter_auth_kafka (TOPIC 'testdrive-alter-sink-auth-${testdrive.seed}')
+  FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION alter_auth_csr
+  ENVELOPE DEBEZIUM;
+
+$ postgres-execute connection=mz_system
+REVOKE USAGE ON CONNECTION alter_auth_kafka FROM materialize;
+
+! ALTER SINK alter_auth_sink SET FROM alter_auth_input;
+contains:permission denied for CONNECTION "materialize.public.alter_auth_kafka"
+
+$ postgres-execute connection=mz_system
+GRANT USAGE ON CONNECTION alter_auth_kafka TO materialize;
+REVOKE USAGE ON CONNECTION alter_auth_csr FROM materialize;
+
+! ALTER SINK alter_auth_sink SET FROM alter_auth_input;
+contains:permission denied for CONNECTION "materialize.public.alter_auth_csr"
+
+$ postgres-execute connection=mz_system
+GRANT USAGE ON CONNECTION alter_auth_csr TO materialize;
+
+# Revoke after the ALTER has had time to start, then let the source advance.
+# Resuming the candidate must check the retained connection's current grants.
+$ postgres-execute background=true connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+SELECT mz_unsafe.mz_sleep(3);
+REVOKE USAGE ON CONNECTION alter_auth_kafka FROM materialize;
+CREATE CLUSTER REPLICA no_replicas.r1 SIZE 'scale=1,workers=1';
+
+! ALTER SINK alter_auth_sink SET FROM alter_auth_input;
+contains:permission denied for CONNECTION "materialize.public.alter_auth_kafka"
+
+# A rejected alteration must leave the input unchanged.
+> SELECT r.name
+  FROM mz_internal.mz_object_dependencies d
+  JOIN mz_sinks s ON s.id = d.object_id
+  JOIN mz_relations r ON r.id = d.referenced_object_id
+  WHERE s.name = 'alter_auth_sink' AND r.name IN ('alter_auth_counter', 'alter_auth_input');
+alter_auth_counter
+
+$ postgres-execute connection=mz_system
+GRANT USAGE ON CONNECTION alter_auth_kafka TO materialize;
+
+> ALTER SINK alter_auth_sink SET FROM alter_auth_input;
+
+> SELECT r.name
+  FROM mz_internal.mz_object_dependencies d
+  JOIN mz_sinks s ON s.id = d.object_id
+  JOIN mz_relations r ON r.id = d.referenced_object_id
+  WHERE s.name = 'alter_auth_sink' AND r.name IN ('alter_auth_counter', 'alter_auth_input');
+alter_auth_input
+
+> DROP SINK alter_auth_sink;
 
 # There is a meaningful difference in having an object created after the sink
 # already exists, see incident-131:
