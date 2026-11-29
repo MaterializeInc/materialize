@@ -1352,6 +1352,89 @@ async fn test_cancel_replacement_unregisters_controller_watch() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_webhook_preparation_is_cancelable_without_blocking_ddl() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    struct RemoveHook;
+    impl Drop for RemoveHook {
+        fn drop(&mut self) {
+            fail::remove("catalog_webhook_preparation_ready");
+            fail::remove("catalog_webhook_preparation_complete");
+        }
+    }
+
+    let server = test_util::TestHarness::default().start().await;
+    let _hook = RemoveHook;
+    let prepared = Arc::new(AtomicBool::new(false));
+    fail::cfg("catalog_webhook_preparation_ready", "return").expect("park webhook preparation");
+    fail::cfg_callback("catalog_webhook_preparation_complete", {
+        let prepared = Arc::clone(&prepared);
+        move || {
+            prepared.store(true, Ordering::SeqCst);
+        }
+    })
+    .expect("install webhook preparation gate");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let client = server.connect().await.expect("connect webhook client");
+        let other = server.connect().await.expect("connect independent client");
+        batch_execute(&client, Sql::new("CREATE CLUSTER webhook_test REPLICAS ()"))
+            .await
+            .expect("create webhook cluster");
+        let cancel = client.cancel_token();
+        let create = task::spawn(|| "cancel webhook preparation", async move {
+            let result = batch_execute(
+                &client,
+                Sql::new(
+                    "CREATE SOURCE pending_webhook IN CLUSTER webhook_test \
+                 FROM WEBHOOK BODY FORMAT BYTES \
+                 CHECK (WITH (HEADERS) headers->'signature' = 'test')",
+                ),
+            )
+            .await;
+            (client, result)
+        })
+        .abort_on_drop();
+        while !prepared.load(Ordering::SeqCst) {
+            if create.is_finished() {
+                let (_, result) = create.await;
+                panic!("webhook ended before reaching preparation gate: {result:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        batch_execute(
+            &other,
+            Sql::new("CREATE TABLE independent_webhook_work (a int)"),
+        )
+        .await
+        .expect("independent DDL must progress while CHECK is parked");
+        assert!(!create.is_finished(), "CHECK must still be parked");
+        cancel
+            .cancel_query(postgres::NoTls)
+            .await
+            .expect("cancel webhook creation");
+        let (client, result) = create.await;
+        let PostgresError::Postgres(error) = result.expect_err("webhook must be canceled") else {
+            panic!("expected PostgreSQL cancellation error");
+        };
+        assert_eq!(error.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);
+        let row = query_one(
+            &client,
+            Sql::new("SELECT count(*) FROM mz_catalog.mz_sources WHERE name = 'pending_webhook'"),
+            &[],
+        )
+        .await
+        .expect("reuse canceled connection");
+        assert_eq!(
+            row.get::<_, i64>(0),
+            0,
+            "canceled webhook must not be published"
+        );
+    })
+    .await
+    .expect("webhook preparation cancellation timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_semantic_view_index_execution_routes() {
     use mz_postgres_util::{Sql, batch_execute, query_one};
 

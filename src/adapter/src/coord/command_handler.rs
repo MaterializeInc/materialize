@@ -1471,6 +1471,11 @@ impl Coordinator {
             self.sequence_catalog_result_command(ctx, stmt, params);
             return;
         }
+        if matches!(&*stmt, Statement::CreateWebhookSource(_)) {
+            self.sequence_create_webhook_command(ctx, stmt, params)
+                .await;
+            return;
+        }
         if matches!(&*stmt, Statement::AlterSink(_)) {
             self.sequence_alter_sink_command(ctx, stmt, params).await;
             return;

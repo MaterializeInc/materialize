@@ -337,10 +337,6 @@ impl Coordinator {
                     source,
                     _connection,
                 ))) => {
-                    // Get the compaction windows for all sources with this
-                    // catalog_id This replicates the logic from
-                    // sequence_create_source where it collects all item_ids and
-                    // gets their compaction windows
                     let compaction_windows = self
                         .catalog()
                         .state()

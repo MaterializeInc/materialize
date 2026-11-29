@@ -38,6 +38,7 @@ pub(crate) mod source;
 pub(crate) mod storage_statement;
 pub(crate) mod table;
 pub(crate) mod view;
+pub(crate) mod webhook;
 
 use std::sync::Arc;
 
@@ -69,6 +70,7 @@ pub enum CatalogCommand {
     Description(Arc<DescriptionCommand>),
     AlterConnection(Arc<connection::ConnectionStatement>),
     AlterSink(Arc<sink::AlterSinkStatement>),
+    CreateWebhook(Arc<webhook::WebhookStatement>),
     CreateConnection(Arc<connection::ConnectionStatement>),
     CreateView(Arc<view::ViewStatement>),
     CreateTable(Arc<table::TableStatement>),
@@ -100,6 +102,22 @@ impl CatalogCommand {
         response: Option<CommandResponse>,
     ) -> Result<CommandExecution<'_>, CommandExecutionError> {
         match self {
+            Self::CreateWebhook(command) => {
+                let response = match response {
+                    Some(CommandResponse::Webhook(response)) => Some(*response),
+                    None => None,
+                    Some(_) => unreachable!("response belongs to its command"),
+                };
+                match Arc::make_mut(command).resolve(state, response)? {
+                    webhook::WebhookResolution::Ready(execution) => Ok(execution),
+                    webhook::WebhookResolution::Pending(request) => {
+                        Err(CommandExecutionError::Pending {
+                            index,
+                            work: CommandWork::Webhook(request),
+                        })
+                    }
+                }
+            }
             Self::AlterSink(command) => {
                 let response = match response {
                     Some(CommandResponse::SinkFrontier(response)) => Some(response),
@@ -223,7 +241,8 @@ impl CatalogCommand {
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
-                        | CommandResponse::SinkFrontier(_),
+                        | CommandResponse::SinkFrontier(_)
+                        | CommandResponse::Webhook(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -281,7 +300,8 @@ impl CatalogCommand {
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
-                        | CommandResponse::SinkFrontier(_),
+                        | CommandResponse::SinkFrontier(_)
+                        | CommandResponse::Webhook(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -335,7 +355,8 @@ impl CatalogCommand {
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
-                        | CommandResponse::SinkFrontier(_),
+                        | CommandResponse::SinkFrontier(_)
+                        | CommandResponse::Webhook(_),
                     ) => {
                         unreachable!("response belongs to its command")
                     }
@@ -376,6 +397,7 @@ impl CatalogCommand {
             Self::Metadata(command) => command.notices(),
             Self::CreateCluster(command) => command.notices(),
             Self::AlterSink(command) => command.notices(),
+            Self::CreateWebhook(command) => command.notices(),
         }
     }
 }

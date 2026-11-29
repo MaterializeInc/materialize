@@ -17,9 +17,7 @@ use futures::future::BoxFuture;
 use maplit::btreemap;
 use mz_adapter_types::connection::ConnectionId;
 use mz_catalog::memory::error::ErrorKind;
-use mz_catalog::memory::objects::{
-    CatalogEntry, CatalogItem, DataSourceDesc, Source, Table, TableDataSource, Type,
-};
+use mz_catalog::memory::objects::{CatalogEntry, CatalogItem, Type};
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::LirDataflowDescription;
 use mz_compute_types::plan::scalar::LirScalarExpr;
@@ -50,7 +48,6 @@ use mz_sql::{plan, rbac};
 use mz_sql_parser::ast::TransactionMode;
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_storage_types::controller::StorageError;
-use mz_storage_types::sources::SourceConnection;
 use mz_transform::dataflow::DataflowMetainfo;
 use mz_transform::notice::{OptimizerNotice, RawOptimizerNotice};
 use smallvec::SmallVec;
@@ -109,13 +106,6 @@ struct IndexDropNotices {
     orphaned: Vec<DroppedInUseIndex>,
     /// Indexes still read by one-shot dataflows, which never block a drop.
     in_flight: Vec<InFlightIndexReaders>,
-}
-
-// A bundle of values returned from create_source_inner
-struct CreateSourceInner {
-    ops: Vec<catalog::Op>,
-    sources: Vec<(CatalogItemId, QualifiedItemName, Source)>,
-    if_not_exists_ids: BTreeMap<CatalogItemId, QualifiedItemName>,
 }
 
 impl Coordinator {
@@ -223,154 +213,6 @@ impl Coordinator {
                 }
             }
         });
-    }
-
-    async fn create_source_inner(
-        &self,
-        session: &Session,
-        plans: Vec<plan::CreateSourcePlanBundle>,
-    ) -> Result<CreateSourceInner, AdapterError> {
-        let mut ops = vec![];
-        let mut sources = vec![];
-
-        let if_not_exists_ids = plans
-            .iter()
-            .filter_map(
-                |plan::CreateSourcePlanBundle {
-                     item_id,
-                     global_id: _,
-                     plan,
-                     resolved_ids: _,
-                     available_source_references: _,
-                 }| {
-                    if plan.if_not_exists {
-                        Some((*item_id, plan.name.clone()))
-                    } else {
-                        None
-                    }
-                },
-            )
-            .collect::<BTreeMap<_, _>>();
-
-        for plan::CreateSourcePlanBundle {
-            item_id,
-            global_id,
-            mut plan,
-            resolved_ids,
-            available_source_references,
-        } in plans
-        {
-            let name = plan.name.clone();
-
-            // Attempt to reduce the `CHECK` expression, we timeout if this takes too long.
-            if let mz_sql::plan::DataSourceDesc::Webhook {
-                validate_using: Some(validate),
-                ..
-            } = &mut plan.source.data_source
-            {
-                if let Err(reason) = validate.reduce_expression().await {
-                    self.metrics
-                        .webhook_validation_reduce_failures
-                        .with_label_values(&[reason])
-                        .inc();
-                    return Err(AdapterError::Internal(format!(
-                        "failed to reduce check expression, {reason}"
-                    )));
-                }
-            }
-
-            // If this source contained a set of available source references, update the
-            // source references catalog table.
-            let mut reference_ops = vec![];
-            if let Some(references) = &available_source_references {
-                reference_ops.push(catalog::Op::UpdateSourceReferences {
-                    source_id: item_id,
-                    references: references.clone().into(),
-                });
-            }
-
-            let source = Source::new(plan, global_id, resolved_ids, None, false);
-            ops.push(catalog::Op::CreateItem {
-                id: item_id,
-                name: name.clone(),
-                item: CatalogItem::Source(source.clone()),
-                owner_id: *session.current_role_id(),
-            });
-            sources.push((item_id, name, source));
-            // These operations must be executed after the source is added to the catalog.
-            ops.extend(reference_ops);
-        }
-
-        Ok(CreateSourceInner {
-            ops,
-            sources,
-            if_not_exists_ids,
-        })
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_source(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        plans: Vec<plan::CreateSourcePlanBundle>,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let CreateSourceInner {
-            ops,
-            sources,
-            if_not_exists_ids,
-        } = self.create_source_inner(ctx.session(), plans).await?;
-
-        let transact_result = self
-            .catalog_transact_with_context(None, Some(ctx), ops)
-            .await;
-
-        // Check if any sources are webhook sources and report them as created.
-        for (item_id, _name, source) in &sources {
-            if matches!(source.data_source, DataSourceDesc::Webhook { .. }) {
-                if let Some(url) = self.catalog().state().try_get_webhook_url(item_id) {
-                    ctx.session()
-                        .add_notice(AdapterNotice::WebhookSourceCreated { url });
-                }
-            }
-        }
-
-        match transact_result {
-            Ok(()) => {
-                // Speculative names belong to the transaction's catalog. Their
-                // schema or cluster can disappear before commit validation.
-                for (_item_id, name, source) in &sources {
-                    let cluster_id = match &source.data_source {
-                        DataSourceDesc::Ingestion { desc, cluster_id }
-                        | DataSourceDesc::OldSyntaxIngestion {
-                            desc, cluster_id, ..
-                        } if desc.connection.prefers_single_replica() => cluster_id,
-                        _ => continue,
-                    };
-                    let Some(cluster) = self.catalog().try_get_cluster(*cluster_id) else {
-                        continue;
-                    };
-                    let state = ctx
-                        .session()
-                        .transaction()
-                        .catalog_state()
-                        .unwrap_or_else(|| self.catalog().state());
-                    let name = state.resolve_full_name(name, None);
-                    self.notify_single_replica_sources(ctx.session(), cluster, Some(&name));
-                }
-                Ok(ExecuteResponse::CreatedSource)
-            }
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(id, _)),
-            })) if if_not_exists_ids.contains_key(&id) => {
-                ctx.session()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: if_not_exists_ids[&id].item.clone(),
-                        ty: "source",
-                    });
-                Ok(ExecuteResponse::CreatedSource)
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Applies the secret-content guards of every connection that uses
@@ -527,69 +369,6 @@ impl Coordinator {
         self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
             .await
             .map(|_| ExecuteResponse::AlteredObject(ObjectType::NetworkPolicy))
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_table(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        plan: plan::CreateTablePlan,
-        resolved_ids: ResolvedIds,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let plan::CreateTablePlan {
-            name,
-            table,
-            if_not_exists,
-        } = plan;
-
-        let (table_id, global_id) = self.allocate_user_id().await?;
-        let table = Table::from_plan(
-            table,
-            global_id,
-            ctx.session().conn_id().clone(),
-            resolved_ids,
-        );
-        let is_webhook = matches!(
-            &table.data_source,
-            TableDataSource::DataSource {
-                desc: DataSourceDesc::Webhook { .. },
-                ..
-            }
-        );
-        let ops = vec![catalog::Op::CreateItem {
-            id: table_id,
-            name: name.clone(),
-            item: CatalogItem::Table(table.clone()),
-            owner_id: *ctx.session().current_role_id(),
-        }];
-
-        let catalog_result = self
-            .catalog_transact_with_context(None, Some(ctx), ops)
-            .await;
-
-        if is_webhook {
-            // try_get_webhook_url will make up a URL for things that are not
-            // webhooks, so we guard against that here.
-            if let Some(url) = self.catalog().state().try_get_webhook_url(&table_id) {
-                ctx.session()
-                    .add_notice(AdapterNotice::WebhookSourceCreated { url })
-            }
-        }
-
-        match catalog_result {
-            Ok(()) => Ok(ExecuteResponse::CreatedTable),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if if_not_exists => {
-                ctx.session_mut()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: name.item,
-                        ty: "table",
-                    });
-                Ok(ExecuteResponse::CreatedTable)
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Validates that a view definition does not contain any expressions that may lead to

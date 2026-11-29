@@ -358,6 +358,98 @@ impl Coordinator {
         .await;
     }
 
+    pub(super) async fn sequence_create_webhook_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let mut command = catalog::command::webhook::WebhookStatement::new(
+            statement,
+            params,
+            ctx.session().meta(),
+        );
+        let admission = command
+            .plan(self.catalog().state())
+            .and_then(|(plan, _)| self.prepare_command_execution(&mut ctx, &plan));
+        if let Err(error) = admission {
+            ctx.session()
+                .add_notices(command.notices().iter().cloned().map(Into::into));
+            return ctx.retire(Err(error));
+        }
+        let id = match self.allocate_user_id().await {
+            Ok(id) => id,
+            Err(error) => {
+                ctx.session()
+                    .add_notices(command.notices().iter().cloned().map(Into::into));
+                return ctx.retire(Err(error));
+            }
+        };
+        command.allocate_create(id);
+        let response = if command.is_table() {
+            crate::ExecuteResponse::CreatedTable
+        } else {
+            crate::ExecuteResponse::CreatedSource
+        };
+        self.sequence_ddl_commit(PendingDdlCommit::statement(
+            ctx,
+            response,
+            vec![catalog::command::CatalogCommand::CreateWebhook(Arc::new(
+                command,
+            ))],
+        ))
+        .await;
+    }
+
+    fn prepare_webhook_command(
+        &self,
+        mut pending: PendingDdlCommit,
+        index: usize,
+        request: Box<mz_sql::plan::WebhookValidation>,
+    ) {
+        let failures = self.metrics.webhook_validation_reduce_failures.clone();
+        let tx = self.internal_cmd_tx.clone();
+        let otel_ctx = OpenTelemetryContext::obtain();
+        task::spawn(
+            || "ddl_webhook_preparation",
+            async move {
+                let mut cancellation = pending
+                    .cancellation
+                    .clone()
+                    .expect("webhook preparation is cancelable");
+                tokio::select! {
+                    response = async {
+                        let mut validation = (*request).clone();
+                        let expression = validation.reduce_expression().await
+                            .map(|()| validation.expression);
+                        if let Err(reason) = &expression {
+                            failures.with_label_values(&[reason]).inc();
+                        }
+                        fail::fail_point!("catalog_webhook_preparation_complete");
+                    catalog_preparation_test_pause("catalog_webhook_preparation_ready").await;
+                        catalog::command::webhook::WebhookResponse { request: *request, expression }
+                    } => {
+                        pending.responses.insert(
+                            index, catalog::CommandResponse::Webhook(Box::new(response)),
+                        );
+                    }
+                    _ = cancellation.wait_for(|canceled| *canceled) => {}
+                }
+                if let Err(error) = tx.send(Message::DdlCommandsReady {
+                    pending,
+                    otel_ctx,
+                    enqueued_at: Instant::now(),
+                }) {
+                    warn!(
+                        "internal_cmd_rx dropped before webhook preparation completed: {error:?}"
+                    );
+                }
+            }
+            .instrument(tracing::Span::current()),
+        );
+    }
+
     pub(super) async fn sequence_alter_sink_command(
         &mut self,
         mut ctx: ExecuteContext,
@@ -1146,6 +1238,22 @@ impl Coordinator {
                 session.add_notice(notice);
             }
         }
+        if let catalog::command::CatalogCommand::CreateWebhook(command) = command {
+            if let Some(name) = command.skipped_name() {
+                session.add_notice(crate::AdapterNotice::ObjectAlreadyExists {
+                    name: name.to_owned(),
+                    ty: if command.is_table() {
+                        "table"
+                    } else {
+                        "source"
+                    },
+                });
+            } else if let Some(id) = command.created_id()
+                && let Some(url) = self.catalog().state().try_get_webhook_url(&id)
+            {
+                session.add_notice(crate::AdapterNotice::WebhookSourceCreated { url });
+            }
+        }
         if let catalog::command::CatalogCommand::CreateTable(command) = command {
             if let Some(name) = command.skipped_name() {
                 session.add_notice(crate::AdapterNotice::ObjectAlreadyExists {
@@ -1490,6 +1598,10 @@ impl Coordinator {
                         self.prepare_compute_command(pending, index, *request);
                         return;
                     }
+                    catalog::CommandWork::Webhook(request) => {
+                        self.prepare_webhook_command(pending, index, request);
+                        return;
+                    }
                     catalog::CommandWork::View(request) => {
                         self.prepare_view_command(pending, index, request);
                         return;
@@ -1533,7 +1645,8 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::CreateNamespace(_)
                             | catalog::command::CatalogCommand::CreateCluster(_)
                             | catalog::command::CatalogCommand::Metadata(_)
-                            | catalog::command::CatalogCommand::AlterSink(_) => {
+                            | catalog::command::CatalogCommand::AlterSink(_)
+                            | catalog::command::CatalogCommand::CreateWebhook(_) => {
                                 unreachable!("this command does not allocate IDs");
                             }
                         }
@@ -1658,6 +1771,17 @@ impl Coordinator {
                     && !matches!(&result, Err(AdapterError::Canceled));
                 if (result.is_ok() && !is_drop) || failed_drop || failed_sink {
                     self.emit_command_notices(pending.context.context_mut().session(), command);
+                }
+                if let catalog::command::CatalogCommand::CreateWebhook(command) = command {
+                    if result.is_err() && !matches!(&result, Err(AdapterError::Canceled)) {
+                        pending.context.context_mut().session().add_notices(
+                            command
+                                .notices()
+                                .iter()
+                                .cloned()
+                                .map(crate::AdapterNotice::PlanNotice),
+                        );
+                    }
                 }
                 if let catalog::command::CatalogCommand::CreateCluster(command) = command {
                     if result.is_err() {

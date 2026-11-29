@@ -28,8 +28,8 @@ use mz_repr::{CatalogItemId, Diff, GlobalId, IntoRowIterator, Row, Timestamp};
 use mz_sql::catalog::{CatalogError, SessionCatalog};
 use mz_sql::names::ResolvedIds;
 use mz_sql::plan::{
-    self, AbortTransactionPlan, CommitTransactionPlan, CreateRolePlan, CreateSourcePlanBundle,
-    FetchPlan, MutationKind, Params, Plan, PlanKind, RaisePlan,
+    self, AbortTransactionPlan, CommitTransactionPlan, CreateRolePlan, FetchPlan, MutationKind,
+    Params, Plan, PlanKind, RaisePlan,
 };
 use mz_sql::rbac;
 use mz_sql::session::metadata::SessionMetadata;
@@ -156,33 +156,8 @@ impl Coordinator {
             }
 
             match plan {
-                Plan::CreateSource(plan) => {
-                    if !matches!(
-                        plan.source.data_source,
-                        plan::DataSourceDesc::Webhook { .. }
-                    ) {
-                        let msg = "CREATE SOURCE must execute as a catalog command";
-                        soft_panic_or_log!("{msg}");
-                        ctx.retire(Err(AdapterError::Internal(msg.into())));
-                        return;
-                    }
-                    let (item_id, global_id) = return_if_err!(self.allocate_user_id().await, ctx);
-                    let result = self
-                        .sequence_create_source(
-                            &mut ctx,
-                            vec![CreateSourcePlanBundle {
-                                item_id,
-                                global_id,
-                                plan,
-                                resolved_ids,
-                                available_source_references: None,
-                            }],
-                        )
-                        .await;
-                    ctx.retire(result);
-                }
-                Plan::CreateSources(_) => {
-                    let msg = "CREATE SOURCE must execute as a catalog command";
+                Plan::CreateSource(_) | Plan::CreateSources(_) | Plan::CreateTable(_) => {
+                    let msg = "CREATE SOURCE and CREATE TABLE must execute as catalog commands";
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
@@ -210,24 +185,6 @@ impl Coordinator {
                 }
                 Plan::CreateCluster(_) | Plan::CreateClusterReplica(_) => {
                     unreachable!("cluster creation uses semantic catalog commands")
-                }
-                Plan::CreateTable(plan) => {
-                    if matches!(
-                        plan.table.data_source,
-                        plan::TableDataSource::DataSource {
-                            desc: plan::DataSourceDesc::IngestionExport { .. },
-                            ..
-                        }
-                    ) {
-                        let msg = "CREATE TABLE FROM SOURCE must execute as a catalog command";
-                        soft_panic_or_log!("{msg}");
-                        ctx.retire(Err(AdapterError::Internal(msg.into())));
-                        return;
-                    }
-                    let result = self
-                        .sequence_create_table(&mut ctx, plan, resolved_ids)
-                        .await;
-                    ctx.retire(result);
                 }
                 Plan::CreateSecret(plan) => {
                     self.sequence_create_secret(ctx, plan).await;

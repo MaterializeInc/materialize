@@ -1541,6 +1541,21 @@ impl CatalogState {
             .unwrap_or_else(|| panic!("catalog out of sync, missing id {id}"))
     }
 
+    /// Installs an accepted CHECK expression for a webhook source.
+    pub(super) fn set_webhook_check(&mut self, id: CatalogItemId, expression: MirScalarExpr) {
+        let CatalogItem::Source(source) = self.get_entry_mut(&id).item_mut() else {
+            panic!("webhook CHECK belongs to a source");
+        };
+        let mz_catalog::memory::objects::DataSourceDesc::Webhook {
+            validate_using: Some(validation),
+            ..
+        } = &mut source.data_source
+        else {
+            panic!("webhook CHECK belongs to a validated webhook");
+        };
+        validation.expression = expression;
+    }
+
     /// Set the optimized plan for the item identified by `id`.
     ///
     /// # Panics
