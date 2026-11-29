@@ -48,7 +48,7 @@ SERVICES = [
         "grafana",
         {
             # renovate: datasource=docker depName=grafana/grafana versioning=docker
-            "image": "grafana/grafana:10.0.3@sha256:423040d62678074111e4e72d7dcef23480a94eb4f21b9173204d1a5ee972ec59",
+            "image": "grafana/grafana:10.4.19-security-01@sha256:5584505cb75be8cb14c19d7473a87e2675c68b34b546bc1923ef74300c337111",
             "ports": ["3000:3000"],
             "environment": [
                 "GF_AUTH_ANONYMOUS_ENABLED=true",
