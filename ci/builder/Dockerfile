@@ -341,7 +341,7 @@ RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$ARCH_GCC-$AWS_CLI
 # Install the gcloud CLI.
 
 # renovate: datasource=custom.gcloud depName=gcloud
-ARG GCLOUD_VERSION=548.0.0
+ARG GCLOUD_VERSION=594.0.1
 RUN arch_gcloud=$(echo "$ARCH_GCC" | sed -e "s/aarch64/arm/" -e "s/amd64/x86_64/") \
     && curl -fsSL "https://storage.googleapis.com/cloud-sdk-release/google-cloud-cli-$GCLOUD_VERSION-linux-$arch_gcloud.tar.gz" > gcloud.tar.gz \
     && tar -xzf gcloud.tar.gz -C /opt \
