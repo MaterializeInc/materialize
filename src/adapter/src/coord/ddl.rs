@@ -892,7 +892,8 @@ impl Coordinator {
         let response = match &compiled.plan {
             mz_sql::plan::Plan::CreateSources(_) => crate::ExecuteResponse::CreatedSource,
             mz_sql::plan::Plan::CreateTable(_) => crate::ExecuteResponse::CreatedTable,
-            mz_sql::plan::Plan::AlterSource(_) => {
+            mz_sql::plan::Plan::AlterSource(_)
+            | mz_sql::plan::Plan::AlterSourceTimestampInterval(_) => {
                 crate::ExecuteResponse::AlteredObject(mz_sql::catalog::ObjectType::Source)
             }
             mz_sql::plan::Plan::AlterNoop(plan) => {

@@ -335,7 +335,7 @@ async fn source_planning_retains_ids_when_exports_change() {
 
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)]
-async fn source_command_preserves_only_observed_outcomes() {
+async fn source_command_replay_checks_outcomes_and_current_limits() {
     use std::collections::BTreeMap;
 
     use crate::AdapterError;
@@ -497,6 +497,23 @@ async fn source_command_preserves_only_observed_outcomes() {
         assert_eq!(catalog.ddl_transaction_snapshot().await.1, before);
         assert!(applied.item_ids().all(|id| catalog.try_get_entry(&id).is_none()),
             "a skipped compound source must not leak its progress source");
+
+        catalog.state.system_config_mut()
+            .set("max_timestamp_interval", VarInput::Flat("10s"))
+            .expect("allow initial timestamp interval");
+        let interval_change = stage(
+            &catalog,
+            &session,
+            "ALTER SOURCE materialize.public.ddl_outcome SET (TIMESTAMP INTERVAL '2s')",
+        ).await;
+        catalog.state.system_config_mut()
+            .set("max_timestamp_interval", VarInput::Flat("1s"))
+            .expect("lower timestamp interval limit");
+        let error = apply(&mut catalog, interval_change).await
+            .expect_err("replay must check current timestamp interval limits");
+        assert!(matches!(error,
+            AdapterError::PlanError(PlanError::InvalidTimestampInterval { .. })));
+        assert_eq!(catalog.ddl_transaction_snapshot().await.1, before);
         catalog.expire().await;
     }).await;
 }

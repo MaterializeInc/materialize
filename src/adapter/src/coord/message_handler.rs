@@ -852,6 +852,7 @@ impl Coordinator {
 
         let plan = match purified_statement {
             PurifiedStatement::PurifiedCreateSource { .. }
+            | PurifiedStatement::PurifiedAlterSource { .. }
             | PurifiedStatement::PurifiedAlterSourceAddSubsources { .. }
             | PurifiedStatement::PurifiedAlterSourceRefreshReferences { .. }
             | PurifiedStatement::PurifiedCreateTableFromSource { .. } => {
@@ -859,21 +860,8 @@ impl Coordinator {
                 soft_panic_or_log!("{msg}");
                 Err(AdapterError::Internal(msg.into()))
             }
-            o @ (PurifiedStatement::PurifiedAlterSource { .. }
-            | PurifiedStatement::PurifiedCreateSink(..)) => {
-                // Unify these into a `Statement`.
-                let stmt = match o {
-                    PurifiedStatement::PurifiedAlterSource { alter_source_stmt } => {
-                        Statement::AlterSource(alter_source_stmt)
-                    }
-                    PurifiedStatement::PurifiedCreateSink(stmt) => Statement::CreateSink(stmt),
-                    PurifiedStatement::PurifiedCreateSource { .. }
-                    | PurifiedStatement::PurifiedCreateTableFromSource { .. }
-                    | PurifiedStatement::PurifiedAlterSourceAddSubsources { .. }
-                    | PurifiedStatement::PurifiedAlterSourceRefreshReferences { .. } => {
-                        unreachable!("not part of exterior match stmt")
-                    }
-                };
+            PurifiedStatement::PurifiedCreateSink(stmt) => {
+                let stmt = Statement::CreateSink(stmt);
 
                 // Determine all dependencies, not just those in the statement
                 // itself.

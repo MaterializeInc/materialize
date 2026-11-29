@@ -226,6 +226,15 @@ ALTER SYSTEM SET default_timestamp_interval = '-1';
 db error: ERROR: parameter "default_timestamp_interval" requires a "duration" value
 
 statement ok
+BEGIN
+
+statement error cannot be run inside a transaction block
+ALTER SOURCE s SET (TIMESTAMP INTERVAL '2s')
+
+statement ok
+ROLLBACK
+
+statement ok
 ALTER SOURCE s SET (TIMESTAMP INTERVAL '2s')
 
 query T
