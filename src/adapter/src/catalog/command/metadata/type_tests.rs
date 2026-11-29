@@ -38,7 +38,7 @@ async fn create(
         .expect("allocate type IDs")
         .remove(0);
     let mut command = MetadataStatement::new(statement(sql), Params::empty(), session.meta());
-    command.allocate_type(ids);
+    command.allocate_ids(ids);
     (command, ids)
 }
 

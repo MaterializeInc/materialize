@@ -380,6 +380,14 @@ impl Coordinator {
         if let Err(error) = self.prepare_command_execution(&mut ctx, &plan) {
             return ctx.retire(Err(error));
         }
+        // An ADD COLUMN no-op can become a mutation when replay sees a new table.
+        if command.requires_ids() {
+            let ids = match self.allocate_user_id().await {
+                Ok(ids) => ids,
+                Err(error) => return ctx.retire(Err(error)),
+            };
+            command.allocate_ids(ids);
+        }
         let response = match plan {
             mz_sql::plan::Plan::CreateRole(_) => crate::ExecuteResponse::CreatedRole,
             mz_sql::plan::Plan::AlterRole(_) => crate::ExecuteResponse::AlteredRole,
@@ -406,13 +414,9 @@ impl Coordinator {
                 crate::ExecuteResponse::AlteredObject(plan.object_type)
             }
             mz_sql::plan::Plan::Comment(_) => crate::ExecuteResponse::Comment,
-            mz_sql::plan::Plan::CreateType(_) => {
-                let ids = match self.allocate_user_id().await {
-                    Ok(ids) => ids,
-                    Err(error) => return ctx.retire(Err(error)),
-                };
-                command.allocate_type(ids);
-                crate::ExecuteResponse::CreatedType
+            mz_sql::plan::Plan::CreateType(_) => crate::ExecuteResponse::CreatedType,
+            mz_sql::plan::Plan::AlterTableAddColumn(_) => {
+                crate::ExecuteResponse::AlteredObject(mz_sql::catalog::ObjectType::Table)
             }
             mz_sql::plan::Plan::CreateQueryPolicy(_) => crate::ExecuteResponse::CreatedQueryPolicy,
             mz_sql::plan::Plan::AlterQueryPolicy(_) => {

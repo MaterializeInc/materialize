@@ -436,9 +436,10 @@ impl Coordinator {
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
-                Plan::AlterTableAddColumn(plan) => {
-                    let result = self.sequence_alter_table(&mut ctx, plan).await;
-                    ctx.retire(result);
+                Plan::AlterTableAddColumn(_) => {
+                    let msg = "ADD COLUMN must execute as a catalog command";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
                 Plan::AlterMaterializedViewApplyReplacement(plan) => {
                     self.sequence_alter_materialized_view_apply_replacement_prepare(ctx, plan)

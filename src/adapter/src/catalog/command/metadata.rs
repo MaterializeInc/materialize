@@ -44,7 +44,7 @@ pub struct MetadataStatement {
     adapter_notices: Vec<AdapterNotice>,
     // Observations made during compilation remain valid if applying the ops fails.
     compilation_notices: Vec<AdapterNotice>,
-    type_ids: Option<(CatalogItemId, GlobalId)>,
+    allocated_ids: Option<(CatalogItemId, GlobalId)>,
 }
 
 impl MetadataStatement {
@@ -53,6 +53,7 @@ impl MetadataStatement {
             statement,
             Statement::CreateRole(_)
                 | Statement::AlterRole(_)
+                | Statement::AlterTableAddColumn(_)
                 | Statement::GrantRole(_)
                 | Statement::RevokeRole(_)
                 | Statement::AlterOwner(_)
@@ -86,7 +87,7 @@ impl MetadataStatement {
             notices: Vec::new(),
             adapter_notices: Vec::new(),
             compilation_notices: Vec::new(),
-            type_ids: None,
+            allocated_ids: None,
         }
     }
 
@@ -99,6 +100,7 @@ impl MetadataStatement {
         match plan {
             Plan::CreateRole(_)
             | Plan::AlterRole(_)
+            | Plan::AlterTableAddColumn(_)
             | Plan::GrantRole(_)
             | Plan::RevokeRole(_)
             | Plan::AlterOwner(_)
@@ -150,6 +152,16 @@ impl MetadataStatement {
                 ops
             }
             plan => vec![match plan {
+                Plan::AlterTableAddColumn(plan) => Op::AlterAddColumn {
+                    id: plan.relation_id,
+                    new_global_id: self
+                        .allocated_ids
+                        .expect("column ID allocated before commit")
+                        .1,
+                    name: plan.column_name,
+                    typ: plan.column_type,
+                    sql: plan.raw_sql_type,
+                },
                 Plan::AlterRetainHistory(plan) => Op::AlterRetainHistory {
                     id: plan.id,
                     value: plan.value,
@@ -175,7 +187,9 @@ impl MetadataStatement {
                     }
                 }
                 Plan::CreateType(plan) => {
-                    let (id, global_id) = self.type_ids.expect("type IDs allocated before commit");
+                    let (id, global_id) = self
+                        .allocated_ids
+                        .expect("type IDs allocated before commit");
                     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
                     let catalog = state.for_session_metadata(&*self.session, tx);
                     plan.typ.inner.desc(&catalog)?;
@@ -236,12 +250,19 @@ impl MetadataStatement {
         Ok(CommandExecution::raw(ops))
     }
 
-    pub(crate) fn allocate_type(&mut self, ids: (CatalogItemId, GlobalId)) {
-        assert!(matches!(&*self.statement, Statement::CreateType(_)));
-        let previous = self.type_ids.replace(ids);
+    pub(crate) fn requires_ids(&self) -> bool {
+        matches!(
+            &*self.statement,
+            Statement::CreateType(_) | Statement::AlterTableAddColumn(_)
+        )
+    }
+
+    pub(crate) fn allocate_ids(&mut self, ids: (CatalogItemId, GlobalId)) {
+        assert!(self.requires_ids());
+        let previous = self.allocated_ids.replace(ids);
         assert!(
             previous.is_none(),
-            "type IDs must remain stable across replay"
+            "allocated IDs must remain stable across replay"
         );
     }
 
@@ -438,6 +459,82 @@ mod tests {
                 .remove(0)
                 .ast,
         )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn add_column_replay_can_leave_noop_with_stable_id() {
+        use crate::catalog::command::table::TableStatement;
+
+        Catalog::with_debug(|mut catalog| async move {
+            catalog
+                .state
+                .system_config_mut()
+                .set("enable_alter_table_add_column", VarInput::Flat("true"))
+                .expect("enable ADD COLUMN");
+            let mut session = Session::dummy();
+            session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
+            session
+                .start_transaction(mz_ore::now::to_datetime(1000), None, None)
+                .expect("start transaction");
+            let ts = catalog.current_upper().await;
+            let mut ids = catalog
+                .allocate_user_ids(2, ts)
+                .await
+                .expect("allocate IDs")
+                .into_iter();
+            let column_ids = ids.next().expect("column version ID");
+            let table_ids = ids.next().expect("table IDs");
+            let mut command = MetadataStatement::new(
+                statement("ALTER TABLE IF EXISTS column_replay ADD COLUMN b int"),
+                Params::empty(),
+                session.meta(),
+            );
+            assert!(command.requires_ids());
+            command.allocate_ids(column_ids);
+            assert!(
+                command
+                    .compile(catalog.state())
+                    .expect("initial no-op")
+                    .ops
+                    .is_empty()
+            );
+            assert!(matches!(
+                command.notices(),
+                [PlanNotice::ObjectDoesNotExist { .. }]
+            ));
+            let mut table = TableStatement::new(
+                statement("CREATE TABLE column_replay (a int)"),
+                Params::empty(),
+                session.meta(),
+            );
+            table.allocate_create(table_ids);
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact_commands(
+                    None,
+                    None,
+                    ts,
+                    None,
+                    &mut [CatalogCommand::CreateTable(Arc::new(table))],
+                    &mut BTreeMap::new(),
+                )
+                .await
+                .expect("create table before replay");
+            for _ in 0..2 {
+                let ops = command
+                    .compile(catalog.state())
+                    .expect("replay column addition")
+                    .ops;
+                assert!(
+                    matches!(ops.as_slice(), [Op::AlterAddColumn { id, new_global_id, .. }]
+                    if *id == table_ids.0 && *new_global_id == column_ids.1)
+                );
+                assert!(command.notices().is_empty());
+            }
+            catalog.expire().await;
+        })
+        .await;
     }
 
     #[mz_ore::test(tokio::test)]
