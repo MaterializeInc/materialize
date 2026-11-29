@@ -792,9 +792,11 @@ impl Coordinator {
                     }
                 }
                 duration.observe(started.elapsed().as_secs_f64());
-                if let Err(error) =
-                                tx.send(Message::DdlCommandsReady { pending, otel_ctx })
-                            {
+                if let Err(error) = tx.send(Message::DdlCommandsReady {
+                    pending,
+                    otel_ctx,
+                    enqueued_at: Instant::now(),
+                }) {
                     warn!(
                         "internal_cmd_rx dropped before materialized view preparation completed: {error:?}"
                     );
@@ -846,7 +848,11 @@ impl Coordinator {
                     }
                 }
                 duration.observe(started.elapsed().as_secs_f64());
-                if let Err(error) = tx.send(Message::DdlCommandsReady { pending, otel_ctx }) {
+                if let Err(error) = tx.send(Message::DdlCommandsReady {
+                    pending,
+                    otel_ctx,
+                    enqueued_at: Instant::now(),
+                }) {
                     warn!(
                         "internal_cmd_rx dropped before compute preparation completed: {error:?}"
                     );
@@ -899,7 +905,11 @@ impl Coordinator {
                     }
                 }
                 duration.observe(started.elapsed().as_secs_f64());
-                if let Err(error) = tx.send(Message::DdlCommandsReady { pending, otel_ctx }) {
+                if let Err(error) = tx.send(Message::DdlCommandsReady {
+                    pending,
+                    otel_ctx,
+                    enqueued_at: Instant::now(),
+                }) {
                     warn!("internal_cmd_rx dropped before view preparation completed: {error:?}");
                 }
             }
@@ -1448,9 +1458,11 @@ impl Coordinator {
                                 _ = wait => {},
                                 _ = cancellation.wait_for(|canceled| *canceled) => {},
                             }
-                            if let Err(error) =
-                                tx.send(Message::DdlCommandsReady { pending, otel_ctx })
-                            {
+                            if let Err(error) = tx.send(Message::DdlCommandsReady {
+                                pending,
+                                otel_ctx,
+                                enqueued_at: Instant::now(),
+                            }) {
                                 warn!("internal_cmd_rx dropped before sink frontier resumed: {error:?}");
                             }
                         }.instrument(tracing::Span::current()));
@@ -1536,9 +1548,11 @@ impl Coordinator {
                             pending.responses.insert(
                                 index, catalog::CommandResponse::ConnectionSecret(response),
                             );
-                            if let Err(error) =
-                                tx.send(Message::DdlCommandsReady { pending, otel_ctx })
-                            {
+                            if let Err(error) = tx.send(Message::DdlCommandsReady {
+                                pending,
+                                otel_ctx,
+                                enqueued_at: Instant::now(),
+                            }) {
                                 warn!("internal_cmd_rx dropped before connection secret completed: {error:?}");
                             }
                         }.instrument(tracing::Span::current()));
@@ -1571,9 +1585,11 @@ impl Coordinator {
                             pending.responses.insert(
                                 index, catalog::CommandResponse::Connection(response),
                             );
-                            if let Err(error) =
-                                tx.send(Message::DdlCommandsReady { pending, otel_ctx })
-                            {
+                            if let Err(error) = tx.send(Message::DdlCommandsReady {
+                                pending,
+                                otel_ctx,
+                                enqueued_at: Instant::now(),
+                            }) {
                                 warn!("internal_cmd_rx dropped before connection preparation completed: {error:?}");
                             }
                         }.instrument(tracing::Span::current()));
@@ -1594,9 +1610,11 @@ impl Coordinator {
                             pending.responses.insert(
                                 index, catalog::CommandResponse::Storage(response),
                             );
-                            if let Err(error) =
-                                tx.send(Message::DdlCommandsReady { pending, otel_ctx })
-                            {
+                            if let Err(error) = tx.send(Message::DdlCommandsReady {
+                                pending,
+                                otel_ctx,
+                                enqueued_at: Instant::now(),
+                            }) {
                                 warn!(
                                     "internal_cmd_rx dropped before DDL preparation completed: {error:?}"
                                 );

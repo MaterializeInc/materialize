@@ -94,7 +94,15 @@ impl Coordinator {
                     .boxed_local()
                     .await;
             }
-            Message::DdlCommandsReady { pending, otel_ctx } => {
+            Message::DdlCommandsReady {
+                pending,
+                otel_ctx,
+                enqueued_at,
+            } => {
+                self.metrics
+                    .catalog_transact_phase_seconds
+                    .with_label_values(&["prepared_command_queue_wait"])
+                    .observe(enqueued_at.elapsed().as_secs_f64());
                 otel_ctx.attach_as_parent();
                 self.sequence_ddl_commit(pending).boxed_local().await;
             }
