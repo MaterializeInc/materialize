@@ -39,7 +39,7 @@ use mz_sql::ast::{CreateSinkOption, CreateSinkOptionName};
 use mz_sql::catalog::{
     CatalogCluster, CatalogClusterReplica, CatalogError, CatalogItem as SqlCatalogItem,
     CatalogRole, CatalogSchema, CatalogTypeDetails, ErrorMessageObjectDescription, ObjectType,
-    RoleAttributesRaw, RoleVars, SessionCatalog,
+    SessionCatalog,
 };
 use mz_sql::names::{
     ObjectId, QualifiedItemName, ResolvedDatabaseSpecifier, ResolvedIds, ResolvedItemName,
@@ -50,8 +50,7 @@ use mz_storage_types::sinks::StorageSinkDesc;
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
     AlterConnectionAction, AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee,
-    ExplaineeStatement, PlannedAlterRoleOption, PlannedRoleVariable, SideEffectingFunc,
-    UpdatePrivilege, VariableValue,
+    ExplaineeStatement, SideEffectingFunc, UpdatePrivilege,
 };
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::user::UserKind;
@@ -1666,133 +1665,6 @@ impl Coordinator {
         self.catalog_transact_with_context(None, Some(ctx), ops)
             .await?;
         Ok(ExecuteResponse::AlteredObject(ObjectType::Source))
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_alter_role(
-        &mut self,
-        session: &Session,
-        plan::AlterRolePlan { id, name, option }: plan::AlterRolePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let catalog = self.catalog().for_session(session);
-        let role = catalog.get_role(&id);
-
-        // We'll send these notices to the user, if the operation is successful.
-        let mut notices = vec![];
-
-        // Get the attributes and variables from the role, as they currently are.
-        let mut attributes: RoleAttributesRaw = role.attributes().clone().into();
-        let mut vars = role.vars().clone();
-
-        // Whether to set the password to NULL. This is a special case since the existing
-        // password is not stored in the role attributes.
-        let mut nopassword = false;
-
-        // Apply our updates.
-        match option {
-            PlannedAlterRoleOption::Attributes(attrs) => {
-                catalog::command::metadata::validate_role_attributes(
-                    self.catalog().state(),
-                    &attrs.clone().into(),
-                )?;
-
-                if let Some(inherit) = attrs.inherit {
-                    attributes.inherit = inherit;
-                }
-
-                if let Some(password) = attrs.password {
-                    attributes.password = Some(password);
-                    attributes.scram_iterations =
-                        Some(self.catalog().system_config().scram_iterations())
-                }
-
-                if let Some(superuser) = attrs.superuser {
-                    attributes.superuser = Some(superuser);
-                }
-
-                if let Some(login) = attrs.login {
-                    attributes.login = Some(login);
-                }
-
-                if attrs.nopassword.unwrap_or(false) {
-                    nopassword = true;
-                }
-
-                if let Some(notice) = self.should_emit_rbac_notice(session) {
-                    notices.push(notice);
-                }
-            }
-            PlannedAlterRoleOption::Variable(variable) => {
-                // Get the variable to make sure it's valid and visible.
-                let session_var = session.vars().inspect(variable.name())?;
-                // Return early if it's not visible.
-                session_var.visible(session.user(), catalog.system_vars())?;
-
-                // Emit a warning when deprecated variables are used.
-                // TODO(database-issues#8069) remove this after sufficient time has passed
-                if variable.name() == vars::OLD_AUTO_ROUTE_CATALOG_QUERIES {
-                    notices.push(AdapterNotice::AutoRouteIntrospectionQueriesUsage);
-                } else if let PlannedRoleVariable::Set {
-                    name,
-                    value: VariableValue::Values(vals),
-                } = &variable
-                {
-                    if name == vars::CLUSTER.name() && vals[0] == vars::OLD_CATALOG_SERVER_CLUSTER {
-                        notices.push(AdapterNotice::IntrospectionClusterUsage);
-                    }
-                }
-
-                let var_name = match variable {
-                    PlannedRoleVariable::Set { name, value } => {
-                        // Update our persisted set.
-                        match &value {
-                            VariableValue::Default => {
-                                vars.remove(&name);
-                            }
-                            VariableValue::Values(vals) => {
-                                let var = match &vals[..] {
-                                    [val] => OwnedVarInput::Flat(val.clone()),
-                                    vals => OwnedVarInput::SqlSet(vals.to_vec()),
-                                };
-                                // Make sure the input is valid.
-                                session_var.check(var.borrow())?;
-
-                                vars.insert(name.clone(), var);
-                            }
-                        };
-                        name
-                    }
-                    PlannedRoleVariable::Reset { name } => {
-                        // Remove it from our persisted values.
-                        vars.remove(&name);
-                        name
-                    }
-                };
-
-                // Emit a notice that they need to reconnect to see the change take effect.
-                notices.push(AdapterNotice::VarDefaultUpdated {
-                    role: Some(name.clone()),
-                    var_name: Some(var_name),
-                });
-            }
-        }
-
-        let op = catalog::Op::AlterRole {
-            id,
-            name,
-            attributes,
-            nopassword,
-            vars: RoleVars { map: vars },
-        };
-        let response = self
-            .catalog_transact(Some(session), vec![op])
-            .await
-            .map(|_| ExecuteResponse::AlteredRole)?;
-
-        // Send all of our queued notices.
-        session.add_notices(notices);
-
-        Ok(response)
     }
 
     #[instrument]

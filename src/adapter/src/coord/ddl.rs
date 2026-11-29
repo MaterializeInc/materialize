@@ -378,6 +378,7 @@ impl Coordinator {
         }
         let response = match plan {
             mz_sql::plan::Plan::CreateRole(_) => crate::ExecuteResponse::CreatedRole,
+            mz_sql::plan::Plan::AlterRole(_) => crate::ExecuteResponse::AlteredRole,
             mz_sql::plan::Plan::Comment(_) => crate::ExecuteResponse::Comment,
             mz_sql::plan::Plan::CreateType(_) => {
                 let ids = match self.allocate_user_id().await {
@@ -956,6 +957,9 @@ impl Coordinator {
 
     fn emit_command_notices(&self, session: &Session, command: &catalog::command::CatalogCommand) {
         session.add_notices(command.notices().iter().cloned().map(Into::into));
+        if let catalog::command::CatalogCommand::Metadata(command) = command {
+            session.add_notices(command.adapter_notices().iter().cloned());
+        }
         if let catalog::command::CatalogCommand::DropObjects(command) = command {
             session.add_notices(command.adapter_notices().iter().cloned());
         }
