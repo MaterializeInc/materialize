@@ -34,10 +34,7 @@ use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{instrument, soft_panic_or_log};
 use mz_repr::role_id::RoleId;
 use mz_repr::{Diff, SqlScalarType, Timestamp};
-use mz_sql::ast::{
-    AlterConnectionAction, AlterSourceAction, AstInfo, CreateSourceOptionName, Raw, Statement,
-    StatementKind,
-};
+use mz_sql::ast::{AlterConnectionAction, AstInfo, Raw, Statement, StatementKind};
 use mz_sql::catalog::RoleAttributesRaw;
 use mz_sql::names::{Aug, PartialItemName, ResolvedIds};
 use mz_sql::plan::{
@@ -1667,25 +1664,7 @@ impl Coordinator {
             return false;
         }
 
-        // However `ALTER SOURCE RETAIN HISTORY` should be excluded from off-thread purification.
-        if let Statement::AlterSource(stmt) = stmt {
-            let names: Vec<CreateSourceOptionName> = match &stmt.action {
-                AlterSourceAction::SetOptions(options) => {
-                    options.iter().map(|o| o.name.clone()).collect()
-                }
-                AlterSourceAction::ResetOptions(names) => names.clone(),
-                _ => vec![],
-            };
-            if !names.is_empty()
-                && names
-                    .iter()
-                    .all(|n| matches!(n, CreateSourceOptionName::RetainHistory))
-            {
-                return false;
-            }
-        }
-
-        true
+        !catalog::command::metadata::is_source_retention_statement(stmt)
     }
 
     /// Chooses a timestamp for `mz_now()`, if `mz_now()` occurs in a REFRESH option of the

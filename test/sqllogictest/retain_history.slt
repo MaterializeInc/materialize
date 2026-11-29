@@ -43,6 +43,15 @@ statement ok
 CREATE INDEX idx_b ON view_b (b) WITH (RETAIN HISTORY FOR '1001ms')
 
 statement ok
+BEGIN
+
+statement error cannot be run inside a transaction block
+ALTER INDEX idx_a SET (RETAIN HISTORY FOR '5m')
+
+statement ok
+ROLLBACK
+
+statement ok
 ALTER INDEX idx_a SET (RETAIN HISTORY FOR '5m')
 
 statement ok

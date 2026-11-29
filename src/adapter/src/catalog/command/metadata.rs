@@ -14,7 +14,7 @@ use std::sync::Arc;
 use mz_adapter_types::dyncfgs::ENABLE_PASSWORD_AUTH;
 use mz_catalog::memory::objects::Type;
 use mz_repr::{CatalogItemId, GlobalId};
-use mz_sql::ast::{Raw, Statement};
+use mz_sql::ast::{AlterSourceAction, AstInfo, CreateSourceOptionName, Raw, Statement};
 use mz_sql::catalog::{CatalogTypeDetails, RoleAttributesRaw, RoleVars, SessionCatalog};
 use mz_sql::names::ResolvedIds;
 use mz_sql::plan::{
@@ -46,13 +46,15 @@ impl MetadataStatement {
             statement,
             Statement::CreateRole(_)
                 | Statement::AlterRole(_)
+                | Statement::AlterIndex(_)
+                | Statement::AlterRetainHistory(_)
                 | Statement::Comment(_)
                 | Statement::CreateType(_)
                 | Statement::CreateQueryPolicy(_)
                 | Statement::AlterQueryPolicy(_)
                 | Statement::CreateNetworkPolicy(_)
                 | Statement::AlterNetworkPolicy(_)
-        )
+        ) || is_source_retention_statement(statement)
     }
 
     pub(crate) fn new(
@@ -79,6 +81,8 @@ impl MetadataStatement {
         match plan {
             Plan::CreateRole(_)
             | Plan::AlterRole(_)
+            | Plan::AlterRetainHistory(_)
+            | Plan::AlterNoop(_)
             | Plan::Comment(_)
             | Plan::CreateType(_)
             | Plan::CreateQueryPolicy(_)
@@ -94,8 +98,18 @@ impl MetadataStatement {
         state: &CatalogState,
     ) -> Result<CommandExecution<'_>, AdapterError> {
         let (plan, resolved_ids, notices) = self.plan(state)?;
+        if matches!(&plan, Plan::AlterNoop(_)) {
+            self.notices = notices;
+            self.adapter_notices.clear();
+            return Ok(CommandExecution::raw(Vec::new()));
+        }
         let mut adapter_notices = Vec::new();
         let op = match plan {
+            Plan::AlterRetainHistory(plan) => Op::AlterRetainHistory {
+                id: plan.id,
+                value: plan.value,
+                window: plan.window,
+            },
             Plan::AlterRole(plan) => {
                 let (op, notices) = compile_alter_role(state, &self.session, plan)?;
                 adapter_notices = notices;
@@ -189,6 +203,27 @@ impl MetadataStatement {
 
     pub(crate) fn notices(&self) -> &[PlanNotice] {
         &self.notices
+    }
+}
+
+pub(crate) fn is_source_retention_statement<A: AstInfo>(statement: &Statement<A>) -> bool {
+    let Statement::AlterSource(statement) = statement else {
+        return false;
+    };
+    match &statement.action {
+        AlterSourceAction::SetOptions(options) => {
+            !options.is_empty()
+                && options
+                    .iter()
+                    .all(|option| option.name == CreateSourceOptionName::RetainHistory)
+        }
+        AlterSourceAction::ResetOptions(names) => {
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|name| *name == CreateSourceOptionName::RetainHistory)
+        }
+        _ => false,
     }
 }
 
@@ -347,6 +382,45 @@ mod tests {
                 .remove(0)
                 .ast,
         )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn retention_noops_preserve_missing_object_notices() {
+        Catalog::with_debug(|mut catalog| async move {
+            catalog
+                .state
+                .system_config_mut()
+                .set("enable_index_options", VarInput::Flat("true"))
+                .expect("enable index retention");
+            let mut session = Session::dummy();
+            session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
+            session
+                .start_transaction(mz_ore::now::to_datetime(1000), None, None)
+                .expect("start transaction");
+            for sql in [
+                "ALTER INDEX IF EXISTS missing SET (RETAIN HISTORY FOR '2s')",
+                "ALTER TABLE IF EXISTS missing SET (RETAIN HISTORY FOR '2s')",
+                "ALTER SOURCE IF EXISTS missing SET (RETAIN HISTORY FOR '2s')",
+            ] {
+                let statement = statement(sql);
+                assert!(MetadataStatement::supports_statement(&statement));
+                let mut command =
+                    MetadataStatement::new(statement, Params::empty(), session.meta());
+                let ops = command
+                    .compile(catalog.state())
+                    .expect("missing object no-op")
+                    .ops;
+                assert!(ops.is_empty());
+                assert!(matches!(
+                    command.notices(),
+                    [PlanNotice::ObjectDoesNotExist { .. }]
+                ));
+                assert!(command.adapter_notices().is_empty());
+            }
+            catalog.expire().await;
+        })
+        .await;
     }
 
     #[mz_ore::test(tokio::test)]

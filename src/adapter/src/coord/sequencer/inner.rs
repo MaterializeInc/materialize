@@ -1636,38 +1636,6 @@ impl Coordinator {
     }
 
     #[instrument]
-    pub(super) async fn sequence_alter_retain_history(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        plan: plan::AlterRetainHistoryPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let ops = vec![catalog::Op::AlterRetainHistory {
-            id: plan.id,
-            value: plan.value,
-            window: plan.window,
-        }];
-        self.catalog_transact_with_context(None, Some(ctx), ops)
-            .await?;
-        Ok(ExecuteResponse::AlteredObject(plan.object_type))
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_alter_source_timestamp_interval(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        plan: plan::AlterSourceTimestampIntervalPlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let ops = vec![catalog::Op::AlterSourceTimestampInterval {
-            id: plan.id,
-            value: plan.value,
-            interval: plan.interval,
-        }];
-        self.catalog_transact_with_context(None, Some(ctx), ops)
-            .await?;
-        Ok(ExecuteResponse::AlteredObject(ObjectType::Source))
-    }
-
-    #[instrument]
     pub(super) async fn sequence_alter_sink_prepare(
         &mut self,
         ctx: ExecuteContext,
