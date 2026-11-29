@@ -16,14 +16,15 @@
 //! depending on the other.
 //!
 //! [`ExpectedClusterState`] is a compare-and-append witness. A caller captures
-//! it from a config snapshot and pairs it with a conditional write. The applier
-//! re-projects the live config and applies the write only if it still equals
+//! it from a catalog snapshot and pairs it with a conditional write. The applier
+//! re-projects the current catalog state and applies the write only if it still equals
 //! the witness.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use mz_compute_types::config::ComputeReplicaLogging;
+use mz_controller_types::ReplicaId;
 use mz_repr::Timestamp;
 
 /// The availability zones a managed cluster's replicas are provisioned across,
@@ -58,7 +59,7 @@ pub struct AvailabilityZonePool(pub BTreeSet<String>);
 /// with equal shape are interchangeable. An `AVAILABILITY ZONES` difference is a
 /// shape difference, but only as an unordered pool: reordering the same zones
 /// does not change a replica's shape (see [`ReplicaShape::matches`]).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaShape {
     pub size: String,
     pub availability_zones: AvailabilityZones,
@@ -79,9 +80,44 @@ impl ReplicaShape {
     }
 }
 
-/// Compare-and-append witness over a managed cluster's durable config: the
-/// fields a conditional write is conditioned on. The applier applies the write
-/// only if the cluster's current config still projects to an equal witness.
+/// A replica that actually exists on a cluster, as observed through the ctx.
+/// Every replica physically on the cluster appears here, whether or not the
+/// controller owns it; [`Self::owned_shape`] is the ownership test.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedReplica {
+    pub replica_id: ReplicaId,
+    pub name: String,
+    /// `None` for a replica with an unmanaged location, which has no managed
+    /// shape to reconcile against.
+    pub shape: Option<ReplicaShape>,
+    /// Created with `INTERNAL`.
+    pub internal: bool,
+    /// Carries a `BILLED AS` override.
+    pub billed_as: bool,
+    /// Durably marked `pending`. Vestigial: no path creates one anymore, but a
+    /// crash on an older version could have left one behind.
+    pub pending: bool,
+}
+
+impl ObservedReplica {
+    /// The replica's shape if the controller owns it, `None` otherwise.
+    ///
+    /// INTERNAL / BILLED AS replicas are manually managed: a user can attach
+    /// one to any managed cluster, outside the replication-factor domain. A
+    /// durably `pending` replica is stranded state from an older version, reaped
+    /// by the catalog-open migration rather than here. The controller must
+    /// neither count such a replica toward a desired shape nor drop it as
+    /// excess, but their names still block the name generator, since every
+    /// replica observed here occupies a name.
+    pub fn owned_shape(&self) -> Option<&ReplicaShape> {
+        if self.internal || self.billed_as || self.pending {
+            return None;
+        }
+        self.shape.as_ref()
+    }
+}
+
+/// Configuration and replica-set preconditions for a controller's catalog mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpectedClusterState {
     pub size: String,
@@ -98,6 +134,8 @@ pub struct ExpectedClusterState {
     pub auto_scaling_policy: Option<AutoScalingPolicy>,
     pub reconfiguration: Option<ReconfigurationRecord>,
     pub burst: Option<BurstRecord>,
+    /// Includes replica identity and controller ownership traits to reject stale set mutations.
+    pub replicas: BTreeMap<ReplicaId, ObservedReplica>,
 }
 
 /// The status of the latest graceful reconfiguration record.

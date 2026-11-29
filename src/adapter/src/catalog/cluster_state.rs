@@ -7,30 +7,32 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Projects a managed cluster's durable catalog config into the
-//! [`ExpectedClusterState`] compare-and-append witness, and checks a witness
-//! against the current config.
+//! Projects managed cluster configuration and observed replicas into the
+//! [`ExpectedClusterState`] witness checked inside catalog transactions.
 //!
-//! [`project_expected`] is the one projection from catalog config to the
+//! [`project_expected`] is the one projection from catalog state to the
 //! witness. Building the witness the same way wherever a write is conditioned
 //! and wherever it is checked keeps the compared fields from drifting apart.
 
 use mz_adapter_types::cluster_state::{
     AutoScalingPolicy, AvailabilityZones, BurstRecord, ClusterSchedule, ExpectedClusterState,
-    OnHydrationPolicy, OnTimeout, ReconfigurationRecord, ReconfigurationStatus,
-    ReconfigurationTarget,
+    ObservedReplica, OnHydrationPolicy, OnTimeout, ReconfigurationRecord, ReconfigurationStatus,
+    ReconfigurationTarget, ReplicaShape,
 };
 use mz_catalog::memory::objects::{
-    BurstState, ClusterVariant, ClusterVariantManaged, ReconfigurationState,
+    BurstState, Cluster, ClusterVariant, ClusterVariantManaged, ReconfigurationState,
 };
 use mz_controller_types::ClusterId;
 use mz_sql::plan::OnTimeoutAction;
 
 use crate::catalog::CatalogState;
 
-/// Project a managed cluster's durable config into the compare-and-append
-/// witness: the fields a conditional write is conditioned on.
-pub(crate) fn project_expected(managed: &ClusterVariantManaged) -> ExpectedClusterState {
+/// Projects a managed cluster's configuration and replicas into its commit witness.
+/// Returns `None` for an unmanaged cluster.
+pub(crate) fn project_expected(cluster: &Cluster) -> Option<ExpectedClusterState> {
+    let ClusterVariant::Managed(managed) = &cluster.config.variant else {
+        return None;
+    };
     // Exhaustive destructure (no `..`): a field added to the managed config is a
     // compile error here until we decide whether the witness must cover it.
     let ClusterVariantManaged {
@@ -45,7 +47,7 @@ pub(crate) fn project_expected(managed: &ClusterVariantManaged) -> ExpectedClust
         reconfiguration,
         burst,
     } = managed;
-    ExpectedClusterState {
+    Some(ExpectedClusterState {
         size: size.clone(),
         replication_factor: *replication_factor,
         availability_zones: AvailabilityZones(availability_zones.clone()),
@@ -55,7 +57,23 @@ pub(crate) fn project_expected(managed: &ClusterVariantManaged) -> ExpectedClust
         auto_scaling_policy: auto_scaling_strategy.as_ref().map(auto_scaling_policy),
         reconfiguration: reconfiguration.as_ref().map(reconfiguration_record),
         burst: burst.as_ref().map(burst_record),
-    }
+        replicas: cluster
+            .replicas()
+            .map(|replica| {
+                (
+                    replica.replica_id,
+                    ObservedReplica {
+                        replica_id: replica.replica_id,
+                        name: replica.name.clone(),
+                        shape: replica_shape(&replica.config),
+                        internal: replica.config.location.internal(),
+                        billed_as: replica.config.location.billed_as().is_some(),
+                        pending: replica.config.location.pending(),
+                    },
+                )
+            })
+            .collect(),
+    })
 }
 
 /// Whether `cluster_id`'s current managed state still equals `expected`. A
@@ -70,10 +88,7 @@ pub(crate) fn cluster_matches_expected(
     let Some(cluster) = state.try_get_cluster(cluster_id) else {
         return false;
     };
-    let ClusterVariant::Managed(managed) = &cluster.config.variant else {
-        return false;
-    };
-    project_expected(managed) == *expected
+    project_expected(cluster).as_ref() == Some(expected)
 }
 
 fn reconfiguration_record(record: &ReconfigurationState) -> ReconfigurationRecord {
@@ -177,4 +192,19 @@ fn auto_scaling_policy(strategy: &mz_sql::plan::AutoScalingStrategy) -> AutoScal
             }
         }),
     }
+}
+
+/// Map an in-memory replica config to a [`ReplicaShape`], or `None` for an
+/// unmanaged replica (which the controller does not own).
+fn replica_shape(config: &mz_controller::clusters::ReplicaConfig) -> Option<ReplicaShape> {
+    use mz_controller::clusters::ReplicaLocation;
+    let ReplicaLocation::Managed(managed) = &config.location else {
+        return None;
+    };
+    Some(ReplicaShape {
+        size: managed.size.clone(),
+        availability_zones: AvailabilityZones(managed.availability_zones.clone()),
+        logging: config.compute.logging.clone(),
+        arrangement_compression: config.compute.arrangement_compression,
+    })
 }

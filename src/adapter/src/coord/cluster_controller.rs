@@ -36,10 +36,9 @@ use mz_adapter_types::dyncfgs::{
 use mz_catalog::memory::objects::{ClusterConfig, ClusterVariant};
 use mz_cluster_controller::ClusterController;
 use mz_cluster_controller::ctx::{
-    ApplyOutcome, AvailabilityZones, ClusterControllerCtx, ClusterState, CreateReason, Decision,
-    ExpectedClusterState, ObservedReplica, OnTimeout, ReconfigurationRecord, ReconfigurationStatus,
-    ReconfigurationTarget, RefreshMvInfo, RefreshWindowClusterInputs, RefreshWindowInputsBatch,
-    ReplicaShape, StateWrite,
+    ApplyOutcome, ClusterControllerCtx, ClusterState, CreateReason, Decision, ExpectedClusterState,
+    OnTimeout, ReconfigurationRecord, ReconfigurationStatus, ReconfigurationTarget, RefreshMvInfo,
+    RefreshWindowClusterInputs, RefreshWindowInputsBatch, ReplicaShape, StateWrite,
 };
 use mz_cluster_controller::strategy::duration_to_ts;
 use mz_compute_types::config::ComputeReplicaConfig;
@@ -434,27 +433,8 @@ impl Coordinator {
     /// Returns `None` for a missing or unmanaged cluster.
     fn observe_cluster_state(&self, cluster_id: ClusterId) -> Option<ClusterState> {
         let cluster = self.catalog().try_get_cluster(cluster_id)?;
-        let ClusterVariant::Managed(managed) = &cluster.config.variant else {
-            return None;
-        };
-        // The witness fields come from the same projection the compare-and-append
-        // check uses, so the state a decision is derived from and the state the
-        // apply path checks against cannot drift.
-        let expected = crate::catalog::cluster_state::project_expected(managed);
-
-        // All replicas, with the raw traits the controller's ownership test
-        // (`ObservedReplica::owned_shape`) classifies on.
-        let replicas = cluster
-            .replicas()
-            .map(|replica| ObservedReplica {
-                replica_id: replica.replica_id,
-                name: replica.name.clone(),
-                shape: replica_shape(&replica.config),
-                internal: replica.config.location.internal(),
-                billed_as: replica.config.location.billed_as().is_some(),
-                pending: replica.config.location.pending(),
-            })
-            .collect();
+        let expected = crate::catalog::cluster_state::project_expected(cluster)?;
+        let replicas = expected.replicas.into_values().collect();
 
         Some(ClusterState {
             cluster_id,
@@ -1050,21 +1030,6 @@ fn audit_reason_for_create(reason: CreateReason) -> ReplicaCreateDropReason {
         CreateReason::HydrationBurst => ReplicaCreateDropReason::HydrationBurst,
         CreateReason::OnRefresh(decision) => ReplicaCreateDropReason::OnRefresh(decision),
     }
-}
-
-/// Map an in-memory replica config to a [`ReplicaShape`], or `None` for an
-/// unmanaged replica (which the controller does not own).
-fn replica_shape(config: &mz_controller::clusters::ReplicaConfig) -> Option<ReplicaShape> {
-    use mz_controller::clusters::ReplicaLocation;
-    let ReplicaLocation::Managed(managed) = &config.location else {
-        return None;
-    };
-    Some(ReplicaShape {
-        size: managed.size.clone(),
-        availability_zones: AvailabilityZones(managed.availability_zones.clone()),
-        logging: config.compute.logging.clone(),
-        arrangement_compression: config.compute.arrangement_compression,
-    })
 }
 
 fn on_timeout_from_controller(action: OnTimeout) -> mz_sql::plan::OnTimeoutAction {

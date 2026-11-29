@@ -942,6 +942,9 @@ async fn caa_conflict_is_rejected_and_recovered() {
                 auto_scaling_policy: None,
                 reconfiguration: None,
                 burst: None,
+                replicas: [(replica(1), observed(replica(1), "r0", "100cc"))]
+                    .into_iter()
+                    .collect(),
             }
         );
         if let Some(record) = write
@@ -1042,6 +1045,12 @@ async fn create_drop_is_caa_guarded_and_recovers() {
                 auto_scaling_policy: None,
                 reconfiguration: None,
                 burst: None,
+                replicas: [
+                    (replica(1), observed(replica(1), "r0", "100cc")),
+                    (replica(2), observed(replica(2), "r1", "100cc")),
+                ]
+                .into_iter()
+                .collect(),
             }
         );
     } else {

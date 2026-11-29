@@ -59,6 +59,187 @@ async fn allocate_requested(
 
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)]
+async fn cluster_controller_check_rejects_replica_set_aba() {
+    use crate::catalog::cluster_state::project_expected;
+    use crate::catalog::command::RenameCommand;
+    use crate::catalog::{DropObjectInfo, ReplicaCreateDropReason};
+
+    async fn alter(catalog: &mut Catalog, session: &Session, sql: &str) {
+        let ast = mz_sql_parser::parser::parse_statements(sql)
+            .expect("parse ALTER CLUSTER")
+            .remove(0)
+            .ast;
+        let command =
+            alter::AlterClusterStatement::new(Arc::new(ast), Params::empty(), session.meta());
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut [CatalogCommand::AlterCluster(Arc::new(command))],
+                &mut BTreeMap::new(),
+            )
+            .await
+            .expect(sql);
+    }
+
+    Catalog::with_debug(|mut catalog| async move {
+        let mut session = Session::dummy();
+        session.initialize_role_metadata(MZ_SYSTEM_ROLE_ID);
+        session
+            .start_transaction(mz_ore::now::to_datetime(1000), None, None)
+            .expect("start test transaction");
+        let size = catalog
+            .cluster_replica_sizes()
+            .0
+            .iter()
+            .find(|(_, size)| !size.disabled)
+            .expect("available replica size")
+            .0
+            .clone();
+        let mut create = statement(
+            &catalog,
+            &session,
+            &format!("CREATE CLUSTER replica_aba SIZE '{size}', REPLICATION FACTOR 2"),
+        )
+        .await;
+        allocate_requested(&catalog, &mut create, 2).await;
+        let cluster_id = create.cluster_id.expect("allocated cluster ID");
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut [CatalogCommand::CreateCluster(Arc::new(create))],
+                &mut BTreeMap::new(),
+            )
+            .await
+            .expect("create managed cluster");
+        alter(
+            &mut catalog,
+            &session,
+            "ALTER CLUSTER replica_aba SET (REPLICATION FACTOR 1)",
+        )
+        .await;
+        let expected =
+            project_expected(catalog.get_cluster(cluster_id)).expect("observe managed cluster");
+        let replicas: Vec<_> = catalog
+            .get_cluster(cluster_id)
+            .replicas()
+            .map(|replica| (replica.replica_id, replica.name.clone()))
+            .collect();
+        assert_eq!(replicas.len(), 2);
+        let removed = replicas[0].0;
+        let survivor = replicas[1].0;
+        alter(
+            &mut catalog,
+            &session,
+            "ALTER CLUSTER replica_aba SET (MANAGED false)",
+        )
+        .await;
+        let drop_replica = |replica_id| Op::DropObjects {
+            objects: vec![DropObjectInfo::ClusterReplica((
+                cluster_id,
+                replica_id,
+                ReplicaCreateDropReason::Manual,
+            ))],
+            cascade: false,
+        };
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact(None, ts, None, vec![drop_replica(removed)])
+            .await
+            .expect("drop excess replica");
+        let sql = format!(
+            "ALTER CLUSTER REPLICA replica_aba.{} RENAME TO {}",
+            replicas[1].1, replicas[0].1
+        );
+        let ast = mz_sql_parser::parser::parse_statements(&sql)
+            .expect("parse replica rename")
+            .remove(0)
+            .ast;
+        let (rename, _) = RenameCommand::prepare(
+            catalog.state(),
+            Arc::new(ast),
+            Params::empty(),
+            session.meta(),
+        )
+        .expect("prepare replica rename");
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut [CatalogCommand::Rename(Arc::new(rename))],
+                &mut BTreeMap::new(),
+            )
+            .await
+            .expect("rename survivor");
+        alter(
+            &mut catalog,
+            &session,
+            "ALTER CLUSTER replica_aba SET (MANAGED true)",
+        )
+        .await;
+        let current = project_expected(catalog.get_cluster(cluster_id))
+            .expect("observe restored managed configuration");
+        let mut config_only = current.clone();
+        config_only.replicas = expected.replicas.clone();
+        assert_eq!(
+            config_only, expected,
+            "the managed configuration returned to its observed value"
+        );
+        assert_ne!(current.replicas, expected.replicas);
+
+        let ts = catalog.current_upper().await;
+        let error = catalog
+            .transact(
+                None,
+                ts,
+                None,
+                vec![
+                    Op::CheckClusterState {
+                        cluster_id,
+                        expected,
+                    },
+                    drop_replica(survivor),
+                ],
+            )
+            .await
+            .err()
+            .expect("stale drop must not retire the sole surviving replica");
+        assert!(matches!(error, AdapterError::ClusterStateChanged { .. }));
+        assert_eq!(
+            project_expected(catalog.get_cluster(cluster_id))
+                .expect("observe surviving replica after rejected stale drop"),
+            current
+        );
+        let ts = catalog.current_upper().await;
+        catalog
+            .transact(
+                None,
+                ts,
+                None,
+                vec![Op::CheckClusterState {
+                    cluster_id,
+                    expected: current,
+                }],
+            )
+            .await
+            .expect("a current witness is accepted");
+        catalog.expire().await;
+    })
+    .await;
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)]
 async fn cluster_replay_resizes_replica_slots_and_skips_collisions() {
     Catalog::with_debug(|mut catalog| async move {
         let mut session = Session::dummy();
