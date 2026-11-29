@@ -37,7 +37,14 @@ fn command(sql: &str, session: &Session) -> CatalogCommand {
 async fn commit(catalog: &mut Catalog, commands: &mut [CatalogCommand]) {
     let ts = catalog.current_upper().await;
     catalog
-        .transact_commands(None, None, ts, None, commands, &mut BTreeMap::new())
+        .transact_commands(
+            None,
+            Default::default(),
+            ts,
+            None,
+            commands,
+            &mut BTreeMap::new(),
+        )
         .await
         .expect("commit policy commands");
 }
@@ -196,7 +203,14 @@ async fn network_policy_lockout_uses_candidate_default() {
         let mut commands = [CatalogCommand::Metadata(Arc::new(alter))];
         let ts = catalog.current_upper().await;
         let result = catalog
-            .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut commands,
+                &mut BTreeMap::new(),
+            )
             .await;
         assert!(matches!(
             result,

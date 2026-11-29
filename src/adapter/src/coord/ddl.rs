@@ -1508,6 +1508,7 @@ impl Coordinator {
             catalog,
             active_conns,
             controller,
+            scoped_frontend,
             ..
         } = self;
         let conn = active_conns.get(conn_id).expect("connection must exist");
@@ -1529,7 +1530,10 @@ impl Coordinator {
             audit_events,
         } = Box::pin(catalog.transact_commands(
             Some(&mut controller.storage_collections),
-            Some(&controller.compute),
+            catalog::command::CommandContext {
+                compute: Some(&controller.compute),
+                scoped_frontend: scoped_frontend.as_deref(),
+            },
             oracle_write_ts,
             Some(conn),
             commands,
@@ -1635,7 +1639,11 @@ impl Coordinator {
             return Err(AdapterError::ReadOnly);
         }
 
-        if let Some(scoped_op) = self.scoped_overrides_create_op(&ops) {
+        if let Some(scoped_op) = self
+            .catalog()
+            .state()
+            .scoped_overrides_create_op(&ops, self.scoped_frontend.as_deref())
+        {
             ops.push(scoped_op);
         }
 

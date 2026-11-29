@@ -112,12 +112,10 @@ use mz_compute_client::controller::error::{
 };
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::LirDataflowDescription;
-use mz_controller::clusters::{
-    ClusterConfig, ClusterEvent, ClusterStatus, ProcessId, ReplicaLocation,
-};
+use mz_controller::clusters::{ClusterConfig, ClusterEvent, ClusterStatus, ProcessId};
 use mz_controller::{ControllerConfig, Readiness};
 use mz_controller_types::{ClusterId, ReplicaId, WatchSetId};
-use mz_dyncfg::{ConfigUpdates, ParameterScope};
+use mz_dyncfg::ConfigUpdates;
 use mz_expr::{MirRelationExpr, OptimizedMirRelationExpr};
 use mz_license_keys::{ExpirationBehavior, ValidatedLicenseKey};
 use mz_orchestrator::OfflineReason;
@@ -184,7 +182,6 @@ use crate::catalog::{BuiltinTableUpdate, Catalog, OpenCatalogResult};
 use crate::client::{Client, Handle, truncate_sql_for_logging};
 use crate::command::{Command, ExecuteResponse};
 use crate::config::{
-    ClusterEvalContext, ClusterScopeContext, ReplicaEvalContext, ReplicaScopeContext,
     ScopedParameters, ScopedParametersScope, SynchronizedParameters, SystemParameterFrontend,
     SystemParameterSyncConfig,
 };
@@ -1990,127 +1987,6 @@ impl Coordinator {
         {
             tracing::warn!("failed to persist scoped system parameters: {e}");
         }
-    }
-
-    /// Evaluates scoped overrides for objects created by `ops` and returns an
-    /// [`Op::UpdateScopedSystemParameters`] to fold into the same transaction.
-    ///
-    /// The objects are not yet in the catalog, so this derives their contexts
-    /// from concrete create ops and pre-allocated ids. Centralizing the fold
-    /// here makes create-time configuration an invariant of coordinator-applied
-    /// catalog ops, independent of which component produced them. The committed
-    /// diff drives the replica-scoped controller push before `create_replica`.
-    /// Render-frozen flags make a later push too late.
-    ///
-    /// Returns `None` when no scoped object is created or the shared frontend is
-    /// not yet installed. An installed frontend produces an op even when no
-    /// override applies, so a final DDL-transaction evaluation can clear a value
-    /// staged by an earlier statement. The periodic sync loop remains the
-    /// authoritative full-state reconciler.
-    ///
-    /// [`Op::UpdateScopedSystemParameters`]: crate::catalog::Op::UpdateScopedSystemParameters
-    fn scoped_overrides_create_op(&self, ops: &[crate::catalog::Op]) -> Option<crate::catalog::Op> {
-        let mut created_clusters = BTreeMap::new();
-        let mut clusters = Vec::new();
-        for op in ops {
-            let crate::catalog::Op::CreateCluster { id, name, .. } = op else {
-                continue;
-            };
-            let cluster = ClusterScopeContext {
-                id: id.to_string(),
-                name: name.clone(),
-                is_builtin: id.is_system(),
-            };
-            created_clusters.insert(*id, cluster.clone());
-            clusters.push(ClusterEvalContext {
-                cluster_id: *id,
-                cluster,
-            });
-        }
-
-        let mut replicas = Vec::new();
-        for op in ops {
-            let crate::catalog::Op::CreateClusterReplica {
-                cluster_id,
-                replica_id,
-                name,
-                config,
-                ..
-            } = op
-            else {
-                continue;
-            };
-            let ReplicaLocation::Managed(location) = &config.location else {
-                continue;
-            };
-            let Some(cluster) = created_clusters.get(cluster_id).cloned().or_else(|| {
-                self.catalog()
-                    .try_get_cluster(*cluster_id)
-                    .map(|cluster| ClusterScopeContext {
-                        id: cluster_id.to_string(),
-                        name: cluster.name.clone(),
-                        is_builtin: cluster_id.is_system(),
-                    })
-            }) else {
-                continue;
-            };
-            replicas.push(ReplicaEvalContext {
-                cluster_id: *cluster_id,
-                replica_id: *replica_id,
-                replica: ReplicaScopeContext {
-                    id: replica_id.to_string(),
-                    name: name.clone(),
-                    is_builtin: cluster_id.is_system(),
-                    size: location.size.clone(),
-                    size_family: location.allocation.family().to_string(),
-                    cluster_id: cluster_id.to_string(),
-                    cluster_name: cluster.name.clone(),
-                },
-                cluster,
-            });
-        }
-
-        if clusters.is_empty() && replicas.is_empty() {
-            return None;
-        }
-        let frontend = self.scoped_frontend.clone()?;
-        let catalog = self.catalog();
-        let system_config = catalog.system_config();
-
-        // Partition the synced parameters by scope class, as the sync loop does,
-        // so we evaluate exactly the flags in use at each scope.
-        let replica_param_names: Vec<&'static str> = system_config
-            .iter_synced()
-            .filter(|var| var.scope() == ParameterScope::Replica)
-            .map(|var| var.name())
-            .collect();
-        let cluster_param_names: Vec<&'static str> = system_config
-            .iter_synced()
-            .filter(|var| var.scope() == ParameterScope::Cluster)
-            .map(|var| var.name())
-            .collect();
-
-        let params = SynchronizedParameters::new(system_config.clone());
-        let mut evaluated = ScopedParameters::default();
-        if !cluster_param_names.is_empty() && !clusters.is_empty() {
-            evaluated.cluster =
-                frontend.pull_cluster_overrides(&params, &cluster_param_names, &clusters);
-        }
-        if !replica_param_names.is_empty() && !replicas.is_empty() {
-            evaluated.replica =
-                frontend.pull_replica_overrides(&params, &replica_param_names, &replicas);
-        }
-        // Prune only within the objects this transaction creates. A later
-        // statement in a DDL transaction can replace an earlier folded value,
-        // but this never touches an unrelated object's override.
-        let prune_scope = ScopedParametersScope {
-            clusters: clusters.iter().map(|cluster| cluster.cluster_id).collect(),
-            replicas: replicas.iter().map(|replica| replica.replica_id).collect(),
-        };
-        Some(crate::catalog::Op::UpdateScopedSystemParameters {
-            scoped: evaluated,
-            prune_scope,
-        })
     }
 
     /// Renders the replica-local scoped overrides in the catalog working copy as

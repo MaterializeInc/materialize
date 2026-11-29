@@ -513,7 +513,7 @@ mod tests {
             catalog
                 .transact_commands(
                     None,
-                    None,
+                    Default::default(),
                     ts,
                     None,
                     &mut [CatalogCommand::CreateTable(Arc::new(table))],
@@ -554,7 +554,14 @@ mod tests {
             ];
             let ts = catalog.current_upper().await;
             catalog
-                .transact_commands(None, None, ts, None, &mut setup, &mut BTreeMap::new())
+                .transact_commands(
+                    None,
+                    Default::default(),
+                    ts,
+                    None,
+                    &mut setup,
+                    &mut BTreeMap::new(),
+                )
                 .await
                 .expect("create roles");
             let mut grant = command("GRANT replay_parent TO replay_member");
@@ -570,7 +577,7 @@ mod tests {
             catalog
                 .transact_commands(
                     None,
-                    None,
+                    Default::default(),
                     ts,
                     None,
                     &mut [CatalogCommand::Metadata(Arc::new(grant.clone()))],
@@ -593,7 +600,7 @@ mod tests {
             catalog
                 .transact_commands(
                     None,
-                    None,
+                    Default::default(),
                     ts,
                     None,
                     &mut [CatalogCommand::Metadata(Arc::new(command(
@@ -642,7 +649,14 @@ mod tests {
                 "CREATE NETWORK POLICY owned_b (RULES (r1 (address='0.0.0.0/0', action='allow', direction='ingress')))",
             ].into_iter().map(|sql| CatalogCommand::Metadata(Arc::new(command(sql)))).collect();
             let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None, &mut setup, &mut BTreeMap::new())
+            catalog.transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut setup,
+                &mut BTreeMap::new(),
+            )
                 .await.expect("set up owners");
             let a = catalog.get_network_policy_by_name("owned_a").expect("policy a").id;
             let b = catalog.get_network_policy_by_name("owned_b").expect("policy b").id;
@@ -675,7 +689,7 @@ mod tests {
                 },
             ]).await.expect("set fixture ownership");
             let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None,
+            catalog.transact_commands(None, Default::default(), ts, None,
                 &mut [CatalogCommand::Metadata(Arc::new(reassign))], &mut BTreeMap::new())
                 .await.expect("commit replayed reassignment");
             for (name, role) in [("owned_a", "owner_unrelated"), ("owned_b", "owner_after")] {
@@ -703,7 +717,14 @@ mod tests {
             ];
             let ts = catalog.current_upper().await;
             catalog
-                .transact_commands(None, None, ts, None, &mut creates, &mut BTreeMap::new())
+                .transact_commands(
+                    None,
+                    Default::default(),
+                    ts,
+                    None,
+                    &mut creates,
+                    &mut BTreeMap::new(),
+                )
                 .await
                 .expect("create grantees");
             let old_id = catalog.try_get_role_by_name("grant_a").expect("grantee").id;
@@ -715,7 +736,7 @@ mod tests {
             catalog
                 .transact_commands(
                     None,
-                    None,
+                    Default::default(),
                     ts,
                     None,
                     &mut [CatalogCommand::Metadata(Arc::new(grant.clone()))],
@@ -740,7 +761,7 @@ mod tests {
             catalog
                 .transact_commands(
                     None,
-                    None,
+                    Default::default(),
                     ts,
                     None,
                     &mut [CatalogCommand::Metadata(Arc::new(revoke.clone()))],
@@ -766,7 +787,14 @@ mod tests {
             ];
             let ts = catalog.current_upper().await;
             catalog
-                .transact_commands(None, None, ts, None, &mut replacement, &mut BTreeMap::new())
+                .transact_commands(
+                    None,
+                    Default::default(),
+                    ts,
+                    None,
+                    &mut replacement,
+                    &mut BTreeMap::new(),
+                )
                 .await
                 .expect("replace grantee");
             let new_id = catalog
@@ -861,7 +889,7 @@ mod tests {
                 statement("CREATE NETWORK POLICY replay_policy (RULES (r1 (address='0.0.0.0/0', action='allow', direction='ingress')))"),
                 Params::empty(), session.meta());
             let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None,
+            catalog.transact_commands(None, Default::default(), ts, None,
                 &mut [CatalogCommand::Metadata(Arc::new(create))], &mut BTreeMap::new())
                 .await.expect("create policy");
             let mut command = MetadataStatement::new(
@@ -871,7 +899,7 @@ mod tests {
             let drop = DropStatement::new(statement("DROP NETWORK POLICY replay_policy"),
                 Params::empty(), session.meta());
             let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None,
+            catalog.transact_commands(None, Default::default(), ts, None,
                 &mut [CatalogCommand::DropObjects(Arc::new(drop))], &mut BTreeMap::new())
                 .await.expect("drop policy before replay");
             let error = match command.compile(catalog.state()) {
@@ -945,7 +973,14 @@ mod tests {
             ];
             let ts = catalog.current_upper().await;
             catalog
-                .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+                .transact_commands(
+                    None,
+                    Default::default(),
+                    ts,
+                    None,
+                    &mut commands,
+                    &mut BTreeMap::new(),
+                )
                 .await
                 .expect("comment sees role created in prefix");
             let original_id = catalog
@@ -992,7 +1027,14 @@ mod tests {
             ];
             let ts = catalog.current_upper().await;
             catalog
-                .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+                .transact_commands(
+                    None,
+                    Default::default(),
+                    ts,
+                    None,
+                    &mut commands,
+                    &mut BTreeMap::new(),
+                )
                 .await
                 .expect("replan comment against replacement role");
             let replacement_id = catalog
@@ -1060,7 +1102,14 @@ mod tests {
             let ts = catalog.current_upper().await;
             assert!(
                 catalog
-                    .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+                    .transact_commands(
+                        None,
+                        Default::default(),
+                        ts,
+                        None,
+                        &mut commands,
+                        &mut BTreeMap::new()
+                    )
                     .await
                     .is_err()
             );

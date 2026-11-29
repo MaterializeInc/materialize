@@ -76,7 +76,14 @@ async fn table_command(
 async fn commit(catalog: &mut Catalog, commands: &mut [CatalogCommand]) {
     let ts = catalog.current_upper().await;
     catalog
-        .transact_commands(None, None, ts, None, commands, &mut BTreeMap::new())
+        .transact_commands(
+            None,
+            Default::default(),
+            ts,
+            None,
+            commands,
+            &mut BTreeMap::new(),
+        )
         .await
         .expect("commit test commands");
 }
@@ -141,7 +148,14 @@ async fn drop_role_rechecks_dependencies_and_rolls_back_prefix() {
             let mut commands = [prefix, CatalogCommand::DropObjects(Arc::new(drop))];
             let ts = catalog.current_upper().await;
             let result = catalog
-                .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+                .transact_commands(
+                    None,
+                    Default::default(),
+                    ts,
+                    None,
+                    &mut commands,
+                    &mut BTreeMap::new(),
+                )
                 .await;
             let Err(CommandExecutionError::Error(AdapterError::DependentObject(dependencies))) =
                 result
@@ -414,7 +428,14 @@ async fn failing_drop_rolls_back_prior_creates_and_drops() {
         ];
         let ts = catalog.current_upper().await;
         let result = catalog
-            .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut commands,
+                &mut BTreeMap::new(),
+            )
             .await;
         let Err(CommandExecutionError::Error(error)) = result else {
             panic!("dropping a missing table must fail without requesting preparation");
@@ -429,7 +450,9 @@ async fn failing_drop_rolls_back_prior_creates_and_drops() {
         let plan = drop_statement(&session, "original_table")
             .plan(catalog.state())
             .expect("rolled-back drop preserves original binding");
-        assert!(matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)]));
+        assert!(
+            matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)])
+        );
         assert!(
             drop_statement(&session, "new_table")
                 .plan(catalog.state())
@@ -449,7 +472,9 @@ async fn drop_replans_reused_name_and_preserves_renamed_original() {
         commit(&mut catalog, &mut [create]).await;
         let mut drop = drop_statement(&session, "reused_table");
         let plan = drop.plan(catalog.state()).expect("plan original drop");
-        assert!(matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)]));
+        assert!(
+            matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)])
+        );
 
         let current_full_name =
             catalog.resolve_full_name(catalog.get_entry(&original_id).name(), None);
@@ -482,7 +507,9 @@ async fn drop_replans_reused_name_and_preserves_renamed_original() {
         let plan = drop_statement(&session, "renamed_table")
             .plan(catalog.state())
             .expect("renamed original remains addressable");
-        assert!(matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)]));
+        assert!(
+            matches!(plan, Plan::DropObjects(plan) if plan.drop_ids == vec![ObjectId::Item(original_id)])
+        );
         assert!(
             drop_statement(&session, "reused_table")
                 .plan(catalog.state())
@@ -556,7 +583,14 @@ async fn drop_owned_rechecks_ownership_and_privileges() {
             CatalogCommand::DropObjects(Arc::new(drop_statement(&session, "missing_after_owned"))),
         ];
         let failure = catalog
-            .transact_commands(None, None, ts, None, &mut failed, &mut BTreeMap::new())
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut failed,
+                &mut BTreeMap::new(),
+            )
             .await;
         let Err(CommandExecutionError::Error(error)) = failure else {
             panic!("missing final target must abort the command batch");

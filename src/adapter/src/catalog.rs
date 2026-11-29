@@ -118,6 +118,7 @@ mod migrate;
 mod apply;
 pub(crate) mod cluster_state;
 mod open;
+mod scoped;
 mod state;
 mod timeline;
 mod transact;

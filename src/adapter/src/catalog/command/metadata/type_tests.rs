@@ -67,7 +67,7 @@ async fn type_creation_resolves_candidate_dependencies_and_rolls_back() {
     catalog
         .transact_commands(
             None,
-            None,
+            Default::default(),
             ts,
             None,
             &mut [CatalogCommand::Metadata(Arc::new(original))],
@@ -111,7 +111,14 @@ async fn type_creation_resolves_candidate_dependencies_and_rolls_back() {
     ];
     let ts = catalog.current_upper().await;
     catalog
-        .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+        .transact_commands(
+            None,
+            Default::default(),
+            ts,
+            None,
+            &mut commands,
+            &mut BTreeMap::new(),
+        )
         .await
         .expect("resolve replacement type from command prefix");
     assert!(catalog.try_get_entry(&original_id).is_none());
@@ -158,7 +165,14 @@ async fn type_creation_resolves_candidate_dependencies_and_rolls_back() {
     ];
     assert!(
         catalog
-            .transact_commands(None, None, ts, None, &mut commands, &mut BTreeMap::new())
+            .transact_commands(
+                None,
+                Default::default(),
+                ts,
+                None,
+                &mut commands,
+                &mut BTreeMap::new()
+            )
             .await
             .is_err()
     );
@@ -174,7 +188,7 @@ async fn type_creation_resolves_candidate_dependencies_and_rolls_back() {
     let result = catalog
         .transact_commands(
             None,
-            None,
+            Default::default(),
             ts,
             None,
             &mut [CatalogCommand::DropObjects(Arc::new(drop))],

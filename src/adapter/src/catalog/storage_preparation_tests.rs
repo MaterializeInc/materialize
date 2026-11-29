@@ -411,7 +411,14 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
         loop {
             let ts = catalog.current_upper().await;
             match catalog
-                .transact_commands(None, None, ts, None, &mut commands, &mut responses)
+                .transact_commands(
+                    None,
+                    Default::default(),
+                    ts,
+                    None,
+                    &mut commands,
+                    &mut responses,
+                )
                 .await
             {
                 Ok(_) => {
