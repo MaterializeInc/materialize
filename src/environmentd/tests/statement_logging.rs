@@ -372,6 +372,9 @@ fn test_statement_logging_basic() {
 
     let mut client = server.connect_internal(postgres::NoTls).unwrap();
 
+    // `began_at` has millisecond resolution, so `SELECT 1/0`, which fails in
+    // environmentd, can tie with the `CREATE TABLE` after it. Statements run
+    // one at a time, so ordering by `finished_at` next breaks that tie.
     let result = Retry::default()
         .max_duration(Duration::from_secs(30))
         .retry(|_| {
@@ -401,7 +404,7 @@ AND mst.sql !~~ '%unique string to prevent this query showing up in results afte
 AND mst.sql !~~ '%pg_catalog.pg_type%' --this gets executed behind the scenes by tokio-postgres
 OR mst.sql ~~ 'CREATE TABLE%')
 AND mseh.finished_at IS NOT NULL
-ORDER BY mseh.began_at",
+ORDER BY mseh.began_at, mseh.finished_at",
                     &[],
                 )
                 .unwrap();
