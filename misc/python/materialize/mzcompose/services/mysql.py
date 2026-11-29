@@ -39,7 +39,7 @@ class MySql(Service):
     DEFAULT_ROOT_PASSWORD = "p@ssw0rd"
     # renovate: datasource=docker depName=mysql versioning=docker
     DEFAULT_VERSION = (
-        "9.7.4@sha256:df90258da46f6e7ff8574ff84f17618aba0765cac749928299c69fd4e7cb8ad8"
+        "9.7.4@sha256:1f2ca53a9e94ff9f1f313099fa7dc7fb2f72e180ca5b2ef83574031e451bbbf1"
     )
 
     DEFAULT_ADDITIONAL_ARGS = create_mysql_server_args(server_id="1", is_master=True)
