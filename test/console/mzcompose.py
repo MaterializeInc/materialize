@@ -47,7 +47,7 @@ SERVICES = [
         name="console-runner",
         config={
             # renovate: datasource=docker depName=node versioning=docker
-            "image": "node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a",
+            "image": "node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5",
             "volumes": [
                 f"{MZ_ROOT}:/workdir",
                 "/var/run/docker.sock:/var/run/docker.sock",
