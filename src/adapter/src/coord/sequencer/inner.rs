@@ -1788,37 +1788,6 @@ impl Coordinator {
         }
     }
 
-    #[instrument]
-    // TODO(parkmycar): Remove this once we have an actual implementation.
-    #[allow(clippy::unused_async)]
-    pub(super) async fn sequence_alter_table(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        plan: plan::AlterTablePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let plan::AlterTablePlan {
-            relation_id,
-            column_name,
-            column_type,
-            raw_sql_type,
-        } = plan;
-
-        // TODO(alter_table): Support allocating GlobalIds without a CatalogItemId.
-        let (_, new_global_id) = self.allocate_user_id().await?;
-        let ops = vec![catalog::Op::AlterAddColumn {
-            id: relation_id,
-            new_global_id,
-            name: column_name,
-            typ: column_type,
-            sql: raw_sql_type,
-        }];
-
-        self.catalog_transact_with_context(None, Some(ctx), ops)
-            .await?;
-
-        Ok(ExecuteResponse::AlteredObject(ObjectType::Table))
-    }
-
     /// Prepares to apply a replacement materialized view.
     #[instrument]
     pub(super) async fn sequence_alter_materialized_view_apply_replacement_prepare(
