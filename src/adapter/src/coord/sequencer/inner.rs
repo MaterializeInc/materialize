@@ -33,7 +33,7 @@ use mz_repr::explain::{ExprHumanizerExt, TransientItem};
 use mz_repr::{CatalogItemId, Datum, GlobalId, RelationDesc, Row, Timestamp};
 use mz_sql::ast::{CreateSinkOption, CreateSinkOptionName};
 use mz_sql::catalog::{
-    CatalogError, CatalogItem as SqlCatalogItem, CatalogRole, CatalogSchema, CatalogTypeDetails,
+    CatalogError, CatalogItem as SqlCatalogItem, CatalogSchema, CatalogTypeDetails,
     ErrorMessageObjectDescription, ObjectType,
 };
 use mz_sql::names::{ObjectId, QualifiedItemName, ResolvedIds, ResolvedItemName};
@@ -1786,96 +1786,6 @@ impl Coordinator {
                 ctx.retire(Err(AdapterError::Internal(msg.into())));
             }
         }
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_grant_role(
-        &mut self,
-        session: &Session,
-        plan::GrantRolePlan {
-            role_ids,
-            member_ids,
-            grantor_id,
-        }: plan::GrantRolePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let catalog = self.catalog();
-        let mut ops = Vec::with_capacity(role_ids.len() * member_ids.len());
-        for role_id in role_ids {
-            for member_id in &member_ids {
-                let member_membership: BTreeSet<_> =
-                    catalog.get_role(member_id).membership().keys().collect();
-                if member_membership.contains(&role_id) {
-                    let role_name = catalog.get_role(&role_id).name().to_string();
-                    let member_name = catalog.get_role(member_id).name().to_string();
-                    // We need this check so we don't accidentally return a success on a reserved role.
-                    catalog.ensure_not_reserved_role(member_id)?;
-                    catalog.ensure_grantable_role(&role_id)?;
-                    session.add_notice(AdapterNotice::RoleMembershipAlreadyExists {
-                        role_name,
-                        member_name,
-                    });
-                } else {
-                    ops.push(catalog::Op::GrantRole {
-                        role_id,
-                        member_id: *member_id,
-                        grantor_id,
-                    });
-                }
-            }
-        }
-
-        if ops.is_empty() {
-            return Ok(ExecuteResponse::GrantedRole);
-        }
-
-        self.catalog_transact(Some(session), ops)
-            .await
-            .map(|_| ExecuteResponse::GrantedRole)
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_revoke_role(
-        &mut self,
-        session: &Session,
-        plan::RevokeRolePlan {
-            role_ids,
-            member_ids,
-            grantor_id,
-        }: plan::RevokeRolePlan,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let catalog = self.catalog();
-        let mut ops = Vec::with_capacity(role_ids.len() * member_ids.len());
-        for role_id in role_ids {
-            for member_id in &member_ids {
-                let member_membership: BTreeSet<_> =
-                    catalog.get_role(member_id).membership().keys().collect();
-                if !member_membership.contains(&role_id) {
-                    let role_name = catalog.get_role(&role_id).name().to_string();
-                    let member_name = catalog.get_role(member_id).name().to_string();
-                    // We need this check so we don't accidentally return a success on a reserved role.
-                    catalog.ensure_not_reserved_role(member_id)?;
-                    catalog.ensure_grantable_role(&role_id)?;
-                    session.add_notice(AdapterNotice::RoleMembershipDoesNotExists {
-                        role_name,
-                        member_name,
-                    });
-                } else {
-                    ops.push(catalog::Op::RevokeRole {
-                        role_id,
-                        member_id: *member_id,
-                        grantor_id,
-                    });
-                }
-            }
-        }
-
-        if ops.is_empty() {
-            return Ok(ExecuteResponse::RevokedRole);
-        }
-
-        self.catalog_transact(Some(session), ops)
-            .await
-            .map(|_| ExecuteResponse::RevokedRole)
     }
 
     #[instrument]

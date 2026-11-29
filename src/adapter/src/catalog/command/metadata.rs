@@ -30,6 +30,7 @@ use crate::{AdapterError, AdapterNotice};
 
 use super::CommandExecution;
 
+mod membership;
 mod ownership;
 mod privileges;
 mod system;
@@ -41,6 +42,8 @@ pub struct MetadataStatement {
     session: Arc<SessionMeta>,
     notices: Vec<PlanNotice>,
     adapter_notices: Vec<AdapterNotice>,
+    // Observations made during compilation remain valid if applying the ops fails.
+    compilation_notices: Vec<AdapterNotice>,
     type_ids: Option<(CatalogItemId, GlobalId)>,
 }
 
@@ -50,6 +53,8 @@ impl MetadataStatement {
             statement,
             Statement::CreateRole(_)
                 | Statement::AlterRole(_)
+                | Statement::GrantRole(_)
+                | Statement::RevokeRole(_)
                 | Statement::AlterOwner(_)
                 | Statement::ReassignOwned(_)
                 | Statement::GrantPrivileges(_)
@@ -80,6 +85,7 @@ impl MetadataStatement {
             session: Arc::new(session),
             notices: Vec::new(),
             adapter_notices: Vec::new(),
+            compilation_notices: Vec::new(),
             type_ids: None,
         }
     }
@@ -93,6 +99,8 @@ impl MetadataStatement {
         match plan {
             Plan::CreateRole(_)
             | Plan::AlterRole(_)
+            | Plan::GrantRole(_)
+            | Plan::RevokeRole(_)
             | Plan::AlterOwner(_)
             | Plan::ReassignOwned(_)
             | Plan::GrantPrivileges(_)
@@ -117,6 +125,7 @@ impl MetadataStatement {
         &mut self,
         state: &CatalogState,
     ) -> Result<CommandExecution<'_>, AdapterError> {
+        self.compilation_notices.clear();
         let (plan, resolved_ids, notices) = self.plan(state)?;
         if matches!(&plan, Plan::AlterNoop(_)) {
             self.notices = notices;
@@ -125,6 +134,9 @@ impl MetadataStatement {
         }
         let mut adapter_notices = Vec::new();
         let ops = match plan {
+            plan @ (Plan::GrantRole(_) | Plan::RevokeRole(_)) => {
+                membership::compile(state, plan, &mut self.compilation_notices)?
+            }
             plan @ (Plan::AlterOwner(_) | Plan::ReassignOwned(_)) => {
                 let (ops, notices) = ownership::compile(state, &self.session, plan)?;
                 adapter_notices = notices;
@@ -235,6 +247,10 @@ impl MetadataStatement {
 
     pub(crate) fn creates_role(&self) -> bool {
         matches!(&*self.statement, Statement::CreateRole(_))
+    }
+
+    pub(crate) fn compilation_notices(&self) -> &[AdapterNotice] {
+        &self.compilation_notices
     }
 
     pub(crate) fn adapter_notices(&self) -> &[AdapterNotice] {
@@ -407,7 +423,7 @@ pub(crate) fn validate_network_policy_change(
 mod tests {
     use std::collections::BTreeMap;
 
-    use mz_sql::names::CommentObjectId;
+    use mz_sql::names::{CommentObjectId, ObjectId};
     use mz_sql::session::vars::VarInput;
 
     use super::*;
@@ -422,6 +438,89 @@ mod tests {
                 .remove(0)
                 .ast,
         )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)]
+    async fn membership_replay_refreshes_operations_and_notices() {
+        Catalog::with_debug(|mut catalog| async move {
+            let mut session = Session::dummy();
+            session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
+            session
+                .start_transaction(mz_ore::now::to_datetime(1000), None, None)
+                .expect("start transaction");
+            let command =
+                |sql: &str| MetadataStatement::new(statement(sql), Params::empty(), session.meta());
+            let mut setup = [
+                CatalogCommand::Metadata(Arc::new(command("CREATE ROLE replay_parent"))),
+                CatalogCommand::Metadata(Arc::new(command("CREATE ROLE replay_member"))),
+            ];
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact_commands(None, None, ts, None, &mut setup, &mut BTreeMap::new())
+                .await
+                .expect("create roles");
+            let mut grant = command("GRANT replay_parent TO replay_member");
+            assert!(matches!(
+                grant
+                    .compile(catalog.state())
+                    .expect("initial grant")
+                    .ops
+                    .as_slice(),
+                [Op::GrantRole { .. }]
+            ));
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact_commands(
+                    None,
+                    None,
+                    ts,
+                    None,
+                    &mut [CatalogCommand::Metadata(Arc::new(grant.clone()))],
+                    &mut BTreeMap::new(),
+                )
+                .await
+                .expect("grant role");
+            assert!(
+                grant
+                    .compile(catalog.state())
+                    .expect("duplicate grant")
+                    .ops
+                    .is_empty()
+            );
+            assert!(matches!(
+                grant.compilation_notices(),
+                [AdapterNotice::RoleMembershipAlreadyExists { .. }]
+            ));
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact_commands(
+                    None,
+                    None,
+                    ts,
+                    None,
+                    &mut [CatalogCommand::Metadata(Arc::new(command(
+                        "REVOKE replay_parent FROM replay_member",
+                    )))],
+                    &mut BTreeMap::new(),
+                )
+                .await
+                .expect("revoke role");
+            assert!(matches!(
+                grant
+                    .compile(catalog.state())
+                    .expect("grant after revoke")
+                    .ops
+                    .as_slice(),
+                [Op::GrantRole { .. }]
+            ));
+            assert!(
+                grant.compilation_notices().is_empty(),
+                "replay must clear stale membership notices"
+            );
+            catalog.expire().await;
+        })
+        .await;
     }
 
     #[mz_ore::test(tokio::test)]
@@ -466,7 +565,7 @@ mod tests {
             ]).await.expect("set fixture ownership");
             let mut reassign = command("REASSIGN OWNED BY owner_before TO owner_after");
             assert!(matches!(reassign.compile(catalog.state()).expect("initial reassignment").ops.as_slice(),
-                [Op::UpdateOwner { id: mz_sql::names::ObjectId::NetworkPolicy(id), .. }] if *id == a));
+                [Op::UpdateOwner { id: ObjectId::NetworkPolicy(id), .. }] if *id == a));
             let ts = catalog.current_upper().await;
             catalog.transact(None, ts, None, vec![
                 Op::UpdateOwner {
@@ -496,55 +595,100 @@ mod tests {
         Catalog::with_debug(|mut catalog| async move {
             let mut session = Session::dummy();
             session.initialize_role_metadata(mz_sql::session::user::MZ_SYSTEM_ROLE_ID);
-            session.start_transaction(mz_ore::now::to_datetime(1000), None, None)
+            session
+                .start_transaction(mz_ore::now::to_datetime(1000), None, None)
                 .expect("start transaction");
-            let command = |sql: &str| {
-                MetadataStatement::new(statement(sql), Params::empty(), session.meta())
-            };
+            let command =
+                |sql: &str| MetadataStatement::new(statement(sql), Params::empty(), session.meta());
             let mut creates = [
                 CatalogCommand::Metadata(Arc::new(command("CREATE ROLE grant_a"))),
                 CatalogCommand::Metadata(Arc::new(command("CREATE ROLE grant_b"))),
             ];
             let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None, &mut creates, &mut BTreeMap::new())
-                .await.expect("create grantees");
+            catalog
+                .transact_commands(None, None, ts, None, &mut creates, &mut BTreeMap::new())
+                .await
+                .expect("create grantees");
             let old_id = catalog.try_get_role_by_name("grant_a").expect("grantee").id;
             let mut grant = command("GRANT USAGE ON DATABASE materialize TO grant_a, grant_b");
             let ops = grant.compile(catalog.state()).expect("initial grant").ops;
-            assert!(matches!(ops.as_slice(), [Op::UpdatePrivilege { privileges, .. }] if privileges.len() == 2));
-            let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None,
-                &mut [CatalogCommand::Metadata(Arc::new(grant.clone()))], &mut BTreeMap::new())
-                .await.expect("commit grouped grant");
-            assert!(grant.compile(catalog.state()).expect("replay grant").ops.is_empty());
-
-            let mut revoke = command("REVOKE USAGE ON DATABASE materialize FROM grant_a, grant_b");
-            assert!(matches!(revoke.compile(catalog.state()).expect("initial revoke").ops.as_slice(),
+            assert!(matches!(ops.as_slice(),
                 [Op::UpdatePrivilege { privileges, .. }] if privileges.len() == 2));
             let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None,
-                &mut [CatalogCommand::Metadata(Arc::new(revoke.clone()))], &mut BTreeMap::new())
-                .await.expect("commit grouped revoke");
-            assert!(revoke.compile(catalog.state()).expect("replay revoke").ops.is_empty());
+            catalog
+                .transact_commands(
+                    None,
+                    None,
+                    ts,
+                    None,
+                    &mut [CatalogCommand::Metadata(Arc::new(grant.clone()))],
+                    &mut BTreeMap::new(),
+                )
+                .await
+                .expect("commit grouped grant");
+            assert!(
+                grant
+                    .compile(catalog.state())
+                    .expect("replay grant")
+                    .ops
+                    .is_empty()
+            );
+
+            let mut revoke = command("REVOKE USAGE ON DATABASE materialize FROM grant_a, grant_b");
+            assert!(
+                matches!(revoke.compile(catalog.state()).expect("initial revoke").ops.as_slice(),
+                [Op::UpdatePrivilege { privileges, .. }] if privileges.len() == 2)
+            );
+            let ts = catalog.current_upper().await;
+            catalog
+                .transact_commands(
+                    None,
+                    None,
+                    ts,
+                    None,
+                    &mut [CatalogCommand::Metadata(Arc::new(revoke.clone()))],
+                    &mut BTreeMap::new(),
+                )
+                .await
+                .expect("commit grouped revoke");
+            assert!(
+                revoke
+                    .compile(catalog.state())
+                    .expect("replay revoke")
+                    .ops
+                    .is_empty()
+            );
 
             let mut replacement = [
                 CatalogCommand::DropObjects(Arc::new(DropStatement::new(
-                    statement("DROP ROLE grant_a"), Params::empty(), session.meta()))),
+                    statement("DROP ROLE grant_a"),
+                    Params::empty(),
+                    session.meta(),
+                ))),
                 CatalogCommand::Metadata(Arc::new(command("CREATE ROLE grant_a"))),
             ];
             let ts = catalog.current_upper().await;
-            catalog.transact_commands(None, None, ts, None, &mut replacement, &mut BTreeMap::new())
-                .await.expect("replace grantee");
-            let new_id = catalog.try_get_role_by_name("grant_a").expect("replacement grantee").id;
+            catalog
+                .transact_commands(None, None, ts, None, &mut replacement, &mut BTreeMap::new())
+                .await
+                .expect("replace grantee");
+            let new_id = catalog
+                .try_get_role_by_name("grant_a")
+                .expect("replacement grantee")
+                .id;
             assert_ne!(old_id, new_id);
-            let ops = grant.compile(catalog.state()).expect("resolve replacement grantee").ops;
+            let ops = grant
+                .compile(catalog.state())
+                .expect("resolve replacement grantee")
+                .ops;
             let [Op::UpdatePrivilege { privileges, .. }] = ops.as_slice() else {
                 panic!("expected one grouped privilege operation");
             };
             assert!(privileges.iter().any(|acl| acl.grantee == new_id));
             assert!(privileges.iter().all(|acl| acl.grantee != old_id));
             catalog.expire().await;
-        }).await;
+        })
+        .await;
     }
 
     #[mz_ore::test(tokio::test)]

@@ -558,13 +558,10 @@ impl Coordinator {
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
-                Plan::GrantRole(plan) => {
-                    let result = self.sequence_grant_role(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
-                }
-                Plan::RevokeRole(plan) => {
-                    let result = self.sequence_revoke_role(ctx.session_mut(), plan).await;
-                    ctx.retire(result);
+                Plan::GrantRole(_) | Plan::RevokeRole(_) => {
+                    let msg = "role membership changes must execute as catalog commands";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
                 Plan::AlterOwner(_) | Plan::ReassignOwned(_) => {
                     let msg = "ownership changes must execute as catalog commands";
