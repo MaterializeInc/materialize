@@ -2518,19 +2518,13 @@ fn replica_status_history_desc(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use mz_build_info::DUMMY_BUILD_INFO;
     use mz_ore::now::SYSTEM_TIME;
     use mz_persist_client::cfg::PersistConfig;
     use mz_persist_client::rpc::PubSubClientConnection;
     use mz_secrets::InMemorySecretsController;
     use mz_storage_client::storage_collections::StorageCollectionsImpl;
-    use mz_storage_types::connections::{KafkaConnection, Tunnel};
-    use mz_storage_types::sinks::{
-        KafkaIdStyle, KafkaSinkCompressionType, KafkaSinkConnection, KafkaSinkFormat,
-        KafkaSinkFormatType, SinkEnvelope, StorageSinkDesc,
-    };
-
-    use super::*;
 
     struct TestTxn(ShardId);
 
@@ -2571,8 +2565,6 @@ mod tests {
     fn frontier(ts: u64) -> Antichain<Timestamp> {
         Antichain::from_elem(ts.into())
     }
-
-    mod native;
 
     pub(super) async fn test_controller(
         read_only: bool,
@@ -2976,49 +2968,5 @@ mod tests {
             Err(StorageError::IdentifierMissing(id)) if id == source
         ));
         controller.process().unwrap();
-    }
-
-    fn export_description(from: GlobalId) -> ExportDescription {
-        ExportDescription {
-            sink: StorageSinkDesc {
-                from,
-                from_desc: RelationDesc::empty(),
-                connection: StorageSinkConnection::Kafka(KafkaSinkConnection {
-                    connection_id: mz_repr::CatalogItemId::System(1),
-                    connection: KafkaConnection {
-                        brokers: Default::default(),
-                        default_tunnel: Tunnel::Direct,
-                        progress_topic: Default::default(),
-                        progress_topic_options: Default::default(),
-                        options: Default::default(),
-                        tls: Default::default(),
-                        sasl: Default::default(),
-                    },
-                    format: KafkaSinkFormat {
-                        key_format: None,
-                        value_format: KafkaSinkFormatType::Text,
-                    },
-                    relation_key_indices: None,
-                    key_desc_and_indices: None,
-                    headers_index: None,
-                    value_desc: RelationDesc::empty(),
-                    partition_by: Default::default(),
-                    topic: Default::default(),
-                    topic_options: Default::default(),
-                    compression_type: KafkaSinkCompressionType::None,
-                    progress_group_id: KafkaIdStyle::Legacy,
-                    transactional_id: KafkaIdStyle::Legacy,
-                    topic_metadata_refresh_interval: Default::default(),
-                }),
-                with_snapshot: true,
-                version: 0,
-                envelope: SinkEnvelope::Upsert,
-                as_of: frontier(5),
-                from_storage_metadata: (),
-                to_storage_metadata: (),
-                commit_interval: Default::default(),
-            },
-            instance_id: StorageInstanceId::system(1).unwrap(),
-        }
     }
 }
