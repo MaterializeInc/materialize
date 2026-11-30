@@ -333,7 +333,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: testdrive
     agents:
-      queue: linux-aarch64
+      queue: linux-aarch64-small
 
   - id: catalog-command-transactions
     topics: [cockroach, iceberg, kafka, mysql, postgres, sql-server]
@@ -350,7 +350,7 @@ steps:
           run: catalog-transactions
           args: [--case=all]
     agents:
-      queue: linux-aarch64-medium
+      queue: linux-aarch64
 
   - id: catalog-command-read-only
     topics: [0dt-migration, kafka, mysql, postgres, sql-server]
@@ -362,7 +362,7 @@ steps:
           composition: 0dt
           run: read-only
     agents:
-      queue: linux-x86_64-medium
+      queue: linux-x86_64
 
   - id: cluster-tests
     topics: [kafka, kafka-sink, mysql, postgres]
@@ -375,7 +375,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: cluster
     agents:
-      queue: linux-aarch64-medium
+      queue: linux-aarch64
 
   - id: sqllogictest-fast
     label: SLT
@@ -401,7 +401,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: restart
     agents:
-      queue: linux-aarch64
+      queue: linux-aarch64-small
 
   - id: antithesis-driver
     topics: [kafka, kafka-sink, postgres]
@@ -460,7 +460,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc
         agents:
-          queue: linux-aarch64-medium
+          queue: linux-aarch64
         # the mzbuild postgres version will be used, which depends on the Dockerfile specification
 
       - id: pg-rtr
@@ -485,7 +485,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc-standby
         agents:
-          queue: linux-aarch64
+          queue: linux-aarch64-small
 
   - group: Connection
     key: connection-tests
@@ -501,7 +501,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: ssh-connection
         agents:
-          queue: linux-x86_64
+          queue: linux-x86_64-small
 
       - id: fivetran-destination-tests
         label: Fivetran Destination
@@ -528,7 +528,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: kafka-auth
         agents:
-          queue: linux-aarch64
+          queue: linux-aarch64-small
 
       - id: kafka-exactly-once
         topics: [kafka, kafka-sink]
@@ -584,7 +584,7 @@ steps:
     inputs: [misc/python/materialize/zippy]
     timeout_in_minutes: 30
     agents:
-      queue: linux-aarch64
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: zippy
@@ -651,7 +651,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: persistence
     agents:
-      queue: linux-aarch64
+      queue: linux-aarch64-small
 
   - id: cluster-isolation
     topics: [kafka, kafka-sink]
@@ -679,7 +679,7 @@ steps:
               composition: debezium
               run: postgres
         agents:
-          queue: linux-aarch64
+          queue: linux-aarch64-small
 
       - id: debezium-sql-server
         topics: [debezium, kafka, mysql, postgres, sql-server]
@@ -865,7 +865,7 @@ steps:
               run: sql-tests
         agents:
           # SQL Server doesn't support ARM: https://github.com/microsoft/mssql-docker/issues/944
-          queue: linux-x86_64-medium
+          queue: linux-x86_64
         coverage: skip
         sanitizer: skip
         # Every test in this suite carries a wall-clock budget sized against a
