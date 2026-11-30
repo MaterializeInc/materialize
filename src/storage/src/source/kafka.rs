@@ -817,8 +817,30 @@ fn render_reader<'scope>(
                         StatusNamespace::Kafka,
                         HealthStatusUpdate::halting(error.to_string(), None),
                     );
-                    // Wedge until the `SuspendAndRestart` is processed, as on a failed consumer
-                    // creation.
+                    // NOTE: A definite error must still reach the exports while waiting for the
+                    // `SuspendAndRestart`. If the topic is deleted and recreated during the wait,
+                    // the metadata fetcher reports it and the remap operator seals the remap
+                    // shard. The restarted fetcher compares the topic against the committed
+                    // offsets, which has the potential to run with the recreated topic. With
+                    // no error persisted, the source then reports running, and the remap operator
+                    // exits on startup because its shard is sealed.
+                    //
+                    // TODO: This shrinks the window but does not remove it. Persisting a definite
+                    // error and sealing the remap shard are split across two operators, and the
+                    // source pipeline needs to make them sequential.
+                    while let Some(event) = metadata_input.next().await {
+                        let Event::Data(_, updates) = event else {
+                            continue;
+                        };
+                        for (_, update) in updates {
+                            if let MetadataUpdate::DefiniteError(error) = update {
+                                consumer_setup
+                                    .emit_definite_error(&data_cap, error.error)
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
                     std::future::pending::<()>().await;
                     unreachable!("pending future never returns");
                 }
