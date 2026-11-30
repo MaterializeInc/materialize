@@ -1367,6 +1367,126 @@ async fn test_cancel_replacement_unregisters_controller_watch() {
     }).await.expect("replacement watch cancellation timed out");
 }
 
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_create_secret_cleans_up_after_publication_authorization_failure() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+    use std::sync::atomic::AtomicUsize;
+
+    struct RemoveHooks;
+    impl Drop for RemoveHooks {
+        fn drop(&mut self) {
+            fail::remove("catalog_secret_write_complete");
+            fail::remove("catalog_secret_write_ready");
+        }
+    }
+
+    let directory = tempfile::tempdir().expect("secret fixture directory");
+    let server = test_util::TestHarness::default()
+        .data_directory(directory.path())
+        .with_system_parameter_default("enable_rbac_checks".into(), "true".into())
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let ddl = server
+            .connect()
+            .internal()
+            .await
+            .expect("connect DDL client");
+        for sql in [
+            "CREATE ROLE secret_creator",
+            "CREATE SCHEMA secret_destination",
+            "GRANT USAGE ON DATABASE materialize TO secret_creator",
+            "GRANT USAGE, CREATE ON SCHEMA secret_destination TO secret_creator",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+        }
+        let client = server
+            .connect()
+            .user("secret_creator")
+            .await
+            .expect("connect creator");
+        let _hooks = RemoveHooks;
+        let writes = Arc::new(AtomicUsize::new(0));
+        fail::cfg("catalog_secret_write_ready", "return").expect("hold completed write");
+        fail::cfg_callback("catalog_secret_write_complete", {
+            let writes = Arc::clone(&writes);
+            move || {
+                writes.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .expect("count external write completions");
+        let create =
+            task::spawn(|| "secret publication authorization", async move {
+                batch_execute(&client, Sql::new(
+                "CREATE SECRET secret_destination.pending_secret AS 'cleanup-fixture-value'",
+            )).await
+            })
+            .abort_on_drop();
+        while writes.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !create.is_finished(),
+                "CREATE ended before external write completion"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let secret_dir = directory.path().join("secrets");
+        let mut entries = tokio::fs::read_dir(&secret_dir)
+            .await
+            .expect("list external secrets");
+        let stored = entries
+            .next_entry()
+            .await
+            .expect("read external entry")
+            .expect("external write precedes publication")
+            .path();
+        assert_eq!(
+            tokio::fs::read(&stored).await.expect("stored value"),
+            b"cleanup-fixture-value"
+        );
+        batch_execute(
+            &ddl,
+            Sql::new("REVOKE CREATE ON SCHEMA secret_destination FROM secret_creator"),
+        )
+        .await
+        .expect("revoke publication privilege");
+        fail::remove("catalog_secret_write_ready");
+        let PostgresError::Postgres(error) =
+            create.await.expect_err("current CREATE privilege required")
+        else {
+            panic!("expected PostgreSQL authorization error");
+        };
+        assert_eq!(
+            error.unwrap_db_error().code(),
+            &SqlState::INSUFFICIENT_PRIVILEGE
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "publication rejection must not repeat the write"
+        );
+        assert_eq!(
+            tokio::fs::metadata(&stored)
+                .await
+                .expect_err("unpublished secret removed")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            query_one(
+                &ddl,
+                Sql::new("SELECT count(*) FROM mz_secrets WHERE name = 'pending_secret'",),
+                &[]
+            )
+            .await
+            .expect("catalog lookup")
+            .get::<_, i64>(0),
+            0
+        );
+    })
+    .await
+    .expect("secret publication cleanup timed out");
+}
+
 struct ReplacementCompletionGate(Arc<AtomicBool>);
 
 impl ReplacementCompletionGate {

@@ -183,15 +183,13 @@ impl Coordinator {
                 Plan::CreateCluster(_) | Plan::CreateClusterReplica(_) => {
                     unreachable!("cluster creation uses semantic catalog commands")
                 }
-                Plan::CreateSecret(plan) => {
-                    self.sequence_create_secret(ctx, plan).await;
-                }
-                Plan::CreateView(_)
+                Plan::CreateSecret(_)
+                | Plan::CreateView(_)
                 | Plan::CreateSink(_)
                 | Plan::CreateIndex(_)
                 | Plan::CreateMetricSink(_)
                 | Plan::CreateMaterializedView(_) => {
-                    let msg = "CREATE VIEW, CREATE MATERIALIZED VIEW, CREATE INDEX, CREATE SINK and CREATE METRIC SINK must execute as catalog commands";
+                    let msg = "this CREATE statement must execute as a catalog command";
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
@@ -345,7 +343,9 @@ impl Coordinator {
                     self.sequence_alter_secret(ctx, plan).await;
                 }
                 Plan::AlterSink(_) => {
-                    ctx.retire(Err(AdapterError::Internal("ALTER SINK must execute as a catalog command".into())));
+                    ctx.retire(Err(AdapterError::Internal(
+                        "ALTER SINK must execute as a catalog command".into(),
+                    )));
                 }
                 Plan::AlterSource(_) => {
                     let msg = "ALTER SOURCE must execute as a catalog command";

@@ -10,35 +10,30 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use mz_catalog::memory::error::ErrorKind;
-use mz_catalog::memory::objects::{CatalogItem, Secret};
 use mz_expr::MirScalarExpr;
 use mz_ore::instrument;
 use mz_repr::{CatalogItemId, Datum, RowArena};
-use mz_sql::catalog::{CatalogError, ObjectType};
-use mz_sql::plan::{self, CreateSecretPlan};
+use mz_sql::catalog::ObjectType;
+use mz_sql::plan;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_ssh_util::keys::SshKeyPairSet;
-use tracing::{Instrument, Span, warn};
+use tracing::{Instrument, Span};
 
-use crate::coord::sequencer::inner::return_if_err;
 use crate::coord::{
-    AlterSecret, Coordinator, CreateSecretEnsure, CreateSecretFinish, Message, PlanValidity,
-    RotateKeysSecretEnsure, RotateKeysSecretFinish, SecretStage, StageResult, Staged,
+    AlterSecret, Coordinator, Message, PlanValidity, RotateKeysSecretEnsure,
+    RotateKeysSecretFinish, SecretStage, StageResult, Staged,
 };
 use crate::optimize::dataflows::{EvalTime, ExprPrep, ExprPrepOneShot};
 use crate::session::Session;
-use crate::{AdapterError, AdapterNotice, ExecuteContext, ExecuteResponse, catalog};
+use crate::{AdapterError, ExecuteContext, ExecuteResponse, catalog};
 
 impl Staged for SecretStage {
     type Ctx = ExecuteContext;
 
     fn validity(&mut self) -> &mut crate::coord::PlanValidity {
         match self {
-            SecretStage::CreateFinish(stage) => &mut stage.validity,
             SecretStage::RotateKeysFinish(stage) => &mut stage.validity,
             SecretStage::RotateKeysEnsure(stage) => &mut stage.validity,
-            SecretStage::CreateEnsure(stage) => &mut stage.validity,
             SecretStage::Alter(stage) => &mut stage.validity,
         }
     }
@@ -49,12 +44,6 @@ impl Staged for SecretStage {
         ctx: &mut ExecuteContext,
     ) -> Result<crate::coord::StageResult<Box<Self>>, AdapterError> {
         match self {
-            SecretStage::CreateEnsure(stage) => {
-                coord.create_secret_ensure(ctx.session(), stage).await
-            }
-            SecretStage::CreateFinish(stage) => {
-                coord.create_secret_finish(ctx.session(), stage).await
-            }
             SecretStage::RotateKeysEnsure(stage) => coord.rotate_keys_ensure(stage),
             SecretStage::RotateKeysFinish(stage) => {
                 coord.rotate_keys_finish(ctx.session(), stage).await
@@ -79,64 +68,7 @@ impl Staged for SecretStage {
 }
 
 impl Coordinator {
-    #[instrument]
-    pub(crate) async fn sequence_create_secret(
-        &mut self,
-        ctx: ExecuteContext,
-        plan: plan::CreateSecretPlan,
-    ) {
-        let stage = return_if_err!(self.create_secret_validate(ctx.session(), plan).await, ctx);
-        self.sequence_staged(ctx, Span::current(), stage).await;
-    }
-
-    #[instrument]
-    async fn create_secret_validate(
-        &self,
-        session: &Session,
-        plan: plan::CreateSecretPlan,
-    ) -> Result<SecretStage, AdapterError> {
-        // No dependencies.
-        let validity = PlanValidity::new(
-            self.catalog(),
-            BTreeSet::new(),
-            None,
-            None,
-            session.role_metadata().clone(),
-        );
-        Ok(SecretStage::CreateEnsure(CreateSecretEnsure {
-            validity,
-            plan,
-        }))
-    }
-
-    #[instrument]
-    async fn create_secret_ensure(
-        &mut self,
-        session: &Session,
-        CreateSecretEnsure { validity, mut plan }: CreateSecretEnsure,
-    ) -> Result<StageResult<Box<SecretStage>>, AdapterError> {
-        let (item_id, global_id) = self.allocate_user_id().await?;
-
-        let secrets_controller = Arc::clone(&self.secrets_controller);
-        let payload = self.extract_secret(session, &mut plan.secret.secret_as)?;
-        let span = Span::current();
-        Ok(StageResult::Handle(mz_ore::task::spawn(
-            || "create secret ensure",
-            async move {
-                secrets_controller.ensure(item_id, &payload).await?;
-                let stage = SecretStage::CreateFinish(CreateSecretFinish {
-                    validity,
-                    item_id,
-                    global_id,
-                    plan,
-                });
-                Ok(Box::new(stage))
-            }
-            .instrument(span),
-        )))
-    }
-
-    fn extract_secret(
+    pub(in crate::coord) fn extract_secret(
         &self,
         session: &Session,
         secret_as: &mut MirScalarExpr,
@@ -194,70 +126,6 @@ impl Coordinator {
         }
 
         Ok(Vec::from(payload))
-    }
-
-    #[instrument]
-    async fn create_secret_finish(
-        &mut self,
-        session: &Session,
-        CreateSecretFinish {
-            item_id,
-            global_id,
-            plan,
-            validity: _,
-        }: CreateSecretFinish,
-    ) -> Result<StageResult<Box<SecretStage>>, AdapterError> {
-        let CreateSecretPlan {
-            name,
-            secret,
-            if_not_exists,
-        } = plan;
-        let secret = Secret {
-            create_sql: secret.create_sql,
-            global_id,
-        };
-
-        let ops = vec![catalog::Op::CreateItem {
-            id: item_id,
-            name: name.clone(),
-            item: CatalogItem::Secret(secret),
-            owner_id: *session.current_role_id(),
-        }];
-
-        let res = match self.catalog_transact(Some(session), ops).await {
-            Ok(()) => Ok(ExecuteResponse::CreatedSecret),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if if_not_exists => {
-                // Clean up the secret we already persisted, since the catalog
-                // item was not created.
-                if let Err(e) = self.secrets_controller.delete(item_id).await {
-                    warn!(
-                        "Dropping newly created secrets has encountered an error: {}",
-                        e
-                    );
-                } else {
-                    self.caching_secrets_reader.invalidate(item_id);
-                }
-                session.add_notice(AdapterNotice::ObjectAlreadyExists {
-                    name: name.item,
-                    ty: "secret",
-                });
-                Ok(ExecuteResponse::CreatedSecret)
-            }
-            Err(err) => {
-                if let Err(e) = self.secrets_controller.delete(item_id).await {
-                    warn!(
-                        "Dropping newly created secrets has encountered an error: {}",
-                        e
-                    );
-                } else {
-                    self.caching_secrets_reader.invalidate(item_id);
-                }
-                Err(err)
-            }
-        };
-        res.map(StageResult::Response)
     }
 
     #[instrument]
