@@ -68,3 +68,4 @@
 | Remove the branch-added catalog certification snapshot-count test, preserving SQL and HTTP execution paths | Approved and committed | 117 |
 | Remove the branch-added pre-installation timeline protection test, keeping durable read-protection coverage and the ported comment ID collision test | Approved and committed | 192 |
 | Remove the synthetic plan introspection fixture while keeping the real-plan integration test and inherited SQL suites | Approved and committed | 441 |
+| Remove the two branch-added prepared role password transaction tests, preserving SQL role tests | Approved and committed | 143 |
