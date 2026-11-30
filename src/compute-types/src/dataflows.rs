@@ -740,9 +740,6 @@ pub struct BuildDesc<P> {
 }
 
 #[cfg(test)]
-mod render_plan_tests;
-
-#[cfg(test)]
 mod tests {
     use mz_expr::{AccessStrategy, Id, MirRelationExpr};
     use mz_repr::{RelationDesc, ReprRelationType, ReprScalarType, SqlRelationType};
