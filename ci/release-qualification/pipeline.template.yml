@@ -52,7 +52,7 @@ steps:
     agents:
       # TODO(def-): Debezium DNS flakiness doesn't allow running on hetzner
       # queue: hetzner-aarch64-4cpu-8gb
-      queue: linux-aarch64-medium
+      queue: linux-aarch64-medium-ondemand
     plugins:
       - ./ci/plugins/cloudtest:
           # Uses .td-file based parallelism instead

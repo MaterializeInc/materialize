@@ -1737,7 +1737,7 @@ steps:
       concurrency: 1
       concurrency_group: 'terraform-aws'
       agents:
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       plugins:
         - ./ci/plugins/scratch-aws-access: ~
         - ./ci/plugins/mzcompose:
@@ -1758,7 +1758,7 @@ steps:
       concurrency: 1
       concurrency_group: 'terraform-upgrade-aws'
       agents:
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       # storage is (re)initializing: TooManyRequests, fixed in new version, but not old
       retry:
         automatic:
@@ -1788,7 +1788,7 @@ steps:
       concurrency: 1
       concurrency_group: 'terraform-gcp'
       agents:
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       plugins:
         - ./ci/plugins/mzcompose:
             composition: terraform
@@ -1809,7 +1809,7 @@ steps:
       concurrency: 1
       concurrency_group: 'terraform-azure'
       agents:
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       plugins:
         - ./ci/plugins/mzcompose:
             composition: terraform
