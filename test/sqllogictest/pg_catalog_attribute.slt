@@ -255,3 +255,74 @@ ORDER BY attname;
 c_int4  4
 c_text  -1
 c_uuid  16
+
+# pg_attrdef is restricted to the current database and lists exactly the
+# columns that pg_attribute marks with atthasdef. Like pg_class and
+# pg_attribute, it leaves out temporary tables (database-issues#2689).
+
+statement ok
+CREATE TABLE attrdef_here (a int DEFAULT 1, b int)
+
+statement ok
+CREATE TEMPORARY TABLE attrdef_temp (a int DEFAULT 3)
+
+statement ok
+CREATE DATABASE attrdef_other
+
+statement ok
+CREATE TABLE attrdef_other.public.attrdef_there (a int, b int DEFAULT 2)
+
+query TIT
+SELECT t.name, d.adnum, d.adsrc
+FROM pg_catalog.pg_attrdef d
+JOIN mz_catalog.mz_tables t ON t.oid = d.adrelid
+WHERE t.name LIKE 'attrdef_%'
+ORDER BY 1
+----
+attrdef_here  1  1
+
+query I
+SELECT count(*) FROM (
+    (
+        SELECT adrelid, adnum::int2 FROM pg_catalog.pg_attrdef
+        EXCEPT ALL
+        SELECT attrelid, attnum FROM pg_catalog.pg_attribute WHERE atthasdef
+    )
+    UNION ALL
+    (
+        SELECT attrelid, attnum FROM pg_catalog.pg_attribute WHERE atthasdef
+        EXCEPT ALL
+        SELECT adrelid, adnum::int2 FROM pg_catalog.pg_attrdef
+    )
+)
+----
+0
+
+statement ok
+SET database = attrdef_other
+
+query TIT
+SELECT t.name, d.adnum, d.adsrc
+FROM pg_catalog.pg_attrdef d
+JOIN mz_catalog.mz_tables t ON t.oid = d.adrelid
+WHERE t.name LIKE 'attrdef_%'
+ORDER BY 1
+----
+attrdef_there  2  2
+
+query I
+SELECT count(*) FROM (
+    (
+        SELECT adrelid, adnum::int2 FROM pg_catalog.pg_attrdef
+        EXCEPT ALL
+        SELECT attrelid, attnum FROM pg_catalog.pg_attribute WHERE atthasdef
+    )
+    UNION ALL
+    (
+        SELECT attrelid, attnum FROM pg_catalog.pg_attribute WHERE atthasdef
+        EXCEPT ALL
+        SELECT adrelid, adnum::int2 FROM pg_catalog.pg_attrdef
+    )
+)
+----
+0

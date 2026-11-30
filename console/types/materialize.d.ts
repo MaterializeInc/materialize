@@ -4650,6 +4650,7 @@ export interface PgAttrdefAllDatabases {
   adnum: Int8;
   adrelid: number;
   adsrc: string;
+  database_name: string | null;
   oid: number | null;
 }
 
