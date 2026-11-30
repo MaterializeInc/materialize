@@ -74,3 +74,4 @@
 | Remove three synthetic retirement ownership tests and their raw-row helper, retaining admission and live retirement coverage | Approved and committed | 233 |
 | Remove the port hint and overlapping bind-address reservation tests, retaining TCP discovery and connection adoption | Approved and committed | 53 |
 | Remove the branch-added synthetic adapter lag-metrics fixture, retaining inherited cluster metrics workflows | Approved as autonomous batch and committed | 63 |
+| Remove three branch-added replica-isolation compaction-probe meta-tests, keeping the inherited live disruption workflow | Approved and committed | 111 |
