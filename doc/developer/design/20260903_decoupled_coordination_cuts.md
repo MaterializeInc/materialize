@@ -85,3 +85,4 @@
 | Remove the adapter-only restart harness test, keeping the dedicated adapter-loss integration workflow | Approved and committed. Local bootstrap passed. Scratch lacked rustc before any adapter-loss assertion ran | 87 |
 | Remove the peer-declared replica and metric plan test, restoring the ten inherited builtin cluster tests unchanged | Approved and committed | 122 |
 | Remove two synthetic catalog update tests for written plans and compaction bounds, preserving the four ported state-machine tests | Approved and committed | 69 |
+| Remove the branch-added remote COPY cancellation and session-reuse test, retaining the base HTTP harness and cross-process COPY workflow | Approved and committed | 89 |
