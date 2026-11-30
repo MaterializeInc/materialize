@@ -233,9 +233,6 @@ pub mod txn_read;
 pub mod txn_write;
 pub mod txns;
 
-#[cfg(test)]
-mod retirement_tests;
-
 mod proto {
     use bytes::Bytes;
     use mz_persist_client::batch::ProtoBatch;

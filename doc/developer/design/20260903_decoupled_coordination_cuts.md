@@ -59,3 +59,4 @@
 | Remove the branch-added Docker image tag classification test file, retaining the tag fix and real image-selection workflows | Approved and committed | 33 |
 | Remove the branch-added parallel-workload error classification fixture, retaining the classifier and live workload | Approved and committed | 94 |
 | Remove five native storage-controller lifecycle and hydration tests and their local fixture, keeping storage history and live workflows | Approved and committed | 504 |
+| Remove three branch-added WAL retirement race tests and their stale-writer fixture, retaining the inherited WAL tests | Approved and committed | 198 |
