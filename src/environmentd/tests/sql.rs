@@ -985,6 +985,95 @@ async fn test_implicit_ddl_commit_during_source_preparation() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_initial_storage_error_waits_for_current_catalog_visibility() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute};
+    use std::sync::atomic::AtomicUsize;
+
+    struct RemoveRetirementHook;
+    impl Drop for RemoveRetirementHook {
+        fn drop(&mut self) {
+            fail::remove("ddl_statement_retiring");
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let server = test_util::TestHarness::default()
+            .with_system_parameter_default("enable_load_generator_counter".into(), "true".into())
+            .start()
+            .await;
+        let ddl = server.connect().await.expect("DDL connection");
+        let creator = server.connect().await.expect("creator connection");
+        batch_execute(&ddl, Sql::new("CREATE SCHEMA preparation_schema"))
+            .await
+            .expect("create destination schema");
+        let (preparation, prepared) = CatalogVisibilityGate::install("catalog_purification_ready");
+        let create =
+            task::spawn(|| "storage error visibility", async move {
+                batch_execute(&creator, Sql::new(
+                "CREATE SOURCE preparation_schema.blocked_source FROM LOAD GENERATOR COUNTER",
+            )).await
+            })
+            .abort_on_drop();
+        prepared.await.expect("initial preparation completed");
+        let retirements = Arc::new(AtomicUsize::new(0));
+        let _hook = RemoveRetirementHook;
+        fail::cfg_callback("ddl_statement_retiring", {
+            let retirements = Arc::clone(&retirements);
+            move || {
+                retirements.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .expect("observe terminal responses");
+        let (visibility, parked) =
+            CatalogVisibilityGate::install("group_commit_before_apply_write");
+        let drop_schema = task::spawn(
+            || "drop storage destination behind visibility",
+            async move { batch_execute(&ddl, Sql::new("DROP SCHEMA preparation_schema")).await },
+        )
+        .abort_on_drop();
+        parked.await.expect("builtin writer parked");
+        while retirements.load(Ordering::SeqCst) < 1 {
+            assert!(
+                !drop_schema.is_finished(),
+                "DROP must await builtin visibility"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        preparation.release();
+        while retirements.load(Ordering::SeqCst) < 2 {
+            assert!(
+                !create.is_finished(),
+                "preparation error bypassed terminal visibility retirement"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), async {
+                while !create.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_err(),
+            "catalog-dependent preparation error must await the observed schema drop"
+        );
+        assert!(
+            !drop_schema.is_finished(),
+            "DROP must still await builtin visibility"
+        );
+        visibility.release();
+        drop_schema.await.expect("drop schema");
+        let PostgresError::Postgres(error) = create.await.expect_err("destination was dropped")
+        else {
+            panic!("expected PostgreSQL catalog error");
+        };
+        let error = error.unwrap_db_error();
+        assert_contains!(error.message(), "preparation_schema");
+    })
+    .await
+    .expect("storage error visibility timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_source_cancel_during_initial_preparation() {
     use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
 

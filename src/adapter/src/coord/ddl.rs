@@ -1186,10 +1186,11 @@ impl Coordinator {
 
     pub(super) async fn sequence_storage_statement(
         &mut self,
-        ctx: ExecuteContext,
+        mut ctx: ExecuteContext,
         statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
         params: mz_sql::plan::Params,
     ) {
+        ctx.finish_ddl_on_coordinator = true;
         let statement = catalog::command::storage_statement::StorageStatement::new(
             statement,
             params,
