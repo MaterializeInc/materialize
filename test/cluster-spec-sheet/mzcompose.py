@@ -37,6 +37,7 @@ from psycopg import InterfaceError, OperationalError
 from psycopg import sql as psycopg_sql
 
 from materialize import MZ_ROOT, buildkite, pgbench
+from materialize.cluster_spec_sheet_clock import calibrate_clock
 from materialize.cluster_spec_sheet_ddl import (
     DdlMeasurement,
     responsiveness_conditions,
@@ -2797,8 +2798,25 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         path = os.path.join(
             "test", "cluster-spec-sheet", f"ddl-{self.padding}-{runner.scale}.jsonl"
         )
+        clock_path = os.path.join(
+            "test",
+            "cluster-spec-sheet",
+            f"ddl-clock-sync-{self.padding}-{runner.scale}.jsonl",
+        )
         try:
-            with open(path, "w") as output:
+            with open(path, "w") as output, open(clock_path, "w") as clock_output:
+
+                def calibrate(boundary, kind=None, concurrency=None):
+                    calibrate_clock(
+                        runner.target.new_connection,
+                        clock_output,
+                        padding=self.padding,
+                        catalog_objects=runner.scale,
+                        boundary=boundary,
+                        kind=kind,
+                        concurrency=concurrency,
+                    )
+
                 phase_context: dict = {}
 
                 def emit(event: dict) -> None:
@@ -2831,6 +2849,7 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                 if counts is None or sum(count for _, count in counts) != runner.scale:
                     raise RuntimeError(f"incorrect user object count: {counts}")
                 emit({"event": "catalog_counts", "user_objects_by_type": counts})
+                calibrate("before_idle")
                 idle_start = time.time()
                 idle_clock = time.perf_counter()
                 emit(
@@ -2859,50 +2878,61 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                     )
                     try:
                         for kind in ("table", "view", "index"):
-                            phase_context = {"warmup": True, "concurrency": concurrency}
-                            driver.run(kind, "cycle", duration=5)
-                            for repetition in range(self.repeats):
+                            calibrate("before_block", kind, concurrency)
+                            try:
                                 phase_context = {
-                                    "warmup": False,
-                                    "repetition": repetition,
+                                    "warmup": True,
                                     "concurrency": concurrency,
                                 }
-                                slots = (
-                                    1 if kind == "index" else max(1, 32 // concurrency)
-                                )
-                                driver.run(kind, "create", slots=slots)
-                                driver.run(kind, "drop", slots=slots)
-                                result = driver.run(
-                                    kind, "cycle", duration=self.duration
-                                )
-                                # The object-scaling CSV stores integer-ms latencies.
-                                # JSONL retains full precision, throughput, and raw samples.
-                                for operation in ("create", "drop"):
-                                    latencies = [
-                                        s["latency_seconds"]
-                                        for s in result["samples"]
-                                        if s["operation"] == operation
-                                    ]
-                                    runner.add_result(
-                                        "ddl_ack_latency_mean",
-                                        f"{kind}_{operation}_{concurrency}_clients",
-                                        repetition,
-                                        size_bytes=None,
-                                        time_ms=round(
-                                            1000 * sum(latencies) / len(latencies)
-                                        ),
+                                driver.run(kind, "cycle", duration=5)
+                                for repetition in range(self.repeats):
+                                    phase_context = {
+                                        "warmup": False,
+                                        "repetition": repetition,
+                                        "concurrency": concurrency,
+                                    }
+                                    slots = (
+                                        1
+                                        if kind == "index"
+                                        else max(1, 32 // concurrency)
                                     )
-                            if (
-                                self.tail_duration > 0
-                                and runner.scale == self.tail_size
-                            ):
-                                phase_context = {
-                                    "warmup": False,
-                                    "repetition": self.repeats,
-                                    "concurrency": concurrency,
-                                    "tail": True,
-                                }
-                                driver.run(kind, "cycle", duration=self.tail_duration)
+                                    driver.run(kind, "create", slots=slots)
+                                    driver.run(kind, "drop", slots=slots)
+                                    result = driver.run(
+                                        kind, "cycle", duration=self.duration
+                                    )
+                                    # The object-scaling CSV stores integer-ms latencies.
+                                    # JSONL retains full precision, throughput, and raw samples.
+                                    for operation in ("create", "drop"):
+                                        latencies = [
+                                            s["latency_seconds"]
+                                            for s in result["samples"]
+                                            if s["operation"] == operation
+                                        ]
+                                        runner.add_result(
+                                            "ddl_ack_latency_mean",
+                                            f"{kind}_{operation}_{concurrency}_clients",
+                                            repetition,
+                                            size_bytes=None,
+                                            time_ms=round(
+                                                1000 * sum(latencies) / len(latencies)
+                                            ),
+                                        )
+                                if (
+                                    self.tail_duration > 0
+                                    and runner.scale == self.tail_size
+                                ):
+                                    phase_context = {
+                                        "warmup": False,
+                                        "repetition": self.repeats,
+                                        "concurrency": concurrency,
+                                        "tail": True,
+                                    }
+                                    driver.run(
+                                        kind, "cycle", duration=self.tail_duration
+                                    )
+                            finally:
+                                calibrate("after_block", kind, concurrency)
                     finally:
                         driver.close()
                 if self.responsiveness_duration:
@@ -2923,7 +2953,10 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
                 self.record_configuration(runner, runner.scale, "after-measurement")
         finally:
             if buildkite.is_in_buildkite():
-                buildkite.upload_artifact(path, cwd=MZ_ROOT, quiet=True)
+                try:
+                    buildkite.upload_artifact(path, cwd=MZ_ROOT, quiet=True)
+                finally:
+                    buildkite.upload_artifact(clock_path, cwd=MZ_ROOT, quiet=True)
 
     def teardown(self, runner: ScenarioRunner) -> None:
         _best_effort_drop(
