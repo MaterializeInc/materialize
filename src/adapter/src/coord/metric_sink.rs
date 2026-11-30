@@ -440,7 +440,7 @@ impl Coordinator {
                         let id_bundle =
                             dataflow_import_id_bundle(global_mir_plan.df_desc(), cluster_id);
                         let item_ids = id_bundle.iter().map(|id| catalog.resolve_item_id(&id));
-                        validity.extend_dependencies(&catalog, item_ids);
+                        validity.extend_dependencies(item_ids);
                         // MIR ⇒ LIR lowering and LIR ⇒ LIR optimization (global)
                         optimizer.catch_unwind_optimize(global_mir_plan)
                     })()

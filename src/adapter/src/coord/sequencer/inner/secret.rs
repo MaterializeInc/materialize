@@ -7,63 +7,18 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mz_expr::MirScalarExpr;
-use mz_ore::instrument;
-use mz_repr::{CatalogItemId, Datum, RowArena};
+use mz_repr::{Datum, RowArena};
 use mz_sql::catalog::ObjectType;
 use mz_sql::plan;
-use mz_sql::session::metadata::SessionMetadata;
-use mz_ssh_util::keys::SshKeyPairSet;
 use tracing::{Instrument, Span};
 
-use crate::coord::{
-    Coordinator, Message, PlanValidity, RotateKeysSecretEnsure, RotateKeysSecretFinish,
-    SecretStage, StageResult, Staged,
-};
+use crate::coord::Coordinator;
 use crate::optimize::dataflows::{EvalTime, ExprPrep, ExprPrepOneShot};
 use crate::session::Session;
 use crate::{AdapterError, AdapterNotice, ExecuteContext, ExecuteResponse, catalog};
-
-impl Staged for SecretStage {
-    type Ctx = ExecuteContext;
-
-    fn validity(&mut self) -> &mut crate::coord::PlanValidity {
-        match self {
-            SecretStage::RotateKeysFinish(stage) => &mut stage.validity,
-            SecretStage::RotateKeysEnsure(stage) => &mut stage.validity,
-        }
-    }
-
-    async fn stage(
-        self,
-        coord: &mut Coordinator,
-        ctx: &mut ExecuteContext,
-    ) -> Result<crate::coord::StageResult<Box<Self>>, AdapterError> {
-        match self {
-            SecretStage::RotateKeysEnsure(stage) => coord.rotate_keys_ensure(stage),
-            SecretStage::RotateKeysFinish(stage) => {
-                coord.rotate_keys_finish(ctx.session(), stage).await
-            }
-        }
-    }
-
-    fn message(self, ctx: ExecuteContext, span: tracing::Span) -> Message {
-        Message::SecretStageReady {
-            ctx,
-            span,
-            stage: self,
-        }
-    }
-
-    fn cancel_enabled(&self) -> bool {
-        // Because secrets operations call out to external services and transact the catalog
-        // separately, disable cancellation.
-        false
-    }
-}
 
 impl Coordinator {
     pub(in crate::coord) fn extract_secret(
@@ -177,84 +132,5 @@ impl Coordinator {
             }
             .instrument(Span::current()),
         );
-    }
-
-    #[instrument]
-    pub(crate) async fn sequence_rotate_keys(&mut self, ctx: ExecuteContext, id: CatalogItemId) {
-        // If the secret is deleted from the catalog during
-        // `rotate_keys_ensure()`, this will prevent `rotate_keys_finish()` from
-        // issuing the catalog update for the change. The state of the persisted
-        // secret is unknown, and if the rotate ensure'd after the delete (i.e.,
-        // the secret is persisted to the secret store but not the catalog), the
-        // secret will be cleaned up during next envd boot.
-        //
-        // Check before resuming the stage as well as during atomic publication.
-        // The secret write has already happened, so a conflict must not restart rotation.
-        let validity = PlanValidity::new(
-            self.catalog(),
-            BTreeSet::from_iter(std::iter::once(id)),
-            None,
-            None,
-            ctx.session().role_metadata().clone(),
-        )
-        .with_dependency_hash_check(self.catalog());
-        let stage = SecretStage::RotateKeysEnsure(RotateKeysSecretEnsure { validity, id });
-        self.sequence_staged(ctx, Span::current(), stage).await;
-    }
-
-    #[instrument]
-    fn rotate_keys_ensure(
-        &self,
-        RotateKeysSecretEnsure { validity, id }: RotateKeysSecretEnsure,
-    ) -> Result<StageResult<Box<SecretStage>>, AdapterError> {
-        let caching_secrets_reader = self.caching_secrets_reader.clone();
-        let secrets_controller = Arc::clone(&self.secrets_controller);
-        let entry = self.catalog().get_entry(&id).clone();
-        let span = Span::current();
-        Ok(StageResult::Handle(mz_ore::task::spawn(
-            || "rotate keys ensure",
-            async move {
-                let secret = secrets_controller.reader().read(id).await?;
-                let previous_key_set = SshKeyPairSet::from_bytes(&secret)?;
-                let new_key_set = previous_key_set.rotate()?;
-                secrets_controller
-                    .ensure(id, &new_key_set.to_bytes())
-                    .await?;
-                caching_secrets_reader.invalidate(id);
-
-                let connection = entry.connection().expect("rotation target is a connection");
-                let publication = catalog::command::connection::RotatedKeys::new(
-                    id,
-                    connection.create_sql.clone(),
-                    [
-                        new_key_set.primary().ssh_public_key(),
-                        new_key_set.secondary().ssh_public_key(),
-                    ],
-                );
-                let ops = vec![catalog::Op::RotatedKeys(Arc::new(publication))];
-
-                // Pause between the secret-store write and the catalog write so a concurrent ALTER
-                // CONNECTION SET can commit. Runs in the off-thread ensure task, not the
-                // coordinator main loop, so the pause won't freeze the coordinator (which would
-                // block that SET).
-                fail::fail_point!("rotate_keys_between_ensure_and_finish");
-
-                let stage = SecretStage::RotateKeysFinish(RotateKeysSecretFinish { validity, ops });
-                Ok(Box::new(stage))
-            }
-            .instrument(span),
-        )))
-    }
-
-    #[instrument]
-    async fn rotate_keys_finish(
-        &mut self,
-        session: &Session,
-        RotateKeysSecretFinish { ops, validity: _ }: RotateKeysSecretFinish,
-    ) -> Result<StageResult<Box<SecretStage>>, AdapterError> {
-        self.catalog_transact(Some(session), ops).await?;
-        Ok(StageResult::Response(ExecuteResponse::AlteredObject(
-            ObjectType::Connection,
-        )))
     }
 }

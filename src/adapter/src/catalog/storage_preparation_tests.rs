@@ -427,11 +427,15 @@ async fn source_command_replay_checks_outcomes_and_current_limits() {
                     };
                     return Ok(Arc::unwrap_or_clone(command));
                 }
+                Err(CommandExecutionError::CompleteWithoutCommit { .. }) => {
+                    unreachable!("source command")
+                }
                 Err(CommandExecutionError::Error(error)) => return Err(error),
                 Err(CommandExecutionError::Pending { index, work }) => match work {
                     CommandWork::AllocateClusterReplicas { .. }
                     | CommandWork::Connection(_)
                     | CommandWork::SecretWrite(_)
+                    | CommandWork::RotationRead(_)
                     | CommandWork::View(_)
                     | CommandWork::MaterializedView(_)
                     | CommandWork::FinalizeMaterializedView(_)

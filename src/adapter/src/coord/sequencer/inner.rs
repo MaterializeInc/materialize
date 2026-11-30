@@ -30,8 +30,7 @@ use mz_repr::{CatalogItemId, Datum, GlobalId, Row, Timestamp};
 use mz_sql::catalog::{CatalogError, CatalogItem as SqlCatalogItem, CatalogSchema};
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
-    AlterConnectionAction, AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee,
-    ExplaineeStatement, SideEffectingFunc,
+    AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee, ExplaineeStatement, SideEffectingFunc,
 };
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{
@@ -1006,20 +1005,13 @@ impl Coordinator {
 
     #[instrument]
     pub(super) async fn sequence_alter_connection(
-        &mut self,
+        &self,
         ctx: ExecuteContext,
-        AlterConnectionPlan { id, action }: AlterConnectionPlan,
+        _plan: AlterConnectionPlan,
     ) {
-        match action {
-            AlterConnectionAction::RotateKeys => {
-                self.sequence_rotate_keys(ctx, id).await;
-            }
-            AlterConnectionAction::AlterOptions { .. } => {
-                let msg = "ALTER CONNECTION options must execute as a catalog command";
-                soft_panic_or_log!("{msg}");
-                ctx.retire(Err(AdapterError::Internal(msg.into())));
-            }
-        }
+        let msg = "ALTER CONNECTION must execute as a catalog command";
+        soft_panic_or_log!("{msg}");
+        ctx.retire(Err(AdapterError::Internal(msg.into())));
     }
 
     /// Reports whether the write frontier of the materialized view `entry` is known to be empty.

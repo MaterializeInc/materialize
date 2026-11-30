@@ -473,6 +473,7 @@ pub(crate) enum CommandWork {
     View(super::command::view::ViewPreparation),
     Connection(super::command::connection::ConnectionPreparation),
     SecretWrite(super::command::secret::SecretWrite),
+    RotationRead(super::command::connection::rotation::RotationRead),
     Prepare(mz_sql::pure::StoragePreparationRequest),
     Allocate(Vec<super::command::source::StorageObject>),
 }
@@ -488,12 +489,20 @@ pub(crate) enum CommandResponse {
     Storage(mz_sql::pure::StoragePreparationResponse),
     Connection(super::command::connection::ConnectionPreparationResponse),
     SecretWrite(super::command::secret::SecretWriteResponse),
+    RotationRead(super::command::connection::rotation::RotationReadResponse),
 }
 
 #[derive(Debug)]
 pub(crate) enum CommandExecutionError {
     Error(AdapterError),
-    Pending { index: usize, work: CommandWork },
+    Pending {
+        index: usize,
+        work: CommandWork,
+    },
+    /// A standalone statement completed without applying its transaction candidate.
+    CompleteWithoutCommit {
+        index: usize,
+    },
 }
 
 impl From<AdapterError> for CommandExecutionError {
@@ -506,6 +515,9 @@ impl CommandExecutionError {
     fn into_adapter_error(self) -> AdapterError {
         match self {
             Self::Error(error) => error,
+            Self::CompleteWithoutCommit { .. } => {
+                unreachable!("raw operations must complete through commit")
+            }
             Self::Pending { .. } => unreachable!("raw operations do not request preparation"),
         }
     }
