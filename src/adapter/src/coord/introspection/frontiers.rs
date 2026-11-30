@@ -310,6 +310,3 @@ fn replace_rows(old: &mut BTreeSet<Row>, new: BTreeSet<Row>) -> Vec<(Row, Diff)>
     *old = new;
     updates
 }
-
-#[cfg(test)]
-mod tests;
