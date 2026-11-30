@@ -105,9 +105,9 @@ static V26_50_0: LazyLock<Version> = LazyLock::new(|| Version {
 /// `--additional-trust-bundle`, and `environmentd` learned
 /// `--orchestrator-kubernetes-additional-trust-bundle`. Older images reject the
 /// unknown arguments and fail to start.
-static V26_53_0: LazyLock<Version> = LazyLock::new(|| Version {
+static V26_54_0: LazyLock<Version> = LazyLock::new(|| Version {
     major: 26,
-    minor: 53,
+    minor: 54,
     patch: 0,
     pre: Prerelease::new("dev.0").expect("dev.0 is valid prerelease"),
     build: BuildMetadata::new("").expect("empty string is valid buildmetadata"),
@@ -1463,12 +1463,12 @@ fn additional_trust_bundle_args(
     let Some(bundle) = &mz.spec.additional_trust_bundle else {
         return Ok(None);
     };
-    if !mz.meets_minimum_version(&V26_53_0) {
+    if !mz.meets_minimum_version(&V26_54_0) {
         anyhow::bail!(
             "additionalTrustBundle requires environmentd v{}.{}.{} or later",
-            V26_53_0.major,
-            V26_53_0.minor,
-            V26_53_0.patch,
+            V26_54_0.major,
+            V26_54_0.minor,
+            V26_54_0.patch,
         );
     }
     let (volume, volume_mount) =
@@ -1870,7 +1870,7 @@ mod tests {
     fn additional_trust_bundle_args_require_supported_version() {
         let mut mz = Materialize {
             spec: MaterializeSpec {
-                environmentd_image_ref: "materialize/environmentd:v26.52.0".to_owned(),
+                environmentd_image_ref: "materialize/environmentd:v26.53.0".to_owned(),
                 additional_trust_bundle: Some(AdditionalTrustBundle {
                     config_map_key_ref: Some(TrustBundleKeyRef {
                         name: "private-ca".to_owned(),
@@ -1885,11 +1885,11 @@ mod tests {
         };
         let err = additional_trust_bundle_args(&mz).unwrap_err();
         assert!(
-            err.to_string().contains("v26.53.0"),
+            err.to_string().contains("v26.54.0"),
             "unexpected error: {err}"
         );
 
-        mz.spec.environmentd_image_ref = "materialize/environmentd:v26.53.0-dev.0".to_owned();
+        mz.spec.environmentd_image_ref = "materialize/environmentd:v26.54.0-dev.0".to_owned();
         let (volume, volume_mount, args) = additional_trust_bundle_args(&mz)
             .unwrap()
             .expect("bundle is set");

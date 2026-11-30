@@ -598,6 +598,8 @@ pub unsafe fn install_additional_trust_bundle(path: &Path) -> Result<PathBuf, an
     // process orchestrator. Writing to a predictable name there would let
     // another user pre-create the file and keep write access to the CAs this
     // process trusts, so create it exclusively under a random name.
+    // NOTE: the clusterd and environmentd entrypoints match this name to remove
+    // bundles that earlier runs left in a `/tmp` that outlives restarts.
     let mut file = tempfile::Builder::new()
         .prefix("mz-trust-bundle-")
         .suffix(".pem")
