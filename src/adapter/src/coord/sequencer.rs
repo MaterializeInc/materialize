@@ -339,8 +339,10 @@ impl Coordinator {
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.to_owned())));
                 }
-                Plan::AlterSecret(plan) => {
-                    self.sequence_alter_secret(ctx, plan).await;
+                Plan::AlterSecret(_) => {
+                    ctx.retire(Err(AdapterError::Internal(
+                        "ALTER SECRET must use semantic effect admission".into(),
+                    )));
                 }
                 Plan::AlterSink(_) => {
                     ctx.retire(Err(AdapterError::Internal(

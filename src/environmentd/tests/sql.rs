@@ -1935,6 +1935,99 @@ async fn test_replacement_replay_rechecks_both_owners_while_stalled() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_alter_secret_authorizes_before_external_overwrite() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+
+    let directory = tempfile::tempdir().expect("secret fixture directory");
+    let server = test_util::TestHarness::default()
+        .data_directory(directory.path())
+        .with_system_parameter_default("enable_rbac_checks".into(), "true".into())
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let ddl = server
+            .connect()
+            .internal()
+            .await
+            .expect("connect DDL client");
+        for sql in [
+            "CREATE ROLE secret_writer",
+            "CREATE ROLE secret_other",
+            "GRANT USAGE ON DATABASE materialize TO secret_writer",
+            "GRANT USAGE ON SCHEMA public TO secret_writer",
+            "CREATE SECRET effect_secret AS 'initial-value'",
+            "ALTER SECRET effect_secret OWNER TO secret_writer",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+        }
+        let id: String = query_one(
+            &ddl,
+            Sql::new("SELECT id::text FROM mz_secrets WHERE name = 'effect_secret'"),
+            &[],
+        )
+        .await
+        .expect("secret identity")
+        .get(0);
+        let path = directory.path().join("secrets").join(id);
+        assert_eq!(
+            tokio::fs::read(&path).await.expect("created payload"),
+            b"initial-value"
+        );
+        let writer = server
+            .connect()
+            .user("secret_writer")
+            .await
+            .expect("connect owner");
+        batch_execute(
+            &writer,
+            Sql::new("ALTER SECRET effect_secret AS 'updated-value'"),
+        )
+        .await
+        .expect("authorized overwrite");
+        assert_eq!(
+            tokio::fs::read(&path).await.expect("overwritten payload"),
+            b"updated-value"
+        );
+        batch_execute(
+            &ddl,
+            Sql::new("ALTER SECRET effect_secret OWNER TO secret_other"),
+        )
+        .await
+        .expect("revoke ownership");
+        let result = batch_execute(
+            &writer,
+            Sql::new("ALTER SECRET effect_secret AS 'forbidden-value'"),
+        )
+        .await;
+        let PostgresError::Postgres(error) = result.expect_err("current ownership is required")
+        else {
+            panic!("expected PostgreSQL authorization error");
+        };
+        assert_eq!(
+            error.unwrap_db_error().code(),
+            &SqlState::INSUFFICIENT_PRIVILEGE
+        );
+        assert_eq!(
+            tokio::fs::read(&path)
+                .await
+                .expect("payload after rejection"),
+            b"updated-value"
+        );
+        batch_execute(&ddl, Sql::new("ALTER SECRET effect_secret AS NULL"))
+            .await
+            .expect_err("invalid contents must not reach the store");
+        assert_eq!(
+            tokio::fs::read(&path)
+                .await
+                .expect("payload after invalid value"),
+            b"updated-value"
+        );
+    })
+    .await
+    .expect("secret overwrite admission timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_webhook_preparation_is_cancelable_without_blocking_ddl() {
     use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
 

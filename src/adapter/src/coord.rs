@@ -834,7 +834,6 @@ pub struct MetricSinkFinish {
 pub enum SecretStage {
     RotateKeysEnsure(RotateKeysSecretEnsure),
     RotateKeysFinish(RotateKeysSecretFinish),
-    Alter(AlterSecret),
 }
 
 #[derive(Debug)]
@@ -847,12 +846,6 @@ pub struct RotateKeysSecretEnsure {
 pub struct RotateKeysSecretFinish {
     validity: PlanValidity,
     ops: Vec<crate::catalog::Op>,
-}
-
-#[derive(Debug)]
-pub struct AlterSecret {
-    validity: PlanValidity,
-    plan: plan::AlterSecretPlan,
 }
 
 /// An enum describing which cluster to run a statement on.
@@ -873,8 +866,6 @@ pub enum TargetCluster {
 pub(crate) enum StageResult<T> {
     /// A task was spawned that will return the next stage.
     Handle(JoinHandle<Result<T, AdapterError>>),
-    /// A task was spawned that will return a response for the client.
-    HandleRetire(JoinHandle<Result<ExecuteResponse, AdapterError>>),
     /// The final stage was executed and is ready to respond to the client.
     Response(ExecuteResponse),
 }
