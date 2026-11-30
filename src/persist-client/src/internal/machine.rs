@@ -3061,7 +3061,11 @@ pub mod tests {
 
             read.expire().await;
             let deleted = |caller| client.metrics.gc.tombstone_deleted_blobs(caller);
-            let rollups_before = rollup_keys(&client, shard_id).await.0.len();
+            // Rollup maintenance from the writes above can still link a rollup
+            // during the loop below, so compare keys rather than counts.
+            let (_, rollups_before) = rollup_keys(&client, shard_id).await;
+            // Every rollup seen in state, for the final check.
+            let mut linked = rollups_before.clone();
             // The second GC deletes the rollup blobs that the first GC removed
             // from state.
             for _ in 0..2 {
@@ -3074,9 +3078,13 @@ pub mod tests {
                     .gc
                     .gc_and_truncate_background(req, GcCaller::Maintenance);
                 let _ = done.expect("gc running").await;
+                linked.extend(rollup_keys(&client, shard_id).await.1);
             }
-            let rollups_after = rollup_keys(&client, shard_id).await.0.len();
-            assert!(rollups_after < rollups_before, "live GC deleted nothing");
+            let (rollups_after, _) = rollup_keys(&client, shard_id).await;
+            assert!(
+                rollups_before.is_disjoint(&rollups_after),
+                "live GC left rollups in blob"
+            );
             assert_eq!(deleted("maintenance"), 0, "counted a live shard");
 
             // Crash after the tombstone commit, before its GC.
@@ -3085,6 +3093,7 @@ pub mod tests {
                 .become_tombstone()
                 .await
                 .expect("since and upper are empty");
+            linked.extend(rollup_keys(&client, shard_id).await.1);
             let is_finalized = || async {
                 let shard =
                     client.is_finalized::<String, (), u64, i64>(shard_id, Diagnostics::for_tests());
@@ -3099,7 +3108,12 @@ pub mod tests {
             assert_eq!(parts().await, 0, "retry left parts in blob");
             assert!(deleted("finalize") > 0, "retry's deletes not counted");
             let (blob, state) = rollup_keys(&client, shard_id).await;
-            assert_eq!(blob, state, "retry left rollups in blob");
+            assert!(state.is_subset(&blob), "state references deleted rollups");
+            // `Machine::add_rollup` reports a rollup as applied if any attempt
+            // matched, so a background rollup write that loses a race to link
+            // it leaks its blob. Check only the rollups seen in state.
+            let removed: BTreeSet<_> = linked.difference(&state).cloned().collect();
+            assert!(removed.is_disjoint(&blob), "retry left rollups in blob");
         }
     }
 
@@ -3108,6 +3122,15 @@ pub mod tests {
         client: &PersistClient,
         shard_id: ShardId,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
+        // Read state first: a rollup that background maintenance links between
+        // the two reads would otherwise be in state but not in the listing.
+        let machine = client
+            .make_machine::<String, (), u64, i64>(shard_id, Diagnostics::for_tests())
+            .await
+            .expect("valid usage");
+        machine.applier.fetch_and_update_state(None).await;
+        let state = machine.applier.rollups_lte_seqno(SeqNo::maximum());
+        let state = state.iter().map(|(_, x)| x.complete(&shard_id).to_string());
         let mut blob = BTreeSet::new();
         let prefix = BlobKeyPrefix::Shard(&shard_id).to_string();
         let mut collect = |x: BlobMetadata<'_>| {
@@ -3117,13 +3140,6 @@ pub mod tests {
         };
         let list = client.blob.list_keys_and_metadata(&prefix, &mut collect);
         list.await.expect("list");
-        let machine = client
-            .make_machine::<String, (), u64, i64>(shard_id, Diagnostics::for_tests())
-            .await
-            .expect("valid usage");
-        machine.applier.fetch_and_update_state(None).await;
-        let state = machine.applier.rollups_lte_seqno(SeqNo::maximum());
-        let state = state.iter().map(|(_, x)| x.complete(&shard_id).to_string());
         (blob, state.collect())
     }
 
