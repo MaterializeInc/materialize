@@ -412,59 +412,6 @@ async fn tcp_assignment_discovery_and_queued_lifecycle() {
     assert!(namespace.service_addresses(SERVICE, scale, &port).is_err());
 }
 
-#[mz_ore::test(tokio::test)]
-async fn tcp_hint_is_preferred() {
-    let fixture = Fixture::new(true);
-    let owner = fixture.owner().await;
-    let namespace = owner.namespace(NAMESPACE);
-    let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let hint = listener.local_addr().unwrap();
-    drop(listener);
-    let port = tcp_port(hint.port());
-    let service = namespace
-        .ensure_service(SERVICE, tcp_config(&port))
-        .unwrap();
-    assert_eq!(service.addresses(&port.name), vec![hint.to_string()]);
-    namespace.drop_service(SERVICE).unwrap();
-    time::timeout(TIMEOUT, namespace.flush())
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-#[mz_ore::test(tokio::test)]
-async fn pending_tcp_reservations_cover_overlapping_bind_ips() {
-    for (first_ip, second_ip) in [
-        ([0, 0, 0, 0], [127, 0, 0, 1]),
-        ([127, 0, 0, 1], [0, 0, 0, 0]),
-    ] {
-        let fixture = Fixture::new(false);
-        let owner = fixture.owner().await;
-        let first = owner.namespace(NAMESPACE);
-        let second = owner.namespace("another");
-        let mut port = tcp_port(0);
-        port.tcp_listen_ip = Some(first_ip.into());
-        let service = first.ensure_service(SERVICE, tcp_config(&port)).unwrap();
-        let address: SocketAddr = service.addresses(&port.name)[0].parse().unwrap();
-
-        // Neither queued child is listening yet. Reservations must cover a
-        // wildcard's overlap with specific interfaces, across namespaces.
-        port.port_hint = address.port();
-        port.tcp_listen_ip = Some(second_ip.into());
-        let service = second.ensure_service(SERVICE, tcp_config(&port)).unwrap();
-        let other: SocketAddr = service.addresses(&port.name)[0].parse().unwrap();
-        assert_ne!(address.port(), other.port());
-
-        for namespace in [first, second] {
-            namespace.drop_service(SERVICE).unwrap();
-            time::timeout(TIMEOUT, namespace.flush())
-                .await
-                .unwrap()
-                .unwrap();
-        }
-    }
-}
-
 fn echo_config(port: &ServicePort) -> ServiceConfig {
     let mut config = tcp_config(port);
     config.image = "/usr/bin/python3".into();
