@@ -63,3 +63,4 @@
 | Remove two branch-added durable written-plan selection tests, retaining environmentd plan integration coverage | Approved and committed | 188 |
 | Remove the branch-added render-plan enrichment test, keeping production conversion and live dataflow coverage | Approved and committed | 99 |
 | Remove the branch-added two-adapter storage usage claims test, preserving the five inherited usage tests | Approved and committed | 158 |
+| Remove the competing builtin history pruners test and its exclusive failpoints, retaining inherited retention tests | Approved and committed | 376 |

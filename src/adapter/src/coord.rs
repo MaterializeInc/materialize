@@ -5138,7 +5138,6 @@ impl Coordinator {
             }
 
             // main thread has shut down.
-            fail_point!("storage_usage_prune_before_submit");
             let _ = internal_cmd_tx.send(Message::PruneBuiltinHistory {
                 item_id,
                 global_id,
@@ -5189,7 +5188,6 @@ impl Coordinator {
             // TODO(arrangement-sizes): when the writeable-catalog-server
             // plumbing in https://github.com/MaterializeInc/materialize/pull/35436
             // lands, retract directly on `mz_catalog_server`.
-            fail_point!("arrangement_sizes_prune_before_submit");
             let _ = internal_cmd_tx.send(Message::PruneBuiltinHistory {
                 item_id,
                 global_id,

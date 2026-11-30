@@ -255,7 +255,6 @@ impl Coordinator {
                     task::spawn(|| "builtin_history_pruning_apply", async move {
                         // Never retry these diffs, including after a lost reply.
                         let result = rx.await;
-                        fail::fail_point!("builtin_history_prune_completed");
                         tracing::debug!(?result, %global_id, "history pruning completed");
                     });
                 }
