@@ -822,7 +822,7 @@ def main() -> None:
     duration = float(os.environ.get("DURATION", "inf"))
     while time.monotonic() - started < duration:
         time.sleep(1)
-        if KUBERNETES and time.monotonic() - started > 60 and rnd.random() < 1 / 60:
+        if KUBERNETES and time.monotonic() - started > 120 and rnd.random() < 1 / 120:
             break
     recover(workers, backends)
     # Outside Antithesis the SDK only records assertions, in this file.
