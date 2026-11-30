@@ -119,6 +119,22 @@ def default_ancestor() -> str:
     ).strip()
 
 
+def ensure_commit_available(revision: str) -> str:
+    """Resolve a commit, fetching it from origin when absent from the checkout."""
+    resolved = subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"],
+        cwd=MZ_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if resolved.returncode == 0:
+        return resolved.stdout.strip()
+    spawn.runv(["git", "fetch", "--no-tags", "--", "origin", revision], cwd=MZ_ROOT)
+    return spawn.capture(
+        ["git", "rev-parse", "FETCH_HEAD^{commit}"], cwd=MZ_ROOT
+    ).strip()
+
+
 def target_dir() -> Path:
     """Resolve `CARGO_TARGET_DIR`, defaulting to `<MZ_ROOT>/target`.
 
@@ -374,6 +390,7 @@ def run_benches(
     threshold: float,
     *,
     force_run: bool = False,
+    benchmark_filter: str | None = None,
 ) -> tuple[
     list[TargetFailure], list[TargetFailure], list[TargetFailure], list[BuiltBench]
 ]:
@@ -407,6 +424,7 @@ def run_benches(
     current_failures: list[TargetFailure] = []
     rerun_failures: list[TargetFailure] = []
     identical: list[BuiltBench] = []
+    filter_args = [benchmark_filter] if benchmark_filter is not None else []
     for head_bin in sorted(head_built, key=lambda b: (b.package, b.name)):
         key = (head_bin.package, head_bin.name)
         # Benchmark ids are only unique within a target, so a collision
@@ -416,7 +434,11 @@ def run_benches(
         ancestor_bin = ancestor_by_key.get(key)
         if ancestor_bin is None:
             rc = run_bench(
-                head_bin, ["--baseline-lenient", BASELINE], env, target_home, "current"
+                head_bin,
+                [*filter_args, "--baseline-lenient", BASELINE],
+                env,
+                target_home,
+                "current",
             )
             if rc is not None:
                 current_failures.append(TargetFailure(head_target_by_key[key], rc))
@@ -448,7 +470,7 @@ def run_benches(
         header_suffix = f" ancestor={ancestor_label} current={head_label}"
 
         ancestor_rc, head_rc = run_pair(
-            ancestor_bin, head_bin, env, target_home, [], "", header_suffix
+            ancestor_bin, head_bin, env, target_home, filter_args, "", header_suffix
         )
         if ancestor_rc is not None:
             ancestor_failures.append(
@@ -595,6 +617,10 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         default=None,
         help="build packages the closure prefilter predicts unchanged and fail when their binaries differ, defaults to on in scheduled CI runs and off in pull requests and locally",
     )
+    parser.add_argument(
+        "--filter",
+        help="Criterion regex selecting benchmark IDs within the chosen packages",
+    )
     args = parser.parse_args()
     if args.skip_ancestor and args.ancestor:
         parser.error("--ancestor has no effect with --skip-ancestor")
@@ -625,6 +651,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     if not args.skip_ancestor:
         ancestor = args.ancestor or resolve_ancestor()
         assert ancestor is not None
+        ancestor = ensure_commit_available(ancestor)
         print(f"--- Comparing against ancestor {ancestor}")
         force_run = bool(
             spawn.capture(
@@ -815,6 +842,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
                 results_root,
                 args.threshold,
                 force_run=force_run,
+                benchmark_filter=args.filter,
             )
             ancestor_failures = ancestor_build_failures + ancestor_run_failures
             current_failures = current_build_failures + current_run_failures
