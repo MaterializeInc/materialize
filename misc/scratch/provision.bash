@@ -24,7 +24,7 @@ DOCKER_VERSION=28.5.2
 # renovate: datasource=github-releases depName=docker/compose
 DOCKER_COMPOSE_VERSION=5.8.0
 # renovate: datasource=node-version depName=node
-NODE_VERSION=24.22.3
+NODE_VERSION=26.13.1
 # renovate: datasource=github-releases depName=derailed/k9s
 K9S_VERSION=v0.51.0
 # renovate: datasource=github-releases depName=kubernetes/kubernetes
