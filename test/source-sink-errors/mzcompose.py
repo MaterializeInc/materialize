@@ -13,6 +13,7 @@ Disruption and then checking the mz_internal.mz_*_statuses tables
 """
 
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from textwrap import dedent
@@ -132,6 +133,62 @@ class KafkaTransactionLogGreaterThan1:
 OVERSIZED_RECORD_BYTES = 100_000_000
 
 
+def stall_source_on_oversized_fetch(
+    c: Composition, topic: str, source_options: str = ""
+) -> None:
+    """Creates `source1` on `topic` and stalls it on a record over the fetch response limit."""
+    # The broker's message.max.bytes is below the record size, so raise the limit for
+    # this topic. The produce request stays under the broker's socket.request.max.bytes.
+    c.exec(
+        "kafka",
+        "kafka-topics",
+        "--bootstrap-server=localhost:9092",
+        "--create",
+        f"--topic={topic}",
+        "--config=max.message.bytes=104857600",
+    )
+    c.testdrive(dedent(f"""
+            > CREATE CONNECTION kafka_conn
+              TO KAFKA (BROKER '${{testdrive.kafka-addr}}', SECURITY PROTOCOL PLAINTEXT);
+
+            $ kafka-ingest topic=source-topic format=bytes
+            ABC
+
+            > CREATE SOURCE source1
+              FROM KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-source-topic-${{testdrive.seed}}'{source_options})
+
+            > CREATE TABLE source1_tbl FROM SOURCE source1 (REFERENCE "testdrive-source-topic-${{testdrive.seed}}")
+              FORMAT BYTES
+              ENVELOPE NONE
+
+            > SELECT count(*) FROM source1_tbl
+            1
+            """))
+    c.exec(
+        "kafka",
+        "kafka-producer-perf-test",
+        f"--topic={topic}",
+        "--num-records=1",
+        f"--record-size={OVERSIZED_RECORD_BYTES}",
+        "--throughput=-1",
+        "--producer-props",
+        "bootstrap.servers=localhost:9092",
+        "max.request.size=104857600",
+        "buffer.memory=209715200",
+        env_extra={"KAFKA_HEAP_OPTS": "-Xmx1g"},
+    )
+    # The source may halt and restart after the error, so check the history instead of the
+    # current status.
+    c.testdrive(dedent("""
+            $ set-sql-timeout duration=120s
+            > SELECT bool_or(error ~* 'receive.message.max.bytes')
+              FROM mz_internal.mz_source_status_history
+              JOIN mz_sources ON mz_sources.id = source_id
+              WHERE name = 'source1' AND status = 'stalled'
+            true
+            """))
+
+
 @dataclass
 class KafkaOversizedFetchResponse:
     name: str
@@ -154,56 +211,7 @@ class KafkaOversizedFetchResponse:
             ),
         ):
             c.up("kafka", "materialized")
-            # The broker's message.max.bytes is below the record size, so raise the limit for
-            # this topic. The produce request stays under the broker's socket.request.max.bytes.
-            c.exec(
-                "kafka",
-                "kafka-topics",
-                "--bootstrap-server=localhost:9092",
-                "--create",
-                f"--topic={topic}",
-                "--config=max.message.bytes=104857600",
-            )
-            c.testdrive(dedent("""
-                    > CREATE CONNECTION kafka_conn
-                      TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT);
-
-                    $ kafka-ingest topic=source-topic format=bytes
-                    ABC
-
-                    > CREATE SOURCE source1
-                      FROM KAFKA CONNECTION kafka_conn (TOPIC 'testdrive-source-topic-${testdrive.seed}')
-
-                    > CREATE TABLE source1_tbl FROM SOURCE source1 (REFERENCE "testdrive-source-topic-${testdrive.seed}")
-                      FORMAT BYTES
-                      ENVELOPE NONE
-
-                    > SELECT count(*) FROM source1_tbl
-                    1
-                    """))
-            c.exec(
-                "kafka",
-                "kafka-producer-perf-test",
-                f"--topic={topic}",
-                "--num-records=1",
-                f"--record-size={OVERSIZED_RECORD_BYTES}",
-                "--throughput=-1",
-                "--producer-props",
-                "bootstrap.servers=localhost:9092",
-                "max.request.size=104857600",
-                "buffer.memory=209715200",
-                env_extra={"KAFKA_HEAP_OPTS": "-Xmx1g"},
-            )
-            # The source may halt and restart after the error, so check the history instead of the
-            # current status.
-            c.testdrive(dedent("""
-                    $ set-sql-timeout duration=120s
-                    > SELECT bool_or(error ~* 'receive.message.max.bytes')
-                      FROM mz_internal.mz_source_status_history
-                      JOIN mz_sources ON mz_sources.id = source_id
-                      WHERE name = 'source1' AND status = 'stalled'
-                    true
-                    """))
+            stall_source_on_oversized_fetch(c, topic)
             # The source picks up the raised limit when its halt restarts it.
             c.testdrive(dedent(f"""
                     $ postgres-execute connection=postgres://mz_system:materialize@${{testdrive.materialize-internal-sql-addr}}
@@ -217,6 +225,70 @@ class KafkaOversizedFetchResponse:
                       FROM mz_internal.mz_source_statuses
                       WHERE name = 'source1'
                     running <null>
+                    """))
+
+
+@dataclass
+class KafkaOversizedFetchResponseTopicRecreated:
+    name: str
+
+    def run_test(self, c: Composition) -> None:
+        print(f"+++ Running disruption scenario {self.name}")
+        seed = random.randint(0, 256**4)
+        topic = f"testdrive-source-topic-{seed}"
+
+        c.up(Service("testdrive", idle=True))
+
+        with c.override(
+            Testdrive(
+                no_reset=True,
+                seed=seed,
+                kafka_url="kafka",
+                entrypoint_extra=["--initial-backoff=1s", "--backoff-factor=0"],
+            ),
+        ):
+            c.up("kafka", "materialized")
+            # The delay outlasts the test, so the reader stays halted and does not restart while
+            # the topic is recreated.
+            c.testdrive(dedent("""
+                    $ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+                    ALTER SYSTEM SET storage_suspend_and_restart_delay = '120s'
+                    """))
+            stall_source_on_oversized_fetch(
+                c, topic, ", TOPIC METADATA REFRESH INTERVAL '1s'"
+            )
+            c.exec(
+                "kafka",
+                "kafka-topics",
+                "--bootstrap-server=localhost:9092",
+                "--delete",
+                f"--topic={topic}",
+            )
+            # Topic deletion is asynchronous, so creation fails until it completes.
+            for _ in range(30):
+                created = c.exec(
+                    "kafka",
+                    "kafka-topics",
+                    "--bootstrap-server=localhost:9092",
+                    "--create",
+                    f"--topic={topic}",
+                    check=False,
+                )
+                if created.returncode == 0:
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError(f"failed to recreate topic {topic}")
+            # One record brings the topic back to the source's committed offset, below the two
+            # offsets it had. The running metadata fetcher sees the regression, but one started
+            # by a restart compares against the committed offset and accepts the topic.
+            c.testdrive(dedent("""
+                    $ kafka-ingest topic=source-topic format=bytes
+                    ABC
+
+                    $ set-sql-timeout duration=60s
+                    ! SELECT count(*) FROM source1_tbl
+                    regex:topic was (deleted|recreated)
                     """))
 
 
@@ -606,6 +678,9 @@ disruptions: list[Disruption] = [
     ),
     KafkaOversizedFetchResponse(
         name="oversized-fetch-response",
+    ),
+    KafkaOversizedFetchResponseTopicRecreated(
+        name="oversized-fetch-response-topic-recreated",
     ),
 ]
 
