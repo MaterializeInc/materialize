@@ -18,11 +18,11 @@ if [ "${KUBERNETES_SERVICE_HOST:-}" ]; then
     rm -rf /tmp/ssh-tunnel-key??????
 fi
 
-if [ -z "${MZ_EAT_MY_DATA:-}" ]; then
-    unset LD_PRELOAD
-else
-    export LD_PRELOAD=libeatmydata.so
-fi
+# Falsy values match is_truthy in src/materialized/ci/entrypoint.sh.
+case "${MZ_EAT_MY_DATA:-0}" in
+    0|no|false) unset LD_PRELOAD ;;
+    *) export LD_PRELOAD=libeatmydata.so ;;
+esac
 
 # Exit code of mz_ore::restart_in_place!, which environmentd uses only for
 # halts that are safe to repeat inside this container. Restarting here avoids
