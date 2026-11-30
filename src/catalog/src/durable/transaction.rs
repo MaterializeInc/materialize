@@ -4087,17 +4087,18 @@ where
     /// Returns an error if the uniqueness check failed or the key already exists.
     fn insert(&mut self, k: K, v: V, ts: Timestamp) -> Result<(), DurableCatalogError> {
         let mut violation = None;
-        let uniqueness_violation = self.uniqueness_check.as_ref().map(|check| check.violation);
-        self.for_values(|for_k, for_v| {
-            if &k == for_k {
-                violation = Some(DurableCatalogError::DuplicateKey);
-            }
-            if let Some(uniqueness_violation) = uniqueness_violation {
-                if uniqueness_violation(for_v, &v) {
+        if let Some(check) = &self.uniqueness_check {
+            self.for_values(|for_k, for_v| {
+                if &k == for_k {
+                    violation = Some(DurableCatalogError::DuplicateKey);
+                }
+                if (check.violation)(for_v, &v) {
                     violation = Some(DurableCatalogError::UniquenessViolation);
                 }
-            }
-        });
+            });
+        } else if self.get(&k).is_some() {
+            violation = Some(DurableCatalogError::DuplicateKey);
+        }
         if let Some(violation) = violation {
             return Err(violation);
         }
@@ -4423,6 +4424,41 @@ mod tests {
                 assert!(result.is_err());
             } else {
                 assert_ok!(result.unwrap());
+            }
+        }
+    }
+
+    #[mz_ore::test]
+    fn key_only_insert_matches_transaction_state() {
+        for initial in [BTreeMap::new(), BTreeMap::from([(0, "a".to_owned())])] {
+            for mut sequence in 0..6usize.pow(5) {
+                let mut expected = initial.clone();
+                let mut table = TableTransaction::from_shared(Arc::new(initial.clone()));
+                for ts in 0..5 {
+                    let op = sequence % 6;
+                    sequence /= 6;
+                    let key = op % 2;
+                    match op / 2 {
+                        0 => {
+                            let result = table.insert(key, "a".to_owned(), ts);
+                            if expected.contains_key(&key) {
+                                assert!(matches!(result, Err(DurableCatalogError::DuplicateKey)));
+                            } else {
+                                result.unwrap();
+                                expected.insert(key, "a".to_owned());
+                            }
+                        }
+                        1 => {
+                            let previous = table.set(key, Some("b".to_owned()), ts).unwrap();
+                            assert_eq!(previous, expected.insert(key, "b".to_owned()));
+                        }
+                        2 => {
+                            assert_eq!(table.delete_by_key(key, ts), expected.remove(&key));
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(table.items_cloned(), expected);
+                }
             }
         }
     }
