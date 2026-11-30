@@ -84,3 +84,4 @@
 | Remove the branch-added query statistics result matrix | Denied: keep the active test. The inherited cardinality.slt halts before its first query | 0 |
 | Remove the adapter-only restart harness test, keeping the dedicated adapter-loss integration workflow | Approved and committed. Local bootstrap passed. Scratch lacked rustc before any adapter-loss assertion ran | 87 |
 | Remove the peer-declared replica and metric plan test, restoring the ten inherited builtin cluster tests unchanged | Approved and committed | 122 |
+| Remove two synthetic catalog update tests for written plans and compaction bounds, preserving the four ported state-machine tests | Approved and committed | 69 |
