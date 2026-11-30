@@ -163,6 +163,8 @@ fn missing_blob_error(
         "batch fetcher could not fetch batch part {}: {}",
         blob_key, diagnosis
     );
+    // The `ErrorHandler` decides what the error does to the process, so only
+    // a lost lease is tagged here. `Halt` and `Panic` are reported untagged.
     match diagnosis.exit(expired_live_read) {
         MissingBlobExit::LeaseExpired => anyhow::Error::new(ReaderLeaseExpired(message)),
         MissingBlobExit::Halt | MissingBlobExit::Panic => anyhow!(message),

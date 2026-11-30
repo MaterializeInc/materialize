@@ -357,9 +357,7 @@ pub enum MissingBlobDiagnosis {
     },
 }
 
-/// How a fetch that found its part's blob missing should fail. Only
-/// `fetch_leased_part` exits as the variant says; `shard_source` reports every
-/// variant through its `ErrorHandler`.
+/// How a fetch that found its part's blob missing should fail.
 #[derive(Debug)]
 pub(crate) enum MissingBlobExit {
     /// Halt with [READER_LEASE_EXPIRED_EXIT_CODE].
@@ -379,8 +377,9 @@ impl MissingBlobDiagnosis {
                 MissingBlobExit::LeaseExpired
             }
             MissingBlobDiagnosis::ShardTombstoned { .. } => MissingBlobExit::Halt,
-            // `Unknown` usually means a consensus partition, which can also cost
-            // the lease, but we can't confirm that here, so it panics like a bug.
+            // `Unknown` means the state refresh timed out, for example because this
+            // process is partitioned from consensus. That can also cost the lease,
+            // but we can't confirm it here, so it is classed as a bug.
             MissingBlobDiagnosis::LeasePresent { .. } | MissingBlobDiagnosis::Unknown { .. } => {
                 MissingBlobExit::Panic
             }
