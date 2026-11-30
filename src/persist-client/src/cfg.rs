@@ -764,8 +764,8 @@ pub(crate) const BLOB_READ_TIMEOUT: Config<Duration> = Config::new(
 /// [`ShardMetricsExport`] values.
 ///
 /// Read on every metrics scrape, so a change takes effect on the next scrape.
-/// A scrape reads it twice, once collecting the aggregates and once filtering
-/// the families, so a change between the two mixes the modes for that scrape.
+/// Collection and filtering read it independently, so a change during a scrape
+/// can mix export modes for that scrape.
 pub const SHARD_METRICS: Config<&'static str> = Config::new(
     "persist_shard_metrics",
     ShardMetricsExport::default().as_str(),
