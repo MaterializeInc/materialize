@@ -65,3 +65,4 @@
 | Remove the branch-added two-adapter storage usage claims test, preserving the five inherited usage tests | Approved and committed | 158 |
 | Remove the competing builtin history pruners test and its exclusive failpoints, retaining inherited retention tests | Approved and committed | 376 |
 | Remove the fixed-refresh DDL race fixture and its exclusive optimizer pause, preserving the materialized-view SQL tests | Approved and committed | 344 |
+| Remove the branch-added catalog certification snapshot-count test, preserving SQL and HTTP execution paths | Approved and committed | 117 |
