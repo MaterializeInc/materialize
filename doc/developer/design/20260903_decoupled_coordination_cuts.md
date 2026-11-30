@@ -81,3 +81,5 @@
 | Remove two branch-added WAL writer adoption tests, retaining inherited shard registration, race, and stress cases | Approved and committed | 65 |
 | Remove the branch-added strict index-drop SQLLogicTest matrix, retaining the live testdrive fixture and ports | Approved and committed | 193 |
 | Remove the branch-added metric sink descriptor collision fixture, preserving the relocated base tests | Approved and committed | 47 |
+| Remove the branch-added query statistics result matrix | Denied: keep the active test. The inherited cardinality.slt halts before its first query | 0 |
+| Remove the adapter-only restart harness test, keeping the dedicated adapter-loss integration workflow | Approved and committed. Local bootstrap passed. Scratch lacked rustc before any adapter-loss assertion ran | 87 |
