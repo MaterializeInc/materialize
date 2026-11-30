@@ -10,8 +10,6 @@
 # Check written-plan dependencies across clusters. Also inspect the running
 # reader on the single-replica cluster: a rewritten recovery plan alone would
 # not prove that the replica released its original import.
-#
-# test/sqllogictest/drop_index_dependents.slt covers the error messages.
 
 $ set-arg-default single-replica-cluster=quickstart
 
