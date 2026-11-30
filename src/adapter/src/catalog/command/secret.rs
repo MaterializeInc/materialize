@@ -217,6 +217,19 @@ impl SecretStatement {
     }
 }
 
+pub(crate) fn plan_alter(
+    state: &CatalogState,
+    statement: &Statement<Raw>,
+    params: &Params,
+    session: &SessionMeta,
+) -> Result<(mz_sql::plan::AlterSecretPlan, Vec<PlanNotice>), AdapterError> {
+    let (plan, _, notices) = super::plan_command(state, statement, params, session)?;
+    let Plan::AlterSecret(plan) = plan else {
+        return Err(AdapterError::Unsupported("non-ALTER SECRET intent"));
+    };
+    Ok((plan, notices))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

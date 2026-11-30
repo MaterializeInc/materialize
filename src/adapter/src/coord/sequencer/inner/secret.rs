@@ -20,12 +20,12 @@ use mz_ssh_util::keys::SshKeyPairSet;
 use tracing::{Instrument, Span};
 
 use crate::coord::{
-    AlterSecret, Coordinator, Message, PlanValidity, RotateKeysSecretEnsure,
-    RotateKeysSecretFinish, SecretStage, StageResult, Staged,
+    Coordinator, Message, PlanValidity, RotateKeysSecretEnsure, RotateKeysSecretFinish,
+    SecretStage, StageResult, Staged,
 };
 use crate::optimize::dataflows::{EvalTime, ExprPrep, ExprPrepOneShot};
 use crate::session::Session;
-use crate::{AdapterError, ExecuteContext, ExecuteResponse, catalog};
+use crate::{AdapterError, AdapterNotice, ExecuteContext, ExecuteResponse, catalog};
 
 impl Staged for SecretStage {
     type Ctx = ExecuteContext;
@@ -34,7 +34,6 @@ impl Staged for SecretStage {
         match self {
             SecretStage::RotateKeysFinish(stage) => &mut stage.validity,
             SecretStage::RotateKeysEnsure(stage) => &mut stage.validity,
-            SecretStage::Alter(stage) => &mut stage.validity,
         }
     }
 
@@ -48,7 +47,6 @@ impl Staged for SecretStage {
             SecretStage::RotateKeysFinish(stage) => {
                 coord.rotate_keys_finish(ctx.session(), stage).await
             }
-            SecretStage::Alter(stage) => coord.alter_secret(ctx.session(), stage.plan),
         }
     }
 
@@ -128,49 +126,57 @@ impl Coordinator {
         Ok(Vec::from(payload))
     }
 
-    #[instrument]
-    pub(crate) async fn sequence_alter_secret(
-        &mut self,
-        ctx: ExecuteContext,
-        plan: plan::AlterSecretPlan,
-    ) {
-        // Notably this does not include `plan.id` in `dependency_ids` because `alter_secret()` just
-        // calls `ensure()` and returns a success result to the client. If there's a concurrent
-        // delete of the secret, the persisted secret is in an unknown state (but will be cleaned up
-        // if needed at next envd boot), but we will still return success.
-        let validity = PlanValidity::new(
-            self.catalog(),
-            BTreeSet::new(),
-            None,
-            None,
-            ctx.session().role_metadata().clone(),
-        );
-        let stage = SecretStage::Alter(AlterSecret { validity, plan });
-        self.sequence_staged(ctx, Span::current(), stage).await;
-    }
-
-    #[instrument]
-    fn alter_secret(
+    pub(in crate::coord) fn sequence_alter_secret_command(
         &self,
-        session: &Session,
-        plan: plan::AlterSecretPlan,
-    ) -> Result<StageResult<Box<SecretStage>>, AdapterError> {
-        let plan::AlterSecretPlan { id, mut secret_as } = plan;
-        let caching_secrets_reader = self.caching_secrets_reader.clone();
-        let secrets_controller = Arc::clone(&self.secrets_controller);
-        let payload = self.extract_secret(session, &mut secret_as)?;
-        let contents = std::str::from_utf8(&payload).expect("validated as UTF-8 by extract_secret");
-        self.check_secret_content_guards_of_dependents(id, contents)?;
-        let span = Span::current();
-        Ok(StageResult::HandleRetire(mz_ore::task::spawn(
-            || "alter secret ensure",
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let (plan, notices) = match catalog::command::secret::plan_alter(
+            self.catalog().state(),
+            &statement,
+            &params,
+            &ctx.session().meta(),
+        ) {
+            Ok(compiled) => compiled,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        let plan = plan::Plan::AlterSecret(plan);
+        if let Err(error) = self.prepare_command_execution(&mut ctx, &plan) {
+            return ctx.retire(Err(error));
+        }
+        let plan::Plan::AlterSecret(plan::AlterSecretPlan { id, mut secret_as }) = plan else {
+            unreachable!("ALTER SECRET plan");
+        };
+        let payload = match self.extract_secret(ctx.session(), &mut secret_as) {
+            Ok(payload) => payload,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        let contents = std::str::from_utf8(&payload).expect("validated secret UTF-8");
+        if let Err(error) = self.check_secret_content_guards_of_dependents(id, contents) {
+            return ctx.retire(Err(error));
+        }
+        ctx.session()
+            .add_notices(notices.into_iter().map(AdapterNotice::PlanNotice));
+        let request =
+            catalog::command::secret::SecretWrite::new(id, mz_ore::secure::Zeroizing::new(payload));
+        let controller = Arc::clone(&self.secrets_controller);
+        let reader = self.caching_secrets_reader.clone();
+        // Admission is the permission/guard boundary. The overwrite is not canceled
+        // or replayed, and concurrent DROP can still leave an orphan until restart.
+        mz_ore::task::spawn(
+            || "alter_secret_effect",
             async move {
-                secrets_controller.ensure(id, &payload).await?;
-                caching_secrets_reader.invalidate(id);
-                Ok(ExecuteResponse::AlteredObject(ObjectType::Secret))
+                let response = request.clone().execute(controller.as_ref(), &reader).await;
+                ctx.retire(
+                    request
+                        .accept(response)
+                        .map(|()| ExecuteResponse::AlteredObject(ObjectType::Secret)),
+                );
             }
-            .instrument(span),
-        )))
+            .instrument(Span::current()),
+        );
     }
 
     #[instrument]

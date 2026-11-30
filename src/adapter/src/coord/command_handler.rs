@@ -1485,6 +1485,10 @@ impl Coordinator {
                 .await;
             return;
         }
+        if matches!(&*stmt, Statement::AlterSecret(_)) {
+            self.sequence_alter_secret_command(ctx, stmt, params);
+            return;
+        }
         if matches!(&*stmt, Statement::CreateSecret(_)) {
             self.sequence_create_secret_command(ctx, stmt, params).await;
             return;

@@ -154,7 +154,7 @@ async fn catalog_preparation_test_pause(name: &'static str) {
 
 impl Coordinator {
     /// Sets allowed responses and checks read-only and execution-cluster restrictions.
-    fn prepare_command_execution(
+    pub(super) fn prepare_command_execution(
         &self,
         ctx: &mut ExecuteContext,
         plan: &mz_sql::plan::Plan,

@@ -147,11 +147,6 @@ impl Coordinator {
                     let _ = internal_cmd_tx.send(next.message(ctx, parent_span));
                 });
             }
-            StageResult::HandleRetire(handle) => {
-                self.handle_spawn(ctx, handle, cancel_enabled, move |ctx, resp| {
-                    ctx.retire(Ok(resp));
-                });
-            }
             StageResult::Response(resp) => {
                 ctx.retire(Ok(resp));
             }
