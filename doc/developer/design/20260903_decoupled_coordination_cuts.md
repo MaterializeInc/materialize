@@ -52,3 +52,4 @@
 | Remove the branch-added DDL commit response fixture, retaining inherited session parameter protocol coverage | Approved and committed | 158 |
 | Remove two branch-added storage bootstrap registration batch tests, keeping catalog-backed writer recovery coverage | Approved and committed | 84 |
 | Remove two branch-added cluster policy retry tests and their preparation fixture, retaining the inherited audit-reason test | Approved and committed | 179 |
+| Remove the two branch-added timestamp selection unit tests, preserving inherited SQL timestamp coverage | Approved and committed | 148 |
