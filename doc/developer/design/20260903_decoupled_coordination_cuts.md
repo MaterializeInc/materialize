@@ -67,3 +67,4 @@
 | Remove the fixed-refresh DDL race fixture and its exclusive optimizer pause, preserving the materialized-view SQL tests | Approved and committed | 344 |
 | Remove the branch-added catalog certification snapshot-count test, preserving SQL and HTTP execution paths | Approved and committed | 117 |
 | Remove the branch-added pre-installation timeline protection test, keeping durable read-protection coverage and the ported comment ID collision test | Approved and committed | 192 |
+| Remove the synthetic plan introspection fixture while keeping the real-plan integration test and inherited SQL suites | Approved and committed | 441 |
