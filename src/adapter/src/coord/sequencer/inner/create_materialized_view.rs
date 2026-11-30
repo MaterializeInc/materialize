@@ -732,7 +732,6 @@ impl Coordinator {
                         }
                     };
 
-                    fail::fail_point!("create_materialized_view_optimization_complete");
                     Ok(Box::new(stage))
                 })
             },
