@@ -78,3 +78,4 @@
 | Remove the branch-added local test-driver subprocess cleanup fixture, retaining group cleanup and the driver workflows | Approved as autonomous batch and committed | 69 |
 | Remove the staged-batch WAL retry test and its private gated consensus backend, retaining inherited WAL retry, conflict and stress tests | Approved and committed | 171 |
 | Remove the branch-added cross-shard cleanup and restart fixture, retaining inherited WAL cleanup, retry and contention tests | Approved as autonomous batch and committed | 108 |
+| Remove two branch-added WAL writer adoption tests, retaining inherited shard registration, race, and stress cases | Approved and committed | 65 |
