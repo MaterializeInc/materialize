@@ -57,8 +57,6 @@ use tracing::{debug, info};
 
 #[path = "sql/comment_id_collision.rs"]
 mod comment_id_collision;
-#[path = "sql/index_timeline.rs"]
-mod index_timeline;
 
 /// A peer index selected only in another namespace must not block unrelated compute
 /// installation or SQL. Both indexes are admitted at birth, and retention advances
