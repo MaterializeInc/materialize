@@ -11,6 +11,8 @@
 Test that `CREATE SECRET` and using secrets works using a local file for storage.
 """
 
+# DNM: Selects this composition's Nightly step.
+
 from materialize.mzcompose.composition import Composition
 from materialize.mzcompose.services.materialized import Materialized
 from materialize.mzcompose.services.testdrive import Testdrive

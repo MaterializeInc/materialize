@@ -10,6 +10,7 @@
 
 from typing import Literal, TypedDict
 
+# DNM: Selects the Nightly steps of compositions importing this module.
 from materialize.mzcompose.service import (
     Service,
     ServiceConfig,
