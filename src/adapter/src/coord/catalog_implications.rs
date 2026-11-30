@@ -1295,19 +1295,32 @@ impl Coordinator {
         table_collections_to_create: BTreeMap<GlobalId, CollectionDescription>,
         execution_timestamps_to_set: BTreeSet<StatementLoggingId>,
     ) -> Result<(), AdapterError> {
+        let stage_metrics = self.metrics.table_write_stage_seconds.clone();
+        let timer = |stage| {
+            stage_metrics
+                .with_label_values(&["setup", stage])
+                .start_timer()
+        };
+        let _service = timer("service");
         // Storage filters table catalog items that are not managed by txn-wal.
         let table_ids: Vec<GlobalId> = table_collections_to_create.keys().copied().collect();
         let collections = table_collections_to_create.into_iter().collect_vec();
 
         // Confirm leadership after allocating the collections' initial timestamp.
-        let write_ts = self.get_local_write_ts().await;
+        let write_ts = {
+            let _timer = timer("timestamp");
+            self.get_local_write_ts().await
+        };
         let register_ts = write_ts.timestamp;
+        let catalog_timer = timer("catalog_upper");
         self.catalog
             .advance_upper(write_ts.advance_to)
             .await
             .unwrap_or_terminate("unable to advance catalog upper");
+        drop(catalog_timer);
 
         {
+            let _timer = timer("storage_collections");
             let storage_metadata = self.catalog.state().storage_metadata();
             self.controller
                 .storage
@@ -1318,16 +1331,20 @@ impl Coordinator {
 
         // Registration can choose a later timestamp than the collections' initial since. Reads
         // remain above the applied registration timestamp.
-        let registrations = self
-            .controller
-            .storage
-            .table_registrations(table_ids)
-            .unwrap_or_terminate("cannot fail to look up table registrations");
+        let registrations = {
+            let _timer = timer("registration_lookup");
+            self.controller
+                .storage
+                .table_registrations(table_ids)
+                .unwrap_or_terminate("cannot fail to look up table registrations")
+        };
         let table_ts = if registrations.is_empty() {
             // Without txn-wal registration, this timestamp still makes the collections readable.
+            let _timer = timer("apply_write");
             self.apply_local_write(register_ts).await;
             register_ts
         } else {
+            let _timer = timer("registration");
             self.register_tables_via_committer(registrations).await
         };
 

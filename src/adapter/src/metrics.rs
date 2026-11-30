@@ -82,6 +82,7 @@ pub struct Metrics {
     pub catalog_transact_phase_seconds: HistogramVec,
     pub apply_catalog_implications_seconds: Histogram,
     pub group_commit_catalog_upper_seconds: Histogram,
+    pub table_write_stage_seconds: HistogramVec,
     pub occ_retry_count: HistogramVec,
     pub by_cluster: ClusterLabeledMetrics,
 }
@@ -333,6 +334,12 @@ impl Metrics {
                 name: "mz_group_commit_catalog_upper_seconds",
                 help: "The time it takes to advance the catalog shard upper for a txns-shard write (group commits and table register/forget).",
                 buckets: histogram_seconds_buckets(0.001, 32.0),
+            )),
+            table_write_stage_seconds: registry.register(metric!(
+                name: "mz_table_write_stage_seconds",
+                help: "Elapsed wall time of table lifecycle stages, including canceled waits. Queue observations are per admitted request, service observations per batch. Service includes its inner stages, and timestamp, catalog_upper and worker stages repeat on conflicts. Worker includes worker queueing and execution.",
+                var_labels: ["operation", "stage"],
+                buckets: histogram_seconds_buckets(0.000_128, 32.0),
             )),
             occ_retry_count: registry.register(metric!(
                 name: "mz_occ_read_then_write_retry_count",

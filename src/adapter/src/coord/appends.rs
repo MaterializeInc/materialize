@@ -197,10 +197,12 @@ pub(crate) enum TableWriteCmd {
     GroupCommit(GroupCommitRequest),
     TimestampedWrite(TimestampedWriteRequest),
     Register {
+        enqueued_at: Instant,
         tables: Vec<TableRegistration>,
         result: oneshot::Sender<Timestamp>,
     },
     Forget {
+        enqueued_at: Instant,
         ids: Vec<GlobalId>,
         result: oneshot::Sender<Timestamp>,
     },
@@ -215,6 +217,7 @@ pub(crate) enum TableWriteCmd {
 /// handle is already gone trips an assert in the storage controller and takes
 /// the process down.
 pub(crate) struct TimestampedWriteRequest {
+    pub(crate) enqueued_at: Instant,
     pub(crate) appends: Vec<(GlobalId, Vec<TableData>)>,
     pub(crate) target_timestamp: Timestamp,
     pub(crate) result: InternalWriteResponder,
@@ -223,6 +226,7 @@ pub(crate) struct TimestampedWriteRequest {
 
 /// A group commit staged on the coordinator loop for the [`GroupCommitter`].
 pub(crate) struct GroupCommitRequest {
+    enqueued_at: Instant,
     /// Appends resolved to their latest [`GlobalId`]. Empty for a keepalive.
     appends: Vec<(GlobalId, Vec<TableData>)>,
     responses: Vec<CompletedClientTransmitter>,
@@ -238,6 +242,7 @@ pub(crate) struct GroupCommitRequest {
 impl GroupCommitRequest {
     fn merge(&mut self, other: GroupCommitRequest) {
         let GroupCommitRequest {
+            enqueued_at: _,
             appends,
             responses,
             statement_logging_ids,
@@ -284,12 +289,40 @@ enum TxnsWriteAttempt {
 }
 
 impl GroupCommitter {
+    fn stage_timer(
+        &self,
+        operation: &'static str,
+        stage: &'static str,
+    ) -> prometheus::HistogramTimer {
+        self.metrics
+            .table_write_stage_seconds
+            .with_label_values(&[operation, stage])
+            .start_timer()
+    }
+
+    fn observe_queue(&self, operation: &'static str, enqueued_at: Instant) {
+        self.metrics
+            .table_write_stage_seconds
+            .with_label_values(&[operation, "queue"])
+            .observe(enqueued_at.elapsed().as_secs_f64());
+    }
+
     async fn run(mut self) {
         while let Some(cmd) = self.rx.recv().await {
             // `commit` may pull a non-mergeable command off the queue while it waits in the
             // throttle. Process it before receiving anew, to preserve queue order.
             let mut next = Some(cmd);
             while let Some(cmd) = next.take() {
+                let (operation, enqueued_at) = match &cmd {
+                    TableWriteCmd::GroupCommit(request) => ("append", request.enqueued_at),
+                    TableWriteCmd::TimestampedWrite(request) => {
+                        ("timestamped_append", request.enqueued_at)
+                    }
+                    TableWriteCmd::Register { enqueued_at, .. } => ("register", *enqueued_at),
+                    TableWriteCmd::Forget { enqueued_at, .. } => ("forget", *enqueued_at),
+                };
+                self.observe_queue(operation, enqueued_at);
+                let _service = self.stage_timer(operation, "service");
                 match cmd {
                     TableWriteCmd::GroupCommit(request) => {
                         let span = request.span.clone();
@@ -309,9 +342,9 @@ impl GroupCommitter {
                             return;
                         }
                     }
-                    TableWriteCmd::Register { tables, result } => {
+                    TableWriteCmd::Register { tables, result, .. } => {
                         let Some(write_ts) = self
-                            .write_to_txns(None, |ts, _advance_to| {
+                            .write_to_txns("register", None, |ts, _advance_to| {
                                 self.table_write_handle.register(ts, tables.clone())
                             })
                             .await
@@ -320,9 +353,9 @@ impl GroupCommitter {
                         };
                         let _ = result.send(write_ts.timestamp);
                     }
-                    TableWriteCmd::Forget { ids, result } => {
+                    TableWriteCmd::Forget { ids, result, .. } => {
                         let Some(write_ts) = self
-                            .write_to_txns(None, |ts, _advance_to| {
+                            .write_to_txns("forget", None, |ts, _advance_to| {
                                 self.table_write_handle.forget(ts, ids.clone())
                             })
                             .await
@@ -358,13 +391,17 @@ impl GroupCommitter {
     /// `Break` means the table worker shut down.
     async fn commit_timestamped(&self, request: TimestampedWriteRequest) -> ControlFlow<(), ()> {
         let TimestampedWriteRequest {
+            enqueued_at: _,
             appends,
             target_timestamp,
             result,
             span: _,
         } = request;
 
-        let oracle_write_ts = self.oracle.peek_write_ts().await;
+        let oracle_write_ts = {
+            let _timer = self.stage_timer("timestamped_append", "timestamp");
+            self.oracle.peek_write_ts().await
+        };
         if target_timestamp <= oracle_write_ts {
             result.send(WriteResult::TimestampPassed {
                 target_timestamp,
@@ -392,6 +429,7 @@ impl GroupCommitter {
         match self
             .attempt_write_to_txns(
                 &write_ts,
+                "timestamped_append",
                 Some(&self.metrics.append_table_duration_seconds),
                 |ts, advance_to| self.table_write_handle.append(ts, advance_to, appends),
             )
@@ -432,6 +470,7 @@ impl GroupCommitter {
     /// Returns `None` when the table write worker shuts down.
     async fn write_to_txns(
         &self,
+        operation: &'static str,
         op_duration_metric: Option<&prometheus::Histogram>,
         mut op: impl FnMut(Timestamp, Timestamp) -> oneshot::Receiver<Result<(), StorageError>>,
     ) -> Option<WriteTimestamp> {
@@ -445,14 +484,20 @@ impl GroupCommitter {
                 );
             }
             attempt += 1;
-            let write_ts = self.oracle.write_ts().await;
+            let write_ts = {
+                let _timer = self.stage_timer(operation, "timestamp");
+                self.oracle.write_ts().await
+            };
 
             // A post-fence retry has an advance frontier above this handle's stale upper, so the
             // advance inside reaches Persist and observes the fence.
             match self
-                .attempt_write_to_txns(&write_ts, op_duration_metric, |ts, advance_to| {
-                    op(ts, advance_to)
-                })
+                .attempt_write_to_txns(
+                    &write_ts,
+                    operation,
+                    op_duration_metric,
+                    |ts, advance_to| op(ts, advance_to),
+                )
                 .await
             {
                 TxnsWriteAttempt::Applied => return Some(write_ts),
@@ -481,9 +526,11 @@ impl GroupCommitter {
     async fn attempt_write_to_txns(
         &self,
         write_ts: &WriteTimestamp,
+        operation: &'static str,
         op_duration_metric: Option<&prometheus::Histogram>,
         op: impl FnOnce(Timestamp, Timestamp) -> oneshot::Receiver<Result<(), StorageError>>,
     ) -> TxnsWriteAttempt {
+        let catalog_timer = self.stage_timer(operation, "catalog_upper");
         let catalog_upper_start = Instant::now();
         self.catalog_upper
             .advance_upper(write_ts.advance_to)
@@ -493,8 +540,12 @@ impl GroupCommitter {
             .group_commit_catalog_upper_seconds
             .observe(catalog_upper_start.elapsed().as_secs_f64());
 
+        drop(catalog_timer);
         let op_start = Instant::now();
-        let op_res = op(write_ts.timestamp, write_ts.advance_to).await;
+        let op_res = {
+            let _timer = self.stage_timer(operation, "worker");
+            op(write_ts.timestamp, write_ts.advance_to).await
+        };
         if let Some(metric) = op_duration_metric {
             metric.observe(op_start.elapsed().as_secs_f64());
         }
@@ -521,6 +572,7 @@ impl GroupCommitter {
         // bounded `sleep` rather than a `pause`.
         fail::fail_point!("group_commit_before_apply_write");
 
+        let _timer = self.stage_timer(operation, "apply_write");
         self.oracle.apply_write(write_ts.timestamp).await;
 
         TxnsWriteAttempt::Applied
@@ -539,13 +591,17 @@ impl GroupCommitter {
         // select branch then, so the throttle sleep still runs instead of busy-looping.
         let mut rx_closed = false;
 
+        let throttle_timer = self.stage_timer("append", "throttle");
         // Throttle: keep the global write timeline from running ahead of the wall clock. The
         // peek and the sleep happen here in the committer task, so a slow oracle backend does
         // not stall the coordinator loop.
         loop {
             while deferred_cmd.is_none() {
                 match self.rx.try_recv() {
-                    Ok(TableWriteCmd::GroupCommit(other)) => request.merge(other),
+                    Ok(TableWriteCmd::GroupCommit(other)) => {
+                        self.observe_queue("append", other.enqueued_at);
+                        request.merge(other);
+                    }
                     Ok(other) => deferred_cmd = Some(other),
                     Err(_) => break,
                 }
@@ -570,7 +626,10 @@ impl GroupCommitter {
                 tokio::select! {
                     _ = &mut sleep => break,
                     cmd = self.rx.recv(), if deferred_cmd.is_none() && !rx_closed => match cmd {
-                        Some(TableWriteCmd::GroupCommit(other)) => request.merge(other),
+                        Some(TableWriteCmd::GroupCommit(other)) => {
+                            self.observe_queue("append", other.enqueued_at);
+                            request.merge(other);
+                        }
                         Some(other) => deferred_cmd = Some(other),
                         None => rx_closed = true,
                     },
@@ -581,7 +640,9 @@ impl GroupCommitter {
             }
         }
 
+        drop(throttle_timer);
         let GroupCommitRequest {
+            enqueued_at: _,
             appends,
             responses,
             statement_logging_ids,
@@ -594,7 +655,7 @@ impl GroupCommitter {
 
         let append_metric = self.metrics.append_table_duration_seconds.clone();
         let Some(write_ts) = self
-            .write_to_txns(Some(&append_metric), |ts, advance_to| {
+            .write_to_txns("append", Some(&append_metric), |ts, advance_to| {
                 self.table_write_handle
                     .append(ts, advance_to, appends.clone())
             })
@@ -813,6 +874,7 @@ impl Coordinator {
 
         // Always enqueue keepalives so registered tables remain readable at the oracle read ts.
         let request = GroupCommitRequest {
+            enqueued_at: Instant::now(),
             appends,
             responses,
             statement_logging_ids,
@@ -870,7 +932,11 @@ impl Coordinator {
         let (tx, rx) = oneshot::channel();
         if self
             .group_committer_tx
-            .send(TableWriteCmd::Register { tables, result: tx })
+            .send(TableWriteCmd::Register {
+                enqueued_at: Instant::now(),
+                tables,
+                result: tx,
+            })
             .is_err()
         {
             halt!("group committer terminated before a table registration could be submitted");
@@ -886,7 +952,11 @@ impl Coordinator {
         let (tx, rx) = oneshot::channel();
         if self
             .group_committer_tx
-            .send(TableWriteCmd::Forget { ids, result: tx })
+            .send(TableWriteCmd::Forget {
+                enqueued_at: Instant::now(),
+                ids,
+                result: tx,
+            })
             .is_err()
         {
             halt!("group committer terminated before a table forget could be submitted");
@@ -1455,7 +1525,7 @@ mod tests {
             };
 
             let write_ts = committer
-                .write_to_txns(None, |ts, advance_to| {
+                .write_to_txns("append", None, |ts, advance_to| {
                     assert_eq!(advance_to, ts.step_forward());
                     handle.append(ts, advance_to, Vec::new())
                 })
@@ -1477,6 +1547,23 @@ mod tests {
                 "retry must use a fresh, larger timestamp: {attempts:?}"
             );
             assert_eq!(write_ts.timestamp, attempts[1]);
+
+            for (stage, count) in [
+                ("timestamp", 2),
+                ("catalog_upper", 2),
+                ("worker", 2),
+                ("apply_write", 1),
+            ] {
+                assert_eq!(
+                    committer
+                        .metrics
+                        .table_write_stage_seconds
+                        .with_label_values(&["append", stage])
+                        .get_sample_count(),
+                    count,
+                    "{stage} observations must follow attempts and successful writes"
+                );
+            }
 
             assert_eq!(oracle.apply_writes.load(Ordering::SeqCst), 1);
             assert_eq!(oracle.read_ts().await, write_ts.timestamp);
@@ -1518,7 +1605,7 @@ mod tests {
             };
 
             let write_ts = committer
-                .write_to_txns(None, |ts, advance_to| {
+                .write_to_txns("append", None, |ts, advance_to| {
                     handle.append(ts, advance_to, Vec::new())
                 })
                 .await
