@@ -99,19 +99,6 @@ impl CatalogTransactionState {
     pub(super) fn planning_revision(&self) -> u64 {
         self.revision
     }
-
-    #[cfg(test)]
-    pub(super) fn for_test(ops: Vec<Op>, revision: u64) -> Self {
-        Self {
-            preparation: CatalogPreparation::Complete,
-            ops,
-            revision,
-            incarnation: None,
-            initial_write_ts: None,
-            rewritten_objects: Vec::new(),
-            webhook_sources_to_restart: BTreeSet::new(),
-        }
-    }
 }
 
 // Expand around the awaited expression instead of owning another future. Catalog

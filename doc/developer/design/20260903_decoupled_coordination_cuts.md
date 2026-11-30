@@ -51,3 +51,4 @@
 | Remove eight adapter read-protection publication tests and their synthetic input helpers, retaining the cancellation test and live publication workflows | Approved and committed | 422 |
 | Remove the branch-added DDL commit response fixture, retaining inherited session parameter protocol coverage | Approved and committed | 158 |
 | Remove two branch-added storage bootstrap registration batch tests, keeping catalog-backed writer recovery coverage | Approved and committed | 84 |
+| Remove two branch-added cluster policy retry tests and their preparation fixture, retaining the inherited audit-reason test | Approved and committed | 179 |
