@@ -49,3 +49,4 @@
 | Remove the branch-added written metric plan test fixture while retaining the production plan builder and live workflows | Approved and committed | 386 |
 | Remove five branch-added standalone table writer tests and their test-only writer constructors, preserving catalog recovery and write-conflict tests | Approved and committed | 495 |
 | Remove eight adapter read-protection publication tests and their synthetic input helpers, retaining the cancellation test and live publication workflows | Approved and committed | 422 |
+| Remove the branch-added DDL commit response fixture, retaining inherited session parameter protocol coverage | Approved and committed | 158 |

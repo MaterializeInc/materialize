@@ -20,10 +20,6 @@ use crate::coord::{
 use crate::session::{DdlSideEffect, EndTransactionAction, Session};
 use crate::{AdapterError, ExecuteContext, catalog};
 
-#[cfg(test)]
-#[path = "ddl_commit_tests.rs"]
-mod tests;
-
 impl StagedContext for DdlCommitContext {
     fn session(&self) -> Option<&Session> {
         Some(self.0.session())
