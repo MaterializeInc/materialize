@@ -1402,16 +1402,24 @@ impl PartitionConsumer {
     }
 }
 
+/// The number of librdkafka errors a reader consumer keeps between drains.
+///
+/// librdkafka reports errors while the reader is not draining them, during rehydration and under
+/// backpressure, so the channel must be bounded. The value is arbitrary.
+///
+/// A full channel drops new errors, which delays the reader's reaction to them but does not
+/// prevent it. librdkafka suppresses an identical broker failure for 30 seconds and then reports
+/// it again, and by then a running reader has drained the channel. A fetch error cannot be dropped
+/// during rehydration, because partitions are assigned only after it finishes.
+const READER_ERROR_CAPACITY: usize = 64;
+
 /// An implementation of [`ConsumerContext`] that forwards statistics to the
 /// worker
 struct GlueConsumerContext {
     notificator: Arc<Notify>,
     stats_tx: crossbeam_channel::Sender<Jsonb>,
     inner: MzClientContext,
-    /// The errors `inner` records. The channel is unbounded and expected to stay small. The reader
-    /// drains it on every loop iteration, at least once per `kafka_poll_max_wait`, and each error is
-    /// one librdkafka log line. Limited testing with repeated oversized responses saw under two
-    /// errors per second.
+    /// The errors `inner` records, at most [`READER_ERROR_CAPACITY`] of them.
     errors: crossbeam_channel::Receiver<MzKafkaError>,
 }
 
@@ -1567,7 +1575,7 @@ impl ReaderConsumerSetup {
 
     async fn create(&self) -> Result<Arc<ReaderConsumer>, ContextCreationError> {
         let config_set = self.config.config.config_set();
-        let (inner, errors) = MzClientContext::with_errors();
+        let (inner, errors) = MzClientContext::with_bounded_errors(READER_ERROR_CAPACITY);
         let consumer: ReaderConsumer = self
             .connection
             .create_with_context(

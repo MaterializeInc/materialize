@@ -23,7 +23,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use anyhow::{Context, anyhow};
-use crossbeam::channel::{Receiver, Sender, unbounded};
+use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
 use mz_ore::collections::CollectionExt;
 use mz_ore::error::ErrorExt;
 use mz_ore::future::InTask;
@@ -79,7 +79,18 @@ impl MzClientContext {
     // `crossbeam` channel receivers can be cloned, but this is intended to be used as a mpsc,
     // until we upgrade to `1.72` and the std mpsc sender is `Sync`.
     pub fn with_errors() -> (Self, Receiver<MzKafkaError>) {
-        let (error_tx, error_rx) = unbounded();
+        Self::with_error_channel(unbounded())
+    }
+
+    /// Like [`MzClientContext::with_errors`], but the channel holds at most `capacity` errors.
+    /// Errors recorded while it is full are dropped.
+    pub fn with_bounded_errors(capacity: usize) -> (Self, Receiver<MzKafkaError>) {
+        Self::with_error_channel(bounded(capacity))
+    }
+
+    fn with_error_channel(
+        (error_tx, error_rx): (Sender<MzKafkaError>, Receiver<MzKafkaError>),
+    ) -> (Self, Receiver<MzKafkaError>) {
         let (statistics_tx, _) = watch::channel(Default::default());
         let ctx = Self {
             error_tx,
@@ -102,8 +113,8 @@ impl MzClientContext {
                 MzKafkaError::Internal(msg.to_owned())
             }
         };
-        // If no one cares about errors we drop them on the floor
-        let _ = self.error_tx.send(err);
+        // If no one cares about errors, or a bounded channel is full, we drop them on the floor
+        let _ = self.error_tx.try_send(err);
     }
 }
 
@@ -197,7 +208,10 @@ impl FromStr for MzKafkaError {
             Ok(Self::InvalidBrokerCertificate)
         } else if let Some((_prefix, inner)) = s.split_once("Send failed: ") {
             Ok(Self::ConnectionReset(inner.to_owned()))
-        } else if s.contains("increase receive.message.max.bytes") {
+        // NOTE: librdkafka checks the size of every response, in every connection state, so an
+        // endpoint that does not speak Kafka produces the same message during connection setup.
+        // Only a broker in state UP has sent a response that was too large.
+        } else if s.contains("increase receive.message.max.bytes") && s.contains("in state UP") {
             Ok(Self::ResponseTooLarge(s.to_owned()))
         // This must follow ResponseTooLarge, which contains "Receive failed: "
         } else if let Some((_prefix, inner)) = s.split_once("Receive failed: ") {
@@ -1219,6 +1233,32 @@ mod tests {
         assert_eq!(
             MzKafkaError::from_str(msg),
             Ok(MzKafkaError::ResponseTooLarge(msg.to_owned()))
+        );
+    }
+
+    #[mz_ore::test]
+    fn invalid_response_size_during_connection_setup_is_not_too_large() {
+        let msg = "b-1.example:9092/bootstrap: Receive failed: Invalid response size \
+            1213486160 (0..100000000): increase receive.message.max.bytes (after 3ms in state \
+            APIVERSION_QUERY)";
+        assert!(matches!(
+            MzKafkaError::from_str(msg),
+            Ok(MzKafkaError::ConnectionReset(_))
+        ));
+    }
+
+    #[mz_ore::test]
+    fn bounded_errors_drop_when_full() {
+        let (context, errors) = MzClientContext::with_bounded_errors(2);
+        for msg in ["first", "second", "third"] {
+            context.record_error(msg);
+        }
+        assert_eq!(
+            errors.try_iter().collect::<Vec<_>>(),
+            vec![
+                MzKafkaError::Internal("first".to_owned()),
+                MzKafkaError::Internal("second".to_owned()),
+            ]
         );
     }
 
