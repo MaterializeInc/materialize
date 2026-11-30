@@ -1368,6 +1368,128 @@ async fn test_cancel_replacement_unregisters_controller_watch() {
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_rotation_reauthorizes_after_read_before_overwrite() {
+    use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
+    use std::sync::atomic::AtomicUsize;
+
+    struct RemoveHooks;
+    impl Drop for RemoveHooks {
+        fn drop(&mut self) {
+            for name in [
+                "catalog_rotation_read_complete",
+                "catalog_rotation_read_ready",
+                "catalog_secret_write_complete",
+            ] {
+                fail::remove(name);
+            }
+        }
+    }
+    let directory = tempfile::tempdir().expect("secret fixture directory");
+    let server = test_util::TestHarness::default()
+        .data_directory(directory.path())
+        .with_system_parameter_default("enable_rbac_checks".into(), "true".into())
+        .start()
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let ddl = server
+            .connect()
+            .internal()
+            .await
+            .expect("connect DDL client");
+        for sql in [
+            "CREATE ROLE key_owner",
+            "CREATE ROLE next_owner",
+            "GRANT USAGE ON DATABASE materialize TO key_owner",
+            "GRANT USAGE ON SCHEMA public TO key_owner",
+            "CREATE CONNECTION rotation_admission TO SSH TUNNEL (HOST 'localhost', USER 'mz')",
+            "ALTER CONNECTION rotation_admission OWNER TO key_owner",
+        ] {
+            batch_execute(&ddl, Sql::new(sql)).await.expect(sql);
+        }
+        let id: String = query_one(
+            &ddl,
+            Sql::new("SELECT id FROM mz_connections WHERE name = 'rotation_admission'"),
+            &[],
+        )
+        .await
+        .expect("connection ID")
+        .get(0);
+        let path = directory.path().join("secrets").join(id);
+        let original = mz_ore::secure::Zeroizing::new(
+            tokio::fs::read(&path).await.expect("original key bytes"),
+        );
+        let client = server
+            .connect()
+            .user("key_owner")
+            .await
+            .expect("connect owner");
+        let _hooks = RemoveHooks;
+        let read_done = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(0));
+        fail::cfg("catalog_rotation_read_ready", "return").expect("hold read completion");
+        fail::cfg_callback("catalog_rotation_read_complete", {
+            let done = Arc::clone(&read_done);
+            move || {
+                done.store(true, Ordering::SeqCst);
+            }
+        })
+        .expect("observe read");
+        fail::cfg_callback("catalog_secret_write_complete", {
+            let writes = Arc::clone(&writes);
+            move || {
+                writes.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .expect("observe writes");
+        let rotation = task::spawn(|| "rotation authorization", async move {
+            batch_execute(
+                &client,
+                Sql::new("ALTER CONNECTION rotation_admission ROTATE KEYS"),
+            )
+            .await
+        })
+        .abort_on_drop();
+        while !read_done.load(Ordering::SeqCst) {
+            assert!(
+                !rotation.is_finished(),
+                "rotation ended before read completion"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        batch_execute(
+            &ddl,
+            Sql::new("ALTER CONNECTION rotation_admission OWNER TO next_owner"),
+        )
+        .await
+        .expect("transfer ownership before overwrite");
+        fail::remove("catalog_rotation_read_ready");
+        let PostgresError::Postgres(error) =
+            rotation.await.expect_err("ownership must be rechecked")
+        else {
+            panic!("expected PostgreSQL authorization error");
+        };
+        assert_eq!(
+            error.unwrap_db_error().code(),
+            &SqlState::INSUFFICIENT_PRIVILEGE
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            0,
+            "unauthorized rotation must not write"
+        );
+        let stored = mz_ore::secure::Zeroizing::new(
+            tokio::fs::read(&path).await.expect("unchanged key bytes"),
+        );
+        assert!(
+            stored.as_slice() == original.as_slice(),
+            "rejected rotation must preserve external keys"
+        );
+    })
+    .await
+    .expect("rotation authorization timed out");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_create_secret_cleans_up_after_publication_authorization_failure() {
     use mz_postgres_util::{PostgresError, Sql, batch_execute, query_one};
     use std::sync::atomic::AtomicUsize;

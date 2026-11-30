@@ -205,6 +205,35 @@ impl Coordinator {
         ctx.retire(Ok(Self::send_immediate_rows(row)));
     }
 
+    pub(super) async fn sequence_rotate_keys_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let command = catalog::command::connection::rotation::RotateKeysStatement::new(
+            statement,
+            params,
+            ctx.session().meta(),
+        );
+        let plan = match command.plan(self.catalog().state()) {
+            Ok(plan) => plan,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        if let Err(error) = self.prepare_command_execution(&mut ctx, &plan) {
+            return ctx.retire(Err(error));
+        }
+        self.sequence_ddl_commit(PendingDdlCommit::statement(
+            ctx,
+            crate::ExecuteResponse::AlteredObject(mz_sql::catalog::ObjectType::Connection),
+            vec![catalog::command::CatalogCommand::RotateKeys(Arc::new(
+                command,
+            ))],
+        ))
+        .await;
+    }
+
     pub(super) async fn sequence_create_secret_command(
         &mut self,
         mut ctx: ExecuteContext,
@@ -1614,6 +1643,7 @@ impl Coordinator {
         // after this handler starts durable commit.
         let secret_effect_started = pending.commands.iter().any(|command| match command {
             catalog::command::CatalogCommand::CreateSecret(command) => command.effect_started(),
+            catalog::command::CatalogCommand::RotateKeys(command) => command.effect_started(),
             _ => false,
         });
         if pending
@@ -1644,6 +1674,16 @@ impl Coordinator {
             {
                 Ok(()) => break Ok(()),
                 Err(catalog::CommandExecutionError::Error(error)) => break Err(error),
+                Err(catalog::CommandExecutionError::CompleteWithoutCommit { index }) => {
+                    assert!(matches!(
+                        pending.context,
+                        DdlCommitContext::Statement { .. }
+                    ));
+                    assert_eq!(pending.commands.len(), 1);
+                    assert_eq!(index, 0);
+                    break Ok(());
+                }
+
                 Err(catalog::CommandExecutionError::Pending { index, work }) => match work {
                     catalog::CommandWork::ReplacementFrontier(request) => {
                         assert!(matches!(
@@ -1831,6 +1871,7 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::Description(_)
                             | catalog::command::CatalogCommand::AlterConnection(_)
                             | catalog::command::CatalogCommand::CreateSecret(_)
+                            | catalog::command::CatalogCommand::RotateKeys(_)
                             | catalog::command::CatalogCommand::CreateConnection(_)
                             | catalog::command::CatalogCommand::CreateView(_)
                             | catalog::command::CatalogCommand::CreateTable(_)
@@ -1848,6 +1889,25 @@ impl Coordinator {
                             }
                         }
                     }
+                    catalog::CommandWork::RotationRead(request) => {
+                        let controller = Arc::clone(&self.secrets_controller);
+                        let tx = self.internal_cmd_tx.clone();
+                        let otel_ctx = OpenTelemetryContext::obtain();
+                        task::spawn(|| "ddl_rotation_read", async move {
+                            let response = request.execute(controller.as_ref()).await;
+                            fail::fail_point!("catalog_rotation_read_complete");
+                            catalog_preparation_test_pause("catalog_rotation_read_ready").await;
+                            pending.responses.insert(
+                                index, catalog::CommandResponse::RotationRead(response),
+                            );
+                            if let Err(error) = tx.send(Message::DdlCommandsReady {
+                                pending, otel_ctx, enqueued_at: Instant::now(),
+                            }) {
+                                warn!("internal_cmd_rx dropped before rotation read completed: {error:?}");
+                            }
+                        }.instrument(tracing::Span::current()));
+                        return;
+                    }
                     catalog::CommandWork::SecretWrite(request) => {
                         let controller = Arc::clone(&self.secrets_controller);
                         let secrets = self.caching_secrets_reader.clone();
@@ -1855,6 +1915,12 @@ impl Coordinator {
                         let otel_ctx = OpenTelemetryContext::obtain();
                         task::spawn(|| "ddl_secret_write", async move {
                             let response = request.execute(controller.as_ref(), &secrets).await;
+                            if matches!(
+                                &pending.commands[index],
+                                catalog::command::CatalogCommand::RotateKeys(_),
+                            ) {
+                                fail::fail_point!("rotate_keys_between_ensure_and_finish");
+                            }
                             fail::fail_point!("catalog_secret_write_complete");
                             catalog_preparation_test_pause("catalog_secret_write_ready").await;
                             pending.responses.insert(

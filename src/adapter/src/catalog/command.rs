@@ -78,6 +78,7 @@ pub enum CatalogCommand {
     CreateWebhook(Arc<webhook::WebhookStatement>),
     CreateConnection(Arc<connection::ConnectionStatement>),
     CreateSecret(Arc<secret::SecretStatement>),
+    RotateKeys(Arc<connection::rotation::RotateKeysStatement>),
     CreateView(Arc<view::ViewStatement>),
     CreateTable(Arc<table::TableStatement>),
     CreateCompute(Arc<compute::ComputeStatement>),
@@ -280,6 +281,7 @@ impl CatalogCommand {
                 Ok(CommandExecution::raw(Vec::new()))
             }
             Self::CreateSecret(command) => Arc::make_mut(command).compile(state, index, response),
+            Self::RotateKeys(command) => Arc::make_mut(command).compile(state, index, response),
             Self::CreateConnection(command) => {
                 use connection::CreateConnectionResolution;
                 let command = Arc::make_mut(command);
@@ -288,6 +290,7 @@ impl CatalogCommand {
                     Some(CommandResponse::SecretWrite(response)) => (None, Some(response)),
                     Some(
                         CommandResponse::Storage(_)
+                        | CommandResponse::RotationRead(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
@@ -348,6 +351,7 @@ impl CatalogCommand {
                     Some(
                         CommandResponse::Storage(_)
                         | CommandResponse::SecretWrite(_)
+                        | CommandResponse::RotationRead(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
@@ -404,6 +408,7 @@ impl CatalogCommand {
                     Some(
                         CommandResponse::Connection(_)
                         | CommandResponse::SecretWrite(_)
+                        | CommandResponse::RotationRead(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
@@ -444,6 +449,7 @@ impl CatalogCommand {
             Self::CreateView(command) => command.notices(),
             Self::CreateTable(command) => command.notices(),
             Self::CreateSecret(command) => command.notices(),
+            Self::RotateKeys(command) => command.notices(),
             Self::CreateCompute(command) => command.notices(),
             Self::CreateMaterializedView(command) => command.notices(),
             Self::DropObjects(command) => command.notices(),

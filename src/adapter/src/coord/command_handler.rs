@@ -1543,6 +1543,13 @@ impl Coordinator {
             return;
         }
         if matches!(&*stmt, Statement::AlterConnection(stmt)
+            if stmt.actions.iter().any(|action|
+                matches!(action, AlterConnectionAction::RotateKeys)))
+        {
+            self.sequence_rotate_keys_command(ctx, stmt, params).await;
+            return;
+        }
+        if matches!(&*stmt, Statement::AlterConnection(stmt)
             if !stmt.actions.iter().any(|action|
                 matches!(action, AlterConnectionAction::RotateKeys)))
         {

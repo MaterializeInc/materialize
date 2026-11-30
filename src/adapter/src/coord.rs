@@ -445,11 +445,6 @@ pub enum Message {
         span: Span,
         stage: MetricSinkStage,
     },
-    SecretStageReady {
-        ctx: ExecuteContext,
-        span: Span,
-        stage: SecretStage,
-    },
     ClusterStageReady {
         ctx: ExecuteContext,
         span: Span,
@@ -561,7 +556,6 @@ impl Message {
                 "introspection_subscribe_stage_ready"
             }
             Message::MetricSinkStageReady { .. } => "metric_sink_stage_ready",
-            Message::SecretStageReady { .. } => "secret_stage_ready",
             Message::ClusterStageReady { .. } => "cluster_stage_ready",
             Message::DrainStatementLog => "drain_statement_log",
             Message::PrivateLinkVpcEndpointEvents(_) => "private_link_vpc_endpoint_events",
@@ -828,24 +822,6 @@ pub struct MetricSinkFinish {
     global_lir_plan: optimize::metric_sink::GlobalLirPlan,
     cluster_id: ComputeInstanceId,
     replica_id: ReplicaId,
-}
-
-#[derive(Debug)]
-pub enum SecretStage {
-    RotateKeysEnsure(RotateKeysSecretEnsure),
-    RotateKeysFinish(RotateKeysSecretFinish),
-}
-
-#[derive(Debug)]
-pub struct RotateKeysSecretEnsure {
-    validity: PlanValidity,
-    id: CatalogItemId,
-}
-
-#[derive(Debug)]
-pub struct RotateKeysSecretFinish {
-    validity: PlanValidity,
-    ops: Vec<crate::catalog::Op>,
 }
 
 /// An enum describing which cluster to run a statement on.
