@@ -35,8 +35,8 @@ use tokio_postgres::tls::ChannelBinding;
 use tokio_rustls::TlsConnector;
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
-use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::{NameConstraints, SubjectAltName};
 
 macro_rules! bail_generic {
     ($err:expr $(,)?) => {
@@ -168,10 +168,15 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
         )
         .build()
         .map_err(|e| anyhow!("failed to build certificate verifier: {e}"))?;
+        // webpki checks name constraints against SANs only, so a CN match is
+        // unsafe below a constrained CA. Platform roots never get the
+        // fallback: publicly trusted leaves must carry a SAN.
+        let cn_fallback = !pinned.is_empty() && !pinned.iter().any(has_name_constraints);
         Arc::new(PostgresServerVerifier {
             webpki,
             pinned,
             verify_hostname,
+            cn_fallback,
         })
     } else {
         Arc::new(NoVerifier(provider.signature_verification_algorithms))
@@ -309,6 +314,9 @@ struct PostgresServerVerifier {
     /// directly, which covers self-signed `CA:TRUE` server certificates.
     pinned: Vec<CertificateDer<'static>>,
     verify_hostname: bool,
+    /// Whether verify-full may match the subject CN of a chain-validated leaf
+    /// that has no DNS SAN.
+    cn_fallback: bool,
 }
 
 impl ServerCertVerifier for PostgresServerVerifier {
@@ -320,22 +328,26 @@ impl ServerCertVerifier for PostgresServerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let result = if self.pinned.iter().any(|c| c == end_entity) {
+        let (result, cn_fallback) = if self.pinned.iter().any(|c| c == end_entity) {
             check_validity(end_entity, now)?;
             if !self.verify_hostname {
                 return Ok(ServerCertVerified::assertion());
             }
             let cert = ParsedCertificate::try_from(end_entity)?;
-            rustls::client::verify_server_name(&cert, server_name)
-                .map(|()| ServerCertVerified::assertion())
+            let result = rustls::client::verify_server_name(&cert, server_name)
+                .map(|()| ServerCertVerified::assertion());
+            // No issuer sits above a pinned certificate to constrain its name.
+            (result, true)
         } else {
-            self.webpki.verify_server_cert(
+            let result = self.webpki.verify_server_cert(
                 end_entity,
                 intermediates,
                 server_name,
                 ocsp_response,
                 now,
-            )
+            );
+            let constrained = intermediates.iter().any(has_name_constraints);
+            (result, self.cn_fallback && !constrained)
         };
         // NOTE: `WebPkiServerVerifier` checks the name only after the chain
         // has validated, so a name error implies an otherwise valid chain.
@@ -346,7 +358,9 @@ impl ServerCertVerifier for PostgresServerVerifier {
                     | CertificateError::NotValidForNameContext { .. },
                 ),
             ) => {
-                if !self.verify_hostname || common_name_matches(end_entity, server_name) {
+                if !self.verify_hostname
+                    || (cn_fallback && common_name_matches(end_entity, server_name))
+                {
                     Ok(ServerCertVerified::assertion())
                 } else {
                     Err(e)
@@ -394,6 +408,19 @@ fn check_validity(cert: &CertificateDer<'_>, now: UnixTime) -> Result<(), rustls
         return Err(rustls::Error::InvalidCertificate(CertificateError::Expired));
     }
     Ok(())
+}
+
+/// Whether `cert` has a nameConstraints extension. Unparseable certificates
+/// count as constrained.
+fn has_name_constraints(cert: &CertificateDer<'_>) -> bool {
+    match Certificate::from_der(cert) {
+        Ok(cert) => cert
+            .tbs_certificate()
+            .filter_extensions::<NameConstraints>()
+            .next()
+            .is_some(),
+        Err(_) => true,
+    }
 }
 
 /// Whether `server_name` exactly matches the certificate's subject CN, which
@@ -542,9 +569,11 @@ mod tests {
     use openssl::asn1::{Asn1Integer, Asn1Time};
     use openssl::bn::{BigNum, MsbOption};
     use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
     use openssl::pkey::Private;
     use openssl::rsa::Rsa;
     use openssl::ssl::SslAcceptor;
+    use openssl::x509::X509Extension;
     use openssl::x509::X509NameBuilder;
     use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
     use tokio::io::AsyncReadExt;
@@ -573,6 +602,20 @@ mod tests {
         /// A self-signed `CA:TRUE` certificate with no subjectAltName, the
         /// shape of PostgreSQL's documented self-signed server certificate.
         fn with_cn(cn: &str) -> TestCa {
+            TestCa::build(cn, None, None)
+        }
+
+        /// An intermediate CA issued by `self`, permitted to issue only for
+        /// names under `permitted_dns`.
+        fn constrained_intermediate(&self, permitted_dns: &str) -> TestCa {
+            TestCa::build(
+                "mz-tls-util test intermediate",
+                Some(self),
+                Some(permitted_dns),
+            )
+        }
+
+        fn build(cn: &str, issuer: Option<&TestCa>, permitted_dns: Option<&str>) -> TestCa {
             let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
             let mut name = X509NameBuilder::new().unwrap();
             name.append_entry_by_text("CN", cn).unwrap();
@@ -581,7 +624,9 @@ mod tests {
             builder.set_version(2).unwrap();
             builder.set_serial_number(&random_serial()).unwrap();
             builder.set_subject_name(&name).unwrap();
-            builder.set_issuer_name(&name).unwrap();
+            builder
+                .set_issuer_name(issuer.map_or(&*name, |i| i.cert.subject_name()))
+                .unwrap();
             builder.set_pubkey(&key).unwrap();
             builder
                 .set_not_before(&Asn1Time::days_from_now(0).unwrap())
@@ -592,7 +637,20 @@ mod tests {
             builder
                 .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
                 .unwrap();
-            builder.sign(&key, MessageDigest::sha256()).unwrap();
+            if let Some(dns) = permitted_dns {
+                #[allow(deprecated)] // rust-openssl has no nameConstraints builder
+                let ext = X509Extension::new_nid(
+                    None,
+                    None,
+                    Nid::NAME_CONSTRAINTS,
+                    &format!("critical,permitted;DNS:{dns}"),
+                )
+                .unwrap();
+                builder.append_extension(ext).unwrap();
+            }
+            builder
+                .sign(issuer.map_or(&key, |i| &i.key), MessageDigest::sha256())
+                .unwrap();
             TestCa {
                 cert: builder.build(),
                 key,
@@ -639,9 +697,11 @@ mod tests {
     /// signed by that CA, so the "ok" also confirms the client presented one.
     fn run_tls_server(cert_pem: &[u8], key_pem: &[u8], client_ca_pem: Option<&[u8]>) -> SocketAddr {
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
-        acceptor
-            .set_certificate(&X509::from_pem(cert_pem).unwrap())
-            .unwrap();
+        let mut chain = X509::stack_from_pem(cert_pem).unwrap().into_iter();
+        acceptor.set_certificate(&chain.next().unwrap()).unwrap();
+        for intermediate in chain {
+            acceptor.add_extra_chain_cert(intermediate).unwrap();
+        }
         acceptor
             .set_private_key(&PKey::private_key_from_pem(key_pem).unwrap())
             .unwrap();
@@ -727,6 +787,12 @@ mod tests {
 
         assert_server_ok(openssl_connect(&config, "localhost", addr).await).await;
         assert_server_ok(rustls_connect(&config, "localhost", addr).await).await;
+
+        // Platform roots never get the CN fallback.
+        let (cn_only_cert, cn_only_key) = ca.issue("localhost", None);
+        let addr = run_tls_server(&cn_only_cert, &cn_only_key, None);
+        let rustls = make_tls_rustls(&config).unwrap();
+        assert_handshake(rustls, "localhost", addr, false, "CN-only leaf").await;
     }
 
     #[mz_ore::test(tokio::test)]
@@ -804,6 +870,45 @@ mod tests {
             (SslMode::VerifyFull, Some(&ca), "wrong.example", false),
         ];
         assert_cases_match_openssl(addr, &cases).await;
+    }
+
+    /// webpki ignores name constraints when matching a subject CN, so the CN
+    /// fallback must not let a constrained CA issue for an outside host.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // uses the network and openssl FFI
+    async fn cn_fallback_respects_name_constraints() {
+        let root = TestCa::new();
+        let intermediate = root.constrained_intermediate("allowed.example");
+        let serve = |cn: &str, san: Option<&str>| {
+            let (mut cert, key) = intermediate.issue(cn, san);
+            cert.extend(intermediate.cert.to_pem().unwrap());
+            run_tls_server(&cert, &key, None)
+        };
+
+        let outside_cn = serve("victim.example", None);
+        let outside_san = serve("victim.example", Some("victim.example"));
+        let inside_san = serve("db.allowed.example", Some("db.allowed.example"));
+        let cases = [
+            (outside_cn, "victim.example", false),
+            (outside_san, "victim.example", false),
+            (inside_san, "db.allowed.example", true),
+        ];
+        for (addr, host, expect_ok) in cases {
+            assert_cases_match_openssl(
+                addr,
+                &[(SslMode::VerifyFull, Some(&root), host, expect_ok)],
+            )
+            .await;
+        }
+
+        // Stricter than openssl, which checks the CN against the constraint:
+        // any constrained CA disables the CN fallback.
+        let inside_cn = serve("db.allowed.example", None);
+        let mut config = tokio_postgres::Config::new();
+        config.ssl_mode(SslMode::VerifyFull);
+        config.ssl_root_cert(&root.cert.to_pem().unwrap());
+        let rustls = make_tls_rustls(&config).unwrap();
+        assert_handshake(rustls, "db.allowed.example", inside_cn, false, "inside CN").await;
     }
 
     /// With an sslrootcert, roots from the default store must not be trusted,
