@@ -127,7 +127,12 @@ pub struct ServiceArgs {
     frontegg_api_token_url: Option<String>,
     /// Ignored. Superuser status comes from `mz_frontegg_auth::SUPERUSER_PERMISSION`.
     // TODO: remove once cloud stops passing it. Until then, removing it fails startup.
-    #[clap(long = "frontegg-admin-role", env = "FRONTEGG_ADMIN_ROLE", hide = true)]
+    #[clap(
+        long = "frontegg-admin-role",
+        env = "FRONTEGG_ADMIN_ROLE",
+        requires = "frontegg_resolver_template",
+        hide = true
+    )]
     _frontegg_admin_role: Option<String>,
     /// An SDK key for LaunchDarkly.
     ///

@@ -51,7 +51,12 @@ pub struct FronteggCliArgs {
     frontegg_api_token_url: Option<String>,
     /// Ignored. Superuser status comes from [`SUPERUSER_PERMISSION`].
     // TODO: remove once cloud stops passing it. Until then, removing it fails startup.
-    #[clap(long = "frontegg-admin-role", env = "FRONTEGG_ADMIN_ROLE", hide = true)]
+    #[clap(
+        long = "frontegg-admin-role",
+        env = "FRONTEGG_ADMIN_ROLE",
+        requires = "frontegg_tenant",
+        hide = true
+    )]
     _frontegg_admin_role: Option<String>,
     /// Issuer URL of the Frontegg workspace, advertised in MCP OAuth discovery.
     #[clap(long, env = "FRONTEGG_OAUTH_ISSUER_URL")]
