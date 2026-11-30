@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Fix `deploy_init` for a cluster whose query policy name contains a double
+  quote when dbt-adapters 1.24.6 or later is installed. The quote was escaped
+  twice, so creating the deployment cluster failed with `unknown query policy`.
+
 ## 1.9.14 - 2026-11-17
 
 * Fix installing with pip 26.3 or later, which failed with `Distributions

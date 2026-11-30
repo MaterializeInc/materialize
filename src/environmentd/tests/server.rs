@@ -4219,7 +4219,7 @@ fn webhook_concurrency_limit() {
         .execute(
             "CREATE SOURCE webhook_text IN CLUSTER webhook_cluster FROM WEBHOOK \
              BODY FORMAT TEXT \
-             CHECK ( WITH(BODY) body IS NOT NULL AND mz_unsafe.mz_sleep(5) IS NULL )",
+             CHECK ( WITH(BODY) mz_unsafe.mz_sleep(length(body) * 5) IS NULL )",
             &[],
         )
         .expect("failed to create source");
