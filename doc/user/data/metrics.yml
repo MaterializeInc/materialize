@@ -4719,6 +4719,40 @@ metrics:
     optimization.
   source: src/compute/src/metrics.rs
   visibility: internal
+- name: mz_table_write_stage_seconds_bucket
+  help: >-
+    Elapsed wall time of table lifecycle stages, including canceled waits. Queue
+    observations are per admitted request, service observations per batch. Service
+    includes its inner stages, and timestamp, catalog_upper and worker stages repeat on
+    conflicts. Worker includes worker queueing and execution.
+  labels:
+  - le
+  - operation
+  - stage
+  source: src/adapter/src/metrics.rs
+  visibility: internal
+- name: mz_table_write_stage_seconds_count
+  help: >-
+    Elapsed wall time of table lifecycle stages, including canceled waits. Queue
+    observations are per admitted request, service observations per batch. Service
+    includes its inner stages, and timestamp, catalog_upper and worker stages repeat on
+    conflicts. Worker includes worker queueing and execution.
+  labels:
+  - operation
+  - stage
+  source: src/adapter/src/metrics.rs
+  visibility: internal
+- name: mz_table_write_stage_seconds_sum
+  help: >-
+    Elapsed wall time of table lifecycle stages, including canceled waits. Queue
+    observations are per admitted request, service observations per batch. Service
+    includes its inner stages, and timestamp, catalog_upper and worker stages repeat on
+    conflicts. Worker includes worker queueing and execution.
+  labels:
+  - operation
+  - stage
+  source: src/adapter/src/metrics.rs
+  visibility: internal
 - name: mz_time_to_first_row_seconds_bucket
   help: Latency of an execute for a successful query from pgwire's perspective
   labels:
