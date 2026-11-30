@@ -28,7 +28,8 @@ use mz_ore::metric;
 use mz_ore::metrics::aggregation::{AggregatedFamilies, AggregatedFamily, AggregationKey};
 use mz_ore::metrics::{
     ComputedGauge, ComputedUIntGauge, Counter, DeleteOnDropCounter, DeleteOnDropGauge, IntCounter,
-    MakeCollector, MetricsRegistry, PrometheusOpts, UIntGauge, UIntGaugeVec, raw,
+    MakeCollector, MakeCollectorOpts, MetricsRegistry, PrometheusOpts, UIntGauge, UIntGaugeVec,
+    raw,
 };
 use mz_ore::stats::histogram_seconds_buckets;
 use mz_persist::location::{
@@ -1442,147 +1443,184 @@ impl PerShardMetricsFilter {
     }
 }
 
+struct PerShardCollectors {
+    configs: Arc<ConfigSet>,
+    collectors: Vec<Box<dyn Collector>>,
+}
+
+impl PerShardCollectors {
+    fn add<M: MakeCollector>(&mut self, opts: MakeCollectorOpts) -> M {
+        let collector = M::make_collector(opts);
+        self.collectors.push(Box::new(collector.clone()));
+        collector
+    }
+}
+
+impl Collector for PerShardCollectors {
+    fn desc(&self) -> Vec<&Desc> {
+        self.collectors.iter().flat_map(|c| c.desc()).collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        // Decide once for the group so a concurrent config change cannot suppress
+        // only some families. The postprocessor still owns filtering and diagnostics.
+        if !ShardMetricsExport::get(&self.configs).per_shard()
+            && PER_SHARD_METRICS_ENABLE_REGEX.get(&self.configs).is_empty()
+        {
+            return Vec::new();
+        }
+        self.collectors.iter().flat_map(|c| c.collect()).collect()
+    }
+}
+
 impl ShardsMetrics {
     fn new(registry: &MetricsRegistry, configs: Arc<ConfigSet>) -> Self {
         let shards = Arc::new(Mutex::new(BTreeMap::new()));
-        registry.register_collector(ShardsAggregateMetrics::new(Arc::clone(&shards), configs));
-        ShardsMetrics {
-            encoded_rollup_size: registry.register(metric!(
+        registry.register_collector(ShardsAggregateMetrics::new(
+            Arc::clone(&shards),
+            Arc::clone(&configs),
+        ));
+        let mut per_shard = PerShardCollectors {
+            configs,
+            collectors: Vec::new(),
+        };
+        let metrics = ShardsMetrics {
+            encoded_rollup_size: per_shard.add(metric!(
                 name: "mz_persist_shard_rollup_size_bytes",
                 help: "total encoded rollup size by shard",
                 var_labels: ["shard", "name"],
             )),
-            encoded_diff_size: registry.register(metric!(
+            encoded_diff_size: per_shard.add(metric!(
                 name: "mz_persist_shard_diff_size_bytes",
                 help: "total encoded diff size by shard",
                 var_labels: ["shard", "name"],
             )),
-            hollow_batch_count: registry.register(metric!(
+            hollow_batch_count: per_shard.add(metric!(
                 name: "mz_persist_shard_hollow_batch_count",
                 help: "count of hollow batches by shard",
                 var_labels: ["shard", "name"],
             )),
-            spine_batch_count: registry.register(metric!(
+            spine_batch_count: per_shard.add(metric!(
                 name: "mz_persist_shard_spine_batch_count",
                 help: "count of spine batches by shard",
                 var_labels: ["shard", "name"],
             )),
-            batch_part_count: registry.register(metric!(
+            batch_part_count: per_shard.add(metric!(
                 name: "mz_persist_shard_batch_part_count",
                 help: "count of batch parts by shard",
                 var_labels: ["shard", "name"],
             )),
-            batch_part_version_count: registry.register(metric!(
+            batch_part_version_count: per_shard.add(metric!(
                 name: "mz_persist_shard_batch_part_version_count",
                 help: "count of batch parts by shard and version",
                 var_labels: ["shard", "name", "version"],
             )),
-            update_count: registry.register(metric!(
+            update_count: per_shard.add(metric!(
                 name: "mz_persist_shard_update_count",
                 help: "count of updates by shard",
                 var_labels: ["shard", "name"],
             )),
-            rollup_count: registry.register(metric!(
+            rollup_count: per_shard.add(metric!(
                 name: "mz_persist_shard_rollup_count",
                 help: "count of rollups by shard",
                 var_labels: ["shard", "name"],
             )),
-            largest_batch_size: registry.register(metric!(
+            largest_batch_size: per_shard.add(metric!(
                 name: "mz_persist_shard_largest_batch_size",
                 help: "largest encoded batch size by shard",
                 var_labels: ["shard", "name"],
             )),
-            seqnos_held: registry.register(metric!(
+            seqnos_held: per_shard.add(metric!(
                 name: "mz_persist_shard_seqnos_held",
                 help: "maximum count of gc-ineligible states by shard",
                 var_labels: ["shard", "name"],
             )),
-            seqnos_since_last_rollup: registry.register(metric!(
+            seqnos_since_last_rollup: per_shard.add(metric!(
                 name: "mz_persist_shard_seqnos_since_last_rollup",
                 help: "count of seqnos since last rollup",
                 var_labels: ["shard", "name"],
             )),
-            gc_seqno_held_parts: registry.register(metric!(
+            gc_seqno_held_parts: per_shard.add(metric!(
                 name: "mz_persist_shard_gc_seqno_held_parts",
                 help: "count of parts referenced by some live state but not the current state (ie. parts kept only to satisfy seqno holds) at GC time",
                 var_labels: ["shard", "name"],
             )),
-            gc_live_diffs: registry.register(metric!(
+            gc_live_diffs: per_shard.add(metric!(
                 name: "mz_persist_shard_gc_live_diffs",
                 help: "the number of diffs (or, alternatively, the number of seqnos) present in consensus state at GC time",
                 var_labels: ["shard", "name"],
             )),
-            gc_finished: registry.register(metric!(
+            gc_finished: per_shard.add(metric!(
                 name: "mz_persist_shard_gc_finished",
                 help: "count of garbage collections finished by shard",
                 var_labels: ["shard", "name"],
             )),
-            compaction_applied: registry.register(metric!(
+            compaction_applied: per_shard.add(metric!(
                 name: "mz_persist_shard_compaction_applied",
                 help: "count of compactions applied to state by shard",
                 var_labels: ["shard", "name"],
             )),
-            cmd_succeeded: registry.register(metric!(
+            cmd_succeeded: per_shard.add(metric!(
                 name: "mz_persist_shard_cmd_succeeded",
                 help: "count of commands succeeded by shard",
                 var_labels: ["shard", "name"],
             )),
-            usage_current_state_batches_bytes: registry.register(metric!(
+            usage_current_state_batches_bytes: per_shard.add(metric!(
                 name: "mz_persist_shard_usage_current_state_batches_bytes",
                 help: "data in batches/parts referenced by current version of state",
                 var_labels: ["shard", "name"],
             )),
-            usage_current_state_rollups_bytes: registry.register(metric!(
+            usage_current_state_rollups_bytes: per_shard.add(metric!(
                 name: "mz_persist_shard_usage_current_state_rollups_bytes",
                 help: "data in rollups referenced by current version of state",
                 var_labels: ["shard", "name"],
             )),
-            usage_referenced_not_current_state_bytes: registry.register(metric!(
+            usage_referenced_not_current_state_bytes: per_shard.add(metric!(
                 name: "mz_persist_shard_usage_referenced_not_current_state_bytes",
                 help: "data referenced only by a previous version of state",
                 var_labels: ["shard", "name"],
             )),
-            usage_not_leaked_not_referenced_bytes: registry.register(metric!(
+            usage_not_leaked_not_referenced_bytes: per_shard.add(metric!(
                 name: "mz_persist_shard_usage_not_leaked_not_referenced_bytes",
                 help: "data written by an active writer but not referenced by any version of state",
                 var_labels: ["shard", "name"],
             )),
-            usage_leaked_bytes: registry.register(metric!(
+            usage_leaked_bytes: per_shard.add(metric!(
                 name: "mz_persist_shard_usage_leaked_bytes",
                 help: "data reclaimable by a leaked blob detector",
                 var_labels: ["shard", "name"],
             )),
-            blob_gets: registry.register(metric!(
+            blob_gets: per_shard.add(metric!(
                 name: "mz_persist_shard_blob_gets",
                 help: "number of Blob::get calls for this shard",
                 var_labels: ["shard", "name"],
             )),
-            blob_sets: registry.register(metric!(
+            blob_sets: per_shard.add(metric!(
                 name: "mz_persist_shard_blob_sets",
                 help: "number of Blob::set calls for this shard",
                 var_labels: ["shard", "name"],
             )),
-            unconsolidated_snapshot: registry.register(metric!(
+            unconsolidated_snapshot: per_shard.add(metric!(
                 name: "mz_persist_shard_unconsolidated_snapshot",
                 help: "in snapshot_and_read, the number of times consolidating the raw data wasn't enough to produce consolidated output",
                 var_labels: ["shard", "name"],
             )),
-            inline_part_count: registry.register(metric!(
+            inline_part_count: per_shard.add(metric!(
                 name: "mz_persist_shard_inline_part_count",
                 help: "count of parts inline in shard metadata",
                 var_labels: ["shard", "name"],
             )),
-            compact_batches: registry.register(metric!(
+            compact_batches: per_shard.add(metric!(
                 name: "mz_persist_shard_compact_batches",
                 help: "number of fully compact batches in the shard",
                 var_labels: ["shard", "name"],
             )),
-            compacting_batches: registry.register(metric!(
+            compacting_batches: per_shard.add(metric!(
                 name: "mz_persist_shard_compacting_batches",
                 help: "number of batches in the shard with compactions in progress",
                 var_labels: ["shard", "name"],
             )),
-            noncompact_batches: registry.register(metric!(
+            noncompact_batches: per_shard.add(metric!(
                 name: "mz_persist_shard_noncompact_batches",
                 help: "number of batches in the shard that aren't compact and have no ongoing compaction",
                 var_labels: ["shard", "name"],
@@ -1604,7 +1642,9 @@ impl ShardsMetrics {
                 help: "in snapshot_and_read, the number of times consolidating the raw data wasn't enough to produce consolidated output, over all shards",
             )),
             shards,
-        }
+        };
+        registry.register_collector(per_shard);
+        metrics
     }
 
     pub fn shard(&self, shard_id: &ShardId, name: &str) -> Arc<ShardMetrics> {
@@ -3791,6 +3831,63 @@ mod tests {
     use crate::cfg::SHARD_METRICS;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn disabled_per_shard_metrics_skip_collection() {
+        struct CountedCollector {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+            gauge: UIntGauge,
+        }
+
+        impl Collector for CountedCollector {
+            fn desc(&self) -> Vec<&Desc> {
+                self.gauge.desc()
+            }
+
+            fn collect(&self) -> Vec<MetricFamily> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.gauge.collect()
+            }
+        }
+
+        let cfg = PersistConfig::new_for_tests();
+        let registry = MetricsRegistry::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gauge = UIntGauge::new("test_per_shard_value", "test value").unwrap();
+        registry.register_collector(PerShardCollectors {
+            configs: Arc::clone(&cfg.configs),
+            collectors: vec![Box::new(CountedCollector {
+                calls: Arc::clone(&calls),
+                gauge: gauge.clone(),
+            })],
+        });
+
+        for mode in [ShardMetricsExport::Summary, ShardMetricsExport::None] {
+            set_shard_metrics(&cfg, mode);
+            assert!(registry.gather().is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        gauge.set(7);
+        for (i, mode) in [ShardMetricsExport::PerShard, ShardMetricsExport::Both]
+            .into_iter()
+            .enumerate()
+        {
+            set_shard_metrics(&cfg, mode);
+            let gathered = registry.gather();
+            assert_eq!(gathered[0].get_metric()[0].get_gauge().value(), 7.0);
+            assert_eq!(calls.load(Ordering::SeqCst), i + 1);
+        }
+
+        set_shard_metrics(&cfg, ShardMetricsExport::Summary);
+        assert!(registry.gather().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        for (i, regex) in ["^s", "["].into_iter().enumerate() {
+            set_enable_regex(&cfg, regex);
+            assert_eq!(registry.gather().len(), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), i + 3);
+        }
+    }
 
     #[mz_ore::test]
     fn shards_aggregate_metrics_one_pass() {
