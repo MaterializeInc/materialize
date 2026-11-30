@@ -387,4 +387,12 @@ criterion_group! {
     benches,
     bench_persist,
 }
-criterion_main!(benches);
+criterion_group! {
+    name = shard_metrics;
+    config = Criterion::default()
+        .sample_size(10)
+        .warm_up_time(std::time::Duration::from_secs(1))
+        .measurement_time(std::time::Duration::from_secs(2));
+    targets = plumbing::bench_shard_metrics_gather
+}
+criterion_main!(benches, shard_metrics);

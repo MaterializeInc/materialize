@@ -11,12 +11,17 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use criterion::{Bencher, BenchmarkId, Criterion, Throughput};
+use criterion::{Bencher, BenchmarkId, Criterion, SamplingMode, Throughput};
 use differential_dataflow::trace::Description;
 use futures::stream::{FuturesUnordered, StreamExt};
+use mz_build_info::DUMMY_BUILD_INFO;
+use mz_dyncfg::ConfigUpdates;
+use mz_ore::hint::black_box;
+use mz_ore::metrics::MetricsRegistry;
+use mz_ore::now::SYSTEM_TIME;
 use mz_ore::task::RuntimeExt;
 use mz_persist::indexed::columnar::ColumnarRecords;
 use mz_persist::indexed::encoding::BlobTraceBatchPart;
@@ -24,13 +29,63 @@ use mz_persist::location::{Blob, CaSResult, Consensus, ExternalError, SeqNo, Ver
 use mz_persist::metrics::ColumnarMetrics;
 use mz_persist::workload::{self, DataGenerator};
 use mz_persist_client::ShardId;
+use mz_persist_client::cfg::{PER_SHARD_METRICS_ENABLE_REGEX, PersistConfig, SHARD_METRICS};
 use mz_persist_client::internals_bench::trace_push_batch_one_iter;
+use mz_persist_client::metrics::Metrics;
 use mz_persist_types::parquet::EncodingConfig;
 use timely::progress::Antichain;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
 use crate::{bench_all_blob, bench_all_consensus};
+
+pub fn bench_shard_metrics_gather(c: &mut Criterion) {
+    let mut g = c.benchmark_group("plumbing/shard_metrics_gather");
+    g.sampling_mode(SamplingMode::Flat);
+    for num_shards in [5_000u64, 10_000, 30_000] {
+        for (case, mode, regex) in [
+            ("none_empty", "none", ""),
+            ("summary_empty", "summary", ""),
+            ("per_shard_empty", "per_shard", ""),
+            ("both_empty", "both", ""),
+            ("summary_matching", "summary", "^bench-shard$"),
+        ] {
+            g.bench_function(BenchmarkId::new(case, num_shards), |b| {
+                let cfg =
+                    PersistConfig::new_default_configs(&DUMMY_BUILD_INFO, SYSTEM_TIME.clone());
+                let mut updates = ConfigUpdates::default();
+                updates.add(&SHARD_METRICS, mode);
+                updates.add(&PER_SHARD_METRICS_ENABLE_REGEX, regex);
+                cfg.apply_from(&updates);
+                let registry = MetricsRegistry::new();
+                let metrics = Metrics::new(&cfg, &registry);
+                let shards: Vec<_> = (0..num_shards)
+                    .map(|i| {
+                        let shard = metrics.shards.shard(&ShardId::new(), "bench-shard");
+                        shard.usage_current_state_batches_bytes.set(i + 1);
+                        shard.update_count.set(i + 1);
+                        shard
+                    })
+                    .collect();
+
+                // Time materialization only. Drop each scrape outside the timer
+                // without retaining many large outputs between iterations.
+                b.iter_custom(|iters| {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iters {
+                        let start = Instant::now();
+                        let families = black_box(registry.gather());
+                        elapsed += start.elapsed();
+                        drop(families);
+                    }
+                    elapsed
+                });
+                // The collector holds weak references to these handles.
+                drop(shards);
+            });
+        }
+    }
+}
 
 pub fn bench_consensus_compare_and_set(
     name: &str,
