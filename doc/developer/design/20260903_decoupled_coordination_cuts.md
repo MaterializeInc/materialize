@@ -71,3 +71,4 @@
 | Remove the two branch-added prepared role password transaction tests, preserving SQL role tests | Approved and committed | 143 |
 | Remove three branch-added catalog index candidate and snapshot overlay tests, preserving the inherited transaction and skip-scan tests | Approved and committed | 160 |
 | Remove two branch-added OID allocation transaction tests, retaining duplicate-OID snapshot replay coverage | Approved and committed | 222 |
+| Remove three synthetic retirement ownership tests and their raw-row helper, retaining admission and live retirement coverage | Approved and committed | 233 |
