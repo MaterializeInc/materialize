@@ -57,3 +57,4 @@
 | Remove the branch-added capture descriptor regression test, retaining the subprocess cleanup fix | Approved and committed | 74 |
 | Remove four branch-added compatible-build manifest fixture tests, keeping the builder and live two-version CI | Approved and committed | 88 |
 | Remove the branch-added Docker image tag classification test file, retaining the tag fix and real image-selection workflows | Approved and committed | 33 |
+| Remove the branch-added parallel-workload error classification fixture, retaining the classifier and live workload | Approved and committed | 94 |
