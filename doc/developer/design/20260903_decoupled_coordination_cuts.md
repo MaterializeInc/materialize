@@ -55,3 +55,4 @@
 | Remove the two branch-added timestamp selection unit tests, preserving inherited SQL timestamp coverage | Approved and committed | 148 |
 | Remove two branch-added mock deployment-status wait tests, retaining deployment workflows and the wait helper | Approved and committed | 50 |
 | Remove the branch-added capture descriptor regression test, retaining the subprocess cleanup fix | Approved and committed | 74 |
+| Remove four branch-added compatible-build manifest fixture tests, keeping the builder and live two-version CI | Approved and committed | 88 |
