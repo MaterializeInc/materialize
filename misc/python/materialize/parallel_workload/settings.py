@@ -31,6 +31,7 @@ class Scenario(Enum):
     BackupRestore = "backup-restore"
     ZeroDowntimeDeploy = "0dt-deploy"
     RepeatRow = "repeat-row"
+    PowerLoss = "power-loss"
 
     @classmethod
     def _missing_(cls, value):

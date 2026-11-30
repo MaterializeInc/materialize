@@ -201,7 +201,7 @@ bin/mzcompose --find parallel-workload run default \
     --seed=42
 
 # Available complexities: read, dml, ddl, ddl-only, random
-# Available scenarios: regression, cancel, kill, rename, backup-restore, 0dt-deploy, random
+# Available scenarios: regression, cancel, kill, power-loss, rename, backup-restore, 0dt-deploy, random
 ```
 
 ## Important Design Rules

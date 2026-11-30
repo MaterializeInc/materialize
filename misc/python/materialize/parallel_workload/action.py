@@ -408,6 +408,7 @@ class Action:
             )
         if exe.db.scenario in (
             Scenario.Kill,
+            Scenario.PowerLoss,
             Scenario.BackupRestore,
             Scenario.ZeroDowntimeDeploy,
         ):
@@ -434,6 +435,7 @@ class Action:
             )
         if exe.db.scenario in (
             Scenario.Kill,
+            Scenario.PowerLoss,
             Scenario.ZeroDowntimeDeploy,
             Scenario.BackupRestore,
         ):
@@ -989,6 +991,7 @@ class SQLsmithAction(Action):
         except:
             if exe.db.scenario not in (
                 Scenario.Kill,
+                Scenario.PowerLoss,
                 Scenario.BackupRestore,
                 Scenario.ZeroDowntimeDeploy,
             ):
@@ -2405,7 +2408,11 @@ class SealedCollectionCheckAction(Action):
 class AlterIcebergSinkFromAction(Action):
     def applicable(self, exe: Executor) -> bool:
         # Does not work reliably with kills, see database-issues#8421
-        return exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+        return exe.db.scenario not in (
+            Scenario.Kill,
+            Scenario.PowerLoss,
+            Scenario.ZeroDowntimeDeploy,
+        )
 
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
@@ -2463,7 +2470,11 @@ class AlterIcebergSinkFromAction(Action):
 class AlterKafkaSinkFromAction(Action):
     def applicable(self, exe: Executor) -> bool:
         # Does not work reliably with kills, see database-issues#8421
-        return exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+        return exe.db.scenario not in (
+            Scenario.Kill,
+            Scenario.PowerLoss,
+            Scenario.ZeroDowntimeDeploy,
+        )
 
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
@@ -3870,7 +3881,12 @@ class DropRoleAction(Action):
             except QueryError as e:
                 # expected, see database-issues#6156
                 if (
-                    exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+                    exe.db.scenario
+                    not in (
+                        Scenario.Kill,
+                        Scenario.PowerLoss,
+                        Scenario.ZeroDowntimeDeploy,
+                    )
                     or "unknown role" not in e.msg
                 ):
                     raise e
@@ -3913,7 +3929,12 @@ class AlterRoleAction(Action):
             except QueryError as e:
                 # Concurrent DROP ROLE, expected as with DropRoleAction.
                 if (
-                    exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+                    exe.db.scenario
+                    not in (
+                        Scenario.Kill,
+                        Scenario.PowerLoss,
+                        Scenario.ZeroDowntimeDeploy,
+                    )
                     or "unknown role" not in e.msg
                 ):
                     raise e
@@ -3967,7 +3988,12 @@ class DropClusterAction(Action):
             except QueryError as e:
                 # expected, see database-issues#6156
                 if (
-                    exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+                    exe.db.scenario
+                    not in (
+                        Scenario.Kill,
+                        Scenario.PowerLoss,
+                        Scenario.ZeroDowntimeDeploy,
+                    )
                     or "unknown cluster" not in e.msg
                 ):
                     raise e
@@ -4119,7 +4145,12 @@ class DropClusterReplicaAction(Action):
             except QueryError as e:
                 # expected, see database-issues#6156
                 if (
-                    exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+                    exe.db.scenario
+                    not in (
+                        Scenario.Kill,
+                        Scenario.PowerLoss,
+                        Scenario.ZeroDowntimeDeploy,
+                    )
                     or "has no CLUSTER REPLICA named" not in e.msg
                 ):
                     raise e
@@ -4143,6 +4174,7 @@ class ReconfigureClusterAction(Action):
         # restored from backup, or fenced out by a 0dt deploy.
         return exe.db.scenario not in (
             Scenario.Kill,
+            Scenario.PowerLoss,
             Scenario.BackupRestore,
             Scenario.ZeroDowntimeDeploy,
         )
@@ -4307,7 +4339,12 @@ class GrantPrivilegesAction(Action):
             except QueryError as e:
                 # expected, see database-issues#6156
                 if (
-                    exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+                    exe.db.scenario
+                    not in (
+                        Scenario.Kill,
+                        Scenario.PowerLoss,
+                        Scenario.ZeroDowntimeDeploy,
+                    )
                     or "unknown role" not in e.msg
                 ):
                     raise e
@@ -4335,7 +4372,12 @@ class RevokePrivilegesAction(Action):
             except QueryError as e:
                 # expected, see database-issues#6156
                 if (
-                    exe.db.scenario not in (Scenario.Kill, Scenario.ZeroDowntimeDeploy)
+                    exe.db.scenario
+                    not in (
+                        Scenario.Kill,
+                        Scenario.PowerLoss,
+                        Scenario.ZeroDowntimeDeploy,
+                    )
                     or "unknown role" not in e.msg
                 ):
                     raise e
@@ -5098,6 +5140,7 @@ class KillAction(Action):
         composition: Composition | None,
         azurite: bool,
         sanity_restart: bool,
+        lazyfs: bool,
         system_param_fn: Callable[[dict[str, str]], dict[str, str]] = lambda x: x,
     ):
         super().__init__(rng, composition)
@@ -5105,25 +5148,53 @@ class KillAction(Action):
         self.system_parameters = copy.deepcopy(ADDITIONAL_SYSTEM_PARAMETER_DEFAULTS)
         self.azurite = azurite
         self.sanity_restart = sanity_restart
+        self.lazyfs = lazyfs
+        self.marker = 0
 
     def run(self, exe: Executor) -> bool:
         assert self.composition
+        if self.lazyfs:
+            # With /mzdata on LazyFS the kill is a power loss for the built-in
+            # metadata store and the file blob, so an insert acknowledged right
+            # before it has to survive it.
+            if self.marker == 0:
+                self.composition.sql(
+                    "CREATE TABLE IF NOT EXISTS power_loss_marker (n int)",
+                    reuse_connection=False,
+                )
+            self.marker += 1
+            self.composition.sql(
+                f"INSERT INTO power_loss_marker VALUES ({self.marker})",
+                reuse_connection=False,
+            )
         self.composition.kill("materialized")
         self.system_parameters = self.system_param_fn(self.system_parameters)
+        external = not self.lazyfs
         with self.composition.override(
             Materialized(
                 restart="on-failure",
-                external_blob_store=True,
+                external_blob_store=external,
                 blob_store_is_azure=self.azurite,
-                external_metadata_store="toxiproxy",
+                external_metadata_store="toxiproxy" if external else False,
                 ports=["6975:6875", "6976:6876", "6977:6877"],
                 sanity_restart=self.sanity_restart,
                 additional_system_parameter_defaults=self.system_parameters,
-                metadata_store="cockroach",
+                metadata_store="cockroach" if external else "postgres-metadata",
                 default_replication_factor=1,
+                lazyfs=self.lazyfs,
             )
         ):
             self.composition.up("materialized", detach=True)
+        if self.lazyfs:
+            # FlipFlagsAction may have set the default cluster to `dont_exist`.
+            with self.composition.sql_cursor(
+                startup_params={"cluster": "quickstart"}
+            ) as cur:
+                cur.execute("SELECT max(n) FROM power_loss_marker")
+                survived = cur.fetchall()[0][0]
+            assert (
+                survived == self.marker
+            ), f"Insert of {self.marker} was acknowledged before the power loss, but max(n) is {survived} after it"
         time.sleep(self.rng.uniform(60, 120))
         return True
 
@@ -5460,6 +5531,7 @@ class CreateKafkaSourceAction(Action):
             except:
                 if exe.db.scenario not in (
                     Scenario.Kill,
+                    Scenario.PowerLoss,
                     Scenario.ZeroDowntimeDeploy,
                 ):
                     raise
@@ -5547,6 +5619,7 @@ class CreateMySqlSourceAction(Action):
                         pass
                 if exe.db.scenario not in (
                     Scenario.Kill,
+                    Scenario.PowerLoss,
                     Scenario.ZeroDowntimeDeploy,
                 ):
                     raise
@@ -5649,6 +5722,7 @@ class CreatePostgresSourceAction(Action):
                         pass
                 if exe.db.scenario not in (
                     Scenario.Kill,
+                    Scenario.PowerLoss,
                     Scenario.ZeroDowntimeDeploy,
                 ):
                     raise
@@ -5755,6 +5829,7 @@ class CreateSqlServerSourceAction(Action):
                         pass
                 if exe.db.scenario not in (
                     Scenario.Kill,
+                    Scenario.PowerLoss,
                     Scenario.ZeroDowntimeDeploy,
                 ):
                     raise
@@ -6006,6 +6081,7 @@ class HttpPostAction(Action):
                 # Expected when Mz is killed
                 if exe.db.scenario not in (
                     Scenario.Kill,
+                    Scenario.PowerLoss,
                     Scenario.BackupRestore,
                     Scenario.ZeroDowntimeDeploy,
                 ):
@@ -6014,6 +6090,7 @@ class HttpPostAction(Action):
                 # expected, see database-issues#6156
                 if exe.db.scenario not in (
                     Scenario.Kill,
+                    Scenario.PowerLoss,
                     Scenario.ZeroDowntimeDeploy,
                 ) or ("404: no object was found at the path" not in e.msg):
                     raise e
@@ -6390,6 +6467,7 @@ class SourceSinkStallCheckAction(Action):
     def applicable(self, exe: Executor) -> bool:
         return exe.db.scenario not in (
             Scenario.Kill,
+            Scenario.PowerLoss,
             Scenario.ZeroDowntimeDeploy,
             Scenario.BackupRestore,
         )

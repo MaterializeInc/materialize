@@ -1,0 +1,31 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+[faults]
+fifo_path = "/tmp/lazyfs.fifo"
+
+[cache]
+# With eviction, reads return wrong data once more has been written than fits
+# the cache (a 300 MB file written through a 256 MB cache read back corrupted).
+# Without it, a full cache writes new blocks through to the backing directory,
+# so a kill loses less but nothing reads back wrong. Synced blocks stay cached
+# until their file is deleted, and each kill restarts LazyFS with an empty
+# cache.
+apply_eviction = false
+
+[cache.simple]
+# Allocated in full when LazyFS starts, and LazyFS's RSS grows by roughly 9
+# bytes per cached byte on top of that. In a parallel-workload power-loss run,
+# usage peaked at 72% between kills, with 1.9 GB RSS. Once full, LazyFS writes
+# through and stops growing.
+custom_size = "256mb"
+blocks_per_page = 1
+
+[filesystem]
+logfile = "/tmp/lazyfs.log"

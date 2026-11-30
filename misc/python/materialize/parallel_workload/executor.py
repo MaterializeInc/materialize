@@ -325,6 +325,7 @@ class Executor:
                 # Expected when Mz is killed
                 if self.db.scenario not in (
                     Scenario.Kill,
+                    Scenario.PowerLoss,
                     Scenario.BackupRestore,
                     Scenario.ZeroDowntimeDeploy,
                 ):

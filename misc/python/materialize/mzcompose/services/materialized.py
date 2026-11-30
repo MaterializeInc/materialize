@@ -127,6 +127,7 @@ class Materialized(Service):
         networks: (
             dict[str, dict[str, list[str]]] | dict[str, dict[str, str]] | None
         ) = None,
+        lazyfs: bool = False,
     ) -> None:
         if name is None:
             name = "materialized"
@@ -338,7 +339,13 @@ class Materialized(Service):
         if publish is not None:
             config["publish"] = publish
 
-        if image:
+        if lazyfs:
+            assert not image, "LazyFS needs the materialized-lazyfs mzbuild image"
+            config["mzbuild"] = "materialized-lazyfs"
+            # Mounting a FUSE file system needs both.
+            config["devices"] = ["/dev/fuse"]
+            config["cap_add"] = ["SYS_ADMIN"]
+        elif image:
             config["image"] = image
         else:
             config["mzbuild"] = "materialized"
@@ -403,6 +410,9 @@ class Materialized(Service):
 
         if use_default_volumes:
             volumes += DEFAULT_MZ_VOLUMES
+            if lazyfs:
+                # LazyFS's backing directory, see lazyfs-entrypoint.sh.
+                volumes.append("mzdata:/mzdata-lazyfs")
         volumes += volumes_extra
 
         if networks:

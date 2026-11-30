@@ -2328,6 +2328,19 @@ steps:
               composition: parallel-workload
               args: [--runtime=1200, --scenario=kill, --threads=8]
 
+      - id: parallel-workload-power-loss
+        topics: [cockroach, copy-to-s3, iceberg, kafka, kafka-sink, mysql, postgres, sql-server]
+        label: "Parallel Workload (power loss)"
+        depends_on: build-x86_64
+        artifact_paths: [parallel-workload-queries.log.zst]
+        timeout_in_minutes: 90
+        agents:
+          queue: hetzner-x86-64-12cpu-24gb
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: parallel-workload
+              args: [--runtime=1200, --scenario=power-loss, --threads=8]
+
       - id: parallel-workload-backup-restore
         topics: [cockroach, copy-to-s3, iceberg, kafka, kafka-sink, mysql, postgres, sql-server]
         label: "Parallel Workload (backup & restore)"

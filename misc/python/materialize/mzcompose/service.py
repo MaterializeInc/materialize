@@ -187,6 +187,12 @@ class ServiceConfig(TypedDict, total=False):
     security_opt: list[str] | None
     """Additional security options to apply to the container."""
 
+    cap_add: list[str] | None
+    """Linux capabilities to add to the container."""
+
+    devices: list[str] | None
+    """Host devices to expose in the container."""
+
 
 class Service:
     """A Docker Compose service in a `Composition`.

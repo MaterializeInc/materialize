@@ -304,12 +304,20 @@ def run(
         )
         thread.start()
         threads.append(thread)
-    elif scenario == Scenario.Kill:
+    elif scenario in (Scenario.Kill, Scenario.PowerLoss):
         worker_rng = random.Random(rng.randrange(SEED_RANGE))
-        assert composition, "Kill scenario only works in mzcompose"
+        assert composition, f"{scenario.value} scenario only works in mzcompose"
         worker = Worker(
             worker_rng,
-            [KillAction(worker_rng, composition, azurite, sanity_restart)],
+            [
+                KillAction(
+                    worker_rng,
+                    composition,
+                    azurite,
+                    sanity_restart,
+                    lazyfs=scenario == Scenario.PowerLoss,
+                )
+            ],
             [1],
             end_time,
             autocommit=False,

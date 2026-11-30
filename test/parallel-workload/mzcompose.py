@@ -137,6 +137,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
             sanity_restart=sanity_restart,
             default_replication_factor=1,
             additional_system_parameter_defaults=ADDITIONAL_SYSTEM_PARAMETER_DEFAULTS,
+            lazyfs=scenario == Scenario.PowerLoss,
         ),
         Toxiproxy(seed=random.randrange(2**63)),
     ):
