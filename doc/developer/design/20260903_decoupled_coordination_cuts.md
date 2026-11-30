@@ -53,3 +53,4 @@
 | Remove two branch-added storage bootstrap registration batch tests, keeping catalog-backed writer recovery coverage | Approved and committed | 84 |
 | Remove two branch-added cluster policy retry tests and their preparation fixture, retaining the inherited audit-reason test | Approved and committed | 179 |
 | Remove the two branch-added timestamp selection unit tests, preserving inherited SQL timestamp coverage | Approved and committed | 148 |
+| Remove two branch-added mock deployment-status wait tests, retaining deployment workflows and the wait helper | Approved and committed | 50 |
