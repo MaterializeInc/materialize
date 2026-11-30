@@ -34,6 +34,7 @@ pub(crate) mod materialized_view;
 pub(crate) mod metadata;
 pub(crate) mod namespace;
 pub(crate) mod replacement;
+pub(crate) mod secret;
 pub(crate) mod sink;
 pub(crate) mod source;
 pub(crate) mod storage_statement;
@@ -76,6 +77,7 @@ pub enum CatalogCommand {
     ApplyReplacement(Arc<replacement::ReplacementStatement>),
     CreateWebhook(Arc<webhook::WebhookStatement>),
     CreateConnection(Arc<connection::ConnectionStatement>),
+    CreateSecret(Arc<secret::SecretStatement>),
     CreateView(Arc<view::ViewStatement>),
     CreateTable(Arc<table::TableStatement>),
     CreateCompute(Arc<compute::ComputeStatement>),
@@ -277,12 +279,13 @@ impl CatalogCommand {
                 command.execute(state)?;
                 Ok(CommandExecution::raw(Vec::new()))
             }
+            Self::CreateSecret(command) => Arc::make_mut(command).compile(state, index, response),
             Self::CreateConnection(command) => {
                 use connection::CreateConnectionResolution;
                 let command = Arc::make_mut(command);
                 let (preparation, secret) = match response {
                     Some(CommandResponse::Connection(response)) => (Some(response), None),
-                    Some(CommandResponse::ConnectionSecret(response)) => (None, Some(response)),
+                    Some(CommandResponse::SecretWrite(response)) => (None, Some(response)),
                     Some(
                         CommandResponse::Storage(_)
                         | CommandResponse::View(_)
@@ -300,7 +303,7 @@ impl CatalogCommand {
                     CreateConnectionResolution::Ensure(request) => {
                         return Err(CommandExecutionError::Pending {
                             index,
-                            work: CommandWork::ConnectionSecret(request),
+                            work: CommandWork::SecretWrite(request),
                         });
                     }
                     CreateConnectionResolution::Prepare(request) => {
@@ -344,7 +347,7 @@ impl CatalogCommand {
                     Some(CommandResponse::Connection(response)) => Some(response),
                     Some(
                         CommandResponse::Storage(_)
-                        | CommandResponse::ConnectionSecret(_)
+                        | CommandResponse::SecretWrite(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
@@ -400,7 +403,7 @@ impl CatalogCommand {
                     }
                     Some(
                         CommandResponse::Connection(_)
-                        | CommandResponse::ConnectionSecret(_)
+                        | CommandResponse::SecretWrite(_)
                         | CommandResponse::View(_)
                         | CommandResponse::Compute(_)
                         | CommandResponse::MaterializedView(_)
@@ -440,6 +443,7 @@ impl CatalogCommand {
             Self::Storage(command) => command.notices(),
             Self::CreateView(command) => command.notices(),
             Self::CreateTable(command) => command.notices(),
+            Self::CreateSecret(command) => command.notices(),
             Self::CreateCompute(command) => command.notices(),
             Self::CreateMaterializedView(command) => command.notices(),
             Self::DropObjects(command) => command.notices(),

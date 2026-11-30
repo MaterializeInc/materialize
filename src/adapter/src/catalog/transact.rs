@@ -472,7 +472,7 @@ pub(crate) enum CommandWork {
     Compute(Box<super::command::compute::ComputeWork>),
     View(super::command::view::ViewPreparation),
     Connection(super::command::connection::ConnectionPreparation),
-    ConnectionSecret(super::command::connection::ConnectionSecret),
+    SecretWrite(super::command::secret::SecretWrite),
     Prepare(mz_sql::pure::StoragePreparationRequest),
     Allocate(Vec<super::command::source::StorageObject>),
 }
@@ -487,7 +487,7 @@ pub(crate) enum CommandResponse {
     View(super::command::view::ViewPreparationResponse),
     Storage(mz_sql::pure::StoragePreparationResponse),
     Connection(super::command::connection::ConnectionPreparationResponse),
-    ConnectionSecret(super::command::connection::ConnectionSecretResponse),
+    SecretWrite(super::command::secret::SecretWriteResponse),
 }
 
 #[derive(Debug)]

@@ -1485,6 +1485,10 @@ impl Coordinator {
                 .await;
             return;
         }
+        if matches!(&*stmt, Statement::CreateSecret(_)) {
+            self.sequence_create_secret_command(ctx, stmt, params).await;
+            return;
+        }
         if matches!(&*stmt, Statement::CreateConnection(_)) {
             self.sequence_create_connection_command(ctx, stmt, params)
                 .await;

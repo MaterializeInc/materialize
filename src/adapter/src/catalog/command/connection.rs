@@ -54,43 +54,12 @@ pub(crate) struct CreateConnectionCompilation {
 
 #[derive(Debug)]
 pub(crate) enum CreateConnectionResolution {
-    Ensure(ConnectionSecret),
+    Ensure(SecretWrite),
     Prepare(ConnectionPreparation),
     Ready(CreateConnectionCompilation),
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ConnectionSecret {
-    id: CatalogItemId,
-    keys: mz_ssh_util::keys::SshKeyPairSet,
-}
-
-#[derive(Debug)]
-#[must_use = "consume secret writes through ConnectionStatement::resolve_create"]
-pub(crate) struct ConnectionSecretResponse {
-    request: ConnectionSecret,
-    result: Result<(), AdapterError>,
-}
-
-impl ConnectionSecret {
-    pub(crate) async fn execute(
-        self,
-        controller: &dyn mz_secrets::SecretsController,
-        reader: &mz_secrets::cache::CachingSecretsReader,
-    ) -> ConnectionSecretResponse {
-        let result = controller
-            .ensure(self.id, &self.keys.to_bytes())
-            .await
-            .map_err(AdapterError::from);
-        if result.is_ok() {
-            reader.invalidate(self.id);
-        }
-        ConnectionSecretResponse {
-            request: self,
-            result,
-        }
-    }
-}
+use super::secret::{SecretWrite, SecretWriteResponse};
 
 impl ConnectionStatement {
     pub(crate) fn new(
@@ -150,25 +119,18 @@ impl ConnectionStatement {
         &mut self,
         state: &CatalogState,
         preparation: Option<ConnectionPreparationResponse>,
-        secret: Option<ConnectionSecretResponse>,
+        secret: Option<SecretWriteResponse>,
     ) -> Result<CreateConnectionResolution, AdapterError> {
         let compiled = self.compile_create(state)?;
         let (id, _) = self.create_id();
         if let Some(keys) = &self.ssh_keys {
-            let request = ConnectionSecret {
+            let request = SecretWrite::new(
                 id,
-                keys: mz_ssh_util::keys::SshKeyPairSet::from_parts(
-                    keys[0].clone(),
-                    keys[1].clone(),
-                ),
-            };
+                mz_ssh_util::keys::SshKeyPairSet::from_parts(keys[0].clone(), keys[1].clone())
+                    .to_bytes(),
+            );
             if let Some(response) = secret {
-                assert_eq!(request.id, response.request.id);
-                assert!(
-                    request.keys == response.request.keys,
-                    "secret completion keys changed"
-                );
-                response.result?;
+                request.accept(response)?;
                 // Validation retries must not rewrite private key material.
                 self.secret_ensured = true;
             }

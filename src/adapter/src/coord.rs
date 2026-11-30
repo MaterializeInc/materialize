@@ -832,25 +832,9 @@ pub struct MetricSinkFinish {
 
 #[derive(Debug)]
 pub enum SecretStage {
-    CreateEnsure(CreateSecretEnsure),
-    CreateFinish(CreateSecretFinish),
     RotateKeysEnsure(RotateKeysSecretEnsure),
     RotateKeysFinish(RotateKeysSecretFinish),
     Alter(AlterSecret),
-}
-
-#[derive(Debug)]
-pub struct CreateSecretEnsure {
-    validity: PlanValidity,
-    plan: plan::CreateSecretPlan,
-}
-
-#[derive(Debug)]
-pub struct CreateSecretFinish {
-    validity: PlanValidity,
-    item_id: CatalogItemId,
-    global_id: GlobalId,
-    plan: plan::CreateSecretPlan,
 }
 
 #[derive(Debug)]

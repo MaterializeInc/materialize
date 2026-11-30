@@ -205,6 +205,44 @@ impl Coordinator {
         ctx.retire(Ok(Self::send_immediate_rows(row)));
     }
 
+    pub(super) async fn sequence_create_secret_command(
+        &mut self,
+        mut ctx: ExecuteContext,
+        statement: Arc<mz_sql::ast::Statement<mz_sql::ast::Raw>>,
+        params: mz_sql::plan::Params,
+    ) {
+        ctx.finish_ddl_on_coordinator = true;
+        let mut command =
+            catalog::command::secret::SecretStatement::new(statement, params, ctx.session().meta());
+        let plan = match command.compile_create(self.catalog().state()) {
+            Ok(plan) => mz_sql::plan::Plan::CreateSecret(plan),
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        if let Err(error) = self.prepare_command_execution(&mut ctx, &plan) {
+            return ctx.retire(Err(error));
+        }
+        let mz_sql::plan::Plan::CreateSecret(mut plan) = plan else {
+            unreachable!("CREATE SECRET plan")
+        };
+        let payload = match self.extract_secret(ctx.session(), &mut plan.secret.secret_as) {
+            Ok(payload) => payload,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        let id = match self.allocate_user_id().await {
+            Ok(id) => id,
+            Err(error) => return ctx.retire(Err(error)),
+        };
+        command.allocate_create(id, payload);
+        self.sequence_ddl_commit(PendingDdlCommit::statement(
+            ctx,
+            crate::ExecuteResponse::CreatedSecret,
+            vec![catalog::command::CatalogCommand::CreateSecret(Arc::new(
+                command,
+            ))],
+        ))
+        .await;
+    }
+
     pub(super) async fn sequence_create_connection_command(
         &mut self,
         mut ctx: ExecuteContext,
@@ -1353,6 +1391,14 @@ impl Coordinator {
                 });
             }
         }
+        if let catalog::command::CatalogCommand::CreateSecret(command) = command {
+            if let Some(name) = command.skipped_name() {
+                session.add_notice(crate::AdapterNotice::ObjectAlreadyExists {
+                    name: name.to_owned(),
+                    ty: "secret",
+                });
+            }
+        }
         if let catalog::command::CatalogCommand::CreateConnection(command) = command {
             if let Some(name) = command.skipped_name() {
                 session.add_notice(crate::AdapterNotice::ObjectAlreadyExists {
@@ -1566,10 +1612,14 @@ impl Coordinator {
         }
         // Cancellation can abandon preparation, but must not interrupt publication
         // after this handler starts durable commit.
+        let secret_effect_started = pending.commands.iter().any(|command| match command {
+            catalog::command::CatalogCommand::CreateSecret(command) => command.effect_started(),
+            _ => false,
+        });
         if pending
             .cancellation
             .as_ref()
-            .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
+            .is_some_and(|rx| (!secret_effect_started && *rx.borrow()) || rx.has_changed().is_err())
         {
             self.finish_ddl_commit(pending, Err(AdapterError::Canceled))
                 .await;
@@ -1780,6 +1830,7 @@ impl Coordinator {
                             | catalog::command::CatalogCommand::CatalogResult(_)
                             | catalog::command::CatalogCommand::Description(_)
                             | catalog::command::CatalogCommand::AlterConnection(_)
+                            | catalog::command::CatalogCommand::CreateSecret(_)
                             | catalog::command::CatalogCommand::CreateConnection(_)
                             | catalog::command::CatalogCommand::CreateView(_)
                             | catalog::command::CatalogCommand::CreateTable(_)
@@ -1797,22 +1848,24 @@ impl Coordinator {
                             }
                         }
                     }
-                    catalog::CommandWork::ConnectionSecret(request) => {
+                    catalog::CommandWork::SecretWrite(request) => {
                         let controller = Arc::clone(&self.secrets_controller);
                         let secrets = self.caching_secrets_reader.clone();
                         let tx = self.internal_cmd_tx.clone();
                         let otel_ctx = OpenTelemetryContext::obtain();
-                        task::spawn(|| "ddl_connection_secret", async move {
+                        task::spawn(|| "ddl_secret_write", async move {
                             let response = request.execute(controller.as_ref(), &secrets).await;
+                            fail::fail_point!("catalog_secret_write_complete");
+                            catalog_preparation_test_pause("catalog_secret_write_ready").await;
                             pending.responses.insert(
-                                index, catalog::CommandResponse::ConnectionSecret(response),
+                                index, catalog::CommandResponse::SecretWrite(response),
                             );
                             if let Err(error) = tx.send(Message::DdlCommandsReady {
                                 pending,
                                 otel_ctx,
                                 enqueued_at: Instant::now(),
                             }) {
-                                warn!("internal_cmd_rx dropped before connection secret completed: {error:?}");
+                                warn!("internal_cmd_rx dropped before secret write completed: {error:?}");
                             }
                         }.instrument(tracing::Span::current()));
                         return;
@@ -1896,12 +1949,16 @@ impl Coordinator {
             .commands
             .iter()
             .filter_map(|command| {
-                let catalog::command::CatalogCommand::CreateConnection(command) = command else {
-                    return None;
+                let id = match command {
+                    catalog::command::CatalogCommand::CreateConnection(command) => {
+                        command.cleanup_secret_id()
+                    }
+                    catalog::command::CatalogCommand::CreateSecret(command) => {
+                        command.cleanup_secret_id()
+                    }
+                    _ => None,
                 };
-                command
-                    .cleanup_secret_id()
-                    .filter(|id| self.catalog().state().try_get_entry(id).is_none())
+                id.filter(|id| self.catalog().state().try_get_entry(id).is_none())
             })
             .collect();
         if matches!(pending.context, DdlCommitContext::Statement { .. }) {
@@ -2017,7 +2074,7 @@ impl Coordinator {
             let controller = Arc::clone(&self.secrets_controller);
             let secrets = self.caching_secrets_reader.clone();
             task::spawn(
-                || "ddl_connection_cleanup",
+                || "ddl_secret_cleanup",
                 async move {
                     for id in cleanup_ids {
                         match controller.delete(id).await {
@@ -2025,7 +2082,7 @@ impl Coordinator {
                                 secrets.invalidate(id);
                             }
                             Err(error) => {
-                                warn!("failed to clean up uncommitted connection secret: {error}")
+                                warn!("failed to clean up uncommitted secret: {error}")
                             }
                         }
                     }
