@@ -80,3 +80,4 @@
 | Remove the branch-added cross-shard cleanup and restart fixture, retaining inherited WAL cleanup, retry and contention tests | Approved as autonomous batch and committed | 108 |
 | Remove two branch-added WAL writer adoption tests, retaining inherited shard registration, race, and stress cases | Approved and committed | 65 |
 | Remove the branch-added strict index-drop SQLLogicTest matrix, retaining the live testdrive fixture and ports | Approved and committed | 193 |
+| Remove the branch-added metric sink descriptor collision fixture, preserving the relocated base tests | Approved and committed | 47 |

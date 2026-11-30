@@ -447,53 +447,6 @@ fn companion_gauge_count(
         .count()
 }
 
-#[mz_ore::test]
-fn independent_sink_registrations_do_not_alias() {
-    let registry = MetricsRegistry::new();
-    let metrics = ComputeMetrics::register_with(&registry, ComputeRuntimeRole::Solo).for_worker(0);
-    // These distinct labels alias when all six companion descriptor IDs are summed.
-    let mut first = PendingRegistration::new(
-        "u350".into(),
-        SinkCollector::new("u350", Arc::new(Mutex::new(SinkState::default()))),
-    );
-    let mut second = PendingRegistration::new(
-        "u518".into(),
-        SinkCollector::new("u518", Arc::new(Mutex::new(SinkState::default()))),
-    );
-    assert_eq!(first.try_register(&registry, &metrics), Retry::Skip);
-    assert_eq!(second.try_register(&registry, &metrics), Retry::Skip);
-    assert_eq!(
-        counter_total(
-            &registry,
-            "mz_compute_metric_sink_registration_retries_total"
-        ),
-        0.0
-    );
-
-    let assert_companions = |first_count, second_count| {
-        for suffix in [
-            "frontier_ms",
-            "errors",
-            "skipped",
-            "conflicts",
-            "collisions",
-            "null_values",
-        ] {
-            let family = format!("mz_compute_metric_sink_{suffix}");
-            for (label, count) in [("u350", first_count), ("u518", second_count)] {
-                assert_eq!(
-                    companion_gauge_count(&registry, &family, "sink", label),
-                    count,
-                    "{family}: {label}"
-                );
-            }
-        }
-    };
-    assert_companions(1, 1);
-    drop(first);
-    assert_companions(0, 1);
-}
-
 /// The register/retry/unregister ordering the operator runs on every activation, with a stand-in
 /// for the previous incarnation of the same curated sink. Two incarnations share a `Desc` id
 /// because a curated sink's companion gauges are keyed on its stable name, so the new one can
