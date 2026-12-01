@@ -105,3 +105,4 @@
 | Remove the branch-added workload label unit fixture, retaining the inherited live workload-class metrics workflow | Approved and committed | 43 |
 | Remove two mocked retirement argument-validation tests, preserving CLI guards, wrong-generation protection, and live retirement coverage | Approved and committed | 46 |
 | Remove branch-added query timeline windows testdrive scenario, keeping the inherited replica-less transaction and retain-history fixtures and dedicated live protection workflow | Approved and committed | 116 |
+| Remove branch-added materialized-view creation-time timestamp cases, preserving inherited refresh cases and live read protection | Approved and committed | 86 |
