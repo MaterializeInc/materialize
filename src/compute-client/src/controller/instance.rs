@@ -27,6 +27,9 @@ use mz_compute_types::sources::SourceInstanceDesc;
 use mz_controller_types::dyncfgs::{
     ENABLE_PAUSED_CLUSTER_READHOLD_DOWNGRADE, WALLCLOCK_LAG_RECORDING_INTERVAL,
 };
+use mz_controller_types::dyncfgs::{
+    WALLCLOCK_LAG_HISTOGRAM_ENABLED, WALLCLOCK_LAG_HISTOGRAM_FLUSH_INTERVAL,
+};
 use mz_dyncfg::{ConfigSet, ConfigUpdates};
 use mz_expr::RowSetFinishing;
 use mz_ore::cast::CastFrom;
@@ -38,7 +41,8 @@ use mz_persist_types::PersistLocation;
 use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::refresh_schedule::RefreshSchedule;
 use mz_repr::{Datum, Diff, GlobalId, RelationDesc, Row, Timestamp};
-use mz_storage_client::controller::{IntrospectionType, WallclockLag, WallclockLagHistogramPeriod};
+use mz_storage_client::controller::{IntrospectionType, WallclockLag};
+use mz_storage_client::lag_histogram::HistogramObservation;
 use mz_storage_types::read_holds::{self, ReadHold};
 use mz_storage_types::read_policy::ReadPolicy;
 use thiserror::Error;
@@ -205,6 +209,7 @@ pub(super) struct Instance {
     wallclock_lag: WallclockLagFn<Timestamp>,
     /// The last time wallclock lag introspection was recorded.
     wallclock_lag_last_recorded: DateTime<Utc>,
+    wallclock_histogram_last_recorded: Option<Instant>,
 
     /// Sender for updates to collection read holds.
     ///
@@ -548,7 +553,7 @@ impl Instance {
         };
 
         let now_ms = (self.now)();
-        let histogram_period = WallclockLagHistogramPeriod::from_epoch_millis(now_ms, &self.dyncfg);
+
         let histogram_labels = match &self.workload_class {
             Some(wc) => [("workload_class", wc.clone())].into(),
             None => BTreeMap::new(),
@@ -576,16 +581,25 @@ impl Instance {
             };
 
             if let Some(stash) = &mut collection.wallclock_lag_histogram_stash {
-                let bucket = if readable {
-                    let lag = frontier_lag(&write_frontier);
-                    let lag = lag.as_secs().next_power_of_two();
-                    WallclockLag::Seconds(lag)
-                } else {
-                    WallclockLag::Undefined
-                };
-
-                let key = (histogram_period, bucket, histogram_labels.clone());
-                *stash.entry(key).or_default() += Diff::ONE;
+                if self.read_only || !WALLCLOCK_LAG_HISTOGRAM_ENABLED.get(&self.dyncfg) {
+                    stash.clear();
+                    continue;
+                }
+                let lag_ms = readable.then(|| {
+                    write_frontier
+                        .as_option()
+                        .map(|ts| now_ms.saturating_sub(u64::from(*ts)))
+                        .unwrap_or(0)
+                });
+                stash.entry(now_ms / 1000).or_insert_with(|| {
+                    HistogramObservation {
+                        object_id: *id,
+                        observed_at: now_ms,
+                        lag_ms,
+                        labels: histogram_labels.clone(),
+                    }
+                    .into_row()
+                });
             }
         }
 
@@ -620,6 +634,36 @@ impl Instance {
 
         // Record lags to persist, if it's time.
         self.maybe_record_wallclock_lag();
+        self.maybe_record_wallclock_histogram();
+    }
+
+    fn maybe_record_wallclock_histogram(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let interval = WALLCLOCK_LAG_HISTOGRAM_FLUSH_INTERVAL
+            .get(&self.dyncfg)
+            .clamp(Duration::from_secs(1), Duration::from_secs(60));
+        if self
+            .wallclock_histogram_last_recorded
+            .is_some_and(|last| last.elapsed() < interval)
+        {
+            return;
+        }
+        self.wallclock_histogram_last_recorded = Some(Instant::now());
+        let mut updates = Vec::new();
+        for collection in self.collections.values_mut() {
+            if let Some(stash) = &mut collection.wallclock_lag_histogram_stash {
+                updates.extend(
+                    std::mem::take(stash)
+                        .into_values()
+                        .map(|row| (row, Diff::ONE)),
+                );
+            }
+        }
+        if !updates.is_empty() {
+            self.deliver_introspection_updates(IntrospectionType::WallclockLagHistogram, updates);
+        }
     }
 
     /// Produce new wallclock lag introspection updates, provided enough time has passed since the
@@ -673,34 +717,6 @@ impl Instance {
             self.deliver_introspection_updates(
                 IntrospectionType::WallclockLagHistory,
                 history_updates,
-            );
-        }
-
-        let mut histogram_updates = Vec::new();
-        let mut row_buf = Row::default();
-        for (collection_id, collection) in &mut self.collections {
-            let Some(stash) = &mut collection.wallclock_lag_histogram_stash else {
-                continue;
-            };
-
-            for ((period, lag, labels), count) in std::mem::take(stash) {
-                let mut packer = row_buf.packer();
-                packer.extend([
-                    Datum::TimestampTz(period.start),
-                    Datum::TimestampTz(period.end),
-                    Datum::String(&collection_id.to_string()),
-                    lag.into_uint64_datum(),
-                ]);
-                let labels = labels.iter().map(|(k, v)| (*k, Datum::String(v)));
-                packer.push_dict(labels);
-
-                histogram_updates.push((row_buf.clone(), count));
-            }
-        }
-        if !histogram_updates.is_empty() {
-            self.deliver_introspection_updates(
-                IntrospectionType::WallclockLagHistogram,
-                histogram_updates,
             );
         }
 
@@ -892,6 +908,7 @@ impl Instance {
             now: _,
             wallclock_lag: _,
             wallclock_lag_last_recorded,
+            wallclock_histogram_last_recorded: _,
             read_hold_tx: _,
             replica_tx: _,
             replica_rx: _,
@@ -997,6 +1014,7 @@ impl Instance {
             now,
             wallclock_lag,
             wallclock_lag_last_recorded: now_dt,
+            wallclock_histogram_last_recorded: None,
             read_hold_tx,
             replica_tx,
             replica_rx,
@@ -2588,22 +2606,8 @@ struct CollectionState {
     /// Introspection state associated with this collection.
     introspection: CollectionIntrospection,
 
-    /// Frontier wallclock lag measurements stashed until the next `WallclockLagHistogram`
-    /// introspection update.
-    ///
-    /// Keys are `(period, lag, labels)` triples, values are counts.
-    ///
-    /// If this is `None`, wallclock lag is not tracked for this collection.
-    wallclock_lag_histogram_stash: Option<
-        BTreeMap<
-            (
-                WallclockLagHistogramPeriod,
-                WallclockLag,
-                BTreeMap<&'static str, String>,
-            ),
-            Diff,
-        >,
-    >,
+    /// One proposal per sampling second, retained until the next flush.
+    wallclock_lag_histogram_stash: Option<BTreeMap<u64, Row>>,
 }
 
 impl CollectionState {

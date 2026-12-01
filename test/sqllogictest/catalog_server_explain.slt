@@ -4949,7 +4949,7 @@ mz_catalog.mz_columns:
           Project: #6, #0..=#3, #7, #4, #5
           Map: null
         →Arrange (#0{schema_name}, #1{relation_name})
-          →Constant (1956 rows)
+          →Constant (1960 rows)
         →Arrange (#1{schema_name}, #2{name})
           →Fused with Child Map/Filter/Project
             Project: #6, #4, #3
@@ -8862,7 +8862,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_columns";
 ----
 Explained Query (fast path):
-  →Constant (1956 rows)
+  →Constant (1960 rows)
 
 Target cluster: mz_catalog_server
 
@@ -14317,9 +14317,11 @@ EXPLAIN SELECT * FROM "mz_internal"."mz_wallclock_global_lag_histogram";
 Explained Query:
   →Accumulable GroupAggregate
     Simple aggregates: count(*)
-    →Stream mz_internal.mz_wallclock_global_lag_histogram_raw
+    →Read mz_internal.mz_wallclock_global_lag_histogram_raw
 
 Source mz_internal.mz_wallclock_global_lag_histogram_raw
+  project=(#1..=#6)
+  filter=(((#0{kind} = "day") OR (#0{kind} = "minute")))
 
 Target cluster: mz_catalog_server
 

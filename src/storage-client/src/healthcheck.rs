@@ -192,6 +192,7 @@ pub static WALLCLOCK_LAG_HISTORY_DESC: LazyLock<RelationDesc> = LazyLock::new(||
 
 pub static WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW_DESC: LazyLock<RelationDesc> = LazyLock::new(|| {
     RelationDesc::builder()
+        .with_column("kind", SqlScalarType::String.nullable(false))
         .with_column(
             "period_start",
             SqlScalarType::TimestampTz { precision: None }.nullable(false),
@@ -201,7 +202,9 @@ pub static WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RAW_DESC: LazyLock<RelationDesc> = Laz
             SqlScalarType::TimestampTz { precision: None }.nullable(false),
         )
         .with_column("object_id", SqlScalarType::String.nullable(false))
-        .with_column("lag_seconds", SqlScalarType::UInt64.nullable(true))
+        .with_column("lower_bound_ms", SqlScalarType::UInt64.nullable(true))
+        .with_column("upper_bound_ms", SqlScalarType::UInt64.nullable(true))
         .with_column("labels", SqlScalarType::Jsonb.nullable(false))
+        .with_column("slots", SqlScalarType::UInt64.nullable(true))
         .finish()
 });

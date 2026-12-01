@@ -77,11 +77,39 @@ pub const WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL: Config<Duration> = Config::n
     ParameterScope::Environment,
 );
 
-/// The interval of time to keep when truncating the wallclock lag histogram.
+/// The interval of time to keep when truncating the daily wallclock lag histogram.
 pub const WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL: Config<Duration> = Config::new(
     "wallclock_global_lag_histogram_retention_interval",
     Duration::from_secs(60 * 60 * 24 * 30), // 30 days
-    "The interval of time to keep when truncating the wallclock lag histogram.",
+    "The interval of time to keep when truncating the daily wallclock lag histogram.",
+    ParameterScope::Environment,
+);
+
+pub const WALLCLOCK_LAG_HISTOGRAM_SUBDIVISIONS: Config<u32> = Config::new(
+    "wallclock_lag_histogram_subdivisions",
+    16,
+    "Geometric subdivisions per power of two, clamped to 1 through 256 when bucketing.",
+    ParameterScope::Environment,
+);
+
+pub const WALLCLOCK_LAG_HISTOGRAM_MAX_MS: Config<u32> = Config::new(
+    "wallclock_lag_histogram_max_ms",
+    600_000,
+    "Maximum finite histogram bound in milliseconds, clamped to at least 5000 when bucketing.",
+    ParameterScope::Environment,
+);
+
+pub const WALLCLOCK_LAG_HISTOGRAM_MINUTE_RETENTION_INTERVAL: Config<Duration> = Config::new(
+    "wallclock_lag_histogram_minute_retention_interval",
+    Duration::from_secs(24 * 60 * 60),
+    "The interval of minute wallclock lag histograms to retain.",
+    ParameterScope::Environment,
+);
+
+pub const WALLCLOCK_LAG_HISTOGRAM_LATE_ACCEPTANCE_INTERVAL: Config<Duration> = Config::new(
+    "wallclock_lag_histogram_late_acceptance_interval",
+    Duration::from_secs(10 * 60),
+    "How long after a sampling minute ends to accept late histogram samples. Increasing this does not reopen closed minutes.",
     ParameterScope::Environment,
 );
 
@@ -640,6 +668,10 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&SUSPENDABLE_SOURCES)
         .add(&ENABLE_UPSERT_PAGED_SPILL)
         .add(&WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL)
+        .add(&WALLCLOCK_LAG_HISTOGRAM_SUBDIVISIONS)
+        .add(&WALLCLOCK_LAG_HISTOGRAM_MAX_MS)
+        .add(&WALLCLOCK_LAG_HISTOGRAM_MINUTE_RETENTION_INTERVAL)
+        .add(&WALLCLOCK_LAG_HISTOGRAM_LATE_ACCEPTANCE_INTERVAL)
         .add(&WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL)
         .add(&crate::sources::sql_server::CDC_CLEANUP_CHANGE_TABLE)
         .add(&crate::sources::sql_server::CDC_CLEANUP_CHANGE_TABLE_MAX_DELETES)

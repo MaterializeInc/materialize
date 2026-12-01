@@ -4571,16 +4571,61 @@
       "name": "wallclock_global_lag_histogram_retention_interval",
       "typeName": "duration",
       "default": "30 d",
-      "description": "The interval of time to keep when truncating the wallclock lag histogram.",
+      "description": "The interval of time to keep when truncating the daily wallclock lag histogram.",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": true
     },
     {
-      "name": "wallclock_lag_histogram_period_interval",
+      "name": "wallclock_lag_histogram_enabled",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Whether to sample wallclock lag histograms at a fixed one-second cadence.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "wallclock_lag_histogram_flush_interval",
+      "typeName": "duration",
+      "default": "1 min",
+      "description": "The interval at which to flush wallclock lag histogram samples, clamped to 1 through 60 seconds.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "wallclock_lag_histogram_late_acceptance_interval",
+      "typeName": "duration",
+      "default": "10 min",
+      "description": "How long after a sampling minute ends to accept late histogram samples. Increasing this does not reopen closed minutes.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "wallclock_lag_histogram_max_ms",
+      "typeName": "unsigned integer",
+      "default": "600000",
+      "description": "Maximum finite histogram bound in milliseconds, clamped to at least 5000 when bucketing.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "wallclock_lag_histogram_minute_retention_interval",
       "typeName": "duration",
       "default": "1 d",
-      "description": "The period interval of histograms in `WallclockLagHistogram` introspection.",
+      "description": "The interval of minute wallclock lag histograms to retain.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "wallclock_lag_histogram_subdivisions",
+      "typeName": "unsigned integer",
+      "default": "16",
+      "description": "Geometric subdivisions per power of two, clamped to 1 through 256 when bucketing.",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": true

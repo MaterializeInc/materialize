@@ -4357,6 +4357,14 @@ metrics:
   - replica_id
   source: src/storage-client/src/metrics.rs
   visibility: internal
+- name: mz_storage_histogram_dropped_samples_total
+  help: Histogram sample proposals dropped because the writer queue is full or closed.
+  source: src/storage-client/src/metrics.rs
+  visibility: internal
+- name: mz_storage_histogram_stats_mismatch_total
+  help: Histogram persistence parts with unusable column statistics.
+  source: src/storage-client/src/metrics.rs
+  visibility: internal
 - name: mz_storage_regressed_offset_known
   help: number of regressed offset_known stats for this id
   labels:
