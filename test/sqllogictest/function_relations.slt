@@ -48,6 +48,15 @@ text  interval
 text  timestamp
 text  timestamptz
 
+# Every implementation resolves each of its argument types to exactly one type.
+query I
+SELECT count(*)
+FROM mz_functions f
+JOIN mz_internal.mz_builtin_functions b USING (oid)
+WHERE coalesce(array_length(f.argument_type_ids, 1), 0) != coalesce(array_length(b.argument_type_names, 1), 0)
+----
+0
+
 # A nullary function has an empty one-dimensional argument array, so its length
 # is 0.
 query TI
