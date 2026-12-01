@@ -279,11 +279,30 @@ impl Coordinator {
     /// Downgrading past the oracle's read frontier could let compaction pass timestamps the
     /// oracle can still serve reads at.
     pub(crate) fn downgrade_local_read_holds(&mut self, read_ts: Timestamp) {
+        let started = std::time::Instant::now();
         let TimelineState { read_holds, .. } = self
             .global_timelines
             .get_mut(&Timeline::EpochMilliseconds)
             .expect("no realtime timeline");
-        read_holds.downgrade(read_ts);
+        let visited = read_holds.storage_holds.len() + read_holds.compute_holds.len();
+        let counts = Some((visited, read_holds.downgrade_counted(read_ts)));
+        let elapsed = started.elapsed().as_secs_f64();
+        let outcome = match counts {
+            Some((visited, changed)) => {
+                for (kind, count) in [("visited", visited), ("changed", changed)] {
+                    self.metrics
+                        .timeline_read_hold_downgrade_holds_total
+                        .with_label_values(&[kind])
+                        .inc_by(count as u64);
+                }
+                "processed"
+            }
+            None => "skipped",
+        };
+        self.metrics
+            .timeline_read_hold_downgrade_seconds
+            .with_label_values(&[outcome])
+            .observe(elapsed);
     }
 
     /// Advances all timelines other than [`EpochMilliseconds`](Timeline::EpochMilliseconds) to
