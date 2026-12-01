@@ -521,8 +521,8 @@ mod tests {
             Some((2, 2))
         );
         assert_eq!(last, Some(Timestamp::new(1000)));
-        assert_eq!(rx.try_recv().unwrap().0, storage_id);
-        assert_eq!(rx.try_recv().unwrap().0, compute_id);
+        assert_eq!(rx.try_recv().expect("hold update").0, storage_id);
+        assert_eq!(rx.try_recv().expect("hold update").0, compute_id);
         assert!(rx.try_recv().is_err());
 
         let added_id = GlobalId::User(3);
@@ -533,7 +533,7 @@ mod tests {
         );
         // Initialization advances new holds with a fresh oracle read before extension.
         added.downgrade(Timestamp::new(1999));
-        assert_eq!(rx.try_recv().unwrap().0, added_id);
+        assert_eq!(rx.try_recv().expect("hold update").0, added_id);
         holds.extend(added);
         for time in [1999, 1000, 999, 1500] {
             assert_eq!(
@@ -552,12 +552,12 @@ mod tests {
             Some((3, 3))
         );
         for id in [storage_id, added_id, compute_id] {
-            assert_eq!(rx.try_recv().unwrap().0, id);
+            assert_eq!(rx.try_recv().expect("hold update").0, id);
             assert_eq!(holds.since(&id), Antichain::from_elem(Timestamp::new(2000)));
         }
         assert!(rx.try_recv().is_err());
         holds.remove_storage_collection(added_id);
-        let (id, changes) = rx.try_recv().unwrap();
+        let (id, changes) = rx.try_recv().expect("hold update");
         assert_eq!(id, added_id);
         assert_eq!(
             changes.into_inner().as_slice(),
@@ -565,7 +565,7 @@ mod tests {
         );
         drop(holds);
         for expected in [storage_id, compute_id] {
-            let (id, changes) = rx.try_recv().unwrap();
+            let (id, changes) = rx.try_recv().expect("hold update");
             assert_eq!(id, expected);
             assert_eq!(
                 changes.into_inner().as_slice(),
