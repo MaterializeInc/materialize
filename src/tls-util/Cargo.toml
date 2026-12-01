@@ -13,9 +13,11 @@ workspace = true
 anyhow.workspace = true
 mz-ore = { path = "../ore", default-features = false }
 openssl.workspace = true
+pem.workspace = true
 postgres-openssl.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
@@ -25,7 +27,6 @@ x509-cert.workspace = true
 
 [dev-dependencies]
 mz-ore = { path = "../ore", features = ["test"] }
-tempfile.workspace = true
 
 [features]
 default = []

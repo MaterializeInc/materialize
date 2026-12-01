@@ -24,6 +24,17 @@ from materialize.mzcompose.services.ssh_bastion_host import SshBastionHost
 from materialize.mzcompose.services.test_certs import TestCerts
 from materialize.mzcompose.services.testdrive import Testdrive
 
+TRUST_BUNDLE_TD = "test-kafka-additional-trust-bundle.td"
+
+
+def materialized(environment_extra: list[str] | None = None) -> Materialized:
+    return Materialized(
+        volumes_extra=["secrets:/share/secrets"],
+        default_replication_factor=2,
+        environment_extra=environment_extra or [],
+    )
+
+
 SERVICES = [
     TestCerts(),
     SshBastionHost(),
@@ -184,10 +195,7 @@ SERVICES = [
             "./schema-registry.user.properties:/etc/schema-registry/user.properties",
         ],
     ),
-    Materialized(
-        volumes_extra=["secrets:/share/secrets"],
-        default_replication_factor=2,
-    ),
+    materialized(),
     Testdrive(
         volumes_extra=["secrets:/share/secrets"],
         default_timeout="30s",
@@ -321,7 +329,22 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         ),
         lambda file: file,
     )
-    c.test_parts(files, c.run_testdrive_files)
+
+    def run_file(file: str) -> None:
+        if file != TRUST_BUNDLE_TD:
+            c.run_testdrive_files(file)
+            return
+        # `ca.crt` signs the broker's certificate. No system CA does.
+        bundle = ["MZ_ADDITIONAL_TRUST_BUNDLE=/share/secrets/ca.crt"]
+        try:
+            with c.override(materialized(bundle)):
+                c.up("materialized")
+                c.run_testdrive_files(file)
+        finally:
+            # The other files expect Materialize to trust only the system CAs.
+            c.up("materialized")
+
+    c.test_parts(files, run_file)
 
 
 def add_acl(
