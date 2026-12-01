@@ -1460,7 +1460,7 @@ impl TransactionStatus {
                             && !determination.timestamp_context.contains_timestamp()
                     }
                     TransactionOps::Subscribe => false,
-                    TransactionOps::Writes(_) => true,
+                    TransactionOps::Writes(_) => access != &Some(TransactionAccessMode::ReadOnly),
                     TransactionOps::SingleStatement { .. } => false,
                     TransactionOps::DDL { .. } => false,
                 }
@@ -1583,11 +1583,7 @@ impl TransactionStatus {
                         // If the peeks thus far are constant (i.e. they do not
                         // have a timestamp), writes can follow and switch the
                         // transaction to a write transaction. But a read-only
-                        // transaction must still reject the write. Without that
-                        // check the write would silently turn a read-only
-                        // transaction into a write transaction, and a later
-                        // write would then trip the assert in the `Writes` arm
-                        // below.
+                        // transaction must still reject the write.
                         writes @ TransactionOps::Writes(..)
                             if !determination.timestamp_context.contains_timestamp() =>
                         {
@@ -1603,9 +1599,11 @@ impl TransactionStatus {
                     }
                     TransactionOps::Writes(txn_writes) => match add_ops {
                         TransactionOps::Writes(mut add_writes) => {
-                            // We should have already checked the access above, but make sure we don't miss
-                            // it anyway.
-                            assert!(!matches!(access, Some(TransactionAccessMode::ReadOnly)));
+                            // `BEGIN READ ONLY` can switch a transaction to read-only after
+                            // it has written.
+                            if matches!(access, Some(TransactionAccessMode::ReadOnly)) {
+                                return Err(AdapterError::ReadOnlyTransaction);
+                            }
                             txn_writes.append(&mut add_writes);
                         }
                         // Iff peeks do not have a timestamp (i.e. they are

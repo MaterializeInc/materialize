@@ -570,6 +570,22 @@ BEGIN READ WRITE
 statement ok
 COMMIT
 
+# After a buffered write, READ ONLY must reject another insert before evaluating its values.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (1)
+
+statement ok
+BEGIN READ ONLY
+
+statement error transaction in read-only mode
+INSERT INTO t VALUES (1 / 0)
+
+statement ok
+ROLLBACK
+
 # Test read-only -> read-write with subscribe
 statement ok
 BEGIN READ ONLY
