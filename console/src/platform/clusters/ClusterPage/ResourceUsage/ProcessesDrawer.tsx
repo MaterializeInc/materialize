@@ -106,7 +106,7 @@ export interface ProcessesDrawerProps {
   /** The Workers tab on a replica. */
   workersLink?: (replicaName: string) => To;
   /** Where focus goes when the drawer closes. */
-  finalFocusRef?: React.RefObject<HTMLElement>;
+  finalFocusRef?: React.RefObject<HTMLElement | null>;
 }
 
 /**

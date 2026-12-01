@@ -186,14 +186,16 @@ const fakePollTimers = () =>
 const renderAt = async (
   environment: typeof WITH_EDGES,
   focusedObjectId: string,
-) =>
-  render(<WorkflowGraph focusedObjectId={focusedObjectId} />, {
-    wrapper: await createProviderWrapper({
-      initializeState: ({ set }) =>
-        setFakeEnvironment(set, "aws/us-east-1", environment),
-      router: { type: "MEMORY_ROUTER" },
-    }),
+) => {
+  const wrapper = await createProviderWrapper({
+    initializeState: ({ set }) =>
+      setFakeEnvironment(set, "aws/us-east-1", environment),
+    router: { type: "MEMORY_ROUTER" },
   });
+  return act(async () =>
+    render(<WorkflowGraph focusedObjectId={focusedObjectId} />, { wrapper }),
+  );
+};
 
 describe("WorkflowGraph from the edges collection", () => {
   beforeEach(async () => {

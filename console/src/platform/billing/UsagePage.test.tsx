@@ -258,7 +258,7 @@ describe("UsagePage", () => {
           },
         }),
       );
-      renderComponent(<UsagePage />);
+      await renderComponent(<UsagePage />);
 
       const chart = await screen.findByTestId("account-spend-chart");
       const overlay = chart.querySelector('rect[fill="transparent"]');

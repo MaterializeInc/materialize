@@ -7,7 +7,13 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { http } from "msw";
 import React from "react";
 
@@ -496,7 +502,7 @@ describe("MemoryByObject", () => {
       await screen.findByText(/from replica r1, which might mean it's busy/),
     ).toBeVisible();
 
-    selectReplica("r2");
+    await act(async () => selectReplica("r2"));
     expect(await screen.findByText("% of heap limit on r2")).toBeVisible();
     expect(screen.getByText("order_totals")).toBeVisible();
     expect(screen.queryByText(/might mean it's busy/)).not.toBeInTheDocument();
@@ -519,7 +525,7 @@ describe("MemoryByObject", () => {
     );
     expect(await screen.findByText("% of heap limit on r1")).toBeVisible();
 
-    selectReplica("r2");
+    await act(async () => selectReplica("r2"));
     await r2Objects.requested;
     expect(screen.getByText("% of heap limit on r1")).toBeVisible();
     expect(screen.getByText("customer_view")).toBeVisible();

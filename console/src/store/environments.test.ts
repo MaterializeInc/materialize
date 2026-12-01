@@ -421,8 +421,10 @@ describe("store/environments", () => {
         }),
       );
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: Wrapper,
+      await act(async () => {
+        renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
+          wrapper: Wrapper,
+        });
       });
       let environments: EnvironmentsWithHealth | undefined;
       await waitFor(() => {
