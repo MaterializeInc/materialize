@@ -60,6 +60,7 @@ RUN apt-get update --fix-missing && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-ge
     gdb \
     git \
     gnupg2 \
+    jq \
     pigz \
     python3 \
     python3-venv \

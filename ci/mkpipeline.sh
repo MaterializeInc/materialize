@@ -21,10 +21,6 @@ set -euo pipefail
 
 . misc/shlib/shlib.bash
 
-# Runs before the ci-builder bootstrap and every later step, since those
-# install and build the dependencies this checks.
-ci/lint-malicious-deps.sh
-
 pipeline=${1:-test}
 if [ "$#" -gt 0 ]; then
   shift
@@ -61,6 +57,9 @@ done < "$tmpfile"
 rm "$tmpfile"
 
 if [ -n "$bootstrap_steps" ]; then
+  # The bootstrap installs ci-builder's dependencies before mkpipeline.py,
+  # which runs this check for every pipeline, gets to run.
+  ci/lint-malicious-deps.sh
   queue=hetzner-x86-64-4cpu-8gb-mkpipeline
   if is_truthy "${CI_FORCE_SWITCH_TO_AWS-0}"; then
     queue=linux-x86_64-small

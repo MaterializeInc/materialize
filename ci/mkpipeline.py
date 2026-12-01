@@ -345,6 +345,8 @@ so it is executed.""",
     args = parser.parse_args()
 
     if not args.dry_run:
+        # Before any step that installs or builds the dependencies it checks.
+        spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
