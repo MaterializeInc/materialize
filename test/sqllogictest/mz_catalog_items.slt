@@ -84,3 +84,22 @@ WHERE ephemeral_owner_session IS NOT NULL;
 ----
 temp_t,u0,t
 COMPLETE 1
+
+# `global_id` is the item's own global id, also where it differs from the catalog id.
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT count(*) AS c FROM t
+
+statement ok
+CREATE REPLACEMENT MATERIALIZED VIEW mv_r FOR mv AS SELECT count(*) + 1 AS c FROM t
+
+statement ok
+ALTER MATERIALIZED VIEW mv APPLY REPLACEMENT mv_r
+
+simple conn=mz_system,user=mz_system
+SELECT count(*) FILTER (WHERE i.id <> i.global_id), count(*) FILTER (WHERE g.id IS NULL)
+FROM mz_internal.mz_catalog_items i
+LEFT JOIN mz_internal.mz_object_global_ids g ON g.id = i.id AND g.global_id = i.global_id;
+----
+1,0
+COMPLETE 1
