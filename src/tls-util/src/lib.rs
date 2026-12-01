@@ -1113,15 +1113,10 @@ mod tests {
         }
     }
 
-    fn self_signed_der(key: &PKey<Private>, digest: MessageDigest) -> Vec<u8> {
-        let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
+    /// A minimal certificate whose signature algorithm is `key`'s under `digest`.
+    fn signed_der(key: &PKey<Private>, digest: MessageDigest) -> Vec<u8> {
         let mut builder = X509::builder().unwrap();
-        builder.set_version(2).unwrap();
         builder.set_serial_number(&random_serial()).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
         builder.set_pubkey(key).unwrap();
         builder
             .set_not_before(&Asn1Time::days_from_now(0).unwrap())
@@ -1133,56 +1128,40 @@ mod tests {
         builder.build().to_der().unwrap()
     }
 
-    /// Asserts that `tls_server_end_point` of a certificate signed with
-    /// `sign_digest` equals openssl's `X509_digest` under `expected`, which is
-    /// what postgres-openssl computes. `None` expects no channel binding.
-    #[track_caller]
-    fn assert_end_point_matches_openssl(
-        key: &PKey<Private>,
-        sign_digest: MessageDigest,
-        expected: Option<MessageDigest>,
-    ) {
-        let der = self_signed_der(key, sign_digest);
-        let expected =
-            expected.map(|md| X509::from_der(&der).unwrap().digest(md).unwrap().to_vec());
-        assert_eq!(tls_server_end_point(&CertificateDer::from(der)), expected);
-    }
-
+    /// Checks the digest against openssl's `X509_digest`, which is what
+    /// postgres-openssl sends.
     #[mz_ore::test]
     #[cfg_attr(miri, ignore)] // openssl FFI
     fn tls_server_end_point_digests() {
         let rsa = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-        for md in [
+        let p256 = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = PKey::from_ec_key(EcKey::generate(&p256).unwrap()).unwrap();
+        let ed = PKey::generate_ed25519().unwrap();
+        let (sha1, sha224, sha256, sha384, sha512) = (
+            MessageDigest::sha1(),
             MessageDigest::sha224(),
             MessageDigest::sha256(),
             MessageDigest::sha384(),
             MessageDigest::sha512(),
-        ] {
-            assert_end_point_matches_openssl(&rsa, md, Some(md));
+        );
+        // (key, signature hash, expected binding hash)
+        let cases = [
+            (&rsa, sha1, Some(sha256)),
+            (&rsa, sha224, Some(sha224)),
+            (&rsa, sha256, Some(sha256)),
+            (&rsa, sha384, Some(sha384)),
+            (&rsa, sha512, Some(sha512)),
+            (&ec, sha256, Some(sha256)),
+            (&ec, sha384, Some(sha384)),
+            (&ed, MessageDigest::null(), None),
+        ];
+        for (i, (key, sign, expected)) in cases.into_iter().enumerate() {
+            let der = signed_der(key, sign);
+            let expected =
+                expected.map(|md| X509::from_der(&der).unwrap().digest(md).unwrap().to_vec());
+            let actual = tls_server_end_point(&CertificateDer::from(der));
+            assert_eq!(actual, expected, "case {i}");
         }
-        // RFC 5929 upgrades SHA-1 to SHA-256.
-        assert_end_point_matches_openssl(
-            &rsa,
-            MessageDigest::sha1(),
-            Some(MessageDigest::sha256()),
-        );
-
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let ec = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
-        assert_end_point_matches_openssl(
-            &ec,
-            MessageDigest::sha256(),
-            Some(MessageDigest::sha256()),
-        );
-        assert_end_point_matches_openssl(
-            &ec,
-            MessageDigest::sha384(),
-            Some(MessageDigest::sha384()),
-        );
-
-        // Ed25519 signatures have no separate hash function.
-        let ed = PKey::generate_ed25519().unwrap();
-        assert_end_point_matches_openssl(&ed, MessageDigest::null(), None);
     }
 
     #[mz_ore::test]
