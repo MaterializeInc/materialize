@@ -195,10 +195,9 @@ For the Prometheus metrics Materialize recommends, see
 [`mz-debug`](/developer-tools/mz-debug/self-managed/) is usually the first
 thing we ask for when you open a self-managed ticket. It collects pod logs,
 Kubernetes resource details, system catalog snapshots, Prometheus metrics, and
-memory profiles into one zip file you can attach to your ticket. Run it at
-least once before go-live, so you know it works with your permissions and
-network setup. You'll attach the output to your environment profile in
-section 8.
+memory profiles into one zip file. Run it at least once before go-live, so you know it works
+with your permissions and network setup. During an incident, we'll tell you
+how to get the output to us.
 
 1. Install `mz-debug` on a machine that has `kubectl` access to your cluster.
    See the [mz-debug docs](/developer-tools/mz-debug/self-managed/) for install
@@ -258,17 +257,13 @@ Plan for about 90 minutes. Repeat this for each production environment.
    knows the answer, that's useful to find out now: write "unknown" and assign
    someone to find out.
 
-1. **Run mz-debug.** Follow [section 7](#7-practice-running-mz-debug) and keep
-   the zip file. If it fails, note the error in the profile.
-
 1. **Submit it as a support ticket.** Open a new ticket in the
    [Support Center](https://console.materialize.com/support):
 
    - **Subject:** Environment profile: `<your company> <environment name>`
    - **Priority:** Normal (this isn't an outage)
    - **Description:** Paste your completed profile
-   - **Attachments:** Your mz-debug zip file and any architecture diagrams you
-     have
+   - **Attachments:** Any architecture diagrams you have
 
    We'll review it and reply with any questions or gaps we notice.
 
