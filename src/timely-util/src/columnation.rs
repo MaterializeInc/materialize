@@ -29,10 +29,39 @@ use differential_dataflow::lattice::Lattice;
 use differential_dataflow::trace::implementations::BatchContainer;
 use differential_dataflow::trace::implementations::merge_batcher::{Extractor, Merger};
 use differential_dataflow::trace::implementations::ord_neu::BuilderInput;
+use mz_ore::cast::CastFrom;
 use timely::container::{ContainerBuilder, DrainContainer, PushInto, SizableContainer};
 use timely::progress::Timestamp;
 use timely::progress::frontier::{Antichain, AntichainRef};
 use timely::{Accountable, PartialOrder};
+
+/// A 64-bit summary of a value that sorts no later than the value does.
+///
+/// Implementations must guarantee that `a.sort_prefix() < b.sort_prefix()` implies `a < b`.
+/// Equal prefixes say nothing about the order of their values, so the default constant
+/// prefix is always correct.
+pub trait SortPrefix: Ord {
+    /// Whether prefixes tell values apart. [`ColumnationChunker`] sorts by prefix only when
+    /// they do.
+    const INFORMATIVE: bool = false;
+
+    /// The prefix of this value.
+    fn sort_prefix(&self) -> u64 {
+        0
+    }
+}
+
+impl SortPrefix for () {}
+impl SortPrefix for usize {}
+
+impl<A: SortPrefix, B: Ord> SortPrefix for (A, B) {
+    const INFORMATIVE: bool = A::INFORMATIVE;
+
+    #[inline]
+    fn sort_prefix(&self) -> u64 {
+        self.0.sort_prefix()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ColumnationStack
@@ -440,10 +469,17 @@ where
 /// in-place sorting and consolidation, then copies the consolidated results
 /// into `ColumnationStack` chunks. This avoids the cost of sorting through
 /// columnation indirection.
+///
+/// Data with an informative [`SortPrefix`] is sorted as `(prefix, index)` pairs and copied
+/// out in that order, which compares integers and leaves the updates where they are.
 pub struct ColumnationChunker<T: Columnation> {
     pending: Vec<T>,
     ready: VecDeque<ColumnationStack<T>>,
     empty: Option<ColumnationStack<T>>,
+    /// Scratch for the prefix sort: the positions of `pending` in sorted order.
+    order: Vec<(u64, u32)>,
+    /// Scratch for the prefix sort: which positions of `pending` outlive a call.
+    keep: Vec<bool>,
 }
 
 impl<T: Columnation> Default for ColumnationChunker<T> {
@@ -452,15 +488,17 @@ impl<T: Columnation> Default for ColumnationChunker<T> {
             pending: Vec::default(),
             ready: VecDeque::default(),
             empty: None,
+            order: Vec::default(),
+            keep: Vec::default(),
         }
     }
 }
 
 impl<D, T, R> ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + Ord,
+    D: Columnation + SortPrefix,
     T: Columnation + Ord,
-    R: Columnation + Semigroup,
+    R: Columnation + Semigroup + Clone,
 {
     const BUFFER_SIZE_BYTES: usize = 64 << 10;
 
@@ -476,6 +514,10 @@ where
     }
 
     fn form_chunk(&mut self) {
+        if D::INFORMATIVE {
+            self.form_chunks_by_prefix(false);
+            return;
+        }
         consolidate_updates(&mut self.pending);
         if self.pending.len() >= Self::chunk_capacity() {
             while self.pending.len() > Self::chunk_capacity() {
@@ -487,11 +529,115 @@ where
             }
         }
     }
+
+    /// Sorts and consolidates `pending` through its prefixes and moves whole chunks to `ready`.
+    ///
+    /// Like [`Self::form_chunk`], it holds back up to one chunk of updates to consolidate
+    /// with what arrives next, unless `all` is set.
+    fn form_chunks_by_prefix(&mut self, all: bool) {
+        let pending = &mut self.pending;
+        let order = &mut self.order;
+        order.clear();
+        order.extend(pending.iter().enumerate().map(|(index, (data, _, _))| {
+            let index = u32::try_from(index).expect("pending holds two chunks at most");
+            (data.sort_prefix(), index)
+        }));
+        order.sort_unstable();
+
+        // Equal prefixes leave the order open, so each run of them is sorted by the full
+        // comparison. A prefix has then done its work, and its slot is reused to record
+        // whether the update starts a new `(data, time)` group.
+        let update = |entry: &(u64, u32)| &pending[usize::cast_from(entry.1)];
+        let mut groups = 0;
+        let mut start = 0;
+        while start < order.len() {
+            let mut end = start + 1;
+            while end < order.len() && order[end].0 == order[start].0 {
+                end += 1;
+            }
+            let run = &mut order[start..end];
+            run.sort_unstable_by(|a, b| {
+                let (a, b) = (update(a), update(b));
+                (&a.0, &a.1).cmp(&(&b.0, &b.1))
+            });
+            run[0].0 = 1;
+            groups += 1;
+            for i in 1..run.len() {
+                let (prev, next) = (update(&run[i - 1]), update(&run[i]));
+                let starts = (&prev.0, &prev.1) != (&next.0, &next.1);
+                run[i].0 = u64::from(starts);
+                groups += usize::from(starts);
+            }
+            start = end;
+        }
+
+        let capacity = Self::chunk_capacity();
+        let emit = if all {
+            groups
+        } else if groups > capacity {
+            (groups - 1) / capacity * capacity
+        } else {
+            0
+        };
+        // The end of the group that starts at `position`.
+        let group_end = |order: &[(u64, u32)], position: usize| {
+            let rest = &order[position + 1..];
+            position + 1 + rest.iter().position(|e| e.0 == 1).unwrap_or(rest.len())
+        };
+
+        let mut position = 0;
+        let mut chunk = ColumnationStack::with_capacity(if emit > 0 { capacity } else { 0 });
+        let mut sum: Option<R> = None;
+        for _ in 0..emit {
+            let end = group_end(order, position);
+            let first = &pending[usize::cast_from(order[position].1)];
+            let sum = match &mut sum {
+                Some(sum) => {
+                    sum.clone_from(&first.2);
+                    sum
+                }
+                None => sum.insert(first.2.clone()),
+            };
+            for entry in &order[position + 1..end] {
+                sum.plus_equals(&pending[usize::cast_from(entry.1)].2);
+            }
+            if !sum.is_zero() {
+                if chunk.len() == capacity {
+                    let full =
+                        std::mem::replace(&mut chunk, ColumnationStack::with_capacity(capacity));
+                    self.ready.push_back(full);
+                }
+                chunk.copy_destructured(&first.0, &first.1, sum);
+            }
+            position = end;
+        }
+        if !chunk.is_empty() {
+            self.ready.push_back(chunk);
+        }
+
+        // What remains stays in `pending`, each group folded into its first update.
+        self.keep.clear();
+        self.keep.resize(pending.len(), false);
+        while position < order.len() {
+            let end = group_end(order, position);
+            let first = usize::cast_from(order[position].1);
+            for entry in &order[position + 1..end] {
+                let [first, other] = pending
+                    .get_disjoint_mut([first, usize::cast_from(entry.1)])
+                    .expect("positions are distinct and in bounds");
+                first.2.plus_equals(&other.2);
+            }
+            self.keep[first] = !pending[first].2.is_zero();
+            position = end;
+        }
+        let mut keep = self.keep.iter();
+        pending.retain(|_| *keep.next().expect("one flag per update"));
+    }
 }
 
 impl<'a, D, T, R> PushInto<&'a mut Vec<(D, T, R)>> for ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + Ord + Clone,
+    D: Columnation + SortPrefix + Clone,
     T: Columnation + Ord + Clone,
     R: Columnation + Semigroup + Clone,
 {
@@ -514,7 +660,7 @@ where
 
 impl<D, T, R> ContainerBuilder for ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + Ord + Clone + 'static,
+    D: Columnation + SortPrefix + Clone + 'static,
     T: Columnation + Ord + Clone + 'static,
     R: Columnation + Semigroup + Clone + 'static,
 {
@@ -530,7 +676,11 @@ where
     }
 
     fn finish(&mut self) -> Option<&mut Self::Container> {
-        consolidate_updates(&mut self.pending);
+        if D::INFORMATIVE {
+            self.form_chunks_by_prefix(true);
+        } else {
+            consolidate_updates(&mut self.pending);
+        }
         while !self.pending.is_empty() {
             let mut chunk = ColumnationStack::with_capacity(Self::chunk_capacity());
             for item in self
@@ -810,10 +960,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use columnation::{Columnation, CopyRegion};
+    use differential_dataflow::consolidation::consolidate_updates;
     use differential_dataflow::trace::implementations::merge_batcher::Merger;
-    use timely::container::PushInto;
+    use timely::container::{ContainerBuilder, PushInto};
 
-    use super::{ColInternalMerger, ColumnationStack};
+    use super::{ColInternalMerger, ColumnationChunker, ColumnationStack, SortPrefix};
 
     type Update = (u64, u64, i64);
 
@@ -853,5 +1005,80 @@ mod tests {
             "stash holds {} chunks",
             stash.len()
         );
+    }
+
+    /// A key whose prefix drops its low bits, so that distinct keys share prefixes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Coarse(u64);
+
+    impl Columnation for Coarse {
+        type InnerRegion = CopyRegion<Self>;
+    }
+
+    impl SortPrefix for Coarse {
+        const INFORMATIVE: bool = true;
+
+        fn sort_prefix(&self) -> u64 {
+            self.0 >> 3
+        }
+    }
+
+    /// Feeds pseudo-random updates over `keys` keys through a chunker, checks each chunk it
+    /// produces, and returns the number of chunks produced before `finish`.
+    fn check_prefix_chunker(keys: u64) -> usize {
+        let mut chunker = ColumnationChunker::<(Coarse, u64, i64)>::default();
+        let mut expected = Vec::new();
+        let mut chunks = Vec::new();
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..50 {
+            let mut batch: Vec<_> = (0..1000)
+                .map(|_| {
+                    let diff = [1, 2, -1][usize::try_from(random() % 3).expect("fits")];
+                    (Coarse(random() % keys), random() % 3, diff)
+                })
+                .collect();
+            expected.extend(batch.iter().copied());
+            chunker.push_into(&mut batch);
+            while let Some(chunk) = chunker.extract() {
+                chunks.push(std::mem::take(chunk));
+            }
+        }
+        let before_finish = chunks.len();
+        while let Some(chunk) = chunker.finish() {
+            chunks.push(std::mem::take(chunk));
+        }
+
+        let mut actual = Vec::new();
+        for chunk in &chunks {
+            assert!(
+                chunk
+                    .windows(2)
+                    .all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)),
+                "a chunk is sorted and holds each (data, time) once",
+            );
+            assert!(chunk.iter().all(|update| update.2 != 0));
+            actual.extend(chunk.iter().copied());
+        }
+        consolidate_updates(&mut actual);
+        consolidate_updates(&mut expected);
+        assert_eq!(actual, expected);
+        before_finish
+    }
+
+    #[mz_ore::test]
+    fn prefix_chunker_consolidates() {
+        assert!(check_prefix_chunker(1 << 20) > 0);
+    }
+
+    #[mz_ore::test]
+    fn prefix_chunker_holds_back_partial_chunks() {
+        // Sixty `(data, time)` groups never fill a chunk, so nothing ships before `finish`.
+        assert_eq!(check_prefix_chunker(20), 0);
     }
 }

@@ -312,6 +312,28 @@ impl Clone for Row {
     }
 }
 
+impl mz_timely_util::columnation::SortPrefix for Row {
+    const INFORMATIVE: bool = true;
+
+    /// The length of the row, then its first seven bytes. This follows [`RowRef`]'s order,
+    /// which compares lengths before bytes.
+    #[inline]
+    fn sort_prefix(&self) -> u64 {
+        let bytes = self.data.as_slice();
+        // Rows this long share a prefix. Their lengths do not fit the one byte the prefix
+        // has for them, and bytes of rows of different lengths must not be compared.
+        let len = match u8::try_from(bytes.len()) {
+            Ok(len) if len < u8::MAX => len,
+            _ => return u64::MAX,
+        };
+        let mut prefix = [0; 8];
+        prefix[0] = len;
+        let head = bytes.len().min(7);
+        prefix[1..1 + head].copy_from_slice(&bytes[..head]);
+        u64::from_be_bytes(prefix)
+    }
+}
+
 // Row's `Hash` implementation defers to `RowRef` to ensure they hash equivalently.
 impl std::hash::Hash for Row {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -3690,6 +3712,39 @@ mod tests {
     use crate::SqlScalarType;
 
     use super::*;
+
+    proptest! {
+        #[mz_ore::test]
+        #[cfg_attr(miri, ignore)] // too slow
+        fn sort_prefix_follows_row_order(a in any::<Row>(), b in any::<Row>()) {
+            use mz_timely_util::columnation::SortPrefix;
+            match a.sort_prefix().cmp(&b.sort_prefix()) {
+                Ordering::Less => prop_assert!(a < b),
+                Ordering::Greater => prop_assert!(a > b),
+                Ordering::Equal => {}
+            }
+        }
+    }
+
+    #[mz_ore::test]
+    fn sort_prefix_of_long_rows() {
+        use mz_timely_util::columnation::SortPrefix;
+        let row = |len: usize| Row::pack_slice(&[Datum::String(&"a".repeat(len))]);
+        // Short and long rows, and rows on both sides of the length the prefix can hold.
+        let mut rows: Vec<Row> = [1, 5, 100, 240, 250, 260, 300, 70_000]
+            .into_iter()
+            .flat_map(|len| {
+                [
+                    row(len),
+                    Row::pack_slice(&[Datum::String(&"b".repeat(len))]),
+                ]
+            })
+            .collect();
+        rows.sort();
+        for pair in rows.windows(2) {
+            assert!(pair[0].sort_prefix() <= pair[1].sort_prefix());
+        }
+    }
 
     // StableRow's wire format is proto bytes, not the in-memory datum
     // encoding, so rows of every column type must roundtrip exactly through
