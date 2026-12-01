@@ -559,6 +559,29 @@ async fn test_auth_expiry() {
         .await
         .unwrap();
 
+    let ws_uri = Uri::builder()
+        .scheme("wss")
+        .authority(&*format!(
+            "{}:{}",
+            Ipv4Addr::LOCALHOST,
+            server.http_local_addr().port()
+        ))
+        .path_and_query("/api/experimental/sql")
+        .build()
+        .unwrap();
+    let ws_stream = make_ws_tls(&ws_uri, |b| Ok(b.set_verify(SslVerifyMode::NONE)));
+    let (mut ws, _resp) =
+        tungstenite::client(ClientRequestBuilder::new(ws_uri.clone()), ws_stream).unwrap();
+    let ws_auth = WebSocketAuth::Basic {
+        user: frontegg_user.to_string(),
+        password: Password(frontegg_password.to_string()),
+        options: BTreeMap::new(),
+    };
+    ws.send(Message::Text(
+        serde_json::to_string(&ws_auth).unwrap().into(),
+    ))
+    .unwrap();
+
     assert_eq!(
         pg_client
             .query_one("SELECT current_user", &[])
@@ -591,6 +614,12 @@ async fn test_auth_expiry() {
             .await
             .is_err()
     );
+    let close = loop {
+        if let Message::Close(frame) = ws.read().unwrap() {
+            break frame;
+        }
+    };
+    assert_eq!(close.unwrap().reason, "authentication expired");
 }
 
 #[allow(clippy::unit_arg)]
@@ -2946,6 +2975,11 @@ async fn test_auth_required_permission() {
     for (user, role, client_id, secret) in accounts {
         let password = format!("mzp_{client_id}{secret}");
         let headers = make_header(Authorization::basic(user, &password));
+        let ws_auth = WebSocketAuth::Basic {
+            user: user.to_string(),
+            password: Password(password.clone()),
+            options: BTreeMap::new(),
+        };
         let superuser = role == admin_role;
         let rejected = role == billing_role;
         run_tests(
@@ -2977,6 +3011,20 @@ async fn test_auth_required_permission() {
                     assert: if rejected {
                         Assert::Err(Box::new(|code, message| {
                             assert_eq!(code, Some(StatusCode::UNAUTHORIZED));
+                            assert_eq!(message, "unauthorized");
+                        }))
+                    } else {
+                        Assert::SuccessSuperuserCheck(superuser)
+                    },
+                },
+                TestCase::Ws {
+                    user_reported_by_system: user,
+                    auth: &ws_auth,
+                    headers: &HeaderMap::new(),
+                    configure: Box::new(|b| Ok(b.set_verify(SslVerifyMode::NONE))),
+                    assert: if rejected {
+                        Assert::Err(Box::new(|code, message| {
+                            assert_eq!(code, CloseCode::Protocol);
                             assert_eq!(message, "unauthorized");
                         }))
                     } else {
@@ -3256,29 +3304,6 @@ async fn test_auth_admin_superuser_revoked() {
         .await
         .unwrap();
 
-    let ws_uri = Uri::builder()
-        .scheme("wss")
-        .authority(&*format!(
-            "{}:{}",
-            Ipv4Addr::LOCALHOST,
-            server.http_local_addr().port()
-        ))
-        .path_and_query("/api/experimental/sql")
-        .build()
-        .unwrap();
-    let ws_stream = make_ws_tls(&ws_uri, |b| Ok(b.set_verify(SslVerifyMode::NONE)));
-    let (mut ws, _resp) =
-        tungstenite::client(ClientRequestBuilder::new(ws_uri.clone()), ws_stream).unwrap();
-    let ws_auth = WebSocketAuth::Basic {
-        user: frontegg_user.to_string(),
-        password: Password(frontegg_password.to_string()),
-        options: BTreeMap::new(),
-    };
-    ws.send(Message::Text(
-        serde_json::to_string(&ws_auth).unwrap().into(),
-    ))
-    .unwrap();
-
     assert_eq!(
         pg_client
             .query_one("SHOW is_superuser", &[])
@@ -3320,35 +3345,6 @@ async fn test_auth_admin_superuser_revoked() {
             .get::<_, String>(0),
         "off"
     );
-
-    // The WebSocket survives the successful refreshes above.
-    ws.send(Message::Text(r#"{"query": "SHOW is_superuser"}"#.into()))
-        .unwrap();
-    let row = loop {
-        match ws.read().unwrap() {
-            Message::Text(msg) => {
-                if let WebSocketResponse::Row(row) = serde_json::from_str(&msg).unwrap() {
-                    break row;
-                }
-            }
-            msg => panic!("unexpected: {msg}"),
-        }
-    };
-    assert_eq!(row[0].to_string(), "\"off\"");
-
-    // Losing `REQUIRED_PERMISSION` fails the next refresh, which closes the WebSocket.
-    frontegg_server
-        .role_updates_tx
-        .send((frontegg_user.to_string(), Vec::new()))
-        .unwrap();
-    frontegg_server.wait_for_auth(EXPIRES_IN_SECS);
-
-    let close = loop {
-        if let Message::Close(frame) = ws.read().unwrap() {
-            break frame;
-        }
-    };
-    assert_eq!(close.unwrap().reason, "authentication expired");
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
