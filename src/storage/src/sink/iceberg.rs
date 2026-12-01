@@ -158,7 +158,7 @@ use timely::dataflow::channels::pact::{Exchange, Pipeline};
 use timely::dataflow::operators::vec::{Broadcast, Map, ToStream};
 use timely::dataflow::operators::{CapabilitySet, Concatenate};
 use timely::progress::{Antichain, Timestamp as _};
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate, StatusNamespace};
 use crate::metrics::sink::iceberg::IcebergSinkMetrics;
@@ -879,6 +879,7 @@ async fn try_commit_batch(
     let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
     let last = match retrieve_upper_from_snapshots(&mut snapshots) {
         Ok(last) => last,
+        // Retried like any other error here, the sink stalls once the retries run out.
         Err(e) => return (table, RetryResult::RetryableErr(e.into())),
     };
     if let Some((last_frontier, last_id, last_version)) = last {
@@ -1464,6 +1465,7 @@ fn mint_batch_descriptions<'scope>(
                 // This would normally be an assertion but because it can happen after a
                 // Materialize backup/restore we log an error so that it appears on Sentry but
                 // leaves the rest of the objects in the cluster unaffected.
+                error!("{err}");
                 return Err(StallingError::Overcompacted(err).into());
             };
 
