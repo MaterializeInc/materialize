@@ -96,3 +96,4 @@
 | Remove the branch-added downstream publication after MV replacement catalog test, keeping inherited SQL and testdrive replacement cases | Approved and committed | 131 |
 | Remove two branch-added image adoption fallback tests, retaining the live image replacement and connection adoption scenarios | Approved and committed | 57 |
 | Remove the branch-added durable catalog exact-prefix stress fixture, keeping catalog snapshot reconstruction and peer-update isolation tests | Approved and committed | 183 |
+| Remove the branch-added committed-row traffic accounting test, retaining the publication measurement workflow, counters and peer-update churn test | Approved and committed | 265 |
