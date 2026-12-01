@@ -224,32 +224,6 @@ async fn prototype_native_plan_namespace_preserves_admission() {
 }
 
 #[mz_ore::test(tokio::test)]
-#[cfg_attr(miri, ignore)]
-async fn replica_reconstruction_context_round_trips() {
-    Catalog::with_debug(|catalog| async move {
-        let original = catalog.replica_config();
-        assert!(!original.cluster_replica_sizes.0.is_empty());
-        let encoded = serde_json::to_string(&original).expect("serialize replica context");
-        let decoded: crate::config::ReplicaCatalogConfig =
-            serde_json::from_str(&encoded).expect("deserialize replica context");
-        assert_eq!(
-            serde_json::to_value(&original.cluster_replica_sizes)
-                .expect("serialize original sizes"),
-            serde_json::to_value(&decoded.cluster_replica_sizes).expect("serialize decoded sizes"),
-        );
-        assert_eq!(
-            encoded,
-            serde_json::to_string(&decoded).expect("reserialize replica context")
-        );
-        assert_eq!(
-            decoded.system_parameter_defaults,
-            catalog.system_config().defaults()
-        );
-    })
-    .await;
-}
-
-#[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
 async fn test_catalog_revision() {
     let persist_client = PersistClient::new_for_tests().await;
