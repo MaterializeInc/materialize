@@ -99,3 +99,4 @@
 | Remove the branch-added committed-row traffic accounting test, retaining the publication measurement workflow, counters and peer-update churn test | Approved and committed | 265 |
 | Remove the branch-added rejected prewarming configuration test, retaining the write guard and live deployment suites | Approved and committed | 96 |
 | Remove three branch-added catalog authority and status view tests that substitute literal inputs into builtin SQL | Approved and committed | 196 |
+| Remove the branch-added adapter runtime publication fixture, preserving durable inventory, SQL projections, and declaration lifecycle coverage | Approved and committed | 142 |
