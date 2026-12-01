@@ -94,3 +94,4 @@
 | Remove three branch-added live-input as-of conflict tests and their private helper, preserving the table-driven selection suite | Approved and committed | 119 |
 | Remove the branch-added controller-free collection metadata lifecycle fixture, preserving the ported shard alias and finalization tests | Approved and committed | 363 |
 | Remove the branch-added downstream publication after MV replacement catalog test, keeping inherited SQL and testdrive replacement cases | Approved and committed | 131 |
+| Remove two branch-added image adoption fallback tests, retaining the live image replacement and connection adoption scenarios | Approved and committed | 57 |
