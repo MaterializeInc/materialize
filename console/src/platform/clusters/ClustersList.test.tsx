@@ -1550,6 +1550,20 @@ describe("ClustersList CPU filter", () => {
     expect(screen.getByLabelText("CPU threshold percentage")).toHaveValue("");
   });
 
+  it("moves focus to the threshold input when Clear disables itself", async () => {
+    const user = userEvent.setup();
+    await renderClustersList(twoClusters());
+
+    await openCpuFilter(user);
+    await user.type(screen.getByLabelText("CPU threshold percentage"), "50");
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+
+    // Chrome and Firefox move focus off a disabled button to the body, which
+    // closes the popover. jsdom 29 does not, so assert where focus went.
+    expect(screen.getByRole("button", { name: "Clear" })).toBeDisabled();
+    expect(screen.getByLabelText("CPU threshold percentage")).toHaveFocus();
+  });
+
   it("treats applying an empty threshold as no filter", async () => {
     const user = userEvent.setup();
     await renderClustersList(twoClusters());
