@@ -248,8 +248,13 @@ mod tests {
 
         // Second instance: same `Env`, same path, mirroring an in-process
         // `SuspendAndRestart`.
+        let mut instance = open_instance(&path, mem_env.clone(), &upsert_metrics);
+        // Dropping the instance only closes its command channel. Unless the
+        // test joins the core thread, the process can exit while that thread
+        // still closes the DB, and abort with `pthread lock: Invalid argument`.
+        let core_loop = instance.take_core_loop_handle().expect("core loop");
         let mut state = UpsertState::<_, Timestamp, ()>::new(
-            RocksDB::new(open_instance(&path, mem_env.clone(), &upsert_metrics)),
+            RocksDB::new(instance),
             Arc::clone(&upsert_metrics.shared),
             &upsert_metrics,
             test_statistics(source_id),
@@ -275,5 +280,7 @@ mod tests {
             Some(value),
             "value != snapshot"
         );
+        drop(state);
+        core_loop.join().expect("core loop panicked");
     }
 }
