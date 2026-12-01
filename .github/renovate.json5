@@ -603,6 +603,13 @@
       "separateMajorMinor": false
     },
     {
+      // typescript-eslint 8.74 declares a peer range of `typescript` below 6.1.
+      "matchManagers": ["npm"],
+      "matchFileNames": ["console/package.json"],
+      "matchPackageNames": ["typescript"],
+      "allowedVersions": "<6.1"
+    },
+    {
       // Chakra v3 is a rewrite, migrated separately.
       "matchManagers": ["npm"],
       "matchFileNames": ["console/package.json"],
