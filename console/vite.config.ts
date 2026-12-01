@@ -62,6 +62,9 @@ function buildDefinitions() {
       __IMPERSONATION_HOSTNAME__: JSON.stringify(
         process.env.IMPERSONATION_HOSTNAME,
       ),
+      // Production builds (including staging and previews) never accept a
+      // dev-server origin as a post-login redirect.
+      __MARKETING_SITE_DEV_ORIGINS__: JSON.stringify(""),
       __MZ_CONSOLE_IMAGE_TAG__: JSON.stringify(
         process.env.MZ_CONSOLE_IMAGE_TAG,
       ),
@@ -77,11 +80,20 @@ function buildDefinitions() {
     __IMPERSONATION_HOSTNAME__: JSON.stringify(
       process.env.IMPERSONATION_HOSTNAME,
     ),
+    // Comma-separated origins of a local marketing site that `yarn start` may
+    // redirect back to after sign-in. Defaults to its Vite dev server.
+    __MARKETING_SITE_DEV_ORIGINS__: JSON.stringify(
+      process.env.MARKETING_SITE_DEV_ORIGINS ?? "http://localhost:5173",
+    ),
     __MZ_CONSOLE_IMAGE_TAG__: JSON.stringify(process.env.MZ_CONSOLE_IMAGE_TAG),
     __SENTRY_ENABLED__: JSON.stringify(process.env.SENTRY_ENABLED || false),
     __SENTRY_RELEASE__: JSON.stringify(process.env.SENTRY_RELEASE || null),
   };
 }
+
+// vite-plugin-svgr transforms its output with oxc under Vite 8 and defaults
+// `lang` to "jsx", which cannot parse the TypeScript that `svgrTemplate` emits.
+const svgrOxcOptions = { lang: "tsx" } as const;
 
 const plugins = [
   wasm(),
@@ -95,9 +107,7 @@ const plugins = [
       typescript: true,
       template: svgrTemplate,
     },
-    oxcOptions: {
-      lang: "tsx",
-    },
+    oxcOptions: svgrOxcOptions,
     // A minimatch pattern, or array of patterns, which specifies the files in the build the plugin should include.
     include: "**/*.svg?react",
   }),

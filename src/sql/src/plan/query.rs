@@ -52,8 +52,8 @@ use mz_expr::func::variadic::{
 };
 use mz_expr::virtual_syntax::AlgExcept;
 use mz_expr::{
-    Eval, Id, LetRecLimit, LocalId, MapFilterProject, MirScalarExpr, REPEAT_ROW_NAME,
-    RowSetFinishing, TableFunc, func as expr_func,
+    Id, LetRecLimit, LocalId, MapFilterProject, MirScalarExpr, REPEAT_ROW_NAME, RowSetFinishing,
+    TableFunc, func as expr_func,
 };
 use mz_ore::collections::CollectionExt;
 use mz_ore::error::ErrorExt;
@@ -75,7 +75,7 @@ use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::visit::Visit;
 use mz_sql_parser::ast::visit_mut::{self, VisitMut};
 use mz_sql_parser::ast::{
-    AsOf, Assignment, AstInfo, CreateWebhookSourceBody, CreateWebhookSourceCheck,
+    AsOf, Assignment, AstInfo, CastFailureMode, CreateWebhookSourceBody, CreateWebhookSourceCheck,
     CreateWebhookSourceHeader, CreateWebhookSourceSecret, CteBlock, DeleteStatement, Distinct,
     Expr, Function, FunctionArgs, HomogenizingFunction, Ident, InsertSource, IsExprConstruct, Join,
     JoinConstraint, JoinOperator, Limit, MapEntry, MutRecBlock, MutRecBlockOption,
@@ -904,17 +904,15 @@ fn handle_mutation_using_clause(
         let mut expr = plan_expr(ecx, &expr)?.type_as(ecx, &SqlScalarType::Bool)?;
 
         // Rewrite all column referring to the `FROM` section of `joined` (i.e.
-        // those to the right of `using_rel_expr`) to instead be correlated to
-        // the outer relation, i.e. `get`.
+        // those to the right of `using_rel_expr`), including those inside
+        // subqueries, to instead be correlated to the outer relation, i.e.
+        // `get`.
         let using_rel_arity = qcx.relation_type(&using_rel_expr).arity();
-        // local import to not get confused with `mz_sql_parser::ast::visit::Visit`
-        use mz_expr::visit::Visit;
-        expr.visit_mut_post(&mut |e| {
-            if let HirScalarExpr::Column(c, _name) = e {
-                if c.column >= using_rel_arity {
-                    c.level += 1;
-                    c.column -= using_rel_arity;
-                };
+        #[allow(deprecated)]
+        expr.visit_columns_mut(0, &mut |depth, c| {
+            if c.level == depth && c.column >= using_rel_arity {
+                c.level += 1;
+                c.column -= using_rel_arity;
             }
         });
 
@@ -1301,7 +1299,7 @@ pub fn plan_params<'a>(
             ));
         }
         let ex = ex.lower_uncorrelated(scx.catalog.system_vars())?;
-        let evaled = ex.eval(&[], temp_storage)?;
+        let evaled = ex.eval_constant_foldable(temp_storage)?;
         packer.push(evaled);
         actual_types.push(actual_ty);
     }
@@ -1448,7 +1446,7 @@ fn plan_query_inner(qcx: &mut QueryContext, q: &Query<Aug>) -> Result<PlannedQue
                 // TODO: Don't use ? on eval, but instead wrap the error and add the information
                 // that the error happened in a LIMIT clause, so that we have better error msg for
                 // something like `SELECT 5 LIMIT 'aaa'`.
-                match limit.eval(&[], &arena)? {
+                match limit.eval_constant_foldable(&arena)? {
                     d @ Datum::Int64(v) if v >= 0 => {
                         HirScalarExpr::literal(d, SqlScalarType::Int64)
                     }
@@ -2046,7 +2044,7 @@ fn plan_set_expr(
                 Ok((expr, scope))
             }
 
-            match stmt.clone() {
+            match stmt.as_ref().clone() {
                 ShowStatement::ShowColumns(stmt) => {
                     show::show_columns(qcx.scx, stmt)?.plan_hir(qcx)
                 }
@@ -3691,7 +3689,9 @@ fn invent_column_name(
             Expr::Array { .. } => Some(("array".into(), NameQuality::High)),
             Expr::List { .. } => Some(("list".into(), NameQuality::High)),
             Expr::Map { .. } | Expr::MapSubquery(_) => Some(("map".into(), NameQuality::High)),
-            Expr::Cast { expr, data_type } => match invent(ecx, expr, table_func_names)? {
+            Expr::Cast {
+                expr, data_type, ..
+            } => match invent(ecx, expr, table_func_names)? {
                 Some((name, NameQuality::High)) => Some((name, NameQuality::High)),
                 _ => Some((data_type.unqualified_item_name().into(), NameQuality::Low)),
             },
@@ -4190,7 +4190,11 @@ fn plan_expr_inner<'a>(
         Expr::Op { op, expr1, expr2 } => {
             Ok(plan_op(ecx, normalize::op(op)?, expr1, expr2.as_deref())?.into())
         }
-        Expr::Cast { expr, data_type } => plan_cast(ecx, expr, data_type),
+        Expr::Cast {
+            expr,
+            data_type,
+            failure_mode,
+        } => plan_cast(ecx, expr, data_type, *failure_mode),
         Expr::Function(func) => Ok(plan_function(ecx, func)?.into()),
 
         // Special functions and operators.
@@ -4298,12 +4302,23 @@ fn plan_row(ecx: &ExprContext, exprs: &[Expr<Aug>]) -> Result<CoercibleScalarExp
     Ok(CoercibleScalarExpr::LiteralRecord(out))
 }
 
+/// Plans `CAST(expr AS data_type)` or, under
+/// [`CastFailureMode::NullFallback`], `TRY_CAST(expr AS data_type)`.
 fn plan_cast(
     ecx: &ExprContext,
     expr: &Expr<Aug>,
     data_type: &ResolvedDataType,
+    failure_mode: CastFailureMode,
 ) -> Result<CoercibleScalarExpr, PlanError> {
+    let name = match failure_mode {
+        CastFailureMode::Error => "CAST",
+        CastFailureMode::NullFallback => {
+            ecx.qcx.scx.require_feature_flag(&vars::ENABLE_TRY_CAST)?;
+            "TRY_CAST"
+        }
+    };
     let to_scalar_type = scalar_type_from_sql(ecx.qcx.scx, data_type)?;
+    let keeps_hint = |empty: bool| failure_mode == CastFailureMode::Error || empty;
     let expr = match expr {
         // Special case a direct cast of an ARRAY, LIST, or MAP expression so
         // we can pass in the target type as a type hint. This is
@@ -4313,14 +4328,42 @@ fn plan_cast(
         // PostgreSQL compatibility trouble.
         //
         // See: https://github.com/postgres/postgres/blob/31f403e95/src/backend/parser/parse_expr.c#L2762-L2768
-        Expr::Array(exprs) => plan_array(ecx, exprs, Some(&to_scalar_type))?,
-        Expr::List(exprs) => plan_list(ecx, exprs, Some(&to_scalar_type))?,
-        Expr::Map(exprs) => plan_map(ecx, exprs, Some(&to_scalar_type))?,
-        _ => plan_expr(ecx, expr)?,
+        //
+        // The hint makes the element casts part of the literal, where a
+        // failure mode cannot reach them. Under `NullFallback` a non-empty
+        // ARRAY or LIST literal is planned on its own instead, so the cast
+        // that gets wrapped is the whole-value one, and a bad element yields
+        // NULL for the whole value just as it does for a non-literal source.
+        // An empty literal has no element casts, so it keeps the hint, which
+        // is the only thing that can type it. A non-empty MAP literal has no
+        // whole-value cast to fall back on, since there is no cast between
+        // map types, so under `NullFallback` it is rejected rather than
+        // converted with the hint's element-level strictness.
+        Expr::Array(exprs) if keeps_hint(exprs.is_empty()) => {
+            plan_array(ecx, exprs, Some(&to_scalar_type))?
+        }
+        Expr::List(exprs) if keeps_hint(exprs.is_empty()) => {
+            plan_list(ecx, exprs, Some(&to_scalar_type))?
+        }
+        Expr::Map(exprs) if keeps_hint(exprs.is_empty()) => {
+            plan_map(ecx, exprs, Some(&to_scalar_type))?
+        }
+        Expr::Map(_) => {
+            bail_unsupported!("non-empty MAP constructor as the argument of TRY_CAST")
+        }
+        expr => plan_expr(ecx, expr)?,
     };
-    let ecx = &ecx.with_name("CAST");
-    let expr = typeconv::plan_coerce(ecx, expr, &to_scalar_type)?;
-    let expr = typeconv::plan_cast(ecx, CastContext::Explicit, expr, &to_scalar_type)?;
+    let ecx = &ecx.with_name(name);
+    // A string literal reaches its cast through coercion, so the failure mode
+    // has to apply there too, or `TRY_CAST('abc' AS int4)` would still error.
+    let expr = typeconv::plan_coerce_with_failure_mode(ecx, expr, &to_scalar_type, failure_mode)?;
+    let expr = typeconv::plan_cast_with_failure_mode(
+        ecx,
+        CastContext::Explicit,
+        failure_mode,
+        expr,
+        &to_scalar_type,
+    )?;
     Ok(expr.into())
 }
 
@@ -5017,15 +5060,20 @@ fn plan_map_subquery(
     Ok(expr.into())
 }
 
+/// Reports whether `collation` is one Materialize supports in a `COLLATE`
+/// clause. Only `pg_catalog.default` is, which is a no-op.
+pub fn is_supported_collation(collation: &UnresolvedItemName) -> bool {
+    collation.0.len() == 2
+        && collation.0[0] == ident!(mz_repr::namespaces::PG_CATALOG_SCHEMA)
+        && collation.0[1] == ident!("default")
+}
+
 fn plan_collate(
     ecx: &ExprContext,
     expr: &Expr<Aug>,
     collation: &UnresolvedItemName,
 ) -> Result<CoercibleScalarExpr, PlanError> {
-    if collation.0.len() == 2
-        && collation.0[0] == ident!(mz_repr::namespaces::PG_CATALOG_SCHEMA)
-        && collation.0[1] == ident!("default")
-    {
+    if is_supported_collation(collation) {
         plan_expr(ecx, expr)
     } else {
         bail_unsupported!("COLLATE");
@@ -5102,7 +5150,7 @@ fn plan_array(
         }
     } else {
         let out = coerce_homogeneous_exprs(&ecx.with_name("ARRAY"), out, type_hint)?;
-        (ecx.scalar_type(&out[0]), out)
+        (union_scalar_types(ecx, &out)?, out)
     };
 
     // Arrays of `char` type are disallowed due to a known limitation:
@@ -5150,7 +5198,7 @@ fn plan_list(
             });
         }
         let out = coerce_homogeneous_exprs(&ecx.with_name("LIST"), out, type_hint)?;
-        (ecx.scalar_type(&out[0]).without_modifiers(), out)
+        (union_scalar_types(ecx, &out)?.without_modifiers(), out)
     };
 
     if matches!(elem_type, SqlScalarType::Char { .. }) {
@@ -5191,7 +5239,7 @@ fn plan_map(
             values.push(value);
         }
         let values = coerce_homogeneous_exprs(&ecx.with_name("MAP"), values, type_hint)?;
-        let value_type = ecx.scalar_type(&values[0]).without_modifiers();
+        let value_type = union_scalar_types(ecx, &values)?.without_modifiers();
         let out = itertools::interleave(keys, values).collect();
         (value_type, out)
     };
@@ -5256,6 +5304,19 @@ pub fn coerce_homogeneous_exprs(
         }
     }
     Ok(out)
+}
+
+/// Returns the least upper bound of the types of `exprs`, which
+/// [`coerce_homogeneous_exprs`] has already coerced to a common type.
+fn union_scalar_types(
+    ecx: &ExprContext,
+    exprs: &[HirScalarExpr],
+) -> Result<SqlScalarType, PlanError> {
+    let mut typ = ecx.scalar_type(&exprs[0]);
+    for expr in &exprs[1..] {
+        typ = typ.sql_union(&ecx.scalar_type(expr))?;
+    }
+    Ok(typ)
 }
 
 /// Creates a `ColumnOrder` from an `OrderByExpr` and column index.
@@ -5656,7 +5717,7 @@ fn plan_function<'a>(
                 }
             } else {
                 let (ignore_nulls, order_by_exprs, col_orders, window_frame, partition_by) =
-                    plan_window_function_common(ecx, &f.name, &f.over)?;
+                    plan_window_function_common(ecx, &f.name, f.over.as_deref())?;
 
                 // https://github.com/MaterializeInc/database-issues/issues/6720
                 match (&window_frame.start_bound, &window_frame.end_bound) {
@@ -5950,7 +6011,7 @@ fn plan_window_function_non_aggr<'a>(
     PlanError,
 > {
     let (ignore_nulls, order_by_exprs, col_orders, window_frame, partition) =
-        plan_window_function_common(ecx, name, over)?;
+        plan_window_function_common(ecx, name, over.as_deref())?;
 
     if *distinct {
         sql_bail!(
@@ -5992,7 +6053,7 @@ fn plan_window_function_non_aggr<'a>(
 fn plan_window_function_common(
     ecx: &ExprContext,
     name: &<Aug as AstInfo>::ItemName,
-    over: &Option<WindowSpec<Aug>>,
+    over: Option<&WindowSpec<Aug>>,
 ) -> Result<
     (
         bool,
@@ -6011,7 +6072,7 @@ fn plan_window_function_common(
         );
     }
 
-    let window_spec = match over.as_ref() {
+    let window_spec = match over {
         Some(over) => over,
         None => sql_bail!("window function {} requires an OVER clause", name),
     };

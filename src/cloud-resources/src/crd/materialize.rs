@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use k8s_openapi::{
-    api::core::v1::{EnvVar, ResourceRequirements},
+    api::core::v1::{EnvVar, Probe, ResourceRequirements},
     apimachinery::pkg::{
         api::resource::Quantity,
         apis::meta::v1::{Condition, Time},
@@ -30,14 +30,73 @@ use schemars::JsonSchema;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::crd::{ManagedResource, MaterializeCertSpec, new_resource_id};
+use crate::crd::{ManagedResource, MaterializeCertSpec, is_valid_resource_id, new_resource_id};
 use mz_server_core::listeners::AuthenticatorKind;
 
 pub const LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION: &str =
     "materialize.cloud/last-known-active-generation";
+/// Sets the resource ID of a new Materialize resource, so that a resource
+/// recreated on existing data, for example after a restore, keeps the names of
+/// the resource it replaces.
+///
+/// The operator refuses an ID that another Materialize resource still has.
+/// The prior resource must be entirely cleaned up (`--cascade=foreground`)
+/// before redeploying. Otherwise, you may hit collisions with resources that
+/// are actively being deleted.
+pub const LAST_KNOWN_RESOURCE_ID_ANNOTATION: &str = "materialize.cloud/last-known-resource-id";
 pub const FORCE_ROLLOUT_ANNOTATION: &str = "materialize.cloud/force-rollout";
+
+/// Values for a Materialize resource's initial status, taken from the old
+/// resource's status when a resource is recreated on existing data.
+///
+/// These are read from annotations only when the status is first created.
+/// Changing the annotations afterward has no effect. An invalid value is
+/// logged and ignored, as if the annotation weren't set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InitialStatusAnnotations {
+    /// From [`LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION`]. Without it, the
+    /// environment would crash loop indefinitely, as its catalog durably
+    /// recorded a greater generation.
+    pub active_generation: Option<u64>,
+    /// From [`LAST_KNOWN_RESOURCE_ID_ANNOTATION`]. Without it, the resource
+    /// gets a new random ID, and so new names for everything named after it,
+    /// such as its services.
+    pub resource_id: Option<String>,
+}
+
+impl InitialStatusAnnotations {
+    pub fn parse(annotations: &BTreeMap<String, String>) -> Result<Self, anyhow::Error> {
+        let active_generation = annotations
+            .get(LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION)
+            .map(|generation| {
+                generation.parse().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid {LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION} annotation {generation:?}: must be a non-negative integer"
+                    )
+                })
+            })
+            .transpose()?;
+        let resource_id = annotations
+            .get(LAST_KNOWN_RESOURCE_ID_ANNOTATION)
+            .map(|resource_id| {
+                if is_valid_resource_id(resource_id) {
+                    Ok(resource_id.clone())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "invalid {LAST_KNOWN_RESOURCE_ID_ANNOTATION} annotation {resource_id:?}: must be the status.resourceId of a previous Materialize resource (10 lowercase letters or digits)"
+                    ))
+                }
+            })
+            .transpose()?;
+        Ok(Self {
+            active_generation,
+            resource_id,
+        })
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub enum MaterializeRolloutStrategy {
@@ -166,6 +225,30 @@ pub mod v1alpha1 {
         pub environmentd_resource_requirements: Option<ResourceRequirements>,
         /// Amount of disk to allocate, if a storage class is provided.
         pub environmentd_scratch_volume_storage_requirement: Option<Quantity>,
+        /// Readiness probe for the environmentd container.
+        ///
+        /// Fields set here are overlaid onto the operator's default probe, so only the fields
+        /// being changed need to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`)
+        /// is set, the default TCP check against environmentd's SQL port is kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_readiness_probe: Option<Probe>,
+        /// Liveness probe for the environmentd container.
+        ///
+        /// Fields set here are overlaid onto the operator's default probe, so only the fields
+        /// being changed need to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`)
+        /// is set, the default TCP check against environmentd's SQL port is kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_liveness_probe: Option<Probe>,
+        /// Startup probe for the environmentd container. Liveness and readiness checks are held
+        /// off until it succeeds, so it can allow a long startup without loosening the liveness
+        /// probe.
+        ///
+        /// No startup probe runs unless this field or the operator's default sets one. Fields set
+        /// here are overlaid onto the operator's default probe, so only the fields being changed
+        /// need to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`) is set, the
+        /// default TCP check against environmentd's SQL port is used.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_startup_probe: Option<Probe>,
         /// Resource requirements for the balancerd pod.
         pub balancerd_resource_requirements: Option<ResourceRequirements>,
         /// The name of an externally managed ConfigMap in this namespace containing
@@ -178,6 +261,11 @@ pub mod v1alpha1 {
         pub console_resource_requirements: Option<ResourceRequirements>,
         /// Number of balancerd pods to create.
         pub balancerd_replicas: Option<i32>,
+        /// Leave the balancerd Deployment's replica count to an external
+        /// autoscaler, such as a HorizontalPodAutoscaler. `balancerd_replicas`
+        /// then only seeds the count when the Deployment is first created.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub balancerd_externally_scaled: Option<bool>,
         /// Number of console pods to create.
         pub console_replicas: Option<i32>,
 
@@ -756,19 +844,18 @@ pub mod v1alpha1 {
             self.status.clone().unwrap_or_else(|| {
                 let mut status = MaterializeStatus::default();
 
-                status.resource_id = new_resource_id();
+                // If we're creating the initial status on a recreated
+                // Environment, restore what the old resource's status held.
+                let initial =
+                    InitialStatusAnnotations::parse(self.annotations()).unwrap_or_else(|e| {
+                        warn!("ignoring initial status annotations: {e}");
+                        InitialStatusAnnotations::default()
+                    });
 
-                // If we're creating the initial status on an un-soft-deleted
-                // Environment we need to ensure that the last active generation
-                // is restored, otherwise the env will crash loop indefinitely
-                // as its catalog would have durably recorded a greater generation
-                if let Some(last_active_generation) = self
-                    .annotations()
-                    .get(LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION)
-                {
-                    status.active_generation = last_active_generation
-                        .parse()
-                        .expect("valid int generation");
+                status.resource_id = initial.resource_id.unwrap_or_else(new_resource_id);
+
+                if let Some(active_generation) = initial.active_generation {
+                    status.active_generation = active_generation;
                 }
 
                 // Initialize the last completed rollout environmentd image ref to
@@ -864,10 +951,14 @@ pub mod v1alpha1 {
                     environmentd_scratch_volume_storage_requirement: value
                         .spec
                         .environmentd_scratch_volume_storage_requirement,
+                    environmentd_readiness_probe: value.spec.environmentd_readiness_probe,
+                    environmentd_liveness_probe: value.spec.environmentd_liveness_probe,
+                    environmentd_startup_probe: value.spec.environmentd_startup_probe,
                     balancerd_resource_requirements: value.spec.balancerd_resource_requirements,
                     balancerd_configmap_name: value.spec.balancerd_configmap_name,
                     console_resource_requirements: value.spec.console_resource_requirements,
                     balancerd_replicas: value.spec.balancerd_replicas,
+                    balancerd_externally_scaled: value.spec.balancerd_externally_scaled,
                     console_replicas: value.spec.console_replicas,
                     service_account_name: value.spec.service_account_name,
                     service_account_annotations: value.spec.service_account_annotations,
@@ -970,6 +1061,24 @@ pub mod v1alpha1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub environmentd_readiness_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_liveness_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_startup_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_resource_requirements: PartialField,
         #[serde(
             default,
@@ -989,6 +1098,12 @@ pub mod v1alpha1 {
             skip_serializing_if = "Option::is_none"
         )]
         pub balancerd_replicas: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub balancerd_externally_scaled: PartialField,
         #[serde(
             default,
             with = "double_option",
@@ -1167,15 +1282,15 @@ pub mod v1alpha1 {
     #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct PartialMaterialize {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub api_version: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub kind: Option<serde_json::Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub metadata: Option<serde_json::Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub spec: Option<PartialMaterializeSpec>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub status: Option<PartialMaterializeStatus>,
         #[serde(flatten)]
         pub extra: serde_json::Map<String, serde_json::Value>,
@@ -1191,10 +1306,14 @@ pub mod v1alpha1 {
                 environmentd_connection_role_arn,
                 environmentd_resource_requirements,
                 environmentd_scratch_volume_storage_requirement,
+                environmentd_readiness_probe,
+                environmentd_liveness_probe,
+                environmentd_startup_probe,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
                 balancerd_replicas,
+                balancerd_externally_scaled,
                 console_replicas,
                 service_account_name,
                 service_account_annotations,
@@ -1226,10 +1345,14 @@ pub mod v1alpha1 {
                 environmentd_scratch_volume_storage_requirement: present_opt(
                     environmentd_scratch_volume_storage_requirement,
                 ),
+                environmentd_readiness_probe: present_opt(environmentd_readiness_probe),
+                environmentd_liveness_probe: present_opt(environmentd_liveness_probe),
+                environmentd_startup_probe: present_opt(environmentd_startup_probe),
                 balancerd_resource_requirements: present_opt(balancerd_resource_requirements),
                 balancerd_configmap_name: present_opt(balancerd_configmap_name),
                 console_resource_requirements: present_opt(console_resource_requirements),
                 balancerd_replicas: present_opt(balancerd_replicas),
+                balancerd_externally_scaled: present_opt(balancerd_externally_scaled),
                 console_replicas: present_opt(console_replicas),
                 service_account_name: present_opt(service_account_name),
                 service_account_annotations: present_opt(service_account_annotations),
@@ -1312,10 +1435,14 @@ pub mod v1alpha1 {
                 environmentd_connection_role_arn,
                 environmentd_resource_requirements,
                 environmentd_scratch_volume_storage_requirement,
+                environmentd_readiness_probe,
+                environmentd_liveness_probe,
+                environmentd_startup_probe,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
                 balancerd_replicas,
+                balancerd_externally_scaled,
                 console_replicas,
                 service_account_name,
                 service_account_annotations,
@@ -1344,10 +1471,14 @@ pub mod v1alpha1 {
                 environmentd_connection_role_arn,
                 environmentd_resource_requirements,
                 environmentd_scratch_volume_storage_requirement,
+                environmentd_readiness_probe,
+                environmentd_liveness_probe,
+                environmentd_startup_probe,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
                 balancerd_replicas,
+                balancerd_externally_scaled,
                 console_replicas,
                 service_account_name,
                 service_account_annotations,
@@ -1468,6 +1599,30 @@ pub mod v1 {
         pub environmentd_resource_requirements: Option<ResourceRequirements>,
         /// Amount of disk to allocate, if a storage class is provided.
         pub environmentd_scratch_volume_storage_requirement: Option<Quantity>,
+        /// Readiness probe for the environmentd container.
+        ///
+        /// Fields set here are overlaid onto the operator's default probe, so only the fields
+        /// being changed need to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`)
+        /// is set, the default TCP check against environmentd's SQL port is kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_readiness_probe: Option<Probe>,
+        /// Liveness probe for the environmentd container.
+        ///
+        /// Fields set here are overlaid onto the operator's default probe, so only the fields
+        /// being changed need to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`)
+        /// is set, the default TCP check against environmentd's SQL port is kept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_liveness_probe: Option<Probe>,
+        /// Startup probe for the environmentd container. Liveness and readiness checks are held
+        /// off until it succeeds, so it can allow a long startup without loosening the liveness
+        /// probe.
+        ///
+        /// No startup probe runs unless this field or the operator's default sets one. Fields set
+        /// here are overlaid onto the operator's default probe, so only the fields being changed
+        /// need to be set. If no handler (`exec`, `grpc`, `httpGet`, `tcpSocket`) is set, the
+        /// default TCP check against environmentd's SQL port is used.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub environmentd_startup_probe: Option<Probe>,
         /// Resource requirements for the balancerd pod.
         ///
         /// This field is excluded from the rollout hash and changes will not trigger a rollout.
@@ -1486,6 +1641,13 @@ pub mod v1 {
         ///
         /// This field is excluded from the rollout hash and changes will not trigger a rollout.
         pub balancerd_replicas: Option<i32>,
+        /// Leave the balancerd Deployment's replica count to an external
+        /// autoscaler, such as a HorizontalPodAutoscaler. `balancerd_replicas`
+        /// then only seeds the count when the Deployment is first created.
+        ///
+        /// This field is excluded from the rollout hash and changes will not trigger a rollout.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub balancerd_externally_scaled: Option<bool>,
         /// Number of console pods to create.
         ///
         /// This field is excluded from the rollout hash and changes will not trigger a rollout.
@@ -1622,10 +1784,14 @@ pub mod v1 {
                     .spec
                     .environmentd_scratch_volume_storage_requirement
                     .clone(),
+                environmentd_readiness_probe: self.spec.environmentd_readiness_probe.clone(),
+                environmentd_liveness_probe: self.spec.environmentd_liveness_probe.clone(),
+                environmentd_startup_probe: self.spec.environmentd_startup_probe.clone(),
                 balancerd_resource_requirements: None,
                 balancerd_configmap_name: None,
                 console_resource_requirements: None,
                 balancerd_replicas: None,
+                balancerd_externally_scaled: None,
                 console_replicas: None,
                 service_account_name: self.spec.service_account_name.clone(),
                 service_account_annotations: self.spec.service_account_annotations.clone(),
@@ -1990,19 +2156,18 @@ pub mod v1 {
             self.status.clone().unwrap_or_else(|| {
                 let mut status = MaterializeStatus::default();
 
-                status.resource_id = new_resource_id();
+                // If we're creating the initial status on a recreated
+                // Environment, restore what the old resource's status held.
+                let initial =
+                    InitialStatusAnnotations::parse(self.annotations()).unwrap_or_else(|e| {
+                        warn!("ignoring initial status annotations: {e}");
+                        InitialStatusAnnotations::default()
+                    });
 
-                // If we're creating the initial status on an un-soft-deleted
-                // Environment we need to ensure that the last active generation
-                // is restored, otherwise the env will crash loop indefinitely
-                // as its catalog would have durably recorded a greater generation
-                if let Some(last_active_generation) = self
-                    .annotations()
-                    .get(LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION)
-                {
-                    status.active_generation = last_active_generation
-                        .parse()
-                        .expect("valid int generation");
+                status.resource_id = initial.resource_id.unwrap_or_else(new_resource_id);
+
+                if let Some(active_generation) = initial.active_generation {
+                    status.active_generation = active_generation;
                 }
 
                 // Initialize the last completed rollout environmentd image ref to
@@ -2099,10 +2264,14 @@ pub mod v1 {
                     environmentd_scratch_volume_storage_requirement: value
                         .spec
                         .environmentd_scratch_volume_storage_requirement,
+                    environmentd_readiness_probe: value.spec.environmentd_readiness_probe,
+                    environmentd_liveness_probe: value.spec.environmentd_liveness_probe,
+                    environmentd_startup_probe: value.spec.environmentd_startup_probe,
                     balancerd_resource_requirements: value.spec.balancerd_resource_requirements,
                     balancerd_configmap_name: value.spec.balancerd_configmap_name,
                     console_resource_requirements: value.spec.console_resource_requirements,
                     balancerd_replicas: value.spec.balancerd_replicas,
+                    balancerd_externally_scaled: value.spec.balancerd_externally_scaled,
                     console_replicas: value.spec.console_replicas,
                     service_account_name: value.spec.service_account_name,
                     service_account_annotations,
@@ -2228,6 +2397,24 @@ pub mod v1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub environmentd_readiness_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_liveness_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub environmentd_startup_probe: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_resource_requirements: PartialField,
         #[serde(
             default,
@@ -2247,6 +2434,12 @@ pub mod v1 {
             skip_serializing_if = "Option::is_none"
         )]
         pub balancerd_replicas: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub balancerd_externally_scaled: PartialField,
         #[serde(
             default,
             with = "double_option",
@@ -2407,15 +2600,15 @@ pub mod v1 {
     #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct PartialMaterialize {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub api_version: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub kind: Option<serde_json::Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub metadata: Option<serde_json::Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub spec: Option<PartialMaterializeSpec>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub status: Option<PartialMaterializeStatus>,
         #[serde(flatten)]
         pub extra: serde_json::Map<String, serde_json::Value>,
@@ -2430,10 +2623,14 @@ pub mod v1 {
                 environmentd_connection_role_arn,
                 environmentd_resource_requirements,
                 environmentd_scratch_volume_storage_requirement,
+                environmentd_readiness_probe,
+                environmentd_liveness_probe,
+                environmentd_startup_probe,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
                 balancerd_replicas,
+                balancerd_externally_scaled,
                 console_replicas,
                 service_account_name,
                 service_account_annotations,
@@ -2462,10 +2659,14 @@ pub mod v1 {
                 environmentd_scratch_volume_storage_requirement: present_opt(
                     environmentd_scratch_volume_storage_requirement,
                 ),
+                environmentd_readiness_probe: present_opt(environmentd_readiness_probe),
+                environmentd_liveness_probe: present_opt(environmentd_liveness_probe),
+                environmentd_startup_probe: present_opt(environmentd_startup_probe),
                 balancerd_resource_requirements: present_opt(balancerd_resource_requirements),
                 balancerd_configmap_name: present_opt(balancerd_configmap_name),
                 console_resource_requirements: present_opt(console_resource_requirements),
                 balancerd_replicas: present_opt(balancerd_replicas),
+                balancerd_externally_scaled: present_opt(balancerd_externally_scaled),
                 console_replicas: present_opt(console_replicas),
                 service_account_name: present_opt(service_account_name),
                 service_account_annotations: present_opt(service_account_annotations),
@@ -2545,10 +2746,14 @@ pub mod v1 {
                 environmentd_connection_role_arn,
                 environmentd_resource_requirements,
                 environmentd_scratch_volume_storage_requirement,
+                environmentd_readiness_probe,
+                environmentd_liveness_probe,
+                environmentd_startup_probe,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
                 balancerd_replicas,
+                balancerd_externally_scaled,
                 console_replicas,
                 service_account_name,
                 service_account_annotations,
@@ -2588,10 +2793,14 @@ pub mod v1 {
                 environmentd_connection_role_arn,
                 environmentd_resource_requirements,
                 environmentd_scratch_volume_storage_requirement,
+                environmentd_readiness_probe,
+                environmentd_liveness_probe,
+                environmentd_startup_probe,
                 balancerd_resource_requirements,
                 balancerd_configmap_name,
                 console_resource_requirements,
                 balancerd_replicas,
+                balancerd_externally_scaled,
                 console_replicas,
                 service_account_name,
                 service_account_annotations,
@@ -2827,7 +3036,89 @@ mod tests {
     use semver::Version;
 
     use super::v1alpha1::{Materialize, MaterializeSpec, MaterializeStatus};
-    use super::{DEFAULT_ROLLOUT_REQUEST_TIMEOUT, FORCE_ROLLOUT_ANNOTATION, RolloutRequestTimeout};
+    use super::{
+        DEFAULT_ROLLOUT_REQUEST_TIMEOUT, FORCE_ROLLOUT_ANNOTATION, InitialStatusAnnotations,
+        LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION, LAST_KNOWN_RESOURCE_ID_ANNOTATION,
+        RolloutRequestTimeout,
+    };
+
+    #[mz_ore::test]
+    fn initial_status_from_annotations() {
+        let mz = |annotations: &[(&str, &str)]| Materialize {
+            spec: MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta {
+                annotations: Some(
+                    annotations
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            status: None,
+        };
+
+        // Without the annotations, the resource ID is random and the
+        // generation starts at 0.
+        let status = mz(&[]).status();
+        assert!(crate::crd::is_valid_resource_id(&status.resource_id));
+        assert_eq!(status.active_generation, 0);
+
+        // Both annotations seed the initial status.
+        let restored = mz(&[
+            (LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION, "3"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "abcde01234"),
+        ]);
+        InitialStatusAnnotations::parse(restored.metadata.annotations.as_ref().unwrap()).unwrap();
+        let status = restored.status();
+        assert_eq!(status.resource_id, "abcde01234");
+        assert_eq!(status.active_generation, 3);
+
+        // The v1 resource reads them the same way.
+        let status = super::v1::Materialize {
+            spec: Default::default(),
+            metadata: restored.metadata.clone(),
+            status: None,
+        }
+        .status();
+        assert_eq!(status.resource_id, "abcde01234");
+        assert_eq!(status.active_generation, 3);
+
+        // An existing status wins over the annotations.
+        let mut existing = restored.clone();
+        existing.status = Some(MaterializeStatus {
+            resource_id: "zzzzz99999".to_owned(),
+            active_generation: 7,
+            ..Default::default()
+        });
+        let status = existing.status();
+        assert_eq!(status.resource_id, "zzzzz99999");
+        assert_eq!(status.active_generation, 7);
+
+        // Invalid values are reported, and never panic or reach the status.
+        for (annotation, value) in [
+            (LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION, "two"),
+            (LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION, "-1"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, ""),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "short"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "ABCDE01234"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "abcde-1234"),
+            (LAST_KNOWN_RESOURCE_ID_ANNOTATION, "abcde012345"),
+        ] {
+            let invalid = mz(&[(annotation, value)]);
+            let err =
+                InitialStatusAnnotations::parse(invalid.metadata.annotations.as_ref().unwrap())
+                    .unwrap_err();
+            assert!(err.to_string().contains(annotation), "{err}");
+            let status = invalid.status();
+            assert!(crate::crd::is_valid_resource_id(&status.resource_id));
+            assert_ne!(status.resource_id, value);
+            assert_eq!(status.active_generation, 0);
+        }
+    }
 
     #[mz_ore::test]
     #[cfg_attr(miri, ignore)] // can't call foreign function `sha256_compress` on OS `linux`
@@ -2916,6 +3207,122 @@ mod tests {
             let roundtrip = super::convert_v1_to_v1alpha1(v1).unwrap();
             assert_eq!(roundtrip, subset);
         }
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn balancerd_externally_scaled_preserves_rollout_hash_and_conversion() {
+        let mut mz = super::v1::Materialize {
+            spec: super::v1::MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let hash = mz.generate_rollout_hash();
+        // Omitting the new field also preserves hashes calculated by older operators.
+        assert!(
+            serde_json::to_value(&mz.spec)
+                .unwrap()
+                .get("balancerdExternallyScaled")
+                .is_none()
+        );
+        mz.spec.balancerd_externally_scaled = Some(true);
+        assert_eq!(mz.generate_rollout_hash(), hash);
+        let alpha = Materialize::from(mz.clone());
+        assert_eq!(alpha.spec.balancerd_externally_scaled, Some(true));
+        assert_eq!(
+            super::v1::Materialize::from(alpha)
+                .spec
+                .balancerd_externally_scaled,
+            Some(true),
+        );
+        for value in [serde_json::json!(true), serde_json::Value::Null] {
+            let subset = serde_json::json!({
+                "apiVersion": "materialize.cloud/v1alpha1",
+                "kind": "Materialize",
+                "metadata": {"name": "mz"},
+                "spec": {"balancerdExternallyScaled": value},
+            });
+            let v1 = super::convert_v1alpha1_to_v1(subset.clone()).unwrap();
+            assert_eq!(v1["spec"]["balancerdExternallyScaled"], value);
+            let roundtrip = super::convert_v1_to_v1alpha1(v1).unwrap();
+            assert_eq!(roundtrip, subset);
+        }
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn environmentd_probes_trigger_rollout_and_survive_conversion() {
+        let mut mz = super::v1::Materialize {
+            spec: super::v1::MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let hash = mz.generate_rollout_hash();
+        // Omitting unset probes preserves hashes calculated by older operators.
+        let spec = serde_json::to_value(&mz.spec).unwrap();
+        assert!(spec.get("environmentdReadinessProbe").is_none());
+        assert!(spec.get("environmentdLivenessProbe").is_none());
+        assert!(spec.get("environmentdStartupProbe").is_none());
+
+        let probe = k8s_openapi::api::core::v1::Probe {
+            failure_threshold: Some(60),
+            ..Default::default()
+        };
+        mz.spec.environmentd_readiness_probe = Some(probe.clone());
+        let readiness_hash = mz.generate_rollout_hash();
+        assert_ne!(readiness_hash, hash);
+        mz.spec.environmentd_liveness_probe = Some(probe.clone());
+        let liveness_hash = mz.generate_rollout_hash();
+        assert_ne!(liveness_hash, readiness_hash);
+        mz.spec.environmentd_startup_probe = Some(probe);
+        assert_ne!(mz.generate_rollout_hash(), liveness_hash);
+
+        let alpha = Materialize::from(mz.clone());
+        assert_eq!(
+            alpha.spec.environmentd_readiness_probe,
+            mz.spec.environmentd_readiness_probe
+        );
+        assert_eq!(
+            alpha.spec.environmentd_liveness_probe,
+            mz.spec.environmentd_liveness_probe
+        );
+        assert_eq!(
+            alpha.spec.environmentd_startup_probe,
+            mz.spec.environmentd_startup_probe
+        );
+        let v1 = super::v1::Materialize::from(alpha);
+        assert_eq!(
+            v1.spec.environmentd_readiness_probe,
+            mz.spec.environmentd_readiness_probe
+        );
+        assert_eq!(
+            v1.spec.environmentd_liveness_probe,
+            mz.spec.environmentd_liveness_probe
+        );
+        assert_eq!(
+            v1.spec.environmentd_startup_probe,
+            mz.spec.environmentd_startup_probe
+        );
+
+        let subset = serde_json::json!({
+            "apiVersion": "materialize.cloud/v1alpha1",
+            "kind": "Materialize",
+            "metadata": {"name": "mz"},
+            "spec": {
+                "environmentdReadinessProbe": {"periodSeconds": 5},
+                "environmentdLivenessProbe": null,
+                "environmentdStartupProbe": {"failureThreshold": 360},
+            },
+        });
+        let v1 = super::convert_v1alpha1_to_v1(subset.clone()).unwrap();
+        assert_eq!(v1["spec"], subset["spec"]);
+        assert_eq!(super::convert_v1_to_v1alpha1(v1).unwrap(), subset);
     }
 
     #[mz_ore::test]

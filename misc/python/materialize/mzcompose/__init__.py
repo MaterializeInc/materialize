@@ -34,7 +34,8 @@ T = TypeVar("T")
 say = ui.speaker("C> ")
 
 
-DEFAULT_CONFLUENT_PLATFORM_VERSION = "8.2.0"
+# renovate: datasource=docker depName=confluentinc/cp-kafka versioning=docker
+DEFAULT_CONFLUENT_PLATFORM_VERSION = "8.4.1"
 
 DEFAULT_MZ_VOLUMES = [
     "mzdata:/mzdata",
@@ -111,10 +112,13 @@ def get_minimal_system_parameters(
         "enable_exclude_constraints_option": "true",
         "enable_expressions_in_limit_syntax": "true",
         "enable_fixed_correlated_cte_lowering": "true",
+        "enable_frontend_transaction_completion": "true",
         "enable_introspection_subscribes": "true",
         "enable_lgalloc": "false",
         "enable_load_generator_counter": "true",
         "enable_logical_compaction_window": "true",
+        "enable_postgres_source_failover": "true",
+        "enable_mcp_unified": "true",
         "enable_metric_sink": "true",
         "enable_multi_worker_storage_persist_sink": "true",
         "enable_rbac_checks": "true",
@@ -133,13 +137,13 @@ def get_minimal_system_parameters(
         ),
         "enable_s3_tables_region_check": "false",
         "enable_statement_lifecycle_logging": "true",
+        "enable_try_cast": "true",
         # Introspection goldens depend on the replica topology, so tests need
         # one consistent value rather than a varying one.
         "enable_unified_cluster": (
             "true" if version >= MzVersion.parse_mz("v26.43.0-dev") else "false"
         ),
         "enable_compute_error_distinct": "true",
-        "enable_compute_temporal_bucketing": "true",
         "enable_union_cancellation_after_relation_cse": "true",
         "enable_variadic_left_join_lowering": "true",
         "enable_worker_core_affinity": "true",
@@ -171,6 +175,8 @@ def get_minimal_system_parameters(
         config["enable_columnar_lgalloc"] = "false"
     if version < MzVersion.parse_mz("v26.25.0-dev"):
         config["enable_multi_replica_sources"] = "true"
+    if version < MzVersion.parse_mz("v26.26.0-dev"):
+        config["enable_iceberg_sink"] = "true"
 
     if version >= MzVersion.parse_mz("v26.40.0-dev"):
         config["hydration_history_collection_interval"] = "60s"
@@ -178,9 +184,9 @@ def get_minimal_system_parameters(
     if version >= MzVersion.parse_mz("v26.45.0-dev"):
         # Exercise the source persist sink's grouping of a snapshotting export's
         # updates ahead of release to production. At least one default_timestamp_interval
-        # (1s by default). A Postgres source's snapshot and first CDC
-        # rows become visible about this much later, which the PgCdc feature
-        # benchmarks measure.
+        # (1s by default). A Postgres or MySQL source's snapshot and first CDC
+        # rows become visible about this much later. The PgCdc and MySqlCdc
+        # feature benchmarks measure that delay.
         config["storage_persist_sink_description_lookahead"] = "2s"
 
     if sanitizer_enabled():
@@ -202,6 +208,22 @@ def get_minimal_system_parameters(
             "true" if version >= MzVersion.parse_mz("v26.29.0-dev") else "false"
         )
 
+    # Frontend peek sequencing's flag, which current versions no longer have
+    # because the frontend always sequences peeks. Older binaries that have it
+    # still read it, so pin the value CI has been running them with.
+    if version < MzVersion.parse_mz("v26.47.0-dev"):
+        config["enable_frontend_peek_sequencing"] = (
+            "true" if version >= MzVersion.parse_mz("v26.9.0-dev") else "false"
+        )
+
+    # Frontend subscribes' flag, which current versions no longer have because
+    # the frontend always sequences subscribes. Older binaries that have it
+    # still read it, so pin the value CI has been running them with.
+    if version < MzVersion.parse_mz("v26.51.0-dev"):
+        config["enable_frontend_subscribes"] = (
+            "true" if version >= MzVersion.parse_mz("v26.18.0-dev") else "false"
+        )
+
     # The `WITH (WAIT ...)` graceful-reconfiguration surface. Always accepted
     # from v26.42 on. Older binaries still gate it behind this feature flag, so
     # pin it on for them: the tests that use the surface no longer enable it
@@ -209,6 +231,12 @@ def get_minimal_system_parameters(
     # against the old binary.
     if version < MzVersion.parse_mz("v26.42.0-dev"):
         config["enable_zero_downtime_cluster_reconfiguration"] = "true"
+
+    # Temporal bucketing is unconditional from v26.47 on. Older binaries still
+    # read this flag and default it off, so pin it on for them to keep benchmark
+    # baselines and mixed-version runs bucketing like current versions.
+    if version < MzVersion.parse_mz("v26.47.0-dev"):
+        config["enable_compute_temporal_bucketing"] = "true"
 
     return config
 
@@ -268,6 +296,9 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "persist_blob_hedged_get_enabled", "true", ["true", "false"]
         ),
+        # 'on' because CI's S3 endpoint is not GCS, so 'gcs' would never use
+        # the pool.
+        VariableSystemParameter("persist_blob_http_pool", "on", ["off", "gcs", "on"]),
         # 10ms (vs the 2s production default) makes hedges actually fire in
         # every CI run; 0s makes every blob get hedge under randomized seeds.
         VariableSystemParameter(
@@ -308,6 +339,9 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "compute_apply_column_demands", "true", ["true", "false"]
         ),
+        # On by default so CI exercises the jq function, which is off in
+        # production while it earns trust.
+        VariableSystemParameter("enable_jq", "true", ["true", "false"]),
         # On by default so CI exercises the columnar merge batcher, which is
         # off in production while it earns trust.
         VariableSystemParameter(
@@ -320,11 +354,25 @@ def get_variable_system_parameters(
             "enable_column_paged_batcher", "false", ["true", "false"]
         ),
         # Varied for the same reason, and because it reaches past the arrange
-        # sites: it installs the process buffer pool and enables the column pager
-        # storage's upsert stash draws from, so defaulting it on would move several
-        # subsystems' memory behavior at once.
+        # sites: it installs the process buffer pool that storage's upsert stash
+        # also draws from, so defaulting it on would move several subsystems'
+        # memory behavior at once.
         VariableSystemParameter(
             "enable_column_paged_batcher_spill", "false", ["true", "false"]
+        ),
+        # On by default so CI exercises the file-backed extent store wherever
+        # a replica has a scratch directory. Off in production while it earns
+        # trust.
+        *(
+            [
+                VariableSystemParameter(
+                    "enable_column_paged_batcher_file_extents",
+                    "true",
+                    ["true", "false"],
+                )
+            ]
+            if version >= MzVersion.parse_mz("v26.51.0-dev")
+            else []
         ),
         # On by default so CI exercises the columnar accumulable diff layout, which
         # is off in production while it earns trust.
@@ -374,18 +422,14 @@ def get_variable_system_parameters(
             ["true", "false"],
         ),
         VariableSystemParameter(
+            "compute_mv_sink_shared_batch_max_bytes",
+            "1048576",
+            # 0 never shares, 64 KiB, 1 MiB, 128 MiB
+            ["0", "65536", "1048576", "134217728"],
+        ),
+        VariableSystemParameter(
             "enable_password_auth",
             "true",
-            ["true", "false"],
-        ),
-        VariableSystemParameter(
-            "enable_frontend_peek_sequencing",
-            "true" if version >= MzVersion.parse_mz("v26.9.0-dev") else "false",
-            ["true", "false"],
-        ),
-        VariableSystemParameter(
-            "enable_frontend_subscribes",
-            "true" if version >= MzVersion.parse_mz("v26.18.0-dev") else "false",
             ["true", "false"],
         ),
         VariableSystemParameter(
@@ -403,17 +447,10 @@ def get_variable_system_parameters(
             "true",
             ["true", "false"],
         ),
-        # On by default so CI exercises the chunked stash flavor, which is
-        # off in production while it earns trust. Only meaningful when
-        # enable_upsert_v2 is true.
-        VariableSystemParameter(
-            "enable_upsert_chunked_stash",
-            "true",
-            ["true", "false"],
-        ),
+        # Varied so the v1 operator keeps coverage while it exists.
         VariableSystemParameter(
             "enable_upsert_v2",
-            "false",
+            "true",
             ["true", "false"],
         ),
         VariableSystemParameter(
@@ -431,7 +468,6 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "kafka_offset_commit_refresh_interval", "10s", ["1s", "10s", "10min"]
         ),
-        # On by default so CI exercises the sink id header path.
         VariableSystemParameter(
             "kafka_sink_emit_sink_id_header", "true", ["true", "false"]
         ),
@@ -484,6 +520,10 @@ def get_variable_system_parameters(
             "persist_per_shard_metrics_enable_regex",
             "",
             ["", "^u1", ".*"],
+        ),
+        VariableSystemParameter("persist_shard_info_metric", "true", ["true", "false"]),
+        VariableSystemParameter(
+            "persist_gc_remove_finalized_rollups", "true", ["true", "false"]
         ),
         VariableSystemParameter(
             "persist_encoding_enable_dictionary", "true", ["true", "false"]
@@ -750,16 +790,18 @@ def get_default_system_parameters(
 # all. Only add it in UNINTERESTING_SYSTEM_PARAMETERS if none of the above
 # apply.
 UNINTERESTING_SYSTEM_PARAMETERS = [
-    "enable_compute_half_join2",
+    # Off by default so tests exercise the refusal to drop in-use indexes.
+    "enable_drop_in_use_index",
     "enable_mz_join_core",
     "linear_join_yielding",
     "column_chunk_compress_min_depth",
+    "compute_correction_v2_compress_min_depth",
     "column_paged_batcher_budget_fraction",
-    "column_paged_batcher_lz4",
-    "column_paged_batcher_swap_pageout",
-    "column_paged_batcher_spill_worker_count",
+    "column_paged_batcher_spill_worker_fraction",
     "column_paged_batcher_eager_backing",
     "column_paged_batcher_pool_rss_target_fraction",
+    "column_paged_batcher_file_release_interval",
+    "column_paged_batcher_file_release_bytes",
     "enable_lgalloc_eager_reclamation",
     "lgalloc_background_interval",
     "lgalloc_file_growth_dampener",
@@ -825,6 +867,7 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "persist_blob_read_timeout",
     "persist_blob_hedged_get_max_concurrent",
     "persist_blob_hedged_get_warm_interval",
+    "persist_blob_http_pool_max_in_flight_per_client",
     "persist_stats_collection_enabled",
     "persist_stats_filter_enabled",
     "persist_stats_budget_bytes",
@@ -848,6 +891,8 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "balancerd_sigterm_listen_wait",
     "balancerd_inject_proxy_protocol_header_http",
     "balancerd_max_connections",
+    "balancerd_connection_high_watermark",
+    "balancerd_connection_low_watermark",
     "balancerd_pre_resolved_timeout",
     "balancerd_log_filter",
     "balancerd_opentelemetry_filter",
@@ -888,6 +933,7 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "mysql_source_snapshot_partition_probed_prefixes_per_billion_rows",
     "postgres_fetch_slot_resume_lsn_interval",
     "pg_schema_validation_interval",
+    "pg_source_replication_slot_creation_timeout",
     "pg_source_validate_timeline",
     "sql_server_source_validate_restore_history",
     "storage_enforce_external_addresses",
@@ -937,6 +983,8 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "kafka_sink_message_max_bytes",
     "kafka_sink_batch_size",
     "kafka_sink_batch_num_messages",
+    "kafka_source_fetch_message_max_bytes",
+    "kafka_source_receive_message_max_bytes",
     "oidc_issuer",
     "oidc_audience",
     "oidc_authentication_claim",
@@ -1062,7 +1110,7 @@ def bootstrap_cluster_replica_size() -> str:
 
 
 def cluster_replica_size_map() -> dict[str, dict[str, Any]]:
-    """scale=<n>,workers=<n>[,mem=<n>GiB][,legacy]"""
+    """scale=<n>,workers=<n>[,mem=<n>GiB][,legacy|,swap]"""
 
     def replica_size(
         scale: int,
@@ -1108,5 +1156,17 @@ def cluster_replica_size_map() -> dict[str, dict[str, Any]]:
         replica_sizes[f"scale=1,workers={workers},mem={workers}GiB"] = replica_size(
             1, workers, memory_limit=f"{workers} GiB"
         )
+
+    # The controller runs the compute memory limiter only on swap sizes, with a
+    # heap limit of `memory_limit + disk_limit`. Swap sizes get no scratch
+    # directory either, so upsert state and buffer pool extents stay in process
+    # memory, where the limiter counts them.
+    for name, size in list(replica_sizes.items()):
+        if name.startswith("scale=") and size["is_cc"]:
+            replica_sizes[f"{name},swap"] = {
+                **size,
+                "disk_limit": size["memory_limit"],
+                "swap_enabled": True,
+            }
 
     return replica_sizes

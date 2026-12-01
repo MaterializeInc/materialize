@@ -98,6 +98,7 @@ impl Harness {
         let context = ComputeInstanceContext {
             scratch_directory: None,
             worker_core_affinity: false,
+            swap_available: true,
             connection_context: ConnectionContext::for_tests(Arc::new(
                 InMemorySecretsController::new(),
             )),
@@ -105,6 +106,7 @@ impl Harness {
 
         let state = ComputeState::new(
             Arc::new(PersistClientCache::new_no_metrics()),
+            SharedBatches::new(),
             TxnsContext::default(),
             metrics,
             Arc::new(TracingHandle::disabled()),

@@ -161,15 +161,28 @@ def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int
 
 
 def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
-    """Remove every tracked object living in one of the given schemas.
+    """Untrack everything a CASCADE drop of the given schemas removed.
 
-    Called after a CASCADE drop of a schema or database. Source executor
-    connections are closed. Cross-schema dependents are cascade-dropped
-    server-side but not pruned here, they later surface as "does not exist",
-    which is why the CASCADE actions only run in DDL complexity."""
+    That is every object living in one of them, plus the views and sinks in
+    other schemas that (transitively) read from one. Source executor
+    connections are closed."""
     with exe.db.lock:
+        dropped: set[DBObject] = {
+            obj for obj in exe.db.db_objects() if obj.schema in schemas
+        }
+        # Views read views, so the dependents are a fixpoint. A view left
+        # tracked here stays pickable for the rest of the run, and an action
+        # landing on it every time (CREATE REPLACEMENT for the only eligible
+        # materialized view) trips the broken-action check in print_stats.
+        while dependents := {
+            v
+            for v in exe.db.views
+            if v not in dropped
+            and (v.base_object in dropped or v.base_object2 in dropped)
+        }:
+            dropped |= dependents
         exe.db.tables[:] = [t for t in exe.db.tables if t.schema not in schemas]
-        exe.db.views[:] = [v for v in exe.db.views if v.schema not in schemas]
+        exe.db.views[:] = [v for v in exe.db.views if v not in dropped]
         # NOTE: Removed in place, like the lists above. DropIndexAction
         # discards from this set holding only the index's own lock, so
         # rebinding the attribute would resurrect an index that was dropped
@@ -213,10 +226,14 @@ def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
             s for s in exe.db.webhook_sources if s.schema not in schemas
         ]
         exe.db.kafka_sinks[:] = [
-            s for s in exe.db.kafka_sinks if s.schema not in schemas
+            s
+            for s in exe.db.kafka_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.iceberg_sinks[:] = [
-            s for s in exe.db.iceberg_sinks if s.schema not in schemas
+            s
+            for s in exe.db.iceberg_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.types[:] = [t for t in exe.db.types if t.schema not in schemas]
 
@@ -332,14 +349,13 @@ class Action:
             "division by zero",
             "out of range",
             "is only defined for finite arguments",
-            "Window function performance issue",  # TODO: Remove when SQL-640 is fixed
+            "Window function performance issue",  # TODO: Remove when SQL-858 is fixed
             "unknown cluster 'dont_exist'",  # Set intentionally to find panics
             # A persistent object (sink, non-temp view) referencing a temporary
             # one is correctly rejected. We still let the workload attempt it,
             # a path that wrongly accepts it instead panics the coordinator on
             # catalog apply, which surfaces as an unexpected failure.
             "non-temporary items cannot depend on temporary item",
-            "is not of expected type SqlColumnType",  # TODO: Remove when SQL-566 is fixed
             # generate_select_query occasionally emits a WITH MUTUALLY
             # RECURSIVE body with ERROR AT RECURSION LIMIT, which errors on
             # purpose when the iteration outruns the limit. Only our generated
@@ -370,7 +386,6 @@ class Action:
                     "was removed",  # dependency was removed, started with moving optimization off main thread, see database-issues#7285
                     "real-time source dropped before ingesting the upstream system's visible frontier",  # Expected, see https://buildkite.com/materialize/nightly/builds/9399#0191be17-1f4c-4321-9b51-edc4b08b71c5
                     "object state changed while transaction was in progress",  # Old error msg, can remove this ignore later
-                    "another session modified the catalog while this DDL transaction was open",
                     "was dropped while executing a statement",
                     "' was dropped",  # ConcurrentDependencyDrop (collection, schema, etc.)
                     "was concurrently modified",  # ConcurrentDependencyMutation (SQL-272)
@@ -1588,7 +1603,7 @@ class DeleteAction(Action):
             for t in exe.db.tables
             if t != table and (not t.temp or t in exe.temp_objects)
         ]
-        # TODO: Drop the RepeatRow gate once STG-36 is fixed.
+        # TODO: Drop the RepeatRow gate once DB-217 is fixed.
         # DELETE .. USING lowers to a semijoin whose DistinctBy can leave the
         # target table with a net-negative row, and every later reader of that
         # table then surfaces the corruption. Tolerating that class outside
@@ -1744,6 +1759,12 @@ class CreateIndexAction(Action):
 
 
 class DropIndexAction(Action):
+    def errors_to_ignore(self, exe: Executor) -> list[str]:
+        return [
+            # A materialized view or a newer index may read from it.
+            "still depended upon by",
+        ] + super().errors_to_ignore(exe)
+
     def run(self, exe: Executor) -> bool:
         with exe.db.lock:
             if not exe.db.indexes:
@@ -2062,7 +2083,9 @@ class ResolveReplacementMaterializedViewAction(Action):
     kills, and 0dt deploys are found too.
     """
 
-    def pick_replacement(self, exe: Executor) -> tuple[str, str] | None:
+    def pick_replacement(self, exe: Executor) -> tuple[str, str, str] | None:
+        """A random live replacement as (qualified replacement, qualified
+        target, bare replacement item name)."""
         exe.execute(
             "SELECT rd.name, rs.name, r_mv.name, td.name, ts.name, t_mv.name"
             " FROM mz_internal.mz_replacements r"
@@ -2080,7 +2103,7 @@ class ResolveReplacementMaterializedViewAction(Action):
         r_db, r_schema, r_name, t_db, t_schema, t_name = self.rng.choice(rows)
         replacement = f"{identifier(r_db)}.{identifier(r_schema)}.{identifier(r_name)}"
         target = f"{identifier(t_db)}.{identifier(t_schema)}.{identifier(t_name)}"
-        return replacement, target
+        return replacement, target, r_name
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
@@ -2095,6 +2118,9 @@ class ApplyReplacementMaterializedViewAction(ResolveReplacementMaterializedViewA
         errors = [
             # A concurrent apply or drop won the race for this replacement
             "replacement materialized view does not exist",
+            # A concurrent CreateOrReplaceReplacementMaterializedViewAction
+            # turned the replacement into a plain materialized view
+            "cannot replace materialized view",
             # The target's shard sealed, which is legitimate for targets
             # whose query constant-folded to a plan without live inputs.
             # SealedCollectionCheckAction arbitrates whether a sealed shard
@@ -2110,7 +2136,7 @@ class ApplyReplacementMaterializedViewAction(ResolveReplacementMaterializedViewA
         picked = self.pick_replacement(exe)
         if picked is None:
             return False
-        replacement, target = picked
+        replacement, target, _ = picked
         # APPLY REPLACEMENT waits for the target's write frontier to catch up
         # to the replacement's. The wait never finishes if the target is
         # concurrently cascade-dropped (database-issues#9820), so bound it
@@ -2149,8 +2175,38 @@ class DropReplacementMaterializedViewAction(ResolveReplacementMaterializedViewAc
         picked = self.pick_replacement(exe)
         if picked is None:
             return False
-        replacement, _ = picked
+        replacement, _, _ = picked
         # IF EXISTS, a concurrent apply or drop may have resolved it already.
+        exe.execute(f"DROP MATERIALIZED VIEW IF EXISTS {replacement}")
+        return True
+
+
+class CreateOrReplaceReplacementMaterializedViewAction(
+    ResolveReplacementMaterializedViewAction
+):
+    def errors_to_ignore(self, exe: Executor) -> list[str]:
+        errors = super().errors_to_ignore(exe)
+        if exe.db.scenario == Scenario.Rename:
+            # The view's rendered SELECT embeds qualified names captured at
+            # creation time, renames invalidate them
+            errors += ["does not exist"]
+        return errors
+
+    def run(self, exe: Executor) -> bool:
+        picked = self.pick_replacement(exe)
+        if picked is None:
+            return False
+        replacement, target, replacement_name = picked
+        with exe.db.lock:
+            views = [v for v in exe.db.views if str(v) == target]
+        if not views:
+            # The target was renamed or is no longer tracked
+            return False
+        exe.execute(
+            f"CREATE OR REPLACE MATERIALIZED VIEW {replacement} AS {views[0].get_select()}"
+        )
+        # The replaced item is a plain materialized view that nothing tracks.
+        # IF EXISTS, a concurrent CASCADE drop may have removed it already.
         exe.execute(f"DROP MATERIALIZED VIEW IF EXISTS {replacement}")
         return True
 
@@ -2834,18 +2890,13 @@ class ReadOnlyTransactionAction(Action):
 
 
 class DDLTransactionAction(Action):
-    """A DDL statement inside an explicit `BEGIN`/`COMMIT`. Materialize allows
-    only a single statement in a DDL transaction, so the value over autocommit
-    DDL is the open commit window: racing concurrent DDL against it exercises
-    the "another session modified the catalog while this DDL transaction was
-    open" serialization path."""
+    """Race concurrent catalog changes against CREATE TABLE deferred until COMMIT."""
 
     def applicable(self, exe: Executor) -> bool:
         return exe.db.complexity in (Complexity.DDL, Complexity.DDLOnly)
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
-            "another session modified the catalog",
             "unknown schema",
         ] + super().errors_to_ignore(exe)
 
@@ -2931,6 +2982,11 @@ class FlipFlagsAction(Action):
             "16",
         ]
         self.flags_with_values["persist_blob_hedged_get_enabled"] = BOOLEAN_FLAG_VALUES
+        self.flags_with_values["persist_blob_http_pool"] = ["off", "gcs", "on"]
+        self.flags_with_values["persist_blob_http_pool_max_in_flight_per_client"] = [
+            "1",
+            "100",
+        ]
         self.flags_with_values["persist_blob_hedged_get_delay"] = [
             "'0s'",
             "'10ms'",
@@ -2941,6 +2997,13 @@ class FlipFlagsAction(Action):
         )
         self.flags_with_values["enable_eager_delta_joins"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["kafka_sink_emit_sink_id_header"] = BOOLEAN_FLAG_VALUES
+        self.flags_with_values["compute_mv_sink_shared_batch_max_bytes"] = [
+            # 0 never shares, 64 KiB, 1 MiB, 128 MiB
+            "0",
+            "65536",
+            "1048576",
+            "134217728",
+        ]
         self.flags_with_values["enable_public_metrics_endpoint"] = BOOLEAN_FLAG_VALUES
         # Applies to replicas provisioned after the flip.
         self.flags_with_values["enable_unified_cluster"] = BOOLEAN_FLAG_VALUES
@@ -2991,6 +3054,10 @@ class FlipFlagsAction(Action):
             "'^u1'",
             "'.*'",
         ]
+        self.flags_with_values["persist_shard_info_metric"] = BOOLEAN_FLAG_VALUES
+        self.flags_with_values["persist_gc_remove_finalized_rollups"] = (
+            BOOLEAN_FLAG_VALUES
+        )
         self.flags_with_values["persist_part_decode_batch_rows"] = [
             "''",
             "7",
@@ -3002,6 +3069,7 @@ class FlipFlagsAction(Action):
         self.flags_with_values["persist_enable_incremental_compaction"] = (
             BOOLEAN_FLAG_VALUES
         )
+        self.flags_with_values["persist_fast_path_order"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["persist_stats_audit_percent"] = [
             "0",
             "1",
@@ -3085,9 +3153,6 @@ class FlipFlagsAction(Action):
             "65536",
             "2097152",
         ]
-        self.flags_with_values["enable_compute_temporal_bucketing"] = (
-            BOOLEAN_FLAG_VALUES
-        )
         self.flags_with_values["enable_compute_error_distinct"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["enable_alter_table_add_column"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["enable_arrangement_dictionary_compression_alpha"] = (
@@ -3150,14 +3215,6 @@ class FlipFlagsAction(Action):
             BOOLEAN_FLAG_VALUES
         )
         self.flags_with_values["cluster"] = ["quickstart", "dont_exist"]
-        self.flags_with_values["enable_frontend_peek_sequencing"] = [
-            "true",
-            "false",
-        ]
-        self.flags_with_values["enable_frontend_subscribes"] = [
-            "true",
-            "false",
-        ]
         self.flags_with_values["enable_case_literal_transform"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["enable_union_cancellation_after_relation_cse"] = (
             BOOLEAN_FLAG_VALUES
@@ -3178,6 +3235,11 @@ class FlipFlagsAction(Action):
         self.flags_with_values["enable_column_paged_batcher_spill"] = (
             BOOLEAN_FLAG_VALUES
         )
+        # Read once per process, see `apply_pool_config`, so the processes of
+        # one replica can differ.
+        self.flags_with_values["enable_column_paged_batcher_file_extents"] = (
+            BOOLEAN_FLAG_VALUES
+        )
         # Fractions of the *cgroup* memory limit, which under mzcompose's
         # process orchestrator is the whole container budget shared by
         # environmentd and every replica, not one replica's allowance. A
@@ -3190,14 +3252,10 @@ class FlipFlagsAction(Action):
             "0.01",
             "0.02",
         ]
-        self.flags_with_values["column_paged_batcher_lz4"] = BOOLEAN_FLAG_VALUES
-        self.flags_with_values["column_paged_batcher_swap_pageout"] = (
-            BOOLEAN_FLAG_VALUES
-        )
-        self.flags_with_values["column_paged_batcher_spill_worker_count"] = [
-            "0",
-            "2",
-            "4",
+        self.flags_with_values["column_paged_batcher_spill_worker_fraction"] = [
+            "0.0",
+            "0.125",
+            "0.5",
         ]
         self.flags_with_values["column_paged_batcher_eager_backing"] = (
             BOOLEAN_FLAG_VALUES
@@ -3215,11 +3273,15 @@ class FlipFlagsAction(Action):
         self.flags_with_values["enable_compute_correction_v2_spill"] = (
             BOOLEAN_FLAG_VALUES
         )
-        self.flags_with_values["enable_upsert_chunked_stash"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["column_chunk_compress_min_depth"] = [
             "0",  # compress every spilled body
             "1",  # the default: fresh chunks store uncompressed
             "4",  # exempt several young generations
+        ]
+        self.flags_with_values["compute_correction_v2_compress_min_depth"] = [
+            "0",  # compress every spilled body
+            "1",  # the default: fresh chunks store uncompressed
+            "255",  # never compress
         ]
         # 0 forces the estimated-size path for every table, the default forces
         # the exact COUNT(*) path for workload-sized tables.
@@ -3273,7 +3335,6 @@ class FlipFlagsAction(Action):
             "persist_blob_hedged_get_budget_ratio",
             "persist_blob_hedged_get_max_concurrent",
             "persist_blob_hedged_get_warm_interval",
-            "enable_compute_half_join2",
             "enable_mz_join_core",
             "enable_compute_correction_v2",
             "linear_join_yielding",
@@ -3281,6 +3342,8 @@ class FlipFlagsAction(Action):
             "enable_lgalloc_eager_reclamation",
             "enable_s3_tables_region_check",
             "lgalloc_background_interval",
+            "column_paged_batcher_file_release_interval",
+            "column_paged_batcher_file_release_bytes",
             "lgalloc_file_growth_dampener",
             "lgalloc_local_buffer_bytes",
             "lgalloc_slow_clear_bytes",
@@ -3385,6 +3448,8 @@ class FlipFlagsAction(Action):
             "balancerd_sigterm_listen_wait",
             "balancerd_inject_proxy_protocol_header_http",
             "balancerd_max_connections",
+            "balancerd_connection_high_watermark",
+            "balancerd_connection_low_watermark",
             "balancerd_pre_resolved_timeout",
             "balancerd_log_filter",
             "balancerd_opentelemetry_filter",
@@ -3424,6 +3489,7 @@ class FlipFlagsAction(Action):
             "mysql_replication_heartbeat_interval",
             "postgres_fetch_slot_resume_lsn_interval",
             "pg_schema_validation_interval",
+            "pg_source_replication_slot_creation_timeout",
             "storage_enforce_external_addresses",
             "storage_upsert_prevent_snapshot_buffering",
             "storage_rocksdb_use_merge_operator",
@@ -3457,12 +3523,12 @@ class FlipFlagsAction(Action):
             "plan_insights_notice_fast_path_clusters_optimize_duration",
             "enable_expression_cache",
             "enable_password_auth",
-            "persist_fast_path_order",
             "enable_mcp_agent",
             "enable_mcp_agent_query_tool",
             "enable_mcp_agent_read_data_product_tool",
             "enable_mcp_developer",
             "enable_mcp_developer_query_tool",
+            "enable_mcp_unified",
             "mcp_max_response_size",
             "mcp_request_timeout",
             "mz_metrics_lgalloc_map_refresh_interval",
@@ -3482,6 +3548,8 @@ class FlipFlagsAction(Action):
             "kafka_sink_message_max_bytes",
             "kafka_sink_batch_size",
             "kafka_sink_batch_num_messages",
+            "kafka_source_fetch_message_max_bytes",
+            "kafka_source_receive_message_max_bytes",
             "pg_source_validate_timeline",
             "sql_server_source_validate_restore_history",
             "oidc_issuer",
@@ -4392,11 +4460,8 @@ class AlterOwnerAction(Action):
         for cluster in clusters:
             candidates.append(("CLUSTER", str(cluster)))
         candidates.append(("SECRET", "materialize.public.pgpass"))
-        # NOTE: No CONNECTION target. Changing a connection's owner emits a
-        # Connection(Altered) implication, which re-alters every dependent
-        # sink's export connection. That re-alter can fail with InvalidAlter
-        # and panic the coordinator.
-        # See https://linear.app/materializeinc/issue/SQL-517
+        for conn in AlterConnectionAction.SET_CLAUSES:
+            candidates.append(("CONNECTION", f"materialize.public.{conn}"))
         kind, name = self.rng.choice(candidates)
         with role.lock:
             if role not in exe.db.roles:
@@ -4484,11 +4549,10 @@ class BroadPrivilegesAction(Action):
             targets: list[tuple[str, list[str]]] = [
                 ("SYSTEM", ["CREATEDB", "CREATECLUSTER", "CREATEROLE", "ALL"]),
                 ("SECRET materialize.public.pgpass", ["USAGE", "ALL"]),
-                # NOTE: No CONNECTION target. GRANT/REVOKE on a connection emits
-                # a Connection(Altered) implication, which re-alters every
-                # dependent sink's export connection. That re-alter can fail
-                # with InvalidAlter and panic the coordinator.
-                # See https://linear.app/materializeinc/issue/SQL-517
+                (
+                    f"CONNECTION materialize.public.{self.rng.choice(list(AlterConnectionAction.SET_CLAUSES))}",
+                    ["USAGE", "ALL"],
+                ),
             ]
             if exe.db.schemas:
                 targets.append(
@@ -4660,6 +4724,7 @@ class SetSessionVariableAction(Action):
             "client_min_messages": ["debug1", "info", "notice", "warning", "error"],
             "max_query_result_size": ["100000", "1000000", "1000000000"],
             "emit_timestamp_notice": ["true", "false"],
+            "emit_execution_time_notice": ["true", "false"],
             "emit_trace_id_notice": ["true", "false"],
             # Only UTC is accepted, the rejection of other time zones is
             # deliberate error path coverage.
@@ -4720,6 +4785,19 @@ class DiscardAction(Action):
         return True
 
 
+# A concurrent ALTER SECRET rotation (the workload only rotates a secret to its
+# own value) can transiently expose an empty secret, so validating a connection,
+# with VALIDATE CONNECTION or a validating ALTER CONNECTION, sends an empty
+# password and the upstream system rejects it (secret-rotation atomicity). The
+# same race surfaces with each upstream's own wording.
+# TODO: Remove when https://linear.app/materializeinc/issue/SS-347 is fixed.
+SECRET_ROTATION_VALIDATION_ERRORS = [
+    "empty password returned by client",  # Postgres
+    "Access denied for user",  # MySQL
+    "Login failed for user",  # SQL Server
+]
+
+
 class ValidateConnectionAction(Action):
     # aws_conn is excluded, MinIO's STS support for validation is unclear.
     CONNECTIONS = [
@@ -4732,19 +4810,11 @@ class ValidateConnectionAction(Action):
     ]
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
-        return [
-            "timeout: error trying to connect",
-            # A concurrent ALTER SECRET rotation (the workload only rotates a
-            # secret to its own value) can transiently expose an empty secret,
-            # so VALIDATE CONNECTION sends an empty password and the upstream
-            # system rejects it (secret-rotation atomicity). The same race
-            # surfaces with each upstream's own wording.
-            # TODO: Remove when https://linear.app/materializeinc/issue/SS-347
-            # is fixed.
-            "empty password returned by client",  # Postgres
-            "Access denied for user",  # MySQL
-            "Login failed for user",  # SQL Server
-        ] + super().errors_to_ignore(exe)
+        return (
+            ["timeout: error trying to connect"]
+            + SECRET_ROTATION_VALIDATION_ERRORS
+            + super().errors_to_ignore(exe)
+        )
 
     def run(self, exe: Executor) -> bool:
         name = self.rng.choice(self.CONNECTIONS)
@@ -4754,8 +4824,8 @@ class ValidateConnectionAction(Action):
 
 class AlterConnectionAction(Action):
     # The SET clause per connection, setting the option to the value the
-    # connection already has. That still exercises the full reconfiguration
-    # path (restarting dependent sources and sinks) without breaking them.
+    # connection already has. That still restarts dependent sinks without
+    # breaking them. Sources skip an unchanged connection.
     # NOTE: BROKER takes no `=` (it is parsed specially), HOST/URL do.
     SET_CLAUSES = {
         "kafka_conn": "BROKER 'kafka:9092'",
@@ -4766,12 +4836,16 @@ class AlterConnectionAction(Action):
     }
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
-        return [
-            "timeout: error trying to connect",
-            # The storage controller can refuse an in-place connection change
-            # depending on the connection's current state or dependents.
-            "cannot be altered in the requested way",
-        ] + super().errors_to_ignore(exe)
+        return (
+            [
+                "timeout: error trying to connect",
+                # The storage controller can refuse an in-place connection change
+                # depending on the connection's current state or dependents.
+                "cannot be altered in the requested way",
+            ]
+            + SECRET_ROTATION_VALIDATION_ERRORS
+            + super().errors_to_ignore(exe)
+        )
 
     def run(self, exe: Executor) -> bool:
         name = self.rng.choice(list(self.SET_CLAUSES.keys()))
@@ -5091,6 +5165,7 @@ class ZeroDowntimeDeployAction(Action):
                 ports=ports,
                 sanity_restart=self.sanity_restart,
                 deploy_generation=self.deploy_generation,
+                force_catalog_migration=True,
                 system_parameter_defaults=get_default_system_parameters(),
                 restart="on-failure",
                 healthcheck=LEADER_STATUS_HEALTHCHECK,
@@ -6000,9 +6075,9 @@ class AlterClusterSetAction(Action):
 class DropSchemaCascadeAction(Action):
     """DROP SCHEMA .. CASCADE, an atomic multi-object catalog mutation.
 
-    Only enabled in DDL complexity: cross-schema dependents are cascade-dropped
-    server-side but stay tracked until they surface as "does not exist", which
-    DDL complexity ignores."""
+    Only enabled in DDL complexity: actions that picked an object before the
+    drop fail with "unknown catalog item" or "unknown schema", which only DDL
+    complexity ignores."""
 
     def applicable(self, exe: Executor) -> bool:
         return exe.db.complexity in (Complexity.DDL, Complexity.DDLOnly)
@@ -6404,12 +6479,9 @@ class SourceReadHoldSweepAction(Action):
 
     PREPARED BUT DISABLED (commented out of read_action_list). Intended for the
     kill scenario, where racing envd/clusterd restarts stresses read-hold
-    reinstatement: the SS-346 class (a dependent's read hold on a source's remap
-    shard not upheld across a restart, so its since advances past the
-    dependent's upper) and PER-49 (a compute import as_of behind the compacted
-    since after ALTER TABLE ADD COLUMN + kill). Enabling it now just re-triggers
-    those known coordinator/compute panics.
-    TODO: enable in read_action_list once SS-346 and PER-49 are fixed."""
+    reinstatement. Enabling it now just re-triggers PER-49 (a compute import
+    as_of behind the compacted since after ALTER TABLE ADD COLUMN + kill).
+    TODO: enable in read_action_list once PER-49 is fixed."""
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
@@ -6469,7 +6541,7 @@ read_action_list = ActionList(
         # PREPARED BUT DISABLED (see class docstrings): enabling these now just
         # re-detects known-unfixed coordinator bugs rather than finding new ones.
         # (DependencyConsistencyAction, 5),  # TODO: enable once SQL-521 fixed
-        # (SourceReadHoldSweepAction, 5),  # TODO: enable once SS-346 & PER-49 fixed
+        # (SourceReadHoldSweepAction, 5),  # TODO: enable once PER-49 fixed
         (SetClusterAction, 1),
         (CommitRollbackAction, 30),
         (ReconnectAction, 1),
@@ -6522,7 +6594,7 @@ dml_nontrans_action_list = ActionList(
         (FlipFlagsAction, 2),
         (SetSessionVariableAction, 2),
         (DiscardAction, 2),
-        # TODO: Reenable when SS-193 and SS-325 are fixed
+        # TODO: Reenable when SS-325 is fixed
         # (SourceSinkStallCheckAction, 4),
         # (TransactionIsolationAction, 1),
     ],
@@ -6577,12 +6649,7 @@ ddl_action_list = ActionList(
         (BroadPrivilegesAction, 2),
         (ShowAction, 4),
         (ValidateConnectionAction, 2),
-        # TODO: Reenable once altering a connection that sinks or sources depend
-        # on can no longer panic the coordinator. Re-altering a dependent sink's
-        # export connection after the txn fails with InvalidAlter, which
-        # unwrap_or_terminate turns into a panic.
-        # See https://linear.app/materializeinc/issue/SQL-517
-        # (AlterConnectionAction, 2),
+        (AlterConnectionAction, 2),
         (AlterSecretAction, 2),
         (ReconnectAction, 1),
         (CreateDatabaseAction, 1),
@@ -6612,6 +6679,8 @@ ddl_action_list = ActionList(
         (CreateReplacementMaterializedViewAction, 10),
         (ApplyReplacementMaterializedViewAction, 5),
         (DropReplacementMaterializedViewAction, 5),
+        # TODO: Reenable when SQL-952 is fixed
+        # (CreateOrReplaceReplacementMaterializedViewAction, 5),
         (SealedCollectionCheckAction, 2),
         (TransactionIsolationAction, 1),
         (BoundedStalenessReadAction, 2),

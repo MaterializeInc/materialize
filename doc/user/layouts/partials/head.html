@@ -14,6 +14,9 @@
 {{ end }}
 
 <title>{{ $title }}</title>
+{{ if partial "has-markdown.html" . }}
+<link rel="alternate" type="text/markdown" href="{{ partial "markdown-url.html" (dict "page" .) }}" />
+{{ end }}
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="true" />
 <link
@@ -25,7 +28,7 @@
 <meta name="msapplication-TileColor" content="#7F4EFF" />
 <meta name="theme-color" content="#ffffff" />
 <meta property="og:locale" content="en_US" />
-<meta property="og:url" content="{{ .Permalink }}" />
+<meta property="og:url" content="{{ partial "absolute-permalink.html" . }}" />
 <meta property="og:type" content="article" />
 <meta property="og:title" content="{{ $title }}" />
 <meta
@@ -64,15 +67,14 @@
   href="{{ .Site.BaseURL }}images/materialize_logo.svg"
   color="#4d7cfe"
 />
-<link rel="canonical" href="{{ .Permalink }}" />
+<link rel="canonical" href="{{ partial "absolute-permalink.html" . }}" />
 
 
 {{/* Include all JavaScript files here */}}
 <script src="https://cmp.osano.com/Azz7yeT5NmUe93yp/01cb9c3f-e1eb-4e74-9255-1280e80cdc28/osano.js"></script>
-<script src="https://ajax.googleapis.com/ajax/libs/jquery/3.4.1/jquery.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jquery@4.1.0/dist/jquery.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/anchor-js/anchor.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/simple-scrollspy@2.0.3/dist/simple-scrollspy.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/lodash@4.18.1/lodash.min.js"></script>
 
 {{/* Sass processing here */}} {{ $style := resources.Get "sass/main.scss" |
 toCSS | fingerprint }}
@@ -91,14 +93,14 @@ toCSS | fingerprint }}
  </script>
 
 {{/* Algolia DocSearch */}}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@docsearch/css@3" />
-<script src="https://cdn.jsdelivr.net/npm/@docsearch/js@3"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@docsearch/css@5" />
+<script src="https://cdn.jsdelivr.net/npm/@docsearch/js@5"></script>
 <script defer>
   addEventListener("DOMContentLoaded", () => {
     docsearch({
       appId: "MB06X1VH88",
       apiKey: "d3aa325086974cdfb3912f28e5a8c168",
-      indexName: "materialize",
+      indices: ["materialize"],
       insights: true,
       container: "#docsearch",
     });

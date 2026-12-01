@@ -83,7 +83,7 @@ class Cursors(Check):
     collections in the queried schemas, so a table in `public` would make the
     FETCH wait on unrelated checks' collections (e.g. REFRESH AT ... MVs
     force the transaction timestamp up to their future refresh time).
-    TODO: Reenable when CLU-171 is fixed: move the table back to the default
+    TODO: Reenable when CPU-354 is fixed: move the table back to the default
     schema.
     Manipulate only runs single retryable statements because in the parallel
     scenarios it executes concurrently with restarts and kills, where a
@@ -210,14 +210,10 @@ class SessionState(Check):
             > SELECT count(*) FROM session_state_temp_view2
             4
 
-            # DISCARD ALL drops temporary objects.
-            # TODO: Reenable when SQL-529 is fixed: assert that
-            # extra_float_digits is back to its default, once DISCARD ALL
-            # resets session variables on the extended protocol.
             > DISCARD ALL
             ! SELECT * FROM session_state_temp_view2
             contains: unknown catalog item 'session_state_temp_view2'
-            > RESET extra_float_digits
+            >[version<2603600] RESET extra_float_digits
             >[version>=2603600] SHOW extra_float_digits
             1
             >[version<2603600] SHOW extra_float_digits

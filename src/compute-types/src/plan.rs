@@ -29,7 +29,7 @@ use mz_repr::optimize::OptimizerFeatures;
 use mz_repr::{Diff, GlobalId, StableRow, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::dataflows::DataflowDescription;
+use crate::dataflows::{DataflowDescription, LirDataflowDescription};
 use crate::plan::join::JoinPlan;
 use crate::plan::reduce::{KeyValPlan, ReducePlan};
 use crate::plan::scalar::LirScalarExpr;
@@ -38,6 +38,7 @@ use crate::plan::top_k::TopKPlan;
 use crate::plan::transform::{Transform, TransformConfig};
 
 mod lowering;
+pub mod pinned;
 
 pub mod interpret;
 pub mod join;
@@ -160,8 +161,6 @@ pub enum ArrangementStrategy {
     Direct,
     /// Insert temporal bucketing in front of the arrangement, to delay future-stamped
     /// updates (e.g., from `mz_now()` MFPs) until their bucket boundary releases them.
-    /// Honoured only when `ENABLE_COMPUTE_TEMPORAL_BUCKETING` is set; otherwise behaves like
-    /// `Direct`.
     TemporalBucketing,
 }
 
@@ -211,7 +210,7 @@ impl std::fmt::Display for LirId {
 ///
 /// Once a version has shipped, meaning a released Materialize durably stores
 /// pinned plans in it, bump this when the serialized representation of
-/// [`LirRelationExpr`] or anything it transitively contains changes, or when
+/// `PinnedDataflow` or anything it transitively contains changes, or when
 /// a scalar function's declared properties change. Whether the current
 /// version has shipped is recorded in [`LIR_VERSION_POLICY`]. Two snapshot
 /// tests key off it: the schema snapshot in `tests/lir_schema.rs` against
@@ -669,7 +668,7 @@ impl LirRelationExpr {
         desc: DataflowDescription<OptimizedMirRelationExpr>,
         features: &OptimizerFeatures,
         metrics: Option<&LoweringMetrics>,
-    ) -> Result<DataflowDescription<Self>, String> {
+    ) -> Result<LirDataflowDescription, String> {
         fail::fail_point!("finalize_dataflow");
 
         // First, we lower the dataflow description from MIR to LIR. Lowering
@@ -846,7 +845,7 @@ impl LirRelationExpr {
         desc: DataflowDescription<OptimizedMirRelationExpr>,
         features: &OptimizerFeatures,
         metrics: Option<&LoweringMetrics>,
-    ) -> Result<DataflowDescription<Self>, String> {
+    ) -> Result<LirDataflowDescription, String> {
         let context = lowering::Context::new(desc.debug_name.clone(), features, metrics);
         let dataflow = context.lower(desc)?;
 
@@ -864,7 +863,7 @@ impl LirRelationExpr {
         fields(path.segment = "refine_single_time_consolidation")
     )]
     fn refine_single_time_consolidation(
-        dataflow: &mut DataflowDescription<Self>,
+        dataflow: &mut LirDataflowDescription,
         config: &TransformConfig,
     ) -> Result<(), String> {
         // We should only reach here if we have a one-shot SELECT query, i.e.,

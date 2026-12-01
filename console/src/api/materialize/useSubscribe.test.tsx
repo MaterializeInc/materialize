@@ -159,6 +159,34 @@ describe("subscribeSession", () => {
     }
   });
 
+  it("marks a collection's held rows as refreshing once its session ends", async () => {
+    const store = setTwoRegions();
+    const target = createSubscribeCollection<Row>({
+      id: "session-test-destroy",
+      getKey: (row) => row.id,
+    });
+    const session = createCollectionSubscribeSession<Row, Row>({
+      store,
+      request,
+      upsertKey,
+      select: (row) => row.data,
+      target,
+    });
+    target.applySnapshot({
+      data: [{ id: "1" }],
+      snapshotComplete: true,
+      error: undefined,
+    });
+    session.destroy();
+
+    await flush();
+    expect(target.collection.size).toBe(1);
+    expect(store.get(target.statusAtom)).toMatchObject({
+      snapshotComplete: true,
+      isRefreshing: true,
+    });
+  });
+
   it("clears an atom-fed collection when the region switches", async () => {
     const store = setTwoRegions();
     const sourceAtom = atom<SubscribeState<Row>>(loadingState);
@@ -186,6 +214,51 @@ describe("subscribeSession", () => {
       expect(store.get(target.statusAtom).snapshotComplete).toBe(false);
     } finally {
       session.destroy();
+    }
+  });
+
+  it("keeps an atom-fed collection's live rows when its scope settles after them", async () => {
+    const store = setTwoRegions();
+    const scopeAtom = atom<
+      | { state: "loading" }
+      | { state: "hasError"; error: unknown }
+      | { state: "hasData"; data: string | undefined }
+    >({ state: "hasData", data: "org|regionA" });
+    const sourceAtom = atom<SubscribeState<Row>>(loadingState);
+    const target = createSubscribeCollection<Row>({
+      id: "session-test-scope-late",
+      getKey: (row) => row.id,
+      persistName: "session-scope-late",
+    });
+    // The collection last hydrated region A, in a session that has ended.
+    createAtomFedCollectionSession({
+      store,
+      sourceAtom,
+      target,
+      scopeAtom,
+    }).destroy();
+
+    // Region B's rows are live before the next session's scope settles.
+    store.set(scopeAtom, { state: "loading" });
+    store.set(sourceAtom, {
+      data: [{ id: "b" }],
+      snapshotComplete: true,
+      error: undefined,
+    });
+    const session = createAtomFedCollectionSession({
+      store,
+      sourceAtom,
+      target,
+      scopeAtom,
+    });
+    try {
+      store.set(scopeAtom, { state: "hasData", data: "org|regionB" });
+      await flush();
+      expect(target.collection.has("b")).toBe(true);
+      expect(store.get(target.statusAtom).snapshotComplete).toBe(true);
+    } finally {
+      session.destroy();
+      localStorage.clear();
     }
   });
 

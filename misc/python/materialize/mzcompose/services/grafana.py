@@ -19,7 +19,8 @@ class Grafana(Service):
         super().__init__(
             name=name,
             config={
-                "image": "grafana/grafana:13.0.1",
+                # renovate: datasource=docker depName=grafana/grafana versioning=docker
+                "image": "grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101",
                 "ports": ["3000"],
                 "environment": [
                     "GF_AUTH_ANONYMOUS_ENABLED=true",

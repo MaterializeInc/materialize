@@ -1138,11 +1138,12 @@ where
 
 fn last_value_inner<'a>(
     args: Vec<Datum<'a>>,
-    order_by_rows: &Vec<Row>,
+    order_by_rows: &[Row],
     window_frame: &WindowFrame,
 ) -> Vec<Datum<'a>> {
     let length = args.len();
     let mut results: Vec<Datum> = Vec::with_capacity(length);
+    let mut peer_end = 0;
     for (idx, (current_datum, order_by_row)) in args.iter().zip_eq(order_by_rows).enumerate() {
         let last_value = match &window_frame.end_bound {
             WindowFrameBound::CurrentRow => match &window_frame.units {
@@ -1153,15 +1154,13 @@ fn last_value_inner<'a>(
                     // The peer group is the group of rows with the same ORDER BY value
                     // Note: Range is only supported for the default window frame (RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
                     // which is why it does not appear in the other branches
-                    let target_idx = order_by_rows[idx..]
-                        .iter()
-                        .enumerate()
-                        .take_while(|(_, row)| *row == order_by_row)
-                        .last()
-                        .unwrap()
-                        .0
-                        + idx;
-                    args[target_idx]
+                    if idx == peer_end {
+                        peer_end = idx + 1;
+                        while peer_end < length && &order_by_rows[peer_end] == order_by_row {
+                            peer_end += 1;
+                        }
+                    }
+                    args[peer_end - 1]
                 }
                 // GROUPS is not supported, and forbidden during planning
                 WindowFrameUnits::Groups => unreachable!(),
@@ -1951,6 +1950,8 @@ pub enum AggregateFunc {
     MaxTimestampTz,
     MaxInterval,
     MaxTime,
+    MaxArray,
+    MaxList,
     MinNumeric,
     MinInt16,
     MinInt32,
@@ -1968,6 +1969,8 @@ pub enum AggregateFunc {
     MinTimestampTz,
     MinInterval,
     MinTime,
+    MinArray,
+    MinList,
     SumInt16,
     SumInt32,
     SumInt64,
@@ -2108,6 +2111,8 @@ impl AggregateFunc {
                 | MaxTimestampTz
                 | MaxInterval
                 | MaxTime
+                | MaxArray
+                | MaxList
                 | MinNumeric
                 | MinInt16
                 | MinInt32
@@ -2125,6 +2130,8 @@ impl AggregateFunc {
                 | MinTimestampTz
                 | MinInterval
                 | MinTime
+                | MinArray
+                | MinList
                 | Any
                 | All
         )
@@ -2198,6 +2205,9 @@ impl AggregateFunc {
             }
             AggregateFunc::MaxInterval => max_datum::<'a, I, Interval>(datums),
             AggregateFunc::MaxTime => max_datum::<'a, I, NaiveTime>(datums),
+            AggregateFunc::MaxArray | AggregateFunc::MaxList => {
+                max_datum::<'a, I, Datum<'a>>(datums)
+            }
             AggregateFunc::MinNumeric => {
                 min_datum::<'a, I, OrderedDecimal<numeric::Numeric>>(datums)
             }
@@ -2221,6 +2231,9 @@ impl AggregateFunc {
             }
             AggregateFunc::MinInterval => min_datum::<'a, I, Interval>(datums),
             AggregateFunc::MinTime => min_datum::<'a, I, NaiveTime>(datums),
+            AggregateFunc::MinArray | AggregateFunc::MinList => {
+                min_datum::<'a, I, Datum<'a>>(datums)
+            }
             AggregateFunc::SumInt16 => sum_datum::<'a, I, i16, i64>(datums),
             AggregateFunc::SumInt32 => sum_datum::<'a, I, i32, i64>(datums),
             AggregateFunc::SumInt64 => sum_datum::<'a, I, i64, i128>(datums),
@@ -2441,6 +2454,8 @@ impl AggregateFunc {
             | AggregateFunc::MaxTimestampTz
             | AggregateFunc::MaxInterval
             | AggregateFunc::MaxTime
+            | AggregateFunc::MaxArray
+            | AggregateFunc::MaxList
             | AggregateFunc::MinNumeric
             | AggregateFunc::MinInt16
             | AggregateFunc::MinInt32
@@ -2458,6 +2473,8 @@ impl AggregateFunc {
             | AggregateFunc::MinTimestampTz
             | AggregateFunc::MinInterval
             | AggregateFunc::MinTime
+            | AggregateFunc::MinArray
+            | AggregateFunc::MinList
             | AggregateFunc::SumInt16
             | AggregateFunc::SumInt32
             | AggregateFunc::SumInt64
@@ -2509,6 +2526,8 @@ impl AggregateFunc {
             | AggregateFunc::MaxTimestampTz
             | AggregateFunc::MaxInterval
             | AggregateFunc::MaxTime
+            | AggregateFunc::MaxArray
+            | AggregateFunc::MaxList
             | AggregateFunc::MinNumeric
             | AggregateFunc::MinInt16
             | AggregateFunc::MinInt32
@@ -2526,6 +2545,8 @@ impl AggregateFunc {
             | AggregateFunc::MinTimestampTz
             | AggregateFunc::MinInterval
             | AggregateFunc::MinTime
+            | AggregateFunc::MinArray
+            | AggregateFunc::MinList
             | AggregateFunc::SumInt16
             | AggregateFunc::SumInt32
             | AggregateFunc::SumInt64
@@ -2787,6 +2808,8 @@ impl AggregateFunc {
             | AggregateFunc::MaxTimestampTz
             | AggregateFunc::MaxInterval
             | AggregateFunc::MaxTime
+            | AggregateFunc::MaxArray
+            | AggregateFunc::MaxList
             | AggregateFunc::MinNumeric
             | AggregateFunc::MinInt16
             | AggregateFunc::MinInt32
@@ -2804,6 +2827,8 @@ impl AggregateFunc {
             | AggregateFunc::MinTimestampTz
             | AggregateFunc::MinInterval
             | AggregateFunc::MinTime
+            | AggregateFunc::MinArray
+            | AggregateFunc::MinList
             | AggregateFunc::SumFloat32
             | AggregateFunc::SumFloat64
             | AggregateFunc::SumNumeric
@@ -2909,6 +2934,8 @@ impl AggregateFunc {
             | AggregateFunc::MaxTimestampTz
             | AggregateFunc::MaxInterval
             | AggregateFunc::MaxTime
+            | AggregateFunc::MaxArray
+            | AggregateFunc::MaxList
             | AggregateFunc::MinNumeric
             | AggregateFunc::MinInt16
             | AggregateFunc::MinInt32
@@ -2926,6 +2953,8 @@ impl AggregateFunc {
             | AggregateFunc::MinTimestampTz
             | AggregateFunc::MinInterval
             | AggregateFunc::MinTime
+            | AggregateFunc::MinArray
+            | AggregateFunc::MinList
             | AggregateFunc::SumInt16
             | AggregateFunc::SumInt32
             | AggregateFunc::SumInt64
@@ -3266,6 +3295,8 @@ impl AggregateFunc {
             Self::MaxTimestampTz => "max",
             Self::MaxInterval => "max",
             Self::MaxTime => "max",
+            Self::MaxArray => "max",
+            Self::MaxList => "max",
             Self::MinNumeric => "min",
             Self::MinInt16 => "min",
             Self::MinInt32 => "min",
@@ -3283,6 +3314,8 @@ impl AggregateFunc {
             Self::MinTimestampTz => "min",
             Self::MinInterval => "min",
             Self::MinTime => "min",
+            Self::MinArray => "min",
+            Self::MinList => "min",
             Self::SumInt16 => "sum",
             Self::SumInt32 => "sum",
             Self::SumInt64 => "sum",

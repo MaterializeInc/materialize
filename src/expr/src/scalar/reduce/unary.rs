@@ -23,7 +23,8 @@ pub(super) fn reduce_call_unary(
         unreachable!()
     };
 
-    if expr.is_literal() && *func != UnaryFunc::Panic(func::Panic) {
+    // An unbounded function is not folded, for the reason given on `UnaryFunc::is_unbounded`.
+    if expr.is_literal() && !matches!(func, UnaryFunc::Panic(_)) && !func.is_unbounded() {
         *e = MirScalarExpr::literal(e.eval(&[], temp_storage), e.typ(column_types).scalar_type);
         return;
     }

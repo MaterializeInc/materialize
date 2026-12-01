@@ -33,6 +33,7 @@ import ClusterRoutes from "~/platform/clusters/ClusterRoutes";
 import BlockedState from "~/platform/environment-not-ready/BlockedState";
 import { EnvironmentNotReadyRoutes } from "~/platform/environment-not-ready/EnvironmentNotReadyRoutes";
 import { EnvironmentOverviewRoutes } from "~/platform/environment-overview/EnvironmentOverviewRoutes";
+import FreshnessRoutes from "~/platform/freshness/FreshnessRoutes";
 import IntegrationsRoutes from "~/platform/integrations/IntegrationsRoutes";
 import { MaintainedObjectsRoutes } from "~/platform/maintained-objects/MaintainedObjectsRoutes";
 import { ObjectExplorerDetailRoutes } from "~/platform/object-explorer/ObjectExplorerDetailRoutes";
@@ -47,6 +48,7 @@ import {
 import ShellRoutes from "~/platform/shell/ShellRoutes";
 import { ShellWebsocketProvider } from "~/platform/shell/ShellWebsocketProvider";
 import SourceRoutes from "~/platform/sources/SourceRoutes";
+import SupportPage from "~/platform/support/SupportPage";
 import { SentryRoutes } from "~/sentry";
 import { regionIdToSlug, useRegionSlugToId } from "~/store/cloudRegions";
 import {
@@ -92,6 +94,26 @@ const UsageRoutesWrapper = () => {
   );
 };
 
+const SupportPageWrapper = () => {
+  return (
+    <AppConfigSwitch
+      // Impersonation sends every global API request as a GET, so opening a
+      // ticket would fetch the list and look like it worked. Tickets belong
+      // to the signed-in user anyway.
+      cloudConfigElement={({ runtimeConfig }) =>
+        runtimeConfig.isImpersonating ? (
+          <RedirectToHome />
+        ) : (
+          <BaseLayout>
+            <SupportPage />
+          </BaseLayout>
+        )
+      }
+      selfManagedConfigElement={<RedirectToHome />}
+    />
+  );
+};
+
 const EnvironmentNotReadyRoutesWrapper = () => {
   return (
     <AppConfigSwitch
@@ -108,11 +130,6 @@ const EnvironmentNotReadyRoutesWrapper = () => {
       selfManagedConfigElement={<RedirectToHome />}
     />
   );
-};
-
-const NavigatePreservingSearch = ({ to }: { to: string }) => {
-  const { search } = useLocation();
-  return <Navigate to={{ pathname: to, search }} replace />;
 };
 
 export const AuthenticatedRoutes = () => {
@@ -135,11 +152,6 @@ export const AuthenticatedRoutes = () => {
         <Route
           path="/access"
           element={<Navigate to="/access/app-passwords" replace />}
-        />
-        {/* Create a redirect, preserving the search params for the `mz` CLI */}
-        <Route
-          path="/access/cli"
-          element={<NavigatePreservingSearch to="/access/app-passwords/cli" />}
         />
         <Route
           path="/access/app-passwords/*"
@@ -195,6 +207,9 @@ export const AuthenticatedRoutes = () => {
         <Route path="usage">
           <Route index path="*" element={<UsageRoutesWrapper />} />
         </Route>
+        {flags["support-page-cns-147"] && (
+          <Route path="support/*" element={<SupportPageWrapper />} />
+        )}
         {flags["internal-apps"] && (
           <Route path="internal">
             <Route index path="*" element={<InternalRoutes />} />
@@ -345,6 +360,17 @@ const EnvironmentRoutes = () => {
           />
         )}
 
+        <Route path="freshness">
+          <Route
+            index
+            path="*"
+            element={
+              <BaseLayout>
+                <FreshnessRoutes />
+              </BaseLayout>
+            }
+          />
+        </Route>
         <Route path="query-history">
           <Route
             index

@@ -19,7 +19,8 @@ class Prometheus(Service):
         super().__init__(
             name=name,
             config={
-                "image": "prom/prometheus:v3.11.3",
+                # renovate: datasource=docker depName=prom/prometheus versioning=docker
+                "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
                 "ports": ["9090"],
                 "volumes": [
                     str(

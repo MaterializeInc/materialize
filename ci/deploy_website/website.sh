@@ -9,7 +9,8 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 #
-# website.sh — deploys the website to materialize.com in CI.
+# website.sh — deploys the docs to materialize.com/docs from
+# .github/workflows/deploy-docs.yml.
 
 set -euo pipefail
 
@@ -36,15 +37,20 @@ declare -A shortlinks=(
     [pricing]="https://materialize.com/pdfs/pricing.pdf"
 )
 
+# Docs URLs that redirect off the docs site. Hugo aliases stay on the docs
+# site, so these are installed as server-side redirects. Keys are S3 object
+# paths. `hugo deploy` deletes any docs/** object with no file in public/
+# (see [[deployment.targets]] in doc/user/config.toml), so install them after
+# deploy.
+declare -A external_redirects=(
+    [docs/support/index.html]="https://materialize.com/support/"
+    [docs/self-managed/v25.2/support/index.html]="https://materialize.com/support/"
+)
+
 cd doc/user
-if [[ "$BUILDKITE_ORGANIZATION_SLUG" == "materialize" ]] && [[ "$BUILDKITE_BRANCH" == self-managed-docs/* ]]; then
-    VERSION=${BUILDKITE_BRANCH#self-managed-docs/}
-    hugo --gc --baseURL "/docs/self-managed/$VERSION" --destination "public/docs/self-managed/$VERSION"
-else
-    hugo --gc --baseURL /docs --destination public/docs
-    # Build skill docs to public/docs/markdown-docs/.
-    hugo --gc --baseURL /docs --config config.toml,config.skill.toml --disableKinds 404,sitemap,robotsTXT,taxonomy --destination public/docs/markdown-docs
-fi
+hugo --gc --baseURL /docs --destination public/docs
+# Build skill docs to public/docs/markdown-docs/.
+hugo --gc --baseURL /docs --config config.toml,config.skill.toml --disableKinds 404,sitemap,robotsTXT,taxonomy --destination public/docs/markdown-docs
 hugo deploy --maxDeletes -1
 
 touch empty
@@ -60,6 +66,13 @@ touch empty
         aws s3 cp ../empty "s3://materialize-website/$src" --website-redirect "$dst"
     done
 )
+
+for src in "${!external_redirects[@]}"; do
+    echo "Installing server-side redirect $src => ${external_redirects[$src]}"
+    # Same as the shortlinks below: replace the object, or website-redirect stays stale.
+    aws s3 rm "s3://materialize-website/$src" || true
+    aws s3 cp empty "s3://materialize-website/$src" --website-redirect "${external_redirects[$src]}"
+done
 
 # NOTE(benesch): this code does not delete old shortlinks. That's fine, because
 # the whole point is that the shortlinks live forever.

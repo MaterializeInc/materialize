@@ -64,8 +64,8 @@ pub struct Optimizer {
     duration: Duration,
 }
 
-// A bogey `Debug` implementation that hides fields. This is needed to make the
-// `event!` call in `sequence_peek_stage` not emit a lot of data.
+// A bogey `Debug` implementation that hides fields, so that debug-formatting an
+// optimizer (e.g. in a tracing event) does not emit a lot of data.
 //
 // For now, we skip almost all fields, but we might revisit that bit if it turns
 // out that we really need those for debugging purposes.
@@ -114,6 +114,10 @@ impl Optimizer {
 
     pub fn sink_id(&self) -> GlobalId {
         self.sink_id
+    }
+
+    pub fn config(&self) -> &OptimizerConfig {
+        &self.config
     }
 
     /// Optimizes a subscribe over an already-lowered MIR expression, for

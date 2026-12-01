@@ -35,10 +35,13 @@ azure_storage_blob.workspace = true
 azure_core.workspace = true
 base64.workspace = true
 bytes.workspace = true
+crc32c.workspace = true
 deadpool-postgres.workspace = true
 differential-dataflow.workspace = true
 fail.workspace = true
 futures-util.workspace = true
+google-cloud-gax.workspace = true
+google-cloud-storage.workspace = true
 itertools.workspace = true
 mz-aws-util = { path = "../aws-util", features = ["s3"] }
 mz-dyncfg = { path = "../dyncfg" }
@@ -46,7 +49,6 @@ mz-ore = { path = "../ore", default-features = false, features = ["metrics", "as
 mz-persist-types = { path = "../persist-types" }
 mz-postgres-client = { path = "../postgres-client" }
 mz-proto = { path = "../proto" }
-openssl-sys.workspace = true
 parquet.workspace = true
 postgres-protocol.workspace = true
 prometheus.workspace = true
@@ -68,6 +70,7 @@ urlencoding.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+aws-config = { workspace = true, features = ["test-util"] }
 mz-ore = { path = "../ore", default-features = false, features = ["test"] }
 serde_json.workspace = true
 tempfile.workspace = true

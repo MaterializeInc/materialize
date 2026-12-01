@@ -20,7 +20,8 @@ SERVICES = [
     Service(
         name="python",
         config={
-            "image": "python:3.14.7-trixie",
+            # renovate: datasource=docker depName=python versioning=docker
+            "image": "python:3.15.2-trixie@sha256:b856c51ddffa0dfb3a25c7351abd0218857495922cf37352959b17ee03c0c938",
             "volumes": [
                 "../../../:/workdir",
             ],

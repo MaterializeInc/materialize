@@ -7,6 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import React from "react";
+
 import { SchemaObject } from "~/api/materialize";
 import {
   relativeDatabasePath,
@@ -30,6 +32,21 @@ export const absoluteClusterPath = (
   regionSlug: string,
   cluster: ClusterPathParams,
 ) => `${regionPath(regionSlug)}/clusters/${relativeClusterPath(cluster)}`;
+
+/** The Freshness page, optionally opened on a given cluster. */
+export const absoluteFreshnessPath = (
+  regionSlug: string,
+  clusterId?: string,
+) =>
+  clusterId
+    ? `${regionPath(regionSlug)}/freshness?cluster=${encodeURIComponent(clusterId)}`
+    : `${regionPath(regionSlug)}/freshness`;
+
+/** An object's detail drawer, on Monitoring's Objects page. */
+export const absoluteMaintainedObjectPath = (
+  regionSlug: string,
+  objectId: string,
+) => `${regionPath(regionSlug)}/maintained-objects/${objectId}`;
 
 export const relativeClusterPath = (cluster: ClusterPathParams) =>
   `${cluster.id}/${encodeURIComponent(cluster.name)}`;
@@ -147,12 +164,15 @@ export interface WorkflowGraphPathParams {
 
 export function useBuildWorkflowGraphPath() {
   const regionSlug = useRegionSlug();
-  return (params: WorkflowGraphPathParams) =>
-    `${objectExplorerObjectPath(regionSlug, {
-      ...params.databaseObject,
-      objectName: params.databaseObject.name,
-      objectType: params.type,
-    })}/workflow`;
+  return React.useCallback(
+    (params: WorkflowGraphPathParams) =>
+      `${objectExplorerObjectPath(regionSlug, {
+        ...params.databaseObject,
+        objectName: params.databaseObject.name,
+        objectType: params.type,
+      })}/workflow`,
+    [regionSlug],
+  );
 }
 
 export const relativeQueryHistoryPath = (executionId: string) =>
@@ -161,3 +181,15 @@ export const relativeQueryHistoryPath = (executionId: string) =>
 export const newConnectionPath = (regionSlug: string) => {
   return `${regionPath(regionSlug)}/sources/new/connection`;
 };
+
+/** The account-level support page. */
+export const SUPPORT_PAGE_PATH = "/support";
+
+/** The support page with the new ticket form open. */
+export const NEW_SUPPORT_TICKET_PATH = `${SUPPORT_PAGE_PATH}/new`;
+
+/** The support page with one of the user's tickets open. */
+export const SUPPORT_TICKET_PATH = `${SUPPORT_PAGE_PATH}/tickets/:ticketId`;
+
+export const supportTicketPath = (ticketId: string) =>
+  `${SUPPORT_PAGE_PATH}/tickets/${encodeURIComponent(ticketId)}`;

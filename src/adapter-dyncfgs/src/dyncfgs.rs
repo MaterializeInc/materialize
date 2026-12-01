@@ -86,20 +86,21 @@ pub const ENABLE_0DT_CAUGHT_UP_STABILITY_CHECK: Config<bool> = Config::new(
 pub const WITH_0DT_CAUGHT_UP_CHECK_STABILITY_PERIOD: Config<Duration> = Config::new(
     "with_0dt_caught_up_check_stability_period",
     Duration::from_secs(10 * 60), // 10 minutes
-    "How long a cluster must continuously be caught-up and have all replicas healthy before it is considered ready to cut over during a 0dt deployment.",
+    "Required continuous hydration before a caught-up cluster is ready for 0dt cutover. Each non-exempt replica's period is capped at its catalog creation age when it hydrated. Missing creation evidence retains the full period.",
     ParameterScope::Environment,
 );
 
 pub const ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS: Config<bool> = Config::new(
     "enable_0dt_hydrate_migrated_builtin_mvs",
     true,
-    "Write-enable replacement-migrated builtin materialized views while read-only during a 0dt \
-     deployment, so they hydrate before cut-over and keep gating promotion. Emergency break-glass \
-     flag: disabling excludes migrated MVs (and their dependents) from the caught-up check again, \
-     so promotion proceeds with them unhydrated. Not an exact revert: a collection with no live \
-     leader frontier must be hydrated either way. Only takes effect when the leader is new enough \
-     for the write to make progress, and is read once at startup, so changing it means setting it \
-     on the leader and restarting the new deployment.",
+    "Write-enable replacement-migrated and new builtin materialized views while read-only during \
+     a 0dt deployment, so they hydrate before cut-over and gate promotion. Emergency break-glass \
+     flag: disabling excludes these MVs and every other new builtin (and their dependents) from \
+     the caught-up check, so promotion proceeds with them unhydrated. Not an exact revert: a \
+     collection with no live leader frontier must be hydrated either way, and new builtin tables \
+     and sources are written either way. Only takes effect when the leader is new enough for the \
+     write to make progress, and is read once at startup, so changing it means setting it on the \
+     leader and restarting the new deployment.",
     ParameterScope::Environment,
 );
 
@@ -116,14 +117,6 @@ pub const ENABLE_INTROSPECTION_SUBSCRIBES: Config<bool> = Config::new(
     "enable_introspection_subscribes",
     true,
     "Enable installation of introspection subscribes.",
-    ParameterScope::Environment,
-);
-
-/// Enable sending subscribes down the new frontend-peek path.
-pub const ENABLE_FRONTEND_SUBSCRIBES: Config<bool> = Config::new(
-    "enable_frontend_subscribes",
-    true,
-    "Enable sending subscribes down the new frontend-peek path.",
     ParameterScope::Environment,
 );
 
@@ -228,7 +221,7 @@ pub const OIDC_GROUP_ROLE_SYNC_STRICT: Config<bool> = Config::new(
 
 pub const PERSIST_FAST_PATH_ORDER: Config<bool> = Config::new(
     "persist_fast_path_order",
-    false,
+    true,
     "If set, send queries with a compatible literal constraint or ordering clause down the Persist fast path.",
     ParameterScope::Environment,
 );
@@ -285,6 +278,16 @@ pub const ENABLE_MCP_DEVELOPER_QUERY_TOOL: Config<bool> = Config::new(
     "enable_mcp_developer_query_tool",
     true,
     "Whether the MCP developer query tool is enabled. When false, the query tool is not advertised and calls to it are rejected. Developers can still use query_system_catalog.",
+    ParameterScope::Environment,
+);
+
+/// Whether the unified MCP endpoint at `/api/mcp` is enabled. Separate from the
+/// `/api/mcp/agent` and `/api/mcp/developer` flags, so each route rolls out on
+/// its own.
+pub const ENABLE_MCP_UNIFIED: Config<bool> = Config::new(
+    "enable_mcp_unified",
+    false,
+    "Whether the unified MCP HTTP endpoint is enabled. When false, requests to /api/mcp return 503 Service Unavailable.",
     ParameterScope::Environment,
 );
 
@@ -474,25 +477,24 @@ pub const CLUSTER_CONTROLLER_TICK_INTERVAL: Config<Duration> = Config::new(
     ParameterScope::Environment,
 );
 
-/// Whether a replica must be caught up, not merely hydrated, before a graceful
-/// reconfiguration cuts over to it.
+/// Whether replacement compute must catch up before graceful cut-over or
+/// automatic hydration-burst retirement.
 ///
 /// Enabled by default.
 pub const ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE: Config<bool> = Config::new(
     "enable_cluster_reconfiguration_lag_gate",
     true,
-    "Whether a graceful reconfiguration requires its target replicas to be within \
-    cluster_reconfiguration_allowed_lag of the replicas they replace, on top of being hydrated.",
+    "Whether graceful reconfiguration and hydration-burst retirement require surviving replicas \
+    to be within cluster_reconfiguration_allowed_lag of the retiring replicas, on top of being hydrated.",
     ParameterScope::Environment,
 );
 
-/// How far behind a graceful reconfiguration's target replicas may be and still
-/// be cut over to.
+/// Allowed compute lag for graceful reconfiguration and hydration-burst retirement.
 pub const CLUSTER_RECONFIGURATION_ALLOWED_LAG: Config<Duration> = Config::new(
     "cluster_reconfiguration_allowed_lag",
     Duration::from_secs(60),
-    "Maximum allowed lag when determining whether a graceful reconfiguration's target replicas \
-    have caught up with the replicas they replace.",
+    "Maximum allowed lag when determining whether surviving compute replicas \
+    have caught up with replicas retired by graceful reconfiguration or hydration burst.",
     ParameterScope::Environment,
 );
 
@@ -566,7 +568,6 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS)
         .add(&ENABLE_STATEMENT_LIFECYCLE_LOGGING)
         .add(&ENABLE_INTROSPECTION_SUBSCRIBES)
-        .add(&ENABLE_FRONTEND_SUBSCRIBES)
         .add(&PLAN_INSIGHTS_NOTICE_FAST_PATH_CLUSTERS_OPTIMIZE_DURATION)
         .add(&ENABLE_EXPRESSION_CACHE)
         .add(&ENABLE_PASSWORD_AUTH)
@@ -584,6 +585,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_MCP_AGENT_READ_DATA_PRODUCT_TOOL)
         .add(&ENABLE_MCP_DEVELOPER)
         .add(&ENABLE_MCP_DEVELOPER_QUERY_TOOL)
+        .add(&ENABLE_MCP_UNIFIED)
         .add(&ENABLE_PUBLIC_METRICS_ENDPOINT)
         .add(&MCP_MAX_RESPONSE_SIZE)
         .add(&MCP_REQUEST_TIMEOUT)

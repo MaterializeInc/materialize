@@ -5,6 +5,7 @@ description: >
   "review my code", "review my changes", "check my diff", "does this look ok",
   "what do you think of this PR", "code review", or look over changes before
   merging. Also PR number + wants feedback on quality, style, correctness.
+  For changes under `console/`, use mz-console-review instead.
 argument-hint: [base-branch]
 allowed-tools: [Bash, Read, Grep, Glob, Task]
 ---
@@ -88,7 +89,7 @@ bodies).
 - Types holding passwords, keys, tokens, or credentials should use `mz_ore::secure::{SecureString, SecureVec}` or `zeroize::Zeroizing<T>` (from `mz_ore::secure`).
 - Sensitive types should **not** derive `Clone` or `Debug` (use custom `Debug` that redacts).
 - Stack-local buffers holding derived keys, nonces, or HMAC outputs should be wrapped in `Zeroizing<T>`.
-- See `doc/developer/generated/ore/secure.md` for full guidance and `src/ssh-util/src/keys.rs` for a reference implementation.
+- See the module docs in `src/ore/src/secure.rs` for full guidance and `src/ssh-util/src/keys.rs` for a reference implementation.
 
 ### Architecture
 - **Simplicity:** No incidental complexity; simplify redundant logic.
@@ -118,3 +119,26 @@ The PR should do one thing. If it spans multiple CODEOWNERS areas (e.g. sql-pars
 - Use **nit:** for preferences where reasonable people could disagree.
 - If the PR improves overall codebase health and blocking items are addressed, say so.
 - Do NOT make any changes — this is read-only review.
+
+## Posting to GitHub
+
+Only post when the user asks. The findings go out under the user's name, so the
+user curates them, see [AI-assisted review](/doc/developer/guide-changes.md#ai-assisted-review).
+
+- Create a pending review with line comments. The user edits and submits it.
+  Submit only when the user explicitly asks, and ask first whether to approve,
+  comment, or request changes. The user chooses.
+- Rate each finding on two axes: factual accuracy and worth posting. Post only
+  Blocking and Strong-suggestion findings that rate high on both. List the
+  others in the local report with their ratings, so the user can ask for a
+  deeper investigation or check them directly. Leave nits in the local report.
+- Structure each comment as a one-line claim followed by the supporting analysis
+  in a blockquote headed `Agent analysis:`. The user turns the claim into their
+  own position and keeps, trims, or drops the quote.
+- Never write in the user's voice ("I think", "I'd prefer"). The claim states
+  the issue, and the user adds their own stance.
+- Keep the analysis short: the failing input or state, the wrong outcome, and
+  the line that causes it. Add a proposed fix when you have one, as a GitHub
+  suggestion block when it is small.
+- Put one line disclosing AI assistance in the review body.
+- Do not reply to existing review threads on the user's behalf.

@@ -465,6 +465,17 @@ pub fn show_objects<'a>(
             ensure_no_from(from)?;
             show_network_policies(scx, filter)
         }
+        ShowObjectType::QueryPolicy => {
+            ensure_no_from(from)?;
+            ShowSelect::new(
+                scx,
+                "SELECT name, mode, rules, comment FROM mz_internal.mz_show_query_policies"
+                    .to_string(),
+                filter,
+                None,
+                Some(&["name", "mode", "rules", "comment"]),
+            )
+        }
     }
 }
 
@@ -1169,6 +1180,7 @@ fn humanize_sql_for_show_create(
                 TableFromSourceOptionName::ExcludeColumns => true,
                 TableFromSourceOptionName::ExcludeConstraints => true,
                 TableFromSourceOptionName::ExcludeAllConstraints => true,
+                TableFromSourceOptionName::ExcludeAllNotNullConstraints => true,
                 // Drop details, which does not roundtrip.
                 TableFromSourceOptionName::Details => false,
                 TableFromSourceOptionName::PartitionBy => true,

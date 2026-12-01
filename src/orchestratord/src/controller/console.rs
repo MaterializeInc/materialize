@@ -7,20 +7,23 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::collections::BTreeMap;
+
 use k8s_controller::{Outcome, TraceMetadata};
 use k8s_openapi::{
     api::{
         apps::v1::{Deployment, DeploymentSpec},
         core::v1::{
             Affinity, Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort,
-            EnvVar, HTTPGetAction, KeyToPath, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
-            ResourceRequirements, SeccompProfile, SecretVolumeSource, SecurityContext, Service,
-            ServicePort, ServiceSpec, Toleration, Volume, VolumeMount,
+            EmptyDirVolumeSource, EnvVar, HTTPGetAction, KeyToPath, PodSecurityContext, PodSpec,
+            PodTemplateSpec, Probe, ResourceRequirements, SeccompProfile, SecretVolumeSource,
+            SecurityContext, Service, ServicePort, ServiceSpec, Toleration, Volume, VolumeMount,
         },
         networking::v1::{
             IPBlock, NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
             NetworkPolicySpec,
         },
+        policy::v1::PodDisruptionBudget,
     },
     apimachinery::pkg::{
         apis::meta::v1::{Condition, LabelSelector, Time},
@@ -39,7 +42,10 @@ use tracing::{trace, warn};
 
 use crate::{
     Error,
-    k8s::{apply_resource, get_resource, recommended_k8s_labels, replace_resource},
+    k8s::{
+        apply_resource, get_resource, pod_disruption_budget, recommended_k8s_labels,
+        replace_resource,
+    },
     tls::{DefaultCertificateSpecs, create_certificate, issuer_ref_defined},
 };
 use mz_cloud_resources::crd::{
@@ -58,6 +64,8 @@ pub const CONTROLLER_NAME: &str = "console";
 #[derive(Clone)]
 pub struct Config {
     pub enable_security_context: bool,
+    /// Whether to run pods in a Kubernetes user namespace (`hostUsers: false`).
+    pub enable_user_namespaces: bool,
     pub enable_prometheus_scrape_annotations: bool,
 
     pub image_pull_policy: KubernetesImagePullPolicy,
@@ -72,6 +80,8 @@ pub struct Config {
     pub default_certificate_specs: DefaultCertificateSpecs,
 
     pub console_http_port: u16,
+    /// The plain HTTP port the console's nginx serves `/metrics` on.
+    pub console_internal_http_port: u16,
     pub balancerd_http_port: u16,
 }
 
@@ -264,12 +274,29 @@ impl Context {
         pod_template_labels.insert("app".to_owned(), "console".to_string());
         pod_template_labels.insert("materialize.cloud/app".to_owned(), console.app_name());
 
-        let ports = vec![ContainerPort {
-            container_port: self.config.console_http_port.into(),
-            name: Some("http".into()),
-            protocol: Some("TCP".into()),
-            ..Default::default()
-        }];
+        let ports = vec![
+            ContainerPort {
+                container_port: self.config.console_http_port.into(),
+                name: Some("http".into()),
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            },
+            ContainerPort {
+                container_port: self.config.console_internal_http_port.into(),
+                name: Some("internal-http".into()),
+                protocol: Some("TCP".into()),
+                ..Default::default()
+            },
+        ];
+        let mut pod_template_annotations = BTreeMap::new();
+        if self.config.enable_prometheus_scrape_annotations {
+            pod_template_annotations.extend(btreemap! {
+                "prometheus.io/scrape".to_owned() => "true".to_string(),
+                "prometheus.io/port".to_owned() => self.config.console_internal_http_port.to_string(),
+                "prometheus.io/path".to_owned() => "/metrics".to_string(),
+                "prometheus.io/scheme".to_owned() => "http".to_string(),
+            });
+        }
 
         let scheme = match console.spec.balancerd.scheme {
             HttpConnectionScheme::Http => "http",
@@ -286,6 +313,15 @@ impl Context {
             )),
             ..Default::default()
         }];
+        // Plain HTTP whether or not the console itself serves TLS.
+        env.push(EnvVar {
+            name: "MZ_NGINX_METRICS_LISTENER_CONFIG".to_string(),
+            value: Some(format!(
+                "listen {};",
+                self.config.console_internal_http_port
+            )),
+            ..Default::default()
+        });
         let mut volumes = vec![Volume {
             name: "app-config".to_string(),
             config_map: Some(ConfigMapVolumeSource {
@@ -305,6 +341,29 @@ impl Context {
             mount_path: "/usr/share/nginx/html/app-config".to_string(),
             ..Default::default()
         }];
+        if self.config.enable_security_context {
+            // The security context makes the root filesystem read-only. nginx
+            // writes its pid and temp files to /tmp, and the image entrypoint
+            // renders its config template into /etc/nginx/conf.d.
+            for (name, mount_path) in [("tmp", "/tmp"), ("nginx-conf", "/etc/nginx/conf.d")] {
+                volumes.push(Volume {
+                    name: name.to_string(),
+                    empty_dir: Some(EmptyDirVolumeSource::default()),
+                    ..Default::default()
+                });
+                volume_mounts.push(VolumeMount {
+                    name: name.to_string(),
+                    mount_path: mount_path.to_string(),
+                    ..Default::default()
+                });
+            }
+            // Without this, Cluster Autoscaler won't scale down a node running
+            // a console pod, because the pod has local emptyDir storage.
+            pod_template_annotations.insert(
+                "cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes".to_owned(),
+                "tmp,nginx-conf".to_owned(),
+            );
+        }
 
         let scheme = if issuer_ref_defined(
             &self.config.default_certificate_specs.console_external,
@@ -371,6 +430,7 @@ ssl_certificate_key /nginx/tls/tls.key;",
                     ..Default::default()
                 }),
                 allow_privilege_escalation: Some(false),
+                read_only_root_filesystem: Some(true),
                 ..Default::default()
             })
         } else {
@@ -421,6 +481,8 @@ ssl_certificate_key /nginx/tls/tls.key;",
                 // owned by the deployment, not the materialize instance
                 metadata: Some(ObjectMeta {
                     labels: Some(pod_template_labels),
+                    annotations: (!pod_template_annotations.is_empty())
+                        .then_some(pod_template_annotations),
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
@@ -440,6 +502,9 @@ ssl_certificate_key /nginx/tls/tls.key;",
                         fs_group: Some(101),
                         ..Default::default()
                     }),
+                    // `None` rather than `Some(true)` when disabled, so the
+                    // pod spec is unchanged from before user namespace support.
+                    host_users: self.config.enable_user_namespaces.then_some(false),
                     ..Default::default()
                 }),
             },
@@ -618,6 +683,7 @@ impl k8s_controller::Context for Context {
         let deployment_api: Api<Deployment> = Api::namespaced(client.clone(), &namespace);
         let service_api: Api<Service> = Api::namespaced(client.clone(), &namespace);
         let certificate_api: Api<Certificate> = Api::namespaced(client.clone(), &namespace);
+        let pdb_api: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), &namespace);
 
         let step = metadata.step("network_policies");
         trace!("creating new network policies");
@@ -645,6 +711,14 @@ impl k8s_controller::Context for Context {
         apply_resource(&deployment_api, &console_deployment).await?;
         step.finish(Outcome::Completed);
 
+        let step = metadata.step("pod_disruption_budget");
+        let pdb = pod_disruption_budget(
+            console.managed_resource_meta(console.deployment_name()),
+            &console_deployment,
+        );
+        apply_resource(&pdb_api, &pdb).await?;
+        step.finish(Outcome::Completed);
+
         let step = metadata.step("service");
         trace!("creating new console service");
         let console_service = self.create_console_service_object(console);
@@ -666,5 +740,93 @@ impl k8s_controller::Context for Context {
         step.finish(Outcome::Completed);
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_cloud_resources::crd::console::v1alpha1::ConsoleSpec;
+
+    use super::*;
+
+    fn test_context(enable_prometheus_scrape_annotations: bool) -> Context {
+        Context::new(Config {
+            enable_security_context: false,
+            enable_user_namespaces: false,
+            enable_prometheus_scrape_annotations,
+            image_pull_policy: KubernetesImagePullPolicy::IfNotPresent,
+            scheduler_name: None,
+            console_node_selector: vec![],
+            console_affinity: None,
+            console_tolerations: None,
+            console_default_resources: None,
+            network_policies_ingress_enabled: false,
+            network_policies_ingress_cidrs: vec![],
+            default_certificate_specs: DefaultCertificateSpecs::default(),
+            console_http_port: 8080,
+            console_internal_http_port: 8081,
+            balancerd_http_port: 6876,
+        })
+    }
+
+    fn test_console() -> Console {
+        let mut console = Console::new(
+            "test",
+            ConsoleSpec {
+                console_image_ref: "materialize/console:v0.0.0".to_owned(),
+                ..Default::default()
+            },
+        );
+        console.metadata.namespace = Some("test".to_owned());
+        console.metadata.uid = Some("test".to_owned());
+        console.status = Some(console.status());
+        console
+    }
+
+    #[mz_ore::test]
+    fn user_namespaces_set_host_users() {
+        for (enabled, expected) in [(false, None), (true, Some(false))] {
+            let mut context = test_context(false);
+            context.config.enable_user_namespaces = enabled;
+            let pod = context
+                .create_console_deployment_object(&test_console())
+                .spec
+                .unwrap()
+                .template
+                .spec
+                .unwrap();
+            assert_eq!(pod.host_users, expected);
+        }
+    }
+
+    #[mz_ore::test]
+    fn metrics_listener_is_exposed_and_annotated_when_enabled() {
+        for annotate in [false, true] {
+            let deployment =
+                test_context(annotate).create_console_deployment_object(&test_console());
+            let template = deployment.spec.unwrap().template;
+            let container = &template.spec.unwrap().containers[0];
+
+            let port = container
+                .ports
+                .iter()
+                .flatten()
+                .find(|port| port.name.as_deref() == Some("internal-http"))
+                .expect("the metrics port is declared");
+            assert_eq!(port.container_port, 8081);
+            let listener = container
+                .env
+                .iter()
+                .flatten()
+                .find(|var| var.name == "MZ_NGINX_METRICS_LISTENER_CONFIG")
+                .expect("nginx is told where to listen");
+            assert_eq!(listener.value.as_deref(), Some("listen 8081;"));
+
+            let scrape_port = template
+                .metadata
+                .and_then(|meta| meta.annotations)
+                .and_then(|annotations| annotations.get("prometheus.io/port").cloned());
+            assert_eq!(scrape_port.as_deref(), annotate.then_some("8081"));
+        }
     }
 }

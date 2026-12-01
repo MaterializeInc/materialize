@@ -114,6 +114,31 @@ pub const KAFKA_POLL_MAX_WAIT: Config<Duration> = Config::new(
     ParameterScope::Replica,
 );
 
+/// Sets fetch.message.max.bytes in librdkafka for Kafka source reader consumers. Values outside
+/// the range librdkafka accepts are clamped to it. Takes effect when the reader consumers are next
+/// created, for example on replica restart.
+pub const KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES: Config<usize> = Config::new(
+    "kafka_source_fetch_message_max_bytes",
+    // Raised from the librdkafka default of 1048576 to fetch bigger batches, which trades memory
+    // for throughput.
+    134_217_728,
+    "Sets fetch.message.max.bytes in librdkafka for Kafka source reader consumers. Values are \
+    clamped to the range librdkafka accepts, from 1 to 1000000000.",
+    ParameterScope::Replica,
+);
+
+/// Sets receive.message.max.bytes in librdkafka for Kafka source reader consumers. Values outside
+/// the range librdkafka accepts are clamped to it. Takes effect when the reader consumers are next
+/// created, for example on replica restart.
+pub const KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES: Config<usize> = Config::new(
+    "kafka_source_receive_message_max_bytes",
+    // The librdkafka default.
+    100_000_000,
+    "Sets receive.message.max.bytes in librdkafka for Kafka source reader consumers. Values \
+    are clamped to the range librdkafka accepts, from fetch.max.bytes + 512 to 2147483647.",
+    ParameterScope::Replica,
+);
+
 /// How often Kafka sources recommit offsets that have not changed, so that brokers do not expire
 /// them. Must stay well below the broker's `offsets.retention.minutes`. Zero disables it.
 pub const KAFKA_OFFSET_COMMIT_REFRESH_INTERVAL: Config<Duration> = Config::new(
@@ -235,7 +260,7 @@ pub const KAFKA_SINK_BATCH_NUM_MESSAGES: Config<usize> = Config::new(
 /// Environment-scoped because it changes the messages the sink produces.
 pub const KAFKA_SINK_EMIT_SINK_ID_HEADER: Config<bool> = Config::new(
     "kafka_sink_emit_sink_id_header",
-    false,
+    true,
     "Whether Kafka sinks attach a `materialize-sink-id` header to every message they produce.",
     ParameterScope::Environment,
 );
@@ -298,6 +323,18 @@ pub const PG_FETCH_SLOT_RESUME_LSN_INTERVAL: Config<Duration> = Config::new(
     "postgres_fetch_slot_resume_lsn_interval",
     Duration::from_millis(500),
     "Interval to poll `confirmed_flush_lsn` to get a resumption lsn.",
+    ParameterScope::Replica,
+);
+
+/// Timeout for `CREATE_REPLICATION_SLOT` on the upstream server. Applied as the session's
+/// `lock_timeout`, which bounds the wait for in-progress upstream transactions to end. This has
+/// no effect when the upsteam is a physical standby.
+pub const PG_SOURCE_REPLICATION_SLOT_CREATION_TIMEOUT: Config<Duration> = Config::new(
+    "pg_source_replication_slot_creation_timeout",
+    Duration::from_secs(60),
+    "Timeout for creating a replication slot on the upstream PostgreSQL server. Applied as \
+     `lock_timeout`, which bounds the wait for in-progress upstream transactions to end. \
+     Has no effect with physical standbys.",
     ParameterScope::Replica,
 );
 
@@ -414,51 +451,22 @@ pub const STORAGE_UPSERT_MAX_SNAPSHOT_BATCH_BUFFERING: Config<Option<usize>> = C
     ParameterScope::Replica,
 );
 
-/// Allow the upsert-v2 stash to spill out of RSS. Off by default; while off,
-/// the stash keeps everything resident.
+/// Allow the upsert-v2 stash to spill out of RSS. While off, the stash keeps
+/// everything resident.
 ///
-/// The spill mechanism depends on the stash flavor
-/// ([`ENABLE_UPSERT_CHUNKED_STASH`]):
-///
-/// * Chunked: sets the storage chunk spill gate
-///   (`mz_timely_util::columnar::chunk::StorageSpill`), which only upsert's
-///   chunks read, independently of compute's
-///   `enable_column_paged_batcher_spill`. Spilled chunks draw on the one
-///   shared pool budget, and the gate is consulted at every chunk commit, so
-///   flips apply to running dataflows.
-/// * Paged: gates the storage-owned column pager the stash and feedback
-///   arrangement route their chains through, independently of compute's
-///   `enable_column_paged_batcher_spill`. Captured at operator
-///   construction, so flips apply to dataflows created after the change.
+/// Sets the storage chunk spill gate
+/// (`mz_timely_util::columnar::chunk::StorageSpill`), which only upsert's
+/// chunks read, independently of compute's `enable_column_paged_batcher_spill`.
+/// Spilled chunks draw on the one shared pool budget, and the gate is
+/// consulted at every chunk commit, so flips apply to running dataflows.
 ///
 /// Enabling it also installs the process buffer pool (via compute's config
 /// handler, which reads this flag from the aggregate dyncfg set), so
 /// storage-only spilling needs no compute-side gate.
 pub const ENABLE_UPSERT_PAGED_SPILL: Config<bool> = Config::new(
     "enable_upsert_paged_spill",
-    false,
-    "Allow the upsert-v2 stash to spill out of RSS, through the buffer pool (chunked stash \
-     flavor) or the column pager (paged stash flavor).",
-    ParameterScope::Replica,
-);
-
-/// Use the chunked stash flavor for the upsert-v2 operator: differential's
-/// chunk merge batcher for the source stash and a spine of chunk batches for
-/// the feedback arrangement, with a bulk-probe drain. When `false` (the
-/// default), the paged flavor is used: the paged columnar merge batcher and a
-/// `ValRowSpine`, with a cursor-based drain. See
-/// `mz_storage::upsert_continual_feedback_v2::UpsertStashFlavor` for the
-/// comparison.
-///
-/// Read at operator construction time; flips take effect on dataflows created
-/// after the change. Only meaningful when [`ENABLE_UPSERT_V2`] is `true`.
-/// Spilling in either flavor is gated by [`ENABLE_UPSERT_PAGED_SPILL`].
-pub const ENABLE_UPSERT_CHUNKED_STASH: Config<bool> = Config::new(
-    "enable_upsert_chunked_stash",
-    false,
-    "Use the chunk batcher and chunk spine for the upsert-v2 stash and feedback arrangement, \
-     instead of the paged columnar merge batcher and ValRowSpine. Only meaningful when \
-     enable_upsert_v2 is true.",
+    true,
+    "Allow the upsert-v2 stash to spill out of RSS, through the buffer pool.",
     ParameterScope::Replica,
 );
 
@@ -491,7 +499,7 @@ pub const STORAGE_USE_CONTINUAL_FEEDBACK_UPSERT: Config<bool> = Config::new(
 /// Whether to use the v2 upsert operator.
 pub const ENABLE_UPSERT_V2: Config<bool> = Config::new(
     "enable_upsert_v2",
-    false,
+    true,
     "Whether to use the v2 upsert operator.",
     ParameterScope::Environment,
 );
@@ -538,16 +546,27 @@ pub const SINK_ENSURE_TOPIC_CONFIG: Config<&'static str> = Config::new(
 /// it was opened for, so this wants to be at least one `timestamp_interval`. An update that outruns
 /// it writes a batch of its own instead, which costs a batch rather than correctness.
 ///
-/// Only applies to an export of a Postgres source (for now) that is snapshotting in this dataflow
+/// Only applies to an export of a Postgres or MySQL source that is snapshotting in this dataflow
 /// incarnation, and only until the frontier moves off the time its snapshot occupies. Zero disables
 /// committing ahead, leaving descriptions derived from the frontier alone and every timestamp
 /// writing its own batch.
+///
+/// A nonzero value also switches the Postgres and MySQL snapshot operators to emitting their rewind
+/// requests as soon as the snapshot bound is known instead of after the copy completes, so the
+/// replication stream is read while the snapshot runs, and lets each export's frontier advance
+/// once it has no snapshot data left to emit. Replication data received for an export that
+/// is still snapshotting is staged in the dataflow until its snapshot completes, which is the
+/// many-timestamp shape the lookahead groups. The two are one setting because reading the stream
+/// concurrently without the grouping keeps one batch builder per timestamp resident until each
+/// reaches the blob target size.
 pub const STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD: Config<Duration> = Config::new(
     "storage_persist_sink_description_lookahead",
     Duration::ZERO,
     "Determines how far past the remap upper the source persist sink will commit to a ceiling \
-    in order to group data into one batch and one description. Zero leaves every timestamp \
-    writing its own batch. Other values below the tick interval are clamped to the tick interval.",
+    in order to group data into one batch and one description, and whether the Postgres and \
+    MySQL replication streams are read while a snapshot runs. Zero disables both, leaving every \
+    timestamp writing its own batch. Other values below the tick interval are clamped to the \
+    tick interval.",
     ParameterScope::Environment,
 );
 
@@ -592,6 +611,8 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&KAFKA_SINK_BATCH_SIZE)
         .add(&KAFKA_SINK_BATCH_NUM_MESSAGES)
         .add(&KAFKA_SINK_EMIT_SINK_ID_HEADER)
+        .add(&KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES)
+        .add(&KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES)
         .add(&MYSQL_REPLICATION_HEARTBEAT_INTERVAL)
         .add(&MYSQL_SOURCE_SNAPSHOT_EXACT_COUNT_MAX_ROWS)
         .add(&MYSQL_SOURCE_SNAPSHOT_PARALLELISM)
@@ -600,6 +621,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ORE_OVERFLOWING_BEHAVIOR)
         .add(&PG_FETCH_SLOT_RESUME_LSN_INTERVAL)
         .add(&PG_SCHEMA_VALIDATION_INTERVAL)
+        .add(&PG_SOURCE_REPLICATION_SLOT_CREATION_TIMEOUT)
         .add(&PG_SOURCE_VALIDATE_TIMELINE)
         .add(&REPLICA_METRICS_HISTORY_RETENTION_INTERVAL)
         .add(&SINK_ENSURE_TOPIC_CONFIG)
@@ -617,7 +639,6 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&ENABLE_UPSERT_V2)
         .add(&SUSPENDABLE_SOURCES)
         .add(&ENABLE_UPSERT_PAGED_SPILL)
-        .add(&ENABLE_UPSERT_CHUNKED_STASH)
         .add(&WALLCLOCK_GLOBAL_LAG_HISTOGRAM_RETENTION_INTERVAL)
         .add(&WALLCLOCK_LAG_HISTORY_RETENTION_INTERVAL)
         .add(&crate::sources::sql_server::CDC_CLEANUP_CHANGE_TABLE)

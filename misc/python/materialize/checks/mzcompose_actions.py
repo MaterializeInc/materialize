@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from materialize import MZ_ROOT
 from materialize.checks.actions import Action
 from materialize.checks.executors import Executor
-from materialize.docker import image_registry
+from materialize.docker import mz_image
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.helpers.iceberg import setup_polaris_for_iceberg
 from materialize.mzcompose.services.clusterd import Clusterd
@@ -54,6 +54,7 @@ class StartMz(MzcomposeAction):
         deploy_generation: int | None = None,
         restart: str | None = None,
         force_migrations: str | None = None,
+        force_catalog_migration: bool = False,
         publish: bool | None = None,
     ) -> None:
         if healthcheck is None:
@@ -76,17 +77,14 @@ class StartMz(MzcomposeAction):
         self.deploy_generation = deploy_generation
         self.restart = restart
         self.force_migrations = force_migrations
+        self.force_catalog_migration = force_catalog_migration
         self.publish = publish
         self.scenario = scenario
 
     def execute(self, e: Executor) -> None:
         c = e.mzcompose_composition()
 
-        image = (
-            f"{image_registry()}/materialized:{self.tag}"
-            if self.tag is not None
-            else None
-        )
+        image = mz_image("materialized", self.tag) if self.tag is not None else None
         print(f"Starting Mz using image {image}, mz_service {self.mz_service}")
 
         # SASL listeners arrived in v0.158.0, so only newer versions get the
@@ -127,6 +125,7 @@ class StartMz(MzcomposeAction):
             deploy_generation=self.deploy_generation,
             restart=self.restart,
             force_migrations=self.force_migrations,
+            force_catalog_migration=self.force_catalog_migration,
             publish=self.publish,
             default_replication_factor=self.scenario.default_replication_factor,
             support_external_clusterd=True,
@@ -252,7 +251,9 @@ class SetupIcebergTesting(MzcomposeAction):
 
     def execute(self, e: Executor) -> None:
         c = e.mzcompose_composition()
-        iceberg_credentials = setup_polaris_for_iceberg(c)
+        iceberg_credentials = setup_polaris_for_iceberg(
+            c, polaris_extra_environment=["JAVA_OPTS_APPEND=-Xmx2g"]
+        )
         input = dedent(
             f"""
             > CREATE VIEW iceberg_credentials AS SELECT '{iceberg_credentials[0]}' AS user, '{iceberg_credentials[1]}' AS key;
@@ -375,7 +376,7 @@ class StartClusterdCompute(MzcomposeAction):
         if self.tag:
             clusterd = Clusterd(
                 name="clusterd_compute_1",
-                image=f"materialize/clusterd:{self.tag}",
+                image=mz_image("clusterd", self.tag),
             )
         print(f"Starting Compute using image {clusterd.config.get('image')}")
 

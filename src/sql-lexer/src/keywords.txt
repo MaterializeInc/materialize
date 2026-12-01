@@ -121,6 +121,7 @@ Create
 Createcluster
 Createdb
 Createnetworkpolicy
+Createquerypolicy
 Createrole
 Creation
 Credential
@@ -188,6 +189,7 @@ Expressions
 External
 Extract
 Factor
+Failover
 False
 Fast
 Features
@@ -509,6 +511,7 @@ Transactional
 Transform
 Trim
 True
+Try_Cast
 Tunnel
 Type
 Types

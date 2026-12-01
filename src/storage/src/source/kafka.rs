@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::ops::{ControlFlow, RangeInclusive};
+use std::rc::Rc;
 use std::str::{self};
 use std::sync::Arc;
 use std::thread;
@@ -20,6 +22,7 @@ use differential_dataflow::{AsCollection, Hashable};
 use futures::StreamExt;
 use itertools::Itertools;
 use maplit::btreemap;
+use mz_dyncfg::{Config, ConfigSet};
 use mz_kafka_util::client::{
     GetPartitionsError, MzClientContext, PartitionId, TunnelingClientContext, get_partitions,
 };
@@ -31,6 +34,10 @@ use mz_ore::iter::IteratorExt;
 use mz_repr::adt::timestamp::CheckedTimestamp;
 use mz_repr::{Datum, Diff, GlobalId, Row, adt::jsonb::Jsonb};
 use mz_ssh_util::tunnel::SshTunnelStatus;
+use mz_storage_types::connections::KafkaConnection;
+use mz_storage_types::dyncfgs::{
+    KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES, KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
+};
 use mz_storage_types::errors::{
     ContextCreationError, DataflowError, SourceError, SourceErrorDetails,
 };
@@ -40,7 +47,7 @@ use mz_storage_types::sources::kafka::{
 use mz_storage_types::sources::{MzOffset, SourceExport, SourceExportDetails, SourceTimestamp};
 use mz_timely_util::antichain::AntichainExt;
 use mz_timely_util::builder_async::{
-    Event, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
+    AsyncOutputHandle, Event, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
 };
 use mz_timely_util::containers::stack::FueledBuilder;
 use mz_timely_util::order::Partitioned;
@@ -61,8 +68,8 @@ use timely::dataflow::operators::vec::Broadcast;
 use timely::dataflow::{Scope, StreamVec};
 use timely::progress::Antichain;
 use timely::progress::Timestamp;
-use tokio::sync::{Notify, mpsc};
-use tracing::{error, info, trace};
+use tokio::sync::{Notify, OnceCell, mpsc};
+use tracing::{error, info, trace, warn};
 
 use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate, StatusNamespace};
 use crate::metrics::source::kafka::KafkaSourceMetrics;
@@ -111,8 +118,8 @@ pub struct KafkaSourceReader {
     source_name: String,
     /// Source global ID
     id: GlobalId,
-    /// Kafka consumer for this source
-    consumer: Arc<BaseConsumer<TunnelingClientContext<GlueConsumerContext>>>,
+    /// Kafka consumer for this source, created once this worker is responsible for a partition.
+    consumer: Rc<OnceCell<Arc<ReaderConsumer>>>,
     /// List of consumers. A consumer should be assigned per partition to guarantee fairness
     partition_consumers: Vec<PartitionConsumer>,
     /// Worker ID
@@ -124,7 +131,7 @@ pub struct KafkaSourceReader {
     /// has been read for the given partition.
     last_offsets: BTreeMap<usize, BTreeMap<PartitionId, i64>>,
     /// The offset to start reading from for each partition.
-    start_offsets: BTreeMap<PartitionId, i64>,
+    start_offsets: BTreeMap<PartitionId, u64>,
     /// Channel to receive Kafka statistics JSON blobs from the stats callback.
     stats_rx: crossbeam_channel::Receiver<Jsonb>,
     /// A handle to the partition specific metrics
@@ -132,6 +139,8 @@ pub struct KafkaSourceReader {
     /// Per partition capabilities used to produce messages
     partition_capabilities: BTreeMap<PartitionId, PartitionCapability>,
 }
+
+type ReaderConsumer = BaseConsumer<TunnelingClientContext<GlueConsumerContext>>;
 
 struct PartitionCapability {
     /// The capability of the data produced
@@ -149,7 +158,8 @@ type PartitionWatermark = u64;
 pub struct KafkaResumeUpperProcessor {
     config: RawSourceCreationConfig,
     topic_name: String,
-    consumer: Arc<BaseConsumer<TunnelingClientContext<GlueConsumerContext>>>,
+    /// Shared with [`KafkaSourceReader::consumer`].
+    consumer: Rc<OnceCell<Arc<ReaderConsumer>>>,
     /// The offsets this worker last committed upstream. Only a successful commit updates it, so a
     /// failed commit is retried on the next resume upper.
     committed_offsets: Vec<(PartitionId, MzOffset)>,
@@ -333,88 +343,21 @@ fn render_reader<'scope>(
             let (stats_tx, stats_rx) = crossbeam_channel::unbounded();
             let notificator = Arc::new(Notify::new());
 
-            let consumer: Result<BaseConsumer<_>, _> = connection
-                .create_with_context(
-                    &config.config,
-                    GlueConsumerContext {
-                        notificator: Arc::clone(&notificator),
-                        stats_tx,
-                        inner: MzClientContext::default(),
-                    },
-                    &btreemap! {
-                        // Disable Kafka auto commit. We manually commit offsets
-                        // to Kafka once we have reclocked those offsets, so
-                        // that users can use standard Kafka tools for progress
-                        // tracking.
-                        "enable.auto.commit" => "false".into(),
-                        // Always begin ingest at 0 when restarted, even if Kafka
-                        // contains committed consumer read offsets
-                        "auto.offset.reset" => "earliest".into(),
-                        // Use the user-configured topic metadata refresh
-                        // interval.
-                        "topic.metadata.refresh.interval.ms" =>
-                            topic_metadata_refresh_interval
-                            .as_millis()
-                            .to_string(),
-                        // TODO: document the rationale for this.
-                        "fetch.message.max.bytes" => "134217728".into(),
-                        // Consumer group ID, which may have been overridden by
-                        // the user. librdkafka requires this, and we use offset
-                        // committing to provide a way for users to monitor
-                        // ingest progress, though we do not rely on the
-                        // committed offsets for any functionality.
-                        "group.id" => group_id.clone(),
-                        // Allow Kafka monitoring tools to identify this
-                        // consumer.
-                        "client.id" => client_id.clone(),
-                    },
-                    InTask::Yes,
-                )
-                .await;
-
-            let consumer = match consumer {
-                Ok(consumer) => Arc::new(consumer),
-                Err(e) => {
-                    let update = HealthStatusUpdate::halting(
-                        format!(
-                            "failed creating kafka reader consumer: {}",
-                            e.display_with_causes()
-                        ),
-                        None,
-                    );
-                    health_output.give(
-                        &health_cap,
-                        HealthStatusMessage {
-                            id: None,
-                            namespace: if matches!(e, ContextCreationError::Ssh(_)) {
-                                StatusNamespace::Ssh
-                            } else {
-                                StatusNamespace::Kafka
-                            },
-                            update: update.clone(),
-                        },
-                    );
-                    for (output, update) in outputs.iter().repeat_clone(update) {
-                        health_output.give(
-                            &health_cap,
-                            HealthStatusMessage {
-                                id: Some(output.id),
-                                namespace: if matches!(e, ContextCreationError::Ssh(_)) {
-                                    StatusNamespace::Ssh
-                                } else {
-                                    StatusNamespace::Kafka
-                                },
-                                update,
-                            },
-                        );
-                    }
-                    // IMPORTANT: wedge forever until the `SuspendAndRestart` is processed.
-                    // Returning would incorrectly present to the remap operator as progress to the
-                    // empty frontier which would be incorrectly recorded to the remap shard.
-                    std::future::pending::<()>().await;
-                    unreachable!("pending future never returns");
-                }
+            let consumer_setup = ReaderConsumerSetup {
+                config: config.clone(),
+                connection,
+                topic: topic.clone(),
+                topic_metadata_refresh_interval,
+                group_id,
+                client_id,
+                notificator: Arc::clone(&notificator),
+                stats_tx,
+                outputs: outputs.iter().map(|o| (o.id, o.output_index)).collect(),
+                data_output: data_output.clone(),
+                health_output: health_output.clone(),
+                health_cap: health_cap.clone(),
             };
+            let consumer: Rc<OnceCell<Arc<ReaderConsumer>>> = Rc::default();
 
             // Start offsets is a map from partition to the next offset to read from.
             let mut start_offsets: BTreeMap<_, u64> = start_offsets
@@ -471,161 +414,16 @@ fn render_reader<'scope>(
                 Partitioned::new_range(lower, RangeBound::PosInfinity, MzOffset::from(0));
             data_cap.downgrade(&future_ts);
 
-            if mz_storage_types::dyncfgs::KAFKA_LOW_WATERMARK_CHECK
-                .get(config.config.config_set())
+            // Each consumer owns librdkafka threads, one per broker plus internal ones, so only
+            // workers responsible for a partition create one. A worker that knows of no such
+            // partition yet creates its consumer when a metadata update assigns it one.
+            if !start_offsets.is_empty()
+                && consumer_setup
+                    .get_or_create(&consumer, &mut start_offsets, &data_cap)
+                    .await
+                    .is_break()
             {
-                let low_watermarks = fetch_partition_info(
-                    &consumer,
-                    topic.as_str(),
-                    config
-                        .config
-                        .parameters
-                        .kafka_timeout_config
-                        .fetch_metadata_timeout,
-                    Offset::Beginning, // fetch the low watermark
-                )
-                .unwrap_or_else(|e| {
-                    tracing::warn!(
-                        source_id = config.id.to_string(),
-                        worker_id = config.worker_id,
-                        num_workers = config.worker_count,
-                        "Failed to fetch watermarks for topic {topic}: {e}"
-                    );
-                    let update = HealthStatusUpdate::stalled(
-                        format!("Failed to fetch watermarks for topic {topic}: {e}"),
-                        None,
-                    );
-                    health_output.give(
-                        &health_cap,
-                        HealthStatusMessage {
-                            id: None,
-                            namespace: StatusNamespace::Kafka,
-                            update: update.clone(),
-                        },
-                    );
-                    for (output, update) in outputs.iter().repeat_clone(update) {
-                        health_output.give(
-                            &health_cap,
-                            HealthStatusMessage {
-                                id: Some(output.id),
-                                namespace: StatusNamespace::Kafka,
-                                update,
-                            },
-                        );
-                    }
-                    let ssh_update = match consumer.client().context().tunnel_status() {
-                        SshTunnelStatus::Running => HealthStatusUpdate::running(),
-                        SshTunnelStatus::Errored(e) => HealthStatusUpdate::stalled(e, None),
-                    };
-                    health_output.give(
-                        &health_cap,
-                        HealthStatusMessage {
-                            id: None,
-                            namespace: StatusNamespace::Ssh,
-                            update: ssh_update.clone(),
-                        },
-                    );
-                    for (output, ssh_update) in outputs.iter().repeat_clone(ssh_update) {
-                        health_output.give(
-                            &health_cap,
-                            HealthStatusMessage {
-                                id: Some(output.id),
-                                namespace: StatusNamespace::Ssh,
-                                update: ssh_update,
-                            },
-                        );
-                    }
-                    if let GetPartitionsError::TopicDoesNotExist = e {
-                        // If the topic doesn't exist, that is a definite error
-                        let error = Err(SourceError {
-                            error: SourceErrorDetails::Initialization(e.to_string().into()),
-                            hint: None,
-                        }
-                        .into());
-                        let time = data_cap.time().clone();
-                        for (output, error) in
-                            outputs.iter().map(|o| o.output_index).repeat_clone(error)
-                        {
-                            let update = ((output, error), time.clone(), Diff::ONE);
-                            data_output.give(&data_cap, update);
-                        }
-                    }
-                    BTreeMap::new()
-                });
-                for (pid, lwm) in &low_watermarks {
-                    if responsible_for_pid(&config, *pid) {
-                        // If a start offset exists for this partition, then either the user specified it
-                        // or we restored it from the resume upper. In either case, if the low watermark is
-                        // greater than the start offset, we know for certain that the offset we need to
-                        // start at has been compacted away or dropped from retention by Kafka. If there
-                        // is no start offset, then we set it to the low watermark and start consuming from
-                        // there, assuming the user doesn't care about the messages that have been compacted away.
-                        if let Some(start_offset) = start_offsets.get_mut(pid) {
-                            tracing::info!(
-                                source_id = config.id.to_string(),
-                                worker_id = config.worker_id,
-                                num_workers = config.worker_count,
-                                "restored offset {start_offset} for topic {topic} partition {pid} with low watermark {lwm}"
-                            );
-                            if lwm > start_offset {
-                                tracing::error!(
-                                    source_id = config.id.to_string(),
-                                    worker_id = config.worker_id,
-                                    num_workers = config.worker_count,
-                                    "start offset and resume upper {start_offset} for topic {topic} \
-                                    partition {pid} is behind the low watermark {lwm}. This likely \
-                                    means that the offsets have been compacted away by Kafka."
-                                );
-                                let err_str = format!(
-                                    "Low watermark {lwm} of kafka topic {topic} partition {pid} \
-                                    is past the start offset/resume upper: {start_offset} \
-                                    This likely means that the offsets have been compacted away \
-                                    by Kafka. Please consider setting a higher start offset or \
-                                    adjusting your retention policies to prevent this.",
-                                );
-
-                                let update = HealthStatusUpdate::stalled(
-                                    err_str.clone(),
-                                    None,
-                                );
-                                health_output.give(
-                                    &health_cap,
-                                    HealthStatusMessage {
-                                        id: None,
-                                        namespace: StatusNamespace::Kafka,
-                                        update: update.clone(),
-                                    },
-                                );
-                                let error = Err(
-                                    SourceError{
-                                        error:SourceErrorDetails::Initialization(err_str.into()),
-                                        hint: None,
-                                    }.into()
-                                );
-                                let time = data_cap.time().clone();
-                                for (output, error) in
-                                    outputs.iter().map(|o| o.output_index).repeat_clone(error)
-                                {
-                                    let update = ((output, error), time.clone(), Diff::ONE);
-                                    let size = update.fuel_size();
-                                    data_output
-                                        .give_fueled(&data_cap, update, size)
-                                        .await;
-                                }
-                                return;
-                            }
-                        } else {
-                            tracing::warn!(
-                                source_id = config.id.to_string(),
-                                worker_id = config.worker_id,
-                                num_workers = config.worker_count,
-                                "partition {pid} has a non-zero low watermark {lwm}, but no start offset or \
-                                resume upper was found for this partition. Setting start offset to low watermark"
-                            );
-                            start_offsets.insert(*pid, *lwm);
-                        }
-                    }
-                }
+                return;
             }
 
             // Note that we wait for this AFTER we downgrade to the source `resume_upper`. This
@@ -641,14 +439,13 @@ fn render_reader<'scope>(
 
             let partition_ids = start_offsets.keys().copied().collect();
             let offset_commit_metrics = config.metrics.get_offset_commit_metrics(config.id);
-            let start_offsets = start_offsets.iter().map(|(pid, offset)| (*pid, i64::try_from(*offset).expect("start offsets must fit into i64"))).collect();
 
             let mut reader = KafkaSourceReader {
                 topic_name: topic.clone(),
                 source_name: config.name.clone(),
                 id: config.id,
                 partition_consumers: Vec::new(),
-                consumer: Arc::clone(&consumer),
+                consumer: Rc::clone(&consumer),
                 worker_id: config.worker_id,
                 worker_count: config.worker_count,
                 last_offsets: outputs
@@ -668,7 +465,7 @@ fn render_reader<'scope>(
             let mut offset_committer = KafkaResumeUpperProcessor {
                 config: config.clone(),
                 topic_name: topic.clone(),
-                consumer,
+                consumer: Rc::clone(&consumer),
                 committed_offsets: Vec::new(),
             };
 
@@ -793,14 +590,21 @@ fn render_reader<'scope>(
                         for (&pid, &high_watermark) in &partitions {
                             if responsible_for_pid(&config, pid) {
                                 offset_known += high_watermark;
-                                reader.ensure_partition(pid);
+                                let kafka_consumer = match consumer_setup
+                                    .get_or_create(&consumer, &mut reader.start_offsets, &data_cap)
+                                    .await
+                                {
+                                    ControlFlow::Continue(kafka_consumer) => {
+                                        Arc::clone(kafka_consumer)
+                                    }
+                                    ControlFlow::Break(()) => return,
+                                };
+                                reader.ensure_partition(&kafka_consumer, pid);
                                 if let Entry::Vacant(entry) =
                                     reader.partition_capabilities.entry(pid)
                                 {
-                                    let start_offset = match reader.start_offsets.get(&pid) {
-                                        Some(&offset) => offset.try_into().unwrap(),
-                                        None => 0u64,
-                                    };
+                                    let start_offset =
+                                        reader.start_offsets.get(&pid).copied().unwrap_or(0);
                                     let part_since_ts = Partitioned::new_singleton(
                                         RangeBound::exact(pid),
                                         MzOffset::from(start_offset),
@@ -932,7 +736,11 @@ fn render_reader<'scope>(
                 // Additionally, assigning topics and splitting them off into separate queues is
                 // not atomic, so we expect to see at least some messages to show up when polling
                 // the consumer directly.
-                while let Some(result) = reader.consumer.poll(Duration::from_secs(0)) {
+                let polled_consumer = reader.consumer.get().map(Arc::clone);
+                while let Some(result) = polled_consumer
+                    .as_ref()
+                    .and_then(|consumer| consumer.poll(Duration::from_secs(0)))
+                {
                     match result {
                         Err(e) => {
                             let error = format!(
@@ -1088,7 +896,10 @@ fn render_reader<'scope>(
                 assert!(reader.partition_consumers.is_empty());
                 reader.partition_consumers = consumers;
 
-                let positions = reader.consumer.position().unwrap();
+                let positions = match reader.consumer.get() {
+                    Some(consumer) => consumer.position().unwrap(),
+                    None => TopicPartitionList::new(),
+                };
                 let topic_positions = positions.elements_for_topic(&reader.topic_name);
                 let mut snapshot_staged = 0;
 
@@ -1186,7 +997,11 @@ impl KafkaResumeUpperProcessor {
         if offsets.is_empty() || offsets == self.committed_offsets {
             return Ok(());
         }
-        self.commit(&offsets).await?;
+        // Without a consumer the offsets stay uncommitted, and a later upper retries them.
+        let Some(consumer) = self.consumer.get() else {
+            return Ok(());
+        };
+        self.commit(consumer, &offsets).await?;
         self.committed_offsets = offsets;
         Ok(())
     }
@@ -1195,13 +1010,21 @@ impl KafkaResumeUpperProcessor {
     /// the broker treats its group as standalone and expires a partition's offset
     /// `offsets.retention.minutes` after that partition's last commit, current or not.
     async fn refresh(&self) -> Result<(), anyhow::Error> {
+        // Offsets are only ever committed through a consumer.
+        let Some(consumer) = self.consumer.get() else {
+            return Ok(());
+        };
         if self.committed_offsets.is_empty() {
             return Ok(());
         }
-        self.commit(&self.committed_offsets).await
+        self.commit(consumer, &self.committed_offsets).await
     }
 
-    async fn commit(&self, offsets: &[(PartitionId, MzOffset)]) -> Result<(), anyhow::Error> {
+    async fn commit(
+        &self,
+        consumer: &Arc<ReaderConsumer>,
+        offsets: &[(PartitionId, MzOffset)],
+    ) -> Result<(), anyhow::Error> {
         use rdkafka::consumer::CommitMode;
 
         let mut tpl = TopicPartitionList::new();
@@ -1211,7 +1034,7 @@ impl KafkaResumeUpperProcessor {
             tpl.add_partition_offset(&self.topic_name, *pid, offset_to_commit)
                 .expect("offset known to be valid");
         }
-        let consumer = Arc::clone(&self.consumer);
+        let consumer = Arc::clone(consumer);
         mz_ore::task::spawn_blocking(
             || format!("source({}) kafka offset commit", self.config.id),
             move || consumer.commit(&tpl, CommitMode::Sync),
@@ -1234,7 +1057,7 @@ impl KafkaResumeUpperProcessor {
 
 impl KafkaSourceReader {
     /// Ensures that a partition queue for `pid` exists.
-    fn ensure_partition(&mut self, pid: PartitionId) {
+    fn ensure_partition(&mut self, consumer: &Arc<ReaderConsumer>, pid: PartitionId) {
         if self.last_offsets.is_empty() {
             tracing::info!(
                 source_id = %self.id,
@@ -1251,7 +1074,8 @@ impl KafkaSourceReader {
         }
 
         let start_offset = self.start_offsets.get(&pid).copied().unwrap_or(0);
-        self.create_partition_queue(pid, Offset::Offset(start_offset));
+        let start_offset = i64::try_from(start_offset).expect("start offsets must fit into i64");
+        self.create_partition_queue(consumer, pid, Offset::Offset(start_offset));
 
         for last_offsets in self.last_offsets.values_mut() {
             let prev = last_offsets.insert(pid, start_offset - 1);
@@ -1260,7 +1084,12 @@ impl KafkaSourceReader {
     }
 
     /// Creates a new partition queue for `partition_id`.
-    fn create_partition_queue(&mut self, partition_id: PartitionId, initial_offset: Offset) {
+    fn create_partition_queue(
+        &mut self,
+        consumer: &Arc<ReaderConsumer>,
+        partition_id: PartitionId,
+        initial_offset: Offset,
+    ) {
         info!(
             source_id = self.id.to_string(),
             worker_id = self.worker_id,
@@ -1271,7 +1100,7 @@ impl KafkaSourceReader {
         );
 
         // Collect old partition assignments
-        let tpl = self.consumer.assignment().unwrap();
+        let tpl = consumer.assignment().unwrap();
         // Create list from assignments
         let mut partition_list = TopicPartitionList::new();
         for partition in tpl.elements_for_topic(&self.topic_name) {
@@ -1283,16 +1112,15 @@ impl KafkaSourceReader {
         partition_list
             .add_partition_offset(&self.topic_name, partition_id, initial_offset)
             .expect("offset known to be valid");
-        self.consumer
+        consumer
             .assign(&partition_list)
             .expect("assignment known to be valid");
 
         // Since librdkafka v1.6.0, we need to recreate all partition queues
-        // after every call to `self.consumer.assign`.
-        let context = Arc::clone(self.consumer.context());
+        // after every call to `consumer.assign`.
+        let context = Arc::clone(consumer.context());
         for pc in &mut self.partition_consumers {
-            pc.partition_queue = self
-                .consumer
+            pc.partition_queue = consumer
                 .split_partition_queue(&self.topic_name, pc.pid)
                 .expect("partition known to be valid");
             pc.partition_queue.set_nonempty_callback({
@@ -1301,15 +1129,14 @@ impl KafkaSourceReader {
             });
         }
 
-        let mut partition_queue = self
-            .consumer
+        let mut partition_queue = consumer
             .split_partition_queue(&self.topic_name, partition_id)
             .expect("partition known to be valid");
         partition_queue.set_nonempty_callback(move || context.inner().activate());
         self.partition_consumers
             .push(PartitionConsumer::new(partition_id, partition_queue));
         assert_eq!(
-            self.consumer
+            consumer
                 .assignment()
                 .unwrap()
                 .elements_for_topic(&self.topic_name)
@@ -1595,6 +1422,337 @@ impl GlueConsumerContext {
 
 impl ConsumerContext for GlueConsumerContext {}
 
+type DataOutput = AsyncOutputHandle<
+    KafkaTimestamp,
+    FueledBuilder<
+        CapacityContainerBuilder<
+            Vec<(
+                (usize, Result<SourceMessage, DataflowError>),
+                KafkaTimestamp,
+                Diff,
+            )>,
+        >,
+    >,
+>;
+type HealthOutput =
+    AsyncOutputHandle<KafkaTimestamp, CapacityContainerBuilder<Vec<HealthStatusMessage>>>;
+
+/// The librdkafka default `fetch.max.bytes`, set explicitly because
+/// [`RECEIVE_MESSAGE_MAX_BYTES_RANGE`] derives its minimum from it.
+const FETCH_MAX_BYTES: usize = 52_428_800;
+
+/// The librdkafka default `queued.max.messages.kbytes`.
+const QUEUED_MAX_MESSAGES_KBYTES: usize = 65_536;
+
+// NOTE: librdkafka caps `fetch.max.bytes` at `queued.max.messages.kbytes` only when
+// `fetch.max.bytes` is unset, so that one fetch response fits in the pre-fetch queue. Setting
+// `fetch.max.bytes` explicitly disables that cap, and this assertion takes its place.
+const _: () = assert!(FETCH_MAX_BYTES <= QUEUED_MAX_MESSAGES_KBYTES * 1024);
+
+/// The `receive.message.max.bytes` values librdkafka accepts with [`FETCH_MAX_BYTES`]. The maximum
+/// is librdkafka's `INT_MAX` bound on the property.
+const RECEIVE_MESSAGE_MAX_BYTES_RANGE: RangeInclusive<usize> =
+    FETCH_MAX_BYTES + 512..=2_147_483_647;
+
+/// The `fetch.message.max.bytes` values librdkafka accepts.
+const FETCH_MESSAGE_MAX_BYTES_RANGE: RangeInclusive<usize> = 1..=1_000_000_000;
+
+/// Returns the value of `config` in `config_set`, clamped to `range`.
+fn clamp_to_librdkafka_range(
+    config: &Config<usize>,
+    config_set: &ConfigSet,
+    range: RangeInclusive<usize>,
+) -> usize {
+    // librdkafka rejects the client config outside the property's range, which would halt the
+    // source.
+    let configured = config.get(config_set);
+    let (min, max) = range.into_inner();
+    let clamped = configured.clamp(min, max);
+    if clamped != configured {
+        warn!(
+            configured,
+            clamped,
+            "{} outside the range librdkafka accepts",
+            config.name()
+        );
+    }
+    clamped
+}
+
+/// Creates a reader worker's consumer, possibly long after the operator started, and reports
+/// failures to the operator's outputs.
+struct ReaderConsumerSetup {
+    config: RawSourceCreationConfig,
+    connection: KafkaConnection,
+    topic: String,
+    topic_metadata_refresh_interval: Duration,
+    group_id: String,
+    client_id: String,
+    notificator: Arc<Notify>,
+    stats_tx: crossbeam_channel::Sender<Jsonb>,
+    /// `(id, output_index)` of each source export.
+    outputs: Vec<(GlobalId, usize)>,
+    data_output: DataOutput,
+    health_output: HealthOutput,
+    health_cap: Capability<KafkaTimestamp>,
+}
+
+impl ReaderConsumerSetup {
+    /// Returns the consumer in `slot`, creating it first if needed.
+    ///
+    /// On creation, checks `start_offsets`, the start offsets of the partitions this worker is
+    /// responsible for, against the topic's low watermarks, and adds the low watermark for
+    /// responsible partitions without a start offset. Returns `Break` after emitting a definite
+    /// error when a start offset has been compacted away, after which the reader must stop. Never
+    /// returns if the consumer cannot be created.
+    async fn get_or_create<'a>(
+        &self,
+        slot: &'a OnceCell<Arc<ReaderConsumer>>,
+        start_offsets: &mut BTreeMap<PartitionId, u64>,
+        data_cap: &Capability<KafkaTimestamp>,
+    ) -> ControlFlow<(), &'a Arc<ReaderConsumer>> {
+        if let Some(consumer) = slot.get() {
+            return ControlFlow::Continue(consumer);
+        }
+        let consumer = match slot.get_or_try_init(|| self.create()).await {
+            Ok(consumer) => consumer,
+            Err(e) => {
+                self.report_creation_failure(&e);
+                // IMPORTANT: wedge forever until the `SuspendAndRestart` is processed.
+                // Returning would incorrectly present to the remap operator as progress to the
+                // empty frontier which would be incorrectly recorded to the remap shard.
+                std::future::pending::<()>().await;
+                unreachable!("pending future never returns");
+            }
+        };
+        if mz_storage_types::dyncfgs::KAFKA_LOW_WATERMARK_CHECK.get(self.config.config.config_set())
+        {
+            self.check_low_watermarks(consumer, start_offsets, data_cap)
+                .await?;
+        }
+        ControlFlow::Continue(consumer)
+    }
+
+    async fn create(&self) -> Result<Arc<ReaderConsumer>, ContextCreationError> {
+        let config_set = self.config.config.config_set();
+        let consumer: ReaderConsumer = self
+            .connection
+            .create_with_context(
+                &self.config.config,
+                GlueConsumerContext {
+                    notificator: Arc::clone(&self.notificator),
+                    stats_tx: self.stats_tx.clone(),
+                    inner: MzClientContext::default(),
+                },
+                &btreemap! {
+                    // Disable Kafka auto commit. We manually commit offsets
+                    // to Kafka once we have reclocked those offsets, so
+                    // that users can use standard Kafka tools for progress
+                    // tracking.
+                    "enable.auto.commit" => "false".into(),
+                    // Always begin ingest at 0 when restarted, even if Kafka
+                    // contains committed consumer read offsets
+                    "auto.offset.reset" => "earliest".into(),
+                    // Use the user-configured topic metadata refresh
+                    // interval.
+                    "topic.metadata.refresh.interval.ms" =>
+                        self.topic_metadata_refresh_interval
+                        .as_millis()
+                        .to_string(),
+                    "fetch.message.max.bytes" => clamp_to_librdkafka_range(
+                        &KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES,
+                        config_set,
+                        FETCH_MESSAGE_MAX_BYTES_RANGE,
+                    )
+                    .to_string(),
+                    "fetch.max.bytes" => FETCH_MAX_BYTES.to_string(),
+                    "queued.max.messages.kbytes" => QUEUED_MAX_MESSAGES_KBYTES.to_string(),
+                    "receive.message.max.bytes" => clamp_to_librdkafka_range(
+                        &KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
+                        config_set,
+                        RECEIVE_MESSAGE_MAX_BYTES_RANGE,
+                    )
+                    .to_string(),
+                    // Consumer group ID, which may have been overridden by
+                    // the user. librdkafka requires this, and we use offset
+                    // committing to provide a way for users to monitor
+                    // ingest progress, though we do not rely on the
+                    // committed offsets for any functionality.
+                    "group.id" => self.group_id.clone(),
+                    // Allow Kafka monitoring tools to identify this
+                    // consumer.
+                    "client.id" => self.client_id.clone(),
+                },
+                InTask::Yes,
+            )
+            .await?;
+        Ok(Arc::new(consumer))
+    }
+
+    fn report_creation_failure(&self, e: &ContextCreationError) {
+        let update = HealthStatusUpdate::halting(
+            format!(
+                "failed creating kafka reader consumer: {}",
+                e.display_with_causes()
+            ),
+            None,
+        );
+        let namespace = if matches!(e, ContextCreationError::Ssh(_)) {
+            StatusNamespace::Ssh
+        } else {
+            StatusNamespace::Kafka
+        };
+        self.report_health(namespace, update);
+    }
+
+    /// Gives `update` for the source and each of its exports.
+    fn report_health(&self, namespace: StatusNamespace, update: HealthStatusUpdate) {
+        let ids = std::iter::once(None).chain(self.outputs.iter().map(|(id, _)| Some(*id)));
+        for (id, update) in ids.repeat_clone(update) {
+            self.health_output.give(
+                &self.health_cap,
+                HealthStatusMessage {
+                    id,
+                    namespace,
+                    update,
+                },
+            );
+        }
+    }
+
+    /// Gives `error` to each export at the time of `data_cap`.
+    async fn emit_definite_error(
+        &self,
+        data_cap: &Capability<KafkaTimestamp>,
+        error: SourceErrorDetails,
+    ) {
+        let error: Result<SourceMessage, DataflowError> =
+            Err(SourceError { error, hint: None }.into());
+        let time = data_cap.time().clone();
+        for (output, error) in self
+            .outputs
+            .iter()
+            .map(|(_, output_index)| *output_index)
+            .repeat_clone(error)
+        {
+            let update = ((output, error), time.clone(), Diff::ONE);
+            let size = update.fuel_size();
+            self.data_output.give_fueled(data_cap, update, size).await;
+        }
+    }
+
+    async fn check_low_watermarks(
+        &self,
+        consumer: &ReaderConsumer,
+        start_offsets: &mut BTreeMap<PartitionId, u64>,
+        data_cap: &Capability<KafkaTimestamp>,
+    ) -> ControlFlow<()> {
+        let config = &self.config;
+        let topic = &self.topic;
+        let low_watermarks = match fetch_partition_info(
+            consumer,
+            topic,
+            config
+                .config
+                .parameters
+                .kafka_timeout_config
+                .fetch_metadata_timeout,
+            Offset::Beginning, // fetch the low watermark
+        ) {
+            Ok(low_watermarks) => low_watermarks,
+            Err(e) => {
+                tracing::warn!(
+                    source_id = config.id.to_string(),
+                    worker_id = config.worker_id,
+                    num_workers = config.worker_count,
+                    "Failed to fetch watermarks for topic {topic}: {e}"
+                );
+                self.report_health(
+                    StatusNamespace::Kafka,
+                    HealthStatusUpdate::stalled(
+                        format!("Failed to fetch watermarks for topic {topic}: {e}"),
+                        None,
+                    ),
+                );
+                let ssh_update = match consumer.client().context().tunnel_status() {
+                    SshTunnelStatus::Running => HealthStatusUpdate::running(),
+                    SshTunnelStatus::Errored(e) => HealthStatusUpdate::stalled(e, None),
+                };
+                self.report_health(StatusNamespace::Ssh, ssh_update);
+                if let GetPartitionsError::TopicDoesNotExist = e {
+                    // If the topic doesn't exist, that is a definite error
+                    self.emit_definite_error(
+                        data_cap,
+                        SourceErrorDetails::Initialization(e.to_string().into()),
+                    )
+                    .await;
+                }
+                return ControlFlow::Continue(());
+            }
+        };
+        for (pid, lwm) in &low_watermarks {
+            if !responsible_for_pid(config, *pid) {
+                continue;
+            }
+            // If a start offset exists for this partition, then either the user specified it
+            // or we restored it from the resume upper. In either case, if the low watermark is
+            // greater than the start offset, we know for certain that the offset we need to
+            // start at has been compacted away or dropped from retention by Kafka. If there
+            // is no start offset, then we set it to the low watermark and start consuming from
+            // there, assuming the user doesn't care about the messages that have been compacted away.
+            if let Some(start_offset) = start_offsets.get_mut(pid) {
+                tracing::info!(
+                    source_id = config.id.to_string(),
+                    worker_id = config.worker_id,
+                    num_workers = config.worker_count,
+                    "restored offset {start_offset} for topic {topic} partition {pid} with low watermark {lwm}"
+                );
+                if lwm > start_offset {
+                    tracing::error!(
+                        source_id = config.id.to_string(),
+                        worker_id = config.worker_id,
+                        num_workers = config.worker_count,
+                        "start offset and resume upper {start_offset} for topic {topic} \
+                        partition {pid} is behind the low watermark {lwm}. This likely \
+                        means that the offsets have been compacted away by Kafka."
+                    );
+                    let err_str = format!(
+                        "Low watermark {lwm} of kafka topic {topic} partition {pid} \
+                        is past the start offset/resume upper: {start_offset} \
+                        This likely means that the offsets have been compacted away \
+                        by Kafka. Please consider setting a higher start offset or \
+                        adjusting your retention policies to prevent this.",
+                    );
+                    self.health_output.give(
+                        &self.health_cap,
+                        HealthStatusMessage {
+                            id: None,
+                            namespace: StatusNamespace::Kafka,
+                            update: HealthStatusUpdate::stalled(err_str.clone(), None),
+                        },
+                    );
+                    self.emit_definite_error(
+                        data_cap,
+                        SourceErrorDetails::Initialization(err_str.into()),
+                    )
+                    .await;
+                    return ControlFlow::Break(());
+                }
+            } else {
+                tracing::warn!(
+                    source_id = config.id.to_string(),
+                    worker_id = config.worker_id,
+                    num_workers = config.worker_count,
+                    "partition {pid} has a non-zero low watermark {lwm}, but no start offset or \
+                    resume upper was found for this partition. Setting start offset to low watermark"
+                );
+                start_offsets.insert(*pid, *lwm);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1604,6 +1762,59 @@ mod tests {
     use rdkafka::consumer::{BaseConsumer, Consumer};
     use rdkafka::{Message, Offset, TopicPartitionList};
     use uuid::Uuid;
+
+    use mz_dyncfg::{ConfigSet, ConfigUpdates};
+    use mz_storage_types::dyncfgs::{
+        KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES, KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
+    };
+
+    use super::{
+        FETCH_MAX_BYTES, FETCH_MESSAGE_MAX_BYTES_RANGE, QUEUED_MAX_MESSAGES_KBYTES,
+        RECEIVE_MESSAGE_MAX_BYTES_RANGE, clamp_to_librdkafka_range,
+    };
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function
+    fn librdkafka_accepts_clamped_dyncfgs() {
+        let config_set = ConfigSet::default()
+            .add(&KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES)
+            .add(&KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES);
+        for configured in [0, usize::MAX] {
+            let mut updates = ConfigUpdates::default();
+            updates.add(&KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES, configured);
+            updates.add(&KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES, configured);
+            updates.apply(&config_set);
+
+            let mut config = create_new_client_config_simple();
+            config.set(
+                "fetch.message.max.bytes",
+                clamp_to_librdkafka_range(
+                    &KAFKA_SOURCE_FETCH_MESSAGE_MAX_BYTES,
+                    &config_set,
+                    FETCH_MESSAGE_MAX_BYTES_RANGE,
+                )
+                .to_string(),
+            );
+            config.set("fetch.max.bytes", FETCH_MAX_BYTES.to_string());
+            config.set(
+                "queued.max.messages.kbytes",
+                QUEUED_MAX_MESSAGES_KBYTES.to_string(),
+            );
+            config.set(
+                "receive.message.max.bytes",
+                clamp_to_librdkafka_range(
+                    &KAFKA_SOURCE_RECEIVE_MESSAGE_MAX_BYTES,
+                    &config_set,
+                    RECEIVE_MESSAGE_MAX_BYTES_RANGE,
+                )
+                .to_string(),
+            );
+            let _consumer: BaseConsumer<_> =
+                mz_kafka_util::client::create(&config).unwrap_or_else(|e| {
+                    panic!("librdkafka rejected the clamped value of {configured}: {e}")
+                });
+        }
+    }
 
     // Splitting off a partition queue with an `Offset` that is not `Offset::Beginning` seems to
     // lead to a race condition where sometimes we receive messages from polling the main consumer

@@ -20,7 +20,7 @@ use k8s_controller::{
     events::{Event, EventType},
 };
 use k8s_openapi::{
-    api::core::v1::{Affinity, ResourceRequirements, Secret, Toleration},
+    api::core::v1::{Affinity, Probe, ResourceRequirements, Secret, Toleration},
     apimachinery::pkg::apis::meta::v1::{Condition, Time},
     jiff::{SignedDuration, Timestamp},
 };
@@ -46,6 +46,7 @@ use mz_cloud_resources::crd::{
     ManagedResource,
     balancer::v1alpha1::{Balancer, BalancerSpec},
     console::v1alpha1::{BalancerdRef, Console, ConsoleSpec, HttpConnectionScheme},
+    materialize::LAST_KNOWN_RESOURCE_ID_ANNOTATION,
     materialize::MaterializeRolloutStrategy,
     materialize::v1alpha1::{Materialize, MaterializeStatus},
 };
@@ -88,6 +89,9 @@ pub struct Config {
     pub ephemeral_volume_class: Option<String>,
     pub scheduler_name: Option<String>,
     pub enable_security_context: bool,
+    /// Whether to run environmentd and clusterd pods in a Kubernetes user
+    /// namespace (`hostUsers: false`).
+    pub enable_user_namespaces: bool,
     pub enable_internal_statement_logging: bool,
     pub statement_logging_max_sample_rate: Option<f64>,
     pub statement_logging_target_data_rate: Option<usize>,
@@ -97,6 +101,15 @@ pub struct Config {
     pub environmentd_affinity: Option<Affinity>,
     pub environmentd_tolerations: Option<Vec<Toleration>>,
     pub environmentd_default_resources: Option<ResourceRequirements>,
+    /// Overlaid onto the built-in environmentd readiness probe. See
+    /// `generation::environmentd_probe` for the overlay semantics.
+    pub environmentd_default_readiness_probe: Option<Probe>,
+    /// Overlaid onto the built-in environmentd liveness probe. See
+    /// `generation::environmentd_probe` for the overlay semantics.
+    pub environmentd_default_liveness_probe: Option<Probe>,
+    /// Overlaid onto the built-in environmentd probe to form the startup
+    /// probe. See `generation::environmentd_probe` for the overlay semantics.
+    pub environmentd_default_startup_probe: Option<Probe>,
     /// The name of a `PriorityClass` to assign to environmentd pods, if any.
     pub environmentd_priority_class_name: Option<String>,
     pub clusterd_node_selector: Vec<KeyValueArg<String, String>>,
@@ -249,7 +262,10 @@ impl Context {
         resources_hash: String,
     ) -> Result<Option<Action>, Error> {
         let step = metadata.step("promote");
-        if let Some(action) = resources.promote_services(client, &mz.namespace()).await? {
+        if let Some(action) = resources
+            .promote_services(client, mz.should_force_promote(), &mz.namespace())
+            .await?
+        {
             step.finish(Outcome::Waiting);
             return Ok(Some(action));
         }
@@ -320,6 +336,49 @@ impl Context {
 
         Ok(())
     }
+
+    /// Checks that no other Materialize resource uses, or is about to use,
+    /// `resource_id`, the ID that `mz`'s initial status gets. That ID comes
+    /// from `mz`'s [`LAST_KNOWN_RESOURCE_ID_ANNOTATION`] if it has one, and is
+    /// random otherwise.
+    ///
+    /// Resources are named after the resource ID, so two Materialize
+    /// resources sharing one would manage, and tear down, each other's
+    /// resources.
+    async fn check_resource_id_conflicts(
+        &self,
+        client: &Client,
+        mz: &Materialize,
+        resource_id: &str,
+    ) -> Result<(), Error> {
+        let mz_api: Api<Materialize> = Api::all(client.clone());
+        let all_mz = mz_api.list(&ListParams::default()).await?;
+        for existing_mz in &all_mz.items {
+            if existing_mz.metadata.uid == mz.metadata.uid {
+                continue;
+            }
+            // A resource with no status yet takes its ID from its annotation,
+            // so two new resources asking for the same ID both conflict.
+            let existing_resource_id = match &existing_mz.status {
+                Some(status) => Some(status.resource_id.as_str()),
+                None => existing_mz
+                    .annotations()
+                    .get(LAST_KNOWN_RESOURCE_ID_ANNOTATION)
+                    .map(|id| id.as_str()),
+            };
+            if existing_resource_id == Some(resource_id) {
+                return Err(Error::Anyhow(anyhow::anyhow!(
+                    "Materialize resource {}/{} would use resource ID {resource_id}, which Materialize resource {}/{} already uses. If it comes from the {LAST_KNOWN_RESOURCE_ID_ANNOTATION} annotation, delete the old resource first, or remove the annotation to get a new resource ID.",
+                    mz.namespace(),
+                    mz.name_unchecked(),
+                    existing_mz.namespace(),
+                    existing_mz.name_unchecked(),
+                )));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -338,6 +397,15 @@ impl k8s_controller::Context for Context {
         metadata: &mut TraceMetadata,
     ) -> Result<Option<Action>, Self::Error> {
         let metadata = &*metadata;
+        // First, so that the environment stays described while reconciling
+        // it fails. Every status write triggers another pass, which publishes
+        // the new active generation.
+        self.metrics.observe_environment(
+            &mz.namespace(),
+            &mz.name_unchecked(),
+            mz.spec.environment_id,
+            mz.status.as_ref().map(|status| status.active_generation),
+        );
         let mz_api: Api<Materialize> = Api::namespaced(client.clone(), &mz.namespace());
         let balancer_api: Api<Balancer> = Api::namespaced(client.clone(), &mz.namespace());
         let console_api: Api<Console> = Api::namespaced(client.clone(), &mz.namespace());
@@ -346,6 +414,8 @@ impl k8s_controller::Context for Context {
         let status = mz.status();
         if mz.status.is_none() {
             let step = metadata.step("initialize_status");
+            self.check_resource_id_conflicts(&client, mz, &status.resource_id)
+                .await?;
             self.update_status(metadata, &mz_api, mz, status, true)
                 .await?;
             step.finish(Outcome::Completed);
@@ -427,6 +497,31 @@ impl k8s_controller::Context for Context {
                     mz.name_unchecked(),
                     environment_id,
                 )));
+            }
+        }
+
+        for (field, probe) in [
+            (
+                "environmentdReadinessProbe",
+                &mz.spec.environmentd_readiness_probe,
+            ),
+            (
+                "environmentdLivenessProbe",
+                &mz.spec.environmentd_liveness_probe,
+            ),
+            (
+                "environmentdStartupProbe",
+                &mz.spec.environmentd_startup_probe,
+            ),
+        ] {
+            if let Some(probe) = probe {
+                generation::validate_probe_handlers(probe).map_err(|e| {
+                    Error::Anyhow(anyhow::anyhow!(
+                        "invalid {field} in materialize resource {}/{}: {e}",
+                        mz.namespace(),
+                        mz.name_unchecked(),
+                    ))
+                })?;
             }
         }
 
@@ -896,6 +991,7 @@ impl k8s_controller::Context for Context {
                     resource_requirements: mz.spec.balancerd_resource_requirements.clone(),
                     configmap_name: mz.spec.balancerd_configmap_name.clone(),
                     replicas: Some(mz.balancerd_replicas()),
+                    externally_scaled: mz.spec.balancerd_externally_scaled,
                     external_certificate_spec: mz.spec.balancerd_external_certificate_spec.clone(),
                     internal_certificate_spec: mz.spec.internal_certificate_spec.clone(),
                     pod_annotations: mz.spec.pod_annotations.clone(),
@@ -993,6 +1089,8 @@ impl k8s_controller::Context for Context {
         _metadata: &mut TraceMetadata,
     ) -> Result<Option<Action>, Self::Error> {
         self.set_needs_update(mz, false);
+        self.metrics
+            .forget_environment(&mz.namespace(), &mz.name_unchecked());
 
         Ok(None)
     }

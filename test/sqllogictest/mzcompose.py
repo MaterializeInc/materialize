@@ -576,6 +576,8 @@ def compileFastSltConfig() -> SltRunConfig:
     }
 
     tests_without_views = {
+        # Indexed-view wrappers change the plan features that admission checks.
+        "test/sqllogictest/query_policy.slt",
         "test/sqllogictest/alter.slt",
         "test/sqllogictest/ambiguous_rename.slt",
         "test/sqllogictest/arithmetic.slt",
@@ -588,6 +590,9 @@ def compileFastSltConfig() -> SltRunConfig:
         "test/sqllogictest/cast.slt",
         "test/sqllogictest/char.slt",
         "test/sqllogictest/chbench.slt",
+        # A constant-folded numeric(5,2) literal loses its scale in a view;
+        # see the file's header.
+        "test/sqllogictest/try_cast_noindex.slt",
         "test/sqllogictest/chr.slt",
         "test/sqllogictest/cluster.slt",
         "test/sqllogictest/coercion.slt",
@@ -1085,12 +1090,17 @@ def compileSlowSltConfig() -> SltRunConfig:
         "test/sqllogictest/replacement-materialized-views.slt",
     }
     tests_no_auto_index_selects = {
+        # Indexed-view wrappers change the plan features that admission checks.
+        "test/sqllogictest/query_policy.slt",
         # Selects from temporary objects, which cannot be wrapped in the
         # persistent indexed views that --auto-index-selects creates.
         "test/sqllogictest/rename.slt",
         # pg_typeof contains public schema name in views
         "test/sqllogictest/cast.slt",
         "test/sqllogictest/map.slt",
+        # A constant-folded numeric(5,2) literal loses its scale in a view;
+        # see the file's header.
+        "test/sqllogictest/try_cast_noindex.slt",
         # pg_typeof contains public schema name in views
         "test/sqllogictest/typeof.slt",
         # https://github.com/MaterializeInc/database-issues/issues/9513#issuecomment-3128051157

@@ -13,7 +13,10 @@ from materialize.mzcompose.service import (
     ServiceConfig,
 )
 
-REDPANDA_VERSION = "v26.1.8"
+# renovate: datasource=docker depName=redpandadata/redpanda versioning=docker
+REDPANDA_VERSION = (
+    "v26.3.1@sha256:260532f70fd840bf2159106bd4ef900f199c1f5ca2a23cb362642320513b90f5"
+)
 
 
 class Redpanda(Service):
