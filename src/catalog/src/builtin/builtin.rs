@@ -719,7 +719,6 @@ fn builtin_type_names(builtin_types: &[Builtin<NameReference>]) -> BTreeSet<&str
 fn type_name_sql(name: Option<&str>, type_names: &BTreeSet<&str>) -> String {
     match name {
         Some(name) => {
-            // Panic if
             assert!(
                 type_names.contains(name),
                 "function signature references unknown builtin type {name}"

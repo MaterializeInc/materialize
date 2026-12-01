@@ -133,9 +133,9 @@ impl CatalogState {
             // out of mz_catalog_raw, so there is nothing to pack here.
             CatalogItem::Sink(_) => vec![],
             // Tables, views, materialized views, indexes, types, functions
-            // and metric sinks are exposed through materialized views derived
-            // from `mz_catalog_raw`, and logs and secrets never had
-            // builtin-table rows, so none pack a row here.
+            // and metric sinks are exposed through relations derived from
+            // `mz_catalog_raw`, and logs and secrets never had builtin-table
+            // rows, so none pack a row here.
             CatalogItem::Table(_)
             | CatalogItem::View(_)
             | CatalogItem::MaterializedView(_)
