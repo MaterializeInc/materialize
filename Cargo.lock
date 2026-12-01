@@ -4813,7 +4813,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=9e252ad09e27950d2f3cbc7e2da0d1f5255731a0#9e252ad09e27950d2f3cbc7e2da0d1f5255731a0"
+source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=3a9a9fed29cdaf1df0b41838e860f51735723f59#3a9a9fed29cdaf1df0b41838e860f51735723f59"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4870,7 +4870,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.1"
-source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=9e252ad09e27950d2f3cbc7e2da0d1f5255731a0#9e252ad09e27950d2f3cbc7e2da0d1f5255731a0"
+source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=3a9a9fed29cdaf1df0b41838e860f51735723f59#3a9a9fed29cdaf1df0b41838e860f51735723f59"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4889,7 +4889,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.10.1"
-source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=9e252ad09e27950d2f3cbc7e2da0d1f5255731a0#9e252ad09e27950d2f3cbc7e2da0d1f5255731a0"
+source = "git+https://github.com/MaterializeInc/iceberg-rust.git?rev=3a9a9fed29cdaf1df0b41838e860f51735723f59#3a9a9fed29cdaf1df0b41838e860f51735723f59"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10451,7 +10451,6 @@ dependencies = [
  "num-integer",
  "num-traits",
  "paste",
- "ring",
  "seq-macro",
  "simdutf8",
  "snap",

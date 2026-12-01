@@ -711,9 +711,9 @@ tiberius = { git = "https://github.com/MaterializeInc/tiberius", rev="64ca594cc2
 # NOTE: The `[workspace.dependencies]` version requirement above must stay
 # semver-compatible with this revision's crate version, otherwise Cargo drops
 # these patches into `[[patch.unused]]` and silently builds against crates.io.
-iceberg = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "9e252ad09e27950d2f3cbc7e2da0d1f5255731a0" }
-iceberg-catalog-rest = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "9e252ad09e27950d2f3cbc7e2da0d1f5255731a0" }
-iceberg-storage-opendal = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "9e252ad09e27950d2f3cbc7e2da0d1f5255731a0" }
+iceberg = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "3a9a9fed29cdaf1df0b41838e860f51735723f59" }
+iceberg-catalog-rest = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "3a9a9fed29cdaf1df0b41838e860f51735723f59" }
+iceberg-storage-opendal = { git = "https://github.com/MaterializeInc/iceberg-rust.git", rev = "3a9a9fed29cdaf1df0b41838e860f51735723f59" }
 
 
 # BEGIN LINT CONFIG
