@@ -88,3 +88,4 @@
 | Remove the branch-added remote COPY cancellation and session-reuse test, retaining the base HTTP harness and cross-process COPY workflow | Approved and committed | 89 |
 | Remove the branch-added selected-plan EXPLAIN restart workflow, keeping cache-disabled restart and live index-drop coverage | Approved and committed | 222 |
 | Remove twelve branch-added controllerd API and observation unit tests, preserving production inventory and live workflows | Approved and committed | 573 |
+| Remove three branch-added catalog creation-time read-permission tests, retaining fresh-bound DDL replay and durable read-protection coverage | Approved and committed | 1077 |
