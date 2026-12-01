@@ -11,6 +11,7 @@ import io
 import json
 import runpy
 import time
+from typing import cast
 from unittest.mock import MagicMock, Mock
 
 import psycopg
@@ -155,7 +156,7 @@ def test_clock_sampling_uses_dedicated_autocommit_and_flushes():
     def connect():
         conn = ClockConnection()
         connections.append(conn)
-        return conn
+        return cast(psycopg.Connection, conn)
 
     for boundary in ("before_block", "after_block"):
         calibrate_clock(
@@ -199,7 +200,7 @@ def test_clock_malformed_response_fails_without_payload(rows):
     output = io.StringIO()
     with pytest.raises(ValueError):
         calibrate_clock(
-            lambda: conn,
+            lambda: cast(psycopg.Connection, conn),
             output,
             padding="views",
             catalog_objects=60,
@@ -222,7 +223,7 @@ def test_clock_rejects_nonfresh_transactions(initial, leave_open):
     output = io.StringIO()
     with pytest.raises(ValueError):
         calibrate_clock(
-            lambda: conn,
+            lambda: cast(psycopg.Connection, conn),
             output,
             padding="views",
             catalog_objects=60,
@@ -293,19 +294,19 @@ def test_clock_connection_errors_preserve_partial_artifact(fail_at):
     execute = conn.execute
     attempts = 0
 
-    def query(statement):
+    def execute_with_failure(query):
         nonlocal attempts
         attempts += 1
         if attempts == fail_at:
             raise psycopg.OperationalError("private connection details")
-        return execute(statement)
+        return execute(query)
 
-    conn.execute = query
+    conn.execute = execute_with_failure
 
     def connect():
         if fail_at == 0:
             raise psycopg.OperationalError("private connection details")
-        return conn
+        return cast(psycopg.Connection, conn)
 
     output = io.StringIO()
     with pytest.raises(psycopg.OperationalError):
