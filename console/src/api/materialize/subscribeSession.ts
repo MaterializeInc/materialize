@@ -25,7 +25,7 @@ import { WebsocketConnectionManager } from "./WebsocketConnectionManager";
 
 type JotaiStore = ReturnType<typeof createStore>;
 
-/** The shape jotai's `loadable()` wraps an async atom into. */
+/** The shape `loadable()` wraps an async atom into. */
 export type ScopeLoadableAtom = Atom<
   | { state: "loading" }
   | { state: "hasError"; error: unknown }

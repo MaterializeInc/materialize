@@ -8,8 +8,10 @@
 // by the Apache License, Version 2.0.
 
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { useAtomValue } from "jotai";
 import { http, HttpResponse } from "msw";
 
+import { buildRegionQueryKey } from "~/api/buildQueryKeySchema";
 import NetworkPolicyError from "~/api/materialize/NetworkPolicyError";
 import { buildCloudRegionsReponse } from "~/api/mocks/cloudGlobalApiHandlers";
 import {
@@ -22,12 +24,19 @@ import {
   badRequestHandler,
   successfulHealthCheckResponse,
 } from "~/api/mocks/materializeHandlers";
-import { getStore } from "~/jotai";
-import { createProviderWrapper } from "~/test/utils";
+import { getStore, resetStore } from "~/jotai";
+import {
+  createProviderWrapper,
+  defaultRegionId,
+  healthyEnvironment,
+  setFakeEnvironment,
+} from "~/test/utils";
 import { parseDbVersion } from "~/version/api";
 
 import server from "../api/mocks/server";
 import {
+  currentEnvironmentState,
+  currentRegionIdAtom,
   EnabledEnvironment,
   EnvironmentError,
   environmentMeetsVersion,
@@ -235,6 +244,53 @@ describe("store/environments", () => {
       expect(errors).toHaveLength(1);
       const error = errors![0].details;
       expect(error).toBeInstanceOf(NetworkPolicyError);
+    });
+  });
+
+  describe("currentRegionIdAtom", () => {
+    const healthyRegionQueryKey = [
+      {
+        scope: "scope",
+        regionId: defaultRegionId,
+        environmentVersion: "0.99.0",
+      },
+    ];
+
+    // A fresh store, so nothing has read the region before the assertions.
+    beforeEach(() => resetStore());
+
+    it("gives the first region query key the selected region and its version", async () => {
+      await setFakeEnvironment(
+        getStore().set,
+        defaultRegionId,
+        healthyEnvironment,
+      );
+
+      expect(buildRegionQueryKey("scope")).toEqual(healthyRegionQueryKey);
+    });
+
+    it("gives the first region query key the default region once it has loaded", async () => {
+      getStore().set(
+        environmentsWithHealth,
+        new Map([[defaultRegionId, healthyEnvironment]]),
+      );
+      await getStore().get(currentRegionIdAtom);
+
+      expect(buildRegionQueryKey("scope")).toEqual(healthyRegionQueryKey);
+    });
+
+    it("renders the current environment without suspending once a region is selected", async () => {
+      const wrapper = await createProviderWrapper({
+        initializeState: ({ set }) =>
+          setFakeEnvironment(set, defaultRegionId, healthyEnvironment),
+      });
+
+      const { result } = renderHook(
+        () => useAtomValue(currentEnvironmentState),
+        { wrapper },
+      );
+
+      expect(result.current).toEqual(healthyEnvironment);
     });
   });
 
