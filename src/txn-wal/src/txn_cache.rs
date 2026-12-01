@@ -1126,6 +1126,7 @@ mod tests {
     use DataListenNext::*;
     use mz_dyncfg::{ConfigUpdates, ConfigVal};
     use mz_ore::assert_err;
+    use mz_ore::process::halt_exit_code;
     use mz_persist_client::cache::PersistClientCache;
     use mz_persist_client::read::READER_LEASE_EXPIRED_EXIT_CODE;
     use mz_persist_client::{PersistClient, PersistLocation};
@@ -1590,7 +1591,11 @@ mod tests {
     #[cfg_attr(miri, ignore)] // spawns a process
     fn txns_cache_lost_lease_halts() {
         let (code, log) = run_lease_child("txns_cache_lost_lease_halts", true);
-        assert_eq!(code, Some(READER_LEASE_EXPIRED_EXIT_CODE), "{log}");
+        assert_eq!(
+            code,
+            Some(halt_exit_code(READER_LEASE_EXPIRED_EXIT_CODE)),
+            "{log}"
+        );
         assert!(log.contains("could not fetch batch part"), "{log}");
         assert!(log.contains("expired out of state"), "{log}");
     }

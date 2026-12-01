@@ -101,18 +101,23 @@ macro_rules! exit {
     }};
 }
 
-/// Like [`halt!`], but exits with the given code, so that a restart with a
-/// specific cause can be told apart from a routine halt. The Antithesis build
-/// flavor exits with [`HALT_EXIT_CODE`] instead.
+/// Like [`halt!`], but exits with [`halt_exit_code`] of the given code, so that
+/// a restart with a specific cause can be told apart from a routine halt.
 #[cfg_attr(nightly_doc_features, doc(cfg(feature = "tracing")))]
 #[cfg(feature = "tracing")]
 pub fn halt_with_code(exit_code: i32, message: std::fmt::Arguments<'_>) -> ! {
     crate::__private::tracing::warn!("halting process: {message}");
-    exit_thread_safe(if cfg!(feature = "antithesis") {
+    exit_thread_safe(halt_exit_code(exit_code))
+}
+
+/// The exit code [`halt_with_code`] uses for `exit_code`. The Antithesis build
+/// flavor always exits with [`HALT_EXIT_CODE`].
+pub const fn halt_exit_code(exit_code: i32) -> i32 {
+    if cfg!(feature = "antithesis") {
         HALT_EXIT_CODE
     } else {
         exit_code
-    })
+    }
 }
 
 /// Helper for exiting macros.
