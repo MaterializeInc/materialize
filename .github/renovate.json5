@@ -603,6 +603,22 @@
       "separateMajorMinor": false
     },
     {
+      // jotai 2.10 adds the environment version to query keys, so the default
+      // msw handlers stop matching (82 tests failed in #40580). jotai 3 also
+      // removes the `jotai/babel` preset that `console/vite.config.ts` loads.
+      "matchManagers": ["npm"],
+      "matchFileNames": ["console/package.json"],
+      "matchPackageNames": ["jotai"],
+      "allowedVersions": "<2.10"
+    },
+    {
+      // jotai-devtools 0.13 declares a peer dependency on jotai 2.14 or later.
+      "matchManagers": ["npm"],
+      "matchFileNames": ["console/package.json"],
+      "matchPackageNames": ["jotai-devtools"],
+      "allowedVersions": "<0.13"
+    },
+    {
       // Chakra v3 is a rewrite, migrated separately.
       "matchManagers": ["npm"],
       "matchFileNames": ["console/package.json"],
