@@ -15,13 +15,11 @@
 # OpenSSH natively supports AWS-LC as a crypto backend (no patches needed).
 # See: https://github.com/openssh/openssh-portable/blob/master/INSTALL
 #
-# AWS-LC is built in FIPS mode from its FIPS 4.x release line, the line covered
-# by CMVP certificate #5596 (AWS-LC FIPS 4.0.0). This does not make the image
-# FIPS compliant: only the exact source named in the certificate's security
-# policy is the validated module, and the policy's tested operational
-# environments are Amazon Linux 2023 only. OpenSSH also implements some
-# algorithms itself (curve25519, ML-KEM and sntrup761 key exchange,
-# chacha20-poly1305, UMAC), which run outside the module.
+# AWS-LC comes from its FIPS 4.x release line, the line covered by CMVP
+# certificate #5596 (AWS-LC FIPS 4.0.0), but is built without FIPS mode.
+# `-DFIPS=1` adds power-on self-tests that cost about 10ms on every `ssh` start,
+# measured locally against 0.5ms without them, and every SSH tunnel connection
+# starts `ssh`.
 #
 # Usage:
 #   bin/mzimage acquire openssh-static
@@ -57,20 +55,18 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Build AWS-LC as a static library in FIPS mode, with the build type the
-# security policy uses. `bssl isfips` confirms FIPS mode, so the tool is built.
+# Build AWS-LC as a static library.
 WORKDIR /build/aws-lc
 RUN git clone --depth 1 --branch ${AWS_LC_VERSION} https://github.com/aws/aws-lc.git . \
     && cmake -GNinja -B build \
-        -DFIPS=1 \
         -DBUILD_SHARED_LIBS=0 \
         -DBUILD_TESTING=OFF \
-        -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        -DBUILD_TOOL=OFF \
+        -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/opt/aws-lc \
         -DCMAKE_C_FLAGS="-fPIC" \
     && ninja -C build \
-    && ninja -C build install \
-    && test "$(build/tool/bssl isfips)" = 1
+    && ninja -C build install
 
 # Build OpenSSH ssh client against AWS-LC.
 WORKDIR /build/openssh
@@ -87,18 +83,12 @@ RUN git clone --depth 1 --branch ${OPENSSH_VERSION} https://github.com/openssh/o
         --without-pam \
         --without-libedit \
         --disable-pkcs11 \
-    && make -j"$(nproc)" ssh
+    && make -j"$(nproc)" ssh \
+    && strip ssh
 
-# Verify the binary is static, links the validated module, and reports the
-# module's version. The `nm` check is the security policy's static-linking
-# check and needs the symbol table, so it must run before `strip`. Running
-# `ssh -V` again after stripping exercises the module's startup integrity
-# test, which aborts the process on failure.
+# Verify the binary is static and reports the AWS-LC version it was built with.
 RUN ! ldd ssh 2>/dev/null \
-    && nm ssh | grep -q ' T awslc_version_string$' \
-    && ./ssh -V 2>&1 | tee /dev/stderr | grep -qF "AWS-LC FIPS ${AWS_LC_VERSION#v}" \
-    && strip ssh \
-    && ./ssh -V
+    && ./ssh -V 2>&1 | tee /dev/stderr | grep -qF "AWS-LC ${AWS_LC_VERSION#v}"
 
 # Output stage: just the binary.
 FROM scratch
