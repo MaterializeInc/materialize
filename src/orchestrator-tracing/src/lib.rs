@@ -458,9 +458,8 @@ impl NamespacedOrchestrator for NamespacedTracingOrchestrator {
                     args.push(format!(
                         "--opentelemetry-header={}={}",
                         kv.key,
-                        kv.value
-                            .to_str()
-                            .expect("opentelemetry-header had non-ascii value"),
+                        std::str::from_utf8(kv.value.as_bytes())
+                            .expect("header value was parsed from a CLI string"),
                     ));
                 }
                 args.push(format!(
