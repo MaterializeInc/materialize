@@ -350,7 +350,7 @@ steps:
           run: catalog-transactions
           args: [--case=all]
     agents:
-      queue: linux-aarch64
+      queue: linux-aarch64-small
 
   - id: catalog-command-read-only
     topics: [0dt-migration, kafka, mysql, postgres, sql-server]
@@ -362,7 +362,7 @@ steps:
           composition: 0dt
           run: read-only
     agents:
-      queue: linux-x86_64
+      queue: linux-x86_64-small
 
   - id: cluster-tests
     topics: [kafka, kafka-sink, mysql, postgres]
@@ -460,7 +460,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc
         agents:
-          queue: linux-aarch64
+          queue: linux-aarch64-small
         # the mzbuild postgres version will be used, which depends on the Dockerfile specification
 
       - id: pg-rtr
@@ -865,7 +865,7 @@ steps:
               run: sql-tests
         agents:
           # SQL Server doesn't support ARM: https://github.com/microsoft/mssql-docker/issues/944
-          queue: linux-x86_64
+          queue: linux-x86_64-small
         coverage: skip
         sanitizer: skip
         # Every test in this suite carries a wall-clock budget sized against a
