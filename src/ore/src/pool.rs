@@ -243,7 +243,7 @@ pub struct ChunkHints {
 
 /// Number of depth bands the eviction queues are split into; depths at or
 /// beyond the last band share it.
-const DEPTH_BANDS: usize = 4;
+pub const DEPTH_BANDS: usize = 4;
 
 /// The eviction-queue band for a chunk of `depth`.
 fn band(depth: u8) -> usize {
@@ -303,6 +303,11 @@ pub struct PoolStats {
     pub evictions_cheap: u64,
     /// Compressed bytes written into extents.
     pub extent_bytes_written: u64,
+    /// `extent_bytes_written` split by the depth band of the chunk written.
+    pub extent_bytes_written_by_band: [u64; DEPTH_BANDS],
+    /// Compressed bytes of extents read back while their chunk was evicted,
+    /// by the chunk's depth band.
+    pub extent_bytes_read_by_band: [u64; DEPTH_BANDS],
     /// Evictions handed to spill threads.
     pub spill_scheduled: u64,
     /// Compressions cancelled because the chunk was freed while queued or
@@ -430,6 +435,8 @@ struct Counters {
     evictions_compress: AtomicU64,
     evictions_cheap: AtomicU64,
     extent_bytes_written: AtomicU64,
+    extent_bytes_written_by_band: [AtomicU64; DEPTH_BANDS],
+    extent_bytes_read_by_band: [AtomicU64; DEPTH_BANDS],
     resident_bytes: AtomicU64,
     oversize_bytes: AtomicU64,
     warm_bytes: AtomicU64,
@@ -1151,6 +1158,14 @@ impl Pool {
             evictions_compress: c.evictions_compress.load(Ordering::Relaxed),
             evictions_cheap: c.evictions_cheap.load(Ordering::Relaxed),
             extent_bytes_written: c.extent_bytes_written.load(Ordering::Relaxed),
+            extent_bytes_written_by_band: c
+                .extent_bytes_written_by_band
+                .each_ref()
+                .map(|b| b.load(Ordering::Relaxed)),
+            extent_bytes_read_by_band: c
+                .extent_bytes_read_by_band
+                .each_ref()
+                .map(|b| b.load(Ordering::Relaxed)),
             resident_bytes: c.resident_bytes.load(Ordering::Relaxed),
             oversize_bytes: c.oversize_bytes.load(Ordering::Relaxed),
             warm_bytes: c.warm_bytes.load(Ordering::Relaxed),
@@ -1338,9 +1353,12 @@ impl PoolInner {
     /// compressed-bytes counter, the compressed-tier accounting, and the
     /// state's extent field.
     fn commit_extent(&self, meta: &Arc<ChunkMeta>, state: &mut ChunkState, extent: Extent) {
+        let written = u64::cast_from(extent.comp_len());
         self.counters
             .extent_bytes_written
-            .fetch_add(u64::cast_from(extent.comp_len()), Ordering::Relaxed);
+            .fetch_add(written, Ordering::Relaxed);
+        self.counters.extent_bytes_written_by_band[band(meta.depth)]
+            .fetch_add(written, Ordering::Relaxed);
         // A heap-fallback extent is born permanently capped and counts as
         // unreclaimable from the start.
         self.note_extent_resident(meta, extent.alloc_size(), !extent.pageout_capped());
@@ -2866,6 +2884,8 @@ impl ChunkHandle {
                     None
                 };
                 let extent = state.extent.as_mut().expect("evicted chunk has an extent");
+                meta.pool.counters.extent_bytes_read_by_band[band(meta.depth)]
+                    .fetch_add(u64::cast_from(extent.comp_len()), Ordering::Relaxed);
                 if extent.file_bytes().is_some() && extent.note_file_read() {
                     meta.pool
                         .counters
@@ -3645,6 +3665,30 @@ mod tests {
         drop(idle);
         drop(handle);
         assert_eq!(pool.stats().resident_bytes, 0);
+    }
+
+    #[mz_ore::test]
+    fn extent_traffic_is_counted_by_depth_band() {
+        let pool = test_pool(256 << 20);
+        let shallow = insert_at_depth(&pool, 0, &mut payload(SMALL, 3));
+        let deep = insert_at_depth(&pool, 7, &mut payload(SMALL, 4));
+        pool.evict(&shallow);
+        pool.evict(&deep);
+        let _ = read(&deep);
+        let stats = pool.stats();
+        let written = stats.extent_bytes_written_by_band;
+        assert!(written[0] > 0, "{written:?}");
+        assert_eq!(written[1] + written[2], 0, "{written:?}");
+        assert!(
+            written[DEPTH_BANDS - 1] > 0,
+            "depth 7 shares the last band: {written:?}"
+        );
+        assert_eq!(written.iter().sum::<u64>(), stats.extent_bytes_written);
+        assert_eq!(
+            stats.extent_bytes_read_by_band,
+            [0, 0, 0, written[DEPTH_BANDS - 1]],
+            "only the deep chunk was read back, whole"
+        );
     }
 
     /// Reading an evicted chunk decompresses its extent straight into the
