@@ -17,7 +17,9 @@ import requests
 from materialize.mzcompose.composition import Composition
 from materialize.mzcompose.services.clusterd import Clusterd
 from materialize.mzcompose.services.materialized import Materialized
+from materialize.mzcompose.services.metadata_store import CockroachOrPostgresMetadata
 from materialize.mzcompose.services.mz import Mz
+from materialize.mzcompose.services.sql_logic_test import SqlLogicTest
 
 SENTRY_DSN = os.getenv("BUILDKITE_SENTRY_DSN")
 
@@ -32,6 +34,8 @@ SERVICES = [
         support_external_clusterd=True,
     ),
     Clusterd(name="clusterd"),
+    CockroachOrPostgresMetadata(),
+    SqlLogicTest(),
 ]
 
 
@@ -151,6 +155,25 @@ def workflow_basic(c: Composition) -> None:
         )
         info = requests.get(f"http://localhost:{port}/api/tracing").json()
         assert info["current_level_filter"] == "info"
+
+
+def workflow_non_ascii_header(c: Composition) -> None:
+    header = "x-trace-label=café"
+    c.up(c.metadata_store())
+    result = c.run(
+        "sqllogictest",
+        "sqllogictest",
+        f"--postgres-url=postgres://root@{c.metadata_store()}:26257",
+        "--orchestrator-process-wrapper",
+        r"""sh -c 'printf "%s\n" "$@"; exec "$@"' --""",
+        "test/tracing/replica.slt",
+        env_extra={
+            "OPENTELEMETRY_ENDPOINT": "http://localhost:4317",
+            "OPENTELEMETRY_HEADER": header,
+        },
+        capture=True,
+    )
+    assert f"--opentelemetry-header={header}" in result.stdout.splitlines()
 
 
 def workflow_clusterd(c: Composition) -> None:
