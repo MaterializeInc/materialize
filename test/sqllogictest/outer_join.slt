@@ -61,6 +61,15 @@ SELECT * FROM a CROSS JOIN (b FULL JOIN LATERAL(SELECT a.a FROM c) x ON TRUE);
 statement ok
 CREATE TABLE t1 (a int, b int);
 
+query error the combining JOIN type must be INNER or LEFT for a LATERAL reference
+SELECT * FROM t1 RIGHT JOIN LATERAL (SELECT t1 AS r) s ON true;
+
+# pg_typeof uses only the type of t1, so the right side is not correlated.
+query T
+SELECT s.ty FROM t1 RIGHT JOIN LATERAL (SELECT pg_typeof(t1) AS ty) s ON true;
+----
+record(a: integer?,b: integer?)
+
 statement ok
 CREATE TABLE t2 (a int, c int);
 
