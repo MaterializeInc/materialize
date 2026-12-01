@@ -109,3 +109,4 @@
 | Remove branch-only catalog and shard diagnostic dumps from the inherited Kafka exactly-once restart workflow | Approved and committed | 52 |
 | Remove branch-only Iceberg commit-overlap recovery workflow, fixtures and dedicated CI step, retaining inherited prefix-writer and fenced-writer regressions | Approved and committed | 291 |
 | Remove branch-only pending-index EXPLAIN workflow, preserving inherited SQL plan tests | Approved and committed | 55 |
+| Remove branch-only lagging-target replacement MV testdrive case, preserving the stronger cache-disabled restart case and inherited replacement tests | Approved and committed | 42 |
