@@ -6048,8 +6048,13 @@ fn test_read_then_write_serializability() {
 async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let data_dir = tempfile::tempdir().unwrap();
+        let now = Arc::new(Mutex::new(0));
+        let now_fn = {
+            let now = Arc::clone(&now);
+            NowFn::from(move || *now.lock().unwrap())
+        };
         let harness = test_util::TestHarness::default()
-            .with_now(NOW_ZERO.clone())
+            .with_now(now_fn)
             .with_system_parameter_default("enable_logical_compaction_window".into(), "true".into())
             .with_system_parameter_default("enable_unlimited_retain_history".into(), "true".into())
             .data_directory(data_dir.path());
@@ -6065,10 +6070,14 @@ async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
                     .unwrap();
             }
             for value in 1_i32..=3 {
-                writer
-                    .execute("INSERT INTO t VALUES ($1)", &[&value])
-                    .await
-                    .unwrap();
+                test_util::insert_with_deterministic_timestamps(
+                    "t",
+                    "(1)",
+                    &server,
+                    Arc::clone(&now),
+                )
+                .await
+                .unwrap();
                 let count = reader
                     .query_one("SELECT count(*) FROM t", &[])
                     .await
@@ -6093,15 +6102,23 @@ async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
                 .sum::<u64>();
             assert!(
                 skipped > 0,
-                "frozen-clock writes must exercise skipped maintenance"
+                "controlled-clock writes must exercise skipped maintenance"
             );
 
             writer
-                .batch_execute(
-                    "CREATE TABLE fresh (a int) WITH (RETAIN HISTORY FOR '1ms');
-                INSERT INTO fresh VALUES (1);
-                CREATE VIEW v AS SELECT t.a FROM t JOIN fresh ON fresh.a = 1;",
-                )
+                .batch_execute("CREATE TABLE fresh (a int) WITH (RETAIN HISTORY FOR '1ms')")
+                .await
+                .unwrap();
+            test_util::insert_with_deterministic_timestamps(
+                "fresh",
+                "(1)",
+                &server,
+                Arc::clone(&now),
+            )
+            .await
+            .unwrap();
+            writer
+                .batch_execute("CREATE VIEW v AS SELECT t.a FROM t JOIN fresh ON fresh.a = 1")
                 .await
                 .unwrap();
             let count = reader
