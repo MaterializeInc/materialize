@@ -91,7 +91,36 @@ pub fn register(registry: &MetricsRegistry) {
             ),
             || u64::from(crate::pool_config::file_backend_fell_back()),
         );
+        adaptive_gauges(registry);
     });
+}
+
+/// Registers the budget and RSS target last applied to the pool, and the heap
+/// bytes the adaptive budget last read.
+fn adaptive_gauges(registry: &MetricsRegistry) {
+    use crate::pool_config::adaptive::{BUDGET_BYTES, HEAP_BYTES, RSS_TARGET_BYTES};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_budget_bytes",
+            help: "The resident-bytes budget last applied to the buffer pool, configured or adaptive.",
+        ),
+        || BUDGET_BYTES.load(Relaxed),
+    );
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_rss_target_bytes",
+            help: "The RSS target last applied to the buffer pool, configured or adaptive.",
+        ),
+        || RSS_TARGET_BYTES.load(Relaxed),
+    );
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_adaptive_heap_bytes",
+            help: "The heap bytes outside the buffer pool that the adaptive budget last read, 0 while the budget is static.",
+        ),
+        || HEAP_BYTES.load(Relaxed),
+    );
 }
 
 /// Registers one computed gauge over a [`mz_ore::pool::PoolStats`] field.

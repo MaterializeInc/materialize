@@ -33,3 +33,22 @@ pub async fn register_metrics_into(_: &MetricsRegistry) {
 pub async fn register_metrics_into(registry: &MetricsRegistry) {
     mz_prof::jemalloc::JemallocMetrics::register_into(registry).await;
 }
+
+/// The bytes of physically resident pages the global allocator holds, or
+/// `None` when the allocator does not report them.
+#[cfg(any(not(feature = "jemalloc"), miri))]
+pub fn heap_resident_bytes() -> Option<usize> {
+    None
+}
+
+/// The bytes of physically resident pages the global allocator holds, or
+/// `None` when the allocator does not report them.
+///
+/// Counts jemalloc's resident pages, which include dirty pages it has not yet
+/// returned to the kernel, so the reading errs high.
+#[cfg(all(feature = "jemalloc", not(miri)))]
+pub fn heap_resident_bytes() -> Option<usize> {
+    mz_prof::jemalloc::JemallocStats::get()
+        .ok()
+        .map(|stats| stats.resident)
+}
