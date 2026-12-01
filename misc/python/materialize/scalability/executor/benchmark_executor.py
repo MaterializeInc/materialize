@@ -131,7 +131,13 @@ class BenchmarkExecutor:
                 f"{MAX_RETRIES_ON_REGRESSION}"
             )
 
-            # Re-run baseline at regressed concurrency levels
+            # Reverse the initial baseline-first order for confirmation.
+            other_workload = self.create_workload_instance(
+                workload_cls, endpoint=other_endpoint
+            )
+            other_retry_result = self.run_workload_for_endpoint_with_concurrencies(
+                other_endpoint, other_workload, regressed_concurrencies
+            )
             baseline_workload = self.create_workload_instance(
                 workload_cls, endpoint=self.baseline_endpoint
             )
@@ -139,14 +145,6 @@ class BenchmarkExecutor:
                 self.baseline_endpoint,
                 baseline_workload,
                 regressed_concurrencies,
-            )
-
-            # Re-run HEAD at regressed concurrency levels
-            other_workload = self.create_workload_instance(
-                workload_cls, endpoint=other_endpoint
-            )
-            other_retry_result = self.run_workload_for_endpoint_with_concurrencies(
-                other_endpoint, other_workload, regressed_concurrencies
             )
 
             # Replace retried concurrency rows in the baseline result
