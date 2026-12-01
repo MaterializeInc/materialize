@@ -102,3 +102,4 @@
 | Remove the branch-added adapter runtime publication fixture, preserving durable inventory, SQL projections, and declaration lifecycle coverage | Approved and committed | 142 |
 | Remove the branch-added replica reconstruction configuration JSON round-trip test, preserving the live controller-to-replica handoff and schema reconstruction test | Approved and committed | 26 |
 | Remove the branch-added clusterd frontier publisher queue test, retaining the live frontier workflows and storage history tests | Approved and committed | 113 |
+| Remove the branch-added workload label unit fixture, retaining the inherited live workload-class metrics workflow | Approved and committed | 43 |
