@@ -208,6 +208,7 @@ impl PeekClient {
             }
         }));
         let peek = PeekHandle { uuid, lifecycle };
+        let class = catalog_serving::peek_workload(catalog.state(), depends_on.iter().copied());
         loop {
             match connection.register(
                 uuid,
@@ -218,13 +219,27 @@ impl PeekClient {
                 },
                 cancellation_epoch,
                 || catalog.transient_revision_is_current(),
+                |size| {
+                    catalog.try_get_cluster(cluster_id).map_or(true, |cluster| {
+                        catalog.state().size_allows_cluster_workload(
+                            cluster,
+                            size,
+                            class,
+                            Some(user),
+                        )
+                    })
+                },
             ) {
                 Ok(()) => return Ok(peek),
                 Err(RegisterError::Canceled) => {
                     peek.lifecycle.cancel(PeekResponse::Canceled);
                     return Err(AdapterError::Canceled);
                 }
-                Err(RegisterError::CatalogChanged) => {
+                // A size still being admitted may never join the cluster, for
+                // example when its DDL fails or is a no-op. The coordinator
+                // answers the snapshot only after that DDL finishes, and the
+                // refreshed catalog then decides.
+                Err(RegisterError::CatalogChanged | RegisterError::AdmissionPending) => {
                     // Not `catalog_snapshot`, for the reason `background_peek`
                     // gives: a background client may race the coordinator's
                     // shutdown.

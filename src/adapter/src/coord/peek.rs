@@ -45,7 +45,6 @@ use tracing::{Instrument, Span};
 
 use crate::active_compute_sink::{ActiveComputeSink, ActiveCopyTo};
 use crate::catalog::Catalog;
-use crate::coord::catalog_serving;
 use crate::coord::timestamp_selection::TimestampDetermination;
 use crate::optimize::OptimizerError;
 use crate::peek_client::CoordinatorClient;
@@ -758,16 +757,14 @@ impl crate::coord::Coordinator {
         max_result_size: u64,
         max_query_result_size: Option<u64>,
         watch_set: Option<WatchSetCreation>,
+        workload: WorkloadClass,
     ) -> Result<ExecuteResponse, AdapterError> {
         let issue = || {
             // Registration checked the workload off the coordinator loop, and a
             // replica admitted since then cannot see this peek's dataflow.
             self.ensure_cluster_allows_running_workload(
                 compute_instance,
-                catalog_serving::peek_workload(
-                    self.catalog().state(),
-                    dataflow_plan.desc.import_ids(),
-                ),
+                workload,
                 &conn_id,
                 "run SELECT",
             )?;

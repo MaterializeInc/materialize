@@ -434,6 +434,7 @@ impl Coordinator {
                     max_result_size,
                     max_query_result_size,
                     watch_set,
+                    workload,
                     tx,
                 } => {
                     let result = self.implement_slow_path_peek(
@@ -448,6 +449,7 @@ impl Coordinator {
                         max_result_size,
                         max_query_result_size,
                         watch_set,
+                        workload,
                     );
                     let _ = tx.send(result);
                 }

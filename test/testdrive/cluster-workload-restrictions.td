@@ -198,6 +198,14 @@ contains:cluster "burst" cannot host index "burst_idx" because its replica sizes
 > SELECT * FROM rtw
 11
 
+# A slow-path peek keeps the class its statement was admitted with, although
+# optimization inlines the temporary view and leaves only introspection imports.
+
+> CREATE TEMPORARY VIEW ops AS SELECT id FROM mz_introspection.mz_dataflow_operators_per_worker
+
+> SELECT count(*) >= 0 FROM ops
+true
+
 > SET cluster = quickstart
 
 # `cluster_family_allowed_workloads` restricts every size of a family.

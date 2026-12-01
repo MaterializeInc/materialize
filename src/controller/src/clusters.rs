@@ -115,6 +115,12 @@ pub struct ReplicaAllocation {
     /// The workload classes that clusters with replicas of this size may run.
     /// `None` allows every class. The adapter enforces this for user clusters
     /// and non-internal users.
+    ///
+    /// NOTE: The catalog does not persist this. A size removed from the config
+    /// while replicas still use it is kept as disabled, and allows every class
+    /// after the next restart. To retire a restricted size, keep it in the
+    /// config with `disabled: true`, or restrict its family through
+    /// `cluster_family_allowed_workloads`.
     #[serde(default, deserialize_with = "deserialize_allowed_workloads")]
     pub allowed_workloads: Option<BTreeSet<WorkloadClass>>,
     /// Additional node selectors.

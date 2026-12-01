@@ -21,6 +21,7 @@ use mz_adapter_types::connection::{ConnectionId, ConnectionIdType};
 use mz_auth::password::Password;
 use mz_cluster_client::ReplicaId;
 use mz_compute_types::ComputeInstanceId;
+use mz_controller::clusters::WorkloadClass;
 use mz_controller_types::ClusterId;
 use mz_expr::RowSetFinishing;
 use mz_ore::collections::CollectionExt;
@@ -291,6 +292,10 @@ pub enum Command {
         /// If statement logging is enabled, contains all info needed for installing watch sets
         /// and logging the statement execution.
         watch_set: Option<WatchSetCreation>,
+        /// The class sequencing assigned from the statement's dependencies.
+        /// Optimization can inline views, so the dataflow's imports may
+        /// classify differently.
+        workload: WorkloadClass,
         tx: oneshot::Sender<Result<ExecuteResponse, AdapterError>>,
     },
 

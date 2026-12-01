@@ -23,13 +23,11 @@
 //! registered before admission fails admission.
 //!
 //! Frontend peeks register off the coordinator loop, in the peek registry.
-//! Registration rechecks the workload against the catalog it validates under
-//! the registry lock, and slow-path peeks recheck again on the coordinator
-//! loop before shipping their dataflow.
-//!
-//! NOTE: A fast-path peek can still register after admission scans the
-//! registry and before the catalog transaction that adds the replica commits.
-//! Such a peek runs on the new replica although its size does not allow it.
+//! Admission publishes the incoming size to the registry before scanning it,
+//! and registration checks both its catalog and that size, so a peek racing
+//! admission either fails admission or waits for the admitting DDL to finish
+//! and rechecks against the resulting catalog. Slow-path peeks
+//! recheck again on the coordinator loop before shipping their dataflow.
 //!
 //! NOTE: The recheck at registration is needed even though statements are
 //! checked when sequenced. Sequencing can run off the coordinator loop against
@@ -44,17 +42,23 @@ use mz_sql::session::user::User;
 
 use crate::AdapterError;
 use crate::coord::{Coordinator, catalog_serving};
+use crate::peek_registry::AdmittingSize;
 use crate::session::Session;
 
 impl Coordinator {
     /// Fails if `size` does not allow a workload class that `cluster_id` runs,
     /// counting its registered work as well as its objects.
+    ///
+    /// The caller must hold the returned guard until the catalog change that
+    /// adds the replica has committed or failed. See
+    /// [`crate::peek_registry::PeekRegistry::admit_size`].
     pub(crate) fn ensure_size_allows_cluster_workloads(
         &self,
         cluster_id: ClusterId,
         size: &str,
         session: &Session,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<AdmittingSize, AdapterError> {
+        let admitting = self.peek_registry.admit_size(cluster_id, size);
         let state = self.catalog().state();
         let sinks = self
             .active_compute_sinks
@@ -89,7 +93,8 @@ impl Coordinator {
             size,
             session.user(),
             running,
-        )
+        )?;
+        Ok(admitting)
     }
 
     /// Fails if `cluster_id` does not allow `class` for the user of `conn_id`.

@@ -3017,6 +3017,25 @@ impl CatalogState {
         cluster.id.is_user() && user.is_some_and(|user| !user.is_internal())
     }
 
+    /// Whether `user` may run `class` work on a replica of `size` joining
+    /// `cluster`.
+    pub(crate) fn size_allows_cluster_workload(
+        &self,
+        cluster: &Cluster,
+        size: &str,
+        class: WorkloadClass,
+        user: Option<&User>,
+    ) -> bool {
+        !Self::workload_restrictions_apply(cluster, user)
+            || self
+                .cluster_replica_sizes
+                .0
+                .get(size)
+                .map_or(true, |allocation| {
+                    allocation_allows_workload(allocation, class, &self.family_allowed_workloads())
+                })
+    }
+
     /// Fails if `user` may not run `class` work on `cluster`. `action`
     /// completes the sentence "cluster ... cannot", e.g. "run SELECT".
     pub(crate) fn ensure_cluster_allows_workload(

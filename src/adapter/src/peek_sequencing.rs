@@ -1667,6 +1667,10 @@ impl PeekClient {
                             self.log_set_transient_index_id(logging_id, dataflow_plan.id);
                         }
 
+                        let workload = coord::catalog_serving::peek_workload(
+                            catalog.state(),
+                            source_ids.iter().copied(),
+                        );
                         let peek = self
                             .register_peek(
                                 target_cluster_id,
@@ -1692,6 +1696,7 @@ impl PeekClient {
                                 max_result_size,
                                 max_query_result_size,
                                 watch_set,
+                                workload,
                                 tx,
                             })
                             .await??;
