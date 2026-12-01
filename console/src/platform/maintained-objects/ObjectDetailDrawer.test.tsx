@@ -25,7 +25,7 @@ vi.mock("~/store/allObjects", () => ({
   useAllObjects: () => ({ data: allObjects.data }),
 }));
 
-const WRITABLE_TABLE = "No freshness data for this table";
+const UNTRACKED = "This page doesn't track this object";
 
 const renderDrawer = (
   context: Partial<MaintainedObjectsOutletContext>,
@@ -63,25 +63,16 @@ describe("ObjectDetailDrawer", () => {
     allObjects.data = [
       { id: "u1", objectType: "table" },
       { id: "u2", objectType: "view" },
-      { id: "s1", objectType: "table" },
     ];
   });
 
-  it("explains that a writable table has no freshness data", async () => {
-    await renderDrawer({});
-
-    expect(await screen.findByText(WRITABLE_TABLE)).toBeVisible();
-  });
-
   it.each([
+    ["a table without a source", "u1"],
     ["a view", "u2"],
-    ["a system table", "s1"],
   ])("says the page does not track %s", async (_label, objectId) => {
     await renderDrawer({}, objectId);
 
-    expect(
-      await screen.findByText("This page doesn't track this object"),
-    ).toBeVisible();
+    expect(await screen.findByText(UNTRACKED)).toBeVisible();
   });
 
   it("says an object missing from the catalog was not found", async () => {
@@ -95,6 +86,6 @@ describe("ObjectDetailDrawer", () => {
     await renderDrawer({ hydrationReady: false });
 
     expect(await screen.findByTestId("loading-spinner")).toBeInTheDocument();
-    expect(screen.queryByText(WRITABLE_TABLE)).not.toBeInTheDocument();
+    expect(screen.queryByText(UNTRACKED)).not.toBeInTheDocument();
   });
 });

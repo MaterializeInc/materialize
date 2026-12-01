@@ -31,6 +31,7 @@ export function buildAllObjectsQuery() {
     .innerJoin("mz_objects as o", "o.id", "ofqn.id")
     .leftJoin("mz_sources as s", "s.id", "ofqn.id")
     .leftJoin("mz_webhook_sources as ws", "ws.id", "ofqn.id")
+    .leftJoin("mz_tables as t", "t.id", "ofqn.id")
     .leftJoin("mz_clusters as mc", "mc.id", "ofqn.cluster_id")
     .select([
       "ofqn.id",
@@ -48,6 +49,9 @@ export function buildAllObjectsQuery() {
         THEN true ELSE false
       END
       `.as("isWebhookTable"),
+      // The source that feeds a table. Null for any other object, and for a
+      // table written with INSERT or by a webhook.
+      "t.source_id as tableSourceId",
       "o.cluster_id as clusterId",
       "mc.name as clusterName",
     ])

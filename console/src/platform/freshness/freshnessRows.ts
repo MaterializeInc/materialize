@@ -75,6 +75,8 @@ export interface FreshnessRow {
   clusterId: string | null;
   clusterName: string | null;
   objectType: string;
+  /** The source that feeds a table, as `DatabaseObject` has it. */
+  tableSourceId: string | null;
   hydratedReplicas: number;
   totalReplicas: number;
   current: number | null;
@@ -258,6 +260,7 @@ export function buildFreshnessRows({
         clusterId: object?.clusterId ?? null,
         clusterName: object?.clusterName ?? null,
         objectType: object?.objectType ?? "",
+        tableSourceId: object?.tableSourceId ?? null,
         hydratedReplicas: hydration?.hydratedReplicas ?? 0,
         totalReplicas: hydration?.totalReplicas ?? 0,
         current: stats.current,

@@ -197,9 +197,16 @@ const PlacementCell = ({
 /** Opens the object's critical path, on Monitoring's Objects page. */
 const CriticalPathCell = ({ row }: { row: FreshnessRow }) => {
   const regionSlug = useRegionSlug();
-  // Null only for a line whose object is no longer in the list, which the
-  // Objects page has no drawer for.
-  if (row.schemaName === null) return null;
+  // Null schema only for a line whose object is no longer in the list, which
+  // the Objects page has no drawer for. A table without a source, written with
+  // INSERT or by a webhook, starts every chain it is in, so its critical path
+  // has nothing upstream to show, and the Objects page does not list it.
+  if (
+    row.schemaName === null ||
+    (row.objectType === "table" && row.tableSourceId === null)
+  ) {
+    return null;
+  }
   return (
     <Button
       as={RouterLink}

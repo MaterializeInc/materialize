@@ -46,6 +46,7 @@ const objects: FreshnessObject[] = [
     clusterId: "u1",
     clusterName: "quickstart",
     objectType: "materialized-view",
+    tableSourceId: null,
   },
 ];
 

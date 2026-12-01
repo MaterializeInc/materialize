@@ -24,6 +24,7 @@ const buildObject = (overrides: Partial<DatabaseObject>): DatabaseObject => ({
   databaseName: "materialize",
   sourceType: null,
   isWebhookTable: null,
+  tableSourceId: null,
   clusterId: null,
   clusterName: null,
   ...overrides,

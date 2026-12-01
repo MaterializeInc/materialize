@@ -160,6 +160,7 @@ const testTableSubscribe: DatabaseObject = {
   objectType: "table",
   sourceType: null,
   isWebhookTable: null,
+  tableSourceId: null,
   clusterId: "u1",
   clusterName: "quickstart",
 };

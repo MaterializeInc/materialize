@@ -1277,6 +1277,7 @@ describe("buildFreshnessData", () => {
       clusterId: "u1",
       clusterName: "quickstart",
       objectType: "materialized-view",
+      tableSourceId: null,
     },
   ];
 

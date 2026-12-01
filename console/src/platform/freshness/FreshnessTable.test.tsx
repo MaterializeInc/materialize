@@ -28,6 +28,7 @@ const buildRow = (overrides: Partial<FreshnessRow>): FreshnessRow => ({
   clusterId: "u1",
   clusterName: "quickstart",
   objectType: "materialized-view",
+  tableSourceId: null,
   hydratedReplicas: 2,
   totalReplicas: 2,
   current: 420,
@@ -79,6 +80,33 @@ describe("FreshnessTable", () => {
       expect.stringMatching(/\/maintained-objects\/u1\?tab=freshness$/),
     );
   });
+
+  it.each([
+    ["written with INSERT or by a webhook", null, false],
+    ["fed by a source", "u20", true],
+  ])(
+    "offers a critical path for a table %s: %s",
+    async (_label, tableSourceId, offered) => {
+      await renderComponent(
+        <FreshnessTable
+          scope="schema"
+          rows={[
+            buildRow({
+              objectName: "orders",
+              objectType: "table",
+              tableSourceId,
+            }),
+          ]}
+        />,
+      );
+
+      await screen.findByText("orders");
+      expect(
+        screen.queryByRole("link", { name: "Critical Path for orders" }) !==
+          null,
+      ).toBe(offered);
+    },
+  );
 
   it("lists every object, over threshold or not", async () => {
     await renderComponent(<FreshnessTable rows={rows} scope="cluster" />);
@@ -303,7 +331,7 @@ describe("FreshnessTable placement column", () => {
       within(row!)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label") ?? link.textContent),
-    ).toEqual(["orders", "Critical Path for orders"]);
+    ).toEqual(["orders"]);
     expect(within(row!).getAllByText("—").length).toBeGreaterThan(0);
   });
 });
