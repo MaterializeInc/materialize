@@ -6051,6 +6051,7 @@ async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
         let harness = test_util::TestHarness::default()
             .with_now(NOW_ZERO.clone())
             .with_system_parameter_default("enable_logical_compaction_window".into(), "true".into())
+            .with_system_parameter_default("enable_unlimited_retain_history".into(), "true".into())
             .data_directory(data_dir.path());
 
         for generation in 1_i64..=2 {
@@ -6059,7 +6060,7 @@ async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
             let reader = server.connect().await.unwrap();
             if generation == 1 {
                 writer
-                    .batch_execute("CREATE TABLE t (a int) WITH (RETAIN HISTORY FOR '0s')")
+                    .batch_execute("CREATE TABLE t (a int) WITH (RETAIN HISTORY FOR '1ms')")
                     .await
                     .unwrap();
             }
@@ -6097,7 +6098,7 @@ async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
 
             writer
                 .batch_execute(
-                    "CREATE TABLE fresh (a int) WITH (RETAIN HISTORY FOR '0s');
+                    "CREATE TABLE fresh (a int) WITH (RETAIN HISTORY FOR '1ms');
                 INSERT INTO fresh VALUES (1);
                 CREATE VIEW v AS SELECT t.a FROM t JOIN fresh ON fresh.a = 1;",
                 )
@@ -6194,8 +6195,8 @@ async fn test_session_linearizability(isolation_level: &str) {
         .await;
     let mz_client = server.connect().await.unwrap();
 
-    let pg_table_name = "v_lin";
-    let pg_source_name = "source_lin";
+    let pg_table_name = &format!("v_lin_{}", isolation_level.replace(' ', "_"));
+    let pg_source_name = &format!("source_lin_{}", isolation_level.replace(' ', "_"));
     let (pg_client, cleanup_fn) = test_util::create_postgres_source_with_table(
         &server,
         &mz_client,
