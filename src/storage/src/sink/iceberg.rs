@@ -240,7 +240,7 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
         materialize_arrow_schema: &Arc<ArrowSchema>,
     ) -> anyhow::Result<Self> {
         let Some((_, equality_indices)) = &connection.key_desc_and_indices else {
-            return Err(FatalError::MissingKey.into());
+            return Err(StallingError::MissingKey.into());
         };
 
         let equality_ids = equality_ids_for_indices(
@@ -901,7 +901,7 @@ async fn try_commit_batch(
             return (
                 table,
                 RetryResult::FatalErr(
-                    FatalError::FencedAtCommit {
+                    StallingError::FencedAtCommit {
                         table: conn_table.to_string(),
                         writer_version: last_version,
                         sink_version,
@@ -1093,11 +1093,9 @@ fn type_name(ty: &Type) -> String {
     }
 }
 
-/// An error no retry can clear, so the sink stalls without restarting and has to be recreated.
-///
-/// NOTE: unrelated to `RetryResult::FatalErr`, which only ends one commit's retry loop.
+/// An error a restart cannot clear, so the sink stalls without restarting until a user intervenes.
 #[derive(Debug, thiserror::Error)]
-enum FatalError {
+enum StallingError {
     #[error("Iceberg table '{table_name}' schema does not match expected schema: {mismatch}")]
     SchemaMismatch {
         table_name: String,
@@ -1143,7 +1141,7 @@ enum FatalError {
 /// The status an operator reports for `error`.
 fn error_status(error: &anyhow::Error) -> HealthStatusMessage {
     let message = format!("{}", error.display_with_causes());
-    let update = if error.is::<FatalError>() {
+    let update = if error.is::<StallingError>() {
         HealthStatusUpdate::suspending(message, None)
     } else {
         HealthStatusUpdate::halting(message, None)
@@ -1172,7 +1170,7 @@ async fn load_or_create_table(
             // TODO: Add proper schema evolution/validation to ensure compatibility
             let current_schema = table.metadata().current_schema();
             if let Some(mismatch) = schema_mismatch(current_schema, schema) {
-                return Err(FatalError::SchemaMismatch {
+                return Err(StallingError::SchemaMismatch {
                     table_name,
                     mismatch,
                 }
@@ -1222,9 +1220,9 @@ async fn load_or_create_table(
 /// The input slice will be sorted by sequence number in descending order.
 fn retrieve_upper_from_snapshots(
     snapshots: &mut [Arc<Snapshot>],
-) -> Result<Option<(Antichain<Timestamp>, GlobalId, u64)>, FatalError> {
-    fn invalid<E: Into<anyhow::Error>>(property: &'static str) -> impl FnOnce(E) -> FatalError {
-        move |source| FatalError::InvalidSnapshotProperty {
+) -> Result<Option<(Antichain<Timestamp>, GlobalId, u64)>, StallingError> {
+    fn invalid<E: Into<anyhow::Error>>(property: &'static str) -> impl FnOnce(E) -> StallingError {
+        move |source| StallingError::InvalidSnapshotProperty {
             property,
             source: source.into(),
         }
@@ -1258,7 +1256,7 @@ fn retrieve_upper_from_snapshots(
             // right now other than assume they will be the only operation writing "replace" operations.
             // That means if we find a snapshot with some other operation, but no mz-frontier, we are in an
             // inconsistent state and have to error out.
-            return Err(FatalError::MissingFrontier {
+            return Err(StallingError::MissingFrontier {
                 snapshot_id: snapshot.snapshot_id(),
                 operation: snapshot.summary().operation.as_str().to_string(),
             });
@@ -1466,11 +1464,11 @@ fn mint_batch_descriptions<'scope>(
                 // This would normally be an assertion but because it can happen after a
                 // Materialize backup/restore we log an error so that it appears on Sentry but
                 // leaves the rest of the objects in the cluster unaffected.
-                return Err(FatalError::Overcompacted(err).into());
+                return Err(StallingError::Overcompacted(err).into());
             };
 
             if resume_version > sink_version {
-                return Err(FatalError::FencedAtStartup {
+                return Err(StallingError::FencedAtStartup {
                     resume_version,
                     sink_version,
                 }
@@ -1851,7 +1849,7 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                         current_schema.as_ref(),
                     )
                     .context("Failed to merge Materialize metadata into Iceberg schema")
-                    .map_err(FatalError::InvalidSchema)?,
+                    .map_err(StallingError::InvalidSchema)?,
                 );
 
                 // A catalog that manages where data files live advertises it through
@@ -2242,10 +2240,10 @@ mod tests {
     use super::*;
 
     #[mz_ore::test]
-    fn error_status_suspends_only_fatal_errors() {
+    fn error_status_suspends_only_stalling_errors() {
         use crate::healthcheck::StallAction;
 
-        let wrapped = Err::<(), anyhow::Error>(FatalError::MissingKey.into())
+        let wrapped = Err::<(), anyhow::Error>(StallingError::MissingKey.into())
             .context("failed to commit batch")
             .unwrap_err();
         assert_eq!(
@@ -3520,7 +3518,7 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
                 Ok(schemas) => schemas,
                 Err(err) => {
                     // The schemas depend only on the sink's definition.
-                    let err = FatalError::InvalidSchema(err).into();
+                    let err = StallingError::InvalidSchema(err).into();
                     let error_stream = std::iter::once(error_status(&err)).to_stream(scope);
                     return (error_stream, vec![]);
                 }
