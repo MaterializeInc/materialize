@@ -22,8 +22,8 @@ apply_eviction = false
 [cache.simple]
 # Allocated in full when LazyFS starts, and LazyFS's RSS grows beyond it with
 # use. In 20-minute parallel-workload power-loss runs, RSS peaked between kills
-# at 0.9 GB (read complexity) to 4.3 GB (ddl), and the cache filled up in every
-# run.
+# at 0.9 GB (read complexity) to 4.4 GB (ddl), and at 6.4 GB with --replicas=2.
+# The cache filled up in every run.
 custom_size = "256mb"
 blocks_per_page = 1
 
