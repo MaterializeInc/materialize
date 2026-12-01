@@ -72,6 +72,7 @@ impl TimelineContext {
 pub(crate) struct TimelineState {
     pub(crate) oracle: Arc<dyn TimestampOracle<Timestamp> + Send + Sync>,
     pub(crate) read_holds: ReadHolds,
+    read_hold_downgrade_ts: Option<Timestamp>,
 }
 
 impl fmt::Debug for TimelineState {
@@ -239,6 +240,7 @@ impl Coordinator {
                 TimelineState {
                     oracle,
                     read_holds: ReadHolds::new(),
+                    read_hold_downgrade_ts: None,
                 },
             );
         }
@@ -272,7 +274,7 @@ impl Coordinator {
     }
 
     /// Downgrades the [`EpochMilliseconds`](Timeline::EpochMilliseconds) timeline's read holds
-    /// to `read_ts`.
+    /// to `read_ts` rounded down to the compaction granularity.
     ///
     /// `read_ts` must not exceed the local oracle's read frontier, i.e. it must come from the
     /// oracle's `read_ts()` or from a write that was already applied with `apply_write`.
@@ -280,12 +282,15 @@ impl Coordinator {
     /// oracle can still serve reads at.
     pub(crate) fn downgrade_local_read_holds(&mut self, read_ts: Timestamp) {
         let started = std::time::Instant::now();
-        let TimelineState { read_holds, .. } = self
+        let TimelineState {
+            read_holds,
+            read_hold_downgrade_ts,
+            ..
+        } = self
             .global_timelines
             .get_mut(&Timeline::EpochMilliseconds)
             .expect("no realtime timeline");
-        let visited = read_holds.storage_holds.len() + read_holds.compute_holds.len();
-        let counts = Some((visited, read_holds.downgrade_counted(read_ts)));
+        let counts = read_holds.downgrade_coalesced(read_ts, read_hold_downgrade_ts);
         let elapsed = started.elapsed().as_secs_f64();
         let outcome = match counts {
             Some((visited, changed)) => {
@@ -328,12 +333,19 @@ impl Coordinator {
             TimelineState {
                 oracle,
                 mut read_holds,
+                read_hold_downgrade_ts,
             },
         ) in global_timelines
         {
             if timeline == Timeline::EpochMilliseconds {
-                self.global_timelines
-                    .insert(timeline, TimelineState { oracle, read_holds });
+                self.global_timelines.insert(
+                    timeline,
+                    TimelineState {
+                        oracle,
+                        read_holds,
+                        read_hold_downgrade_ts,
+                    },
+                );
                 continue;
             }
             if !self.read_only_controllers {
@@ -360,8 +372,14 @@ impl Coordinator {
             }
             let read_ts = oracle.read_ts().await;
             read_holds.downgrade(read_ts);
-            self.global_timelines
-                .insert(timeline, TimelineState { oracle, read_holds });
+            self.global_timelines.insert(
+                timeline,
+                TimelineState {
+                    oracle,
+                    read_holds,
+                    read_hold_downgrade_ts,
+                },
+            );
         }
     }
 }

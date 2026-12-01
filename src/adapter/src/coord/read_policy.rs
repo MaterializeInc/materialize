@@ -19,7 +19,7 @@ use std::fmt::Debug;
 
 use differential_dataflow::lattice::Lattice;
 use itertools::Itertools;
-use mz_adapter_types::compaction::CompactionWindow;
+use mz_adapter_types::compaction::{CompactionWindow, SINCE_GRANULARITY};
 use mz_adapter_types::connection::ConnectionId;
 use mz_compute_types::ComputeInstanceId;
 use mz_ore::instrument;
@@ -108,6 +108,26 @@ impl ReadHolds {
             let _ = hold.try_downgrade(frontier.clone());
         }
         changed
+    }
+
+    /// Advances timeline holds at most once per compaction granule.
+    ///
+    /// `time` must be safe for the timeline's reads. Any holds added after the
+    /// last traversal must already hold at or beyond `last_downgrade`.
+    /// Returns visited and changed hold counts, or `None` when no traversal occurs.
+    pub(super) fn downgrade_coalesced(
+        &mut self,
+        time: Timestamp,
+        last_downgrade: &mut Option<Timestamp>,
+    ) -> Option<(usize, usize)> {
+        let target = time.saturating_sub(time % SINCE_GRANULARITY);
+        if last_downgrade.is_some_and(|last| target <= last) {
+            return None;
+        }
+        let visited = self.storage_holds.len() + self.compute_holds.len();
+        let changed = self.downgrade_counted(target);
+        *last_downgrade = Some(target);
+        Some((visited, changed))
     }
 
     pub fn remove_storage_collection(&mut self, id: GlobalId) {
@@ -470,5 +490,105 @@ mod tests {
         holds.downgrade(Timestamp::new(2000));
         assert_eq!(rx.try_recv().unwrap().0, storage_id);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[mz_ore::test]
+    fn coalesced_timeline_holds_preserve_progress_and_release() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let storage_id = GlobalId::User(1);
+        let compute_id = GlobalId::User(2);
+        let instance = ComputeInstanceId::User(1);
+        let mut holds = ReadHolds::new();
+        holds.storage_holds.insert(
+            storage_id,
+            ReadHold::with_channel(
+                storage_id,
+                Antichain::from_elem(Timestamp::new(0)),
+                tx.clone(),
+            ),
+        );
+        holds.compute_holds.insert(
+            (instance, compute_id),
+            ReadHold::with_channel(
+                compute_id,
+                Antichain::from_elem(Timestamp::new(0)),
+                tx.clone(),
+            ),
+        );
+        let mut last = None;
+        assert_eq!(
+            holds.downgrade_coalesced(Timestamp::new(1999), &mut last),
+            Some((2, 2))
+        );
+        assert_eq!(last, Some(Timestamp::new(1000)));
+        assert_eq!(rx.try_recv().unwrap().0, storage_id);
+        assert_eq!(rx.try_recv().unwrap().0, compute_id);
+        assert!(rx.try_recv().is_err());
+
+        let added_id = GlobalId::User(3);
+        let mut added = ReadHolds::new();
+        added.storage_holds.insert(
+            added_id,
+            ReadHold::with_channel(added_id, Antichain::from_elem(Timestamp::new(0)), tx),
+        );
+        // Initialization advances new holds with a fresh oracle read before extension.
+        added.downgrade(Timestamp::new(1999));
+        assert_eq!(rx.try_recv().unwrap().0, added_id);
+        holds.extend(added);
+        for time in [1999, 1000, 999, 1500] {
+            assert_eq!(
+                holds.downgrade_coalesced(Timestamp::new(time), &mut last),
+                None
+            );
+        }
+        assert_eq!(
+            holds.since(&added_id),
+            Antichain::from_elem(Timestamp::new(1999))
+        );
+        assert!(rx.try_recv().is_err());
+
+        assert_eq!(
+            holds.downgrade_coalesced(Timestamp::new(2000), &mut last),
+            Some((3, 3))
+        );
+        for id in [storage_id, added_id, compute_id] {
+            assert_eq!(rx.try_recv().unwrap().0, id);
+            assert_eq!(holds.since(&id), Antichain::from_elem(Timestamp::new(2000)));
+        }
+        assert!(rx.try_recv().is_err());
+        holds.remove_storage_collection(added_id);
+        let (id, changes) = rx.try_recv().unwrap();
+        assert_eq!(id, added_id);
+        assert_eq!(
+            changes.into_inner().as_slice(),
+            &[(Timestamp::new(2000), -1)]
+        );
+        drop(holds);
+        for expected in [storage_id, compute_id] {
+            let (id, changes) = rx.try_recv().unwrap();
+            assert_eq!(id, expected);
+            assert_eq!(
+                changes.into_inner().as_slice(),
+                &[(Timestamp::new(2000), -1)]
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    fn coalesced_targets_are_bounded() {
+        let mut holds = ReadHolds::new();
+        let mut last = None;
+        for time in [0, 1, 999, 1000, 1001, 1999, 2000, u64::MAX - 1, u64::MAX] {
+            let time = Timestamp::new(time);
+            let target = time.saturating_sub(time % SINCE_GRANULARITY);
+            let expected = last.is_none_or(|previous| target > previous);
+            assert_eq!(
+                holds.downgrade_coalesced(time, &mut last).is_some(),
+                expected
+            );
+            assert_eq!(last, Some(target));
+            assert!(target <= time);
+            assert!(time.saturating_sub(target) < SINCE_GRANULARITY);
+        }
     }
 }

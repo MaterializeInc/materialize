@@ -6045,6 +6045,92 @@ fn test_read_then_write_serializability() {
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[allow(clippy::disallowed_methods)]
+async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = test_util::TestHarness::default()
+            .with_now(NOW_ZERO.clone())
+            .with_system_parameter_default("enable_logical_compaction_window".into(), "true".into())
+            .data_directory(data_dir.path());
+
+        for generation in 1_i64..=2 {
+            let server = harness.clone().start().await;
+            let writer = server.connect().await.unwrap();
+            let reader = server.connect().await.unwrap();
+            if generation == 1 {
+                writer
+                    .batch_execute("CREATE TABLE t (a int) WITH (RETAIN HISTORY FOR '0s')")
+                    .await
+                    .unwrap();
+            }
+            for value in 1_i32..=3 {
+                writer
+                    .execute("INSERT INTO t VALUES ($1)", &[&value])
+                    .await
+                    .unwrap();
+                let count = reader
+                    .query_one("SELECT count(*) FROM t", &[])
+                    .await
+                    .unwrap()
+                    .get::<_, i64>(0);
+                assert_eq!(count, (generation - 1) * 3 + i64::from(value));
+            }
+
+            let skipped = server
+                .metrics_registry
+                .gather()
+                .iter()
+                .filter(|family| family.name() == "mz_timeline_read_hold_downgrade_seconds")
+                .flat_map(|family| family.get_metric())
+                .filter(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == "outcome" && label.value() == "skipped")
+                })
+                .map(|metric| metric.get_histogram().get_sample_count())
+                .sum::<u64>();
+            assert!(
+                skipped > 0,
+                "frozen-clock writes must exercise skipped maintenance"
+            );
+
+            writer
+                .batch_execute(
+                    "CREATE TABLE fresh (a int) WITH (RETAIN HISTORY FOR '0s');
+                INSERT INTO fresh VALUES (1);
+                CREATE VIEW v AS SELECT t.a FROM t JOIN fresh ON fresh.a = 1;",
+                )
+                .await
+                .unwrap();
+            let count = reader
+                .query_one("SELECT count(*) FROM v", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0);
+            assert_eq!(count, generation * 3);
+            writer
+                .batch_execute("CREATE INDEX v_idx ON v (a)")
+                .await
+                .unwrap();
+            let count = reader
+                .query_one("SELECT count(*) FROM v", &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0);
+            assert_eq!(count, generation * 3);
+            writer
+                .batch_execute("DROP INDEX v_idx; DROP VIEW v; DROP TABLE fresh;")
+                .await
+                .unwrap();
+        }
+    })
+    .await
+    .expect("fresh reads or recovery stalled during coalesced maintenance");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[allow(clippy::disallowed_methods)]
 async fn test_timestamp_recovery() {
     let now = Arc::new(Mutex::new(1));
     let now_fn = {
