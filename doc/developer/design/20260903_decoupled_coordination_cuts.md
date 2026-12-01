@@ -111,3 +111,4 @@
 | Remove branch-only pending-index EXPLAIN workflow, preserving inherited SQL plan tests | Approved and committed | 55 |
 | Remove branch-only lagging-target replacement MV testdrive case, preserving the stronger cache-disabled restart case and inherited replacement tests | Approved and committed | 42 |
 | Remove three hosted-adapter fixture self-tests and their private setup, retaining the orchestrator fixture and its integration consumers | Approved and committed | 194 |
+| Remove the branch-added process address discovery parity fixture, preserving child-process discovery and adoption tests and Kubernetes DNS coverage | Approved and committed | 94 |
