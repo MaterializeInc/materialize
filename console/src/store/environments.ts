@@ -157,11 +157,11 @@ export const maybeEnvironmentForRegion = atomFamily(
 export const fetchEnvironmentsWithHealth = async ({
   cloudRegions,
   appConfig,
-  canAccessDatabase = true,
+  canAccessDatabase,
 }: {
   cloudRegions: Map<string, CloudRegion>;
   appConfig: AppConfig;
-  canAccessDatabase?: boolean;
+  canAccessDatabase: boolean;
 }) => {
   const result = new Map<string, Environment>();
 
@@ -382,9 +382,9 @@ const allEnvironmentsHealthy = (environments?: EnvironmentsWithHealth) => {
  */
 export const usePollEnvironmentHealth = (options: {
   intervalMs: number;
-  canAccessDatabase?: boolean;
+  canAccessDatabase: boolean;
 }) => {
-  const canAccessDatabase = options.canAccessDatabase ?? true;
+  const { canAccessDatabase } = options;
   const mergeEnvironments = useSetAtom(mergeEnvironmentsWithHealth);
   const cloudRegions = useAtomValue(cloudRegionsSelector);
   const appConfig = useAtomValue(appConfigAtom);
@@ -396,7 +396,10 @@ export const usePollEnvironmentHealth = (options: {
   // reference.
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   useSuspenseQuery({
-    queryKey: [...environmentQueryKeys.environmentHealth(cloudRegions)],
+    queryKey: [
+      ...environmentQueryKeys.environmentHealth(cloudRegions),
+      canAccessDatabase,
+    ],
     // Back off to the slower interval once healthy; a steady environment is
     // already proven reachable, so frequent health checks just burn connection
     // slots. Poll fast until then so bootstrap transitions surface promptly.

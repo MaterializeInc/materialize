@@ -51,18 +51,20 @@ vi.mock("~/hooks/useFlags", () => ({
 const SELF_MANAGED_REGION_ID = "local/flexible-deployment";
 const SELF_MANAGED_REGION_SLUG = "local-flexible-deployment";
 
+const BILLING_ADMIN_PERMISSIONS = [
+  "materialize.invoice.read",
+  "materialize.billing.write",
+];
+
 describe("AuthenticatedRoutes", () => {
   afterEach(() => {
     vi.mocked(useAuthUser).mockReset();
   });
 
-  const renderAsBillingAdmin = () => {
+  const renderHomeWithPermissions = (keys: string[]) => {
     vi.mocked(useAuthUser).mockReturnValue({
       ...dummyValidUser,
-      permissions: [
-        { key: "materialize.invoice.read" },
-        { key: "materialize.billing.write" },
-      ] as ITeamUserPermission[],
+      permissions: keys.map((key) => ({ key })) as ITeamUserPermission[],
       roles: [],
     });
     return renderComponent(<AuthenticatedRoutes />, {
@@ -78,9 +80,17 @@ describe("AuthenticatedRoutes", () => {
   };
 
   it("sends a Billing Admin without environment access to usage", async () => {
-    await renderAsBillingAdmin();
+    await renderHomeWithPermissions(BILLING_ADMIN_PERMISSIONS);
 
     expect(await screen.findByText("Usage page")).toBeVisible();
+  });
+
+  it("tells a user with neither database access nor invoice read that they lack access", async () => {
+    await renderHomeWithPermissions([]);
+
+    expect(
+      await screen.findByText("You don't have database access"),
+    ).toBeVisible();
   });
 
   it("shows a Billing Admin the blocked notice for a blocked organization", async () => {
@@ -96,7 +106,7 @@ describe("AuthenticatedRoutes", () => {
         },
       }),
     );
-    await renderAsBillingAdmin();
+    await renderHomeWithPermissions(BILLING_ADMIN_PERMISSIONS);
 
     expect(
       await screen.findByText(

@@ -12,7 +12,10 @@ import React from "react";
 
 import server from "~/api/mocks/server";
 import { dummyValidUser } from "~/external-library-wrappers/__mocks__/frontegg";
-import { User } from "~/external-library-wrappers/frontegg";
+import {
+  type ITeamUserPermission,
+  User,
+} from "~/external-library-wrappers/frontegg";
 import {
   disabledEnvironment,
   healthyEnvironment,
@@ -53,10 +56,13 @@ describe("EnvironmentNotReadyRoutes", () => {
     ).toBeVisible();
   });
 
-  it("tells a user without database access that they lack it", async () => {
+  it("hides region setup from a region admin without database access", async () => {
     await renderRoutes(["/enable-region"], undefined, {
       ...dummyValidUser,
-      permissions: [],
+      permissions: [
+        { key: "materialize.environment.read" },
+        { key: "materialize.environment.write" },
+      ] as ITeamUserPermission[],
     });
     expect(
       await screen.findByText("You don't have database access"),

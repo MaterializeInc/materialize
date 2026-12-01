@@ -28,7 +28,11 @@ import { useTrackFocus } from "~/store/focus";
 import IncidentStatusWidget from "./IncidentStatusWidget/IncidentStatusWidget";
 
 /** Initializes global features, rendered after frontegg token is available if Cloud */
-const useAppInitializer = ({ canAccessDatabase = true } = {}) => {
+const useAppInitializer = ({
+  canAccessDatabase,
+}: {
+  canAccessDatabase: boolean;
+}) => {
   useTrackFocus();
   usePollEnvironmentHealth({ intervalMs: 30_000, canAccessDatabase });
   useShowEnvironmentErrors();
@@ -53,12 +57,12 @@ export const CloudAppInitializer = ({ user }: { user: User }) => {
 };
 
 export const CloudImpersonationAppInitializer = () => {
-  useAppInitializer();
+  useAppInitializer({ canAccessDatabase: true });
   return null;
 };
 
 export const FlexibleDeploymentAppInitializer = () => {
-  useAppInitializer();
+  useAppInitializer({ canAccessDatabase: true });
   return null;
 };
 

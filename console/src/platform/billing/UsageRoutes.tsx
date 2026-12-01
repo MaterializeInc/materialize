@@ -123,6 +123,11 @@ const UsageRoutes = ({
       (invoices?.length ?? 0) > 0);
 
   const shouldRedirectToBilling = isBillingVisible && !isUpgradedPlan;
+  const landingPath = shouldRedirectToBilling
+    ? "/usage/billing"
+    : isUpgradedPlan
+      ? "/usage/overview"
+      : "/usage/pricing";
 
   return (
     <SentryRoutes>
@@ -149,16 +154,7 @@ const UsageRoutes = ({
             // The plan type decides which routes exist, so wait for it. If the
             // lookup fails, fall through to Overview.
             organization || organizationError ? (
-              <Navigate
-                to={
-                  shouldRedirectToBilling
-                    ? "/usage/billing"
-                    : isUpgradedPlan
-                      ? "/usage/overview"
-                      : "/usage/pricing"
-                }
-                replace
-              />
+              <Navigate to={landingPath} replace />
             ) : null
           }
         />
