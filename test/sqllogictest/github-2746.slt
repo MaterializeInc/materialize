@@ -104,28 +104,28 @@ Explained Query:
             delta_stage[1]
               closure
                 project=(#0)
-                filter=(((#2{l_receiptdate} = 1997-07-06) OR (date_to_timestamp(#1{l_commitdate}) = (#3{o_orderdate} - 7 days))))
-              lookup={ relation=2, key=[#0] }
-              stream={ key=[#2], thinning=(#0, #1) }
-            delta_stage[0]
+                filter=(((#3{l_receiptdate} = 1997-07-06) OR (date_to_timestamp(#2{l_commitdate}) = (#1{o_orderdate} - 7 days))))
               lookup={ relation=1, key=[] }
               stream={ key=[], thinning=(#0, #1) }
+            delta_stage[0]
+              lookup={ relation=2, key=[#0] }
+              stream={ key=[#0], thinning=() }
             source={ relation=0, raw }
           ArrangeBy
-            raw=true
-            Get::Collection materialize.public.lineitem
-              project=(#1, #2)
-              raw=true
-          ArrangeBy
             input_key=[#0]
-            raw=false
-            arrangements[0]={ key=[], permutation=id, thinning=(#0) }
+            raw=true
             Reduce::Distinct
               key_plan=id
               val_plan
                 project=()
               Get::PassArrangements l0
                 raw=true
+          ArrangeBy
+            raw=true
+            arrangements[0]={ key=[], permutation=id, thinning=(#0, #1) }
+            Get::Collection materialize.public.lineitem
+              project=(#1, #2)
+              raw=true
           ArrangeBy
             raw=true
             arrangements[0]={ key=[#0], permutation=id, thinning=(#1) }

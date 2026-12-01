@@ -958,34 +958,35 @@ EOF
 #
 
 query T multiline
-EXPLAIN OPTIMIZED PLAN WITH(types, no fast path, humanized expressions) AS VERBOSE TEXT FOR SELECT a1.col_not_null, a2.col_not_null FROM int_table AS a1 LEFT JOIN int_table AS a2 ON TRUE;
+EXPLAIN OPTIMIZED PLAN WITH(types, no fast path, humanized expressions) AS VERBOSE TEXT FOR SELECT a1.col_not_null, a2.col_not_null FROM int_table AS a1 LEFT JOIN int_table AS a2 ON a1.col_null = a2.col_null;
 ----
 Explained Query:
   With
     cte l0 =
-      CrossJoin type=differential // { types: "(r_int32?, r_int32, r_int32)" }
-        ArrangeBy keys=[[]] // { types: "(r_int32?, r_int32)" }
+      ArrangeBy keys=[[#0{col_null}]] // { types: "(r_int32, r_int32)" }
+        Filter (#0{col_null}) IS NOT NULL // { types: "(r_int32, r_int32)" }
           ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
-        ArrangeBy keys=[[]] // { types: "(r_int32)" }
-          Project (#1{col_not_null}) // { types: "(r_int32)" }
-            ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
+    cte l1 =
+      Project (#0{col_null}, #1{col_not_null}, #3{col_not_null}) // { types: "(r_int32, r_int32, r_int32)" }
+        Join on=(#0{col_null} = #2{col_null}) type=differential // { types: "(r_int32, r_int32, r_int32, r_int32)" }
+          Get l0 // { types: "(r_int32, r_int32)" }
+          Get l0 // { types: "(r_int32, r_int32)" }
   Return // { types: "(r_int32, r_int32?)" }
     Union // { types: "(r_int32, r_int32?)" }
+      Map (null) // { types: "(r_int32, r_int32?)" }
+        Union // { types: "(r_int32)" }
+          Negate // { types: "(r_int32)" }
+            Project (#1{col_not_null}) // { types: "(r_int32)" }
+              Join on=(#0{col_null} = #2{col_null}) type=differential // { types: "(r_int32, r_int32, r_int32)" }
+                Get l0 // { types: "(r_int32, r_int32)" }
+                ArrangeBy keys=[[#0{col_null}]] // { types: "(r_int32)" }
+                  Distinct project=[#0{col_null}] // { types: "(r_int32)" }
+                    Project (#0{col_null}) // { types: "(r_int32)" }
+                      Get l1 // { types: "(r_int32, r_int32, r_int32)" }
+          Project (#1{col_not_null}) // { types: "(r_int32)" }
+            ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
       Project (#1{col_not_null}, #2{col_not_null}) // { types: "(r_int32, r_int32)" }
-        Get l0 // { types: "(r_int32?, r_int32, r_int32)" }
-      Project (#1{col_not_null}, #4) // { types: "(r_int32, r_int32?)" }
-        Map (null) // { types: "(r_int32?, r_int32, r_int32?, r_int32, r_int32?)" }
-          Join on=(#0{col_null} = #2{col_null} AND #1{col_not_null} = #3{col_not_null}) type=differential // { types: "(r_int32?, r_int32, r_int32?, r_int32)" }
-            ArrangeBy keys=[[#0{col_null}, #1{col_not_null}]] // { types: "(r_int32?, r_int32)" }
-              Union // { types: "(r_int32?, r_int32)" }
-                Negate // { types: "(r_int32?, r_int32)" }
-                  Distinct project=[#0{col_null}, #1{col_not_null}] // { types: "(r_int32?, r_int32)" }
-                    Project (#0{col_null}, #1{col_not_null}) // { types: "(r_int32?, r_int32)" }
-                      Get l0 // { types: "(r_int32?, r_int32, r_int32)" }
-                Distinct project=[#0{col_null}, #1{col_not_null}] // { types: "(r_int32?, r_int32)" }
-                  ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
-            ArrangeBy keys=[[#0{col_null}, #1{col_not_null}]] // { types: "(r_int32?, r_int32)" }
-              ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
+        Get l1 // { types: "(r_int32, r_int32, r_int32)" }
 
 Source materialize.public.int_table
 
@@ -994,49 +995,39 @@ Target cluster: quickstart
 EOF
 
 query T multiline
-EXPLAIN OPTIMIZED PLAN WITH(types, no fast path, humanized expressions) AS VERBOSE TEXT FOR SELECT a1.col_not_null, a2.col_not_null FROM int_table AS a1 FULL OUTER JOIN int_table AS a2 ON TRUE;
+EXPLAIN OPTIMIZED PLAN WITH(types, no fast path, humanized expressions) AS VERBOSE TEXT FOR SELECT a1.col_not_null, a2.col_not_null FROM int_table AS a1 FULL OUTER JOIN int_table AS a2 ON a1.col_null = a2.col_null;
 ----
 Explained Query:
   With
     cte l0 =
-      ArrangeBy keys=[[]] // { types: "(r_int32?, r_int32)" }
-        ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
+      ArrangeBy keys=[[#0{col_null}]] // { types: "(r_int32, r_int32)" }
+        Filter (#0{col_null}) IS NOT NULL // { types: "(r_int32, r_int32)" }
+          ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
     cte l1 =
-      CrossJoin type=differential // { types: "(r_int32?, r_int32, r_int32?, r_int32)" }
-        Get l0 // { types: "(r_int32?, r_int32)" }
-        Get l0 // { types: "(r_int32?, r_int32)" }
+      Project (#0{col_null}, #1{col_not_null}, #3{col_not_null}) // { types: "(r_int32, r_int32, r_int32)" }
+        Join on=(#0{col_null} = #2{col_null}) type=differential // { types: "(r_int32, r_int32, r_int32, r_int32)" }
+          Get l0 // { types: "(r_int32, r_int32)" }
+          Get l0 // { types: "(r_int32, r_int32)" }
     cte l2 =
-      Distinct project=[#0{col_null}, #1{col_not_null}] // { types: "(r_int32?, r_int32)" }
-        ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
-    cte l3 =
-      ArrangeBy keys=[[#0{col_null}, #1{col_not_null}]] // { types: "(r_int32?, r_int32)" }
-        ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
+      Map (null) // { types: "(r_int32, r_int32?)" }
+        Union // { types: "(r_int32)" }
+          Negate // { types: "(r_int32)" }
+            Project (#1{col_not_null}) // { types: "(r_int32)" }
+              Join on=(#0{col_null} = #2{col_null}) type=differential // { types: "(r_int32, r_int32, r_int32)" }
+                Get l0 // { types: "(r_int32, r_int32)" }
+                ArrangeBy keys=[[#0{col_null}]] // { types: "(r_int32)" }
+                  Distinct project=[#0{col_null}] // { types: "(r_int32)" }
+                    Project (#0{col_null}) // { types: "(r_int32)" }
+                      Get l1 // { types: "(r_int32, r_int32, r_int32)" }
+          Project (#1{col_not_null}) // { types: "(r_int32)" }
+            ReadStorage materialize.public.int_table // { types: "(r_int32?, r_int32)" }
   Return // { types: "(r_int32?, r_int32?)" }
     Union // { types: "(r_int32?, r_int32?)" }
-      Project (#1{col_not_null}, #3{col_not_null}) // { types: "(r_int32, r_int32)" }
-        Get l1 // { types: "(r_int32?, r_int32, r_int32?, r_int32)" }
-      Project (#1{col_not_null}, #4) // { types: "(r_int32, r_int32?)" }
-        Map (null) // { types: "(r_int32?, r_int32, r_int32?, r_int32, r_int32?)" }
-          Join on=(#0{col_null} = #2{col_null} AND #1{col_not_null} = #3{col_not_null}) type=differential // { types: "(r_int32?, r_int32, r_int32?, r_int32)" }
-            ArrangeBy keys=[[#0{col_null}, #1{col_not_null}]] // { types: "(r_int32?, r_int32)" }
-              Union // { types: "(r_int32?, r_int32)" }
-                Negate // { types: "(r_int32?, r_int32)" }
-                  Distinct project=[#0{col_null}, #1{col_not_null}] // { types: "(r_int32?, r_int32)" }
-                    Project (#0{col_null}, #1{col_not_null}) // { types: "(r_int32?, r_int32)" }
-                      Get l1 // { types: "(r_int32?, r_int32, r_int32?, r_int32)" }
-                Get l2 // { types: "(r_int32?, r_int32)" }
-            Get l3 // { types: "(r_int32?, r_int32)" }
-      Project (#4, #1{col_not_null}) // { types: "(r_int32?, r_int32)" }
-        Map (null) // { types: "(r_int32?, r_int32, r_int32?, r_int32, r_int32?)" }
-          Join on=(#0{col_null} = #2{col_null} AND #1{col_not_null} = #3{col_not_null}) type=differential // { types: "(r_int32?, r_int32, r_int32?, r_int32)" }
-            ArrangeBy keys=[[#0{col_null}, #1{col_not_null}]] // { types: "(r_int32?, r_int32)" }
-              Union // { types: "(r_int32?, r_int32)" }
-                Negate // { types: "(r_int32?, r_int32)" }
-                  Distinct project=[#0{col_null}, #1{col_not_null}] // { types: "(r_int32?, r_int32)" }
-                    Project (#2{col_null}, #3{col_not_null}) // { types: "(r_int32?, r_int32)" }
-                      Get l1 // { types: "(r_int32?, r_int32, r_int32?, r_int32)" }
-                Get l2 // { types: "(r_int32?, r_int32)" }
-            Get l3 // { types: "(r_int32?, r_int32)" }
+      Project (#1, #0{col_not_null}) // { types: "(r_int32?, r_int32)" }
+        Get l2 // { types: "(r_int32, r_int32?)" }
+      Get l2 // { types: "(r_int32, r_int32?)" }
+      Project (#1{col_not_null}, #2{col_not_null}) // { types: "(r_int32, r_int32)" }
+        Get l1 // { types: "(r_int32, r_int32, r_int32)" }
 
 Source materialize.public.int_table
 
