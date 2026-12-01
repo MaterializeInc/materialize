@@ -104,3 +104,4 @@
 | Remove the branch-added clusterd frontier publisher queue test, retaining the live frontier workflows and storage history tests | Approved and committed | 113 |
 | Remove the branch-added workload label unit fixture, retaining the inherited live workload-class metrics workflow | Approved and committed | 43 |
 | Remove two mocked retirement argument-validation tests, preserving CLI guards, wrong-generation protection, and live retirement coverage | Approved and committed | 46 |
+| Remove branch-added query timeline windows testdrive scenario, keeping the inherited replica-less transaction and retain-history fixtures and dedicated live protection workflow | Approved and committed | 116 |
