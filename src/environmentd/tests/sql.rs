@@ -6137,10 +6137,9 @@ async fn test_timeline_hold_coalescing_fresh_reads_and_restart() {
                 .unwrap()
                 .get::<_, i64>(0);
             assert_eq!(count, generation * 3);
-            writer
-                .batch_execute("DROP INDEX v_idx; DROP VIEW v; DROP TABLE fresh;")
-                .await
-                .unwrap();
+            for statement in ["DROP INDEX v_idx", "DROP VIEW v", "DROP TABLE fresh"] {
+                writer.batch_execute(statement).await.unwrap();
+            }
         }
     })
     .await
