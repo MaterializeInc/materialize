@@ -879,7 +879,7 @@ async fn try_commit_batch(
     let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
     let last = match retrieve_upper_from_snapshots(&mut snapshots) {
         Ok(last) => last,
-        Err(e) => return (table, RetryResult::FatalErr(e.into())),
+        Err(e) => return (table, RetryResult::RetryableErr(e.into())),
     };
     if let Some((last_frontier, last_id, last_version)) = last {
         // Just in case the sink was recreated, check both sink ID and version to see if it was us.
