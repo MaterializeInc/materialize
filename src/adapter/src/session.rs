@@ -433,6 +433,8 @@ impl Session {
 
     /// Starts either a single statement or implicit transaction based on the
     /// number of statements, but only if no transaction has been started already.
+    /// A `Started` transaction is upgraded to an implicit one for more than one
+    /// statement, like PostgreSQL's `BeginImplicitTransactionBlock`.
     pub fn start_transaction_implicit(&mut self, wall_time: DateTime<Utc>, stmts: usize) {
         if let TransactionStatus::Default = self.transaction {
             let id = self.next_transaction_id;
@@ -451,6 +453,14 @@ impl Session {
                 n if n > 1 => self.transaction = TransactionStatus::InTransactionImplicit(txn),
                 _ => {}
             }
+        } else if stmts > 1 {
+            // An unsynced extended-protocol message leaves the session `Started`. Kept that way,
+            // each statement of a multi-statement query runs as if it were alone, and a second
+            // DDL tries to take the DDL lock that the first one still holds.
+            self.transaction = match std::mem::take(&mut self.transaction) {
+                TransactionStatus::Started(txn) => TransactionStatus::InTransactionImplicit(txn),
+                other => other,
+            };
         }
     }
 
@@ -1234,8 +1244,9 @@ pub enum TransactionStatus {
     /// may be upgraded into multi-statement implicit query (see [`Self::InTransactionImplicit`]).
     /// Additionally, some statements may trigger an eager commit of the implicit transaction,
     /// see: <https://git.postgresql.org/gitweb/?p=postgresql.git&a=commitdiff&h=f92944137>. In
-    /// Materialize we never upgrade it. We eagerly commit it unless it can take on further
-    /// statements of the same pipeline, see [`Self::may_span_pipeline`].
+    /// Materialize we upgrade it the same way (see [`Session::start_transaction_implicit`]),
+    /// but eagerly commit it unless it can take on further statements of the same pipeline,
+    /// see [`Self::may_span_pipeline`].
     Started(Transaction),
     /// Currently in a transaction issued from a `BEGIN`. Matches `TBLOCK_INPROGRESS`.
     InTransaction(Transaction),
