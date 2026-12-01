@@ -240,9 +240,9 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
         materialize_arrow_schema: &Arc<ArrowSchema>,
     ) -> anyhow::Result<Self> {
         let Some((_, equality_indices)) = &connection.key_desc_and_indices else {
-            return Err(anyhow::anyhow!(
+            return Err(unrecoverable(anyhow!(
                 "Iceberg sink requires key columns for equality deletes"
-            ));
+            )));
         };
 
         let equality_ids = equality_ids_for_indices(
@@ -881,7 +881,7 @@ async fn try_commit_batch(
     let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
     let last = match retrieve_upper_from_snapshots(&mut snapshots) {
         Ok(last) => last,
-        Err(e) => return (table, RetryResult::RetryableErr(anyhow!(e))),
+        Err(e) => return (table, RetryResult::FatalErr(unrecoverable(e))),
     };
     if let Some((last_frontier, last_id, last_version)) = last {
         // Just in case the sink was recreated, check both sink ID and version to see if it was us.
@@ -902,14 +902,14 @@ async fn try_commit_batch(
             // We've been superseded by a new version of the sink.
             return (
                 table,
-                RetryResult::FatalErr(anyhow!(
+                RetryResult::FatalErr(unrecoverable(anyhow!(
                     "Iceberg table '{}' has been modified by another writer \
                     with version {}. Current sink version: {}. \
                     Frontiers may be out of sync, aborting to avoid data loss.",
                     conn_table,
                     last_version,
                     sink_version,
-                )),
+                ))),
             );
         }
 
@@ -1103,12 +1103,32 @@ struct SchemaMismatchError {
     mismatch: String,
 }
 
-/// Load an existing Iceberg table or create it if it doesn't exist.
-/// The sink's input is compacted past the frontier last committed to the table.
+/// Marks an error that a restart cannot clear, because the sink would read the
+/// same definition and table state and fail the same way.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct OvercompactedError(String);
+#[error(transparent)]
+struct Unrecoverable(anyhow::Error);
 
+fn unrecoverable(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    Unrecoverable(error.into()).into()
+}
+
+/// The status an operator reports for `error`.
+fn error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    let update = if error.is::<Unrecoverable>() {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Iceberg,
+    }
+}
+
+/// Load an existing Iceberg table or create it if it doesn't exist.
 async fn load_or_create_table(
     catalog: &dyn Catalog,
     namespace: String,
@@ -1125,11 +1145,10 @@ async fn load_or_create_table(
             // TODO: Add proper schema evolution/validation to ensure compatibility
             let current_schema = table.metadata().current_schema();
             if let Some(mismatch) = schema_mismatch(current_schema, schema) {
-                return Err(SchemaMismatchError {
+                return Err(unrecoverable(SchemaMismatchError {
                     table_name,
                     mismatch,
-                }
-                .into());
+                }));
             }
             Ok(table)
         }
@@ -1380,7 +1399,7 @@ fn mint_batch_descriptions<'scope>(
             *table_ready_capset = CapabilitySet::new();
 
             let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
-            let resume = retrieve_upper_from_snapshots(&mut snapshots)?;
+            let resume = retrieve_upper_from_snapshots(&mut snapshots).map_err(unrecoverable)?;
             let (resume_upper, resume_version) = match resume {
                 Some((f, _, v)) => (f, v),
                 None => (Antichain::from_elem(Timestamp::minimum()), 0),
@@ -1413,11 +1432,15 @@ fn mint_batch_descriptions<'scope>(
                 // This would normally be an assertion but because it can happen after a
                 // Materialize backup/restore we log an error so that it appears on Sentry but
                 // leaves the rest of the objects in the cluster unaffected.
-                return Err(OvercompactedError(err).into());
+                return Err(unrecoverable(anyhow!("{err}")));
             };
 
             if resume_version > sink_version {
-                anyhow::bail!("Fenced off by newer sink version: resume_version {}, sink_version {}", resume_version, sink_version);
+                return Err(unrecoverable(anyhow!(
+                    "Fenced off by newer sink version: resume_version {}, sink_version {}",
+                    resume_version,
+                    sink_version
+                )));
             }
 
             let mut initialized = false;
@@ -1579,20 +1602,7 @@ fn mint_batch_descriptions<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| {
-        let message = format!("{}", error.display_with_causes());
-        let update = if error.is::<SchemaMismatchError>() || error.is::<OvercompactedError>() {
-            // A restart would load the same table and fail the same way.
-            HealthStatusUpdate::suspending(message, None)
-        } else {
-            HealthStatusUpdate::halting(message, None)
-        };
-        HealthStatusMessage {
-            id: None,
-            update,
-            namespace: StatusNamespace::Iceberg,
-        }
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (
         batch_desc_stream,
         table_ready_stream,
@@ -1806,7 +1816,8 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                         materialize_arrow_schema.as_ref(),
                         current_schema.as_ref(),
                     )
-                    .context("Failed to merge Materialize metadata into Iceberg schema")?,
+                    .context("Failed to merge Materialize metadata into Iceberg schema")
+                    .map_err(unrecoverable)?,
                 );
 
                 // A catalog that manages where data files live advertises it through
@@ -2085,11 +2096,7 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
             })
         });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (output_stream, statuses, button.press_on_drop())
 }
 
@@ -2199,6 +2206,25 @@ mod tests {
     use mz_storage_types::sinks::ICEBERG_UINT64_DECIMAL_PRECISION;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn error_status_suspends_only_unrecoverable_errors() {
+        use crate::healthcheck::StallAction;
+
+        let wrapped = Err::<(), _>(unrecoverable(anyhow!("fenced")))
+            .context("failed to commit batch")
+            .unwrap_err();
+        assert_eq!(
+            error_status(&wrapped).update.stall_action(),
+            StallAction::Suspend
+        );
+        assert_eq!(
+            error_status(&anyhow!("catalog unreachable"))
+                .update
+                .stall_action(),
+            StallAction::Restart
+        );
+    }
 
     /// The URI a data file is committed under, as the manifest records it.
     fn manifest_uri(configured_path: Option<&str>, location: &str) -> String {
@@ -3384,11 +3410,7 @@ fn commit_to_iceberg<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
 
     (statuses, button.press_on_drop())
 }
@@ -3465,7 +3487,8 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
                 Err(err) => {
                     let error_stream = std::iter::once(HealthStatusMessage {
                         id: None,
-                        update: HealthStatusUpdate::halting(
+                        // The schemas depend only on the sink's definition.
+                        update: HealthStatusUpdate::suspending(
                             format!("{}", err.display_with_causes()),
                             None,
                         ),

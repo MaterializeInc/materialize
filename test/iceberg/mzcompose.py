@@ -725,10 +725,16 @@ def workflow_fenced_writer(c: Composition) -> None:
         assert status_rows, "fence_sink not found in mz_sink_statuses"
         status, error = status_rows[0]
         if status != "running" and ("another writer" in error or "Fenced off" in error):
-            return
+            break
         if time.time() > deadline:
             raise AssertionError(f"sink not fenced: status={status!r} error={error!r}")
         time.sleep(1)
+
+    # A restart reads the same newer version, so the sink must not restart.
+    logs = c.invoke("logs", "materialized", capture=True)
+    assert re.search(
+        r"suspending \S+ because of: .*(another writer|Fenced off)", logs.stdout
+    ), "fenced sink dataflow was not suspended"
 
 
 def workflow_prefix_writer(c: Composition) -> None:
