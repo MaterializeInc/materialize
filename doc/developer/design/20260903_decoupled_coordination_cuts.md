@@ -91,3 +91,4 @@
 | Remove three branch-added catalog creation-time read-permission tests, retaining fresh-bound DDL replay and durable read-protection coverage | Approved and committed | 1077 |
 | Remove eight synthetic compute-client partition and channel tests, retaining the two inherited peek response tests | Approved and committed | 496 |
 | Remove three branch-added catalog replica configuration tests for compute and storage, retaining production configuration derivation | Approved and committed | 468 |
+| Remove three branch-added live-input as-of conflict tests and their private helper, preserving the table-driven selection suite | Approved and committed | 119 |
