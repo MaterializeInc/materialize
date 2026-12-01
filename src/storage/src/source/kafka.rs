@@ -834,6 +834,11 @@ fn render_reader<'scope>(
                         };
                         for (_, update) in updates {
                             if let MetadataUpdate::DefiniteError(error) = update {
+                                // Replaces the halting status, whose advice no longer applies.
+                                consumer_setup.report_health(
+                                    StatusNamespace::Kafka,
+                                    HealthStatusUpdate::stalled(error.to_string(), None),
+                                );
                                 consumer_setup
                                     .emit_definite_error(&data_cap, error.error)
                                     .await;
@@ -1424,24 +1429,14 @@ impl PartitionConsumer {
     }
 }
 
-/// The number of librdkafka errors a reader consumer keeps between drains.
-///
-/// librdkafka reports errors while the reader is not draining them, during rehydration and under
-/// backpressure, so the channel must be bounded. The value is arbitrary.
-///
-/// A full channel drops new errors, which delays the reader's reaction to them but does not
-/// prevent it. librdkafka suppresses an identical broker failure for 30 seconds and then reports
-/// it again, and by then a running reader has drained the channel. A fetch error cannot be dropped
-/// during rehydration, because partitions are assigned only after it finishes.
-const READER_ERROR_CAPACITY: usize = 64;
-
 /// An implementation of [`ConsumerContext`] that forwards statistics to the
 /// worker
 struct GlueConsumerContext {
     notificator: Arc<Notify>,
     stats_tx: crossbeam_channel::Sender<Jsonb>,
     inner: MzClientContext,
-    /// The errors `inner` records, at most [`READER_ERROR_CAPACITY`] of them.
+    errors_tx: crossbeam_channel::Sender<MzKafkaError>,
+    /// The errors librdkafka delivered through [`ClientContext::error`].
     errors: crossbeam_channel::Receiver<MzKafkaError>,
 }
 
@@ -1464,7 +1459,18 @@ impl ClientContext for GlueConsumerContext {
         self.inner.log(level, fac, log_message)
     }
     fn error(&self, error: rdkafka::error::KafkaError, reason: &str) {
-        self.inner.error(error, reason)
+        // NOTE: Errors are collected here and not in `log`. librdkafka calls `log` from its own
+        // threads at any time, including while the reader is not running, which would grow the
+        // channel without bound. It calls `error` only from `Consumer::poll`, so the reader
+        // drains what a poll delivered before it polls again.
+        let recorded = reason
+            .parse()
+            .unwrap_or_else(|()| MzKafkaError::Internal(reason.to_owned()));
+        self.errors_tx
+            .send(recorded)
+            .expect("context owns the receiver");
+        // `inner.error` would parse `reason` again for a receiver that no longer exists.
+        warn!(target: "librdkafka", "error: {}: {}", error, reason);
     }
 }
 
@@ -1597,7 +1603,7 @@ impl ReaderConsumerSetup {
 
     async fn create(&self) -> Result<Arc<ReaderConsumer>, ContextCreationError> {
         let config_set = self.config.config.config_set();
-        let (inner, errors) = MzClientContext::with_bounded_errors(READER_ERROR_CAPACITY);
+        let (errors_tx, errors) = crossbeam_channel::unbounded();
         let consumer: ReaderConsumer = self
             .connection
             .create_with_context(
@@ -1605,7 +1611,8 @@ impl ReaderConsumerSetup {
                 GlueConsumerContext {
                     notificator: Arc::clone(&self.notificator),
                     stats_tx: self.stats_tx.clone(),
-                    inner,
+                    inner: MzClientContext::default(),
+                    errors_tx,
                     errors,
                 },
                 &btreemap! {
