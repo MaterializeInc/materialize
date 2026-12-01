@@ -122,8 +122,8 @@ pub fn describe(
         sql_impl_resolved_ids: Arc::new(Mutex::new(ResolvedIds::empty())),
     };
 
-    // Describing a statement can already evaluate constant expressions, for
-    // example `EXECUTE` parameters and constant `LIMIT`s.
+    // Describing a statement can evaluate constant expressions, for example
+    // `EXECUTE` parameters and constant `LIMIT`s, so this check cannot wait for `plan`.
     require_unsafe_functions_flag(&scx, resolved_ids)?;
 
     let desc = match stmt {
