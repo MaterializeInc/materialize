@@ -197,6 +197,19 @@ steps:
           - ./ci/plugins/scratch-aws-access: ~
         artifact_paths: [sbom.json, inspector-results.json]
 
+  - id: malware-scan
+    label: ":mag: ClamAV scan of customer images"
+    command: bin/ci-builder run stable bin/pyactivate -m ci.deploy.malware_scan
+    depends_on: [build-x86_64, build-aarch64]
+    env:
+      CI_MALWARE_SCAN: "1"
+    timeout_in_minutes: 60
+    artifact_paths: [malware-scan/*.log]
+    agents:
+      queue: linux-x86_64
+    coverage: skip
+    sanitizer: skip
+
   - id: miri-test
     topics: [kafka, mysql, postgres]
     label: ":rust: Miri test (full)"
