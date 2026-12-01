@@ -244,6 +244,7 @@ mod metric_sink;
 mod privatelink_status;
 mod sql;
 mod validity;
+mod workload_admission;
 
 /// Boxes a coordinator dispatcher while bounding its inline state.
 fn box_dispatcher<'a, F>(future: F) -> LocalBoxFuture<'a, ()>
@@ -2704,6 +2705,14 @@ impl Coordinator {
         for (cw, policies) in policies_to_set {
             self.initialize_read_policies(&policies, cw).await;
         }
+
+        // Catalog open can pack the size rows before
+        // `cluster_family_allowed_workloads` takes its configured value, for
+        // example a value set only through system parameter defaults.
+        builtin_table_updates.extend(
+            self.catalog_mut()
+                .repack_replica_sizes_if_family_workloads_changed(),
+        );
 
         debug!("startup: coordinator init: bootstrap: initializing migrated builtin tables");
         // When 0dt is enabled, we create new shards for any migrated builtin storage collections.

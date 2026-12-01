@@ -23,6 +23,7 @@ use mz_compute_client::controller::PeekNotification;
 use mz_compute_client::protocol::command::PeekTarget;
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::{DataflowDescription, IndexImport};
+use mz_controller::clusters::WorkloadClass;
 use mz_expr::explain::{HumanizedExplain, HumanizerMode, fmt_text_constant_rows};
 use mz_expr::{
     EvalError, Id, MirRelationExpr, MirScalarExpr, OptimizedMirRelationExpr, RowSetFinishing,
@@ -756,8 +757,17 @@ impl crate::coord::Coordinator {
         max_result_size: u64,
         max_query_result_size: Option<u64>,
         watch_set: Option<WatchSetCreation>,
+        workload: WorkloadClass,
     ) -> Result<ExecuteResponse, AdapterError> {
         let issue = || {
+            // Registration checked the workload off the coordinator loop, and a
+            // replica admitted since then cannot see this peek's dataflow.
+            self.ensure_cluster_allows_running_workload(
+                compute_instance,
+                workload,
+                &conn_id,
+                "run SELECT",
+            )?;
             if let Some(ws) = watch_set {
                 self.install_peek_watch_sets(conn_id, ws)
                     .map_err(AdapterError::concurrent_dependency_drop_from_compute_lookup_error)?;
@@ -859,6 +869,16 @@ impl crate::coord::Coordinator {
                         e: AdapterError| {
             let _ = tx.send(Err(e));
         };
+
+        if let Err(e) = self.ensure_cluster_allows_running_workload(
+            compute_instance,
+            WorkloadClass::ComputeInteractive,
+            &conn_id,
+            "run COPY TO",
+        ) {
+            send_err(tx, e);
+            return;
+        }
 
         // Install watch sets for statement lifecycle logging if enabled.
         // If this fails, we just send the error back. The frontend will handle logging

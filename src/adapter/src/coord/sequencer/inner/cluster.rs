@@ -269,6 +269,57 @@ impl Coordinator {
             }
         }
 
+        // An `ALTER` that creates replicas must use sizes that allow the
+        // workloads already on the cluster. The controller's replica creation
+        // does not check workloads. The guards must outlive the catalog changes
+        // below.
+        let _admitting = if let Managed(new_managed) = &new_config.variant {
+            let (target, adds_replicas) = match &config.variant {
+                Managed(old_managed) => {
+                    let in_flight = old_managed
+                        .reconfiguration
+                        .as_ref()
+                        .filter(|record| record.is_in_progress())
+                        .map(|record| &record.target);
+                    let target = folded_reconfiguration_target(in_flight, new_managed, options);
+                    let realized = old_managed.realized_reconfiguration_target();
+                    let realized_replicas = cluster
+                        .replicas()
+                        .filter(|replica| {
+                            matches!(
+                                &replica.config.location,
+                                ReplicaLocation::Managed(location) if location.size == realized.size
+                            )
+                        })
+                        .count();
+                    let adds_replicas = reconfiguration_creates_replicas(
+                        &realized,
+                        usize::cast_from(realized.replication_factor) <= realized_replicas,
+                        in_flight,
+                        &target,
+                    ) || !matches!(options.auto_scaling_strategy, Unchanged);
+                    (target, adds_replicas)
+                }
+                Unmanaged => (
+                    folded_reconfiguration_target(None, new_managed, options),
+                    true,
+                ),
+            };
+            let hydration_size = new_managed
+                .auto_scaling_strategy
+                .as_ref()
+                .and_then(|strategy| strategy.on_hydration.as_ref())
+                .map(|on_hydration| on_hydration.hydration_size.as_str());
+            let sizes = std::iter::once(target.size.as_str())
+                .chain(hydration_size)
+                .filter(|_| adds_replicas);
+            sizes
+                .map(|size| self.ensure_size_allows_cluster_workloads(cluster_id, size, session))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+
         match &options.workload_class {
             Set(wc) => new_config.workload_class.clone_from(wc),
             Reset => new_config.workload_class = None,
@@ -512,8 +563,6 @@ impl Coordinator {
         strategy: &AlterClusterPlanStrategy,
         validity: PlanValidity,
     ) -> Result<StageResult<Box<ClusterStage>>, AdapterError> {
-        use mz_sql::plan::AlterOptionParameter::Unchanged;
-
         let ClusterVariant::Managed(new_managed) = &new_config.variant else {
             return Err(AdapterError::Internal(
                 "reshape_alter_cluster_managed requires a managed target config".into(),
@@ -534,27 +583,10 @@ impl Coordinator {
                 .cloned(),
             ClusterVariant::Unmanaged => None,
         };
-        let new_target = ReconfigurationTarget {
-            size: new_managed.size.clone(),
-            replication_factor: new_managed.replication_factor,
-            availability_zones: new_managed.availability_zones.clone(),
-            logging: new_managed.logging.clone(),
-            arrangement_compression: new_managed.arrangement_compression,
-        };
-        let unchanged = ReconfigurationDimensionsUnchanged {
-            size: matches!(options.size, Unchanged),
-            replication_factor: matches!(options.replication_factor, Unchanged),
-            availability_zones: matches!(options.availability_zones, Unchanged),
-            // The two logging options fold independently, so a debugging-only
-            // `ALTER` cannot revert an in-flight interval change (or vice versa).
-            log_logging: matches!(options.introspection_debugging, Unchanged),
-            interval: matches!(options.introspection_interval, Unchanged),
-            arrangement_compression: matches!(options.arrangement_compression, Unchanged),
-        };
-        let target = fold_reconfiguration_target(
+        let target = folded_reconfiguration_target(
             in_flight.as_ref().map(|r| &r.target),
-            new_target,
-            unchanged,
+            new_managed,
+            options,
         );
 
         // Validate the target up front, so a bad reshape errors at `ALTER` time
@@ -1321,6 +1353,7 @@ impl Coordinator {
             if_not_exists,
         }: CreateClusterReplicaPlan,
     ) -> Result<ExecuteResponse, AdapterError> {
+        let mut admitting = None;
         // Choose default AZ if necessary
         let (compute, location) = match config {
             mz_sql::plan::ReplicaConfig::Unorchestrated {
@@ -1348,6 +1381,9 @@ impl Coordinator {
                     }
                     None => None,
                 };
+                // Held until the catalog change below commits.
+                admitting =
+                    Some(self.ensure_size_allows_cluster_workloads(cluster_id, &size, session)?);
                 let location = mz_catalog::durable::ReplicaLocation::Managed {
                     // The user-pinned `AVAILABILITY ZONE`, if any, as a zero- or
                     // one-element list.
@@ -1444,7 +1480,10 @@ impl Coordinator {
             reason: ReplicaCreateDropReason::Manual,
         }];
 
-        match self.catalog_transact(Some(session), ops).await {
+        let result = self.catalog_transact(Some(session), ops).await;
+        // Registrations against the older catalog now fail and recheck.
+        drop(admitting);
+        match result {
             Ok(()) => {
                 // The commit made the new replica visible in the catalog, so
                 // the check sees the updated replica count.
@@ -1924,6 +1963,63 @@ fn alter_changes_reconfiguration_target(options: &PlanClusterOption) -> bool {
         || !matches!(arrangement_compression, Unchanged)
 }
 
+/// Whether converging on `target` creates replicas beyond those of the
+/// in-flight target, or of the realized shape when nothing is in flight.
+///
+/// Any change to the per-replica shape creates replacement replicas. Lowering
+/// the replication factor creates none, and neither does cancelling back to
+/// the realized shape while `realized_replicas_present`. Admission must not
+/// count those, or owners could not suspend or revert a cluster whose
+/// grandfathered objects its size no longer allows.
+///
+/// NOTE: A forced resize removes the realized replicas a tick before it
+/// advances the realized shape. Cancelling in that window recreates the
+/// realized replicas, so it creates replicas.
+fn reconfiguration_creates_replicas(
+    realized: &ReconfigurationTarget,
+    realized_replicas_present: bool,
+    in_flight: Option<&ReconfigurationTarget>,
+    target: &ReconfigurationTarget,
+) -> bool {
+    if in_flight.is_some() && target == realized {
+        return !realized_replicas_present;
+    }
+    let current = in_flight.unwrap_or(realized);
+    let reshapes = ReconfigurationTarget {
+        replication_factor: current.replication_factor,
+        ..target.clone()
+    } != *current;
+    reshapes || target.replication_factor > current.replication_factor
+}
+
+/// Returns the reconfiguration target that an `ALTER` producing `new_managed`
+/// converges on, folded onto any in-flight target.
+fn folded_reconfiguration_target(
+    in_flight: Option<&ReconfigurationTarget>,
+    new_managed: &ClusterVariantManaged,
+    options: &PlanClusterOption,
+) -> ReconfigurationTarget {
+    use mz_sql::plan::AlterOptionParameter::Unchanged;
+    let new_target = ReconfigurationTarget {
+        size: new_managed.size.clone(),
+        replication_factor: new_managed.replication_factor,
+        availability_zones: new_managed.availability_zones.clone(),
+        logging: new_managed.logging.clone(),
+        arrangement_compression: new_managed.arrangement_compression,
+    };
+    let unchanged = ReconfigurationDimensionsUnchanged {
+        size: matches!(options.size, Unchanged),
+        replication_factor: matches!(options.replication_factor, Unchanged),
+        availability_zones: matches!(options.availability_zones, Unchanged),
+        // The two logging options fold independently, so a debugging-only
+        // `ALTER` cannot revert an in-flight interval change (or vice versa).
+        log_logging: matches!(options.introspection_debugging, Unchanged),
+        interval: matches!(options.introspection_interval, Unchanged),
+        arrangement_compression: matches!(options.arrangement_compression, Unchanged),
+    };
+    fold_reconfiguration_target(in_flight, new_target, unchanged)
+}
+
 /// Fold a new `ALTER` onto an in-flight reconfiguration target.
 ///
 /// `new_target` was built against the *realized* config, so any dimension the
@@ -2159,5 +2255,100 @@ mod tests {
                 interval: Some(Duration::from_secs(5)),
             }
         );
+    }
+
+    #[mz_ore::test]
+    fn reconfiguration_creates_replicas_for_shape_changes() {
+        let realized = target("restricted", 1, &[], false);
+        let mut interval = realized.clone();
+        interval.logging.interval = Some(Duration::from_secs(5));
+        assert!(reconfiguration_creates_replicas(
+            &realized, true, None, &interval
+        ));
+        let debugging = target("restricted", 1, &[], true);
+        assert!(reconfiguration_creates_replicas(
+            &realized, true, None, &debugging
+        ));
+        let azs = target("restricted", 1, &["az1"], false);
+        assert!(reconfiguration_creates_replicas(
+            &realized, true, None, &azs
+        ));
+        let compression = ReconfigurationTarget {
+            arrangement_compression: true,
+            ..realized.clone()
+        };
+        assert!(reconfiguration_creates_replicas(
+            &realized,
+            true,
+            None,
+            &compression
+        ));
+        let grown = target("restricted", 2, &[], false);
+        assert!(reconfiguration_creates_replicas(
+            &realized, true, None, &grown
+        ));
+    }
+
+    #[mz_ore::test]
+    fn reconfiguration_creates_no_replicas_when_shrinking_or_cancelling() {
+        let realized = target("restricted", 2, &[], false);
+        let suspended = target("restricted", 0, &[], false);
+        assert!(!reconfiguration_creates_replicas(
+            &realized, true, None, &suspended
+        ));
+        assert!(!reconfiguration_creates_replicas(
+            &realized, true, None, &realized
+        ));
+
+        let in_flight = target("unrestricted", 2, &[], false);
+        assert!(!reconfiguration_creates_replicas(
+            &realized,
+            true,
+            Some(&in_flight),
+            &realized
+        ));
+    }
+
+    #[mz_ore::test]
+    fn cancelling_after_a_forced_swap_creates_replicas() {
+        // A forced resize removed the realized replicas before advancing the
+        // realized shape, so cancelling recreates them.
+        let realized = target("restricted", 1, &[], false);
+        let in_flight = target("unrestricted", 1, &[], false);
+        assert!(reconfiguration_creates_replicas(
+            &realized,
+            false,
+            Some(&in_flight),
+            &realized
+        ));
+    }
+
+    #[mz_ore::test]
+    fn reconfiguration_compares_against_in_flight_target() {
+        let realized = target("restricted", 1, &[], false);
+        let in_flight = target("unrestricted", 1, &[], false);
+        // Raising the replication factor during the resize folds onto the
+        // in-flight target, so admission checks the unrestricted size.
+        let grown = fold_reconfiguration_target(
+            Some(&in_flight),
+            target("restricted", 2, &[], false),
+            ReconfigurationDimensionsUnchanged {
+                replication_factor: false,
+                ..all_unchanged()
+            },
+        );
+        assert_eq!(grown.size, "unrestricted");
+        assert!(reconfiguration_creates_replicas(
+            &realized,
+            true,
+            Some(&in_flight),
+            &grown
+        ));
+        assert!(!reconfiguration_creates_replicas(
+            &realized,
+            true,
+            Some(&in_flight),
+            &in_flight
+        ));
     }
 }

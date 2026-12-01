@@ -26,11 +26,54 @@ use crate::coord::peek::DroppedDependency;
 #[derive(Debug, Default)]
 pub(crate) struct PeekRegistry {
     connections: Mutex<BTreeMap<ConnectionId, Arc<ConnectionPeeks>>>,
+    admitting: Arc<AdmittingSizes>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ConnectionPeeks {
     state: Mutex<ConnectionState>,
+    admitting: Arc<AdmittingSizes>,
+}
+
+/// Replica sizes that admission allowed on a cluster but whose catalog change
+/// has not committed yet, with the number of admissions holding each.
+#[derive(Debug, Default)]
+struct AdmittingSizes(Mutex<BTreeMap<(ClusterId, String), usize>>);
+
+impl AdmittingSizes {
+    fn sizes(&self, cluster_id: ClusterId) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("admitting sizes lock poisoned")
+            .keys()
+            .filter(|(cluster, _)| *cluster == cluster_id)
+            .map(|(_, size)| size.clone())
+            .collect()
+    }
+}
+
+/// Keeps a size visible to peek registration until dropped. See
+/// [`PeekRegistry::admit_size`].
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct AdmittingSize {
+    admitting: Arc<AdmittingSizes>,
+    key: (ClusterId, String),
+}
+
+impl Drop for AdmittingSize {
+    fn drop(&mut self) {
+        let mut sizes = self
+            .admitting
+            .0
+            .lock()
+            .expect("admitting sizes lock poisoned");
+        let count = sizes.get_mut(&self.key).expect("admitted size is tracked");
+        *count -= 1;
+        if *count == 0 {
+            sizes.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +94,10 @@ pub(crate) struct RegisteredPeek {
 pub(crate) enum RegisterError {
     CatalogChanged,
     Canceled,
+    /// A replica size being admitted to the peek's cluster does not allow it.
+    /// The caller must retry against a catalog snapshot that the coordinator
+    /// takes after the admitting DDL finishes.
+    AdmissionPending,
 }
 
 impl PeekRegistry {
@@ -62,8 +109,37 @@ impl PeekRegistry {
                 .lock()
                 .expect("peek registry lock poisoned")
                 .entry(id)
-                .or_default(),
+                .or_insert_with(|| {
+                    Arc::new(ConnectionPeeks {
+                        state: Mutex::default(),
+                        admitting: Arc::clone(&self.admitting),
+                    })
+                }),
         )
+    }
+
+    /// Makes `size` visible to peek registration on `cluster_id` until the
+    /// returned guard drops.
+    ///
+    /// Replica admission must take this before reading [`Self::cluster_peeks`]
+    /// and hold it until the catalog change that adds the replica has committed
+    /// or failed. Registration checks the size under the same connection lock
+    /// that the scan takes, so each peek either appears in the scan or sees the
+    /// size. Registration then retries once the DDL finishes, against a catalog
+    /// that has the replica if the change committed.
+    pub(crate) fn admit_size(&self, cluster_id: ClusterId, size: &str) -> AdmittingSize {
+        let key = (cluster_id, size.to_string());
+        *self
+            .admitting
+            .0
+            .lock()
+            .expect("admitting sizes lock poisoned")
+            .entry(key.clone())
+            .or_default() += 1;
+        AdmittingSize {
+            admitting: Arc::clone(&self.admitting),
+            key,
+        }
     }
 
     /// Cancels the connection's peeks and rejects its later registrations.
@@ -86,6 +162,36 @@ impl PeekRegistry {
             .get(id)
             .cloned();
         connection.map_or(0, |connection| connection.cancel_all(false))
+    }
+
+    /// Returns the connection and dependencies of each peek registered on
+    /// `cluster_id`.
+    pub(crate) fn cluster_peeks(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Vec<(ConnectionId, BTreeSet<GlobalId>)> {
+        let connections: Vec<_> = self
+            .connections
+            .lock()
+            .expect("peek registry lock poisoned")
+            .iter()
+            .map(|(id, connection)| (id.clone(), Arc::clone(connection)))
+            .collect();
+        let mut peeks = Vec::new();
+        for (id, connection) in connections {
+            let state = connection
+                .state
+                .lock()
+                .expect("connection peek lock poisoned");
+            peeks.extend(
+                state
+                    .peeks
+                    .values()
+                    .filter(|peek| peek.cluster_id == cluster_id)
+                    .map(|peek| (id.clone(), peek.depends_on.clone())),
+            );
+        }
+        peeks
     }
 
     /// Catalog invalidation must be published before taking this snapshot.
@@ -120,12 +226,16 @@ impl ConnectionPeeks {
     /// Checks catalog freshness under the invalidation scan's lock.
     /// The caller must refresh and validate dependencies after CatalogChanged,
     /// not turn an unrelated catalog edit into a SQL error.
+    ///
+    /// `size_allows` reports whether a replica size that admission is adding
+    /// to the peek's cluster allows the peek. See [`PeekRegistry::admit_size`].
     pub(crate) fn register(
         &self,
         uuid: Uuid,
         peek: RegisteredPeek,
         cancellation_epoch: u64,
         catalog_is_current: impl FnOnce() -> bool,
+        size_allows: impl Fn(&str) -> bool,
     ) -> Result<(), RegisterError> {
         let mut state = self.state.lock().expect("connection peek lock poisoned");
         if state.closed || state.cancellation_epoch != cancellation_epoch {
@@ -133,6 +243,14 @@ impl ConnectionPeeks {
         }
         if !catalog_is_current() {
             return Err(RegisterError::CatalogChanged);
+        }
+        if !self
+            .admitting
+            .sizes(peek.cluster_id)
+            .iter()
+            .all(|size| size_allows(size))
+        {
+            return Err(RegisterError::AdmissionPending);
         }
         let previous = state.peeks.insert(uuid, peek);
         assert!(previous.is_none(), "peek registered twice");
@@ -242,7 +360,7 @@ mod tests {
         let lifecycle = Arc::new(PeekLifecycle::new(|_| panic!("unregistered peek retired")));
         let uuid = Uuid::new_v4();
         assert_eq!(
-            connection.register(uuid, peek(&lifecycle), 0, || false),
+            connection.register(uuid, peek(&lifecycle), 0, || false, |_| true),
             Err(RegisterError::CatalogChanged)
         );
         assert!(
@@ -254,7 +372,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            connection.register(uuid, peek(&lifecycle), 0, || true),
+            connection.register(uuid, peek(&lifecycle), 0, || true, |_| true),
             Ok(())
         );
         connection.remove(&uuid);
@@ -268,7 +386,7 @@ mod tests {
         connection.cancel();
         let uuid = Uuid::new_v4();
         assert_eq!(
-            connection.register(uuid, peek(&lifecycle), epoch, || true),
+            connection.register(uuid, peek(&lifecycle), epoch, || true, |_| true),
             Err(RegisterError::Canceled)
         );
         assert_eq!(
@@ -276,7 +394,8 @@ mod tests {
                 uuid,
                 peek(&lifecycle),
                 connection.cancellation_epoch(),
-                || true
+                || true,
+                |_| true,
             ),
             Ok(())
         );
@@ -293,7 +412,8 @@ mod tests {
                 Uuid::new_v4(),
                 peek(&lifecycle),
                 connection.cancellation_epoch(),
-                || true
+                || true,
+                |_| true,
             ),
             Err(RegisterError::Canceled)
         );
@@ -309,7 +429,7 @@ mod tests {
             retired.lock().expect("test lock poisoned").push(outcome)
         }));
         connection
-            .register(Uuid::new_v4(), peek(&lifecycle), 0, || true)
+            .register(Uuid::new_v4(), peek(&lifecycle), 0, || true, |_| true)
             .expect("test operation failed");
         registry.invalidate(
             &BTreeMap::from([(GlobalId::User(2), "other".into())]),
@@ -345,7 +465,7 @@ mod tests {
         let uuid = Uuid::new_v4();
         let lifecycle = Arc::new(PeekLifecycle::new(move |_| retired.remove(&uuid)));
         connection
-            .register(uuid, peek(&lifecycle), 0, || true)
+            .register(uuid, peek(&lifecycle), 0, || true, |_| true)
             .expect("test operation failed");
         connection.cancel();
         assert!(
@@ -372,12 +492,18 @@ mod tests {
         let current = AtomicBool::new(true);
         std::thread::scope(|scope| {
             let registering = scope.spawn(|| {
-                connection.register(Uuid::new_v4(), peek(&lifecycle), 0, || {
-                    let result = current.load(Ordering::SeqCst);
-                    checked.wait();
-                    published.wait();
-                    result
-                })
+                connection.register(
+                    Uuid::new_v4(),
+                    peek(&lifecycle),
+                    0,
+                    || {
+                        let result = current.load(Ordering::SeqCst);
+                        checked.wait();
+                        published.wait();
+                        result
+                    },
+                    |_| true,
+                )
             });
             // Publish the catalog revision after the freshness check, while
             // registration still holds the partition lock. Invalidation must
@@ -401,6 +527,38 @@ mod tests {
                 .lock()
                 .expect("test lock poisoned")
                 .peeks
+                .is_empty()
+        );
+    }
+
+    #[mz_ore::test]
+    fn admitting_size_rejects_disallowed_registration() {
+        let registry = PeekRegistry::default();
+        let connection = registry.connection(mz_ore::id_gen::IdHandle::Static(1));
+        let lifecycle = Arc::new(PeekLifecycle::new(|_| panic!("unregistered peek retired")));
+        let allows = |size: &str| size != "ingest-only";
+        let admitting = registry.admit_size(ClusterId::User(1), "ingest-only");
+        let other_cluster = registry.admit_size(ClusterId::User(2), "ingest-only");
+        assert_eq!(
+            connection.register(Uuid::new_v4(), peek(&lifecycle), 0, || true, allows),
+            Err(RegisterError::AdmissionPending)
+        );
+        drop(admitting);
+        // The other cluster's admission is still pending and must not affect
+        // this peek's cluster.
+        let uuid = Uuid::new_v4();
+        assert_eq!(
+            connection.register(uuid, peek(&lifecycle), 0, || true, allows),
+            Ok(())
+        );
+        connection.remove(&uuid);
+        drop(other_cluster);
+        assert!(
+            registry
+                .admitting
+                .0
+                .lock()
+                .expect("test lock poisoned")
                 .is_empty()
         );
     }

@@ -692,6 +692,12 @@ impl PeekClient {
             &conn_catalog,
             &plan,
         )?;
+        coord::catalog_serving::check_cluster_workload_restrictions(
+            catalog.state(),
+            target_cluster_id,
+            session,
+            &plan,
+        )?;
 
         rbac::check_plan(
             &conn_catalog,
@@ -1651,6 +1657,7 @@ impl PeekClient {
                             logging,
                             Arc::clone(&catalog),
                             cancellation_epoch,
+                            session.user(),
                         )
                         .await?
                     }
@@ -1660,6 +1667,10 @@ impl PeekClient {
                             self.log_set_transient_index_id(logging_id, dataflow_plan.id);
                         }
 
+                        let workload = coord::catalog_serving::peek_workload(
+                            catalog.state(),
+                            source_ids.iter().copied(),
+                        );
                         let peek = self
                             .register_peek(
                                 target_cluster_id,
@@ -1668,6 +1679,7 @@ impl PeekClient {
                                 cancellation_epoch,
                                 logging,
                                 false,
+                                session.user(),
                             )
                             .await?;
 
@@ -1684,6 +1696,7 @@ impl PeekClient {
                                 max_result_size,
                                 max_query_result_size,
                                 watch_set,
+                                workload,
                                 tx,
                             })
                             .await??;
