@@ -105,6 +105,7 @@ pub fn describe(
     catalog: &dyn SessionCatalog,
     stmt: Statement<Aug>,
     param_types_in: &[Option<SqlScalarType>],
+    resolved_ids: &ResolvedIds,
 ) -> Result<StatementDesc, PlanError> {
     let mut param_types = BTreeMap::new();
     for (i, ty) in param_types_in.iter().enumerate() {
@@ -120,6 +121,10 @@ pub fn describe(
         ambiguous_columns: RefCell::new(false),
         sql_impl_resolved_ids: Arc::new(Mutex::new(ResolvedIds::empty())),
     };
+
+    // Describing a statement can evaluate constant expressions, for example
+    // `EXECUTE` parameters and constant `LIMIT`s, so this check cannot wait for `plan`.
+    require_unsafe_functions_flag(&scx, resolved_ids)?;
 
     let desc = match stmt {
         // DDL statements.
@@ -274,6 +279,26 @@ pub fn describe(
     Ok(desc)
 }
 
+fn require_unsafe_functions_flag(
+    scx: &StatementContext,
+    resolved_ids: &ResolvedIds,
+) -> Result<(), PlanError> {
+    let catalog = scx.catalog;
+    if resolved_ids
+        .items()
+        // Filter out items that may not have been created yet, such as sub-sources.
+        .filter_map(|id| catalog.try_get_item(id))
+        .any(|item| {
+            item.func().is_ok()
+                && item.name().qualifiers.schema_spec
+                    == SchemaSpecifier::Id(catalog.get_mz_unsafe_schema_id())
+        })
+    {
+        scx.require_feature_flag(&vars::UNSAFE_ENABLE_UNSAFE_FUNCTIONS)?;
+    }
+    Ok(())
+}
+
 /// Produces a [`Plan`] from the purified statement `stmt`.
 ///
 /// Planning is a pure, synchronous function and so requires that the provided
@@ -319,18 +344,7 @@ pub fn plan(
         sql_impl_resolved_ids: Arc::new(Mutex::new(ResolvedIds::empty())),
     };
 
-    if resolved_ids
-        .items()
-        // Filter out items that may not have been created yet, such as sub-sources.
-        .filter_map(|id| catalog.try_get_item(id))
-        .any(|item| {
-            item.func().is_ok()
-                && item.name().qualifiers.schema_spec
-                    == SchemaSpecifier::Id(catalog.get_mz_unsafe_schema_id())
-        })
-    {
-        scx.require_feature_flag(&vars::UNSAFE_ENABLE_UNSAFE_FUNCTIONS)?;
-    }
+    require_unsafe_functions_flag(scx, resolved_ids)?;
 
     let plan = match stmt {
         // DDL statements.

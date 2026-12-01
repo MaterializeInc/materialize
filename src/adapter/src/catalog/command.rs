@@ -500,9 +500,14 @@ impl DescriptionCommand {
     pub(in crate::catalog) fn execute(&self, state: &CatalogState) -> Result<(), AdapterError> {
         let (tx, _rx) = mpsc::unbounded_channel();
         let catalog = state.for_session_metadata(&self.session, tx);
-        let (statement, _) = mz_sql::names::resolve(&catalog, self.statement.clone())?;
-        let current =
-            mz_sql::plan::describe(self.session.pcx(), &catalog, statement, &self.param_types)?;
+        let (statement, resolved_ids) = mz_sql::names::resolve(&catalog, self.statement.clone())?;
+        let current = mz_sql::plan::describe(
+            self.session.pcx(),
+            &catalog,
+            statement,
+            &self.param_types,
+            &resolved_ids,
+        )?;
         if current == self.expected {
             Ok(())
         } else {
