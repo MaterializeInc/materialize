@@ -86,3 +86,4 @@
 | Remove the peer-declared replica and metric plan test, restoring the ten inherited builtin cluster tests unchanged | Approved and committed | 122 |
 | Remove two synthetic catalog update tests for written plans and compaction bounds, preserving the four ported state-machine tests | Approved and committed | 69 |
 | Remove the branch-added remote COPY cancellation and session-reuse test, retaining the base HTTP harness and cross-process COPY workflow | Approved and committed | 89 |
+| Remove the branch-added selected-plan EXPLAIN restart workflow, keeping cache-disabled restart and live index-drop coverage | Approved and committed | 222 |
