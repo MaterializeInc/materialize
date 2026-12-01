@@ -15,6 +15,11 @@ cd "$(dirname "$0")/../../../.."
 
 . misc/shlib/shlib.bash
 
+if [[ -n "${BUILDKITE:-}" ]]; then
+    git diff --binary -- doc/user/data/metrics.yml > generated-metrics.patch
+    buildkite-agent artifact upload generated-metrics.patch
+fi
+
 try git diff --compact-summary --exit-code
 
 try_status_report
