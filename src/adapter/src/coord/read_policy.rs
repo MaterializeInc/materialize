@@ -460,7 +460,7 @@ mod tests {
             ReadHold::with_channel(compute_id, Antichain::from_elem(Timestamp::new(2000)), tx),
         );
         assert_eq!(holds.downgrade_counted(Timestamp::new(1000)), 1);
-        assert_eq!(rx.try_recv().unwrap().0, storage_id);
+        assert_eq!(rx.try_recv().expect("hold update").0, storage_id);
         assert_eq!(
             holds.since(&compute_id),
             Antichain::from_elem(Timestamp::new(2000))
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(holds.downgrade_counted(Timestamp::new(1000)), 0);
         assert!(rx.try_recv().is_err());
         holds.downgrade(Timestamp::new(2000));
-        assert_eq!(rx.try_recv().unwrap().0, storage_id);
+        assert_eq!(rx.try_recv().expect("hold update").0, storage_id);
         assert!(rx.try_recv().is_err());
     }
 }

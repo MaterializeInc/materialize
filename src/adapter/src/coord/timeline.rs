@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use futures::Future;
 use mz_adapter_types::connection::ConnectionId;
 use mz_compute_types::ComputeInstanceId;
+use mz_ore::cast::CastFrom;
 use mz_ore::now::{EpochMillis, NowFn, to_datetime};
 use mz_ore::{instrument, soft_assert_or_log};
 use mz_repr::{GlobalId, Timestamp};
@@ -293,7 +294,7 @@ impl Coordinator {
                     self.metrics
                         .timeline_read_hold_downgrade_holds_total
                         .with_label_values(&[kind])
-                        .inc_by(count as u64);
+                        .inc_by(u64::cast_from(count));
                 }
                 "processed"
             }
