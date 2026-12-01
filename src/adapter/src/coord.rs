@@ -183,6 +183,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 use crate::active_compute_sink::{ActiveComputeSink, ActiveCopyFrom};
+use crate::catalog::consistency::CheckedCreateSql;
 use crate::catalog::{BuiltinTableUpdate, Catalog, OpenCatalogResult};
 use crate::client::{Client, Handle, truncate_sql_for_logging};
 use crate::command::{Command, ExecuteResponse};
@@ -1789,6 +1790,8 @@ pub struct Coordinator {
     /// read their catalog as long as needed. In the future we would like this
     /// to be a pTVC, but for now this is sufficient.
     catalog: Arc<Catalog>,
+    #[derivative(Debug = "ignore")]
+    checked_create_sql: CheckedCreateSql,
 
     /// A client for persist. Initially, this is only used for reading stashed
     /// peek responses out of batches.
@@ -5055,6 +5058,7 @@ pub fn serve(
                 let mut coord = Coordinator {
                     controller,
                     catalog,
+                    checked_create_sql: CheckedCreateSql::default(),
                     internal_cmd_tx,
                     group_commit_tx,
                     reconcile_now: Arc::new(Notify::new()),
