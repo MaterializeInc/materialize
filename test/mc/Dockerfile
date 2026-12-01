@@ -14,17 +14,20 @@
 # dead project's images.
 
 # CA bundle for apt's HTTPS transport, before ca-certificates is installed.
-FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:c69d16acb50ae6ee26adfb0645467b507753c0eb91c389afad87914cd2ecf6de AS ca-certs
+FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:36978857457484568ebc541e7b47b291c30ffa2ae292d3d15ea5d294c0247f27 AS ca-certs
 
-FROM golang:1.27.3@sha256:e519d3b0a5b285e5aa53ab9eef02bc6bbb9cb04608389b743a136a9ce75f0d1e AS builder
+FROM golang:1.27.4@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666 AS builder
 # Fetch apt sources over HTTPS only.
 COPY --from=ca-certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 RUN echo 'Acquire::https::CAInfo "/etc/ssl/certs/ca-certificates.crt";' > /etc/apt/apt.conf.d/99https-ca \
     && sed -i 's|http://|https://|g' /etc/apt/sources.list.d/*
 
+# renovate: datasource=github-tags depName=minio/mc versioning=loose extractVersion=^RELEASE\.(?<version>\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)$
+ARG MC_RELEASE=2025-08-13T08-35-41Z
+
 RUN apt-get update \
     && TZ=UTC DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git \
-    && git clone --depth=1 --branch RELEASE.2025-08-13T08-35-41Z https://github.com/minio/mc.git \
+    && git clone --depth=1 --branch RELEASE.$MC_RELEASE https://github.com/minio/mc.git \
     && cd mc \
     && CGO_ENABLED=0 go build -trimpath -o /out/mc .
 # Upstream's Makefile stamps a release version through ldflags; this build does

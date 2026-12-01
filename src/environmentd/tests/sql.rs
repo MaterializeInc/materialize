@@ -2877,6 +2877,73 @@ fn test_dataflow_error_codes() {
 
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
+fn test_query_policy_warn_notice() {
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default("enable_query_policies".to_string(), "true".to_string())
+        .with_system_parameter_default(
+            "enable_query_policy_enforcement".to_string(),
+            "true".to_string(),
+        )
+        .start_blocking();
+
+    let mut admin = server.pg_config().connect(postgres::NoTls).unwrap();
+    for stmt in [
+        "CREATE TABLE t (a INT, b INT)",
+        "INSERT INTO t VALUES (1, 10), (1, 30), (2, 20)",
+        "CREATE DEFAULT INDEX ON t",
+        "CREATE QUERY POLICY no_dataflows (MODE = 'warn', RULES (
+             fast_only (action = 'reject', metric = 'query_plan_includes',
+                        value = 'temporary_dataflow')
+         ))",
+        "ALTER CLUSTER quickstart SET (QUERY POLICY = no_dataflows)",
+    ] {
+        admin.batch_execute(stmt).unwrap();
+    }
+
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let mut client = server
+        .pg_config()
+        .notice_callback(move |notice| tx.unbounded_send(notice).unwrap())
+        .connect(postgres::NoTls)
+        .unwrap();
+
+    let row = client.query_one("SELECT sum(b) FROM t", &[]).unwrap();
+    assert_eq!(row.get::<_, i64>(0), 60);
+
+    let notice = rx.try_recv().expect("missing query policy warning");
+    assert_eq!(notice.severity(), "NOTICE");
+    assert_eq!(notice.code(), &SqlState::SUCCESSFUL_COMPLETION);
+    assert_eq!(
+        notice.message(),
+        "query would be rejected under query policy \"no_dataflows\" (rule \"fast_only\"): \
+         this query would build a temporary dataflow"
+    );
+    assert_eq!(
+        notice.detail(),
+        Some(
+            "Query policy \"no_dataflows\" rule \"fast_only\" applies to this query on cluster \
+             \"quickstart\". Policy mode is 'warn', so this rule does not reject the query."
+        )
+    );
+    assert_eq!(
+        notice.hint(),
+        Some(
+            "Run EXPLAIN to inspect the query plan. Create an index that serves the query on this \
+             cluster, or use a cluster whose query policy permits this plan."
+        )
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "a matching rule must warn only once"
+    );
+
+    let row = client.query_one("SELECT 42", &[]).unwrap();
+    assert_eq!(row.get::<_, i32>(0), 42);
+    assert!(rx.try_recv().is_err(), "a nonmatching query must not warn");
+}
+
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
 fn test_emit_timestamp_notice() {
     let server = test_util::TestHarness::default().start_blocking();
 
@@ -4327,7 +4394,8 @@ async fn test_cancel_linearize_commit_discards_set_local() {
         .enable_feature_flags(&["enable_refresh_every_mvs", "allow_real_time_recency"])
         .await;
     let client = server.connect().await.unwrap();
-    let client_cancel = client.cancel_token();
+    let pid = client.backend_pid();
+    let client_cancel = server.connect().await.unwrap();
 
     // This test will break in the year 30,000 after Jan 1st. When that happens, increase the year
     // to fix the test.
@@ -4373,7 +4441,10 @@ async fn test_cancel_linearize_commit_discards_set_local() {
         .retry_async_with_state(
             (client_cancel, rx),
             |_, (client_cancel, mut rx)| async move {
-                client_cancel.cancel_query(postgres::NoTls).await.unwrap();
+                client_cancel
+                    .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
+                    .await
+                    .unwrap();
                 let res = rx.try_recv();
                 ((client_cancel, rx), res)
             },
@@ -4405,17 +4476,49 @@ async fn test_cancel_linearize_commit_discards_set_local() {
 /// A COMMIT whose write is queued for group commit and then cancelled must not leave its
 /// `SET LOCAL` values on the session.
 ///
-/// Group commits run one at a time, so a group commit parked at the
+/// Group commits that take the group commit permit run one at a time, so one parked at the
 /// `group_commit_before_apply_write` failpoint holds the COMMIT in `pending_writes`, where the
-/// cancel finds it. The failpoint is process-global, so the test relies on running in its own
-/// process, as nextest runs it.
+/// cancel finds it. `BuiltinTableAppend::execute` stages a group commit without the permit. Such a
+/// commit either moves the COMMIT into the group committer, out of the cancel's reach, or, when it
+/// is the one parked, leaves the permit free for the COMMIT. The test therefore runs no DDL while
+/// the failpoint is armed, and first waits out the startup prune of
+/// `mz_object_arrangement_size_history`, which calls `execute` even with nothing to retract.
+///
+/// The failpoint is process-global, so the test relies on running in its own process, as nextest
+/// runs it.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
 fn test_cancel_group_commit_discards_set_local() {
     let server = test_util::TestHarness::default().start_blocking();
+    let prune_handled = || {
+        server
+            .metrics_registry()
+            .gather()
+            .iter()
+            .filter(|m| m.name() == "mz_slow_message_handling")
+            .flat_map(|m| m.get_metric())
+            .filter(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "message_kind" && l.value() == "arrangement_sizes_prune")
+            })
+            .map(|m| m.get_histogram().get_sample_count())
+            .sum::<u64>()
+            > 0
+    };
+    Retry::default()
+        .max_duration(Duration::from_secs(60))
+        .retry(|_| if prune_handled() { Ok(()) } else { Err(()) })
+        .expect("startup prune of mz_object_arrangement_size_history was handled");
     let mut client = server.connect(postgres::NoTls).unwrap();
-    let client_cancel = client.cancel_token();
+    let pid: i32 = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let mut client_cancel = server.connect(postgres::NoTls).unwrap();
+    // The prune's handler has staged its group commit. The group committer applies it no later
+    // than this DDL's builtin table write, which the DDL waits for.
     client.batch_execute("CREATE TABLE t (a int)").unwrap();
     client
         .batch_execute("SET transaction_isolation = 'serializable'")
@@ -4461,16 +4564,21 @@ fn test_cancel_group_commit_discards_set_local() {
     let commit_res = Retry::default()
         .max_duration(Duration::from_secs(30))
         .retry(|_| {
-            client_cancel.cancel_query(postgres::NoTls).unwrap();
+            client_cancel
+                .batch_execute(&format!("SELECT pg_cancel_backend({pid})"))
+                .unwrap();
             commit_rx.try_recv()
-        })
-        .expect("COMMIT returned");
+        });
+    // Resume before asserting. A panic while the group commit is parked hangs the test, because
+    // the runtime's shutdown waits for the parked worker.
     fail::remove("group_commit_before_apply_write");
     resume.wait();
     writer_thread.join().unwrap().unwrap();
     let mut client = commit_thread.join().unwrap();
 
-    let err = commit_res.expect_err("COMMIT was cancelled");
+    let err = commit_res
+        .expect("COMMIT returned while group commit was parked")
+        .expect_err("COMMIT was cancelled");
     assert_eq!(err.unwrap_db_error().code(), &SqlState::QUERY_CANCELED);
     // NOTE: This must use the simple query protocol, see
     // `test_cancel_linearize_commit_discards_set_local`.
@@ -4900,4 +5008,100 @@ fn test_drop_index_read_by_in_flight_subscribe_notice() {
     );
 
     subscribe_client.batch_execute("COMMIT").unwrap();
+}
+
+/// What a statement that is expected to park at a failpoint did.
+#[derive(Debug, PartialEq)]
+enum ParkEvent {
+    Parked,
+    /// The statement returned. Seeing this first means it never reached the failpoint.
+    Exited,
+}
+
+/// Parks the first arrival at `failpoint` until the returned sender is dropped. Later arrivals
+/// pass.
+///
+/// The failpoint is process-global, so arm it after all setup statements ran.
+fn park_first_arrival(
+    failpoint: &'static str,
+    events: std::sync::mpsc::Sender<ParkEvent>,
+) -> std::sync::mpsc::Sender<()> {
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let slot = Mutex::new(Some((events, resume_rx)));
+    fail::cfg_callback(failpoint, move || {
+        let Some((events, resume_rx)) = slot.lock().expect("not poisoned").take() else {
+            return;
+        };
+        let _ = events.send(ParkEvent::Parked);
+        // NOTE: The arrival can be a runtime worker. `block_in_place` hands its queue to
+        // another thread before parking.
+        tokio::task::block_in_place(|| {
+            let _ = resume_rx.recv();
+        });
+    })
+    .unwrap();
+    resume_tx
+}
+
+/// The server's message for `err`, or the client-side error if there is none.
+fn db_message(err: &postgres::Error) -> String {
+    match err.as_db_error() {
+        Some(db_error) => db_error.message().to_string(),
+        None => err.to_string(),
+    }
+}
+
+/// Runs `sql` on its own thread and reports when it returns.
+fn spawn_statement(
+    mut client: postgres::Client,
+    sql: &'static str,
+    events: std::sync::mpsc::Sender<ParkEvent>,
+) -> thread::JoinHandle<(postgres::Client, Result<Vec<Row>, postgres::Error>)> {
+    thread::spawn(move || {
+        let result = client.query(sql, &[]);
+        let _ = events.send(ParkEvent::Exited);
+        (client, result)
+    })
+}
+
+// A cancel request that arrives while a SELECT is being optimized ends the SELECT, although no
+// peek is registered yet that the coordinator could cancel.
+//
+// The failpoint is process-global, so this test relies on running in its own process, as nextest
+// runs it.
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+#[cfg_attr(miri, ignore)] // too slow
+fn test_cancel_select_during_optimization() {
+    let server = test_util::TestHarness::default().start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    client.batch_execute("CREATE TABLE t (a int)").unwrap();
+    client.batch_execute("INSERT INTO t VALUES (1)").unwrap();
+    client.query("SELECT a + 1 FROM t", &[]).unwrap();
+    let cancel_token = client.cancel_token();
+
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let resume = park_first_arrival("optimize_mir_local", events_tx.clone());
+    let select = spawn_statement(client, "SELECT a + 1 FROM t", events_tx);
+    assert_eq!(events_rx.recv().unwrap(), ParkEvent::Parked);
+
+    cancel_token.cancel_query(postgres::NoTls).unwrap();
+
+    // The optimizer stays parked, so only the cancel can end the statement. The timeout
+    // bounds the hang of a build that ignores the cancel.
+    let event = events_rx.recv_timeout(Duration::from_secs(30));
+    fail::remove("optimize_mir_local");
+    drop(resume);
+    let (mut client, result) = select.join().unwrap();
+    assert_eq!(
+        event,
+        Ok(ParkEvent::Exited),
+        "SELECT ignored the cancel while it was being optimized, and then returned {result:?}"
+    );
+    let err = result.expect_err("canceled SELECT returned rows");
+    assert_eq!(err.code(), Some(&SqlState::QUERY_CANCELED), "{err:?}");
+    assert_contains!(db_message(&err), "canceling statement due to user request");
+
+    let rows = client.query("SELECT a + 1 FROM t", &[]).unwrap();
+    assert_eq!(rows.len(), 1, "the session works after the cancel");
 }

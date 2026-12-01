@@ -29,7 +29,8 @@ from materialize.cloudtest.k8s.api.k8s_service import K8sService
 from materialize.cloudtest.util.common import retry
 from materialize.mzcompose.services.redpanda import REDPANDA_VERSION
 
-TOXIPROXY_IMAGE = "jauderho/toxiproxy:v2.8.0"
+# renovate: datasource=docker depName=jauderho/toxiproxy versioning=docker
+TOXIPROXY_IMAGE = "jauderho/toxiproxy:v2.13.0@sha256:0048ec7940d6de555e0157276e9036bd7c29103fe0b8190436860cce4400729b"
 
 TOXIPROXY_ADMIN_PORT = 8474
 TOXIPROXY_PROXY_PORT = 9092

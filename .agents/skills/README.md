@@ -16,9 +16,9 @@ explicitly with `$<skill-name>` in Codex and `/<skill-name>` in Claude Code.
 |---|---|---|
 | **mz-run** | Compiling, running locally, formatting, linting | Build and run Materialize locally (`cargo check`, `bin/environmentd`, `bin/fmt`, `bin/lint`, log filters, jemalloc) |
 | **mz-test** | Running or writing tests, choosing a test framework | General testing guide: unit tests, sqllogictest, testdrive, pgtest, mzcompose, reproducing bugs. Points to dedicated skills for specific frameworks |
-| **mz-commit** | Committing, creating PRs, pushing | Pre-commit checklist, PR title conventions, Cargo.lock discipline, git workflows |
+| **mz-commit** | Committing, creating PRs, pushing | Pre-push checklist, PR title conventions, Cargo.lock discipline, git workflows |
 | **mz-pr-review** | Reviewing code changes | Local code review against Materialize standards for tests, style, error messages, architecture, and polish |
-| **mz-debug-ci** | CI failures, red builds, Buildkite issues | Investigates Buildkite failures using `gh` and `bk` CLI tools to identify root causes |
+| **mz-debug-ci** | CI failures, red builds, Buildkite issues | Investigates Buildkite failures using `gh` and `bk` CLI tools to identify root causes, and reviews main, release failures and flakes in the CI ledger |
 | **mz-dbt-release** | Cutting a new `dbt-materialize` PyPI release | Bumps the version in `__version__.py` + `setup.py`, dates the `Unreleased` CHANGELOG entry, opens the release PR |
 | **mz-release-signoff** | Verifying a release candidate on the Grafana dashboards | Compares metrics across the release boundary per area and region. Metric references with measured baselines for compute, adapter, sources and sinks, persist, and the release-health and networking dashboards |
 | **mz-dependencies** | Adding, updating, or removing Rust dependencies | Workspace dependency rules, Cargo.lock discipline, license policy sync between `deny.toml` and `about.toml` |
@@ -55,4 +55,5 @@ choosing which framework to use, start with **mz-test**.
 | Skill | When to use | What it does |
 |---|---|---|
 | **mz-console-review** | Reviewing a PR or diff under `console/` | Checklist of what Console reviewers actually flag (distilled from ~570 review comments), plus running the change to verify claims and posting findings as one GitHub review |
+| **mz-renovate-triage** | Triaging Renovate dependency PRs, by hand or on a schedule | Sorts open Renovate PRs by risk, checks what CI can't (breaking changes that touch our code, silently ignored config, dev scripts, Node and browser support), and posts one verdict comment per PR for the approver. `lessons.md` records what past Console upgrades needed |
 | **mz-query-perf** | A Console/catalog SQL query is slow | Diagnoses the plan on real `mz_catalog` / `mz_internal` relations, then measures candidate rewrites with a synthetic-fleet sweep |

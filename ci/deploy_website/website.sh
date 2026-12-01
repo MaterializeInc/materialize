@@ -9,7 +9,8 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 #
-# website.sh — deploys the website to materialize.com in CI.
+# website.sh — deploys the docs to materialize.com/docs from
+# .github/workflows/deploy-docs.yml.
 
 set -euo pipefail
 
@@ -46,18 +47,10 @@ declare -A external_redirects=(
     [docs/self-managed/v25.2/support/index.html]="https://materialize.com/support/"
 )
 
-# Works around a Hugo data race, see ci/test/preview-docs.sh.
-export HUGO_NUMWORKERMULTIPLIER=1
-
 cd doc/user
-if [[ "$BUILDKITE_ORGANIZATION_SLUG" == "materialize" ]] && [[ "$BUILDKITE_BRANCH" == self-managed-docs/* ]]; then
-    VERSION=${BUILDKITE_BRANCH#self-managed-docs/}
-    hugo --gc --baseURL "/docs/self-managed/$VERSION" --destination "public/docs/self-managed/$VERSION"
-else
-    hugo --gc --baseURL /docs --destination public/docs
-    # Build skill docs to public/docs/markdown-docs/.
-    hugo --gc --baseURL /docs --config config.toml,config.skill.toml --disableKinds 404,sitemap,robotsTXT,taxonomy --destination public/docs/markdown-docs
-fi
+hugo --gc --baseURL /docs --destination public/docs
+# Build skill docs to public/docs/markdown-docs/.
+hugo --gc --baseURL /docs --config config.toml,config.skill.toml --disableKinds 404,sitemap,robotsTXT,taxonomy --destination public/docs/markdown-docs
 hugo deploy --maxDeletes -1
 
 touch empty

@@ -302,7 +302,13 @@ where
                 let (include, exclude): (Vec<_>, Vec<_>) = objects
                     .into_iter()
                     .partition(|(o, _checksum)| filter.filter::<S>(o));
-                tracing::info!(%worker_id, ?include, ?exclude, "listed objects");
+                tracing::info!(
+                    %worker_id,
+                    include_count = include.len(),
+                    exclude_count = exclude.len(),
+                    "listed objects"
+                );
+                tracing::trace!(%worker_id, ?include, ?exclude, "listed objects");
                 if include.is_empty() {
                     let err = StorageErrorXKind::NoMatchingFiles.with_context("discover");
                     start_handle.give(&start_cap, Err(err));
@@ -597,7 +603,7 @@ where
         let lower = mz_repr::Timestamp::MIN;
         let upper = Antichain::from_elem(lower.step_forward());
 
-        let mut batch_builder = write_handle.builder(Antichain::from_elem(lower));
+        let mut batch_builder = write_handle.rewritable_builder(Antichain::from_elem(lower));
 
         while let Some(event) = rows_handle.next().await {
             let AsyncEvent::Data(_, row_batch) = event else {

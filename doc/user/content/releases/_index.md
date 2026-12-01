@@ -20,6 +20,178 @@ Starting with the v26.1.0 release, Materialize releases on a weekly schedule for
 both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for details.
 {{</ note >}}
 
+## v26.52.0
+*Scheduled for release to Materialize Cloud: 2026-12-03* <br>
+*Released to Materialize Self-Managed: 2026-11-24* <br>
+
+### Almost 10x better query throughput, compared to v26.48 {#v26.52-qps}
+
+Read-only queries now register and retire in the session that runs them, and sessions now record [statement logging](/self-managed-deployments/query-history/) themselves instead of sending every event to the coordinator. Together with the improvements in [v26.49](#v26.49-qps) and [v26.51](#v26.51-qps), Materialize now serves almost 10 times as many queries per second as v26.48 with statement logging on and 128 or more concurrent clients, and more than 4 times as many as v26.51.
+
+![Queries per second from 16 to 512 concurrent clients against environmentd running 32 CPUs, v26.48 versus v26.51 versus v26.52: with statement logging on, v26.52 improves QPS over v26.48 by 116% to 893%, for example from 3,302 to 32,179 at 512 clients, and with statement logging off, by 70% to 507%, for example from 5,918 to 32,553 at 512 clients](/images/releases/v2652_qps.png)
+
+We tested v26.48, v26.51, and v26.52, running `environmentd` with 32 CPUs and between 16 and 512 concurrent clients issuing point lookups against an indexed view. At 512 clients, we observed throughput in v26.52 improve over v26.48 by 874% with statement logging on, and by 450% with statement logging off. With statement logging on, v26.52 now serves nearly as many queries per second as with it off: 32,179 compared to 32,553 at 512 clients.
+
+### AWS IAM authentication for PostgreSQL connections {#v26.52-aws-iam-authentication-for-postgresql-connections}
+
+`CREATE CONNECTION ... TO POSTGRES` now accepts an `AWS CONNECTION` option, which authenticates to Amazon RDS and Aurora PostgreSQL with a short-lived IAM token instead of a password. Materialize signs a fresh token every time it opens a connection.
+
+The option cannot be combined with `PASSWORD` and requires SSL. For setup steps, see [`CREATE CONNECTION`: PostgreSQL](/sql/create-connection/#postgres-aws-connection-example).
+
+### Query policies, to protect your cluster against expensive ad hoc queries {#v26.52-query-policies}
+
+{{< private-preview />}}
+
+Ad hoc queries can build temporary dataflows or read from object storage on a cluster that serves an application. These queries compete for memory and CPU with the queries your application depends on, and can cause the cluster to run out of memory. A query policy lets you warn about or reject these queries on a cluster, while the indexes and materialized views on the cluster keep running.
+
+For example, to reject unindexed queries:
+
+```mzsql
+CREATE QUERY POLICY indexed_reads_only (
+  MODE = 'enforce',
+  RULES (
+    no_temporary_dataflows (action = 'reject', metric = 'query_plan_includes', value = 'temporary_dataflow'),
+    no_storage_reads (action = 'reject', metric = 'query_plan_includes', value = 'storage_read')
+  )
+);
+
+ALTER CLUSTER serving SET (QUERY POLICY = indexed_reads_only);
+```
+
+If an unindexed query is run against the serving cluster, it will be rejected:
+```mzsql
+SET cluster = serving;
+SELECT customer_id, sum(amount) FROM orders GROUP BY customer_id;
+```
+```nofmt
+ERROR:  query rejected: this query would build a temporary dataflow
+DETAIL:  Query policy "indexed_reads_only" rule "no_temporary_dataflows" applies to this query on cluster "serving".
+HINT:  Run EXPLAIN to inspect the query plan. Create an index that serves the query on this cluster, or use a cluster whose query policy permits this plan.
+```
+
+To enable query policies, [contact our team](https://materialize.com/support/). For more information, see [Query policies](/clusters/query-policies/).
+
+### Improvements {#v26.52-improvements}
+- **`FAILOVER` option for PostgreSQL sources** (private preview): PostgreSQL 17 and later only synchronize a logical replication slot to standby servers if it was created with `FAILOVER`, and you can now set `FAILOVER` when you create a PostgreSQL source so its slot is created that way, for example `CREATE SOURCE pg_source FROM POSTGRES CONNECTION pg_connection (PUBLICATION 'mz_source', FAILOVER)`. The upstream database must be a PostgreSQL 17 or later primary.
+- **Faster catalog column lookups**: `pg_attribute` is now indexed on `attrelid`, so the column-introspection queries that `psql \d`, SQLAlchemy, and the PostgreSQL JDBC driver issue become index lookups instead of full scans — in a local measurement with 6,400 objects, `pg_attribute WHERE attrelid = ...` went from 14.6 ms to 3.0 ms at p50 and a mixed catalog workload from 711 to 3,742 queries per second.
+- **Smaller source and sink status indexes**: `mz_source_statuses` and `mz_sink_statuses` now keep roughly one copy of the status history rather than nine, so an object that reports a large error no longer inflates the indexes on `mz_catalog_server`.
+
+### Guides {#v26.52-guides}
+- [Query policies](/clusters/query-policies/)
+- [Backup and restore](/self-managed-deployments/backup-and-restore/) (<red>*Materialize Self-Managed only*</red>)
+
+### Bug Fixes {#v26.52-bug-fixes}
+- Fixed a strict serializable read staying pending for the length of a sustained write flood, even after those same writes had advanced the timestamp oracle past the timestamp the read was waiting for.
+- Fixed `ALTER CONNECTION` restoring the old public keys of a connection whose keys a concurrent `ROTATE KEYS` had already written to the secret store; connection statements are now replanned against the current catalog when their external validation finishes, and a rotation that conflicts with a catalog change is rejected instead of published.
+- Fixed a panic when creating an index shortly after `ALTER TABLE ... ADD COLUMN`, where a writer could see the evolved schema as unregistered because it answered from cached state.
+- Fixed a panic when committing writes whose timestamps are rewritten, including table writes and `COPY FROM STDIN`, if the batch being committed had spilled part of its contents into a nested run.
+- Fixed `ALTER SYSTEM SET` and `RESET` emitting a misleading "no effect on the current session" notice for parameters that do take effect in the current session; the notice is now limited to the defaults copied into new sessions.
+- Fixed any user being able to crash `environmentd`, and to keep it crash-looping through a role default, by setting the `failpoints` session variable; the variable is now `unsafe_failpoints` and is only visible in unsafe mode, and role defaults saved under the old name are dropped at boot.
+- Fixed `SUBSCRIBE ... AS OF` on a query with no timeline, such as `SUBSCRIBE (SELECT 1) AS OF 5`, starting at the maximum timestamp instead of the requested one, which also made it fail with an absurd-bounds error when combined with `UP TO`.
+- Fixed queries, indexes, and materialized views that filter the output of a window function silently dropping rows whose predicate failed to evaluate; errors such as an invalid cast or a division by zero are now reported as PostgreSQL does, which means an index or materialized view that hits this bug and currently looks healthy will start returning an error after upgrading, until the offending data or predicate is fixed.
+- Fixed an Iceberg sink whose target table has an incompatible schema restarting every few seconds and failing the same way each time; it now reports `stalled` once and suspends its dataflow.
+- Fixed `records_indexed` and `bytes_indexed` in the source statistics settling above the real key count after an upsert ingestion restarted, because the previous dataflow kept counting while it drained.
+- Fixed an input that has never produced data, such as a materialized view on a cluster with no replicas, pinning the startup `as of` of the dataflows that read alongside it, which made indexes on shared inputs replay history they could not use and slowed the read-only phase of a zero-downtime upgrade.
+- Fixed the MCP `query` tool requiring a cluster, which left a data product unreadable when discovery reported a null cluster because the role lacks `USAGE` on the product's index cluster; on the agent endpoint `cluster` is now optional and the read runs on the session's default cluster.
+- Fixed the MCP server describing the hidden index cluster of a materialized view when reporting hydration, so a working read could be reported as `replica_count: 0`; hydration now follows the cluster the read actually uses.
+- Fixed `drop_cluster` in `dbt-materialize` not quoting the cluster name, so a cluster created with a mixed-case name was logged as dropped and left running.
+- Fixed installing `dbt-materialize` from PyPI with pip 26.3 or later failing with "Distributions from PyPI cannot declare direct URL dependencies", released as `dbt-materialize` 1.9.14.
+
+## v26.51.1
+*Released to Materialize Cloud: 2026-11-19 (v26.51.0)* <br>
+*Released to Materialize Self-Managed: 2026-11-20* <br>
+
+### Significant increases in query throughput {#v26.51-qps}
+
+Read-only queries now finish in the session that runs them, instead of taking a round trip through the coordinator. Together with the [improvements in v26.49](#v26.49-qps), Materialize can now serve more than twice as many queries per second as v26.48 with 32 or more concurrent clients.
+
+![Queries per second from 16 to 512 concurrent clients against environmentd running 32 CPUs, v26.48 versus v26.49 versus v26.51: with statement logging on, v26.51 improves QPS over v26.48 by 117% to 164%, for example from 3,302 to 7,487 at 512 clients, and with statement logging off, by 74% to 351%, for example from 5,918 to 24,514 at 512 clients](/images/releases/v2651_qps.png)
+
+We tested v26.48, v26.49, and v26.51, running `environmentd` with 32 CPUs and between 16 and 512 concurrent clients issuing point lookups against an indexed view. At 512 clients, we observed throughput in v26.51 improved over v26.48 by 127% with [statement logging](/self-managed-deployments/query-history/) on, and by 314% with statement logging off. With statement logging off, the gain peaked at 351%, at 128 clients.
+
+### Better freshness when adding tables to MySQL sources {#v26.51-mysql-add-table-freshness}
+
+{{< private-preview />}}
+
+When you add a table to a MySQL source, with `CREATE TABLE ... FROM SOURCE`, Materialize can now snapshot the new table while reading the binlog, as it can for [PostgreSQL sources](#v26.47-postgres-add-table-freshness). This means that existing tables continue making progress during the snapshot. Previously, if you added a new table, progress on existing tables would be halted until the new table's snapshot finished.
+
+### Improvements {#v26.51-improvements}
+- **Up to 88% faster hydration and up to 64% less memory for upsert sources, enabled by default on Materialize Self-Managed**: The [new upsert source implementation and buffer pool](#v26.48-upsert-hydration), which in real-world usage on Materialize Cloud cut upsert source hydration times by 49–88% and memory usage by 13–64%, are now enabled by default on Self-Managed, matching Materialize Cloud. This applies to all existing clusters and to new clusters, as long as they have swap enabled, which is the Self-Managed default. Clusters without swap keep the previous implementation. To revert, run `ALTER SYSTEM SET enable_upsert_v2 = false` (<red>*Materialize Self-Managed only*</red>).
+- **Source creation in a transaction tolerates concurrent DDL**: Building on the [concurrent DDL support for rename and swap transactions](#v26.49-improvements) in v26.49, a transaction that creates a source no longer fails when another session commits an unrelated catalog change while it is running; the statements are replanned against the current catalog and committed atomically.
+- **Faster reads from Google Cloud Storage**: Materialize now fetches a stored object in concurrent 8 MiB ranges rather than over a single connection, which took the median read of a 128 MiB object from about 520 ms to about 125 ms in a benchmark on an `n2-standard-16` instance.
+- **A faster Console object explorer**: The workflow graph now draws from a synced copy of the object graph instead of waiting on queries. Opening another object's graph went from about 1,261 ms to about 21 ms in a local measurement. The Maintained Objects critical path panel now reads only the objects upstream of its probe rather than the whole environment, cutting its median call from about 1,400 ms to about 287 ms at 1,000 objects.
+- **Consistent column defaults in the catalog**: `mz_catalog.mz_columns.default` now reports SQL `NULL` rather than the string `'NULL'` for table columns without a default, matching sources, views, and materialized views; if you manage tables with the Materialize Terraform provider, upgrade it to v0.11.13 or later before you upgrade Materialize.
+- **Balancers drain connections on Self-Managed**: The operator now gives balancer pods a 10-minute termination grace period, configurable through the new `balancerd.terminationGracePeriodSeconds` Helm value, so an eviction, rollout, or node drain lets open client connections finish draining instead of cutting them after 30 seconds.
+- **Iceberg sink schema errors name the offending column**: When an Iceberg sink finds an existing table whose schema does not match, the error now names the first field that differs and how it differs, for example `column_499` having type `string` in the table but `long` in the sink, instead of printing both schemas in full.
+- **`dbt-materialize` 1.9.13**: Version 1.9.13 of the dbt adapter is released, fixing a `refresh_interval` that sets both `at` and `at_creation` rendering without a separating comma and failing to create the materialized view, `deploy_promote` stopping after the swap commits when `git` is not installed, the permission hints `deploy_init` prints not quoting names that need it, the non-empty-schema hint naming an operation that does not exist, and a profile pointing at PostgreSQL retrying instead of failing with a clear message.
+
+### Guides {#v26.51-guides}
+- [Serve results during source stalls](/serve-results/source-stalls/)
+- [Handle upstream constraint changes](/ingest-data/sql-server/source-versioning/#handle-upstream-constraint-changes) for SQL Server sources
+- [Bin packing](/self-managed-deployments/deployment-guidelines/bin-packing/) (<red>*Materialize Self-Managed only*</red>)
+- [Observability tools](/observability/self-managed/o11y-tools/) (<red>*Materialize Self-Managed only*</red>)
+
+### Bug Fixes {#v26.51-bug-fixes}
+- Fixed a dataflow retaining memory proportional to the largest batch it consolidated until the dataflow was dropped, a regression introduced in v26.50.0 that affected consolidation during rendering, including the final consolidation of top-K results.
+- Fixed `environmentd` dropping its connections to every healthy cluster replica at once when it had been too busy to poll them, because a connection read reported a timeout before the keepalives already waiting in its socket buffer.
+- Fixed a cluster process halting with a "cannot serve requested as_of" error, and then repeatedly on replay, after the cluster's only replica reconnected following a network interruption.
+- Fixed a replica crash-looping after a restart when a materialized view with a refresh schedule was being replaced and its replacement carried an error past the last refresh.
+- Fixed a panic at startup when a materialized view awaiting replacement had read further than the view it replaces had written, for example when the replacement reads a table created after the original last wrote.
+- Fixed `environmentd` aborting when the HTTP or WebSocket SQL API returned a `NULL` in an `ARRAY`, `LIST`, or `MAP` built from elements of differing nullability, such as `ARRAY[ROW(1), ROW(x)]`; these constructors now take their element type from all elements rather than the first, as `UNION`, `VALUES`, and `CASE` already do.
+- Fixed `CREATE TABLE` silently accepting a column-level `COLLATE` clause that the planner never applied, which also left such a table unable to be re-planned at startup; unsupported collations are now rejected.
+- Fixed `GRANT` and `REVOKE ... ON ALL ... IN SCHEMA mz_temp` not raising an error, as the other privilege statements against the temporary schema do.
+- Fixed `array_fill` returning a one-dimensional empty array when a requested dimension was zero, and raising an array size error for an empty dimension list; it now returns a zero-dimensional empty array in both cases, matching PostgreSQL.
+- Fixed a refresh schedule or hydration burst being stranded, and an otherwise allowed resize being blocked, when the set of sizes a cluster's owner may use shrank while the cluster controller was realizing a configuration that `ALTER CLUSTER` had already accepted.
+- Fixed the MCP server's catalog-query validation missing three ways to reference a user object — `TABLE t`, a schema-qualified name shadowed by a common table expression, and the `[u1 AS …]` ID form — and rejecting valid catalog queries that use `TABLE` or `WITH MUTUALLY RECURSIVE`.
+- Fixed the Console's role graph breaking every request in the browser tab, until reload, for anyone who opened it after a role named `__proto__` or `cache` was given a member.
+- Updated the Console's nginx base image to nginx 1.31.9, the security update described in [v26.50.2](#v26502) (<red>*Materialize Self-Managed only*</red>).
+
+## v26.50.2, v26.49.2, v26.44.2, v26.41.3 {#v26502}
+*Released to Materialize Self-Managed: 2026-11-19* <br>
+
+### Security {#v26.50.2-security}
+- Updated the Console's nginx base image to nginx 1.31.9
+  (`nginx/nginx-unprivileged:alpine`), which fixes the vulnerabilities in F5's
+  advisory [K000163930](https://my.f5.com/manage/s/article/K000163930) and the
+  [nginx security advisories](https://nginx.org/en/security_advisories.html)
+  published with that release: CVE-2026-113425, CVE-2026-118899,
+  CVE-2026-120967, CVE-2026-120993, CVE-2026-121810, CVE-2026-123007,
+  CVE-2026-123633, CVE-2026-123634, CVE-2026-123640 and CVE-2026-125283.
+  Shipped as a patch of every supported line in use: v26.50.2, v26.49.2,
+  v26.44.2 and v26.41.3. Each contains only this change over its
+  predecessor; v26.41.3 also carries the contents of v26.41.1 and v26.41.2.
+
+## v26.50.1
+*Released to Materialize Self-Managed: 2026-11-15* <br>
+
+### Bug Fixes {#v26.50.1-bug-fixes}
+- Fixed a dataflow retaining memory proportional to the largest batch it consolidated until the dataflow was dropped, a regression introduced in v26.50.0 that affected consolidation during rendering, including the final consolidation of top-K results.
+
+## v26.50.0
+*Released to Materialize Cloud: 2026-11-12* <br>
+*Released to Materialize Self-Managed: 2026-11-13* <br>
+
+### Update Azure node pools on your own schedule {#v26.50-azure-node-auto-provisioning}
+
+<red>*Materialize Self-Managed only*</red>
+
+Starting with v18.0.0 of the [Materialize Terraform modules](/self-managed-deployments/installation/#install-using-terraform-modules), the Azure modules provision Materialize nodes with AKS [Node Auto Provisioning](https://learn.microsoft.com/en-us/azure/aks/node-auto-provisioning) (NAP), Azure's managed Karpenter, instead of VMSS node pools. To change VM sizes, you no longer create a second node pool and migrate to it: update the NodePool, cordon the old nodes, and roll out Materialize, and NAP provisions new nodes and removes the old ones once they are empty. NAP does not drain nodes running Materialize pods when their spec changes, so you move the pods on your own schedule.
+
+Moving to NAP is a breaking change. To migrate an existing deployment, follow the [v18.0.0 upgrade notes](https://github.com/MaterializeInc/materialize-terraform-self-managed/blob/v18.0.0/README.md#v1800). For more information, see [Resize node pools](/self-managed-deployments/deployment-guidelines/resize-node-pools/).
+
+### Improvements {#v26.50-improvements}
+- **Run Materialize pods in Kubernetes user namespaces**: The operator can now run the `environmentd`, `clusterd`, balancer, and Console pods with `hostUsers: false` through the new `operator.args.enableUserNamespaces` Helm value, so a container escape lands as an unprivileged user on the node rather than as root; it is off by default and requires nodes that permit user namespaces.
+- **`dbt-materialize` 1.9.12**: Version 1.9.12 of the dbt adapter is released with fixes for blue/green deployments and error messages, support for dbt-postgres 1.11, and a strict-mode warning, which previously never fired, when a view, materialized view, or table is built in a schema reserved for sources, source tables, and sinks.
+
+### Bug Fixes {#v26.50-bug-fixes}
+- Fixed a cast to `time`, `timestamp`, or `timestamptz` failing to parse when a clause's `WITH` follows it, as in `COPY t TO 's3://b/' || now()::timestamp WITH (FORMAT = 'csv')`.
+- Fixed a failed query sending a second, duplicate error when its transaction rolled back, which recent versions of client libraries such as `psycopg` reject.
+- Fixed `ALTER CLUSTER` not validating a newly referenced hydration size when the hydration strategy was changed together with a resize or an unmanaged-to-managed conversion, rather than on its own.
+- Fixed `mz_source_statistics` reporting `snapshot_committed` and a `rehydration_latency` for a table added to an existing source before that table's snapshot had started.
+- Fixed a spurious internal consistency error at startup when `environmentd` restarted while a table newly added to a source was still snapshotting.
+- Fixed the Console's Codex instructions telling you to run `codex mcp login materialize-agent` while writing the configuration under a different name, so the login command failed with "No MCP server named ... found".
+- Fixed a panic in background storage maintenance when two processes raced to clean up the same collection and one found the work already done.
+
 ## v26.49.1
 *Released to Materialize Cloud: 2026-11-05 (v26.49.0)* <br>
 *Released to Materialize Self-Managed: 2026-11-06* <br>

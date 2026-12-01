@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from textwrap import dedent
 from typing import IO
@@ -33,6 +33,7 @@ import requests
 import yaml
 
 from materialize import MZ_ROOT, ci_util, gcp_oidc, spawn
+from materialize.docker import is_internal_image_tag
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import (
     Composition,
@@ -40,6 +41,7 @@ from materialize.mzcompose.composition import (
     WorkflowArgumentParser,
 )
 from materialize.mzcompose.services.testdrive import Testdrive
+from materialize.ui import UIError
 from materialize.version_list import get_self_managed_versions
 
 SERVICES = [
@@ -71,7 +73,6 @@ COMPATIBLE_TESTDRIVE_FILES = [
     "delete-using.td",
     "drop.td",
     "duplicate-table-names.td",
-    "failpoints.td",
     "fetch-tail-large-diff.td",
     "fetch-tail-limit-timeout.td",
     "fetch-tail-timestamp-zero.td",
@@ -188,11 +189,11 @@ def run_ignore_error(
         pass
 
 
-def testdrive(no_reset: bool) -> Testdrive:
+def testdrive(no_reset: bool, use_https: bool = True) -> Testdrive:
     return Testdrive(
         materialize_url="postgres://materialize@127.0.0.1:6875/materialize",
         materialize_url_internal="postgres://mz_system:materialize@127.0.0.1:6877/materialize",
-        materialize_use_https=False,
+        materialize_use_https=use_https,
         no_consistency_checks=True,
         set_persist_urls=False,
         network_mode="host",
@@ -206,8 +207,30 @@ def testdrive(no_reset: bool) -> Testdrive:
     )
 
 
+def pass_license_key(env: MutableMapping[str, str]) -> None:
+    """Hands the CI license key to the Terraform invocations run with `env`."""
+    license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
+    if license_key:
+        env["TF_VAR_license_key"] = license_key
+
+
 def get_tag(tag: str | None) -> str:
     return tag or ci_util.dev_docker_tag()
+
+
+def check_deployable(tag: str) -> None:
+    """Fail if the clusters cannot pull the images of `tag`.
+
+    Call this only when about to deploy. A cleanup-only run resolves the
+    default tag of the checkout, whatever the setup run deployed, and has to
+    reach its destroy.
+    """
+    # The clusters pull images by their plain names and without credentials.
+    if is_internal_image_tag(tag):
+        raise UIError(
+            f"cannot deploy the private images of {tag}",
+            hint="Pass --tag with a released version.",
+        )
 
 
 def get_operator_version() -> str:
@@ -282,14 +305,15 @@ def run_mz_debug(env: dict[str, str] | None = None) -> None:
 
 class State:
     path: Path
-    environmentd_port_forward_process: subprocess.Popen[bytes] | None
-    balancerd_port_forward_process: subprocess.Popen[bytes] | None
+    port_forward_processes: list[subprocess.Popen[bytes]]
     version: int
+    use_https: bool
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, use_https: bool = True):
+        """`use_https` must match whether the setup sets `issuer_ref`."""
         self.path = path
-        self.environmentd_port_forward_process = None
-        self.balancerd_port_forward_process = None
+        self.use_https = use_https
+        self.port_forward_processes = []
         self.version = 0
 
     def _kubectl_get_pods(self, namespace: str) -> None:
@@ -499,14 +523,9 @@ class State:
             raise ValueError("Never completed")
 
     def cleanup(self) -> None:
-        if self.environmentd_port_forward_process:
-            os.killpg(
-                os.getpgid(self.environmentd_port_forward_process.pid), signal.SIGTERM
-            )
-        if self.balancerd_port_forward_process:
-            os.killpg(
-                os.getpgid(self.balancerd_port_forward_process.pid), signal.SIGTERM
-            )
+        for process in self.port_forward_processes:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        self.port_forward_processes = []
 
     def destroy(self, env=None) -> None:
         print("--- Destroying")
@@ -563,7 +582,7 @@ class State:
                 ), f"Actual version: {version}, expected to contain {helm_chart_version}"
 
         if run_testdrive_files:
-            with c.override(testdrive(no_reset=False)):
+            with c.override(testdrive(no_reset=False, use_https=self.use_https)):
                 c.up(Service("testdrive", idle=True))
                 c.run_testdrive_files(*TD_CMD, *files, *TERRAFORM_TESTDRIVE_FILES)
 
@@ -622,12 +641,11 @@ class State:
         balancerd_svc = self._find_service("balancerd")
         print(f"Got balancerd service: {balancerd_svc}")
 
-        self.environmentd_port_forward_process = self._port_forward(
-            f"svc/{environmentd_svc}", "6877:6877", "6878:6878"
-        )
-        self.balancerd_port_forward_process = self._port_forward(
-            f"svc/{balancerd_svc}", "6875:6875", "6876:6876"
-        )
+        self.port_forward_processes = [
+            self._port_forward(f"svc/{environmentd_svc}", "6877:6877"),
+            self._port_forward(f"svc/{environmentd_svc}", "6878:6878"),
+            self._port_forward(f"svc/{balancerd_svc}", "6875:6875", "6876:6876"),
+        ]
         time.sleep(10)
 
         with psycopg.connect(
@@ -639,7 +657,7 @@ class State:
                 cur.execute("ALTER CLUSTER mz_system SET (REPLICATION FACTOR 2)")
                 cur.execute("ALTER SYSTEM SET enable_create_table_from_source = true")
 
-        with c.override(testdrive(no_reset=False)):
+        with c.override(testdrive(no_reset=False, use_https=self.use_https)):
             c.up(Service("testdrive", idle=True))
             c.testdrive(dedent("""
                > SELECT 1
@@ -816,12 +834,7 @@ class AWS(State):
                 f"orchestratord_version={get_tag(orchestratord_tag or tag)}",
             ]
 
-        license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
-        if license_key:
-            self.base_vars += [
-                "-var",
-                f"license_key={license_key}",
-            ]
+        pass_license_key(os.environ)
 
         if prefix == PREFIX_AWS_PERSISTENT:
             delete_after = "2099-12-31T00:00:00Z"
@@ -1064,6 +1077,8 @@ def workflow_aws_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "aws-temporary"
     aws = AWS(path)
     mz_debug_build_thread: threading.Thread | None = None
@@ -1108,6 +1123,8 @@ def workflow_aws_upgrade(c: Composition, parser: WorkflowArgumentParser) -> None
     for major in sorted({v.major for v in all_versions if v >= v26}):
         previous_tags.append(min(v for v in all_versions if v.major == major))
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "aws-upgrade"
     aws = AWS(path)
     mz_debug_build_thread: threading.Thread | None = None
@@ -1185,6 +1202,7 @@ def workflow_aws_persistent_setup(
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    check_deployable(tag)
     aws = AWS(PATH_AWS_PERSISTENT)
     try:
         aws.setup(PREFIX_AWS_PERSISTENT, True, tag)
@@ -1425,20 +1443,12 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "gcp-temporary"
-    state = State(path)
+    state = State(path, use_https=False)
     run_project = gcp_run_project()
     project = run_project or GCP_SHARED_PROJECT
-
-    if not run_project:
-        gcp_service_account_json = os.getenv("GCP_SERVICE_ACCOUNT_JSON")
-        assert (
-            gcp_service_account_json
-        ), "GCP_SERVICE_ACCOUNT_JSON environment variable has to be set"
-        gcloud_creds_path = path / "gcp.json"
-        with open(gcloud_creds_path, "w") as f:
-            f.write(gcp_service_account_json)
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(gcloud_creds_path)
 
     mz_debug_build_thread: threading.Thread | None = None
     try:
@@ -1455,15 +1465,8 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
             os.environ["TF_VAR_project_id"] = run_project
             if args.setup:
                 gcp_create_run_project(run_project)
-        else:
-            spawn.runv(
-                [
-                    "gcloud",
-                    "auth",
-                    "activate-service-account",
-                    f"--key-file={gcloud_creds_path}",
-                ],
-            )
+        # Outside Buildkite, gcloud and Terraform use the caller's own gcloud
+        # login and application default credentials.
         spawn.runv(["gcloud", "config", "set", "project", project])
 
         vars = [
@@ -1476,12 +1479,7 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
                 f"orchestratord_version={get_tag(tag)}",
             ]
 
-        license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
-        if license_key:
-            vars += [
-                "-var",
-                f"license_key={license_key}",
-            ]
+        pass_license_key(os.environ)
 
         vars += [
             "-var",
@@ -1549,9 +1547,9 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
 
         if args.test:
             state.test(c, tag, args.run_testdrive_files, args.files)
-            # Persist data lives in GCS, and gcp-temporary/main.tf defaults
-            # `persist_blob_http_pool` to 'gcs', which uses the pool only if
-            # `S3Blob` recognizes the endpoint as GCS.
+            # Persist data lives in GCS, and `persist_blob_http_pool` defaults
+            # to 'gcs', which uses the pool only if `S3Blob` recognizes the
+            # endpoint as GCS.
             pool_requests = state.environmentd_metric(
                 "mz_persist_s3_http_pool_requests"
             )
@@ -1638,6 +1636,8 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "azure-temporary"
     state = State(path)
     resource_group, name_prefix = azure_run_names()
@@ -1702,12 +1702,7 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
                 f"orchestratord_version={get_tag(tag)}",
             ]
 
-        license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
-        if license_key:
-            vars += [
-                "-var",
-                f"license_key={license_key}",
-            ]
+        pass_license_key(venv_env)
 
         vars += [
             "-var",

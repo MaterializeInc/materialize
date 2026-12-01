@@ -94,7 +94,7 @@ steps:
           run: default
           args: [--cleanup, --target=cloud-production, cluster_compute]
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand
 
   - id: cluster-spec-sheet-source-ingestion
     label: "Cluster spec sheet: Source Ingestion (against Production)"
@@ -108,7 +108,7 @@ steps:
           run: default
           args: [--cleanup, --target=cloud-production, source_ingestion]
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand
 
   - id: cluster-spec-sheet-qps
     label: "Cluster spec sheet: QPS concurrency sweep (against Staging)"
@@ -123,7 +123,7 @@ steps:
           run: default
           args: [--cleanup, --target=cloud-staging, qps_envd_strong_scaling]
     agents:
-      queue: linux-aarch64-medium
+      queue: linux-aarch64-medium-ondemand
 
   - id: cluster-spec-sheet-staging
     label: "Cluster spec sheet: COPY + Object Scalability + Cluster Object Count Limits (against Staging)"
@@ -148,4 +148,4 @@ steps:
             - envd_objects_scalability
             - cluster_object_limits
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand

@@ -28,7 +28,16 @@ disable = true
 [[module.mounts]]
   source = "static"
   target = "static"
-  excludeFiles = ["**", "*"]
+  files = ["! **", "! *"]
+
+# This list replaces the one in config.toml, so its mounts are repeated.
+[[module.mounts]]
+  source = "assets"
+  target = "assets"
+
+[[module.mounts]]
+  source = "../../src/sql-lexer/src/keywords.txt"
+  target = "assets/sql-keywords.txt"
 
 # Skill-specific parameters
 [params]

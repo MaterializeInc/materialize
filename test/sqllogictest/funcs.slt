@@ -1753,6 +1753,23 @@ INSERT INTO dangerous_table (b) VALUES (mz_unsafe.mz_panic('hello'))
 statement ok
 DROP TABLE dangerous_table
 
+# Describing a statement evaluates EXECUTE parameters and constant LIMITs.
+
+statement ok
+PREPARE dangerous_p AS SELECT $1::text
+
+statement error executing potentially dangerous functions is not supported
+EXECUTE dangerous_p(mz_unsafe.mz_panic('hello'))
+
+statement ok
+DEALLOCATE dangerous_p
+
+statement error executing potentially dangerous functions is not supported
+SELECT 1 LIMIT length(mz_unsafe.mz_panic('hello'))
+
+statement error executing potentially dangerous functions is not supported
+PREPARE dangerous_p AS SELECT 1 LIMIT length(mz_unsafe.mz_panic('hello'))
+
 statement ok
 SELECT * FROM mz_internal.mz_resolve_object_name('regclass', 't');
 

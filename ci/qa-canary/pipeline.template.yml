@@ -32,7 +32,7 @@ steps:
           composition: canary-load
           args: ["--runtime=82800"] # 23 hours
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand
 
   - id: remote-parallel-benchmark
     label: "Parallel Benchmark against QA Benchmarking Staging Environment"
@@ -41,7 +41,7 @@ steps:
     concurrency: 1
     concurrency_group: 'parallel-benchmark-canary'
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand
     plugins:
       - ./ci/plugins/mzcompose:
           composition: parallel-benchmark
@@ -63,5 +63,5 @@ steps:
           run: aws-persistent-test
           args: ["--runtime=82800"] # 23 hours
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand
     skip: "TODO: Fix"

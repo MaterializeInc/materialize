@@ -242,7 +242,7 @@ class Indexes(Generator):
 
 
 class IndexedViews(Generator):
-    MAX_COUNT = 1000  # TODO: Bump when DB-196 is fixed
+    MAX_COUNT = 2000  # TODO: Too slow with count=4000
 
     @classmethod
     def body(cls) -> None:

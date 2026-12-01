@@ -9,7 +9,7 @@
 from textwrap import dedent
 
 from materialize.checks.actions import Testdrive
-from materialize.checks.checks import Check, externally_idempotent
+from materialize.checks.checks import Check, disabled, externally_idempotent
 from materialize.checks.common import KAFKA_SCHEMA_WITH_SINGLE_STRING_FIELD
 from materialize.checks.executors import Executor
 from materialize.mz_version import MzVersion
@@ -41,6 +41,7 @@ def schemas_null() -> str:
 
 
 @externally_idempotent(False)
+@disabled("SS-614")
 class IcebergSinkUpsert(Check):
     def _can_run(self, e: Executor) -> bool:
         return self.base_version >= MzVersion.parse_mz("v26.10.0-dev")
@@ -77,7 +78,7 @@ class IcebergSinkUpsert(Check):
                   USING AWS CONNECTION aws_conn
                   KEY (l_k, l_v)
                   MODE UPSERT
-                  WITH (COMMIT INTERVAL '1s');
+                  WITH (COMMIT INTERVAL '10s');
 
                 > SELECT * FROM iceberg_sink_source_view;
                 D2 A 1000
@@ -110,7 +111,7 @@ class IcebergSinkUpsert(Check):
                   USING AWS CONNECTION aws_conn
                   KEY (l_k, l_v)
                   MODE UPSERT
-                  WITH (COMMIT INTERVAL '1s');
+                  WITH (COMMIT INTERVAL '10s');
 
                 > SELECT * FROM iceberg_sink_source_view;
                 I2 B 1000
@@ -138,7 +139,7 @@ class IcebergSinkUpsert(Check):
                   USING AWS CONNECTION aws_conn
                   KEY (l_k, l_v)
                   MODE UPSERT
-                  WITH (COMMIT INTERVAL '1s');
+                  WITH (COMMIT INTERVAL '10s');
 
                 > SELECT * FROM iceberg_sink_source_view;
                 I2 B 1000

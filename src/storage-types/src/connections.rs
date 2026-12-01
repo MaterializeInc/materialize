@@ -79,6 +79,7 @@ use crate::AlterCompatible;
 use crate::configuration::StorageConfiguration;
 use crate::connections::aws::{
     AwsAuth, AwsConnection, AwsConnectionReference, AwsConnectionValidationError,
+    AwsCredentialsCache,
 };
 use crate::connections::gcp::{GcpConnectionReference, GcpTokenProvider};
 use crate::connections::string_or_secret::StringOrSecret;
@@ -355,6 +356,9 @@ pub struct ConnectionContext {
     pub cloud_resource_reader: Option<Arc<dyn CloudResourceReader>>,
     /// A manager for SSH tunnels.
     pub ssh_tunnel_manager: SshTunnelManager,
+    /// Cached credentials for `AssumeRole` AWS connections, shared by every
+    /// user of this context in the process.
+    pub aws_credentials_cache: AwsCredentialsCache,
 }
 
 impl ConnectionContext {
@@ -384,6 +388,7 @@ impl ConnectionContext {
             secrets_reader,
             cloud_resource_reader,
             ssh_tunnel_manager: SshTunnelManager::default(),
+            aws_credentials_cache: AwsCredentialsCache::default(),
         }
     }
 
@@ -404,6 +409,7 @@ impl ConnectionContext {
             secrets_reader,
             cloud_resource_reader: None,
             ssh_tunnel_manager: SshTunnelManager::default(),
+            aws_credentials_cache: AwsCredentialsCache::default(),
         }
     }
 }
@@ -2467,6 +2473,9 @@ pub struct PostgresConnection<C: ConnectionAccess = InlinedConnection> {
     pub tls_root_cert: Option<StringOrSecret>,
     /// An optional TLS client certificate for authentication.
     pub tls_identity: Option<TlsIdentity>,
+    /// Reference to the AWS connection to use for IAM authentication with
+    /// Amazon RDS or Aurora, in place of a password.
+    pub aws_connection: Option<AwsConnectionReference<C>>,
 }
 
 impl<R: ConnectionResolver> IntoInlineConnection<PostgresConnection, R>
@@ -2483,6 +2492,7 @@ impl<R: ConnectionResolver> IntoInlineConnection<PostgresConnection, R>
             tls_mode,
             tls_root_cert,
             tls_identity,
+            aws_connection,
         } = self;
 
         PostgresConnection {
@@ -2491,10 +2501,11 @@ impl<R: ConnectionResolver> IntoInlineConnection<PostgresConnection, R>
             database,
             user,
             password,
-            tunnel: tunnel.into_inline_connection(r),
+            tunnel: tunnel.into_inline_connection(&r),
             tls_mode,
             tls_root_cert,
             tls_identity,
+            aws_connection: aws_connection.map(|aws| aws.into_inline_connection(&r)),
         }
     }
 }
@@ -2640,11 +2651,27 @@ impl PostgresConnection<InlinedConnection> {
             }
         };
 
+        let iam_auth = match self.aws_connection.as_ref() {
+            None => None,
+            Some(aws_ref) => Some(
+                aws_ref
+                    .connection
+                    .load_rds_iam_auth(
+                        &storage_configuration.connection_context,
+                        aws_ref.connection_id,
+                        in_task,
+                        ENFORCE_EXTERNAL_ADDRESSES.get(storage_configuration.config_set()),
+                    )
+                    .await?,
+            ),
+        };
+
         Ok(mz_postgres_util::Config::new(
             config,
             tunnel,
             params.ssh_timeout_config,
             in_task,
+            iam_auth,
         )?)
     }
 
@@ -2745,6 +2772,7 @@ impl<C: ConnectionAccess> AlterCompatible for PostgresConnection<C> {
             tls_mode: _,
             tls_root_cert: _,
             tls_identity: _,
+            aws_connection: _,
         } = self;
 
         let compatibility_checks = [(tunnel.alter_compatible(id, &other.tunnel).is_ok(), "tunnel")];
@@ -3006,12 +3034,12 @@ impl MySqlConnection<InlinedConnection> {
             }
         };
 
-        let aws_config = match self.aws_connection.as_ref() {
+        let iam_auth = match self.aws_connection.as_ref() {
             None => None,
             Some(aws_ref) => Some(
                 aws_ref
                     .connection
-                    .load_sdk_config(
+                    .load_rds_iam_auth(
                         &storage_configuration.connection_context,
                         aws_ref.connection_id,
                         in_task,
@@ -3030,7 +3058,7 @@ impl MySqlConnection<InlinedConnection> {
                 .parameters
                 .mysql_source_timeouts
                 .clone(),
-            aws_config,
+            iam_auth,
         )?)
     }
 

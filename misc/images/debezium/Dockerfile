@@ -16,7 +16,8 @@ MZFROM debian-base AS fetch
 # Be sure to use a `X.Y.Z.Final` tag here; `X.Y` tags refer to the latest minor
 # version in the release series, and minor versions have been known to introduce
 # breakage.
-ARG DEBEZIUM_VERSION="3.3.1.Final"
+# renovate: datasource=maven depName=io.debezium:debezium-connector-postgres versioning=maven
+ARG DEBEZIUM_VERSION="3.7.1.Final"
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl \
@@ -25,6 +26,6 @@ RUN apt-get update \
     && curl -fsSL https://repo1.maven.org/maven2/io/debezium/debezium-connector-postgres/${DEBEZIUM_VERSION}/debezium-connector-postgres-${DEBEZIUM_VERSION}-plugin.tar.gz | tar -zxC /plugins \
     && curl -fsSL https://repo1.maven.org/maven2/io/debezium/debezium-connector-sqlserver/${DEBEZIUM_VERSION}/debezium-connector-sqlserver-${DEBEZIUM_VERSION}-plugin.tar.gz | tar -zxC /plugins
 
-FROM confluentinc/cp-kafka-connect-base:8.3.2@sha256:6ce23d4af58c228b13681fb7affa9cf746d0726f3b2b3d0cdc75e6d61c5e7fd1
+FROM confluentinc/cp-kafka-connect-base:8.3.3@sha256:25b78138a18dc701776d346d861a1aae7646355c433e2d50a815680345ff381a
 
 COPY --from=fetch /plugins/ /usr/share/java/

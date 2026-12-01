@@ -10,9 +10,14 @@
 //! Internal consistency checks that validate invariants of [`CatalogState`].
 //!
 //! Note: the implementation of consistency checks should favor simplicity over performance, to
-//! make it as easy as possible to understand what a given check is doing.
+//! make it as easy as possible to understand what a given check is doing. The exception is the
+//! [`CheckedCreateSql`] cache in `check_items`, which skips re-parsing unchanged `create_sql`
+//! because the check runs after every catalog transaction in tests.
+
+use std::collections::BTreeMap;
 
 use mz_controller_types::{ClusterId, ReplicaId};
+use mz_ore::collections::HashSet;
 use mz_repr::role_id::RoleId;
 use mz_repr::{CatalogItemId, GlobalId};
 use mz_sql::catalog::{CatalogItem, DefaultPrivilegeObject};
@@ -58,9 +63,20 @@ impl CatalogInconsistencies {
     }
 }
 
+/// For each item, the inputs of its last passing `check_create_sql`, in that function's argument
+/// order.
+pub(crate) type CheckedCreateSql = BTreeMap<CatalogItemId, [String; 4]>;
+
 impl CatalogState {
     /// Checks the [`CatalogState`] to make sure we're internally consistent.
     pub fn check_consistency(&self) -> Result<(), Box<CatalogInconsistencies>> {
+        self.check_consistency_with_cache(None)
+    }
+
+    pub(crate) fn check_consistency_with_cache(
+        &self,
+        checked_sql: Option<&mut CheckedCreateSql>,
+    ) -> Result<(), Box<CatalogInconsistencies>> {
         let mut inconsistencies = CatalogInconsistencies::default();
 
         if let Err(internal_fields) = self.check_internal_fields() {
@@ -75,7 +91,7 @@ impl CatalogState {
         if let Err(dependencies) = self.check_object_dependencies() {
             inconsistencies.object_dependencies = dependencies;
         }
-        if let Err(items) = self.check_items() {
+        if let Err(items) = self.check_items(checked_sql) {
             inconsistencies.items = items;
         }
 
@@ -298,6 +314,12 @@ impl CatalogState {
                             .push(CommentInconsistency::Dangling(comment_object_id));
                     }
                 }
+                CommentObjectId::QueryPolicy(id) => {
+                    if !self.query_policies_by_id.contains_key(&id) {
+                        comment_inconsistencies
+                            .push(CommentInconsistency::Dangling(comment_object_id));
+                    }
+                }
 
                 CommentObjectId::Role(role_id) => {
                     if !self.roles_by_id.contains_key(&role_id) {
@@ -374,6 +396,18 @@ impl CatalogState {
     fn check_object_dependencies(&self) -> Result<(), Vec<ObjectDependencyInconsistency>> {
         let mut dependency_inconsistencies = vec![];
 
+        // Many views can depend on one table. Index its reverse edges once per check.
+        let mut references = HashSet::new();
+        let mut uses = HashSet::new();
+        for (&id, entry) in &self.entry_by_id {
+            for &dependent in entry.referenced_by() {
+                references.insert((id, dependent));
+            }
+            for &dependent in entry.used_by() {
+                uses.insert((id, dependent));
+            }
+        }
+
         for (id, entry) in &self.entry_by_id {
             for referenced_id in entry.references().items() {
                 let Some(referenced_entry) = self.entry_by_id.get(referenced_id) else {
@@ -383,7 +417,7 @@ impl CatalogState {
                     });
                     continue;
                 };
-                if !referenced_entry.referenced_by().contains(id) && referenced_entry.id() != *id {
+                if !references.contains(&(*referenced_id, *id)) && referenced_entry.id() != *id {
                     dependency_inconsistencies.push(
                         ObjectDependencyInconsistency::InconsistentUsedBy {
                             object_a: *id,
@@ -400,7 +434,7 @@ impl CatalogState {
                     });
                     continue;
                 };
-                if !used_entry.used_by().contains(id) && used_entry.id() != *id {
+                if !uses.contains(&(used_id, *id)) && used_entry.id() != *id {
                     dependency_inconsistencies.push(
                         ObjectDependencyInconsistency::InconsistentUsedBy {
                             object_a: *id,
@@ -464,7 +498,13 @@ impl CatalogState {
     /// * The names in the returned `Statement`, must match that of the parent struct.
     /// * The item from the parsed `create_sql` must be fully qualified.
     ///
-    fn check_items(&self) -> Result<(), Vec<ItemInconsistency>> {
+    fn check_items(
+        &self,
+        mut checked_sql: Option<&mut CheckedCreateSql>,
+    ) -> Result<(), Vec<ItemInconsistency>> {
+        if let Some(cache) = checked_sql.as_deref_mut() {
+            cache.retain(|id, _| self.entry_by_id.contains_key(id));
+        }
         let mut item_inconsistencies = vec![];
 
         for (db_id, db) in &self.database_by_id {
@@ -509,119 +549,16 @@ impl CatalogState {
                             entry_name: entry.name().clone(),
                         });
                     }
-                    let statement = match mz_sql::parse::parse(entry.create_sql()) {
-                        Ok(mut statements) if statements.len() == 1 => {
-                            let statement = statements.pop().expect("checked length");
-                            statement.ast
-                        }
-                        Ok(_) => {
-                            item_inconsistencies.push(ItemInconsistency::MultiCreateStatement {
-                                create_sql: entry.create_sql().to_string(),
-                            });
-                            continue;
-                        }
-                        Err(e) => {
-                            item_inconsistencies.push(ItemInconsistency::StatementParseFailure {
-                                create_sql: entry.create_sql().to_string(),
-                                e,
-                            });
-                            continue;
-                        }
-                    };
-                    match statement {
-                        Statement::CreateConnection(ast::CreateConnectionStatement {
-                            name,
-                            ..
-                        })
-                        | Statement::CreateWebhookSource(ast::CreateWebhookSourceStatement {
-                            name,
-                            ..
-                        })
-                        | Statement::CreateSource(ast::CreateSourceStatement { name, .. })
-                        | Statement::CreateSubsource(ast::CreateSubsourceStatement {
-                            name, ..
-                        })
-                        | Statement::CreateSink(ast::CreateSinkStatement {
-                            name: Some(name),
-                            ..
-                        })
-                        | Statement::CreateView(ast::CreateViewStatement {
-                            definition: ast::ViewDefinition { name, .. },
-                            ..
-                        })
-                        | Statement::CreateMaterializedView(
-                            ast::CreateMaterializedViewStatement { name, .. },
-                        )
-                        | Statement::CreateTable(ast::CreateTableStatement { name, .. })
-                        | Statement::CreateType(ast::CreateTypeStatement { name, .. })
-                        | Statement::CreateSecret(ast::CreateSecretStatement { name, .. }) => {
-                            let [db_component, schema_component, item_component] = &name.0[..]
-                            else {
-                                let name =
-                                    name.0.into_iter().map(|ident| ident.to_string()).collect();
-                                item_inconsistencies.push(
-                                    ItemInconsistency::NonFullyQualifiedItemName {
-                                        create_sql: entry.create_sql().to_string(),
-                                        name,
-                                    },
-                                );
-                                continue;
-                            };
-                            if db_component.as_str() != &db.name
-                                || schema_component.as_str() != &schema.name.schema
-                                || item_component.as_str() != &entry.name().item
-                            {
-                                item_inconsistencies.push(
-                                    ItemInconsistency::CreateSqlItemNameMismatch {
-                                        item_name: vec![
-                                            db.name.clone(),
-                                            schema.name.schema.clone(),
-                                            entry.name().item.clone(),
-                                        ],
-                                        create_sql: entry.create_sql().to_string(),
-                                    },
-                                );
-                            }
-                        }
-                        Statement::CreateSchema(ast::CreateSchemaStatement { name, .. }) => {
-                            let [db_component, schema_component] = &name.0[..] else {
-                                let name =
-                                    name.0.into_iter().map(|ident| ident.to_string()).collect();
-                                item_inconsistencies.push(
-                                    ItemInconsistency::NonFullyQualifiedSchemaName {
-                                        create_sql: entry.create_sql().to_string(),
-                                        name,
-                                    },
-                                );
-                                continue;
-                            };
-                            if db_component.as_str() != &db.name
-                                || schema_component.as_str() != &schema.name.schema
-                            {
-                                item_inconsistencies.push(
-                                    ItemInconsistency::CreateSqlSchemaNameMismatch {
-                                        schema_name: vec![
-                                            db.name.clone(),
-                                            schema.name.schema.clone(),
-                                        ],
-                                        create_sql: entry.create_sql().to_string(),
-                                    },
-                                );
-                            }
-                        }
-                        Statement::CreateDatabase(ast::CreateDatabaseStatement {
-                            name, ..
-                        }) => {
-                            if db.name != name.0.as_str() {
-                                item_inconsistencies.push(
-                                    ItemInconsistency::CreateSqlDatabaseNameMismatch {
-                                        database_name: db.name.clone(),
-                                        create_sql: entry.create_sql().to_string(),
-                                    },
-                                );
-                            }
-                        }
-                        _ => (),
+                    let inputs = [
+                        db.name.as_str(),
+                        &schema.name.schema,
+                        &entry.name().item,
+                        entry.create_sql(),
+                    ];
+                    if let Some(inconsistency) =
+                        check_create_sql_cached(checked_sql.as_deref_mut(), *item_id, inputs)
+                    {
+                        item_inconsistencies.push(inconsistency);
                     }
                 }
             }
@@ -633,6 +570,114 @@ impl CatalogState {
             Err(item_inconsistencies)
         }
     }
+}
+
+/// [`check_create_sql`], skipped when `cache` holds the same `inputs` for `id` from an earlier
+/// check that passed. Records `inputs` for `id` when the check passes.
+fn check_create_sql_cached(
+    cache: Option<&mut CheckedCreateSql>,
+    id: CatalogItemId,
+    inputs: [&str; 4],
+) -> Option<ItemInconsistency> {
+    let Some(cache) = cache else {
+        return check_create_sql(inputs);
+    };
+    if cache.get(&id).is_some_and(|previous| previous == &inputs) {
+        return None;
+    }
+    let inconsistency = check_create_sql(inputs);
+    if inconsistency.is_none() {
+        cache.insert(id, inputs.map(str::to_owned));
+    }
+    inconsistency
+}
+
+/// Checks that `create_sql` parses to a single statement and, for the statement kinds matched
+/// below, that its name is fully qualified and matches the given names.
+fn check_create_sql(
+    [db_name, schema_name, item_name, create_sql]: [&str; 4],
+) -> Option<ItemInconsistency> {
+    let statement = match mz_sql::parse::parse(create_sql) {
+        Ok(mut statements) if statements.len() == 1 => {
+            statements.pop().expect("checked length").ast
+        }
+        Ok(_) => {
+            return Some(ItemInconsistency::MultiCreateStatement {
+                create_sql: create_sql.to_string(),
+            });
+        }
+        Err(e) => {
+            return Some(ItemInconsistency::StatementParseFailure {
+                create_sql: create_sql.to_string(),
+                e,
+            });
+        }
+    };
+    match statement {
+        Statement::CreateConnection(ast::CreateConnectionStatement { name, .. })
+        | Statement::CreateWebhookSource(ast::CreateWebhookSourceStatement { name, .. })
+        | Statement::CreateSource(ast::CreateSourceStatement { name, .. })
+        | Statement::CreateSubsource(ast::CreateSubsourceStatement { name, .. })
+        | Statement::CreateSink(ast::CreateSinkStatement {
+            name: Some(name), ..
+        })
+        | Statement::CreateView(ast::CreateViewStatement {
+            definition: ast::ViewDefinition { name, .. },
+            ..
+        })
+        | Statement::CreateMaterializedView(ast::CreateMaterializedViewStatement {
+            name, ..
+        })
+        | Statement::CreateTable(ast::CreateTableStatement { name, .. })
+        | Statement::CreateType(ast::CreateTypeStatement { name, .. })
+        | Statement::CreateSecret(ast::CreateSecretStatement { name, .. }) => {
+            let [db_component, schema_component, item_component] = &name.0[..] else {
+                let name = name.0.into_iter().map(|ident| ident.to_string()).collect();
+                return Some(ItemInconsistency::NonFullyQualifiedItemName {
+                    create_sql: create_sql.to_string(),
+                    name,
+                });
+            };
+            if db_component.as_str() != db_name
+                || schema_component.as_str() != schema_name
+                || item_component.as_str() != item_name
+            {
+                return Some(ItemInconsistency::CreateSqlItemNameMismatch {
+                    item_name: vec![
+                        db_name.to_string(),
+                        schema_name.to_string(),
+                        item_name.to_string(),
+                    ],
+                    create_sql: create_sql.to_string(),
+                });
+            }
+        }
+        Statement::CreateSchema(ast::CreateSchemaStatement { name, .. }) => {
+            let [db_component, schema_component] = &name.0[..] else {
+                let name = name.0.into_iter().map(|ident| ident.to_string()).collect();
+                return Some(ItemInconsistency::NonFullyQualifiedSchemaName {
+                    create_sql: create_sql.to_string(),
+                    name,
+                });
+            };
+            if db_component.as_str() != db_name || schema_component.as_str() != schema_name {
+                return Some(ItemInconsistency::CreateSqlSchemaNameMismatch {
+                    schema_name: vec![db_name.to_string(), schema_name.to_string()],
+                    create_sql: create_sql.to_string(),
+                });
+            }
+        }
+        Statement::CreateDatabase(ast::CreateDatabaseStatement { name, .. }) => {
+            if db_name != name.0.as_str() {
+                return Some(ItemInconsistency::CreateSqlDatabaseNameMismatch {
+                    database_name: db_name.to_string(),
+                    create_sql: create_sql.to_string(),
+                });
+            }
+        }
+        _ => (),
+    }
+    None
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq)]
@@ -759,4 +804,50 @@ enum ItemInconsistency {
         database_name: String,
         create_sql: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEW: &str = "CREATE VIEW materialize.public.v AS SELECT 1";
+
+    #[mz_ore::test]
+    fn create_sql_must_parse_to_one_statement_with_matching_names() {
+        assert_eq!(check_create_sql(["materialize", "public", "v", VIEW]), None);
+        assert!(matches!(
+            check_create_sql(["materialize", "public", "w", VIEW]),
+            Some(ItemInconsistency::CreateSqlItemNameMismatch { .. })
+        ));
+        assert!(matches!(
+            check_create_sql(["materialize", "public", "v", "CREATE VIEW v AS SELECT 1"]),
+            Some(ItemInconsistency::NonFullyQualifiedItemName { .. })
+        ));
+        assert!(matches!(
+            check_create_sql(["materialize", "public", "v", "SELECT 1; SELECT 2"]),
+            Some(ItemInconsistency::MultiCreateStatement { .. })
+        ));
+        assert!(matches!(
+            check_create_sql(["materialize", "public", "v", "CREATE VIEW"]),
+            Some(ItemInconsistency::StatementParseFailure { .. })
+        ));
+    }
+
+    #[mz_ore::test]
+    fn create_sql_cache_skips_only_unchanged_inputs_that_passed() {
+        let id = CatalogItemId::User(1);
+        let mut cache = CheckedCreateSql::new();
+        assert_eq!(
+            check_create_sql_cached(Some(&mut cache), id, ["materialize", "public", "v", VIEW]),
+            None
+        );
+        // A rename that did not rewrite `create_sql`.
+        let renamed = ["materialize", "public", "w", VIEW];
+        for _ in 0..2 {
+            assert!(
+                check_create_sql_cached(Some(&mut cache), id, renamed).is_some(),
+                "a changed name must be re-checked, and a failing check must not be cached",
+            );
+        }
+    }
 }

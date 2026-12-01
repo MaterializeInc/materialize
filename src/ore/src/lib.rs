@@ -64,9 +64,6 @@ pub mod option;
 #[cfg_attr(nightly_doc_features, doc(cfg(feature = "overflowing")))]
 #[cfg(feature = "overflowing")]
 pub mod overflowing;
-#[cfg_attr(nightly_doc_features, doc(cfg(all(feature = "pager", unix))))]
-#[cfg(all(feature = "pager", unix))]
-pub mod pager;
 #[cfg(not(target_family = "wasm"))]
 #[cfg(feature = "panic")]
 pub mod panic;
@@ -112,6 +109,11 @@ pub use mz_ore_proc::{instrument, static_list, test};
 #[cfg_attr(nightly_doc_features, doc(cfg(feature = "overflowing")))]
 #[cfg(feature = "overflowing")]
 pub use overflowing::Overflowing;
+
+// Links the Antithesis coverage runtime into every binary that links this
+// crate. Only the instrumentation that rustc inserts calls into it.
+#[cfg(all(feature = "antithesis", target_os = "linux"))]
+use antithesis_instrumentation as _;
 
 #[doc(hidden)]
 pub mod __private {

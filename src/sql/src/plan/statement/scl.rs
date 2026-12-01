@@ -184,10 +184,16 @@ pub fn describe_declare(
     DeclareStatement { stmt, .. }: DeclareStatement<Aug>,
     param_types_in: &[Option<SqlScalarType>],
 ) -> Result<StatementDesc, PlanError> {
-    let (stmt_resolved, _) = names::resolve(scx.catalog, *stmt)?;
+    let (stmt_resolved, resolved_ids) = names::resolve(scx.catalog, *stmt)?;
     // Get the desc for the inner statement, but only for its parameters. The outer DECLARE doesn't
     // return any rows itself when executed.
-    let desc = describe(scx.pcx()?, scx.catalog, stmt_resolved, param_types_in)?;
+    let desc = describe(
+        scx.pcx()?,
+        scx.catalog,
+        stmt_resolved,
+        param_types_in,
+        &resolved_ids,
+    )?;
     // The outer describe fn calls scx.finalize_param_types, so we need to transfer the inner desc's
     // params to this scx.
     for (i, ty) in desc.param_types.into_iter().enumerate() {
@@ -295,8 +301,14 @@ pub fn plan_prepare(
 ) -> Result<Plan, PlanError> {
     // TODO: PREPARE supports specifying param types.
     let param_types = [];
-    let (stmt_resolved, _) = names::resolve(scx.catalog, *stmt.clone())?;
-    let desc = describe(scx.pcx()?, scx.catalog, stmt_resolved, &param_types)?;
+    let (stmt_resolved, resolved_ids) = names::resolve(scx.catalog, *stmt.clone())?;
+    let desc = describe(
+        scx.pcx()?,
+        scx.catalog,
+        stmt_resolved,
+        &param_types,
+        &resolved_ids,
+    )?;
     Ok(Plan::Prepare(PreparePlan {
         name: statement_or_portal_name(name),
         stmt: *stmt,

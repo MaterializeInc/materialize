@@ -383,7 +383,7 @@ def run_benches(
     ancestor target and then every HEAD target, keeps the machine's page
     cache and thermal state close between the two runs of a benchmark, which
     is what produced repeatable false regressions in the I/O-bound
-    mz-ore/pager benches when the two phases ran far apart. A target present
+    mz-ore benches when the two phases ran far apart. A target present
     only in the ancestor is never run, since there is no HEAD result to
     compare it against.
 
@@ -685,6 +685,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     # embeds the result, so without a fixed value the two checkouts always
     # differ, which also defeats the skip. The dummy build info uses all zeros.
     env["MZ_DEV_BUILD_SHA"] = "0" * 40
+    env.setdefault("MZ_BENCH_MEASUREMENT", "instructions")
 
     # Cargo derives a unit's hash from absolute paths, so the ancestor and
     # current checkouts must build at the same checkout path and the same

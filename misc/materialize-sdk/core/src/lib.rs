@@ -34,7 +34,13 @@
     )
 )]
 
+pub mod batch;
+pub mod decode;
+pub mod error;
 pub mod frontier;
 mod wire;
 
+pub use batch::{Batch, BatchError, Batcher, Event, Start};
+pub use decode::{Change, Datum, Decoder, Envelope, Message, Row, Update};
+pub use error::{ProtocolError, TimestampTooLarge};
 pub use frontier::Frontier;

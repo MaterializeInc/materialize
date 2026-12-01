@@ -44,6 +44,21 @@ steps:
         agents:
           queue: l-builder-linux-aarch64
 
+      - id: build-x86_64-antithesis
+        label: ":rust: Build x86_64 (Antithesis)"
+        command: bin/ci-builder run stable ci/test/build-antithesis.sh
+        if: 'build.pull_request.labels includes "ci-antithesis"'
+        inputs:
+          - "*"
+        depends_on: []
+        timeout_in_minutes: 180
+        agents:
+          queue: l-builder-linux-x86_64
+        env:
+          CI_ANTITHESIS: 1
+        coverage: skip
+        sanitizer: skip
+
       - id: build-x86_64-no-lto
         label: ":rust: Build x86_64 (no LTO)"
         command: bin/ci-builder run stable bin/pyactivate -m ci.test.build
@@ -108,7 +123,7 @@ steps:
         timeout_in_minutes: 20
         agents:
           # Error: no prebuilt wasm-opt binaries are available for this platform: Unrecognized target!
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
         coverage: skip
         sanitizer: skip
 
@@ -230,7 +245,7 @@ steps:
         depends_on: []
         timeout_in_minutes: 30
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         coverage: skip
         sanitizer: skip
 
@@ -245,7 +260,7 @@ steps:
         depends_on: []
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-x86-64-dedi-48cpu-192gb
+          queue: builder-linux-x86_64
         coverage: skip
         sanitizer: skip
 
@@ -258,7 +273,7 @@ steps:
         depends_on: []
         timeout_in_minutes: 15
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         coverage: skip
         sanitizer: skip
 
@@ -288,7 +303,7 @@ steps:
           composition: cargo-test
           ci-builder: stable
     agents:
-      queue: hetzner-x86-64-dedi-48cpu-192gb
+      queue: builder-linux-x86_64
 
   - id: materialize-sdk
     label: ":rust: Materialize SDK"
@@ -303,7 +318,7 @@ steps:
     depends_on: []
     timeout_in_minutes: 20
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     coverage: skip
     sanitizer: skip
 
@@ -318,7 +333,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: testdrive
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: linux-aarch64
 
   - id: catalog-command-transactions
     topics: [cockroach, iceberg, kafka, mysql, postgres, sql-server]
@@ -335,19 +350,19 @@ steps:
           run: catalog-transactions
           args: [--case=all]
     agents:
-      queue: hetzner-aarch64-16cpu-32gb
+      queue: linux-aarch64
 
   - id: catalog-command-read-only
     topics: [0dt-migration, kafka, mysql, postgres, sql-server]
     label: Catalog command read-only admission
-    depends_on: build-aarch64
+    depends_on: build-x86_64
     timeout_in_minutes: 60
     plugins:
       - ./ci/plugins/mzcompose:
           composition: 0dt
           run: read-only
     agents:
-      queue: hetzner-aarch64-16cpu-32gb
+      queue: linux-x86_64
 
   - id: cluster-tests
     topics: [kafka, kafka-sink, mysql, postgres]
@@ -360,7 +375,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: cluster
     agents:
-      queue: hetzner-aarch64-16cpu-32gb
+      queue: linux-aarch64
 
   - id: sqllogictest-fast
     label: SLT
@@ -374,7 +389,7 @@ steps:
           run: fast-tests
           args: [--parallelism=8]
     agents:
-      queue: hetzner-aarch64-16cpu-32gb
+      queue: linux-aarch64-medium
 
   - id: restarts
     topics: [kafka, kafka-sink]
@@ -386,7 +401,22 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: restart
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: linux-aarch64-small
+
+  - id: antithesis-driver
+    topics: [kafka, kafka-sink, postgres]
+    label: Antithesis driver
+    depends_on: build-aarch64
+    timeout_in_minutes: 30
+    inputs: [test/antithesis]
+    plugins:
+      - ./ci/plugins/mzcompose:
+          composition: antithesis
+    agents:
+      queue: linux-aarch64-small
+    env:
+      # The driver image is not published, so the agent builds it.
+      CI_ALLOW_LOCAL_BUILD: 1
 
   - group: "MySQL"
     key: mysql-tests
@@ -402,7 +432,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-cdc
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: mysql-rtr
         topics: [mysql]
@@ -414,7 +444,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-rtr
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
   - group: Postgres
     key: postgres-tests
@@ -430,7 +460,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: linux-aarch64
         # the mzbuild postgres version will be used, which depends on the Dockerfile specification
 
       - id: pg-rtr
@@ -443,7 +473,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-rtr
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: pg-cdc-standby
         topics: [postgres]
@@ -455,7 +485,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc-standby
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64-small
 
   - group: Connection
     key: connection-tests
@@ -471,7 +501,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: ssh-connection
         agents:
-          queue: hetzner-x86-64-8cpu-16gb
+          queue: linux-x86_64-small
 
       - id: fivetran-destination-tests
         label: Fivetran Destination
@@ -482,7 +512,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: fivetran-destination
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
   - group: Kafka
     key: kafka-tests
@@ -498,7 +528,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: kafka-auth
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64-small
 
       - id: kafka-exactly-once
         topics: [kafka, kafka-sink]
@@ -509,7 +539,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: kafka-exactly-once
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: kafka-rtr
         topics: [kafka]
@@ -521,7 +551,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: kafka-rtr
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: kafka-low-watermark
         topics: [kafka]
@@ -533,7 +563,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: kafka-low-watermark
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
       - id: aws-glue-schema-registry
         topics: [kafka]
@@ -545,7 +575,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: aws-glue-schema-registry
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
   - id: zippy-kafka-sources-short
     topics: [cockroach, debezium, iceberg, kafka, kafka-sink, mysql, postgres, sql-server, ssh-tunnel]
@@ -554,7 +584,7 @@ steps:
     inputs: [misc/python/materialize/zippy]
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: zippy
@@ -569,7 +599,7 @@ steps:
     parallelism: 2
     agents:
       # Uses SQL Server, which is not yet available for ARM
-      queue: hetzner-x86-64-8cpu-16gb
+      queue: linux-x86_64
     plugins:
       - ./ci/plugins/mzcompose:
           composition: platform-checks
@@ -596,7 +626,7 @@ steps:
               "--seed=$BUILDKITE_JOB_ID"
           ]
     agents:
-      queue: hetzner-x86-64-4cpu-8gb
+      queue: linux-x86_64-small
 
   - id: source-sink-errors
     topics: [kafka, kafka-sink, postgres]
@@ -605,7 +635,7 @@ steps:
     parallelism: 3
     timeout_in_minutes: 30
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     plugins:
       - ./ci/plugins/mzcompose:
           composition: source-sink-errors
@@ -621,7 +651,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: persistence
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: linux-aarch64-small
 
   - id: cluster-isolation
     topics: [kafka, kafka-sink]
@@ -633,7 +663,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: cluster-isolation
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - group: Debezium
     key: debezium-tests
@@ -649,7 +679,7 @@ steps:
               composition: debezium
               run: postgres
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64-small
 
       - id: debezium-sql-server
         topics: [debezium, kafka, mysql, postgres, sql-server]
@@ -663,7 +693,7 @@ steps:
               run: sql-server
         agents:
           # too slow to run emulated on aarch64, SQL Server's docker image is not yet available for aarch64 natively yet: https://github.com/microsoft/mssql-docker/issues/802
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
 
       - id: debezium-mysql
         topics: [debezium, kafka, mysql, postgres, sql-server]
@@ -676,7 +706,7 @@ steps:
               composition: debezium
               run: mysql
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
 
   - id: mz-debug
     topics: [self-managed]
@@ -688,7 +718,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: mz-debug
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     sanitizer: skip
 
   - id: copy
@@ -702,7 +732,7 @@ steps:
           composition: copy
           run: ci
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - id: lean
     label: Lean models
@@ -713,7 +743,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: lean
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
     coverage: skip
     sanitizer: skip
     ci_glue_exempt: true
@@ -727,7 +757,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: mcp
     agents:
-      queue: hetzner-aarch64-4cpu-8gb
+      queue: linux-aarch64-small
 
   - group: Docs
     key: docs-tests
@@ -743,7 +773,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # hugo: command not found
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
         coverage: skip
         sanitizer: skip
 
@@ -768,7 +798,7 @@ steps:
         depends_on: []
         timeout_in_minutes: 15
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         coverage: skip
         sanitizer: skip
 
@@ -784,7 +814,7 @@ steps:
               composition: doc-examples
         agents:
           # SQL Server doesn't support ARM: https://github.com/microsoft/mssql-docker/issues/944
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
 
   - group: Console
     key: console-tests
@@ -799,7 +829,7 @@ steps:
         timeout_in_minutes: 15
         artifact_paths: console/log/**/*
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: linux-aarch64
         coverage: skip
         sanitizer: skip
 
@@ -817,7 +847,7 @@ steps:
               composition: console
               run: nginx-metrics
         agents:
-          queue: hetzner-aarch64-4cpu-8gb
+          queue: linux-aarch64-small
         coverage: skip
         sanitizer: skip
 
@@ -835,7 +865,7 @@ steps:
               run: sql-tests
         agents:
           # SQL Server doesn't support ARM: https://github.com/microsoft/mssql-docker/issues/944
-          queue: hetzner-x86-64-16cpu-32gb
+          queue: linux-x86_64
         coverage: skip
         sanitizer: skip
         # Every test in this suite carries a wall-clock budget sized against a
@@ -929,22 +959,8 @@ steps:
               composition: dataflow-visualizer
         agents:
           # Playwright Docker image is x86_64 only
-          queue: hetzner-x86-64-4cpu-8gb
+          queue: linux-x86_64-small
         sanitizer: skip
-
-  - id: deploy-website
-    label: Deploy website
-    depends_on: lint-docs
-    trigger: deploy-website
-    async: true
-    branches: "main self-managed-docs/*"
-    build:
-      commit: "$BUILDKITE_COMMIT"
-      branch: "$BUILDKITE_BRANCH"
-      env:
-        BUILDKITE_TAG: "$BUILDKITE_TAG"
-    coverage: skip
-    sanitizer: skip
 
   - id: release-qualification
     label: Release qualification
@@ -962,7 +978,7 @@ steps:
 
   - id: nightly
     label: Nightly
-    depends_on: devel-docker-tags
+    depends_on: ["build-x86_64", "build-aarch64"]
     trigger: nightly
     async: true
     build:
@@ -1001,5 +1017,5 @@ steps:
     inputs: ["*"]
     priority: 1
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: linux-aarch64
     coverage: only

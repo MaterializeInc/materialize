@@ -176,7 +176,7 @@ where
         for part in self.batch.parts.drain(..) {
             deletes.add(&part);
         }
-        let () = deletes
+        deletes
             .delete(
                 &*self.blob,
                 self.shard_id(),
@@ -1520,6 +1520,22 @@ pub(crate) fn validate_truncate_batch<T: Timestamp>(
     Ok(bounds_truncated)
 }
 
+/// Blobs a delete removed. Keys that were already gone don't count.
+#[derive(Debug, Default)]
+pub(crate) struct BlobDeleteStats {
+    pub(crate) count: usize,
+    pub(crate) bytes: usize,
+}
+
+impl BlobDeleteStats {
+    pub(crate) fn add(&mut self, deleted: Option<usize>) {
+        if let Some(bytes) = deleted {
+            self.count += 1;
+            self.bytes += bytes;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PartDeletes<T> {
     /// Keys to hollow parts that we're ready to delete.
@@ -1584,21 +1600,24 @@ impl<T: Timestamp> PartDeletes<T> {
         concurrency: usize,
         metrics: &Metrics,
         delete_metrics: &RetryMetrics,
-    ) where
+    ) -> BlobDeleteStats
+    where
         T: Codec64,
     {
+        let mut deleted = BlobDeleteStats::default();
         let mut run_keys = Vec::new();
         loop {
-            let () = stream::iter(mem::take(&mut self.blob_keys))
+            let results: Vec<_> = stream::iter(mem::take(&mut self.blob_keys))
                 .map(|key| {
                     let key = key.complete(&shard_id);
-                    async move {
-                        retry_external(delete_metrics, || blob.delete(&key)).await;
-                    }
+                    async move { retry_external(delete_metrics, || blob.delete(&key)).await }
                 })
                 .buffer_unordered(concurrency)
                 .collect()
                 .await;
+            for result in results {
+                deleted.add(result);
+            }
 
             let Some((run_key, run_ref)) = self.hollow_runs.pop_first() else {
                 break;
@@ -1634,8 +1653,9 @@ impl<T: Timestamp> PartDeletes<T> {
         // first, running each level's deletes concurrently.
         for run_key in run_keys.into_iter().rev() {
             let key = run_key.complete(&shard_id);
-            retry_external(delete_metrics, || blob.delete(&key)).await;
+            deleted.add(retry_external(delete_metrics, || blob.delete(&key)).await);
         }
+        deleted
     }
 }
 
@@ -1994,6 +2014,65 @@ mod tests {
 
         let (actual, _) = read.expect_listen(0).await.read_until(&3).await;
         let expected = vec![((("foo".to_owned()), ()), 2, 1)];
+        assert_eq!(actual, expected);
+    }
+
+    // One update per part and a max run len of 2 make in-builder compaction spill hollow runs.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // too slow
+    async fn rewrite_ts_compacted_user_batch() {
+        let cache = PersistClientCache::new_no_metrics();
+        cache.cfg.set_config(&BLOB_TARGET_SIZE, 0);
+        cache.cfg.set_config(&MAX_RUNS, 2);
+        cache.cfg.set_config(&MAX_RUN_LEN, 2);
+        cache.cfg.set_config(&INLINE_WRITES_SINGLE_MAX_BYTES, 0);
+        cache.cfg.set_config(&INLINE_WRITES_TOTAL_MAX_BYTES, 0);
+        let client = cache
+            .open(PersistLocation::new_in_mem())
+            .await
+            .expect("client construction failed");
+        let (mut write, read) = client
+            .expect_open::<String, (), u64, i64>(ShardId::new())
+            .await;
+        let keys: Vec<String> = (0..10).map(|i| format!("{i:02}")).collect();
+        let has_hollow_run = |batch: &Batch<String, (), u64, i64>| {
+            batch
+                .batch
+                .parts
+                .iter()
+                .any(|p| matches!(p, RunPart::Many(_)))
+        };
+
+        // A plain builder spills, so the rewrite fails.
+        let mut builder = write.builder(Antichain::from_elem(0));
+        for k in &keys {
+            builder.add(k, &(), &0, &1).await.unwrap();
+        }
+        let mut batch = builder.finish(Antichain::from_elem(1)).await.unwrap();
+        assert!(has_hollow_run(&batch), "{:?}", batch.batch.parts);
+        assert!(
+            batch
+                .rewrite_ts(&Antichain::from_elem(2), Antichain::from_elem(3))
+                .is_err()
+        );
+        batch.delete().await;
+
+        let mut builder = write.rewritable_builder(Antichain::from_elem(0));
+        for k in &keys {
+            builder.add(k, &(), &0, &1).await.unwrap();
+        }
+        let mut batch = builder.finish(Antichain::from_elem(1)).await.unwrap();
+        assert!(!has_hollow_run(&batch), "{:?}", batch.batch.parts);
+
+        batch
+            .rewrite_ts(&Antichain::from_elem(2), Antichain::from_elem(3))
+            .unwrap();
+        write
+            .expect_compare_and_append_batch(&mut [&mut batch], 0, 3)
+            .await;
+
+        let (actual, _) = read.expect_listen(0).await.read_until(&3).await;
+        let expected: Vec<_> = keys.into_iter().map(|k| ((k, ()), 2, 1)).collect();
         assert_eq!(actual, expected);
     }
 

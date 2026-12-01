@@ -839,6 +839,9 @@ impl<U: ApplyUpdate<StateUpdateKind>> PersistHandle<StateUpdateKind, U> {
                     StateUpdateKind::NetworkPolicy(key, value) => {
                         apply(&mut snapshot.network_policies, key, value, diff);
                     }
+                    StateUpdateKind::QueryPolicy(key, value) => {
+                        apply(&mut snapshot.query_policies, key, value, diff);
+                    }
                     StateUpdateKind::Role(key, value) => {
                         apply(&mut snapshot.roles, key, value, diff);
                     }
@@ -1281,7 +1284,8 @@ impl UnopenedPersistCatalogState {
 
         // Perform data migrations.
         if is_initialized && !read_only {
-            commit_ts = upgrade(&mut self, commit_ts).await?;
+            commit_ts =
+                upgrade(&mut self, commit_ts, bootstrap_args.force_catalog_migration).await?;
         }
 
         debug!(
@@ -2147,6 +2151,9 @@ impl Trace {
                 StateUpdateKind::Item(k, v) => trace.items.values.push(((k, v), ts, diff)),
                 StateUpdateKind::NetworkPolicy(k, v) => {
                     trace.network_policies.values.push(((k, v), ts, diff))
+                }
+                StateUpdateKind::QueryPolicy(k, v) => {
+                    trace.query_policies.values.push(((k, v), ts, diff))
                 }
                 StateUpdateKind::Role(k, v) => trace.roles.values.push(((k, v), ts, diff)),
                 StateUpdateKind::Schema(k, v) => trace.schemas.values.push(((k, v), ts, diff)),

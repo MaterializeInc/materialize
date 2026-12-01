@@ -39,7 +39,7 @@ from typing import Any
 import requests
 import yaml
 
-from materialize import mzbuild, spawn, ui
+from materialize import git, mzbuild, spawn, ui
 from materialize.buildkite_insights.buildkite_api import generic_api
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import Composition
@@ -87,13 +87,26 @@ def steps(pipeline: Any) -> Iterator[dict[str, Any]]:
             yield from step.get("steps", [])
 
 
-def get_imported_files(composition: str) -> list[str]:
-    return spawn.capture(["bin/ci-python-imports", composition]).splitlines()
+_imported_files: dict[str, list[str]] = {}
+
+
+def get_imported_files(compositions: set[str]) -> dict[str, list[str]]:
+    """The files each composition transitively imports."""
+    if new := compositions - _imported_files.keys():
+        _imported_files.update({c: [] for c in new})
+        output = spawn.capture(["bin/ci-python-imports", *sorted(new)])
+        for line in output.splitlines():
+            composition, file = line.split("\t")
+            _imported_files[composition].append(file)
+    return {c: _imported_files[c] for c in compositions}
 
 
 def post_ci_trigger_status() -> None:
     """Post a GitHub commit status linking to the CI trigger page for PRs."""
     if not ui.env_is_truthy("BUILDKITE_PULL_REQUEST"):
+        return
+    # The trigger page resolves PR numbers in this repository only.
+    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
         return
     pr_number = os.environ["BUILDKITE_PULL_REQUEST"]
     token = os.getenv("GITHUB_CI_ISSUE_REFERENCE_CHECKER_TOKEN") or os.getenv(
@@ -106,7 +119,7 @@ def post_ci_trigger_status() -> None:
         return
     try:
         resp = requests.post(
-            f"https://api.github.com/repos/MaterializeInc/materialize/statuses/{commit}",
+            f"https://api.github.com/repos/{git.get_github_repo()}/statuses/{commit}",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github.v3+json",
@@ -138,7 +151,7 @@ def get_pull_request_labels() -> set[str]:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         resp = requests.get(
-            f"https://api.github.com/repos/MaterializeInc/materialize/pulls/{pr}",
+            f"https://api.github.com/repos/{git.get_github_repo()}/pulls/{pr}",
             headers=headers,
             timeout=30,
         )
@@ -175,6 +188,99 @@ def enable_nightly_for_labeled_pr(
             env["CI_TRIM_PIPELINE"] = "1"
             return True
     return False
+
+
+def nightly_steps_with_changed_tests() -> list[str]:
+    """The Nightly steps whose own test code this PR changes: their composition
+    directory, their `inputs` under `test/` or `misc/`, or specific Python
+    modules their composition imports."""
+    template = "ci/nightly/pipeline.template.yml"
+    repo = mzbuild.Repository(Path("."))
+    with open(template) as f:
+        # Left out: steps limited to opted-in branches, disabled steps, and
+        # steps using shared external resources or real AWS resources, which a
+        # cancelled build can leak.
+        candidates = {
+            step["id"]: step
+            for step in steps(yaml.safe_load(f))
+            if "id" in step
+            and not {"branches", "skip", "concurrency_group"} & step.keys()
+            and not any(
+                "./ci/plugins/scratch-aws-access" in plugin
+                for plugin in step.get("plugins", [])
+            )
+        }
+    compositions = {
+        step_id: {
+            str(repo.compositions[config["composition"]])
+            for plugin in step.get("plugins", [])
+            for name, config in plugin.items()
+            if name == "./ci/plugins/mzcompose"
+        }
+        for step_id, step in candidates.items()
+    }
+    test_inputs = {
+        step_id: compositions[step_id]
+        | {i for i in step.get("inputs", []) if i.startswith(("test/", "misc/"))}
+        for step_id, step in candidates.items()
+    }
+    paths = set().union(*compositions.values())
+    if paths and have_paths_changed(["misc/python"]):
+        imported = get_imported_files(paths)
+        # Every composition imports the mzcompose framework, so a change there
+        # would select all of Nightly. The test pipeline exercises it too.
+        shared = set.intersection(*(set(files) for files in imported.values()))
+        for step_id, step_paths in compositions.items():
+            for path in step_paths:
+                test_inputs[step_id].update(set(imported[path]) - shared)
+    selected = {
+        step_id
+        for step_id, inputs in test_inputs.items()
+        if inputs and have_paths_changed(inputs)
+    }
+    if have_paths_changed([template]):
+        remote = git.get_remote()
+        base = git.get_common_ancestor_commit(remote, "main")
+        # The GitHub API answers even when a shallow checkout lacks the commit.
+        if spawn.run_and_get_return_code(
+            ["git", "cat-file", "-e", f"{base}^{{commit}}"]
+        ):
+            spawn.runv(["git", "fetch", "--depth=1", remote, base])
+        old = yaml.safe_load(spawn.capture(["git", "show", f"{base}:{template}"]))
+        old_steps = {step["id"]: step for step in steps(old) if "id" in step}
+        selected.update(
+            step_id
+            for step_id, step in candidates.items()
+            if old_steps.get(step_id) != step
+        )
+    return sorted(selected)
+
+
+def enable_nightly_for_changed_tests(
+    pipeline: Any, selection: list[str], priority: int, lto: bool
+) -> None:
+    """Make the test pipeline's Nightly trigger step run only `selection` and
+    wait for it."""
+    for step in steps(pipeline):
+        if step.get("id") == "nightly":
+            step.pop("if", None)
+            # This build's `buildkite/test` status is the required check for
+            # merging, and an async trigger's result never reaches it.
+            step["async"] = False
+            env = step.setdefault("build", {}).setdefault("env", {})
+            # See `enable_nightly_for_labeled_pr`.
+            env["BUILDKITE_PULL_REQUEST"] = "$BUILDKITE_PULL_REQUEST"
+            if lto:
+                env["CI_RELEASE_LTO_BUILD"] = "1"
+            # Benchmarks compare against the merge base with this branch.
+            env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] = (
+                "$BUILDKITE_PULL_REQUEST_BASE_BRANCH"
+            )
+            # Not CI_TRIM_PIPELINE, which also keeps every step whose images
+            # changed: nearly all of Nightly once a PR touches `src/`.
+            env["CI_TEST_SELECTION"] = ",".join(selection)
+            # This build waits for those jobs, so they get its priority.
+            env["CI_PRIORITY"] = str(priority)
 
 
 def annotate(style: str, context: str, markdown: str) -> None:
@@ -304,11 +410,29 @@ so it is executed.""",
 
     pr_labels = get_pull_request_labels() if args.pipeline == "test" else set()
 
-    keep_steps = (
-        {"nightly"}
-        if enable_nightly_for_labeled_pr(pipeline, args.pipeline, pr_labels)
-        else set()
-    )
+    labeled_nightly = enable_nightly_for_labeled_pr(pipeline, args.pipeline, pr_labels)
+    nightly_selection: list[str] = []
+    if (
+        args.pipeline == "test"
+        and ui.env_is_truthy("BUILDKITE_PULL_REQUEST")
+        and not labeled_nightly
+        and not os.getenv("CI_TEST_IDS")
+        and not os.getenv("CI_TEST_SELECTION")
+        and not args.coverage
+        and args.sanitizer == Sanitizer.none
+        and not {"ci-no-build", "ci-no-test"} & pr_labels
+        # The trigger targets this repository's Nightly pipeline.
+        and git.get_github_repo().lower() == git.DEFAULT_GITHUB_REPO.lower()
+    ):
+        nightly_selection = nightly_steps_with_changed_tests()
+    if nightly_selection:
+        enable_nightly_for_changed_tests(
+            pipeline,
+            nightly_selection,
+            args.priority + pipeline.get("priority", 0),
+            lto,
+        )
+    keep_steps = {"nightly"} if labeled_nightly or nightly_selection else set()
 
     fail_build_reason = None
     if "ci-no-build" in pr_labels:
@@ -331,7 +455,7 @@ so it is executed.""",
         and fail_build_reason is None
     ):
         trim_test_selection_id(pipeline, set())
-        # lint-docs is required for website deploy, the others are free because an agent is always around anyway
+        # These are free because an agent is always around anyway
         for step in steps(pipeline):
             if step.get("id") in (
                 "lint-docs",
@@ -364,11 +488,18 @@ so it is executed.""",
                 "ci-labels",
                 "**`ci-no-trim`** GitHub label: not trimming unchanged steps",
             )
-        if keep_steps and fail_build_reason is None:
+        if labeled_nightly and fail_build_reason is None:
             annotate(
                 "info",
                 "ci-nightly",
                 "**`ci-nightly`** GitHub label: also triggering Nightly",
+            )
+        elif nightly_selection:
+            annotate(
+                "info",
+                "ci-nightly",
+                "Test code changed, also triggering and waiting for Nightly: "
+                + ", ".join(nightly_selection),
             )
 
     trim_for_pr_nightly = args.pipeline == "nightly" and ui.env_is_truthy(
@@ -410,9 +541,10 @@ so it is executed.""",
                 lto,
                 keep_steps,
             )
+    add_annotate_errors_plugin(pipeline)
     truncate_skip_length(pipeline)
     handle_sanitizer_skip(pipeline, args.sanitizer)
-    prioritize_pipeline(pipeline, args.priority)
+    prioritize_pipeline(pipeline, args.priority, args.pipeline)
     # Before `switch_jobs_to_aws`, so that steps on the default queue are
     # switched too.
     set_default_agents_queue(pipeline)
@@ -477,7 +609,7 @@ class PipelineStep:
         return inputs
 
 
-def prioritize_pipeline(pipeline: Any, priority: int) -> None:
+def prioritize_pipeline(pipeline: Any, priority: int, pipeline_name: str) -> None:
     """Prioritize builds against main or release branches"""
 
     tag = os.environ["BUILDKITE_TAG"]
@@ -488,6 +620,8 @@ def prioritize_pipeline(pipeline: Any, priority: int) -> None:
     # Release results are time sensitive
     if tag.startswith("v"):
         priority += 10
+        if pipeline_name == "nightly":
+            priority += 10
 
     # main branch is less time sensitive than results on PRs
     if branch == "main":
@@ -511,6 +645,15 @@ def prioritize_pipeline(pipeline: Any, priority: int) -> None:
             if agent == "hetzner-aarch64-16cpu-32gb":
                 agent_priority = 2
         step["priority"] = step.get("priority", 0) + priority + agent_priority
+
+
+def add_annotate_errors_plugin(pipeline: Any) -> None:
+    """Annotate failed commands, like the mzcompose and cloudtest plugins do."""
+    for step in steps(pipeline):
+        if "command" in step:
+            step.setdefault("plugins", []).append(
+                {"./ci/plugins/annotate-errors": None}
+            )
 
 
 def truncate_skip_length(pipeline: Any) -> None:
@@ -704,13 +847,14 @@ def switch_jobs_to_aws(pipeline: Any, priority: int) -> None:
                     runnable = job.get("runnable_at")
                     if not runnable or job.get("started_at"):
                         continue
+                    job_priority = (job.get("priority") or {}).get("number") or 0
                     if datetime.now(UTC) - datetime.fromisoformat(runnable) < timedelta(
-                        minutes=20
+                        minutes=140 if job_priority < 0 else 20
                     ):
                         continue
 
                     print(
-                        f"Job {job.get('id')} ({job.get('web_url')}) with priority {priority} is runnable since {runnable} on {queue}, considering {queue} stuck"
+                        f"Job {job.get('id')} ({job.get('web_url')}) with priority {job_priority} is runnable since {runnable} on {queue}, considering {queue} stuck"
                     )
                     stuck.add(queue)
         except Exception:
@@ -1122,17 +1266,7 @@ def trim_tests_pipeline(
                         name = plugin_config["composition"]
                         composition_paths.add(str(repo.compositions[name]))
 
-    imported_files: dict[str, list[str]] = {}
-
-    with ThreadPoolExecutor(max_workers=len(composition_paths)) as executor:
-        futures = {
-            executor.submit(get_imported_files, path): path
-            for path in composition_paths
-        }
-        for future in futures:
-            path = futures[future]
-            files = future.result()
-            imported_files[path] = files
+    imported_files = get_imported_files(composition_paths)
 
     # Cache compositions loaded with munge_services=False to extract image
     # names from their service configs. This avoids expensive fingerprinting
@@ -1378,7 +1512,7 @@ def _changed_files_from_main() -> set[str]:
             headers["Authorization"] = f"Bearer {token}"
 
         resp = requests.get(
-            f"https://api.github.com/repos/materializeinc/materialize/compare/main...{head}",
+            f"https://api.github.com/repos/{git.get_github_repo()}/compare/main...{head}",
             headers=headers,
         )
         resp.raise_for_status()

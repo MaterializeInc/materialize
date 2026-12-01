@@ -18,6 +18,13 @@ the PR title as subject and the PR body as message. Intermediate commits on a
 PR branch never reach `main`, so `git bisect` never visits them. Do not ask
 authors to squash on merge or to keep every intermediate commit green.
 
+## Pull requests and reviews
+
+Open PRs as drafts and leave reviews pending. Mark a PR ready, request
+reviewers, or submit a review only when the user explicitly asks. The user
+names the reviewers and chooses the review type. See
+`doc/developer/guide-changes.md#agent-authored-changes`.
+
 ## Guidance
 
 * When designing specs or implementing features, preserve the full scope and
@@ -30,8 +37,8 @@ authors to squash on merge or to keep every intermediate commit green.
   flag it to the user and workshop an alternative together rather than silently
   downgrading the design.
 * Before reporting success on a code change, run the cheap formatters and
-  checkers. For Rust, these are `bin/fmt` and `cargo check`. Before committing,
-  run the pre-commit checklist in the `mz-commit` skill.
+  checkers. For Rust, these are `bin/fmt` and `cargo check`. Before pushing
+  for review, run the pre-push checklist in the `mz-commit` skill.
 * When debugging CI or lint failures, start by reproducing the exact failing
   command locally and reading its output. Do not run generic checks (clippy,
   fmt, grep) in a shotgun approach.

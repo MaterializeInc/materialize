@@ -17,6 +17,9 @@ multiple-versions = "deny"
 # dependencies.
 
 skip = [
+    # hickory-resolver uses 0.8 on macOS. Remove this once hyper-util ships
+    # https://github.com/hyperium/hyper-util/pull/343 and we update to it.
+    { name = "system-configuration", version = "=0.7.0" },
     # Materialize uses tower-http 0.7.1. reqwest still requires
     # 0.6, which currently resolves to 0.6.11. Temporarily exempt that exact
     # version from duplicate checks. Remove this exception once those
@@ -26,6 +29,12 @@ skip = [
     # (through 3.3.2), and mysql_async (through 0.37.1) still require ^0.18.2.
     # Remove this exception once those crates release with lru 0.19.
     { name = "lru", version = "=0.18.5" },
+    # kube-runtime 5.1+ uses parking_lot 0.13. tokio, tokio-postgres,
+    # prometheus, moka, and others still require 0.12. Remove these
+    # exceptions once they move to 0.13.
+    { name = "parking_lot", version = "=0.12.5" },
+    { name = "parking_lot_core", version = "=0.9.12" },
+    { name = "lock_api", version = "=0.4.14" },
 
     # arrayvec had a significant API change in 0.7
     { name = "arrayvec", version = "0.5.2" },
@@ -93,7 +102,7 @@ skip = [
     { name = "crossterm", version = "0.28.1" },
     # flate2 is on 0.9, while apache-avro and backtrace still pull 0.8.
     { name = "miniz_oxide", version = "0.8.9" },
-    # reqsign-core is on 0.7, while opendal still pulls 0.6.
+    # reqsign uses 0.8 and opendal still pulls 0.6.
     { name = "asyncband", version = "0.6.7" },
     # rand 0.9 is still used by apache-avro, governor, iceberg,
     # launchdarkly-server-sdk, mysql_async, opentelemetry_sdk, proptest,
@@ -284,6 +293,12 @@ wrappers = [
     "pulldown-cmark",
 ]
 
+# bzip2 decodes untrusted user files, e.g. in `COPY FROM`. Use bzip2's default
+# libbz2-rs-sys backend, a Rust port, instead of the C libbz2 that `bzip2-sys`
+# builds.
+[[bans.deny]]
+name = "bzip2-sys"
+
 # We shouldn't manually vendor `protoc`, instead rely on it through `mz-build-tools`.
 [[bans.deny]]
 name = "protobuf-src"
@@ -303,6 +318,12 @@ ignore = [
     "RUSTSEC-2024-0436",
     # Bincode is unmaintained, the team considers version 1.3.3 a complete version of bincode that is not in need of any updates.
     "RUSTSEC-2025-0141",
+    # chrono is unmaintained with no patched release. Arrow and postgres-types
+    # still depend on it.
+    "RUSTSEC-2026-0543",
+    # humantime is unmaintained with no patched release. console-subscriber
+    # still depends on it.
+    "RUSTSEC-2026-0542",
     # Allows private key leakage through timing information
     # rsa is required through iceberg-storage-opendal
     "RUSTSEC-2023-0071",
@@ -336,6 +357,7 @@ allow = [
     "0BSD",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "bzip2-1.0.6",
     "ICU",
     "ISC",
     "MIT",

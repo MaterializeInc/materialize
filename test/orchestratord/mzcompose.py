@@ -12,11 +12,13 @@ Test `orchestratord`
 """
 
 import argparse
+import base64
 import copy
 import datetime
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -35,6 +37,7 @@ from psycopg import sql as psycopg_sql
 from semver.version import Version
 
 from materialize import MZ_ROOT, buildkite, ci_util, spawn
+from materialize.docker import image_suffix, is_internal_image_tag, mz_image
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import (
     Composition,
@@ -55,7 +58,7 @@ from materialize.test_analytics.data.upgrade_downtime import (
     upgrade_downtime_result_storage,
 )
 from materialize.test_analytics.test_analytics_db import TestAnalyticsDb
-from materialize.util import PropagatingThread, all_subclasses
+from materialize.util import PropagatingThread, all_subclasses, redact_secrets
 from materialize.version_list import (
     get_all_self_managed_versions,
     get_self_managed_versions,
@@ -120,7 +123,31 @@ def get_version(tag: str | None = None) -> MzVersion:
 
 
 def get_image(image: str, tag: str | None) -> str:
-    return f"{image.rsplit(':', 1)[0]}:{get_tag(tag)}"
+    name = image.rsplit(":", 1)[0].removesuffix(image_suffix())
+    return f"{name}:{get_tag(tag)}"
+
+
+def load_images_into_kind(c: Composition, tag: str | None = None) -> None:
+    """Load the images of this build, or of the internal build at `tag`, into
+    the kind cluster under the plain names the chart uses."""
+    services = [
+        "orchestratord",
+        "environmentd",
+        "clusterd",
+        "console",
+        "balancerd",
+    ]
+    if tag:
+        sources = [mz_image(service, tag) for service in services]
+        for source in sources:
+            spawn.runv(["docker", "pull", source])
+    else:
+        c.pull_images(*services)
+        sources = [c.compose["services"][service]["image"] for service in services]
+    images = [get_image(source, tag) for source in sources]
+    for source, image in zip(sources, images):
+        spawn.runv(["docker", "tag", source, image])
+    spawn.runv(["kind", "load", "docker-image", "--name", KIND_CLUSTER_NAME] + images)
 
 
 def get_upgrade_target(
@@ -318,7 +345,10 @@ def stop_and_remove_container(container_name: str) -> None:
         pass
 
 
-REGISTRY_PROXY_IMAGE = "registry:2"
+# renovate: datasource=docker depName=registry versioning=docker
+REGISTRY_PROXY_IMAGE = (
+    "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
+)
 
 
 def pull_registry_proxy_image(max_attempts: int = 5) -> None:
@@ -1051,6 +1081,9 @@ class EnvironmentdImageRef(Modification):
                 assert (
                     image == expected or f"ghcr.io/materializeinc/{image}" == expected
                 ), f"Expected environmentd image {expected}, but found {image}"
+                # The operator image pinned in the chart predates read-only roots.
+                if ORCHESTRATORD_OVERRIDE:
+                    validate_read_only_root(item)
 
             balancerd = get_balancerd_data()
             for item in balancerd["items"]:
@@ -1579,8 +1612,22 @@ EXPECTED_CLUSTERD_SYSCTLS = {
 }
 
 
+READ_ONLY_ROOT_VERSION = MzVersion.parse_mz("v26.53.0-dev.0")
+
+
+def validate_read_only_root(pod: dict[str, Any]) -> None:
+    container = pod["spec"]["containers"][0]
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    tmp = next(m for m in container["volumeMounts"] if m["mountPath"] == "/tmp")
+    assert not tmp.get("readOnly")
+    volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
+    assert "emptyDir" in volumes[tmp["name"]]
+
+
 def validate_clusterd_pod(pod: dict[str, Any], version: MzVersion) -> None:
     """Validate always-on properties of a clusterd pod."""
+    if version >= READ_ONLY_ROOT_VERSION:
+        validate_read_only_root(pod)
     if version >= MzVersion.parse_mz("v26.24.0-dev.0"):
         sysctls = {
             s["name"]: s["value"]
@@ -2645,6 +2692,8 @@ def workflow_documentation_defaults(
             shutil.rmtree(dir)
         os.mkdir(dir)
         recreate_kind_cluster()
+        if image_suffix():
+            load_images_into_kind(c)
 
         helm_install_cert_manager()
 
@@ -2735,11 +2784,8 @@ def workflow_documentation_defaults(
                 "environmentId"
             ] = "12345678-1234-1234-1234-123456789013"
 
-        with open(os.path.join(dir, "sample-materialize.yaml"), "w") as f:
-            yaml.dump_all(materialize_setup, f, default_flow_style=False)
-
-        spawn.runv(
-            ["kubectl", "apply", "-f", os.path.join(dir, "sample-materialize.yaml")]
+        kubectl_apply_retrying_webhook(
+            ["kubectl", "apply", "-f", "-"], materialize_setup
         )
 
         # This should finish quickly, see https://github.com/MaterializeInc/database-issues/issues/10099
@@ -3375,34 +3421,66 @@ WEBHOOK_FAILURE_MARKERS = (
 WEBHOOK_READY_TIMEOUT_SECS = 300
 
 
-def kubectl_apply_retrying_webhook(cmd: list[str], yaml_str: str) -> None:
-    """Run a `kubectl apply` that reads `yaml_str` from stdin, retrying while a
+def kubectl_apply_retrying_webhook(
+    cmd: list[str], resources: list[dict[str, Any]]
+) -> None:
+    """Run a `kubectl apply` that reads resources from stdin, retrying while a
     webhook is still coming up.
 
     Raises `subprocess.CalledProcessError` for any other failure, and for a
     webhook failure that outlives `WEBHOOK_READY_TIMEOUT_SECS`.
     """
+    manifest = yaml.dump_all(resources).encode()
+    secret_values = set()
+    for secret in (resource for resource in resources if resource["kind"] == "Secret"):
+        strings = secret.get("stringData", {}).values()
+        secret_values.update(secret.get("data", {}).values(), strings)
+        secret_values.update(
+            base64.b64encode(value.encode()).decode() for value in strings
+        )
+
+    # Client-side apply can nest the manifest inside a JSON string, in which
+    # kubectl also escapes `&`, `<` and `>`.
+    html_escapes = str.maketrans({c: f"\\u{ord(c):04x}" for c in "&<>"})
+    for _ in range(2):
+        secret_values.update(
+            {json.dumps(v)[1:-1].translate(html_escapes) for v in secret_values}
+        )
+    secret_pattern = "|".join(
+        re.escape(value)
+        for value in sorted(filter(None, secret_values), key=len, reverse=True)
+    )
+
+    def redact_output(text: str) -> str:
+        if secret_pattern:
+            text = re.sub(secret_pattern, "[REDACTED]", text)
+        return redact_secrets(text)
+
     deadline = time.monotonic() + WEBHOOK_READY_TIMEOUT_SECS
     attempt = 0
     while True:
         attempt += 1
-        result = subprocess.run(cmd, input=yaml_str.encode(), capture_output=True)
+        result = subprocess.run(cmd, input=manifest, capture_output=True)
         if result.returncode == 0:
             return
-        stderr_str = result.stderr.decode(errors="replace")
+        stderr = result.stderr.decode(errors="replace")
         if (
-            any(marker in stderr_str for marker in WEBHOOK_FAILURE_MARKERS)
+            any(marker in stderr for marker in WEBHOOK_FAILURE_MARKERS)
             and time.monotonic() < deadline
         ):
-            print(f"Webhook not yet ready (attempt {attempt}), retrying: {stderr_str}")
+            print(
+                f"Webhook not yet ready (attempt {attempt}), retrying: {redact_output(stderr)}"
+            )
             time.sleep(2)
             continue
-        print(f"Failed to apply: {result.stdout}\nSTDERR:{result.stderr}")
+        stdout = redact_output(result.stdout.decode(errors="replace"))
+        stderr = redact_output(stderr)
+        print(f"Failed to apply: {stdout}\nSTDERR:{stderr}")
         raise subprocess.CalledProcessError(
             result.returncode,
             result.args,
-            output=result.stdout,
-            stderr=result.stderr,
+            output=stdout.encode(),
+            stderr=stderr.encode(),
         )
 
 
@@ -3418,9 +3496,7 @@ def apply_server_side(
         cmd.append("--force-conflicts")
     if field_manager:
         cmd.append(f"--field-manager={field_manager}")
-    yaml_str = yaml.dump(obj)
-    print(f"Attempting to apply server-side:\n{yaml_str}")
-    kubectl_apply_retrying_webhook(cmd, yaml_str)
+    kubectl_apply_retrying_webhook(cmd, [obj])
 
 
 def workflow_server_side_apply(
@@ -3977,6 +4053,170 @@ def workflow_failure_events(
     print("workflow_failure_events PASSED")
 
 
+def workflow_recreate_with_last_known_status(
+    c: Composition,
+    parser: WorkflowArgumentParser,
+) -> None:
+    """Test that a recreated Materialize resource takes its resource ID and
+    active generation from the last-known annotations.
+
+    This is what restoring a backup needs: the resource is deleted and
+    recreated on existing data, and it has to come back under the same resource
+    names, on the generation after the one its catalog recorded.
+    """
+    parser.add_argument(
+        "--recreate-cluster",
+        action=argparse.BooleanOptionalAction,
+        help="Recreate cluster if it exists already",
+    )
+    parser.add_argument(
+        "--tag",
+        type=str,
+        help="Custom version tag to use",
+    )
+    parser.add_argument(
+        "--orchestratord-override",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Override orchestratord tag",
+    )
+    args = parser.parse_args()
+
+    resource_id_annotation = "materialize.cloud/last-known-resource-id"
+    generation_annotation = "materialize.cloud/last-known-active-generation"
+    namespace = "materialize-environment"
+
+    def wait_for_generation(generation: int) -> None:
+        def check() -> None:
+            status = get_materialize_status_at_stored_version() or {}
+            conditions = status.get("conditions") or [{}]
+            assert (
+                status.get("activeGeneration") == generation
+                and conditions[0].get("type") == "UpToDate"
+                and conditions[0].get("status") == "True"
+            ), f"Not up to date on generation {generation}: {status}"
+
+        retry(check, 900)
+
+    def resources_named_after(resource_id: str) -> list[str]:
+        names = spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "statefulsets,deployments,services,pods",
+                "-n",
+                namespace,
+                "-o",
+                "name",
+            ]
+        ).split()
+        return [name for name in names if f"/mz{resource_id}-" in name]
+
+    definition = setup(c, args)
+    init(definition)
+    run(definition, False)
+    wait_for_generation(1)
+
+    # Roll out once more. A recreated resource that starts over at generation
+    # 1 would then be fenced out by the catalog.
+    definition["materialize"]["spec"]["environmentdExtraEnv"] = [
+        {"name": "RECREATE_WITH_LAST_KNOWN_STATUS_TEST", "value": "true"},
+    ]
+    definition["materialize"]["spec"]["requestRollout"] = str(uuid.uuid4())
+    apply_materialize(definition)
+    wait_for_generation(2)
+
+    old = get_materialize_at_stored_version()
+    mz_name = old["metadata"]["name"]
+    resource_id = old["status"]["resourceId"]
+    assert resources_named_after(resource_id), "No resources named after the ID"
+    print(f"Resource ID {resource_id} is on generation 2")
+
+    # While the old resource exists, no other resource can take its ID, and it
+    # gets no status.
+    other = {"materialize": copy.deepcopy(definition["materialize"])}
+    other["materialize"]["metadata"]["name"] = "12345678-1234-1234-1234-123456789013"
+    other["materialize"]["metadata"]["annotations"] = {
+        resource_id_annotation: resource_id
+    }
+    kubectl_apply_retrying_webhook(
+        ["kubectl", "apply", "-f", "-"], [other["materialize"]]
+    )
+    note = wait_for_failure_note(other, lambda note: "already uses" in note)
+    print(f"Resource ID {resource_id} was refused: {note}")
+    other_name = other["materialize"]["metadata"]["name"]
+    other_status = json.loads(
+        spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "materializes.v1alpha1.materialize.cloud",
+                other_name,
+                "-n",
+                namespace,
+                "-o",
+                "json",
+            ]
+        )
+    ).get("status")
+    assert other_status is None, other_status
+    spawn.runv(
+        [
+            "kubectl",
+            "delete",
+            "materializes.materialize.cloud",
+            other_name,
+            "-n",
+            namespace,
+            "--wait=true",
+            "--timeout=300s",
+        ]
+    )
+
+    # Delete the resource in the foreground, so that it only goes away once
+    # everything named after its ID has been garbage collected. A background
+    # delete removes the resource first, and a new resource with the same ID
+    # would then apply over the leftovers while they are being deleted.
+    spawn.runv(
+        [
+            "kubectl",
+            "delete",
+            "materializes.materialize.cloud",
+            mz_name,
+            "-n",
+            namespace,
+            "--cascade=foreground",
+            "--wait=true",
+            "--timeout=300s",
+        ]
+    )
+    remaining = resources_named_after(resource_id)
+    assert not remaining, f"Still exist after a foreground delete: {remaining}"
+
+    # Recreate it on the same data, with what its old status held.
+    definition["materialize"]["spec"]["environmentId"] = old["spec"]["environmentId"]
+    definition["materialize"]["metadata"]["annotations"] = {
+        resource_id_annotation: resource_id,
+        generation_annotation: "2",
+    }
+    apply_materialize(definition)
+    wait_for_generation(3)
+
+    new = get_materialize_at_stored_version()
+    assert new["metadata"]["uid"] != old["metadata"]["uid"], "Resource not recreated"
+    assert new["status"]["resourceId"] == resource_id, new["status"]
+
+    def check_environmentd() -> None:
+        pods = get_environmentd_data()["items"]
+        assert len(pods) == 1, [pod["metadata"]["name"] for pod in pods]
+        name = pods[0]["metadata"]["name"]
+        assert name.startswith(f"mz{resource_id}-environmentd-3-"), name
+        assert pods[0]["status"]["phase"] == "Running", pods[0]["status"]
+
+    retry(check_environmentd, 300)
+    print("workflow_recreate_with_last_known_status PASSED")
+
+
 def workflow_manually_promote(
     c: Composition,
     parser: WorkflowArgumentParser,
@@ -4026,6 +4266,9 @@ def workflow_manually_promote(
     apply_materialize(definition)
 
     wait_for_ready_to_promote()
+    # The new generation is running but not promoted, so the environment is
+    # still served by the old one.
+    retry(check_environment_metrics_agree_with_resource, 60)
 
     # Promote using v1alpha1 requestRollout.
     mz_v1 = get_materialize_v1alpha1()
@@ -4046,6 +4289,7 @@ def workflow_manually_promote(
         ],
     )
     wait_for_rollout_complete()
+    retry(check_environment_metrics_agree_with_resource, 60)
     print("Test 1 PASSED: Promotion via v1alpha1 requestRollout succeeded")
 
     # --- Test 2: Promote using v1 requestedRolloutHash ---
@@ -4112,9 +4356,7 @@ def apply_materialize(definition: dict[str, Any]) -> None:
         defs.append(definition["system_params_configmap"])
     if "balancerd_configmap" in definition:
         defs.append(definition["balancerd_configmap"])
-    yaml_str = yaml.dump_all(defs)
-    print(f"Attempting to apply:\n{yaml_str}")
-    kubectl_apply_retrying_webhook(["kubectl", "apply", "-f", "-"], yaml_str)
+    kubectl_apply_retrying_webhook(["kubectl", "apply", "-f", "-"], defs)
 
 
 def wait_for_ready_to_promote() -> None:
@@ -4490,15 +4732,9 @@ def workflow_revert_rollout(c: Composition, parser: WorkflowArgumentParser) -> N
     definition["materialize"]["spec"]["rolloutStrategy"] = "ManuallyPromote"
     definition["materialize"]["spec"]["environmentdImageRef"] = upgrade_image
     definition["materialize"]["spec"]["requestRollout"] = str(uuid.uuid4())
-    spawn.runv(
+    kubectl_apply_retrying_webhook(
         ["kubectl", "apply", "-f", "-"],
-        stdin=yaml.dump_all(
-            [
-                definition["namespace"],
-                definition["secret"],
-                definition["materialize"],
-            ]
-        ).encode(),
+        [definition["namespace"], definition["secret"], definition["materialize"]],
     )
     for _ in range(900):
         time.sleep(1)
@@ -4644,15 +4880,9 @@ def workflow_rollout_timeout(c: Composition, parser: WorkflowArgumentParser) -> 
     definition["materialize"]["spec"]["environmentdImageRef"] = upgrade_image
     definition["materialize"]["spec"]["rolloutRequestTimeout"] = "1s"
     definition["materialize"]["spec"]["requestRollout"] = upgrade_request
-    spawn.runv(
+    kubectl_apply_retrying_webhook(
         ["kubectl", "apply", "-f", "-"],
-        stdin=yaml.dump_all(
-            [
-                definition["namespace"],
-                definition["secret"],
-                definition["materialize"],
-            ]
-        ).encode(),
+        [definition["namespace"], definition["secret"], definition["materialize"]],
     )
 
     # Wait for orchestratord to observe the timeout and cancel the rollout.
@@ -4718,6 +4948,149 @@ def workflow_rollout_timeout(c: Composition, parser: WorkflowArgumentParser) -> 
         ), f"expected exactly one environmentd statefulset after cancellation, but found {environmentd_statefulsets}"
 
     retry(check_single_generation, 120)
+
+
+def scale_operator(replicas: int) -> None:
+    spawn.runv(
+        [
+            "kubectl",
+            "scale",
+            "deployment",
+            OPERATOR_DEPLOYMENT,
+            "-n",
+            "materialize",
+            f"--replicas={replicas}",
+        ]
+    )
+
+
+def workflow_force_promote_without_skip(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    # Regression test: a force-promoted rollout must not depend on the one
+    # skip-catchup request orchestratord sends before it records `Promoting`.
+    # environmentd keeps the skip in memory only. If the process restarts
+    # before the promotion lands, the new process catches up from scratch and
+    # rejects promotion, and orchestratord, already past the point of no
+    # return, used to only retry the promotion. The rollout was then stuck
+    # until `with_0dt_deployment_max_wait` elapsed.
+    #
+    # The restart would have to hit the few milliseconds between the skip and
+    # the promotion, so we construct its outcome instead: with orchestratord
+    # scaled down, we mark the rollout as `Promoting` while the new generation
+    # is still catching up and has never been told to skip.
+    parser.add_argument(
+        "--recreate-cluster",
+        action=argparse.BooleanOptionalAction,
+        help="Recreate cluster if it exists already",
+    )
+    parser.add_argument("--tag", type=str, help="Custom version tag to use")
+    parser.add_argument(
+        "--orchestratord-override",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Override orchestratord tag",
+    )
+    args = parser.parse_args()
+
+    definition = setup(c, args)
+    init(definition)
+    run(definition, False)
+
+    operator_replicas = int(
+        spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "deployment",
+                OPERATOR_DEPLOYMENT,
+                "-n",
+                "materialize",
+                "-o",
+                "jsonpath={.spec.replicas}",
+            ]
+        )
+    )
+
+    # Keep the new generation from catching up on its own, so that only a
+    # skip can make it promotable. The first caught-up check cannot pass
+    # because of the stability period, and the second never runs.
+    request_rollout = str(uuid.uuid4())
+    spec = definition["materialize"]["spec"]
+    spec["rolloutStrategy"] = "ManuallyPromote"
+    spec["requestRollout"] = request_rollout
+    spec["environmentdExtraArgs"] = [
+        "--system-parameter-default=with_0dt_caught_up_check_stability_period=1h",
+        "--system-parameter-default=0dt_deployment_hydration_check_interval=1h",
+    ]
+    apply_materialize(definition)
+
+    def check_new_generation_applied() -> None:
+        statefulsets = spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "statefulset",
+                "-n",
+                "materialize-environment",
+                "-o",
+                "name",
+            ],
+            stderr=subprocess.DEVNULL,
+        ).split()
+        environmentd_statefulsets = [s for s in statefulsets if "-environmentd-" in s]
+        assert (
+            len(environmentd_statefulsets) == 2
+        ), f"expected two environmentd statefulsets, but found {environmentd_statefulsets}"
+
+    retry(check_new_generation_applied, 300)
+
+    scale_operator(0)
+
+    def check_operator_gone() -> None:
+        # Terminating pods count, they can still be reconciling.
+        pods = [
+            pod["metadata"]["name"]
+            for pod in get_pod_data(
+                labels={"app.kubernetes.io/instance": "operator"},
+                namespace="materialize",
+            )["items"]
+        ]
+        assert not pods, f"orchestratord pods still exist: {pods}"
+
+    retry(check_operator_gone, 120)
+
+    mz = get_materialize_at_stored_version()
+    mz_name = mz["metadata"]["name"]
+    condition = mz["status"]["conditions"][0]
+    assert condition["reason"] == "Applying", condition
+    condition["reason"] = "Promoting"
+    condition["message"] = "Attempting to promote"
+    for subresource, patch in [
+        (None, {"spec": {"forcePromote": request_rollout}}),
+        ("status", {"status": {"conditions": [condition]}}),
+    ]:
+        spawn.runv(
+            [
+                "kubectl",
+                "patch",
+                "materializes.v1alpha1.materialize.cloud",
+                mz_name,
+                "-n",
+                "materialize-environment",
+                "--type=merge",
+                *([f"--subresource={subresource}"] if subresource else []),
+                "-p",
+                json.dumps(patch),
+            ],
+        )
+
+    scale_operator(operator_replicas)
+
+    wait_for_rollout_complete()
+    status = get_materialize_status_at_stored_version()
+    assert status is not None
+    assert status["lastCompletedRolloutRequest"] == request_rollout, status
 
 
 OPERATOR_DEPLOYMENT = "operator-materialize-operator"
@@ -4803,13 +5176,13 @@ def get_lease_transitions(lease_name: str) -> int:
     return int(transitions) if transitions else 0
 
 
-def get_operator_is_leader_metric(pod: str) -> float:
-    """The `orchestratord_is_leader` gauge scraped from an operator pod.
+def get_operator_metrics(pod: str) -> str:
+    """The metrics scraped from an operator pod, in the text exposition format.
 
     Scraped through the API server's pod proxy rather than a port-forward,
     since the operator image has no shell or HTTP client to exec into.
     """
-    metrics = spawn.capture(
+    return spawn.capture(
         [
             "kubectl",
             "get",
@@ -4817,10 +5190,70 @@ def get_operator_is_leader_metric(pod: str) -> float:
             f"/api/v1/namespaces/materialize/pods/{pod}:3100/proxy/metrics",
         ]
     )
-    for line in metrics.splitlines():
+
+
+def get_operator_is_leader_metric(pod: str) -> float:
+    """The `orchestratord_is_leader` gauge scraped from an operator pod."""
+    for line in get_operator_metrics(pod).splitlines():
         if line.startswith("orchestratord_is_leader "):
             return float(line.split(" ", 1)[1])
     raise AssertionError(f"operator pod {pod} does not report orchestratord_is_leader")
+
+
+ENVIRONMENT_METRICS = ("mz_environment_info", "mz_environment_active_generation")
+
+
+def get_operator_environment_series(
+    pod: str,
+) -> dict[str, list[tuple[dict[str, str], float]]]:
+    """The labels and value of each environment series an operator pod
+    reports, by metric name."""
+    series: dict[str, list[tuple[dict[str, str], float]]] = {}
+    for line in get_operator_metrics(pod).splitlines():
+        name, brace, rest = line.partition("{")
+        if name not in ENVIRONMENT_METRICS or not brace:
+            continue
+        labels, _, value = rest.rpartition("} ")
+        series.setdefault(name, []).append(
+            (dict(re.findall(r'(\w+)="([^"]*)"', labels)), float(value))
+        )
+    return series
+
+
+def check_environment_metrics_agree_with_resource() -> None:
+    """Assert that the lease holder, and no other operator replica, describes
+    the environment as its Materialize resource does.
+
+    `mz_environment_active_generation` must follow `status.activeGeneration`
+    rather than the newest generation running, since the node drain alerts
+    rely on it to tell the serving generation's pods from a rollout's.
+    """
+    mz = get_materialize_v1alpha1()
+    labels = {
+        "environment_id": mz["spec"]["environmentId"],
+        "environment_name": mz["metadata"]["name"],
+        "environment_namespace": mz["metadata"]["namespace"],
+    }
+    generation = mz["status"]["activeGeneration"]
+    expected = {
+        "mz_environment_info": [(labels, 1.0)],
+        "mz_environment_active_generation": [
+            ({**labels, "generation": str(generation)}, float(generation))
+        ],
+    }
+    holder = get_lease_holder(LEADER_ELECTION_LEASE)
+    assert holder is not None, f"lease {LEADER_ELECTION_LEASE} has no holder"
+    reported = {
+        pod: get_operator_environment_series(pod) for pod in get_operator_pod_names()
+    }
+    assert reported.get(holder) == expected, (
+        f"lease {LEADER_ELECTION_LEASE} is held by {holder!r}, expected it to "
+        f"report {expected}, but the replicas report {reported}"
+    )
+    for pod, series in reported.items():
+        assert (
+            pod == holder or not series
+        ), f"operator pod {pod} does not hold the lease, but reports {series}"
 
 
 def check_is_leader_metric_agrees_with_lease() -> None:
@@ -4944,9 +5377,23 @@ def workflow_leader_failover(
             assert pods and all(
                 pod["status"]["phase"] == "Running" for pod in pods
             ), f"expected all {name} pods to be running, got {[(pod['metadata']['name'], pod['status']['phase']) for pod in pods]}"
+            for pod in pods:
+                security_context = pod["spec"]["containers"][0]["securityContext"]
+                assert security_context.get(
+                    "readOnlyRootFilesystem"
+                ), f"expected {name} to run with a read-only root filesystem, got {security_context}"
+                # Ready means the HTTP probes pass, so nginx and balancerd are
+                # serving despite the read-only root.
+                ready = any(
+                    c["type"] == "Ready" and c["status"] == "True"
+                    for c in pod["status"].get("conditions", [])
+                )
+                assert (
+                    ready
+                ), f"expected {name} pod {pod['metadata']['name']} to be ready"
 
     retry(balancer_and_console_running, 300)
-    print("Balancerd and console pods are running")
+    print("Balancerd and console pods are ready")
 
     # The chart must create a PodDisruptionBudget so that node drains can't
     # take down all operator replicas at once.
@@ -4963,6 +5410,7 @@ def workflow_leader_failover(
     # Retried because the leader sets the gauge when it starts running the
     # controllers, which is just after it writes the lease.
     retry(check_is_leader_metric_agrees_with_lease, 60)
+    retry(check_environment_metrics_agree_with_resource, 60)
     print(
         "The controller lease is held by an operator pod, which reports itself leader"
     )
@@ -4995,6 +5443,7 @@ def workflow_leader_failover(
     # wait for it to complete.
     request_rollout_via_v1(definition)
     run(definition, expect_fail=False)
+    retry(check_environment_metrics_agree_with_resource, 60)
     print("Reconciliation works after leader pod deletion")
 
     # --- Case 2: rolling restart of the operator deployment ------------------
@@ -5064,10 +5513,12 @@ def workflow_leader_failover(
 
     retry(lease_taken_over_again, 120)
     retry(webhook_works, 60)
-    # This is the case that exercises clearing the gauge: unlike the failovers
+    # This is the case that exercises clearing the gauges: unlike the failovers
     # above, the replica that gave leadership up is still running, so it has to
-    # stop reporting itself leader rather than being replaced by a fresh pod.
+    # stop reporting itself leader, and stop describing the environment, rather
+    # than being replaced by a fresh pod.
     retry(check_is_leader_metric_agrees_with_lease, 60)
+    retry(check_environment_metrics_agree_with_resource, 60)
     request_rollout_via_v1(definition)
     run(definition, expect_fail=False)
 
@@ -5256,31 +5707,9 @@ def setup(c: Composition, args) -> dict[str, Any]:
             ]
         )
 
-    if not args.tag:
-        services = [
-            "orchestratord",
-            "environmentd",
-            "clusterd",
-            "console",
-            "balancerd",
-        ]
-        c.pull_images(*services)
-        for service in services:
-            spawn.runv(
-                [
-                    "docker",
-                    "tag",
-                    c.compose["services"][service]["image"],
-                    get_image(c.compose["services"][service]["image"], None),
-                ]
-            )
-        spawn.runv(
-            ["kind", "load", "docker-image", "--name", cluster]
-            + [
-                get_image(c.compose["services"][service]["image"], None)
-                for service in services
-            ]
-        )
+    # The cluster pulls released versions itself.
+    if not args.tag or is_internal_image_tag(args.tag):
+        load_images_into_kind(c, args.tag)
 
     definition: dict[str, Any] = {}
 
@@ -5923,7 +6352,8 @@ def post_run_check_balancer(definition: dict[str, Any], expect_fail: bool) -> No
 #      client_credentials grant.
 
 OIDC_HYDRA_NAMESPACE = "hydra"
-OIDC_HYDRA_IMAGE = "oryd/hydra:v2.2.0"
+# renovate: datasource=docker depName=oryd/hydra versioning=docker
+OIDC_HYDRA_IMAGE = "oryd/hydra:v26.2.0@sha256:ff67c7fb5f95074fa53374d41151713554960504b340cd3f95b09e65deaea2a9"
 OIDC_HYDRA_PUBLIC_PORT = 4444
 OIDC_HYDRA_ADMIN_PORT = 4445
 OIDC_HYDRA_ISSUER = f"http://hydra-public.{OIDC_HYDRA_NAMESPACE}.svc.cluster.local:{OIDC_HYDRA_PUBLIC_PORT}"
@@ -6395,15 +6825,9 @@ def workflow_clusterd_generation_scheduling(
     definition["materialize"]["spec"]["rolloutStrategy"] = "ManuallyPromote"
     definition["materialize"]["spec"]["requestRollout"] = new_request
     definition["materialize"]["spec"]["forceRollout"] = new_request
-    spawn.runv(
+    kubectl_apply_retrying_webhook(
         ["kubectl", "apply", "-f", "-"],
-        stdin=yaml.dump_all(
-            [
-                definition["namespace"],
-                definition["secret"],
-                definition["materialize"],
-            ]
-        ).encode(),
+        [definition["namespace"], definition["secret"], definition["materialize"]],
     )
 
     for _ in range(900):

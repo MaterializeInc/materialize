@@ -102,8 +102,8 @@ use mz_catalog::config::{AwsPrincipalContext, BuiltinItemMigrationConfig, Cluste
 use mz_catalog::durable::OpenableDurableCatalogState;
 use mz_catalog::expr_cache::{GlobalExpressions, LocalExpressions, latest_item_version};
 use mz_catalog::memory::objects::{
-    CatalogEntry, CatalogItem, ClusterReplicaProcessStatus, Connection, DataSourceDesc,
-    ReconfigurationTarget, Table, TableDataSource,
+    CatalogEntry, CatalogItem, ClusterReplicaProcessStatus, DataSourceDesc, ReconfigurationTarget,
+    Table, TableDataSource,
 };
 use mz_cloud_resources::{CloudResourceController, VpcEndpointConfig, VpcEndpointEvent};
 use mz_compute_client::as_of_selection;
@@ -151,8 +151,7 @@ use mz_sql::catalog::{CatalogCluster, EnvironmentId};
 use mz_sql::names::{QualifiedItemName, ResolvedIds};
 use mz_sql::optimizer_metrics::OptimizerMetrics;
 use mz_sql::plan::{
-    self, AlterSinkPlan, ConnectionDetails, CreateConnectionPlan, HirRelationExpr,
-    NetworkPolicyRule, Params,
+    self, AlterSinkPlan, ConnectionDetails, HirRelationExpr, NetworkPolicyRule, Params,
 };
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::user::User;
@@ -184,6 +183,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 use crate::active_compute_sink::{ActiveComputeSink, ActiveCopyFrom};
+use crate::catalog::consistency::CheckedCreateSql;
 use crate::catalog::{BuiltinTableUpdate, Catalog, OpenCatalogResult};
 use crate::client::{Client, Handle, truncate_sql_for_logging};
 use crate::command::{Command, ExecuteResponse};
@@ -199,7 +199,6 @@ use crate::coord::caught_up::CaughtUpCheckContext;
 use crate::coord::id_bundle::CollectionIdBundle;
 use crate::coord::introspection::IntrospectionSubscribe;
 use crate::coord::metric_sink::{CuratedMetricSink, InstalledMetricSink, PlannedMetricSink};
-use crate::coord::peek::PendingPeek;
 use crate::coord::statement_logging::StatementLogging;
 use crate::coord::timeline::TimelineState;
 use crate::coord::timestamp_selection::TimestampContext;
@@ -263,8 +262,8 @@ where
     future.boxed_local()
 }
 
-/// The oldest leader version against which a replacement-migrated builtin materialized view may
-/// write its new persist shard while this environment is still read-only.
+/// The oldest leader version against which a replacement-migrated or new builtin materialized
+/// view may write its persist shard while this environment is still read-only.
 ///
 /// Every builtin materialized view reads `mz_internal.mz_catalog_raw`, so its dataflow only makes
 /// progress up to the catalog shard's frontier. Holding that frontier at the current time is the
@@ -374,8 +373,6 @@ pub enum Message {
         pending: ddl::PendingDdlCommit,
         otel_ctx: OpenTelemetryContext,
     },
-    CreateConnectionValidationReady(CreateConnectionValidationReady),
-    AlterConnectionValidationReady(AlterConnectionValidationReady),
     /// Initiates a group commit.
     GroupCommitInitiate(Span, Option<GroupCommitPermit>),
     /// Finalizes an applied group commit.
@@ -517,10 +514,8 @@ impl Message {
                 Command::ExecuteCopyTo { .. } => "execute-copy-to",
                 Command::ExecuteSideEffectingFunc { .. } => "execute-side-effecting-func",
                 Command::LookupConnection { .. } => "lookup-connection",
-                Command::RegisterPeek { .. } => "register-peek",
-                Command::UnregisterPeek { .. } => "unregister-peek",
+                Command::InstallPeekWatchSets { .. } => "install-peek-watch-sets",
                 Command::ExplainTimestamp { .. } => "explain-timestamp",
-                Command::FrontendStatementLogging(..) => "frontend-statement-logging",
                 Command::StartCopyFromStdin { .. } => "start-copy-from-stdin",
                 Command::InjectAuditEvents { .. } => "inject-audit-events",
                 Command::RegisterConnectionCancelWatch { .. } => "register-connection-cancel-watch",
@@ -543,7 +538,6 @@ impl Message {
             Message::PurifiedStatementReady(_) => "purified_statement_ready",
             Message::SourceStatementReady { .. } => "source_statement_ready",
             Message::DdlCommandsReady { .. } => "ddl_commands_ready",
-            Message::CreateConnectionValidationReady(_) => "create_connection_validation_ready",
             Message::GroupCommitInitiate(..) => "group_commit_initiate",
             Message::GroupCommitApplied { .. } => "group_commit_applied",
             Message::AdvanceTimelines => "advance_timelines",
@@ -578,7 +572,6 @@ impl Message {
             Message::SecretStageReady { .. } => "secret_stage_ready",
             Message::ClusterStageReady { .. } => "cluster_stage_ready",
             Message::DrainStatementLog => "drain_statement_log",
-            Message::AlterConnectionValidationReady(..) => "alter_connection_validation_ready",
             Message::PrivateLinkVpcEndpointEvents(_) => "private_link_vpc_endpoint_events",
             Message::ClusterControllerRequest(_) => "cluster_controller_request",
             Message::DeferredStatementReady => "deferred_statement_ready",
@@ -612,22 +605,6 @@ pub struct BackgroundWorkResult<T> {
 }
 
 pub type PurifiedStatementReady = BackgroundWorkResult<mz_sql::pure::PurifiedStatement>;
-
-#[derive(Derivative)]
-#[derivative(Debug)]
-pub struct ValidationReady<T> {
-    #[derivative(Debug = "ignore")]
-    pub ctx: ExecuteContext,
-    pub result: Result<T, AdapterError>,
-    pub resolved_ids: ResolvedIds,
-    pub connection_id: CatalogItemId,
-    pub connection_gid: GlobalId,
-    pub plan_validity: PlanValidity,
-    pub otel_ctx: OpenTelemetryContext,
-}
-
-pub type CreateConnectionValidationReady = ValidationReady<CreateConnectionPlan>;
-pub type AlterConnectionValidationReady = ValidationReady<Connection>;
 
 #[derive(Debug)]
 pub struct CopyToContext {
@@ -1275,6 +1252,16 @@ impl PendingReadTxn {
         self.timestamp_context.timestamp_to_linearize()
     }
 
+    /// Returns whether the oracle of `timeline` having applied `applied_ts` linearizes this read.
+    fn linearized_by(&self, timeline: &Timeline, applied_ts: &Timestamp) -> bool {
+        match self.timestamp_to_linearize() {
+            None => true,
+            Some((read_timeline, chosen_ts)) => {
+                read_timeline == timeline && chosen_ts <= applied_ts
+            }
+        }
+    }
+
     /// Finishes an already-linearized ordinary read, or returns it unchanged.
     fn try_finish_read(self, metrics: &Metrics) -> Option<Self> {
         if self.timestamp_to_linearize().is_some() {
@@ -1803,6 +1790,8 @@ pub struct Coordinator {
     /// read their catalog as long as needed. In the future we would like this
     /// to be a pTVC, but for now this is sufficient.
     catalog: Arc<Catalog>,
+    #[derivative(Debug = "ignore")]
+    checked_create_sql: CheckedCreateSql,
 
     /// A client for persist. Initially, this is only used for reading stashed
     /// peek responses out of batches.
@@ -1841,12 +1830,8 @@ pub struct Coordinator {
     /// Upon completing a transaction, these read holds should be dropped.
     txn_read_holds: BTreeMap<ConnectionId, read_policy::ReadHolds>,
 
-    /// Access to the peek fields should be restricted to methods in the [`peek`] API.
-    /// A map from pending peek ids to the queue into which responses are sent, and
-    /// the connection id of the client that initiated the peek.
-    pending_peeks: BTreeMap<Uuid, PendingPeek>,
-    /// A map from client connection ids to a set of all pending peeks for that client.
-    client_pending_peeks: BTreeMap<ConnectionId, BTreeMap<Uuid, ClusterId>>,
+    /// Active peeks by connection, shared with every session's `PeekClient`.
+    peek_registry: Arc<crate::peek_registry::PeekRegistry>,
 
     /// A map from client connection ids to pending linearize read transaction.
     pending_linearize_read_txns: BTreeMap<ConnectionId, PendingReadTxn>,
@@ -2623,15 +2608,9 @@ impl Coordinator {
                         if hydrate_migrated_mvs
                             && migrated_storage_collections_0dt.contains(&entry.id())
                         {
-                            // `migrated_storage_collections_0dt` is `Replacement`-migrated items
-                            // only, so this is a fresh shard we own: nothing else writes it, and
-                            // writing it while read-only hydrates the MV and its dependents before
-                            // cut-over. An `Evolution`-migrated MV reuses the leader's live shard
-                            // and must never reach here.
-                            //
-                            // A *new* builtin MV gets no such treatment: its shard allocation
-                            // lives only in this read-only savepoint, so the promoted leader
-                            // allocates a different shard and discards whatever we wrote.
+                            // The shard came from the builtin migration shard, so the current
+                            // leader does not write it, and it survives promotion. Writing it
+                            // while read-only hydrates the MV and its dependents before cut-over.
                             self.controller
                                 .compute
                                 .allow_writes_in_read_only(mview.cluster_id, gid)
@@ -4014,21 +3993,11 @@ impl Coordinator {
                         };
                         messages.push(Message::GroupCommitInitiate(span, Some(permit)));
                     },
-                    // `recv_many()` on `UnboundedReceiver` is cancellation safe:
-                    // https://docs.rs/tokio/1.38.0/tokio/sync/mpsc/struct.UnboundedReceiver.html#cancel-safety-1
-                    // Receive a batch of commands.
-                    count = cmd_rx.recv_many(&mut cmd_messages, MESSAGE_BATCH) => {
-                        if count == 0 {
-                            break;
-                        } else {
-                            messages.extend(cmd_messages.drain(..).map(
-                                |(otel_ctx, cmd)| Message::Command(otel_ctx, cmd),
-                            ));
-                        }
-                    },
                     // `recv()` on `UnboundedReceiver` is cancellation safe:
                     // https://docs.rs/tokio/1.38.0/tokio/sync/mpsc/struct.UnboundedReceiver.html#cancel-safety
                     // Receive a single command.
+                    // Above `cmd_rx` so a command flood cannot starve it. Only the sequencer
+                    // sends here.
                     Some(pending_read_txn) = strict_serializable_reads_rx.recv() => {
                         let mut pending_read_txns = vec![pending_read_txn];
                         while let Ok(pending_read_txn) = strict_serializable_reads_rx.try_recv() {
@@ -4045,6 +4014,18 @@ impl Coordinator {
                         }
                         messages.push(Message::LinearizeReads);
                     }
+                    // `recv_many()` on `UnboundedReceiver` is cancellation safe:
+                    // https://docs.rs/tokio/1.38.0/tokio/sync/mpsc/struct.UnboundedReceiver.html#cancel-safety-1
+                    // Receive a batch of commands.
+                    count = cmd_rx.recv_many(&mut cmd_messages, MESSAGE_BATCH) => {
+                        if count == 0 {
+                            break;
+                        } else {
+                            messages.extend(cmd_messages.drain(..).map(
+                                |(otel_ctx, cmd)| Message::Command(otel_ctx, cmd),
+                            ));
+                        }
+                    },
                     // `tick()` on `Interval` is cancel-safe:
                     // https://docs.rs/tokio/1.19.2/tokio/time/struct.Interval.html#cancel-safety
                     // Receive a single command.
@@ -4296,7 +4277,7 @@ impl Coordinator {
 
     #[instrument(level = "debug")]
     pub(crate) fn retire_execution(
-        &mut self,
+        &self,
         reason: StatementEndedExecutionReason,
         ctx_extra: ExecuteContextExtra,
     ) {
@@ -4460,22 +4441,6 @@ impl Coordinator {
             .iter()
             .map(|(id, capability)| (id.unhandled().to_string(), format!("{capability:?}")))
             .collect();
-        let pending_peeks: BTreeMap<_, _> = self
-            .pending_peeks
-            .iter()
-            .map(|(id, peek)| (id.to_string(), format!("{peek:?}")))
-            .collect();
-        let client_pending_peeks: BTreeMap<_, _> = self
-            .client_pending_peeks
-            .iter()
-            .map(|(id, peek)| {
-                let peek: BTreeMap<_, _> = peek
-                    .iter()
-                    .map(|(uuid, storage_id)| (uuid.to_string(), storage_id))
-                    .collect();
-                (id.to_string(), peek)
-            })
-            .collect();
         let pending_linearize_read_txns: BTreeMap<_, _> = self
             .pending_linearize_read_txns
             .iter()
@@ -4486,8 +4451,6 @@ impl Coordinator {
             "global_timelines": global_timelines,
             "active_conns": active_conns,
             "txn_read_holds": txn_read_holds,
-            "pending_peeks": pending_peeks,
-            "client_pending_peeks": client_pending_peeks,
             "pending_linearize_read_txns": pending_linearize_read_txns,
             "controller": self.controller.dump().await?,
         }))
@@ -4926,16 +4889,16 @@ pub fn serve(
             catalog_open_start.elapsed()
         );
 
-        // Whether replacement-migrated builtin MVs may write their new shards before cut-over.
-        // Both `bootstrap` and the readiness gate below read this, and they have to agree.
-        // `MIN_LEADER_VERSION_FOR_MIGRATED_MV_WRITES` explains why the leader's version settles it.
+        // Whether builtin MVs whose shard came from the builtin migration shard may write it before
+        // cut-over. Both `bootstrap` and the readiness gate below read this, and they have to
+        // agree. `MIN_LEADER_VERSION_FOR_MIGRATED_MV_WRITES` explains why the leader's version
+        // settles it.
         //
         // While we are read-only, `last_seen_version` is that leader's version: our catalog
         // transaction is a savepoint, so our own bump of the setting never lands. `None` means a
         // freshly initialized catalog, with nothing migrated and no leader to be compatible with.
         //
-        // `ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS` is the break-glass revert: off falls back to
-        // excluding migrated MVs from the caught-up gate, no redeploy needed.
+        // `ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS` turns this off as a break-glass.
         let hydrate_migrated_mvs = ENABLE_0DT_HYDRATE_MIGRATED_BUILTIN_MVS
             .get(catalog.system_config().dyncfgs())
             && last_seen_version
@@ -4967,29 +4930,29 @@ pub fn serve(
 
         let clusters_caught_up_check =
             clusters_caught_up_trigger.map(|trigger| {
-                let mut exclude_collections: BTreeSet<GlobalId> =
-                    new_builtin_collections.iter().copied().collect();
-
-                // A collection that can't advance its write frontier in read-only mode
-                // stalls its transitive dependents too, so exclude those from the caught-up
-                // check as well. That's every *new* builtin collection, whose fresh shard has no
-                // writer until this deployment promotes, plus migrated MVs whenever the leader is
-                // too old for them to write. An excluded dependent may still be hydrating right
-                // after promotion, a brief blip we accept because these collections are small and
-                // get a writer at cut-over.
+                // A collection that can't advance its write frontier in read-only mode stalls its
+                // transitive dependents too, so exclude those from the caught-up check as well. An
+                // excluded dependent may still be hydrating right after promotion, a brief blip we
+                // accept because these collections are small and get a writer at cut-over.
                 //
-                // Seeded from all of `new_builtin_collections`, not just the MVs: a new builtin
-                // table or source has no read-only writer either (`register_table_collections`
-                // retains only *migrated* tables), so an MV reading one never advances past its
-                // empty frontier. A *migrated* table is the opposite case, even though a builtin
-                // MV can read one (`mz_clusters` joins `mz_cluster_replica_size_internal`):
-                // `read_only_mode_table_worker` keeps advancing migrated tables' uppers.
-                let new_builtin_items = new_builtin_collections.iter().map(|global_id| {
-                    catalog
+                // With `hydrate_migrated_mvs`, the only collection that can't advance is a new
+                // builtin storage collection that got no shard from the builtin migration shard,
+                // as when the migration is skipped because the version did not change. We write
+                // every other new storage collection while read-only (a table without rows
+                // advances once something reads it). New builtins without a shard, such as views,
+                // indexes and logs, are only frozen through their inputs.
+                //
+                // Without `hydrate_migrated_mvs`, every new builtin and every migrated MV is
+                // excluded, so that the break-glass flag also undoes the gating of new builtins.
+                let new_builtin_items = new_builtin_collections.iter().filter_map(|global_id| {
+                    let entry = catalog
                         .state()
                         .try_get_entry_by_global_id(global_id)
-                        .expect("new builtin collections have catalog entries")
-                        .id()
+                        .expect("new builtin collections have catalog entries");
+                    let seed = !hydrate_migrated_mvs
+                        || (entry.item().is_storage_collection()
+                            && !migrated_storage_collections_0dt.contains(&entry.id()));
+                    seed.then(|| entry.id())
                 });
                 let frozen_migrated_mvs = migrated_storage_collections_0dt
                     .iter()
@@ -4997,6 +4960,7 @@ pub fn serve(
                     .filter(|_| !hydrate_migrated_mvs)
                     .filter(|id| catalog.state().get_entry(id).is_materialized_view());
                 let mut todo: Vec<_> = new_builtin_items.chain(frozen_migrated_mvs).collect();
+                let mut exclude_collections = BTreeSet::new();
                 while let Some(item_id) = todo.pop() {
                     let entry = catalog.state().get_entry(&item_id);
                     exclude_collections.extend(entry.global_ids());
@@ -5085,6 +5049,7 @@ pub fn serve(
                 }
 
                 let catalog = Arc::new(catalog);
+                let dyncfgs = catalog.system_config().dyncfgs().clone();
                 let max_concurrent_occ_writes =
                     usize::cast_from(catalog.system_config().max_concurrent_occ_writes());
 
@@ -5093,6 +5058,7 @@ pub fn serve(
                 let mut coord = Coordinator {
                     controller,
                     catalog,
+                    checked_create_sql: CheckedCreateSql::default(),
                     internal_cmd_tx,
                     group_commit_tx,
                     reconcile_now: Arc::new(Notify::new()),
@@ -5103,8 +5069,7 @@ pub fn serve(
                     transient_id_gen: Arc::new(TransientIdGen::new()),
                     active_conns: BTreeMap::new(),
                     txn_read_holds: Default::default(),
-                    pending_peeks: BTreeMap::new(),
-                    client_pending_peeks: BTreeMap::new(),
+                    peek_registry: Arc::default(),
                     pending_linearize_read_txns: BTreeMap::new(),
                     serialized_ddl: LockedVecDeque::new(),
                     active_compute_sinks: BTreeMap::new(),
@@ -5130,7 +5095,7 @@ pub fn serve(
                     scoped_frontend: None,
                     optimizer_metrics,
                     tracing_handle,
-                    statement_logging: StatementLogging::new(coord_now.clone()),
+                    statement_logging: StatementLogging::new(coord_now.clone(), &dyncfgs),
                     webhook_concurrency_limit,
                     timestamp_oracle_config,
                     caught_up_check: clusters_caught_up_check,
@@ -5795,6 +5760,34 @@ mod execute_context_tests {
         ));
         assert_eq!(response.session.vars().application_name(), "session");
         assert_eq!(metrics.linearize_read_fast_path.get(), 1);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_applied_write_linearizes_local_reads_up_to_it() {
+        let local = Timeline::EpochMilliseconds;
+        let applied_ts = Timestamp::from(100u64);
+        for (context, expected) in [
+            (TimestampContext::NoTimestamp, true),
+            (timestamp_context(100, Some(100)), true),
+            (timestamp_context(99, Some(50)), true),
+            (timestamp_context(100, Some(50)), true),
+            (timestamp_context(101, Some(50)), false),
+            (
+                TimestampContext::TimelineTimestamp {
+                    timeline: Timeline::User("other".into()),
+                    chosen_ts: 99.into(),
+                    oracle_ts: Some(50.into()),
+                },
+                false,
+            ),
+        ] {
+            let (pending, _client_rx) = pending_read(context.clone());
+            assert_eq!(
+                pending.linearized_by(&local, &applied_ts),
+                expected,
+                "{context:?}"
+            );
+        }
     }
 
     #[mz_ore::test(tokio::test)]

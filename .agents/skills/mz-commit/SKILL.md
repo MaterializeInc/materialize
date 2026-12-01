@@ -10,15 +10,15 @@ description: >
 
 Read `doc/developer/guide-changes.md` for the full conventions on submitting and reviewing changes.
 
-## Pre-commit checklist
+## Pre-push checklist
 
-Before committing, run these and fix any warnings:
+Before pushing a branch for review, run these and fix any warnings. Local
+commits that only checkpoint work in progress need none of this.
 
 1. `bin/fmt` (formats all `.rs`, `.py`, and `.proto` files; takes no file arguments)
 2. `bin/lint` (can error if tools are missing; use `bin/ci-builder run stable bin/lint` as an alternative)
-3. `cargo clippy --all-targets -- -D warnings`
 
-`bin/lint` and clippy do not run rustdoc. When the diff adds imports or edits
+`bin/lint` does not run rustdoc. When the diff adds imports or edits
 doc comments, run the Doctests check on the changed crates (command in the
 mz-debug-ci skill). When a `metric!` definition changed, `bin/lint`
 regenerates `doc/user/data/metrics.yml`. Commit the result, or the "Lint and
@@ -158,8 +158,12 @@ Never regenerate the entire Cargo.lock — bare `cargo update` bumps every semve
 * Work against the `main` branch of `MaterializeInc/materialize`.
 * Push branches to your fork.
 * Pull requests target `main` on `MaterializeInc/materialize`.
+* The QA LLM review skips draft PRs unless they carry the `llm-review` label. For drafts aimed at being reviewed by humans and eventually merged use the label.
 * Each PR should contain one semantic change.
 * Put non-trivial user docs for a new feature in a separate PR. See "Adding documentation for new features" in `doc/user/README.md`.
+* Open PRs as drafts (`gh pr create --draft`, or `draft: true` through the GitHub MCP).
+  Mark a PR ready for review only when the user explicitly asks.
+  Request reviewers only when asked, and only the ones the user names, see [Agent-authored changes](/doc/developer/guide-changes.md#agent-authored-changes).
 
 ## Splitting large branches
 

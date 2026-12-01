@@ -18,10 +18,11 @@ use k8s_openapi::{
     api::{
         apps::v1::{StatefulSet, StatefulSetSpec},
         core::v1::{
-            Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EnvVar,
-            EnvVarSource, KeyToPath, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
-            SeccompProfile, Secret, SecretKeySelector, SecretVolumeSource, SecurityContext,
-            Service, ServicePort, ServiceSpec, TCPSocketAction, Toleration, Volume, VolumeMount,
+            Capabilities, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort,
+            EmptyDirVolumeSource, EnvVar, EnvVarSource, KeyToPath, PodSecurityContext, PodSpec,
+            PodTemplateSpec, Probe, SeccompProfile, Secret, SecretKeySelector, SecretVolumeSource,
+            SecurityContext, Service, ServicePort, ServiceSpec, TCPSocketAction, Toleration,
+            Volume, VolumeMount,
         },
     },
     apimachinery::pkg::{apis::meta::v1::LabelSelector, util::intstr::IntOrString},
@@ -261,19 +262,7 @@ impl Resources {
                     }
                 };
                 if force_promote {
-                    trace!("skipping cluster catchup");
-                    let skip_catchup_url = reqwest::Url::parse(&format!(
-                        "{}/api/leader/skip-catchup",
-                        self.connection_info.environmentd_url,
-                    ))
-                    .unwrap();
-                    let response = http_client.post(skip_catchup_url).send().await?;
-                    if response.status() == StatusCode::BAD_REQUEST {
-                        let err: SkipCatchupError = response.json().await?;
-                        return Err(
-                            anyhow::anyhow!("failed to skip catchup: {}", err.message).into()
-                        );
-                    }
+                    self.skip_catchup(&http_client).await?;
                 } else {
                     match response.status {
                         DeploymentStatus::Initializing => {
@@ -293,6 +282,21 @@ impl Resources {
         }
 
         Ok(None)
+    }
+
+    async fn skip_catchup(&self, http_client: &HttpClient) -> Result<(), Error> {
+        trace!("skipping cluster catchup");
+        let skip_catchup_url = reqwest::Url::parse(&format!(
+            "{}/api/leader/skip-catchup",
+            self.connection_info.environmentd_url,
+        ))
+        .unwrap();
+        let response = http_client.post(skip_catchup_url).send().await?;
+        if response.status() == StatusCode::BAD_REQUEST {
+            let err: SkipCatchupError = response.json().await?;
+            return Err(anyhow::anyhow!("failed to skip catchup: {}", err.message).into());
+        }
+        Ok(())
     }
 
     #[instrument]
@@ -365,6 +369,7 @@ impl Resources {
     pub async fn promote_services(
         &self,
         client: &Client,
+        force_promote: bool,
         namespace: &str,
     ) -> Result<Option<Action>, Error> {
         let service_api: Api<Service> = Api::namespaced(client.clone(), namespace);
@@ -379,6 +384,13 @@ impl Resources {
         let Some(http_client) = self.get_http_client(client.clone(), namespace).await else {
             return Ok(Some(retry_action));
         };
+
+        // The skip lives in the environmentd process. If that process restarted
+        // since `apply` skipped catchup, the new one waits to catch up again and
+        // rejects promotion until `with_0dt_deployment_max_wait` elapses.
+        if force_promote {
+            self.skip_catchup(&http_client).await?;
+        }
 
         trace!("promoting new environmentd to leader");
         let response = http_client.post(promote_url).send().await?;
@@ -1096,7 +1108,7 @@ fn create_environmentd_statefulset_object(
         )
     });
 
-    let security_context = if config.enable_security_context {
+    let mut security_context = if config.enable_security_context {
         // Since we want to adhere to the most restrictive security context, all
         // of these fields have to be set how they are.
         // See https://kubernetes.io/docs/concepts/security/pod-security-standards/#restricted
@@ -1116,6 +1128,30 @@ fn create_environmentd_statefulset_object(
     } else {
         None
     };
+    if let Some(ctx) = &mut security_context {
+        ctx.read_only_root_filesystem = Some(true);
+        // `/tmp` holds SSH tunnel keys, heap profile dumps and, through
+        // `XDG_STATE_HOME`, the SSH control sockets openssh would otherwise put
+        // under `$HOME`. Server-side apply rejects duplicate names, so an
+        // `environmentdExtraEnv` value wins.
+        if !env.iter().any(|e| e.name == "XDG_STATE_HOME") {
+            env.push(EnvVar {
+                name: "XDG_STATE_HOME".to_string(),
+                value: Some("/tmp".to_string()),
+                ..Default::default()
+            });
+        }
+        volume_mounts.push(VolumeMount {
+            name: "tmp".to_string(),
+            mount_path: "/tmp".to_string(),
+            ..Default::default()
+        });
+        volumes.push(Volume {
+            name: "tmp".to_string(),
+            empty_dir: Some(EmptyDirVolumeSource::default()),
+            ..Default::default()
+        });
+    }
 
     let ports = vec![
         ContainerPort {
@@ -1219,7 +1255,7 @@ fn create_environmentd_statefulset_object(
             .environmentd_resource_requirements
             .clone()
             .or_else(|| config.environmentd_default_resources.clone()),
-        security_context: security_context.clone(),
+        security_context,
         ..Default::default()
     };
 

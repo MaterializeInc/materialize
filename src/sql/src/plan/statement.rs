@@ -105,6 +105,7 @@ pub fn describe(
     catalog: &dyn SessionCatalog,
     stmt: Statement<Aug>,
     param_types_in: &[Option<SqlScalarType>],
+    resolved_ids: &ResolvedIds,
 ) -> Result<StatementDesc, PlanError> {
     let mut param_types = BTreeMap::new();
     for (i, ty) in param_types_in.iter().enumerate() {
@@ -120,6 +121,10 @@ pub fn describe(
         ambiguous_columns: RefCell::new(false),
         sql_impl_resolved_ids: Arc::new(Mutex::new(ResolvedIds::empty())),
     };
+
+    // Describing a statement can evaluate constant expressions, for example
+    // `EXECUTE` parameters and constant `LIMIT`s, so this check cannot wait for `plan`.
+    require_unsafe_functions_flag(&scx, resolved_ids)?;
 
     let desc = match stmt {
         // DDL statements.
@@ -142,6 +147,7 @@ pub fn describe(
         Statement::AlterSystemResetAll(stmt) => ddl::describe_alter_system_reset_all(&scx, stmt)?,
         Statement::AlterTableAddColumn(stmt) => ddl::describe_alter_table_add_column(&scx, stmt)?,
         Statement::AlterNetworkPolicy(stmt) => ddl::describe_alter_network_policy(&scx, stmt)?,
+        Statement::AlterQueryPolicy(_) => StatementDesc::new(None),
         Statement::Comment(stmt) => ddl::describe_comment(&scx, stmt)?,
         Statement::CreateCluster(stmt) => ddl::describe_create_cluster(&scx, stmt)?,
         Statement::CreateClusterReplica(stmt) => ddl::describe_create_cluster_replica(&scx, stmt)?,
@@ -166,6 +172,7 @@ pub fn describe(
             ddl::describe_create_materialized_view(&scx, stmt)?
         }
         Statement::CreateNetworkPolicy(stmt) => ddl::describe_create_network_policy(&scx, stmt)?,
+        Statement::CreateQueryPolicy(_) => StatementDesc::new(None),
         Statement::DropObjects(stmt) => ddl::describe_drop_objects(&scx, stmt)?,
         Statement::DropOwned(stmt) => ddl::describe_drop_owned(&scx, stmt)?,
 
@@ -272,6 +279,26 @@ pub fn describe(
     Ok(desc)
 }
 
+fn require_unsafe_functions_flag(
+    scx: &StatementContext,
+    resolved_ids: &ResolvedIds,
+) -> Result<(), PlanError> {
+    let catalog = scx.catalog;
+    if resolved_ids
+        .items()
+        // Filter out items that may not have been created yet, such as sub-sources.
+        .filter_map(|id| catalog.try_get_item(id))
+        .any(|item| {
+            item.func().is_ok()
+                && item.name().qualifiers.schema_spec
+                    == SchemaSpecifier::Id(catalog.get_mz_unsafe_schema_id())
+        })
+    {
+        scx.require_feature_flag(&vars::UNSAFE_ENABLE_UNSAFE_FUNCTIONS)?;
+    }
+    Ok(())
+}
+
 /// Produces a [`Plan`] from the purified statement `stmt`.
 ///
 /// Planning is a pure, synchronous function and so requires that the provided
@@ -317,18 +344,7 @@ pub fn plan(
         sql_impl_resolved_ids: Arc::new(Mutex::new(ResolvedIds::empty())),
     };
 
-    if resolved_ids
-        .items()
-        // Filter out items that may not have been created yet, such as sub-sources.
-        .filter_map(|id| catalog.try_get_item(id))
-        .any(|item| {
-            item.func().is_ok()
-                && item.name().qualifiers.schema_spec
-                    == SchemaSpecifier::Id(catalog.get_mz_unsafe_schema_id())
-        })
-    {
-        scx.require_feature_flag(&vars::UNSAFE_ENABLE_UNSAFE_FUNCTIONS)?;
-    }
+    require_unsafe_functions_flag(scx, resolved_ids)?;
 
     let plan = match stmt {
         // DDL statements.
@@ -351,6 +367,7 @@ pub fn plan(
         Statement::AlterSystemResetAll(stmt) => ddl::plan_alter_system_reset_all(scx, stmt),
         Statement::AlterTableAddColumn(stmt) => ddl::plan_alter_table_add_column(scx, stmt),
         Statement::AlterNetworkPolicy(stmt) => ddl::plan_alter_network_policy(scx, stmt),
+        Statement::AlterQueryPolicy(stmt) => ddl::plan_alter_query_policy(scx, stmt),
         Statement::Comment(stmt) => ddl::plan_comment(scx, stmt),
         Statement::CreateCluster(stmt) => ddl::plan_create_cluster(scx, stmt),
         Statement::CreateClusterReplica(stmt) => ddl::plan_create_cluster_replica(scx, stmt),
@@ -371,6 +388,7 @@ pub fn plan(
         Statement::CreateView(stmt) => ddl::plan_create_view(scx, stmt),
         Statement::CreateMaterializedView(stmt) => ddl::plan_create_materialized_view(scx, stmt),
         Statement::CreateNetworkPolicy(stmt) => ddl::plan_create_network_policy(scx, stmt),
+        Statement::CreateQueryPolicy(stmt) => ddl::plan_create_query_policy(scx, stmt),
         Statement::DropObjects(stmt) => ddl::plan_drop_objects(scx, stmt),
         Statement::DropOwned(stmt) => ddl::plan_drop_owned(scx, stmt),
 
@@ -1069,6 +1087,7 @@ impl<T: mz_sql_parser::ast::AstInfo> From<&Statement<T>> for StatementClassifica
             Statement::AlterObjectRename(_) => DDL,
             Statement::AlterObjectSwap(_) => DDL,
             Statement::AlterNetworkPolicy(_) => DDL,
+            Statement::AlterQueryPolicy(_) => DDL,
             Statement::AlterRetainHistory(_) => DDL,
             Statement::AlterRole(_) => DDL,
             Statement::AlterSecret(_) => DDL,
@@ -1099,6 +1118,7 @@ impl<T: mz_sql_parser::ast::AstInfo> From<&Statement<T>> for StatementClassifica
             Statement::CreateView(_) => DDL,
             Statement::CreateMaterializedView(_) => DDL,
             Statement::CreateNetworkPolicy(_) => DDL,
+            Statement::CreateQueryPolicy(_) => DDL,
             Statement::DropObjects(_) => DDL,
             Statement::DropOwned(_) => DDL,
 

@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{future, iter};
 
-use anyhow::anyhow;
 use futures::Future;
 use futures::future::BoxFuture;
 use maplit::btreemap;
@@ -22,14 +21,13 @@ use mz_adapter_types::connection::ConnectionId;
 use mz_adapter_types::dyncfgs::{ENABLE_EXPRESSION_CACHE, ENABLE_PASSWORD_AUTH};
 use mz_catalog::memory::error::ErrorKind;
 use mz_catalog::memory::objects::{
-    CatalogEntry, CatalogItem, Connection, DataSourceDesc, Index, Sink, Source, Table,
-    TableDataSource, Type,
+    CatalogEntry, CatalogItem, DataSourceDesc, Index, Sink, Source, Table, TableDataSource, Type,
 };
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::LirDataflowDescription;
-use mz_expr::{MapFilterProject, ResultSpec};
+use mz_compute_types::plan::scalar::LirScalarExpr;
+use mz_expr::{MfpPlan, ResultSpec};
 use mz_ore::collections::{CollectionExt, HashSet};
-use mz_ore::future::OreFutureExt;
 use mz_ore::task::{self, JoinHandle, spawn};
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{instrument, soft_panic_or_log};
@@ -38,7 +36,6 @@ use mz_repr::adt::mz_acl_item::{MzAclItem, PrivilegeMap};
 use mz_repr::explain::{ExprHumanizer, ExprHumanizerExt, TransientItem};
 use mz_repr::role_id::RoleId;
 use mz_repr::{CatalogItemId, Datum, Diff, GlobalId, RelationDesc, Row, Timestamp};
-use mz_secrets::SecretsReader;
 use mz_sql::ast::{CreateSinkOption, CreateSinkOptionName};
 use mz_sql::catalog::{
     CatalogCluster, CatalogClusterReplica, CatalogDatabase, CatalogError,
@@ -49,15 +46,13 @@ use mz_sql::names::{
     ObjectId, QualifiedItemName, ResolvedDatabaseSpecifier, ResolvedIds, ResolvedItemName,
     SchemaSpecifier, SystemObjectId,
 };
-use mz_sql::plan::{
-    AlterMaterializedViewApplyReplacementPlan, ConnectionDetails, NetworkPolicyRule, PlanError,
-};
+use mz_sql::plan::{AlterMaterializedViewApplyReplacementPlan, NetworkPolicyRule};
 use mz_storage_types::sinks::StorageSinkDesc;
 // Import `plan` module, but only import select elements to avoid merge conflicts on use statements.
 use mz_sql::plan::{
     AlterConnectionAction, AlterConnectionPlan, ExplainSinkSchemaPlan, Explainee,
-    ExplaineeStatement, Params, Plan, PlannedAlterRoleOption, PlannedRoleVariable,
-    SideEffectingFunc, UpdatePrivilege, VariableValue,
+    ExplaineeStatement, PlannedAlterRoleOption, PlannedRoleVariable, SideEffectingFunc,
+    UpdatePrivilege, VariableValue,
 };
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::user::UserKind;
@@ -67,13 +62,8 @@ use mz_sql::session::vars::{
 };
 use mz_sql::{plan, rbac};
 use mz_sql_parser::ast::display::AstDisplay;
-use mz_sql_parser::ast::{
-    ConnectionOption, ConnectionOptionName, Statement, TransactionMode, WithOptionValue,
-};
-use mz_ssh_util::keys::SshKeyPairSet;
+use mz_sql_parser::ast::{Statement, TransactionMode, WithOptionValue};
 use mz_storage_client::controller::ExportDescription;
-use mz_storage_types::AlterCompatible;
-use mz_storage_types::connections::AwsPrivatelinkConnection;
 use mz_storage_types::connections::inline::IntoInlineConnection;
 use mz_storage_types::controller::StorageError;
 use mz_storage_types::sources::SourceConnection;
@@ -92,10 +82,10 @@ use crate::command::ExecuteResponse;
 use crate::coord::appends::{BuiltinTableAppendNotify, PendingWriteTxn, UserWriteResponder};
 use crate::coord::sequencer::emit_optimizer_notices;
 use crate::coord::{
-    AlterConnectionValidationReady, AlterMaterializedViewReadyContext, AlterSinkReadyContext,
-    Coordinator, CreateConnectionValidationReady, DeferredDdl, ExecuteContext, Message,
-    NetworkPolicyError, PendingReadTxn, PendingTxn, PendingTxnResponse, PlanValidity, StageResult,
-    Staged, StagedContext, WatchSetResponse, validate_ip_with_policy_rules,
+    AlterMaterializedViewReadyContext, AlterSinkReadyContext, Coordinator, DeferredDdl,
+    ExecuteContext, Message, NetworkPolicyError, PendingReadTxn, PendingTxn, PendingTxnResponse,
+    PlanValidity, StageResult, Staged, StagedContext, WatchSetResponse,
+    validate_ip_with_policy_rules,
 };
 use crate::error::AdapterError;
 use crate::notice::{AdapterNotice, DroppedInUseIndex, InFlightIndexReaders};
@@ -130,18 +120,6 @@ macro_rules! return_if_err {
 }
 
 pub(super) use return_if_err;
-
-/// Rejects connection options whose values cannot work, independent of any
-/// external system.
-fn check_connection_details(details: &ConnectionDetails) -> Result<(), PlanError> {
-    match details {
-        ConnectionDetails::AwsPrivatelink(privatelink) => {
-            AwsPrivatelinkConnection::check_service_name(&privatelink.service_name)
-                .map_err(PlanError::InvalidPrivatelinkServiceName)
-        }
-        _ => Ok(()),
-    }
-}
 
 struct DropOps {
     ops: Vec<catalog::Op>,
@@ -420,20 +398,6 @@ impl Coordinator {
         }
     }
 
-    /// Applies `details.secret_content_guards()` by reading each guarded
-    /// secret's current contents. Must be called whenever a connection is
-    /// created or its options altered, before the change takes effect.
-    async fn check_connection_secret_content_guards(
-        &self,
-        details: &ConnectionDetails,
-    ) -> Result<(), AdapterError> {
-        for (secret_id, guard) in details.secret_content_guards() {
-            let contents = self.caching_secrets_reader.read_string(secret_id).await?;
-            guard(&contents)?;
-        }
-        Ok(())
-    }
-
     /// Applies the secret-content guards of every connection that uses
     /// `secret_id` against proposed new `contents` for that secret. Must be
     /// called whenever a secret's contents change, before the new value is
@@ -453,198 +417,6 @@ impl Coordinator {
             }
         }
         Ok(())
-    }
-
-    #[instrument]
-    pub(super) async fn sequence_create_connection(
-        &mut self,
-        mut ctx: ExecuteContext,
-        plan: plan::CreateConnectionPlan,
-        resolved_ids: ResolvedIds,
-    ) {
-        if let Err(err) = check_connection_details(&plan.connection.details) {
-            return ctx.retire(Err(AdapterError::PlanError(err)));
-        }
-
-        let (connection_id, connection_gid) = match self.allocate_user_id().await {
-            Ok(item_id) => item_id,
-            Err(err) => return ctx.retire(Err(err)),
-        };
-
-        match &plan.connection.details {
-            ConnectionDetails::Ssh { key_1, key_2, .. } => {
-                let key_1 = match key_1.as_key_pair() {
-                    Some(key_1) => key_1.clone(),
-                    None => {
-                        return ctx.retire(Err(AdapterError::Unstructured(anyhow!(
-                            "the PUBLIC KEY 1 option cannot be explicitly specified"
-                        ))));
-                    }
-                };
-
-                let key_2 = match key_2.as_key_pair() {
-                    Some(key_2) => key_2.clone(),
-                    None => {
-                        return ctx.retire(Err(AdapterError::Unstructured(anyhow!(
-                            "the PUBLIC KEY 2 option cannot be explicitly specified"
-                        ))));
-                    }
-                };
-
-                let key_set = SshKeyPairSet::from_parts(key_1, key_2);
-                let secret = key_set.to_bytes();
-                if let Err(err) = self.secrets_controller.ensure(connection_id, &secret).await {
-                    return ctx.retire(Err(err.into()));
-                }
-                self.caching_secrets_reader.invalidate(connection_id);
-            }
-            _ => (),
-        };
-
-        // Inspect guarded secrets as early as we can, before the connection is
-        // installed in the catalog.
-        if let Err(err) = self
-            .check_connection_secret_content_guards(&plan.connection.details)
-            .await
-        {
-            return ctx.retire(Err(err));
-        }
-
-        if plan.validate {
-            let internal_cmd_tx = self.internal_cmd_tx.clone();
-            let catalog = self.owned_catalog();
-            let conn_id = ctx.session().conn_id().clone();
-            let otel_ctx = OpenTelemetryContext::obtain();
-            let role_metadata = ctx.session().role_metadata().clone();
-
-            let connection = plan
-                .connection
-                .details
-                .to_connection()
-                .into_inline_connection(self.catalog().state());
-
-            let current_storage_parameters = self.controller.storage.config().clone();
-            task::spawn(|| format!("validate_connection:{conn_id}"), async move {
-                let result = match std::panic::AssertUnwindSafe(
-                    connection.validate(connection_id, &current_storage_parameters),
-                )
-                .ore_catch_unwind()
-                .await
-                {
-                    Ok(Ok(())) => Ok(plan),
-                    Ok(Err(err)) => Err(err.into()),
-                    Err(_panic) => {
-                        tracing::error!("connection validation panicked");
-                        Err(AdapterError::Internal(
-                            "connection validation panicked".into(),
-                        ))
-                    }
-                };
-
-                // It is not an error for validation to complete after `internal_cmd_rx` is dropped.
-                let result = internal_cmd_tx.send(Message::CreateConnectionValidationReady(
-                    CreateConnectionValidationReady {
-                        ctx,
-                        result,
-                        connection_id,
-                        connection_gid,
-                        plan_validity: PlanValidity::new(
-                            &catalog,
-                            resolved_ids.items().copied().collect(),
-                            None,
-                            None,
-                            role_metadata,
-                        ),
-                        otel_ctx,
-                        resolved_ids: resolved_ids.clone(),
-                    },
-                ));
-                if let Err(e) = result {
-                    tracing::warn!("internal_cmd_rx dropped before we could send: {:?}", e);
-                }
-            });
-        } else {
-            let result = self
-                .sequence_create_connection_stage_finish(
-                    &mut ctx,
-                    connection_id,
-                    connection_gid,
-                    plan,
-                    resolved_ids,
-                )
-                .await;
-            ctx.retire(result);
-        }
-    }
-
-    #[instrument]
-    pub(crate) async fn sequence_create_connection_stage_finish(
-        &mut self,
-        ctx: &mut ExecuteContext,
-        connection_id: CatalogItemId,
-        connection_gid: GlobalId,
-        plan: plan::CreateConnectionPlan,
-        resolved_ids: ResolvedIds,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        let ops = vec![catalog::Op::CreateItem {
-            id: connection_id,
-            name: plan.name.clone(),
-            item: CatalogItem::Connection(Connection {
-                create_sql: plan.connection.create_sql,
-                global_id: connection_gid,
-                details: plan.connection.details.clone(),
-                resolved_ids,
-            }),
-            owner_id: *ctx.session().current_role_id(),
-        }];
-
-        // VPC endpoint creation for AWS PrivateLink connections is now handled
-        // in apply_catalog_implications.
-        let conn_id = ctx.session().conn_id().clone();
-        let transact_result = self
-            .catalog_transact_with_context(Some(&conn_id), Some(ctx), ops)
-            .await;
-
-        match transact_result {
-            Ok(_) => Ok(ExecuteResponse::CreatedConnection),
-            Err(AdapterError::Catalog(mz_catalog::memory::error::Error {
-                kind: ErrorKind::Sql(CatalogError::ItemAlreadyExists(_, _)),
-            })) if plan.if_not_exists => {
-                // Clean up SSH key material if it was persisted, since the
-                // catalog item was not created.
-                if matches!(plan.connection.details, ConnectionDetails::Ssh { .. }) {
-                    if let Err(e) = self.secrets_controller.delete(connection_id).await {
-                        tracing::warn!(
-                            "Dropping SSH secret for existing connection has encountered an error: {}",
-                            e
-                        );
-                    } else {
-                        self.caching_secrets_reader.invalidate(connection_id);
-                    }
-                }
-                ctx.session()
-                    .add_notice(AdapterNotice::ObjectAlreadyExists {
-                        name: plan.name.item,
-                        ty: "connection",
-                    });
-                Ok(ExecuteResponse::CreatedConnection)
-            }
-            Err(err) => {
-                // Clean up SSH key material if it was persisted, since the
-                // catalog item was not created.
-                if matches!(plan.connection.details, ConnectionDetails::Ssh { .. }) {
-                    if let Err(e) = self.secrets_controller.delete(connection_id).await {
-                        tracing::warn!(
-                            "Dropping SSH secret for failed connection has encountered an error: {}",
-                            e
-                        );
-                    } else {
-                        self.caching_secrets_reader.invalidate(connection_id);
-                    }
-                }
-                Err(err)
-            }
-        }
     }
 
     #[instrument]
@@ -718,6 +490,40 @@ impl Coordinator {
         self.catalog_transact_with_context(conn_id, None, vec![op])
             .await
             .map(|_| ExecuteResponse::CreatedRole)
+    }
+
+    #[instrument]
+    pub(super) async fn sequence_create_query_policy(
+        &mut self,
+        session: &Session,
+        plan::CreateQueryPolicyPlan { name, mode, rules }: plan::CreateQueryPolicyPlan,
+    ) -> Result<ExecuteResponse, AdapterError> {
+        let op = catalog::Op::CreateQueryPolicy {
+            name,
+            mode,
+            rules,
+            owner_id: *session.current_role_id(),
+        };
+        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
+            .await
+            .map(|_| ExecuteResponse::CreatedQueryPolicy)
+    }
+
+    #[instrument]
+    pub(super) async fn sequence_alter_query_policy(
+        &mut self,
+        session: &Session,
+        plan::AlterQueryPolicyPlan {
+            id,
+            name: _,
+            mode,
+            rules,
+        }: plan::AlterQueryPolicyPlan,
+    ) -> Result<ExecuteResponse, AdapterError> {
+        let op = catalog::Op::AlterQueryPolicy { id, mode, rules };
+        self.catalog_transact_with_context(Some(session.conn_id()), None, vec![op])
+            .await
+            .map(|_| ExecuteResponse::AlteredObject(ObjectType::QueryPolicy))
     }
 
     #[instrument]
@@ -986,6 +792,7 @@ impl Coordinator {
         &mut self,
         ctx: &mut ExecuteContext,
         plan::DropObjectsPlan {
+            cascade,
             drop_ids,
             object_type,
             referenced_ids,
@@ -1028,7 +835,7 @@ impl Coordinator {
             ops,
             dropped_active_db,
             dropped_active_cluster,
-        } = self.sequence_drop_common(ctx.session(), drop_ids)?;
+        } = self.sequence_drop_common(ctx.session(), drop_ids, cascade)?;
 
         self.catalog_transact_with_context(None, Some(ctx), ops)
             .await?;
@@ -1185,6 +992,23 @@ impl Coordinator {
                 }
             }
         }
+        for policy in catalog.get_query_policies() {
+            let id = SystemObjectId::Object(ObjectId::QueryPolicy(policy.id()));
+            if let Some(role_name) = dropped_roles.get(&policy.owner_id()) {
+                let object_description = ErrorMessageObjectDescription::from_sys_id(&id, &catalog);
+                dependent_objects
+                    .entry(role_name.to_string())
+                    .or_default()
+                    .push(format!("owner of {object_description}"));
+            }
+            privilege_check(
+                policy.privileges(),
+                dropped_roles,
+                &mut dependent_objects,
+                &id,
+                &catalog,
+            );
+        }
         privilege_check(
             self.catalog().system_privileges(),
             dropped_roles,
@@ -1289,7 +1113,7 @@ impl Coordinator {
             ops: drop_ops,
             dropped_active_db,
             dropped_active_cluster,
-        } = self.sequence_drop_common(session, plan.drop_ids)?;
+        } = self.sequence_drop_common(session, plan.drop_ids, plan.cascade)?;
 
         let ops = privilege_revoke_ops
             .chain(default_privilege_revoke_ops)
@@ -1488,6 +1312,7 @@ impl Coordinator {
         &self,
         session: &Session,
         ids: Vec<ObjectId>,
+        cascade: bool,
     ) -> Result<DropOps, AdapterError> {
         let mut dropped_active_db = false;
         let mut dropped_active_cluster = false;
@@ -1621,11 +1446,13 @@ impl Coordinator {
                     variant: UpdatePrivilegeVariant::Revoke,
                 },
             ))
-            .chain(iter::once(catalog::Op::DropObjects(
-                ids.into_iter()
+            .chain(iter::once(catalog::Op::DropObjects {
+                objects: ids
+                    .into_iter()
                     .map(DropObjectInfo::manual_drop_from_object_id)
                     .collect(),
-            )))
+                cascade,
+            }))
             .collect();
 
         Ok(DropOps {
@@ -2272,7 +2099,7 @@ impl Coordinator {
         as_of: Antichain<Timestamp>,
         mz_now: ResultSpec<'static>,
         read_holds: Option<ReadHolds>,
-        imports: impl IntoIterator<Item = (GlobalId, MapFilterProject)> + 'static,
+        imports: impl IntoIterator<Item = (GlobalId, MfpPlan<LirScalarExpr>)> + 'static,
     ) {
         let fut = self
             .explain_pushdown_future(ctx.session(), as_of, mz_now, imports)
@@ -2286,7 +2113,7 @@ impl Coordinator {
     }
 
     /// Returns a future that will execute EXPLAIN FILTER PUSHDOWN.
-    async fn explain_pushdown_future<I: IntoIterator<Item = (GlobalId, MapFilterProject)>>(
+    async fn explain_pushdown_future<I: IntoIterator<Item = (GlobalId, MfpPlan<LirScalarExpr>)>>(
         &self,
         session: &Session,
         as_of: Antichain<Timestamp>,
@@ -2709,241 +2536,12 @@ impl Coordinator {
             AlterConnectionAction::RotateKeys => {
                 self.sequence_rotate_keys(ctx, id).await;
             }
-            AlterConnectionAction::AlterOptions {
-                set_options,
-                drop_options,
-                validate,
-            } => {
-                self.sequence_alter_connection_options(ctx, id, set_options, drop_options, validate)
-                    .await
+            AlterConnectionAction::AlterOptions { .. } => {
+                let msg = "ALTER CONNECTION options must execute as a catalog command";
+                soft_panic_or_log!("{msg}");
+                ctx.retire(Err(AdapterError::Internal(msg.into())));
             }
         }
-    }
-
-    #[instrument]
-    async fn sequence_alter_connection_options(
-        &mut self,
-        mut ctx: ExecuteContext,
-        id: CatalogItemId,
-        set_options: BTreeMap<ConnectionOptionName, Option<WithOptionValue<mz_sql::names::Aug>>>,
-        drop_options: BTreeSet<ConnectionOptionName>,
-        validate: bool,
-    ) {
-        let cur_entry = self.catalog().get_entry(&id);
-        let cur_conn = cur_entry.connection().expect("known to be connection");
-        let connection_gid = cur_conn.global_id();
-
-        let inner = || -> Result<Connection, AdapterError> {
-            // Parse statement.
-            let create_conn_stmt = match mz_sql::parse::parse(&cur_conn.create_sql)
-                .expect("invalid create sql persisted to catalog")
-                .into_element()
-                .ast
-            {
-                Statement::CreateConnection(stmt) => stmt,
-                _ => unreachable!("proved type is source"),
-            };
-
-            let catalog = self.catalog().for_system_session();
-
-            // Resolve items in statement
-            let (mut create_conn_stmt, resolved_ids) =
-                mz_sql::names::resolve(&catalog, create_conn_stmt)
-                    .map_err(|e| AdapterError::internal("ALTER CONNECTION", e))?;
-
-            // Retain options that are neither set nor dropped.
-            create_conn_stmt
-                .values
-                .retain(|o| !set_options.contains_key(&o.name) && !drop_options.contains(&o.name));
-
-            // Set new values
-            create_conn_stmt.values.extend(
-                set_options
-                    .into_iter()
-                    .map(|(name, value)| ConnectionOption { name, value }),
-            );
-
-            // Open a new catalog, which we will use to re-plan our
-            // statement with the desired config.
-            let mut catalog = self.catalog().for_system_session();
-            catalog.mark_id_unresolvable_for_replanning(id);
-
-            // Re-define our source in terms of the amended statement
-            let plan = match mz_sql::plan::plan(
-                None,
-                &catalog,
-                Statement::CreateConnection(create_conn_stmt),
-                &Params::empty(),
-                &resolved_ids,
-            )
-            .map_err(|e| AdapterError::InvalidAlter("CONNECTION", e))?
-            {
-                (Plan::CreateConnection(plan), _sql_impl_ids) => plan,
-                (p, _) => {
-                    unreachable!("create connection plan is only valid response, got {:?}", p)
-                }
-            };
-
-            // Parse statement.
-            let create_conn_stmt = match mz_sql::parse::parse(&plan.connection.create_sql)
-                .expect("invalid create sql persisted to catalog")
-                .into_element()
-                .ast
-            {
-                Statement::CreateConnection(stmt) => stmt,
-                _ => unreachable!("proved type is source"),
-            };
-
-            let catalog = self.catalog().for_system_session();
-
-            // Resolve items in statement
-            let (_, new_deps) = mz_sql::names::resolve(&catalog, create_conn_stmt)
-                .map_err(|e| AdapterError::internal("ALTER CONNECTION", e))?;
-
-            Ok(Connection {
-                create_sql: plan.connection.create_sql,
-                global_id: cur_conn.global_id,
-                details: plan.connection.details,
-                resolved_ids: new_deps,
-            })
-        };
-
-        let conn = match inner() {
-            Ok(conn) => conn,
-            Err(e) => {
-                return ctx.retire(Err(e));
-            }
-        };
-
-        // Replanning uses a system session and discovers retained dependencies
-        // that `check_plan` could not authorize. Check them before secret guards
-        // or validation can resolve a secret.
-        let usage_check = {
-            let catalog = self.catalog().for_session(ctx.session());
-            rbac::check_usage(
-                &catalog,
-                ctx.session(),
-                &conn.resolved_ids,
-                &rbac::CREATE_ITEM_USAGE,
-            )
-        };
-        if let Err(err) = usage_check {
-            return ctx.retire(Err(err.into()));
-        }
-
-        // `conn` is the whole re-planned connection, so this also rejects a
-        // stored value the statement did not touch.
-        if let Err(err) = check_connection_details(&conn.details) {
-            return ctx.retire(Err(AdapterError::InvalidAlter("CONNECTION", err)));
-        }
-
-        // Inspect guarded secrets whether or not validation was requested,
-        // before the altered connection is installed in the catalog.
-        if let Err(err) = self
-            .check_connection_secret_content_guards(&conn.details)
-            .await
-        {
-            return ctx.retire(Err(err));
-        }
-
-        if validate {
-            let connection = conn
-                .details
-                .to_connection()
-                .into_inline_connection(self.catalog().state());
-
-            let internal_cmd_tx = self.internal_cmd_tx.clone();
-            let catalog = self.owned_catalog();
-            let conn_id = ctx.session().conn_id().clone();
-            let otel_ctx = OpenTelemetryContext::obtain();
-            let role_metadata = ctx.session().role_metadata().clone();
-            let current_storage_parameters = self.controller.storage.config().clone();
-
-            task::spawn(
-                || format!("validate_alter_connection:{conn_id}"),
-                async move {
-                    let resolved_ids = conn.resolved_ids.clone();
-                    let dependency_ids: BTreeSet<_> = resolved_ids.items().copied().collect();
-                    let result = match std::panic::AssertUnwindSafe(
-                        connection.validate(id, &current_storage_parameters),
-                    )
-                    .ore_catch_unwind()
-                    .await
-                    {
-                        Ok(Ok(())) => Ok(conn),
-                        Ok(Err(err)) => Err(err.into()),
-                        Err(_panic) => {
-                            tracing::error!("alter connection validation panicked");
-                            Err(AdapterError::Internal(
-                                "connection validation panicked".into(),
-                            ))
-                        }
-                    };
-
-                    // It is not an error for validation to complete after `internal_cmd_rx` is dropped.
-                    let result = internal_cmd_tx.send(Message::AlterConnectionValidationReady(
-                        AlterConnectionValidationReady {
-                            ctx,
-                            result,
-                            connection_id: id,
-                            connection_gid,
-                            plan_validity: PlanValidity::new(
-                                &catalog,
-                                dependency_ids.clone(),
-                                None,
-                                None,
-                                role_metadata,
-                            ),
-                            otel_ctx,
-                            resolved_ids,
-                        },
-                    ));
-                    if let Err(e) = result {
-                        tracing::warn!("internal_cmd_rx dropped before we could send: {:?}", e);
-                    }
-                },
-            );
-        } else {
-            let result = self
-                .sequence_alter_connection_stage_finish(ctx.session_mut(), id, conn)
-                .await;
-            ctx.retire(result);
-        }
-    }
-
-    #[instrument]
-    pub(crate) async fn sequence_alter_connection_stage_finish(
-        &mut self,
-        session: &Session,
-        id: CatalogItemId,
-        connection: Connection,
-    ) -> Result<ExecuteResponse, AdapterError> {
-        match self.catalog.get_entry(&id).item() {
-            CatalogItem::Connection(curr_conn) => {
-                curr_conn
-                    .details
-                    .to_connection()
-                    .alter_compatible(curr_conn.global_id, &connection.details.to_connection())
-                    .map_err(StorageError::from)?;
-            }
-            _ => unreachable!("known to be a connection"),
-        };
-
-        let ops = vec![catalog::Op::UpdateItem {
-            id,
-            name: self.catalog.get_entry(&id).name().clone(),
-            to_item: CatalogItem::Connection(connection.clone()),
-        }];
-
-        self.catalog_transact(Some(session), ops).await?;
-
-        // NOTE: The rest of the alter connection logic (updating VPC endpoints
-        // and propagating connection changes to dependent sources, sinks, and
-        // tables) is handled in `apply_catalog_implications` via
-        // `handle_alter_connection`. The catalog transact above triggers that
-        // code path.
-
-        Ok(ExecuteResponse::AlteredObject(ObjectType::Connection))
     }
 
     #[instrument]
@@ -2970,10 +2568,12 @@ impl Coordinator {
         self.catalog_transact(Some(session), vec![op]).await?;
 
         Self::notice_if_startup_only(session, &name);
-        session.add_notice(AdapterNotice::VarDefaultUpdated {
-            role: None,
-            var_name: Some(name),
-        });
+        if vars::is_session_default(&name) {
+            session.add_notice(AdapterNotice::VarDefaultUpdated {
+                role: None,
+                var_name: Some(name),
+            });
+        }
         Ok(ExecuteResponse::AlteredSystemConfiguration)
     }
 
@@ -2987,10 +2587,12 @@ impl Coordinator {
         let op = catalog::Op::ResetSystemConfiguration { name: name.clone() };
         self.catalog_transact(Some(session), vec![op]).await?;
         Self::notice_if_startup_only(session, &name);
-        session.add_notice(AdapterNotice::VarDefaultUpdated {
-            role: None,
-            var_name: Some(name),
-        });
+        if vars::is_session_default(&name) {
+            session.add_notice(AdapterNotice::VarDefaultUpdated {
+                role: None,
+                var_name: Some(name),
+            });
+        }
         Ok(ExecuteResponse::AlteredSystemConfiguration)
     }
 
@@ -3004,6 +2606,15 @@ impl Coordinator {
         // Which parameters `RESET ALL` changes has to be read before the
         // transaction applies it, afterwards they all read as their default.
         let startup_only_changed = self.startup_only_vars_changed_by_reset_all();
+        let session_default_changed = {
+            let config = self.catalog().system_config();
+            let defaults = config.defaults();
+            config
+                .iter()
+                .chain(config.iter_session())
+                .filter(|v| vars::is_session_default(v.name()))
+                .any(|v| defaults.get(v.name()).is_some_and(|d| d != &v.value()))
+        };
         let op = catalog::Op::ResetAllSystemConfiguration;
         self.catalog_transact(Some(session), vec![op]).await?;
         for name in startup_only_changed {
@@ -3011,10 +2622,12 @@ impl Coordinator {
                 var_name: name.to_string(),
             });
         }
-        session.add_notice(AdapterNotice::VarDefaultUpdated {
-            role: None,
-            var_name: None,
-        });
+        if session_default_changed {
+            session.add_notice(AdapterNotice::VarDefaultUpdated {
+                role: None,
+                var_name: None,
+            });
+        }
         Ok(ExecuteResponse::AlteredSystemConfiguration)
     }
 

@@ -685,12 +685,13 @@ impl Coordinator {
         let local_mir_for_cache = local_mir_plan.expr();
 
         let ops = vec![
-            catalog::Op::DropObjects(
-                drop_ids
+            catalog::Op::DropObjects {
+                objects: drop_ids
                     .into_iter()
                     .map(catalog::DropObjectInfo::Item)
                     .collect(),
-            ),
+                cascade: false,
+            },
             catalog::Op::CreateItem {
                 id: item_id,
                 name: name.clone(),
@@ -1062,13 +1063,9 @@ impl Coordinator {
             as_of,
             mz_now,
             read_holds,
-            plan.source_imports.into_iter().filter_map(|(id, import)| {
-                import
-                    .desc
-                    .arguments
-                    .operators
-                    .map(|plan| (id, plan.into_map_filter_project()))
-            }),
+            plan.source_imports
+                .into_iter()
+                .filter_map(|(id, import)| import.desc.arguments.operators.map(|plan| (id, plan))),
         )
         .await
     }

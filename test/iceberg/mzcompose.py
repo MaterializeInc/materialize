@@ -9,6 +9,7 @@
 
 
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -37,7 +38,8 @@ SERVICES = [
     ServiceDefinition(
         "polaris-proxy",
         {
-            "image": "python:3.11-slim",
+            # renovate: datasource=docker depName=python versioning=docker
+            "image": "python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535",
             "command": ["python", "-u", "polaris_proxy.py"],
             "working_dir": "/workdir",
             "volumes": [".:/workdir"],
@@ -312,6 +314,11 @@ def workflow_alter_table_add_column(c: Composition) -> None:
     assert (
         "zip_eq" not in logs.stdout
     ), "storage worker panicked in ArrowBuilder::add_row"
+    # A sink that only wedges on the mismatch keeps buffering its input.
+    assert re.search(
+        r"suspending \S+ because of: .*schema does not match expected schema",
+        logs.stdout,
+    ), "sink dataflow was not suspended after the schema mismatch"
 
 
 def _polaris_get(table_url: str, access_token: str) -> dict:

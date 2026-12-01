@@ -18,6 +18,7 @@ from materialize.ci_util.upload_debug_symbols_to_s3 import (
     DEBUGINFO_BINS,
     upload_debuginfo_to_s3,
 )
+from materialize.docker import image_suffix
 from materialize.mzbuild import (
     CargoBuild,
     CargoRegistryFetchFailure,
@@ -49,6 +50,11 @@ def main() -> None:
         # Build and push any images that are not already available on Docker Hub,
         # so they are accessible to other build agents.
         print("--- Acquiring mzbuild images")
+        if repo.rd.antithesis:
+            # Only the images that the test/antithesis harness runs.
+            names = ["environmentd", "clusterd", "orchestratord", "antithesis-driver"]
+            repo.resolve_dependencies(repo.images[name] for name in names).ensure()
+            return
         deps = repo.resolve_dependencies(image for image in repo if image.publish)
         # An image's registry visibility is the same across every build step, so
         # only verify it from the primary x86_64 build. That keeps the anonymous
@@ -85,6 +91,10 @@ def check_images_public(deps: mzbuild.DependencySet) -> None:
     """
     publishable = [dep for dep in deps if dep.publish]
     if not publishable:
+        return
+
+    # Suffixed images are private on purpose.
+    if image_suffix():
         return
 
     # Plain log line, not a `---` Buildkite section marker: this runs in a

@@ -9,7 +9,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +20,7 @@ use maplit::btreemap;
 use mz_catalog::memory::objects::Cluster;
 use mz_compute_types::ComputeInstanceId;
 use mz_controller_types::{ClusterId, ReplicaId};
-use mz_expr::{CollectionPlan, Eval, ResultSpec, RowSetFinishing};
+use mz_expr::{CollectionPlan, ResultSpec, RowSetFinishing};
 use mz_ore::cast::{CastFrom, CastLossy};
 use mz_ore::collections::CollectionExt;
 use mz_ore::now::EpochMillis;
@@ -68,10 +67,9 @@ use crate::optimize::dataflows::{
     ComputeInstanceSnapshot, DataflowBuilder, EvalTime, ExprPrep, ExprPrepOneShot,
 };
 use crate::optimize::peek;
-use crate::peek_client::{ExecutionLogging, TakeOver};
+use crate::peek_client::{ExecutionLogging, PeekCancelSafety, TakeOver};
 use crate::session::{Session, TransactionOps, TransactionStatus};
 use crate::statement_logging::StatementLifecycleEvent;
-use crate::statement_logging::WatchSetCreation;
 use crate::{
     AdapterError, AdapterNotice, CollectionIdBundle, ExecuteResponse, PeekClient, ReadHolds,
     TimelineContext, TimestampContext, TimestampProvider, optimize,
@@ -84,18 +82,16 @@ impl PeekClient {
     /// Coordinator's sequencing. If it returns an error, it should be returned to the user.
     ///
     /// `logging` holds the end-of-execution obligation for this statement. The
-    /// caller retires it, this function only takes the statement over and, at
-    /// the dispatch sites that hand execution off, defuses the slot.
-    ///
-    /// `connection_closed` resolves when the client goes away. Waiting for the optimizer gives up
-    /// then, as it does on a statement timeout.
+    /// caller retires it unless dispatch transfers it to the peek lifecycle
+    /// or a coordinator-owned non-peek operation.
     pub(crate) async fn try_peek(
         &mut self,
         portal_name: &str,
         session: &mut Session,
         logging: &mut ExecutionLogging,
-        connection_closed: impl Future<Output = ()> + Send,
+        cancel_safety: &PeekCancelSafety,
     ) -> Result<Option<ExecuteResponse>, AdapterError> {
+        let cancellation_epoch = self.connection_peeks().cancellation_epoch();
         // # From handle_execute
 
         if session.vars().emit_trace_id_notice() {
@@ -210,8 +206,16 @@ impl PeekClient {
             TakeOver::StatementToRun,
         );
 
-        self.try_peek_inner(session, catalog, stmt, params, logging, connection_closed)
-            .await
+        self.try_peek_inner(
+            session,
+            catalog,
+            stmt,
+            params,
+            logging,
+            cancellation_epoch,
+            cancel_safety,
+        )
+        .await
     }
 
     /// Executes a coordinator-owned `SELECT`, pinned to `replica_id`, and
@@ -222,12 +226,8 @@ impl PeekClient {
     /// statement-logged. This calls into the coordinator, so awaiting it on the
     /// coordinator's main loop deadlocks.
     ///
-    /// NOTE: Dropping the returned future does not cancel the peek, since
-    /// there is no connection to cancel it with. A peek dropped after its issue
-    /// keeps its read holds until the replica answers or goes away. One dropped
-    /// between its registration with the coordinator and its issue leaves the
-    /// registration behind, since only a response, a cancel of its connection,
-    /// or a drop of its inputs retires it.
+    /// Dropping the returned future retires its frontend-owned peek and
+    /// requests compute cancellation if the peek has already been issued.
     pub(crate) async fn background_peek(
         &mut self,
         sql: &str,
@@ -270,6 +270,8 @@ impl PeekClient {
         session.start_transaction_single_stmt(mz_ore::now::to_datetime((catalog.config().now)()));
 
         let mut logging = ExecutionLogging::adopt(None, self);
+        let cancellation_epoch = self.connection_peeks().cancellation_epoch();
+        let cancel_safety = PeekCancelSafety::new();
         let response = self
             .try_peek_inner(
                 &mut session,
@@ -277,8 +279,8 @@ impl PeekClient {
                 Some(Arc::new(stmt)),
                 Params::empty(),
                 &mut logging,
-                // A background peek has no client connection.
-                futures::future::pending(),
+                cancellation_epoch,
+                &cancel_safety,
             )
             .await?;
 
@@ -314,11 +316,8 @@ impl PeekClient {
     /// This is encapsulated in an inner function so that the outer function can still do statement
     /// logging after the `?` returns of the inner function.
     ///
-    /// Dispatch sites that hand the statement to the coordinator for
-    /// asynchronous completion (registered peeks, subscribes) `defuse` the
-    /// logging slot at the point where the coordinator takes over. Everywhere
-    /// else the slot stays armed and `SessionClient::execute` logs the end from
-    /// the returned result.
+    /// Streaming peeks transfer logging to their lifecycle. Subscribes transfer
+    /// it to the protocol layer. Immediate responses leave it with the caller.
     #[mz_ore::instrument(level = "debug")]
     async fn try_peek_inner(
         &mut self,
@@ -327,7 +326,8 @@ impl PeekClient {
         stmt: Option<Arc<Statement<Raw>>>,
         params: Params,
         logging: &mut ExecutionLogging,
-        connection_closed: impl Future<Output = ()> + Send,
+        cancellation_epoch: u64,
+        cancel_safety: &PeekCancelSafety,
     ) -> Result<Option<ExecuteResponse>, AdapterError> {
         let stmt = match stmt {
             Some(stmt) => stmt,
@@ -344,6 +344,12 @@ impl PeekClient {
         // remove/add IDs, then `resolved_ids` should be updated to also remove/add those IDs.)
         let (stmt, resolved_ids) = mz_sql::names::resolve(&conn_catalog, (*stmt).clone())?;
 
+        // EXPLAIN ANALYZE lowers to a SELECT over introspection, but diagnostics
+        // must remain available when query policies reject ordinary SELECTs.
+        let explain_analyze = matches!(
+            stmt,
+            Statement::ExplainAnalyzeObject(_) | Statement::ExplainAnalyzeCluster(_)
+        );
         let pcx = session.pcx();
         let (plan, sql_impl_ids) =
             mz_sql::plan::plan(Some(pcx), &conn_catalog, stmt, &params, &resolved_ids)?;
@@ -509,6 +515,7 @@ impl PeekClient {
                 )?;
 
                 // RBAC passed. Delegate execution to the Coordinator.
+                cancel_safety.delegate_side_effect();
                 let response = self
                     .call_coordinator(|tx| Command::ExecuteSideEffectingFunc {
                         plan: sef_plan.clone(),
@@ -571,6 +578,7 @@ impl PeekClient {
             | Plan::CreateView(_)
             | Plan::CreateMaterializedView(_)
             | Plan::CreateNetworkPolicy(_)
+            | Plan::CreateQueryPolicy(_)
             | Plan::CreateIndex(_)
             | Plan::CreateMetricSink(_)
             | Plan::CreateType(_)
@@ -615,6 +623,7 @@ impl PeekClient {
             | Plan::AlterTableAddColumn(_)
             | Plan::AlterMaterializedViewApplyReplacement(_)
             | Plan::AlterNetworkPolicy(_)
+            | Plan::AlterQueryPolicy(_)
             | Plan::Declare(_)
             | Plan::Fetch(_)
             | Plan::Close(_)
@@ -1082,6 +1091,7 @@ impl PeekClient {
         // Generate data structures that can be moved to another task where we will perform possibly
         // expensive optimizations.
         let timestamp_context = determination.timestamp_context.clone();
+        let subscribe_as_of = determination.subscribe_as_of();
         let session_meta = session.meta();
         let now = catalog.config().now.clone();
         let target_cluster_name = target_cluster_name.clone();
@@ -1327,9 +1337,11 @@ impl PeekClient {
                                             .source_imports
                                             .into_iter()
                                             .filter_map(|(id, import)| {
-                                                import.desc.arguments.operators.map(|plan| {
-                                                    (id, plan.into_map_filter_project())
-                                                })
+                                                import
+                                                    .desc
+                                                    .arguments
+                                                    .operators
+                                                    .map(|plan| (id, plan))
                                             })
                                             .collect(),
                                         PeekPlan::FastPath(_) => {
@@ -1369,7 +1381,7 @@ impl PeekClient {
                             let _dispatch_guard = explain_ctx.dispatch_guard();
 
                             let global_mir_plan = optimizer.catch_unwind_optimize(plan.clone())?;
-                            let as_of = timestamp_context.timestamp_or_default();
+                            let as_of = subscribe_as_of;
 
                             if let Some(up_to) = optimizer.up_to() {
                                 if as_of > up_to {
@@ -1426,15 +1438,13 @@ impl PeekClient {
         if optimization_timeout == Duration::ZERO {
             optimization_timeout = Duration::MAX;
         }
-        // Note: spawn_blocking tasks cannot be cancelled, so on timeout or when the client goes away
-        // we stop waiting but the optimization task continues running in the background until
-        // completion. See https://github.com/MaterializeInc/database-issues/issues/8644 for properly
-        // cancelling optimizer runs.
-        let optimization_wait = tokio::time::timeout(optimization_timeout, optimization_future);
-        let optimization_wait = tokio::select! {
-            result = optimization_wait => result,
-            () = connection_closed => return Err(AdapterError::Canceled),
-        };
+        // Note: spawn_blocking tasks cannot be cancelled, so on timeout, or when the caller drops
+        // this future because the client canceled or went away, we stop waiting but the
+        // optimization task continues running in the background until completion. See
+        // https://github.com/MaterializeInc/database-issues/issues/8644 for properly cancelling
+        // optimizer runs.
+        let optimization_wait =
+            tokio::time::timeout(optimization_timeout, optimization_future).await;
         let optimization_result = match optimization_wait {
             Ok(Ok(result)) => result,
             Ok(Err(AdapterError::Optimizer(err))) => {
@@ -1551,6 +1561,15 @@ impl PeekClient {
                 // The typ here was generated from the HIR SQL type and simply stored in LIR.
                 let (peek_plan, df_meta, typ) = global_lir_plan.unapply();
 
+                if !explain_analyze {
+                    crate::query_policy::check_query_policies(
+                        &catalog,
+                        session,
+                        target_cluster_id,
+                        &peek_plan,
+                    )?;
+                }
+
                 coord::sequencer::emit_optimizer_notices(
                     &*catalog,
                     session,
@@ -1582,12 +1601,12 @@ impl PeekClient {
                     session.add_notice(AdapterNotice::PlanInsights(insights));
                 }
 
-                let watch_set = logging.id().map(|logging_id| {
-                    WatchSetCreation::new(
+                let watch_set = logging.id().and_then(|logging_id| {
+                    self.dependency_watch_set(
                         logging_id,
                         catalog.state(),
                         &input_id_bundle,
-                        determination.timestamp_context.timestamp_or_default(),
+                        &determination,
                     )
                 });
 
@@ -1630,6 +1649,8 @@ impl PeekClient {
                             source_ids,
                             watch_set,
                             logging,
+                            Arc::clone(&catalog),
+                            cancellation_epoch,
                         )
                         .await?
                     }
@@ -1639,15 +1660,26 @@ impl PeekClient {
                             self.log_set_transient_index_id(logging_id, dataflow_plan.id);
                         }
 
+                        let peek = self
+                            .register_peek(
+                                target_cluster_id,
+                                source_ids,
+                                Arc::clone(&catalog),
+                                cancellation_epoch,
+                                logging,
+                                false,
+                            )
+                            .await?;
+
                         let response = self
                             .call_coordinator(|tx| Command::ExecuteSlowPathPeek {
+                                peek,
                                 dataflow_plan: Box::new(dataflow_plan),
                                 determination,
                                 finishing,
                                 compute_instance: target_cluster_id,
                                 target_replica,
                                 intermediate_result_type: typ,
-                                source_ids,
                                 conn_id: session.conn_id().clone(),
                                 max_result_size,
                                 max_query_result_size,
@@ -1655,12 +1687,6 @@ impl PeekClient {
                                 tx,
                             })
                             .await??;
-                        // On success the peek is registered in `pending_peeks`,
-                        // which now owns end-of-execution logging. On error the
-                        // coordinator logs nothing (see
-                        // `implement_slow_path_peek`), so the guard stays armed
-                        // and the caller logs the error.
-                        logging.defuse();
                         response
                     }
                 };
@@ -1691,7 +1717,14 @@ impl PeekClient {
                 df_meta,
                 optimization_finished_at: _optimization_finished_at,
             } => {
+                cancel_safety.delegate_side_effect();
                 session.require_coordinator_completion();
+                crate::query_policy::check_query_policies(
+                    &catalog,
+                    session,
+                    target_cluster_id,
+                    &df_desc,
+                )?;
                 if df_desc.as_of.as_ref().expect("as of set") == &df_desc.until {
                     session.add_notice(AdapterNotice::EqualSubscribeBounds {
                         bound: *df_desc.until.as_option().expect("as of set"),
@@ -1736,7 +1769,15 @@ impl PeekClient {
                 global_lir_plan,
                 source_ids,
             } => {
+                cancel_safety.delegate_side_effect();
                 let (df_desc, df_meta) = global_lir_plan.unapply();
+
+                crate::query_policy::check_query_policies(
+                    &catalog,
+                    session,
+                    target_cluster_id,
+                    &df_desc,
+                )?;
 
                 coord::sequencer::emit_optimizer_notices(
                     &*catalog,
@@ -1777,12 +1818,12 @@ impl PeekClient {
                 .await??;
 
                 // Preflight succeeded, now execute the actual COPY TO dataflow
-                let watch_set = logging.id().map(|logging_id| {
-                    WatchSetCreation::new(
+                let watch_set = logging.id().and_then(|logging_id| {
+                    self.dependency_watch_set(
                         logging_id,
                         catalog.state(),
                         &input_id_bundle,
-                        determination.timestamp_context.timestamp_or_default(),
+                        &determination,
                     )
                 });
 
@@ -2063,7 +2104,8 @@ enum Execution {
         equal_bounds: Option<Timestamp>,
     },
     ExplainPushdown {
-        imports: BTreeMap<GlobalId, mz_expr::MapFilterProject>,
+        imports:
+            BTreeMap<GlobalId, mz_expr::MfpPlan<mz_compute_types::plan::scalar::LirScalarExpr>>,
         determination: TimestampDetermination,
     },
 }
@@ -2082,7 +2124,7 @@ fn eval_copy_to_uri(
     let mut to = to.lower_uncorrelated(catalog_state.system_config())?;
     style.prep_scalar_expr(&mut to)?;
     let temp_storage = RowArena::new();
-    let evaled = to.eval(&[], &temp_storage)?;
+    let evaled = to.eval_constant_foldable(&temp_storage)?;
     if evaled == Datum::Null {
         coord_bail!("COPY TO target value can not be null");
     }

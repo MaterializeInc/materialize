@@ -4219,7 +4219,7 @@ fn webhook_concurrency_limit() {
         .execute(
             "CREATE SOURCE webhook_text IN CLUSTER webhook_cluster FROM WEBHOOK \
              BODY FORMAT TEXT \
-             CHECK ( WITH(BODY) body IS NOT NULL AND mz_unsafe.mz_sleep(5) IS NULL )",
+             CHECK ( WITH(BODY) mz_unsafe.mz_sleep(length(body) * 5) IS NULL )",
             &[],
         )
         .expect("failed to create source");
@@ -4392,10 +4392,10 @@ fn webhook_max_request_size() {
         })
     };
 
-    // Default is 5 MiB: a 6 MiB body must be rejected with 413.
-    assert_eq!(post(6 * 1024 * 1024).as_u16(), 413);
+    const DEFAULT_LIMIT: usize = 5 * 1024 * 1024;
+    assert_eq!(post(DEFAULT_LIMIT + 1).as_u16(), 413);
 
-    // Raise the limit to 10 MiB and confirm the 6 MiB body is now accepted.
+    // Raise the limit to 10 MiB and confirm the same body is now accepted.
     mz_client
         .batch_execute("ALTER SYSTEM SET webhook_max_request_size_bytes = 10485760")
         .unwrap();
@@ -4404,13 +4404,13 @@ fn webhook_max_request_size() {
     Retry::default()
         .max_duration(std::time::Duration::from_secs(30))
         .retry(|_| {
-            if post(6 * 1024 * 1024).is_success() {
+            if post(DEFAULT_LIMIT + 1).is_success() {
                 Ok(())
             } else {
                 Err(())
             }
         })
-        .expect("6 MiB body accepted after raising the limit to 10 MiB");
+        .expect("body over the default accepted after raising the limit to 10 MiB");
 
     // Lower the limit below the default and confirm enforcement is live: a
     // body that would have been accepted at the default is now rejected.
@@ -4420,13 +4420,13 @@ fn webhook_max_request_size() {
     Retry::default()
         .max_duration(std::time::Duration::from_secs(30))
         .retry(|_| {
-            if post(2048).as_u16() == 413 {
+            if post(1024 + 1).as_u16() == 413 {
                 Ok(())
             } else {
                 Err(())
             }
         })
-        .expect("2 KiB body rejected after lowering the limit to 1 KiB");
+        .expect("body over 1 KiB rejected after lowering the limit to 1 KiB");
 }
 
 /// A `CHECK` expression that allocates a multiple of the request body must be refused rather than
@@ -4785,6 +4785,31 @@ fn copy_from() {
         .query("SELECT * FROM copy_from_test", &[])
         .expect("success");
     assert_eq!(rows.len(), 2);
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn copy_from_csv_batch_end_at_cr() {
+    let server = test_util::TestHarness::default().start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    client.execute("CREATE TABLE t (a text)", &[]).unwrap();
+
+    // Pgwire ends a batch after 2^20 blank lines. The CR of that line is the
+    // last byte of a message in the first run (1 + 275 * 3813 lines), and inside
+    // one large message in the second. A batch that ended at the CR would leave
+    // the LF to the next batch, where it is a blank line and one more row.
+    for (lines, messages) in [(3813, 400), (1_638_400, 1)] {
+        let message = format!("\n{}\r", "\r\n".repeat(lines - 1));
+        let mut writer = client.copy_in("COPY t FROM STDIN (FORMAT CSV)").unwrap();
+        for _ in 0..messages {
+            // The writer sends a write of over 4 KiB as one message.
+            writer.write_all(message.as_bytes()).unwrap();
+        }
+        writer.write_all(b"\n").unwrap();
+        let rows = usize::cast_from(writer.finish().unwrap());
+        assert_eq!(rows, 1 + messages * lines);
+    }
 }
 
 // Test that a cluster dropped mid transaction results in an error.
@@ -5978,11 +6003,13 @@ fn run_mcp_datadriven_inner(
 
         let agents_url = format!("http://{}/api/mcp/agent", server.http_local_addr());
         let developer_url = format!("http://{}/api/mcp/developer", server.http_local_addr());
+        let unified_url = format!("http://{}/api/mcp", server.http_local_addr());
 
         f.run(|tc| {
             let url = match tc.directive.as_str() {
                 "mcp-agent" => &agents_url,
                 "mcp-developer" => &developer_url,
+                "mcp-unified" => &unified_url,
                 // Setup SQL, executed over pgwire as the default HTTP user
                 // (the role the MCP endpoints run as), e.g. to create user
                 // objects for the `query` tool to target.
@@ -6052,8 +6079,7 @@ fn run_mcp_datadriven_inner(
     });
 }
 
-/// Tests the MCP agent endpoint with the query tool explicitly disabled,
-/// and with 2026-07-28 off so the file covers that path.
+/// Tests the MCP agent endpoint with the query tool explicitly disabled.
 #[mz_ore::test]
 fn test_mcp_agent() {
     let harness = test_util::TestHarness::default()
@@ -6061,10 +6087,6 @@ fn test_mcp_agent() {
         .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
         .with_system_parameter_default(
             "enable_mcp_agent_query_tool".to_string(),
-            "false".to_string(),
-        )
-        .with_system_parameter_default(
-            "enable_mcp_protocol_2026_07_28".to_string(),
             "false".to_string(),
         );
     run_mcp_datadriven("tests/testdata/mcp/agent", harness);
@@ -6109,6 +6131,18 @@ fn test_mcp_agent_restricted() {
     run_mcp_datadriven_restricted("tests/testdata/mcp/agent_restricted", harness);
 }
 
+/// Tests the unified `/api/mcp` route. The agent route is on too, so the file
+/// also covers `list_data_products` there.
+#[mz_ore::test]
+fn test_mcp_unified() {
+    let harness = test_util::TestHarness::default()
+        .with_mcp_routes(true, false)
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string());
+    run_mcp_datadriven("tests/testdata/mcp/unified", harness);
+}
+
 /// Tests that the MCP agent endpoint returns 503 when the feature flag is disabled.
 #[mz_ore::test]
 fn test_mcp_agent_disabled() {
@@ -6124,14 +6158,15 @@ fn test_mcp_cors_allows_transport_headers() {
     let origin = "https://browser-client.example";
     let server = test_util::TestHarness::default()
         .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
         .with_cors_allowed_origin(origin)
         .start_blocking();
     let headers = ["mcp-protocol-version", "mcp-method", "mcp-name"];
-    for route in ["agent", "developer"] {
+    for route in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
         let response = Client::new()
             .request(
                 reqwest::Method::OPTIONS,
-                format!("http://{}/api/mcp/{route}", server.http_local_addr()),
+                format!("http://{}{route}", server.http_local_addr()),
             )
             .header(ORIGIN, origin)
             .header("access-control-request-method", "POST")
@@ -6158,11 +6193,7 @@ fn test_mcp_cors_allows_transport_headers() {
 fn test_mcp_agent_protocol_2026_07_28() {
     let harness = test_util::TestHarness::default()
         .with_mcp_routes(true, false)
-        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
-        .with_system_parameter_default(
-            "enable_mcp_protocol_2026_07_28".to_string(),
-            "true".to_string(),
-        );
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string());
     run_mcp_datadriven("tests/testdata/mcp/agent_2026_07_28", harness);
 }
 
@@ -6171,16 +6202,11 @@ fn test_mcp_agent_protocol_2026_07_28() {
 fn test_mcp_developer_protocol_2026_07_28() {
     let harness = test_util::TestHarness::default()
         .with_mcp_routes(false, true)
-        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
-        .with_system_parameter_default(
-            "enable_mcp_protocol_2026_07_28".to_string(),
-            "true".to_string(),
-        );
+        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string());
     run_mcp_datadriven("tests/testdata/mcp/developer_2026_07_28", harness);
 }
 
-/// Tests the MCP developer endpoint with the query tool explicitly disabled,
-/// and with 2026-07-28 off so the file covers that path.
+/// Tests the MCP developer endpoint with the query tool explicitly disabled.
 #[mz_ore::test]
 fn test_mcp_developer_with_query_tool_disabled() {
     let harness = test_util::TestHarness::default()
@@ -6188,10 +6214,6 @@ fn test_mcp_developer_with_query_tool_disabled() {
         .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
         .with_system_parameter_default(
             "enable_mcp_developer_query_tool".to_string(),
-            "false".to_string(),
-        )
-        .with_system_parameter_default(
-            "enable_mcp_protocol_2026_07_28".to_string(),
             "false".to_string(),
         );
     run_mcp_datadriven("tests/testdata/mcp/developer", harness);
@@ -6487,6 +6509,169 @@ fn test_mcp_developer_search_path_defense() {
     );
 }
 
+/// A database-local schema takes precedence over a system schema of the same
+/// name, and the reserved-prefix check does not cover quoted spellings like
+/// `"MZ_CATALOG"`.
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_developer_schema_shadowing() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_routes(false, true)
+        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
+        .start_blocking();
+    let developer_url = format!("http://{}/api/mcp/developer", server.http_local_addr());
+    let mut super_user = server
+        .pg_config_internal()
+        .user(&SYSTEM_USER.name)
+        .connect(postgres::NoTls)
+        .unwrap();
+    let user = &HTTP_DEFAULT_USER.name;
+    super_user
+        .batch_execute(&format!("CREATE ROLE {user}"))
+        .unwrap();
+    super_user
+        .batch_execute(&format!(
+            "GRANT ALL PRIVILEGES ON DATABASE materialize TO {user}"
+        ))
+        .unwrap();
+    for (schema, views) in [
+        (
+            "information_schema",
+            &["info_leak", "mz_leak", "tables"][..],
+        ),
+        (r#""MZ_CATALOG""#, &["leak", "mz_tables"][..]),
+        (r#""INFORMATION_SCHEMA""#, &["tables"][..]),
+    ] {
+        super_user
+            .batch_execute(&format!("CREATE SCHEMA materialize.{schema}"))
+            .unwrap();
+        super_user
+            .batch_execute(&format!(
+                "GRANT ALL PRIVILEGES ON SCHEMA materialize.{schema} TO {user}"
+            ))
+            .unwrap();
+        for view in views {
+            super_user
+                .batch_execute(&format!(
+                    "CREATE VIEW materialize.{schema}.{view} AS \
+                     SELECT 'leaked_secret'::text AS name, 'leaked_secret'::text AS table_schema"
+                ))
+                .unwrap();
+        }
+        super_user
+            .batch_execute(&format!(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA materialize.{schema} TO {user}"
+            ))
+            .unwrap();
+    }
+    // Without the pinned search_path, an unqualified name left unbound because
+    // it matches a CTE would resolve to this view.
+    for stmt in [
+        "CREATE VIEW materialize.public.mz_cte_leak AS SELECT 'leaked_secret'::text AS name"
+            .to_string(),
+        format!("GRANT SELECT ON materialize.public.mz_cte_leak TO {user}"),
+        format!("ALTER ROLE {user} SET search_path TO public"),
+    ] {
+        super_user.batch_execute(&stmt).unwrap();
+    }
+
+    let query = |id: u64, sql: &str| {
+        let (status, body) = mcp_post(
+            &developer_url,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "query_system_catalog", "arguments": {"sql_query": sql}}
+            }),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body.to_string().contains("leaked_secret"),
+            "{sql} must not read a user schema, got: {body}"
+        );
+        body
+    };
+
+    for (id, sql) in [
+        (1, "SELECT * FROM information_schema.info_leak"),
+        (2, "SELECT * FROM materialize.information_schema.info_leak"),
+        (3, "SELECT * FROM mz_leak"),
+        (4, r#"SELECT * FROM "MZ_CATALOG".leak"#),
+        (5, r#"SELECT * FROM "INFORMATION_SCHEMA".tables"#),
+        (11, r#"SHOW CREATE VIEW "MZ_CATALOG".leak"#),
+        (12, "SHOW CREATE VIEW materialize.public.mz_cte_leak"),
+        (13, r#"SHOW COLUMNS FROM "MZ_CATALOG".leak"#),
+        (14, r#"SHOW VIEWS FROM "MZ_CATALOG""#),
+        (15, r#"EXPLAIN OPTIMIZED PLAN FOR VIEW "MZ_CATALOG".leak"#),
+        (
+            16,
+            "EXPLAIN OPTIMIZED PLAN FOR VIEW information_schema.info_leak",
+        ),
+        (20, "SHOW VIEWS FROM information_schema"),
+        (21, "SHOW VIEWS FROM materialize.information_schema"),
+        (22, "SHOW OBJECTS FROM information_schema"),
+    ] {
+        let body = query(id, sql);
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.starts_with("Query validation failed"),
+            "{sql} should fail validation, got: {body}"
+        );
+    }
+
+    // The outer `mz_cte_leak` is out of the CTE's scope.
+    let body = query(
+        6,
+        "SELECT * FROM (WITH mz_cte_leak AS (SELECT 1) SELECT * FROM mz_cte_leak) x, \
+         mz_cte_leak, mz_catalog.mz_databases",
+    );
+    assert!(body["error"].is_object(), "got: {body}");
+
+    // Names of system relations read the system relation, even while a user
+    // schema could take the name.
+    for (id, sql, expected) in [
+        (
+            7,
+            "SELECT name FROM materialize.mz_catalog.mz_databases WHERE name = 'materialize'",
+            "materialize",
+        ),
+        (
+            8,
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = 'mz_catalog' AND table_name = 'mz_tables'",
+            "mz_tables",
+        ),
+        (
+            9,
+            "SELECT mz_databases.name FROM mz_catalog.mz_databases \
+             WHERE mz_databases.name = 'materialize'",
+            "materialize",
+        ),
+        (
+            10,
+            "SELECT t.name FROM mz_objects t WHERE t.name = 'mz_views'",
+            "mz_views",
+        ),
+        (17, "SHOW CREATE VIEW mz_catalog.mz_objects", "mz_objects"),
+        (18, "SHOW COLUMNS FROM mz_tables", "owner_id"),
+        (
+            19,
+            "EXPLAIN OPTIMIZED PLAN FOR INDEX mz_internal.mz_show_databases_ind",
+            "mz_show_databases",
+        ),
+    ] {
+        let body = query(id, sql);
+        let text = body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains(expected),
+            "{sql} should read the system relation, got: {body}"
+        );
+    }
+}
+
 /// Pins that the developer MCP endpoint is an RBAC pass-through: the same
 /// statement run by the same role returns the same result via MCP or pgwire.
 #[mz_ore::test]
@@ -6778,6 +6963,125 @@ fn test_mcp_developer_honors_x_materialize_user_header() {
         "MCP developer on the internal listener must resolve the session to mz_support \
          via injected x-materialize-user header, got result: {result_text}, full body: {body}"
     );
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_unified_returns_503_when_flag_is_off() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "false".to_string())
+        .start_blocking();
+    let (status, _) = mcp_post(
+        &format!("http://{}/api/mcp", server.http_local_addr()),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// `/api/mcp` on the internal listener honors `x-materialize-user`, the same
+/// as `/api/mcp/developer` (CLO-158), and tags its sessions `mz_mcp`.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_unified_honors_x_materialize_user_header() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
+        .start_blocking();
+
+    let res = Client::new()
+        .post(format!(
+            "http://{}/api/mcp",
+            server.internal_http_local_addr()
+        ))
+        .header("x-materialize-user", "mz_support")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "query",
+                "arguments": {
+                    "cluster": "mz_catalog_server",
+                    "sql_query": "SELECT current_user, current_setting('application_name')"
+                }
+            }
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().unwrap();
+    let result_text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        result_text.contains("mz_support"),
+        "/api/mcp must resolve the session to the injected user, got: {body}"
+    );
+    assert!(
+        result_text.contains("mz_mcp\""),
+        "/api/mcp sessions must set application_name to mz_mcp, got: {body}"
+    );
+}
+
+/// `/api/mcp` keeps its `query` tool when the agent and developer routes have
+/// theirs turned off. `enable_mcp_unified` alone gates the route.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+fn test_mcp_unified_ignores_route_query_flags() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
+        .with_system_parameter_default(
+            "enable_mcp_agent_query_tool".to_string(),
+            "false".to_string(),
+        )
+        .with_system_parameter_default(
+            "enable_mcp_developer_query_tool".to_string(),
+            "false".to_string(),
+        )
+        .with_system_parameter_default(
+            "enable_mcp_agent_read_data_product_tool".to_string(),
+            "false".to_string(),
+        )
+        .start_blocking();
+    let post = |json: serde_json::Value| {
+        let res = Client::new()
+            .post(format!(
+                "http://{}/api/mcp",
+                server.internal_http_local_addr()
+            ))
+            .header("x-materialize-user", "mz_system")
+            .json(&json)
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        res.json::<serde_json::Value>().unwrap()
+    };
+
+    let body = post(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["list_data_products", "get_data_product_details", "query"]
+    );
+
+    let body = post(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "query",
+            "arguments": {"cluster": "mz_catalog_server", "sql_query": "SELECT 42"}
+        }
+    }));
+    let text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("42"), "query should run on /api/mcp: {body}");
 }
 
 /// Helper to POST a JSON-RPC request to an MCP endpoint and return the parsed response.
@@ -7356,12 +7660,13 @@ fn test_mcp_unauth_emits_bearer_and_basic_challenges() {
     let server = test_util::TestHarness::default()
         .with_oidc_auth(None, None, None, None)
         .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
         .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
         .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
         .start_blocking();
 
-    for endpoint in ["agent", "developer"] {
-        let url = format!("http://{}/api/mcp/{endpoint}", server.http_local_addr());
+    for endpoint in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
+        let url = format!("http://{}{endpoint}", server.http_local_addr());
         let res = Client::new()
             .post(&url)
             .header("Content-Type", "application/json")
@@ -7384,7 +7689,7 @@ fn test_mcp_unauth_emits_bearer_and_basic_challenges() {
                 && c.contains("resource_metadata=")
                 && c.contains("/.well-known/oauth-protected-resource")
                 && c.contains("scope=\"mcp.read\"")),
-            "expected a Bearer challenge with resource_metadata AND scope on /api/mcp/{endpoint}, got: {challenges:?}",
+            "expected a Bearer challenge with resource_metadata AND scope on {endpoint}, got: {challenges:?}",
         );
         assert!(
             challenges.iter().any(|c| c.starts_with("Basic ")),
@@ -7404,6 +7709,7 @@ fn test_mcp_unauth_on_password_listener_does_not_advertise_oauth() {
     let server = test_util::TestHarness::default()
         .with_password_auth(Password("mz_system_password".to_string()))
         .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
         .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
         .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
         .with_system_parameter_default(
@@ -7412,12 +7718,9 @@ fn test_mcp_unauth_on_password_listener_does_not_advertise_oauth() {
         )
         .start_blocking();
 
-    for endpoint in ["agent", "developer"] {
+    for endpoint in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
         let res = Client::new()
-            .post(&format!(
-                "http://{}/api/mcp/{endpoint}",
-                server.http_local_addr()
-            ))
+            .post(&format!("http://{}{endpoint}", server.http_local_addr()))
             .header("Content-Type", "application/json")
             .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .send()
@@ -7431,11 +7734,11 @@ fn test_mcp_unauth_on_password_listener_does_not_advertise_oauth() {
             .collect();
         assert!(
             challenges.iter().any(|c| c.starts_with("Basic ")),
-            "Password listener should still emit Basic on /api/mcp/{endpoint}: {challenges:?}",
+            "Password listener should still emit Basic on {endpoint}: {challenges:?}",
         );
         assert!(
             !challenges.iter().any(|c| c.starts_with("Bearer ")),
-            "Password listener MUST NOT advertise OAuth on /api/mcp/{endpoint}: {challenges:?}",
+            "Password listener MUST NOT advertise OAuth on {endpoint}: {challenges:?}",
         );
     }
 
@@ -7583,6 +7886,7 @@ fn test_oauth_protected_resource_metadata_path_suffixed_aliases() {
 
     for suffix in [
         "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/api/mcp",
         "/.well-known/oauth-protected-resource/api/mcp/agent",
         "/.well-known/oauth-protected-resource/api/mcp/developer",
     ] {
@@ -7601,9 +7905,26 @@ fn test_oauth_protected_resource_metadata_path_suffixed_aliases() {
         assert_eq!(
             authorization_servers,
             vec!["https://issuer.test.example.com".to_string()],
-            "all three URIs must serve the same metadata document",
+            "every URI must serve the same metadata document",
         );
     }
+
+    // RFC 9728 §3.3: clients reject a document whose `resource` differs from
+    // the URL they built the well-known URI from.
+    let res = Client::new()
+        .get(&format!(
+            "http://{}/.well-known/oauth-protected-resource/api/mcp",
+            server.http_local_addr()
+        ))
+        .send()
+        .unwrap();
+    let body: serde_json::Value = res.json().unwrap();
+    let resource = body["resource"].as_str().expect("resource is a string");
+    let path = url::Url::parse(resource)
+        .expect("resource is a URL")
+        .path()
+        .to_string();
+    assert_eq!(path, "/api/mcp", "unexpected resource {resource}");
 }
 
 /// An `oidc_issuer` value that does not parse as a URL must NOT be
@@ -7771,10 +8092,13 @@ fn test_oauth_protected_resource_metadata_404_on_no_auth_listener() {
 fn test_mcp_metrics() {
     let server = test_util::TestHarness::default()
         .with_mcp_routes(true, false)
+        .with_mcp_unified_route()
         .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
         .start_blocking();
 
     let agents_url = format!("http://{}/api/mcp/agent", server.http_local_addr());
+    let unified_url = format!("http://{}/api/mcp", server.http_local_addr());
 
     // Exercise three distinct request shapes:
     //   1. `initialize`: succeeds.
@@ -7782,6 +8106,8 @@ fn test_mcp_metrics() {
     //   3. `tools/call` for `read_data_product` with a nonexistent name: the request itself
     //      completes with an MCP error (`DataProductNotFound`), which both `requests_total` and
     //      `tool_calls_total` should reflect via the status label.
+    //   4. `tools/call` on `/api/mcp` with the old name `get_data_products`: recorded under the
+    //      `unified` endpoint label and the route's own tool name, `list_data_products`.
 
     let (status, _) = mcp_post(
         &agents_url,
@@ -7814,6 +8140,17 @@ fn test_mcp_metrics() {
                 "name": "read_data_product",
                 "arguments": {"name": "nonexistent_product"}
             }
+        }),
+    );
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = mcp_post(
+        &unified_url,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "get_data_products"}
         }),
     );
     assert_eq!(status, StatusCode::OK);
@@ -7913,8 +8250,33 @@ fn test_mcp_metrics() {
         1.0,
     );
 
-    // tool_call_duration_seconds: the single tools/call above should
-    // produce exactly one histogram observation.
+    assert_eq!(
+        find_counter(
+            &gathered,
+            "mz_mcp_requests_total",
+            &[
+                ("endpoint_type", "unified"),
+                ("method", "tools/call"),
+                ("status", "ok"),
+            ],
+        ),
+        1.0,
+    );
+    assert_eq!(
+        find_counter(
+            &gathered,
+            "mz_mcp_tool_calls_total",
+            &[
+                ("endpoint_type", "unified"),
+                ("tool_name", "list_data_products"),
+                ("status", "ok"),
+            ],
+        ),
+        1.0,
+    );
+
+    // tool_call_duration_seconds: each tools/call above produces one
+    // histogram observation.
     let duration = gathered
         .iter()
         .find(|m| m.name() == "mz_mcp_tool_call_duration_seconds")
@@ -7925,8 +8287,8 @@ fn test_mcp_metrics() {
         .map(|m| m.get_histogram().get_sample_count())
         .sum();
     assert_eq!(
-        total_samples, 1,
-        "tool_call_duration_seconds should record exactly 1 sample",
+        total_samples, 2,
+        "tool_call_duration_seconds should record exactly 2 samples",
     );
 }
 
@@ -8033,7 +8395,8 @@ fn test_mcp_agent_runtime_flag_toggle() {
 
 /// Tests that the MCP agent endpoint respects RBAC: data products are visible
 /// to any user with SELECT on the view. Cluster USAGE is not required for
-/// discovery — the view appears with a NULL cluster if no accessible index exists.
+/// discovery: a materialized view the role cannot reach the cluster of appears
+/// with a NULL cluster.
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
 fn test_mcp_agent_rbac() {
@@ -8190,6 +8553,107 @@ fn test_mcp_agent_rbac() {
     assert!(
         products_visible(&body),
         "product should reappear after re-granting SELECT"
+    );
+}
+
+/// A materialized view whose only index sits on a cluster the role cannot use
+/// is advertised with a null cluster. `query` must still read it when the
+/// agent omits `cluster` (DEX-71).
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_agent_query_reads_null_cluster_product() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_routes(true, false)
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .start_blocking();
+
+    let agents_url = format!("http://{}/api/mcp/agent", server.http_local_addr());
+
+    let mut super_user = server
+        .pg_config_internal()
+        .user(&SYSTEM_USER.name)
+        .connect(postgres::NoTls)
+        .unwrap();
+    let user = &HTTP_DEFAULT_USER.name;
+    for stmt in [
+        format!("CREATE ROLE {user}"),
+        format!("GRANT USAGE ON DATABASE materialize TO {user}"),
+        format!("GRANT USAGE ON SCHEMA materialize.public TO {user}"),
+        "CREATE CLUSTER hidden REPLICAS ()".to_string(),
+        "CREATE MATERIALIZED VIEW null_cluster_product IN CLUSTER quickstart AS SELECT 42::int AS id"
+            .to_string(),
+        "CREATE INDEX null_cluster_product_idx IN CLUSTER hidden ON null_cluster_product (id)"
+            .to_string(),
+        format!("GRANT SELECT ON null_cluster_product TO {user}"),
+    ] {
+        super_user.batch_execute(&stmt).unwrap();
+    }
+
+    let call = |id: u64, name: &str, arguments: serde_json::Value| {
+        mcp_post(
+            &agents_url,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+    };
+    let product = "\"materialize\".\"public\".\"null_cluster_product\"";
+    let sql_query = format!("SELECT id FROM {product}");
+
+    let (status, body) = call(
+        1,
+        "get_data_product_details",
+        serde_json::json!({"name": product}),
+    );
+    assert_eq!(status, StatusCode::OK);
+    let rows: serde_json::Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    // Column 1 of `mz_mcp_data_product_details` is `cluster`.
+    assert!(
+        rows[0][1].is_null(),
+        "the hidden index cluster should be advertised as null: {rows}"
+    );
+
+    for arguments in [
+        serde_json::json!({"sql_query": sql_query}),
+        serde_json::json!({"cluster": null, "sql_query": sql_query}),
+    ] {
+        let (status, body) = call(2, "query", arguments.clone());
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body["error"].is_null() && body["result"]["isError"] != true,
+            "{arguments} should read on the default cluster: {body}"
+        );
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("42"), "{arguments} returned {text}");
+    }
+
+    // `read_data_product` without an override falls back the same way.
+    let (status, body) = call(4, "read_data_product", serde_json::json!({"name": product}));
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["error"].is_null() && body["result"]["isError"] != true,
+        "read_data_product should read on the default cluster: {body}"
+    );
+    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("42"), "read_data_product returned {text}");
+
+    let (status, body) = call(
+        3,
+        "query",
+        serde_json::json!({"cluster": "hidden", "sql_query": sql_query}),
+    );
+    assert_eq!(status, StatusCode::OK);
+    let error = body["error"]["message"]
+        .as_str()
+        .or_else(|| body["result"]["content"][0]["text"].as_str())
+        .unwrap_or_default();
+    assert!(
+        error.contains("permission denied"),
+        "naming the hidden cluster should be refused: {body}"
     );
 }
 
@@ -8416,6 +8880,64 @@ fn test_startup_only_system_var_warns() {
     assert!(
         !notices.iter().any(|message| message.contains(WARNING)),
         "RESET ALL warned without changing anything, notices: {notices:?}"
+    );
+}
+
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_alter_system_session_default_notice() {
+    let server = test_util::TestHarness::default().start_blocking();
+
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let mut client = server
+        .pg_config_internal()
+        .notice_callback(move |notice| tx.unbounded_send(notice).expect("send notice"))
+        .connect(postgres::NoTls)
+        .unwrap();
+
+    const NOTICE: &str = "this will have no effect on the current session";
+    let mut notified = |stmt: &str| -> bool {
+        client.batch_execute(stmt).unwrap();
+        let notices: Vec<postgres::error::DbError> =
+            std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        notices
+            .iter()
+            .any(|notice| notice.message().contains(NOTICE))
+    };
+
+    for stmt in [
+        "ALTER SYSTEM SET statement_timeout = '2min'",
+        "ALTER SYSTEM RESET statement_timeout",
+        "ALTER SYSTEM SET statement_logging_default_sample_rate = 0.5",
+        "ALTER SYSTEM RESET statement_logging_default_sample_rate",
+    ] {
+        assert!(notified(stmt), "session default: {stmt} did not notify");
+    }
+    for stmt in [
+        "ALTER SYSTEM SET enable_refresh_every_mvs = true",
+        "ALTER SYSTEM RESET enable_refresh_every_mvs",
+    ] {
+        assert!(!notified(stmt), "system-only var: {stmt} notified");
+    }
+
+    for stmt in [
+        "ALTER SYSTEM SET statement_timeout = '2min'",
+        "ALTER SYSTEM SET statement_logging_default_sample_rate = 0.5",
+    ] {
+        notified(stmt);
+        assert!(
+            notified("ALTER SYSTEM RESET ALL"),
+            "RESET ALL after {stmt} did not notify"
+        );
+    }
+    assert!(
+        !notified("ALTER SYSTEM RESET ALL"),
+        "RESET ALL without changes notified"
+    );
+    notified("ALTER SYSTEM SET enable_refresh_every_mvs = true");
+    assert!(
+        !notified("ALTER SYSTEM RESET ALL"),
+        "RESET ALL of only system-only vars notified"
     );
 }
 

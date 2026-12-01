@@ -655,7 +655,7 @@ has no replicas — needs operator action."
 | `cluster`     | [`text`] | Cluster hosting the object's index or compute. Reads still work from any cluster you can use, but only reads on this cluster benefit from the index. Shown only when your role has USAGE on it (otherwise null). |
 | `description` | [`text`] | Index comment if available, otherwise object comment. Used as data product description.   |
 | `schema`      | [`jsonb`]| JSON Schema describing the object's columns and types.                                   |
-| `hydration`   | [`jsonb`]| Readiness summary as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). `hydrated` is true only when the cluster has at least one replica and the dataflow is hydrated on every replica. Reads against a non-hydrated data product block until the dataflow catches up (they never return partial data). Check this before reading: if `hydrated` is false and `replica_count > 0`, wait and retry; if `replica_count` is 0, the cluster has no replicas and that needs operator action, not a retry. |
+| `hydration`   | [`jsonb`]| Readiness summary as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). `hydrated` is true only when the cluster has at least one replica and the dataflow is hydrated on every replica. Reads against a non-hydrated data product block until the dataflow catches up (they never return partial data). Check this before reading: if `hydrated` is false and `replica_count > 0`, wait and retry; if `replica_count` is 0, the cluster has no replicas and that needs operator action, not a retry. A null `cluster` means your role lacks USAGE on that cluster, and only materialized views appear that way, since a view is listed only with an index on a cluster you can use. A read of such a row runs on another cluster and returns the materialized view's stored results, so `hydration` then reports the materialized view's own cluster, the one that keeps those results current. |
 
 ## `mz_object_dependencies`
 
@@ -1082,9 +1082,61 @@ in the system.
 | `address`        | [`text`]   | The address the rule will take action on.                                                              |
 | `direction`      | [`text`]   | The direction of traffic the rule applies to. `ingress` is the only supported direction. |
 
+## `mz_query_policies`
+
+{{< private-preview />}}
+
+The `mz_query_policies` materialized view contains a row for each [query
+policy](/clusters/query-policies/) in the system.
+
+<!-- RELATION_SPEC mz_internal.mz_query_policies -->
+| Field        | Type                 | Meaning                                                                                                     |
+| ------------ | -------------------- | --------                                                                                                    |
+| `id`         | [`text`]             | The ID of the query policy.                                                                                 |
+| `name`       | [`text`]             | The name of the query policy.                                                                               |
+| `mode`       | [`text`]             | Whether matching rules warn or enforce rejection: `warn` or `enforce`.                                      |
+| `owner_id`   | [`text`]             | The role ID of the policy owner. Corresponds to [`mz_catalog.mz_roles.id`](../mz_catalog#mz_roles).         |
+| `privileges` | [`mz_aclitem array`] | The privileges belonging to the query policy.                                                               |
+| `oid`        | [`oid`]              | A [PostgreSQL-compatible OID][`oid`] for the query policy.                                                  |
+
+## `mz_query_policy_rules`
+
+{{< private-preview />}}
+
+The `mz_query_policy_rules` materialized view contains a row for each query
+policy rule in the system.
+
+<!-- RELATION_SPEC mz_internal.mz_query_policy_rules -->
+| Field       | Type     | Meaning                                                                                                   |
+| ----------- | -------- | --------                                                                                                  |
+| `policy_id` | [`text`] | The policy containing this rule. Corresponds to [`mz_internal.mz_query_policies.id`](#mz_query_policies). |
+| `name`      | [`text`] | The name of the rule within its policy.                                                                   |
+| `action`    | [`text`] | The rule action: `reject`.                                                                                |
+| `metric`    | [`text`] | The inspected metric: `query_plan_includes`.                                                              |
+| `value`     | [`text`] | The prohibited plan feature: `temporary_dataflow` or `storage_read`.                                      |
+
+## `mz_query_policy_attachments`
+
+{{< private-preview />}}
+
+The `mz_query_policy_attachments` materialized view contains a row for each
+cluster that has a query policy attached.
+
+<!-- RELATION_SPEC mz_internal.mz_query_policy_attachments -->
+| Field         | Type     | Meaning                                                                                                 |
+| ------------- | -------- | --------                                                                                                |
+| `policy_id`   | [`text`] | The attached policy. Corresponds to [`mz_internal.mz_query_policies.id`](#mz_query_policies).           |
+| `object_type` | [`text`] | The attachment target type: `cluster`.                                                                  |
+| `object_id`   | [`text`] | The attached cluster. Corresponds to [`mz_catalog.mz_clusters.id`](../mz_catalog#mz_clusters).          |
+
 ## `mz_show_network_policies`
 
 The `mz_show_show_network_policies` view contains a row for each network policy in the system.
+
+## `mz_show_query_policies`
+
+The `mz_show_query_policies` view contains a row for each query policy in the
+system.
 
 ## `mz_show_all_privileges`
 
@@ -1660,6 +1712,7 @@ The `mz_webhook_sources` table contains a row for each webhook source in the sys
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_show_indexes -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_show_materialized_views -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_show_network_policies -->
+<!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_show_query_policies -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_show_roles -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_show_schemas -->
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_show_secrets -->

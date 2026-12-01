@@ -15,9 +15,11 @@
 # OpenSSH natively supports AWS-LC as a crypto backend (no patches needed).
 # See: https://github.com/openssh/openssh-portable/blob/master/INSTALL
 #
-# FIPS support is built separately; see the SEC-236 FIPS draft (it requires a
-# FIPS-branch AWS-LC tag and OpenSSH >= 10.0, and is gated on AWS-LC-FIPS 3.x
-# completing NIST CMVP validation).
+# AWS-LC comes from its FIPS 4.x release line, the line covered by CMVP
+# certificate #5596 (AWS-LC FIPS 4.0.0), but is built without FIPS mode.
+# `-DFIPS=1` adds power-on self-tests that cost about 10ms on every `ssh` start,
+# measured locally against 0.5ms without them, and every SSH tunnel connection
+# starts `ssh`.
 #
 # Usage:
 #   bin/mzimage acquire openssh-static
@@ -28,10 +30,15 @@
 # debian-base fetches apt sources over HTTPS.
 MZFROM debian-base AS builder
 
-ARG AWS_LC_VERSION=v1.54.0
+# The v4.x tags are cut from the `fips-2025-09-12-lts` branch. Mainline AWS-LC
+# releases are tagged v5.x and are not FIPS-branch code, so Renovate is held to
+# v4.x. Move to the next FIPS line once NIST certifies it.
+# renovate: datasource=github-tags depName=aws/aws-lc extractVersion=^(?<version>v4\.\d+\.\d+)$
+ARG AWS_LC_VERSION=v4.2.0
 # OpenSSH >= 10.0 is required: it natively stubs BN_set_flags() for AWS-LC,
 # avoiding any need to hand-define the removed BN_FLG_CONSTTIME flag.
-ARG OPENSSH_VERSION=V_10_3_P1
+# renovate: datasource=github-tags depName=openssh/openssh-portable versioning=regex:^V_(?<major>\d+)_(?<minor>\d+)_P(?<patch>\d+)$
+ARG OPENSSH_VERSION=V_10_6_P2
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     autoconf \
@@ -79,9 +86,9 @@ RUN git clone --depth 1 --branch ${OPENSSH_VERSION} https://github.com/openssh/o
     && make -j"$(nproc)" ssh \
     && strip ssh
 
-# Verify the binary is not dynamically linked and is functional.
+# Verify the binary is static and reports the AWS-LC version it was built with.
 RUN ! ldd ssh 2>/dev/null \
-    && ./ssh -V
+    && ./ssh -V 2>&1 | tee /dev/stderr | grep -qF "AWS-LC ${AWS_LC_VERSION#v}"
 
 # Output stage: just the binary.
 FROM scratch

@@ -29,7 +29,12 @@ have changed relative to `main`. You can adjust what runs by adding labels to
 the PR. Labels are read by `mkpipeline.py` when the pipeline is generated, so a
 label change takes effect on the next push.
 
-* `ci-nightly`: also run the "nightly" pipeline on each push. Nightly is trimmed
+If the PR changes the test code of Nightly steps, the test build also runs those
+steps in Nightly and fails if they fail. Starting another Nightly build for the
+branch cancels that one, and the test build then ignores its result.
+
+* `ci-nightly`: also run the "nightly" pipeline on each push, without waiting
+  for it, instead of the blocking Nightly steps above. Nightly is trimmed
   to the steps whose inputs changed, the same way the test pipeline is. Running
   all of Nightly on every push would be too much. Only Nightly builds triggered
   this way are trimmed. Scheduled builds, release builds, and runs triggered
@@ -37,6 +42,8 @@ label change takes effect on the next push.
   `inputs` (or build mzbuild images) take part in a PR-triggered nightly. A
   command-only step without inputs is trimmed out and will not run, so labeling a
   PR to exercise such a step has no effect.
+* `ci-antithesis`: also build the x86_64 images that the `test/antithesis`
+  harness runs, instrumented for Antithesis, and push them to its registry.
 * `ci-no-trim`: disable input-based trimming, so the full test pipeline runs.
 * `ci-no-test`: skip the test steps. The build still runs, but `mkpipeline.py`
   exits non-zero so the build is red and the PR cannot be merged without tests.

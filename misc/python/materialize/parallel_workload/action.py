@@ -161,15 +161,28 @@ def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int
 
 
 def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
-    """Remove every tracked object living in one of the given schemas.
+    """Untrack everything a CASCADE drop of the given schemas removed.
 
-    Called after a CASCADE drop of a schema or database. Source executor
-    connections are closed. Cross-schema dependents are cascade-dropped
-    server-side but not pruned here, they later surface as "does not exist",
-    which is why the CASCADE actions only run in DDL complexity."""
+    That is every object living in one of them, plus the views and sinks in
+    other schemas that (transitively) read from one. Source executor
+    connections are closed."""
     with exe.db.lock:
+        dropped: set[DBObject] = {
+            obj for obj in exe.db.db_objects() if obj.schema in schemas
+        }
+        # Views read views, so the dependents are a fixpoint. A view left
+        # tracked here stays pickable for the rest of the run, and an action
+        # landing on it every time (CREATE REPLACEMENT for the only eligible
+        # materialized view) trips the broken-action check in print_stats.
+        while dependents := {
+            v
+            for v in exe.db.views
+            if v not in dropped
+            and (v.base_object in dropped or v.base_object2 in dropped)
+        }:
+            dropped |= dependents
         exe.db.tables[:] = [t for t in exe.db.tables if t.schema not in schemas]
-        exe.db.views[:] = [v for v in exe.db.views if v.schema not in schemas]
+        exe.db.views[:] = [v for v in exe.db.views if v not in dropped]
         # NOTE: Removed in place, like the lists above. DropIndexAction
         # discards from this set holding only the index's own lock, so
         # rebinding the attribute would resurrect an index that was dropped
@@ -213,10 +226,14 @@ def untrack_objects_in_schemas(exe: Executor, schemas: set[Schema]) -> None:
             s for s in exe.db.webhook_sources if s.schema not in schemas
         ]
         exe.db.kafka_sinks[:] = [
-            s for s in exe.db.kafka_sinks if s.schema not in schemas
+            s
+            for s in exe.db.kafka_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.iceberg_sinks[:] = [
-            s for s in exe.db.iceberg_sinks if s.schema not in schemas
+            s
+            for s in exe.db.iceberg_sinks
+            if s.schema not in schemas and s.base_object not in dropped
         ]
         exe.db.types[:] = [t for t in exe.db.types if t.schema not in schemas]
 
@@ -2066,7 +2083,9 @@ class ResolveReplacementMaterializedViewAction(Action):
     kills, and 0dt deploys are found too.
     """
 
-    def pick_replacement(self, exe: Executor) -> tuple[str, str] | None:
+    def pick_replacement(self, exe: Executor) -> tuple[str, str, str] | None:
+        """A random live replacement as (qualified replacement, qualified
+        target, bare replacement item name)."""
         exe.execute(
             "SELECT rd.name, rs.name, r_mv.name, td.name, ts.name, t_mv.name"
             " FROM mz_internal.mz_replacements r"
@@ -2084,7 +2103,7 @@ class ResolveReplacementMaterializedViewAction(Action):
         r_db, r_schema, r_name, t_db, t_schema, t_name = self.rng.choice(rows)
         replacement = f"{identifier(r_db)}.{identifier(r_schema)}.{identifier(r_name)}"
         target = f"{identifier(t_db)}.{identifier(t_schema)}.{identifier(t_name)}"
-        return replacement, target
+        return replacement, target, r_name
 
     def errors_to_ignore(self, exe: Executor) -> list[str]:
         return [
@@ -2099,6 +2118,9 @@ class ApplyReplacementMaterializedViewAction(ResolveReplacementMaterializedViewA
         errors = [
             # A concurrent apply or drop won the race for this replacement
             "replacement materialized view does not exist",
+            # A concurrent CreateOrReplaceReplacementMaterializedViewAction
+            # turned the replacement into a plain materialized view
+            "cannot replace materialized view",
             # The target's shard sealed, which is legitimate for targets
             # whose query constant-folded to a plan without live inputs.
             # SealedCollectionCheckAction arbitrates whether a sealed shard
@@ -2114,7 +2136,7 @@ class ApplyReplacementMaterializedViewAction(ResolveReplacementMaterializedViewA
         picked = self.pick_replacement(exe)
         if picked is None:
             return False
-        replacement, target = picked
+        replacement, target, _ = picked
         # APPLY REPLACEMENT waits for the target's write frontier to catch up
         # to the replacement's. The wait never finishes if the target is
         # concurrently cascade-dropped (database-issues#9820), so bound it
@@ -2153,8 +2175,38 @@ class DropReplacementMaterializedViewAction(ResolveReplacementMaterializedViewAc
         picked = self.pick_replacement(exe)
         if picked is None:
             return False
-        replacement, _ = picked
+        replacement, _, _ = picked
         # IF EXISTS, a concurrent apply or drop may have resolved it already.
+        exe.execute(f"DROP MATERIALIZED VIEW IF EXISTS {replacement}")
+        return True
+
+
+class CreateOrReplaceReplacementMaterializedViewAction(
+    ResolveReplacementMaterializedViewAction
+):
+    def errors_to_ignore(self, exe: Executor) -> list[str]:
+        errors = super().errors_to_ignore(exe)
+        if exe.db.scenario == Scenario.Rename:
+            # The view's rendered SELECT embeds qualified names captured at
+            # creation time, renames invalidate them
+            errors += ["does not exist"]
+        return errors
+
+    def run(self, exe: Executor) -> bool:
+        picked = self.pick_replacement(exe)
+        if picked is None:
+            return False
+        replacement, target, replacement_name = picked
+        with exe.db.lock:
+            views = [v for v in exe.db.views if str(v) == target]
+        if not views:
+            # The target was renamed or is no longer tracked
+            return False
+        exe.execute(
+            f"CREATE OR REPLACE MATERIALIZED VIEW {replacement} AS {views[0].get_select()}"
+        )
+        # The replaced item is a plain materialized view that nothing tracks.
+        # IF EXISTS, a concurrent CASCADE drop may have removed it already.
         exe.execute(f"DROP MATERIALIZED VIEW IF EXISTS {replacement}")
         return True
 
@@ -3183,6 +3235,11 @@ class FlipFlagsAction(Action):
         self.flags_with_values["enable_column_paged_batcher_spill"] = (
             BOOLEAN_FLAG_VALUES
         )
+        # Read once per process, see `apply_pool_config`, so the processes of
+        # one replica can differ.
+        self.flags_with_values["enable_column_paged_batcher_file_extents"] = (
+            BOOLEAN_FLAG_VALUES
+        )
         # Fractions of the *cgroup* memory limit, which under mzcompose's
         # process orchestrator is the whole container budget shared by
         # environmentd and every replica, not one replica's allowance. A
@@ -3195,10 +3252,6 @@ class FlipFlagsAction(Action):
             "0.01",
             "0.02",
         ]
-        self.flags_with_values["column_paged_batcher_lz4"] = BOOLEAN_FLAG_VALUES
-        self.flags_with_values["column_paged_batcher_swap_pageout"] = (
-            BOOLEAN_FLAG_VALUES
-        )
         self.flags_with_values["column_paged_batcher_spill_worker_fraction"] = [
             "0.0",
             "0.125",
@@ -3220,11 +3273,15 @@ class FlipFlagsAction(Action):
         self.flags_with_values["enable_compute_correction_v2_spill"] = (
             BOOLEAN_FLAG_VALUES
         )
-        self.flags_with_values["enable_upsert_chunked_stash"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["column_chunk_compress_min_depth"] = [
             "0",  # compress every spilled body
             "1",  # the default: fresh chunks store uncompressed
             "4",  # exempt several young generations
+        ]
+        self.flags_with_values["compute_correction_v2_compress_min_depth"] = [
+            "0",  # compress every spilled body
+            "1",  # the default: fresh chunks store uncompressed
+            "255",  # never compress
         ]
         # 0 forces the estimated-size path for every table, the default forces
         # the exact COUNT(*) path for workload-sized tables.
@@ -3285,6 +3342,8 @@ class FlipFlagsAction(Action):
             "enable_lgalloc_eager_reclamation",
             "enable_s3_tables_region_check",
             "lgalloc_background_interval",
+            "column_paged_batcher_file_release_interval",
+            "column_paged_batcher_file_release_bytes",
             "lgalloc_file_growth_dampener",
             "lgalloc_local_buffer_bytes",
             "lgalloc_slow_clear_bytes",
@@ -3469,7 +3528,6 @@ class FlipFlagsAction(Action):
             "enable_mcp_agent_read_data_product_tool",
             "enable_mcp_developer",
             "enable_mcp_developer_query_tool",
-            "enable_mcp_protocol_2026_07_28",
             "enable_mcp_unified",
             "mcp_max_response_size",
             "mcp_request_timeout",
@@ -3490,6 +3548,8 @@ class FlipFlagsAction(Action):
             "kafka_sink_message_max_bytes",
             "kafka_sink_batch_size",
             "kafka_sink_batch_num_messages",
+            "kafka_source_fetch_message_max_bytes",
+            "kafka_source_receive_message_max_bytes",
             "pg_source_validate_timeline",
             "sql_server_source_validate_restore_history",
             "oidc_issuer",
@@ -5105,6 +5165,7 @@ class ZeroDowntimeDeployAction(Action):
                 ports=ports,
                 sanity_restart=self.sanity_restart,
                 deploy_generation=self.deploy_generation,
+                force_catalog_migration=True,
                 system_parameter_defaults=get_default_system_parameters(),
                 restart="on-failure",
                 healthcheck=LEADER_STATUS_HEALTHCHECK,
@@ -6014,9 +6075,9 @@ class AlterClusterSetAction(Action):
 class DropSchemaCascadeAction(Action):
     """DROP SCHEMA .. CASCADE, an atomic multi-object catalog mutation.
 
-    Only enabled in DDL complexity: cross-schema dependents are cascade-dropped
-    server-side but stay tracked until they surface as "does not exist", which
-    DDL complexity ignores."""
+    Only enabled in DDL complexity: actions that picked an object before the
+    drop fail with "unknown catalog item" or "unknown schema", which only DDL
+    complexity ignores."""
 
     def applicable(self, exe: Executor) -> bool:
         return exe.db.complexity in (Complexity.DDL, Complexity.DDLOnly)
@@ -6618,6 +6679,8 @@ ddl_action_list = ActionList(
         (CreateReplacementMaterializedViewAction, 10),
         (ApplyReplacementMaterializedViewAction, 5),
         (DropReplacementMaterializedViewAction, 5),
+        # TODO: Reenable when SQL-952 is fixed
+        # (CreateOrReplaceReplacementMaterializedViewAction, 5),
         (SealedCollectionCheckAction, 2),
         (TransactionIsolationAction, 1),
         (BoundedStalenessReadAction, 2),

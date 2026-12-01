@@ -45,7 +45,7 @@ use mz_catalog::expr_cache::{ExpressionCacheHandle, GlobalExpressions, LocalExpr
 use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
     CatalogCollectionEntry, CatalogEntry, CatalogItem, Cluster, ClusterReplica, Database,
-    NetworkPolicy, Role, RoleAuth, Schema,
+    NetworkPolicy, QueryPolicy, Role, RoleAuth, Schema,
 };
 use mz_cloud_resources::AwsExternalIdPrefix;
 use mz_compute_types::dataflows::DataflowDescription;
@@ -61,6 +61,7 @@ use mz_repr::adt::mz_acl_item::{AclMode, PrivilegeMap};
 use mz_repr::explain::ExprHumanizer;
 use mz_repr::network_policy_id::NetworkPolicyId;
 use mz_repr::optimize::OptimizerFeatures;
+use mz_repr::query_policy_id::QueryPolicyId;
 use mz_repr::role_id::RoleId;
 use mz_repr::{
     CatalogItemId, Diff, GlobalId, RelationVersion, RelationVersionSelector, SqlScalarType,
@@ -95,7 +96,9 @@ use uuid::Uuid;
 pub use crate::catalog::builtin_table_updates::BuiltinTableUpdate;
 pub use crate::catalog::open::{InitializeStateResult, OpenCatalogResult};
 pub use crate::catalog::state::CatalogState;
-pub(crate) use crate::catalog::transact::{CommandExecutionError, CommandWork};
+#[cfg(test)]
+pub(crate) use crate::catalog::state::LocalExpressionCache;
+pub(crate) use crate::catalog::transact::{CommandExecutionError, CommandResponse, CommandWork};
 pub use crate::catalog::transact::{
     DropObjectInfo, InjectedAuditEvent, Op, ReplicaCreateDropReason, TransactionResult,
 };
@@ -826,6 +829,31 @@ impl Catalog {
         Ok(id)
     }
 
+    /// Records a fresh shard for the storage collection `id`, as the storage
+    /// controller does for collections a test catalog creates without one.
+    #[cfg(test)]
+    pub async fn register_collection_shard(
+        &mut self,
+        id: GlobalId,
+    ) -> Result<mz_persist_types::ShardId, Error> {
+        use mz_storage_client::controller::StorageTxn;
+
+        let shard_id = mz_persist_types::ShardId::new();
+        let mut storage = self.storage().await;
+        let mut txn = storage.transaction().await?;
+        txn.insert_collection_metadata([(id, shard_id)].into())
+            .expect("a fresh shard for an unregistered collection");
+        let updates = txn.get_and_commit_op_updates();
+        let commit_ts = txn.upper();
+        txn.commit(commit_ts).await?;
+        drop(storage);
+        let (_builtin_updates, _catalog_updates) = self
+            .state
+            .apply_updates(updates, &mut LocalExpressionCache::Closed)
+            .await;
+        Ok(shard_id)
+    }
+
     /// Get the next system item ID without allocating it.
     pub async fn get_next_system_item_id(&self) -> Result<u64, Error> {
         self.storage()
@@ -1286,6 +1314,7 @@ impl Catalog {
                 ObjectId::Item(id) => Some(self.get_entry(id).privileges()),
                 ObjectId::ClusterReplica(_) | ObjectId::Role(_) => None,
                 ObjectId::NetworkPolicy(id) => Some(self.get_network_policy(*id).privileges()),
+                ObjectId::QueryPolicy(id) => Some(&self.state.get_query_policy(id).privileges),
             },
             SystemObjectId::System => Some(&self.state.system_privileges),
         }
@@ -1373,6 +1402,10 @@ impl Catalog {
         self.state.try_get_network_policy_by_name(name)
     }
 
+    pub fn get_query_policy(&self, id: QueryPolicyId) -> &QueryPolicy {
+        self.state.get_query_policy(&id)
+    }
+
     pub fn clusters(&self) -> impl Iterator<Item = &Cluster> {
         self.state.clusters()
     }
@@ -1419,6 +1452,10 @@ impl Catalog {
 
     pub fn user_network_policies(&self) -> impl Iterator<Item = &NetworkPolicy> {
         self.state.user_network_policies()
+    }
+
+    pub fn user_query_policies(&self) -> impl Iterator<Item = &QueryPolicy> {
+        self.state.user_query_policies()
     }
 
     pub fn system_privileges(&self) -> &PrivilegeMap {
@@ -1540,6 +1577,15 @@ impl Catalog {
             }
             ObjectId::NetworkPolicy(network_policy_id) => {
                 self.ensure_not_reserved_network_policy(network_policy_id)
+            }
+            ObjectId::QueryPolicy(id) => {
+                if id.is_builtin() {
+                    Err(Error::new(ErrorKind::ReservedQueryPolicyName(
+                        self.state.get_query_policy(id).name.clone(),
+                    )))
+                } else {
+                    Ok(())
+                }
             }
         }
     }
@@ -1725,6 +1771,7 @@ pub(crate) fn comment_id_to_audit_object_type(id: CommentObjectId) -> ObjectType
         CommentObjectId::Cluster(_) => ObjectType::Cluster,
         CommentObjectId::ClusterReplica(_) => ObjectType::ClusterReplica,
         CommentObjectId::NetworkPolicy(_) => ObjectType::NetworkPolicy,
+        CommentObjectId::QueryPolicy(_) => ObjectType::QueryPolicy,
     }
 }
 
@@ -1756,6 +1803,7 @@ pub(crate) fn system_object_type_to_audit_object_type(
             mz_sql::catalog::ObjectType::Schema => ObjectType::Schema,
             mz_sql::catalog::ObjectType::Func => ObjectType::Func,
             mz_sql::catalog::ObjectType::NetworkPolicy => ObjectType::NetworkPolicy,
+            mz_sql::catalog::ObjectType::QueryPolicy => ObjectType::QueryPolicy,
         },
         SystemObjectType::System => ObjectType::System,
     }
@@ -2138,6 +2186,28 @@ impl SessionCatalog for ConnCatalog<'_> {
             .collect()
     }
 
+    fn resolve_query_policy(
+        &self,
+        name: &str,
+    ) -> Result<&dyn mz_sql::catalog::CatalogQueryPolicy, SqlCatalogError> {
+        Ok(self
+            .state
+            .try_get_query_policy_by_name(name)
+            .ok_or_else(|| SqlCatalogError::UnknownQueryPolicy(name.into()))?)
+    }
+
+    fn get_query_policy(&self, id: &QueryPolicyId) -> &dyn mz_sql::catalog::CatalogQueryPolicy {
+        self.state.get_query_policy(id)
+    }
+
+    fn get_query_policies(&self) -> Vec<&dyn mz_sql::catalog::CatalogQueryPolicy> {
+        self.state
+            .query_policies_by_id
+            .values()
+            .map(|policy| -> &dyn mz_sql::catalog::CatalogQueryPolicy { policy })
+            .collect()
+    }
+
     fn resolve_cluster(
         &self,
         cluster_name: Option<&str>,
@@ -2394,6 +2464,9 @@ impl SessionCatalog for ConnCatalog<'_> {
             SystemObjectId::Object(ObjectId::Item(id)) => Some(self.get_item(id).privileges()),
             SystemObjectId::Object(ObjectId::NetworkPolicy(id)) => {
                 Some(self.get_network_policy(id).privileges())
+            }
+            SystemObjectId::Object(ObjectId::QueryPolicy(id)) => {
+                Some(&self.state.get_query_policy(id).privileges)
             }
             SystemObjectId::Object(ObjectId::ClusterReplica(_))
             | SystemObjectId::Object(ObjectId::Role(_)) => None,
@@ -2756,6 +2829,7 @@ mod tests {
                 burst: None,
             }),
             workload_class: None,
+            query_policy: None,
         };
         let commit_ts = catalog.current_upper().await;
         catalog
@@ -4034,6 +4108,8 @@ mod tests {
                                     Err(..) => {} // It's ok, we might have given invalid args to the function
                                 }
                             }
+                            // Constant folding never evaluates an unbounded call.
+                            _ if mir.contains_unbounded() => {}
                             _ => unreachable!(
                                 "all args are literals, so should have reduced to a literal"
                             ),

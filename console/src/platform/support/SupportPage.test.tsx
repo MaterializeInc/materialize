@@ -42,8 +42,8 @@ import {
 import SupportPage, { OUTAGE_MAILTO, SUPPORT_MAILTO } from "./SupportPage";
 import {
   ATTACHMENT_LIMITS,
-  OUTAGE_TEMPLATE,
-  TICKET_TEMPLATE,
+  OUTAGE_DESCRIPTION_PLACEHOLDER,
+  TICKET_DESCRIPTION_PLACEHOLDER,
 } from "./ticketForm";
 
 const mockFlags: Record<string, boolean> = vi.hoisted(() => ({}));
@@ -257,7 +257,7 @@ describe("SupportPage", () => {
     ).toBeVisible();
     // The form explains severities, so the page doesn't repeat them.
     expect(
-      screen.queryByRole("region", { name: "Before you open a ticket" }),
+      screen.queryByRole("heading", { name: "Before you open a ticket" }),
     ).not.toBeInTheDocument();
     expect(
       within(screen.getByTestId("support-ticket-actions")).getByRole("link", {
@@ -1263,8 +1263,12 @@ describe("SupportPage", () => {
       await user.click(screen.getByRole("radio", { name: /^High/ }));
       await user.click(screen.getByRole("radio", { name: /^Staging/ }));
       const details = screen.getByRole("textbox", { name: /What happened/ });
+      // The prompts are a placeholder, so the box starts empty.
       expect(details).toHaveValue("");
-      expect(details).toHaveAttribute("placeholder", TICKET_TEMPLATE);
+      expect(details).toHaveAttribute(
+        "placeholder",
+        TICKET_DESCRIPTION_PLACEHOLDER,
+      );
       await user.click(screen.getByRole("button", { name: "Open ticket" }));
       expect(screen.getByText("Describe what happened.")).toBeVisible();
       expect(createdWith).toBeUndefined();
@@ -1288,6 +1292,12 @@ describe("SupportPage", () => {
       expect(sent).toHaveTextContent(defaultRegionId);
       expect(
         within(sent).getByRole("link", { name: "View in Help Center ↗" }),
+      ).toHaveAttribute("href", HELP_CENTER_TICKETS_URL);
+      expect(sent).toHaveTextContent(
+        "Replies arrive by email and in the Messenger.",
+      );
+      expect(
+        within(sent).getByRole("link", { name: "Help Center" }),
       ).toHaveAttribute("href", HELP_CENTER_TICKETS_URL);
     });
 
@@ -2025,10 +2035,13 @@ describe("SupportPage", () => {
       // It starts on the signed-in organization and region.
       expect(choice).toHaveValue(`org_id ${defaultRegionId}`);
 
+      expect(
+        screen.getByText(
+          "Response times vary by organization\u2019s support agreement.",
+        ),
+      ).toBeVisible();
+
       await user.selectOptions(choice, "Sandbox \u00b7 aws/eu-west-1");
-      const context = screen.getByTestId("support-ticket-context");
-      expect(context).toHaveTextContent("aws/eu-west-1");
-      expect(context).toHaveTextContent("v26.47.0");
       await fillTicketForm(user);
       await user.click(screen.getByRole("button", { name: "Open ticket" }));
 
@@ -2067,19 +2080,15 @@ describe("SupportPage", () => {
       });
       // It starts on the signed-in organization and the current region.
       expect(organization).toHaveValue(`org_id ${defaultRegionId}`);
-      const context = screen.getByTestId("support-ticket-context");
-      expect(context).toHaveTextContent(defaultRegionId);
 
       await user.selectOptions(organization, "Sandbox");
-      // The console only knows the signed-in organization's region.
-      expect(context).toHaveTextContent("Sandbox");
-      expect(context).not.toHaveTextContent(defaultRegionId);
       await fillTicketForm(user);
       await user.click(screen.getByRole("button", { name: "Open ticket" }));
 
       const sent = await screen.findByTestId("support-ticket-sent");
       expect(sent).toHaveTextContent("Sandbox");
       expect(createdWith).toMatchObject({ organizationId: "sandbox-org" });
+      // The console only knows the signed-in organization's region.
       expect(createdWith).not.toHaveProperty("region");
       expect(createdWith).not.toHaveProperty("environmentVersion");
     });
@@ -2150,7 +2159,7 @@ describe("SupportPage", () => {
       ).toHaveTextContent("Production");
       expect(
         screen.getByRole("textbox", { name: /What happened/ }),
-      ).toHaveAttribute("placeholder", OUTAGE_TEMPLATE);
+      ).toHaveAttribute("placeholder", OUTAGE_DESCRIPTION_PLACEHOLDER);
       expect(
         screen.getByRole("link", { name: "How to run mz-debug ↗" }),
       ).toHaveAttribute("href", MZ_DEBUG_SELF_MANAGED_URL);

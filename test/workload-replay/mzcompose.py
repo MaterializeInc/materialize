@@ -134,7 +134,8 @@ SERVICES = [
     ServiceDefinition(
         name="console-k6",
         config={
-            "image": "grafana/k6:1.6.0",
+            # renovate: datasource=docker depName=grafana/k6 versioning=docker
+            "image": "grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276",
             "volumes": [f"{MZ_ROOT}:/workdir"],
             "working_dir": "/workdir/console/e2e-tests/k6",
             # The summary export is written into the bind mount.

@@ -23,7 +23,8 @@ class Moto(Service):
     def __init__(
         self,
         name: str = "moto",
-        image: str = "motoserver/moto:5.2.1",
+        # renovate: datasource=docker depName=motoserver/moto versioning=docker
+        image: str = "motoserver/moto:5.2.6@sha256:344e076f31ad1f5ff1ec4492f741e7d42911d1c7a1ef9b1590f56c340b968513",
         port: int = 5000,
     ) -> None:
         super().__init__(
