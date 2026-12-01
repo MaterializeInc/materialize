@@ -1104,6 +1104,11 @@ struct SchemaMismatchError {
 }
 
 /// Load an existing Iceberg table or create it if it doesn't exist.
+/// The sink's input is compacted past the frontier last committed to the table.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct OvercompactedError(String);
+
 async fn load_or_create_table(
     catalog: &dyn Catalog,
     namespace: String,
@@ -1408,7 +1413,7 @@ fn mint_batch_descriptions<'scope>(
                 // This would normally be an assertion but because it can happen after a
                 // Materialize backup/restore we log an error so that it appears on Sentry but
                 // leaves the rest of the objects in the cluster unaffected.
-                return Err(anyhow::anyhow!("{err}"));
+                return Err(OvercompactedError(err).into());
             };
 
             if resume_version > sink_version {
@@ -1576,7 +1581,7 @@ fn mint_batch_descriptions<'scope>(
 
     let statuses = errors.map(|error| {
         let message = format!("{}", error.display_with_causes());
-        let update = if error.is::<SchemaMismatchError>() {
+        let update = if error.is::<SchemaMismatchError>() || error.is::<OvercompactedError>() {
             // A restart would load the same table and fail the same way.
             HealthStatusUpdate::suspending(message, None)
         } else {

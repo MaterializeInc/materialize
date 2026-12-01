@@ -321,6 +321,24 @@ def workflow_alter_table_add_column(c: Composition) -> None:
     ), "sink dataflow was not suspended after the schema mismatch"
 
 
+def workflow_recreate_sink_overcompacted(c: Composition) -> None:
+    """A sink whose input is compacted past the frontier already committed to
+    its table can never resume, so it must stall without restarting."""
+    key = _setup(c)
+
+    c.run_testdrive_files(
+        f"--var=s3-access-key={key}",
+        "--var=aws-endpoint=minio:9000",
+        "recreate-sink-overcompacted.td",
+    )
+
+    logs = c.invoke("logs", "materialized", capture=True)
+    assert re.search(
+        r"suspending \S+ because of: .*cannot resume: input compacted to",
+        logs.stdout,
+    ), "sink dataflow was not suspended after the overcompaction"
+
+
 def _polaris_get(table_url: str, access_token: str) -> dict:
     """GET table metadata from Polaris REST API (always returns latest)."""
     req = urllib.request.Request(
