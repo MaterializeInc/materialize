@@ -1261,9 +1261,7 @@ fn append_batches<'scope>(
     let worker_id = scope.index();
 
     // Both of these inputs are disconnected from the output capabilities of this operator, as
-    // any output of this operator is entirely driven by the `compare_and_append`s. Currently
-    // this operator has no outputs, but they may be added in the future, when merging with
-    // the compute `persist_sink`.
+    // any output of this operator is entirely driven by the `compare_and_append`s.
     let mut descriptions_input =
         append_op.new_disconnected_input(batch_descriptions, Exchange::new(move |_| hashed_id));
     let mut batches_input =
