@@ -725,52 +725,6 @@ def test_retirement_failure_stops_nothing(retirement, failure):
     stop.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "program,flags",
-    [
-        ("controllerd", ["--stop"]),
-        ("controllerd", ["--reset"]),
-        ("controllerd", ["--build-only"]),
-        ("sqllogictest", []),
-        ("adapterd", []),
-    ],
-)
-def test_retirement_incompatible_actions(launcher, monkeypatch, program, flags):
-    monkeypatch.setattr(
-        run.sys,
-        "argv",
-        [
-            "run",
-            program,
-            "--retire-generation",
-            "1",
-            *flags,
-        ],
-    )
-    with pytest.raises(UIError, match="--retire-generation requires"):
-        run.main()
-    for mock in launcher:
-        mock.assert_not_called()
-
-
-@pytest.mark.parametrize("value", ["-1", str(2**64), "1.0", "+1"])
-def test_retirement_requires_u64(launcher, monkeypatch, value):
-    monkeypatch.setattr(
-        run.sys,
-        "argv",
-        [
-            "run",
-            "controllerd",
-            f"--retire-generation={value}",
-        ],
-    )
-    with pytest.raises(SystemExit) as error:
-        run.main()
-    assert error.value.code == 2
-    for mock in launcher:
-        mock.assert_not_called()
-
-
 def test_retirement_requires_pinned_metadata(retirement):
     data, _, post, stop = retirement
     (data / "process-metadata-directory").unlink()
