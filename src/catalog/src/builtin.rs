@@ -1539,6 +1539,8 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::Index(&MZ_CONNECTIONS_IND),
         Builtin::Index(&MZ_TABLES_IND),
         Builtin::Index(&MZ_TYPES_IND),
+        Builtin::Index(&MZ_FUNCTIONS_IND),
+        Builtin::Index(&MZ_OPERATORS_IND),
         Builtin::Index(&MZ_OBJECTS_IND),
         Builtin::Index(&MZ_COLUMNS_IND),
         Builtin::Index(&MZ_SECRETS_IND),

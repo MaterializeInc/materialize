@@ -4197,6 +4197,23 @@ pub const MZ_TYPES_IND: BuiltinIndex = BuiltinIndex {
 ON mz_catalog.mz_types (schema_id)",
     is_retained_metrics_object: false,
 };
+pub const MZ_FUNCTIONS_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_functions_ind",
+    schema: MZ_CATALOG_SCHEMA,
+    oid: oid::INDEX_MZ_FUNCTIONS_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_catalog.mz_functions (oid)",
+    is_retained_metrics_object: false,
+};
+
+pub const MZ_OPERATORS_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_operators_ind",
+    schema: MZ_CATALOG_SCHEMA,
+    oid: oid::INDEX_MZ_OPERATORS_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_catalog.mz_operators (oid)",
+    is_retained_metrics_object: false,
+};
 
 pub const MZ_OBJECTS_IND: BuiltinIndex = BuiltinIndex {
     name: "mz_objects_ind",
