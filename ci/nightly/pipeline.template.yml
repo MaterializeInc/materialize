@@ -2137,6 +2137,16 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: pubsub-disruption
 
+  - id: materialized-lazyfs
+    label: "Emulator power loss"
+    depends_on: build-x86_64
+    timeout_in_minutes: 30
+    agents:
+      queue: hetzner-x86-64-4cpu-8gb
+    plugins:
+      - ./ci/plugins/mzcompose:
+          composition: materialized-lazyfs
+
   - id: retain-history
     label: "Check retain history"
     depends_on: build-aarch64
