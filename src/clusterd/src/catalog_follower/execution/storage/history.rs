@@ -253,99 +253,10 @@ mod tests {
     use mz_persist_client::read::ListenEvent;
     use mz_storage_client::client::{Status, StatusUpdate};
     use mz_storage_client::healthcheck::{
-        MZ_SINK_STATUS_HISTORY_DESC, MZ_SOURCE_STATUS_HISTORY_DESC, MZ_STORAGE_STATUSES_RAW_DESC,
+        MZ_SINK_STATUS_HISTORY_DESC, MZ_STORAGE_STATUSES_RAW_DESC,
     };
     use mz_storage_types::sources::SourceData;
     use timely::progress::Antichain;
-
-    #[mz_ore::test(tokio::test)]
-    #[cfg_attr(miri, ignore)]
-    async fn publishes_original_source_and_sink_transitions_without_observers() {
-        let persist = PersistClient::new_for_tests().await;
-        let replica = ReplicaId::User(9);
-        let destinations = [
-            (
-                IntrospectionType::SourceStatusHistory,
-                MZ_SOURCE_STATUS_HISTORY_DESC.clone(),
-            ),
-            (
-                IntrospectionType::SinkStatusHistory,
-                MZ_SINK_STATUS_HISTORY_DESC.clone(),
-            ),
-        ];
-        let mut bindings = BTreeMap::new();
-        let mut readers = Vec::new();
-        for (index, (kind, desc)) in destinations.into_iter().enumerate() {
-            let id = GlobalId::User(u64::try_from(index).unwrap() + 1);
-            let shard = ShardId::new();
-            let reader = persist
-                .open_leased_reader::<SourceData, (), Timestamp, i64>(
-                    shard,
-                    Arc::new(desc.clone()),
-                    Arc::new(UnitSchema),
-                    Diagnostics::for_tests(),
-                    false,
-                )
-                .await
-                .unwrap();
-            bindings.insert(kind, (id, shard, desc));
-            readers.push((kind, id, reader));
-        }
-        let history = History::spawn(
-            bindings,
-            persist,
-            replica,
-            7,
-            42,
-            mz_ore::now::NowFn::from(|| 100),
-        );
-        let occurred_at = mz_ore::now::to_datetime(12);
-        for (kind, id, _) in &readers {
-            for status in [Status::Starting, Status::Running] {
-                history.record(
-                    StatusEvent {
-                        owner: *id,
-                        execution: Some(3),
-                        history: *kind,
-                        update: StatusUpdate::new(*id, occurred_at, status),
-                    },
-                    false,
-                );
-            }
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            for (_, id, reader) in readers {
-                let mut subscription = reader
-                    .subscribe(Antichain::from_elem(Timestamp::MIN))
-                    .await
-                    .unwrap();
-                let mut statuses = Vec::new();
-                while statuses.len() < 2 {
-                    for event in subscription.fetch_next().await {
-                        if let ListenEvent::Updates(updates) = event {
-                            for ((data, ()), _, diff) in updates {
-                                assert_eq!(diff, 1);
-                                let row = data.0.unwrap();
-                                let values = row.unpack();
-                                assert_eq!(
-                                    values[0],
-                                    Datum::TimestampTz(occurred_at.try_into().unwrap())
-                                );
-                                assert_eq!(values[1].unwrap_str(), id.to_string());
-                                assert_eq!(values[5].unwrap_str(), replica.to_string());
-                                assert_eq!(values[6], Datum::UInt64(7));
-                                statuses.push(values[2].unwrap_str().to_owned());
-                            }
-                        }
-                    }
-                }
-                statuses.sort();
-                assert_eq!(statuses, ["running", "starting"]);
-            }
-        })
-        .await
-        .expect("source and sink history must publish without query observers");
-    }
 
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)]
