@@ -92,3 +92,4 @@
 | Remove eight synthetic compute-client partition and channel tests, retaining the two inherited peek response tests | Approved and committed | 496 |
 | Remove three branch-added catalog replica configuration tests for compute and storage, retaining production configuration derivation | Approved and committed | 468 |
 | Remove three branch-added live-input as-of conflict tests and their private helper, preserving the table-driven selection suite | Approved and committed | 119 |
+| Remove the branch-added controller-free collection metadata lifecycle fixture, preserving the ported shard alias and finalization tests | Approved and committed | 363 |
