@@ -114,3 +114,4 @@
 | Remove the branch-added process address discovery parity fixture, preserving child-process discovery and adoption tests and Kubernetes DNS coverage | Approved and committed | 94 |
 | Remove the branch-added controllerd adapter launch configuration fixture, retaining real hosted-adapter startup and provisioning workflows | Approved and committed | 116 |
 | Remove the branch-added source/sink history publication test, keeping current-health replacement and late-predecessor coverage | Approved and committed | 89 |
+| Remove the branch-only clusterd catalog argument omission matrix, retaining the required arguments and startup workflows | Approved autonomous cut and committed | 56 |

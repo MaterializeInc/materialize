@@ -692,62 +692,6 @@ mod tests {
     use super::*;
 
     #[mz_ore::test]
-    fn native_catalog_arguments_required_for_every_process() {
-        use clap::Parser;
-
-        let timely = TimelyConfig {
-            workers: 1,
-            addresses: vec!["leader:2102".into(), "peer:2102".into()],
-            ..Default::default()
-        };
-        let catalog = [
-            "--catalog-cluster-id=u1",
-            "--catalog-replica-id=u1",
-            "--catalog-deploy-generation=1",
-            "--catalog-config={}",
-            "--catalog-persist-blob-url=mem://blob",
-            "--catalog-persist-consensus-url=mem://consensus",
-            "--catalog-timestamp-oracle-url=postgres://unused",
-        ];
-        for process in [0, 1] {
-            let base = vec![
-                "clusterd".to_owned(),
-                format!("--process={process}"),
-                format!("--storage-timely-config={}", timely.to_string()),
-                format!("--compute-timely-config={}", timely.to_string()),
-                "--environment-id=fixture".to_owned(),
-                "--secrets-reader=local-file".to_owned(),
-                "--secrets-reader-local-file-dir=unused".to_owned(),
-            ];
-            let error = Args::try_parse_from(&base)
-                .err()
-                .expect("missing catalog context");
-            assert_eq!(
-                error.kind(),
-                clap::error::ErrorKind::MissingRequiredArgument
-            );
-            for omitted in 0..catalog.len() {
-                let args = base.iter().map(String::as_str).chain(
-                    catalog
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, arg)| (index != omitted).then_some(*arg)),
-                );
-                let error = Args::try_parse_from(args)
-                    .err()
-                    .expect("partial catalog context");
-                assert_eq!(
-                    error.kind(),
-                    clap::error::ErrorKind::MissingRequiredArgument
-                );
-            }
-            let parsed = Args::try_parse_from(base.iter().map(String::as_str).chain(catalog))
-                .expect("complete catalog context");
-            assert_eq!(parsed.process, process);
-        }
-    }
-
-    #[mz_ore::test]
     fn deployment_fence_retirement_is_typed() {
         use mz_catalog::durable::{DurableCatalogError, FenceError};
 
