@@ -48,11 +48,12 @@ text  interval
 text  timestamp
 text  timestamptz
 
-# A nullary function has an empty argument array.
-query T
-SELECT argument_type_ids::text FROM mz_functions WHERE name = 'now'
+# A nullary function has an empty one-dimensional argument array, so its length
+# is 0.
+query TI
+SELECT argument_type_ids::text, array_length(argument_type_ids, 1) FROM mz_functions WHERE name = 'now'
 ----
-{}
+{}  0
 
 # A variadic function reports its variadic argument as the last argument
 query TTT

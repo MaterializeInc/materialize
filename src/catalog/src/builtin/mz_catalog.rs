@@ -2789,7 +2789,10 @@ SELECT
     func.oid,
     func_schema.id AS schema_id,
     func.name,
-    COALESCE(args.argument_type_ids, ARRAY[]::text[]) AS argument_type_ids,
+    -- A function without arguments must return a one-dimensional empty array,
+    -- however `ARRAY[]::text[]` is zero-dimensional and gives NULL. Thus we
+    -- use `array_remove` to create a one-dimensional empty array.
+    COALESCE(args.argument_type_ids, array_remove(ARRAY[NULL::text], NULL)) AS argument_type_ids,
     variadic_type_mapping.id AS variadic_argument_type_id,
     return_type_mapping.id AS return_type_id,
     func.returns_set,
