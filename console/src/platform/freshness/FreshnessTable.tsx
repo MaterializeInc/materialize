@@ -15,6 +15,7 @@ import { Link as RouterLink, useSearchParams } from "react-router-dom";
 import { NULL_LAG_TEXT } from "~/api/materialize/freshness/lagHistory";
 import StatusPill from "~/components/StatusPill";
 import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
@@ -191,7 +192,7 @@ const PlacementCell = ({
   );
 };
 
-const columnHelper = createColumnHelper<FreshnessRow>();
+const columnHelper = createColumnHelper<UniversalTableFeatures, FreshnessRow>();
 
 const buildColumns = (scope: FreshnessScope, placementPathname?: string) => [
   columnHelper.display({
@@ -201,7 +202,7 @@ const buildColumns = (scope: FreshnessScope, placementPathname?: string) => [
   }),
   columnHelper.accessor("objectName", {
     header: "Object",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     cell: (info) => <ObjectCell row={info.row.original} />,
     // The Object column takes all the width the others do not need, so every
     // other column, the swatch included, sizes to its content.
@@ -215,7 +216,7 @@ const buildColumns = (scope: FreshnessScope, placementPathname?: string) => [
   columnHelper.accessor((row) => placementOf(row, scope)?.label ?? null, {
     id: "placement",
     header: SCOPE_LABELS[scope === "cluster" ? "schema" : "cluster"].menu,
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     cell: (info) => (
       <PlacementCell
         row={info.row.original}
@@ -227,28 +228,28 @@ const buildColumns = (scope: FreshnessScope, placementPathname?: string) => [
   columnHelper.accessor("objectType", {
     header: "Type",
     // Sorted on the raw value, which orders the same as the formatted one.
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     cell: (info) => kebabToTitleCase(info.getValue()),
   }),
   columnHelper.accessor("current", {
     header: "Now",
     // `numericNullsLast` rather than the text collation, which compares 12.48
     // as (12, 48) against 12.5 as (12, 5) and calls the first one larger.
-    sortingFn: sortingFunctions.numericNullsLast,
+    sortFn: sortingFunctions.numericNullsLast,
     cell: (info) => (
       <StatCell value={info.row.original.current} row={info.row.original} />
     ),
   }),
   columnHelper.accessor("p90", {
     header: "p90",
-    sortingFn: sortingFunctions.numericNullsLast,
+    sortFn: sortingFunctions.numericNullsLast,
     cell: (info) => (
       <StatCell value={info.getValue()} row={info.row.original} />
     ),
   }),
   columnHelper.accessor("p99", {
     header: "p99",
-    sortingFn: sortingFunctions.numericNullsLast,
+    sortFn: sortingFunctions.numericNullsLast,
     cell: (info) => (
       <StatCell value={info.getValue()} row={info.row.original} />
     ),
@@ -257,7 +258,7 @@ const buildColumns = (scope: FreshnessScope, placementPathname?: string) => [
     // Named as Monitoring's Objects page names it, so the same statistic does
     // not carry two names across the product.
     header: "pMAX",
-    sortingFn: sortingFunctions.numericNullsLast,
+    sortFn: sortingFunctions.numericNullsLast,
     cell: (info) => (
       <StatCell value={info.getValue()} row={info.row.original} />
     ),
@@ -295,7 +296,7 @@ const FreshnessTableBase = ({
   // Memoized so a threshold drag does not hand the table new columns, which
   // would rebuild every row.
   const columns = React.useMemo(
-    () => buildColumns(scope, placementPathname),
+    () => columnHelper.columns(buildColumns(scope, placementPathname)),
     [scope, placementPathname],
   );
   const table = useUniversalTable({

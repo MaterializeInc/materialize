@@ -8,6 +8,7 @@
 // by the Apache License, Version 2.0.
 
 import { HStack, IconButton, Text, useTheme } from "@chakra-ui/react";
+import { RowData } from "@tanstack/react-table";
 import React from "react";
 
 import { ChevronLeftIcon, ChevronRightIcon } from "~/icons";
@@ -76,11 +77,11 @@ export const PaginationControls = ({
   );
 };
 
-export const TablePagination = <TData,>({
+export const TablePagination = <TData extends RowData>({
   table,
   itemLabel,
 }: TablePaginationProps<TData>) => {
-  const { pageIndex, pageSize } = table.getState().pagination;
+  const { pageIndex, pageSize } = table.state.pagination;
   return (
     <PaginationControls
       pageIndex={pageIndex}

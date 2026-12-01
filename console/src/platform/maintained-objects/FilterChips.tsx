@@ -12,6 +12,7 @@ import { Column, Table } from "@tanstack/react-table";
 import React from "react";
 
 import { MaintainedObjectType } from "~/api/materialize/maintained-objects/constants";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { fromSeconds } from "~/utils/format";
 
 import { STATUS_FILTER_LABELS } from "./filters";
@@ -23,7 +24,11 @@ interface Chip {
   onRemove: () => void;
 }
 
-type AnyColumn = Column<MaintainedObjectListItem, unknown>;
+type AnyColumn = Column<
+  UniversalTableFeatures,
+  MaintainedObjectListItem,
+  unknown
+>;
 
 /** Per-value remover for a multi-select column: drops `value` from the
  *  current filter array and clears the filter when the array empties. */
@@ -91,7 +96,7 @@ const CHIP_SOURCES: ChipSource[] = [
 ];
 
 export interface FilterChipsProps {
-  table: Table<MaintainedObjectListItem>;
+  table: Table<UniversalTableFeatures, MaintainedObjectListItem>;
 }
 
 export const FilterChips = ({ table }: FilterChipsProps) => {

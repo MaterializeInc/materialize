@@ -7,7 +7,9 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Row } from "@tanstack/react-table";
+import { Row, RowData } from "@tanstack/react-table";
+
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 
 import {
   utilizationFilterFn,
@@ -23,7 +25,7 @@ import {
 const rowReporting = (fraction: number | null | undefined) =>
   ({
     getValue: () => fraction,
-  }) as unknown as Row<unknown>;
+  }) as unknown as Row<UniversalTableFeatures, RowData>;
 
 const keeps = (fraction: number | null | undefined, percent: number) =>
   utilizationFilterFn(rowReporting(fraction), "cpuPercent", percent);

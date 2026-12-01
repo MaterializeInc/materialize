@@ -26,7 +26,13 @@ import {
   Tr,
   useTheme,
 } from "@chakra-ui/react";
-import { flexRender, Header, Row, SortDirection } from "@tanstack/react-table";
+import {
+  flexRender,
+  Header,
+  Row,
+  RowData,
+  SortDirection,
+} from "@tanstack/react-table";
 import React from "react";
 
 import {
@@ -38,6 +44,7 @@ import {
 import { MaterializeTheme } from "~/theme";
 import { viewportOverflowModifier } from "~/theme/components/Popover";
 
+import { UniversalTableFeatures } from "./tableFeatures";
 import { UniversalTableProps } from "./tableTypes";
 
 const SKELETON_ROW_COUNT = 5;
@@ -53,10 +60,10 @@ const SortIndicator = ({ direction }: { direction: SortDirection | false }) => {
   );
 };
 
-const ColumnFilterTrigger = <TData,>({
+const ColumnFilterTrigger = <TData extends RowData>({
   header,
 }: {
-  header: Header<TData, unknown>;
+  header: Header<UniversalTableFeatures, TData, unknown>;
 }) => {
   const { colors } = useTheme<MaterializeTheme>();
   const renderFilter = header.column.columnDef.meta?.renderFilter;
@@ -105,10 +112,10 @@ const ColumnFilterTrigger = <TData,>({
   );
 };
 
-const ColumnHeader = <TData,>({
+const ColumnHeader = <TData extends RowData>({
   header,
 }: {
-  header: Header<TData, unknown>;
+  header: Header<UniversalTableFeatures, TData, unknown>;
 }) => {
   const tooltip = header.column.columnDef.meta?.tooltip;
   const canSort = header.column.getCanSort();
@@ -190,7 +197,7 @@ const ParentRowCaret = ({
   </IconButton>
 );
 
-const BodyRow = <TData,>({
+const BodyRow = <TData extends RowData>({
   row,
   onRowClick,
   rowSx,
@@ -199,7 +206,7 @@ const BodyRow = <TData,>({
   expandLabel,
   isGroupTable,
 }: {
-  row: Row<TData>;
+  row: Row<UniversalTableFeatures, TData>;
   onRowClick?: (row: TData) => void;
   rowSx?: UniversalTableProps<TData>["rowSx"];
   // callers can pass in a callback that returns a class name for each row.
@@ -307,7 +314,7 @@ const LoadingRows = ({
   </>
 );
 
-export const UniversalTable = <TData,>({
+export const UniversalTable = <TData extends RowData>({
   table,
   variant = "linkable",
   onRowClick,

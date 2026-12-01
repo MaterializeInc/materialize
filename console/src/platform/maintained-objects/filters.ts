@@ -13,6 +13,7 @@ import {
   MAINTAINED_OBJECT_LIST_TYPES,
   MaintainedObjectListType,
 } from "~/api/materialize/maintained-objects/constants";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { snapshotting } from "~/platform/connectors/utils";
 
 import {
@@ -72,7 +73,11 @@ export const bucketForHydration = (
 /** Filter rows where `extract(row)` is one of the selected values. */
 export const arrayMatchFilter =
   <T>(extract: (row: MaintainedObjectListItem) => T | null | undefined) =>
-  (row: Row<MaintainedObjectListItem>, _id: string, selected: T[]) => {
+  (
+    row: Row<UniversalTableFeatures, MaintainedObjectListItem>,
+    _id: string,
+    selected: T[],
+  ) => {
     if (!selected?.length) return true;
     const value = extract(row.original);
     return value != null && selected.includes(value);
@@ -153,7 +158,7 @@ export const statusBucketForRow = (
 export const statusFilterFn = arrayMatchFilter<string>(statusBucketForRow);
 
 export const freshnessFilterFn = (
-  row: Row<MaintainedObjectListItem>,
+  row: Row<UniversalTableFeatures, MaintainedObjectListItem>,
   _id: string,
   thresholdSeconds: number,
 ) => {

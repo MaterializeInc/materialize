@@ -35,6 +35,7 @@ import DeleteObjectModal from "~/components/DeleteObjectModal";
 import OverflowMenu, { OVERFLOW_BUTTON_WIDTH } from "~/components/OverflowMenu";
 import SideDrawer from "~/components/SideDrawer";
 import StatusPill from "~/components/StatusPill";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
 import TextLink from "~/components/TextLink";
@@ -282,17 +283,20 @@ const ReplicaStatusCell = ({ row }: ReplicaStatusCellProps) => {
   return <StatusPill status="unknown" colorScheme="gray" />;
 };
 
-const replicaColumnHelper = createColumnHelper<ReplicaRow>();
+const replicaColumnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  ReplicaRow
+>();
 
-const replicaColumns = [
+const replicaColumns = replicaColumnHelper.columns([
   replicaColumnHelper.accessor("name", {
     header: "Replica",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
   }),
   replicaColumnHelper.accessor((row) => row.size ?? "", {
     id: "size",
     header: "Size",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
   }),
   replicaColumnHelper.display({
     id: "status",
@@ -328,7 +332,7 @@ const replicaColumns = [
     enableSorting: false,
     size: OVERFLOW_BUTTON_WIDTH,
   }),
-];
+]);
 
 interface ReplicasPanelProps {
   cluster: Cluster;

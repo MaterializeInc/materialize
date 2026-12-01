@@ -8,34 +8,34 @@
 // by the Apache License, Version 2.0.
 
 import {
-  ColumnDef,
   ColumnFiltersState,
   ExpandedState,
-  getCoreRowModel,
-  getExpandedRowModel,
-  getFilteredRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
   OnChangeFn,
   PaginationState,
+  RowData,
   SortingState,
   TableOptions,
-  useReactTable,
+  useTable,
 } from "@tanstack/react-table";
 import React from "react";
+
+import {
+  UniversalTableFeatures,
+  universalTableFeatures,
+} from "./tableFeatures";
 
 const DEFAULT_PAGE_SIZE = 25;
 
 /**
- * Thin wrapper around TanStack's `useReactTable` with sensible defaults
+ * Thin wrapper around TanStack's `useTable` with sensible defaults
  * for sorting, filtering, and pagination row models. Pass any TanStack
  * option directly; this hook does not introduce custom `enable*`
  * wrapper props.
  *
- * @see https://tanstack.com/table/v8/docs/api/core/table
+ * @see https://tanstack.com/table/latest/docs/api/core/table
  */
-export const useUniversalTable = <TData>(
-  options: Omit<TableOptions<TData>, "getCoreRowModel"> & {
+export const useUniversalTable = <TData extends RowData>(
+  options: Omit<TableOptions<UniversalTableFeatures, TData>, "features"> & {
     /** Convenience shorthand for `initialState.sorting`. */
     initialSorting?: SortingState;
     /** Convenience shorthand for `initialState.pagination.pageSize`. Defaults to 25. */
@@ -89,14 +89,9 @@ export const useUniversalTable = <TData>(
     resetPageIndex();
   };
 
-  const table = useReactTable({
+  const table = useTable({
     ...tableOptions,
-    columns: tableOptions.columns as ColumnDef<TData, unknown>[],
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getExpandedRowModel: getExpandedRowModel(),
+    features: universalTableFeatures,
     globalFilterFn: tableOptions.globalFilterFn ?? "includesString",
     state: {
       sorting,
@@ -115,6 +110,12 @@ export const useUniversalTable = <TData>(
     // the user back to page 1. Auto-reset only fires when the user
     // explicitly changes filters/sorts via TanStack's defaults.
     autoResetPageIndex: tableOptions.autoResetPageIndex ?? false,
+    // TanStack would otherwise reset `expanded` whenever `data` is replaced,
+    // collapsing every group the user opened on each background refresh.
+    autoResetExpanded: tableOptions.autoResetExpanded ?? false,
+    // Shift-clicking a row checkbox toggles that row alone. TanStack's default
+    // selects the whole range from the previously toggled row.
+    enableRowRangeSelection: tableOptions.enableRowRangeSelection ?? false,
     // Page size counts group rows only. `false` defers child-row expansion
     // to the pagination model so children render on their parent's page.
     // With manualPagination that model is bypassed entirely, so expansion
@@ -150,7 +151,7 @@ export const useUniversalTable = <TData>(
   // NOTE: skipped under `manualPagination`, where the page count comes from the
   // caller and -1 means "not known yet" rather than "no pages".
   const pageCount = table.getPageCount();
-  const { pageIndex } = table.getState().pagination;
+  const { pageIndex } = table.state.pagination;
   React.useLayoutEffect(() => {
     if (tableOptions.manualPagination || pageCount < 1) return;
     if (pageIndex > pageCount - 1) {

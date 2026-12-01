@@ -7,15 +7,16 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Row } from "@tanstack/react-table";
+import { Row, RowData } from "@tanstack/react-table";
 
 import { sortingFunctions } from "./tableColumnBuilders";
+import { UniversalTableFeatures } from "./tableFeatures";
 
 // Helper to create a minimal Row-like object for testing sorting
 const mockRow = (values: Record<string, unknown>) =>
   ({
     getValue: (columnId: string) => values[columnId],
-  }) as unknown as Row<unknown>;
+  }) as unknown as Row<UniversalTableFeatures, RowData>;
 
 describe("sortingFunctions.nullsLast", () => {
   const sort = sortingFunctions.nullsLast;

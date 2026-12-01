@@ -37,6 +37,7 @@ import { createNamespace } from "~/api/materialize";
 import { OUTDATED_THRESHOLD_SECONDS } from "~/api/materialize/cluster/materializationLag";
 import StatusPill, { ConnectorStatusPill } from "~/components/StatusPill";
 import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { TableSearch } from "~/components/Table/TableSearch";
 import { UniversalTable } from "~/components/Table/UniversalTable";
@@ -313,13 +314,16 @@ export const StatusCell = ({
   );
 };
 
-const columnHelper = createColumnHelper<MaintainedObjectListItem>();
+const columnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  MaintainedObjectListItem
+>();
 
-const columns = [
+const columns = columnHelper.columns([
   columnHelper.accessor("name", {
     id: "name",
     header: "Object Name",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     cell: (info) => <ObjectNameCell row={info.row.original} />,
     meta: {
       minWidth: { md: "280px", sm: "auto" },
@@ -329,7 +333,7 @@ const columns = [
   columnHelper.accessor("objectType", {
     id: "objectType",
     header: "Object Type",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     filterFn: objectTypeFilterFn,
     cell: (info) => (
       <Text textStyle="text-ui-reg">{info.getValue() ?? "-"}</Text>
@@ -341,7 +345,7 @@ const columns = [
   columnHelper.accessor((row) => row.lag?.ms ?? null, {
     id: "freshness",
     header: "Freshness (pMAX)",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     filterFn: freshnessFilterFn,
     cell: (info) => {
       const meta = info.table.options.meta as MaintainedObjectsTableMeta;
@@ -355,7 +359,7 @@ const columns = [
   columnHelper.accessor((row) => statusBucketForRow(row) ?? null, {
     id: "status",
     header: "Status",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     filterFn: statusFilterFn,
     cell: (info) => {
       const meta = info.table.options.meta as MaintainedObjectsTableMeta;
@@ -375,7 +379,7 @@ const columns = [
   columnHelper.accessor((row) => row.cluster?.name ?? null, {
     id: "clusterName",
     header: "Cluster",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     filterFn: clusterFilterFn,
     cell: (info) => {
       const meta = info.table.options.meta as MaintainedObjectsTableMeta;
@@ -392,7 +396,7 @@ const columns = [
       },
     },
   }),
-];
+]);
 
 export interface MaintainedObjectsProps {
   objects: MaintainedObjectListItem[];
@@ -454,7 +458,7 @@ const MaintainedObjects = ({
     } satisfies MaintainedObjectsTableMeta,
   });
 
-  const tableState = table.getState();
+  const tableState = table.state;
   const urlParamObject = React.useMemo(() => {
     const obj: Record<string, unknown> = {};
     for (const filter of tableState.columnFilters) {

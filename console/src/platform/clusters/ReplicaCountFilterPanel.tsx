@@ -16,14 +16,15 @@ import {
   useTheme,
   VStack,
 } from "@chakra-ui/react";
-import { Column } from "@tanstack/react-table";
+import { Column, RowData } from "@tanstack/react-table";
 import React from "react";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { MaterializeTheme } from "~/theme";
 
-export interface ReplicaCountFilterPanelProps<TData> {
+export interface ReplicaCountFilterPanelProps<TData extends RowData> {
   /** The column to filter, whose `filterFn` must be `replicaCountFilterFn`. */
-  column: Column<TData, unknown>;
+  column: Column<UniversalTableFeatures, TData, unknown>;
 }
 
 /**
@@ -34,7 +35,7 @@ export interface ReplicaCountFilterPanelProps<TData> {
  * an absent filter: clearing the panel and applying 0 both leave every row
  * visible.
  */
-export const ReplicaCountFilterPanel = <TData,>({
+export const ReplicaCountFilterPanel = <TData extends RowData>({
   column,
 }: ReplicaCountFilterPanelProps<TData>) => {
   const { colors } = useTheme<MaterializeTheme>();
