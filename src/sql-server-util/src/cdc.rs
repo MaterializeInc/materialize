@@ -355,9 +355,9 @@ impl<'a, M: SqlServerCdcMetrics> SnapshotFence<'a, M> {
     ) -> Result<Self, SqlServerError> {
         static SAVEPOINT_NAME: &str = "_mz_snap_";
 
-        // While a lock request waits, the locks already taken keep blocking writers to their
-        // tables, so the timeout also bounds how long those writers stall. `LOCK_TIMEOUT` takes
-        // milliseconds as an `int`.
+        // The timeout applies to each lock request. While a request waits, the locks already
+        // taken keep blocking writers to their tables. Those writers can stall for up to the
+        // timeout per remaining lock. `LOCK_TIMEOUT` takes milliseconds as an `int`.
         let lock_timeout_ms = i32::try_from(lock_timeout.as_millis()).unwrap_or(i32::MAX);
         client
             .simple_query(format!(
