@@ -24,6 +24,9 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Cloud: 2026-12-03* <br>
 *Released to Materialize Self-Managed: 2026-12-04* <br>
 
+### The `jq` function {#v26.53-jq-function}
+[`jq`](/sql/functions/jq/) applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`, so per-row logic such as sorting, filtering, or deduplicating a list can be written without subqueries. The function is now enabled by default in Materialize Self-Managed; in Materialize Cloud it stays off by default and is granted per account, so [contact our team](https://materialize.com/support/) to request it. jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view.
+
 ### Improvements {#v26.53-improvements}
 - **Faster `COPY FROM STDIN` for CSV**: `COPY FROM STDIN` decodes each wire frame in one copy and scans a whole CSV row per call instead of returning after every input byte, which loaded 1 GiB of CSV with 1 KiB rows 3.3 times faster, in 3.2 seconds instead of 10.7.
 - **Faster prepared-statement execution**: A portal is no longer re-described on every execution, which removed a full planning pass per `SELECT` or DML and cut about 12% of `environmentd` CPU on a query with 50 bound parameters, and a transaction that runs many statements no longer searches portal names from the start, which made 10,000 single-row inserts in one transaction 75% faster.
