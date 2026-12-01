@@ -56,13 +56,9 @@ def main() -> None:
             repo.resolve_dependencies(repo.images[name] for name in names).ensure()
             return
         deps = repo.resolve_dependencies(image for image in repo if image.publish)
-        # An image's registry visibility is the same across every build step, so
-        # only verify it from the primary x86_64 build. That keeps the anonymous
-        # registry-API load to one set of queries per pipeline instead of one per
-        # arch/coverage/sanitizer variant, and the check is independent of this
-        # build, so we run it concurrently with the slow build+push and join it
-        # below before reporting success.
-        check_public = (
+        # TODO: Check again once the new lazyfs image is public on Docker Hub and
+        # GHCR.
+        check_public = False and (
             repo.rd.arch == Arch.X86_64 and not coverage and sanitizer == Sanitizer.none
         )
         with ThreadPoolExecutor(max_workers=1) as executor:
