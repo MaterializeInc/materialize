@@ -9221,6 +9221,43 @@ fn test_pinned_plans_dir() {
             "{item} kept its pinned plan, which predates the index:\n{plan}"
         );
     }
+    // The catalog's plans above could disagree with what compute runs, so
+    // check the dependencies compute reports too. A replanned item would
+    // depend on `t1_a`, as the control does.
+    let tables = BTreeSet::from([global_id(&mut client, "t1"), global_id(&mut client, "t2")]);
+    let t1_a = global_id(&mut client, "t1_a");
+    let mut compute_dependencies = |id: &str| -> BTreeSet<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: BTreeSet<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert!(
+        compute_dependencies(&control).contains(&t1_a),
+        "the replanned control reads t1_a in compute"
+    );
+    for id in [&mv, &idx] {
+        assert_eq!(
+            compute_dependencies(id),
+            tables,
+            "{id} runs its pinned plan in compute"
+        );
+    }
     client.batch_execute("INSERT INTO t2 VALUES (1)").unwrap();
     for (relation, id) in [("mv", &mv), ("v", &idx)] {
         let rows: Vec<i32> = client
