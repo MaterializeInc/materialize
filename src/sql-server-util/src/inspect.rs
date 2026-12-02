@@ -987,29 +987,36 @@ pub fn snapshot(
     client.query_streaming(query, &[])
 }
 
-/// Returns the total number of rows present in the specified table.
+/// Returns an estimate of the number of rows in the specified table.
+///
+/// The estimate comes from catalog metadata, so it does not wait on open upstream
+/// transactions and can include their uncommitted rows.
 pub async fn snapshot_size(
     client: &mut Client,
     schema: &str,
     table: &str,
 ) -> Result<usize, SqlServerError> {
-    let query = format!(
-        "SELECT COUNT(*) FROM {schema_name}.{table_name};",
-        schema_name = quote_identifier(schema),
-        table_name = quote_identifier(table)
-    );
-    let result = client.query(query, &[]).await?;
+    // `index_id` 0 is the heap and 1 is the clustered index. Each holds every row once,
+    // and nonclustered indexes would count the rows again.
+    static SNAPSHOT_SIZE_QUERY: &str = "SELECT SUM(p.rows) \
+        FROM sys.partitions p \
+        JOIN sys.tables t ON t.object_id = p.object_id \
+        JOIN sys.schemas s ON s.schema_id = t.schema_id \
+        WHERE s.name = @P1 AND t.name = @P2 AND p.index_id IN (0, 1);";
+    let result = client
+        .query(SNAPSHOT_SIZE_QUERY, &[&schema, &table])
+        .await?;
 
     match &result[..] {
-        [row] => match row.try_get::<i32, _>(0)? {
+        [row] => match row.try_get::<i64, _>(0)? {
             Some(count @ 0..) => Ok(usize::try_from(count).expect("known to fit")),
             Some(negative) => Err(SqlServerError::InvalidData {
-                column_name: "count".to_string(),
+                column_name: "rows".to_string(),
                 error: format!("found negative count: {negative}"),
             }),
             None => Err(SqlServerError::InvalidData {
-                column_name: "count".to_string(),
-                error: "expected a value found NULL".to_string(),
+                column_name: "rows".to_string(),
+                error: format!("no partitions found for {schema}.{table}"),
             }),
         },
         other => Err(SqlServerError::InvariantViolated(format!(
