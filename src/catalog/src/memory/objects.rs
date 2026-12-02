@@ -2136,10 +2136,10 @@ impl CatalogItem {
     /// Collects the identifiers of the objects resolved inside the bodies of the
     /// SQL-defined functions and casts this item calls, transitively.
     ///
-    /// These are not dependencies, and [`CatalogItem::uses`] leaves them out:
-    /// the body of a builtin function may reference objects, including
-    /// unstable ones, that its callers do not depend on in any user-visible
-    /// way. Pinning reads them, because planning inlines those bodies.
+    /// [`CatalogItem::uses`] includes the relations these bodies read, but
+    /// leaves out the functions and types they name, including unstable ones,
+    /// which callers do not depend on in any user-visible way. Pinning reads
+    /// them, because planning inlines those bodies.
     pub fn function_body_references(&self) -> &ResolvedIds {
         static EMPTY: LazyLock<ResolvedIds> = LazyLock::new(ResolvedIds::empty);
         match self {

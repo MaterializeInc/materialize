@@ -1094,6 +1094,7 @@ async fn pin_rejects_builtin_relations() {
     const ZONES: u64 = 3;
     const THROUGH_VIEW: u64 = 4;
     const BUILTIN_TABLE: u64 = 5;
+    const IN_FUNCTION_BODY: u64 = 6;
     Catalog::with_debug(|mut catalog| async move {
         // `mz_timezone_names` reads no collection, so no import betrays it.
         create_item(
@@ -1131,11 +1132,23 @@ async fn pin_rejects_builtin_relations() {
              SELECT \"name\" FROM \"mz_catalog\".\"mz_tables\"",
         )
         .await;
+        // The body of `pg_get_userbyid` reads `mz_roles`, and the NULL
+        // argument lets constant folding remove that read.
+        create_item(
+            &mut catalog,
+            IN_FUNCTION_BODY,
+            "in_function_body",
+            "CREATE MATERIALIZED VIEW \"materialize\".\"public\".\"in_function_body\" \
+             IN CLUSTER \"quickstart\" AS \
+             SELECT \"pg_catalog\".\"pg_get_userbyid\"(NULL::\"pg_catalog\".\"oid\")",
+        )
+        .await;
         let state = catalog.state();
         for (id, relation) in [
             (DIRECT, "mz_catalog.mz_timezone_names"),
             (THROUGH_VIEW, "mz_catalog.mz_timezone_names"),
             (BUILTIN_TABLE, "mz_catalog.mz_tables"),
+            (IN_FUNCTION_BODY, "mz_catalog.mz_roles"),
         ] {
             let export = GlobalId::User(id);
             assert_eq!(
