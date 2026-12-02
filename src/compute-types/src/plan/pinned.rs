@@ -57,7 +57,7 @@ use itertools::Itertools;
 use mz_expr::{Id, MfpPlan, MirScalarExpr};
 use mz_ore::soft_assert_or_log;
 use mz_repr::refresh_schedule::RefreshSchedule;
-use mz_repr::{GlobalId, RelationDesc, ReprRelationType, SqlRelationType};
+use mz_repr::{CatalogItemId, GlobalId, RelationDesc, ReprRelationType, SqlRelationType};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use timely::progress::Antichain;
@@ -530,6 +530,9 @@ pub trait InstantiationContext {
     fn materialized_view(&self, id: GlobalId) -> Option<MaterializedViewInfo>;
     /// The metric sink exported under `id`.
     fn metric_sink(&self, id: GlobalId) -> Option<MetricSinkInfo>;
+    /// The catalog item `id` names. Altering an item can give it a new
+    /// `GlobalId`, and its older ids keep naming it.
+    fn item_id(&self, id: GlobalId) -> Option<CatalogItemId>;
     /// A transient id no other dataflow in this process uses.
     fn allocate_transient_id(&self) -> GlobalId;
 }
@@ -703,6 +706,16 @@ impl PinnedDataflow {
             rebuilt_source_imports.insert(id, import);
         }
 
+        // `APPLY REPLACEMENT` moves an index's `on` to the materialized view's
+        // new id, while a plan pinned before it names the old id, which still
+        // names the same item.
+        let same_item = |pinned: GlobalId, catalog: GlobalId| {
+            pinned == catalog
+                || ctx
+                    .item_id(pinned)
+                    .is_some_and(|item| ctx.item_id(catalog) == Some(item))
+        };
+
         let mut rebuilt_index_imports = BTreeMap::new();
         for (id, import) in index_imports {
             let PinnedIndexImport {
@@ -715,7 +728,7 @@ impl PinnedDataflow {
                 .index(id)
                 .ok_or(InstantiateError::MissingCatalogItem { id, kind: "index" })?;
             let key: Vec<MirScalarExpr> = key.iter().map(MirScalarExpr::from).collect();
-            if info.on != on_id {
+            if !same_item(on_id, info.on) {
                 return Err(InstantiateError::ImportDrift {
                     id,
                     detail: format!("pinned on {on_id}, catalog says {}", info.on),
@@ -749,7 +762,7 @@ impl PinnedDataflow {
             let info = ctx
                 .index(id)
                 .ok_or(InstantiateError::MissingCatalogItem { id, kind: "index" })?;
-            if info.on != on {
+            if !same_item(on, info.on) {
                 return Err(InstantiateError::ExportDrift {
                     id,
                     detail: format!("pinned on {on}, catalog says {}", info.on),
