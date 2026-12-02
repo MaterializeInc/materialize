@@ -13,7 +13,7 @@
 //! then sends a [`RewindRequest`] per export, which tells the replication operator to retract
 //! the changes the snapshot already contains.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -160,6 +160,23 @@ pub(crate) fn render<'scope>(
                 capture_instance_to_snapshot.keys().map(|i| i.as_ref()),
             )
             .await?;
+
+            // The query returns only the capture instances whose table it finds. An export
+            // without a snapshot gets no rewind request, and replication starts past its
+            // initial rows.
+            let found: BTreeSet<&str> = snapshot_tables
+                .iter()
+                .map(|table| &*table.capture_instance.name)
+                .collect();
+            let missing = capture_instance_to_snapshot
+                .keys()
+                .filter(|instance| !found.contains(&***instance))
+                .join(", ");
+            if !missing.is_empty() {
+                return Err(TransientError::Generic(anyhow::anyhow!(
+                    "no upstream table found for capture instances: {missing}"
+                )));
+            }
 
             // We first calculate all the total rows we need to fetch across all tables. Since this
             // happens outside the snapshot transaction the totals might be off, so we won't assert
