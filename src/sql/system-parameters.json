@@ -1222,7 +1222,7 @@
     {
       "name": "enable_jq",
       "typeName": "boolean",
-      "default": "on",
+      "default": "off",
       "description": "Whether the jq function is allowed (Materialize).",
       "scope": "environment",
       "userVisible": false,
