@@ -27,6 +27,11 @@ import {
 
 import { EnvironmentNotReadyRoutes } from "./EnvironmentNotReadyRoutes";
 
+const mockFlags = vi.hoisted((): Record<string, boolean> => ({}));
+vi.mock("~/hooks/useFlags", () => ({
+  useFlags: () => mockFlags,
+}));
+
 const renderRoutes = (
   initialRouterEntries: string[],
   initializeState: InitializeStateFn = ({ set }) =>
@@ -45,6 +50,7 @@ describe("EnvironmentNotReadyRoutes", () => {
   afterEach(() => {
     server.resetHandlers();
     vi.clearAllMocks();
+    delete mockFlags["byoc-setup-cdx-22"];
   });
 
   it("shows the region selector on the enable-region route", async () => {
@@ -86,6 +92,28 @@ describe("EnvironmentNotReadyRoutes", () => {
       "href",
       expect.stringContaining("billing"),
     );
+  });
+
+  it("offers Bring Your Own Cloud next to the region selector", async () => {
+    mockFlags["byoc-setup-cdx-22"] = true;
+    await renderRoutes(["/enable-region"]);
+
+    expect(
+      await screen.findByRole("link", { name: "Bring Your Own Cloud" }),
+    ).toHaveAttribute("href", "/byoc");
+  });
+
+  it("leaves Bring Your Own Cloud out while its flag is off", async () => {
+    await renderRoutes(["/enable-region"]);
+
+    expect(
+      await screen.findByText(
+        "Where would you like to run your Materialize environment?",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "Bring Your Own Cloud" }),
+    ).not.toBeInTheDocument();
   });
 
   it("redirects the root path directly to enable-region", async () => {

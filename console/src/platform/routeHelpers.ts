@@ -203,3 +203,9 @@ export const SUPPORT_TICKET_PATH = `${SUPPORT_PAGE_PATH}/tickets/:ticketId`;
 
 export const supportTicketPath = (ticketId: string) =>
   `${SUPPORT_PAGE_PATH}/tickets/${encodeURIComponent(ticketId)}`;
+
+/** The account-level page listing the organization's BYOC stacks. */
+export const BYOC_PATH = "/byoc";
+
+/** The setup wizard for a new BYOC stack. */
+export const BYOC_NEW_STACK_PATH = `${BYOC_PATH}/new`;

@@ -10,17 +10,18 @@
 import { HStack, Spinner, Text, useTheme, VStack } from "@chakra-ui/react";
 import { useAtom, useAtomValue } from "jotai";
 import React from "react";
-import { Navigate } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 
 import { hasDatabaseAccessPermission } from "~/api/auth";
 import ErrorBox from "~/components/ErrorBox";
 import { RegionSelectorForm } from "~/components/RegionSelectorForm";
 import TextLink from "~/components/TextLink";
 import { User } from "~/external-library-wrappers/frontegg";
+import { useFlags } from "~/hooks/useFlags";
 import docUrls from "~/mz-doc-urls.json";
 import CreateEnvironmentButton from "~/platform/environment-not-ready/CreateEnvironmentButton";
 import useCreateEnvironment from "~/platform/environment-not-ready/useCreateEnvironment";
-import { homePagePath } from "~/platform/routeHelpers";
+import { BYOC_PATH, homePagePath } from "~/platform/routeHelpers";
 import { cloudRegionsSelector, regionIdToSlug } from "~/store/cloudRegions";
 import {
   currentRegionIdAtom,
@@ -45,6 +46,7 @@ const EnableRegionContent = ({ user }: { user: User }) => {
   const [currentRegionId] = useAtom(currentRegionIdAtom);
   const [cloudRegions] = useAtom(cloudRegionsSelector);
   const isOrganizationBlocked = useAtomValue(isCurrentOrganizationBlockedAtom);
+  const flags = useFlags();
 
   const availableRegions = Array.from(cloudRegions.keys());
 
@@ -134,6 +136,14 @@ const EnableRegionContent = ({ user }: { user: User }) => {
               user={user}
             />
           </HStack>
+          {flags["byoc-setup-cdx-22"] && (
+            <Text textStyle="text-base" color={colors.foreground.secondary}>
+              Want to run Materialize in your own cloud account?{" "}
+              <TextLink as={Link} to={BYOC_PATH}>
+                Bring Your Own Cloud
+              </TextLink>
+            </Text>
+          )}
         </VStack>
       </VStack>
     );
