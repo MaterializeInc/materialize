@@ -2565,6 +2565,47 @@ EXECUTE lag_record_default(ROW(NULL::int, NULL::int))
 1  (,)
 3  (,)
 
+# A hoisted range default and a hoisted jsonb scalar default over a unique input (`on_unique`).
+query IT
+SELECT a, (lag(int4range(a, a + 1), 1, '[0,1)'::int4range) OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT DISTINCT a FROM t_rec) ORDER BY a
+----
+1  [0,1)
+3  [0,1)
+
+query IT
+SELECT a, (lag(j, 1, '1') OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT a, min(j::text)::jsonb AS j FROM t_rec GROUP BY a) ORDER BY a
+----
+1  1
+3  1
+
+# An array default stays per row, a range default is hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(ARRAY[a], 1, ARRAY[0]) OVER (ORDER BY a), lag(int4range(a, a + 1), 1, '[0,1)') OVER (ORDER BY a) FROM t_rec
+----
+Explained Query:
+  Project (#4, #3)
+    Map (record_get[0](#1), record_get[0](#2), record_get[1](#2))
+      FlatMap unnest_list(#0{fused_value_window_func})
+        Reduce aggregates=[fused_value_window_func[lag[offset=1, default=[0,1), order_by=[#0{a} asc nulls_last]], lag[order_by=[#0{a} asc nulls_last]] order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(int4range(#0{a}, (#0{a} + 1), "[)"), row(array[#0{a}], 1, {0}))), #0{a}))]
+          ReadStorage materialize.public.t_rec
+
+Source materialize.public.t_rec
+
+Target cluster: quickstart
+
+EOF
+
+# Scalar bound parameters are hoisted too.
+statement ok
+PREPARE lag_scalar_params AS SELECT a, lag(a, $1, $2) OVER (ORDER BY a) FROM t_rec ORDER BY a
+
+query II
+EXECUTE lag_scalar_params(1, -1)
+----
+1  -1
+3  1
+
 statement ok
 DROP TABLE t_rec_n;
 
