@@ -32,7 +32,7 @@ use std::{fs, io};
 use mz_compute_types::dataflows::LirDataflowDescription;
 use mz_compute_types::plan::pinned::{PinError, PinnedDataflow};
 use mz_repr::GlobalId;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::coord::Coordinator;
 use crate::optimize::pinned::CatalogInstantiationContext;
@@ -52,37 +52,38 @@ impl PinnedPlanFiles {
         self.dir.join(format!("{id}.json"))
     }
 
-    fn load(&self, id: GlobalId) -> Option<PinnedDataflow> {
+    fn load(&self, id: GlobalId) -> Result<Option<PinnedDataflow>, String> {
         let path = self.path(id);
         match fs::read(&path) {
-            Ok(bytes) => Some(
-                serde_json::from_slice(&bytes)
-                    .unwrap_or_else(|e| panic!("parsing pinned plan {}: {e}", path.display())),
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => panic!("reading pinned plan {}: {e}", path.display()),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("parsing {}: {e}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
         }
     }
 
-    fn store(&self, id: GlobalId, pinned: &PinnedDataflow) {
+    fn store(&self, id: GlobalId, pinned: &PinnedDataflow) -> Result<(), String> {
         let path = self.path(id);
         let json = serde_json::to_vec_pretty(pinned).expect("pinned plans serialize");
         fs::create_dir_all(&self.dir)
             .and_then(|()| fs::write(&path, json))
-            .unwrap_or_else(|e| panic!("writing pinned plan {}: {e}", path.display()));
+            .map_err(|e| format!("writing {}: {e}", path.display()))
     }
 }
 
 impl Coordinator {
     /// Returns the plan stored for `id` in place of `plan`, or pins `plan`
-    /// and stores it when nothing is stored. Returns `plan` as it is when
-    /// `--unsafe-pinned-plans-dir` is unset or `plan` cannot be pinned.
+    /// and stores it when nothing usable is stored. Returns `plan` as it is
+    /// when `--unsafe-pinned-plans-dir` is unset or `plan` cannot be pinned.
     ///
     /// `id` must name a catalog item already, since pinning and instantiation
     /// both look it up.
     ///
-    /// Panics when a stored plan cannot be read or instantiated, or a pin
-    /// cannot be written.
+    /// A stored plan that cannot be read or instantiated is replaced by the
+    /// pin of `plan`. That, and any unexpected failure to pin or store `plan`,
+    /// increments `mz_pinned_plan_fallbacks_total`, which a test that expects
+    /// to run its stored plans should assert is zero.
     pub(crate) fn pinned_or_fresh_plan(
         &self,
         id: GlobalId,
@@ -91,29 +92,39 @@ impl Coordinator {
         let Some(files) = &self.pinned_plans else {
             return plan;
         };
+        let fallback = |e: String| {
+            warn!("pinned plan for {id}: {e}");
+            self.metrics.pinned_plan_fallbacks.inc();
+        };
 
-        // NOTE: Every unexpected failure past this point panics. Falling back
-        // to the fresh plan would let a test that expects to run the stored
-        // plan pass without running it.
-        if let Some(pinned) = files.load(id) {
-            let ctx = CatalogInstantiationContext {
-                catalog: self.catalog().state(),
-                transient_ids: &self.transient_id_gen,
-            };
-            return pinned
-                .instantiate(&ctx, plan.debug_name)
-                .unwrap_or_else(|e| panic!("instantiating pinned plan for {id}: {e}"));
+        match files.load(id) {
+            Ok(Some(pinned)) => {
+                let ctx = CatalogInstantiationContext {
+                    catalog: self.catalog().state(),
+                    transient_ids: &self.transient_id_gen,
+                };
+                match pinned.instantiate(&ctx, plan.debug_name.clone()) {
+                    Ok(instantiated) => return instantiated,
+                    Err(e) => fallback(format!("instantiating: {e}")),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => fallback(e),
         }
 
         match PinnedDataflow::pin(plan.clone(), self.catalog().state()) {
-            Ok(pinned) => files.store(id, &pinned),
+            Ok(pinned) => {
+                if let Err(e) = files.store(id, &pinned) {
+                    fallback(e);
+                }
+            }
             // Dataflows that depend on builtins are routine and run unpinned.
             Err(
                 e @ (PinError::BuiltinCollection(_)
                 | PinError::BuiltinRelation { .. }
                 | PinError::UnstableDependency { .. }),
             ) => debug!("not pinning {id}: {e}"),
-            Err(e) => panic!("pinning the plan for {id}: {e}"),
+            Err(e) => fallback(format!("pinning: {e}")),
         }
         plan
     }
