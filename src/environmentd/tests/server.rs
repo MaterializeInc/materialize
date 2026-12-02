@@ -9228,3 +9228,69 @@ fn test_pinned_plans_dir() {
         );
     }
 }
+
+/// After `APPLY REPLACEMENT`, an index on the materialized view keeps its
+/// pinned plan, which names the view's id from before the apply, and serves the
+/// replacement's output, including on new input.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_survive_apply_replacement() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        );
+    let rows = |client: &mut postgres::Client| -> Vec<(i32, i32)> {
+        client
+            .query("SELECT a, b FROM tgt ORDER BY a", &[])
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+
+    {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for statement in [
+            "CREATE TABLE t (a int, b int)",
+            "INSERT INTO t VALUES (1, 1)",
+            "CREATE MATERIALIZED VIEW tgt AS SELECT a, b FROM t",
+            "CREATE INDEX tgt_i ON tgt (a)",
+            "CREATE REPLACEMENT MATERIALIZED VIEW r FOR tgt AS SELECT a, b + 1 AS b FROM t",
+            "ALTER MATERIALIZED VIEW tgt APPLY REPLACEMENT r",
+        ] {
+            client.batch_execute(statement).unwrap();
+        }
+        assert_eq!(rows(&mut client), [(1, 2)]);
+    }
+
+    let server = harness.start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    assert_eq!(
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        ),
+        0,
+        "every item ran its pinned plan"
+    );
+    let plan: String = client
+        .query_one("EXPLAIN SELECT a, b FROM tgt", &[])
+        .unwrap()
+        .get(0);
+    assert!(plan.contains("tgt_i"), "the index serves the read:\n{plan}");
+    client.batch_execute("INSERT INTO t VALUES (2, 2)").unwrap();
+    assert_eq!(
+        rows(&mut client),
+        [(1, 2), (2, 3)],
+        "the pinned index serves the replacement's output, including on new input"
+    );
+}
