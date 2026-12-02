@@ -1756,7 +1756,7 @@ class Repository:
             default=Arch.host(),
             help="the CPU architecture to build for",
             type=_parse_arch,
-            metavar="{" + ",".join(m.value for m in Arch) + "}",
+            choices=list(Arch),
         )
         parser.add_argument(
             "--image-registry",

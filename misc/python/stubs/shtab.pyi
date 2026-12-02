@@ -9,10 +9,19 @@
 
 from argparse import ArgumentParser
 
+SUPPORTED_SHELLS: list[str]
+FILE: dict[str, str]
+
 def add_argument_to(
     parser: ArgumentParser,
     option_string: str | list[str] = ...,
     help: str = ...,
     parent: ArgumentParser | None = ...,
-    preamble: str = ...,
+    preamble: str | dict[str, str] = ...,
 ) -> None: ...
+def complete(
+    parser: ArgumentParser,
+    shell: str = ...,
+    *,
+    preamble: str | dict[str, str] = ...,
+) -> str: ...
