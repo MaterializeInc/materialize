@@ -84,7 +84,7 @@ steps:
         depends_on: antithesis
         timeout_in_minutes: 180
         agents:
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         coverage: skip
         sanitizer: skip
         branches: "main"
@@ -683,7 +683,7 @@ steps:
           composition: sql-server-cdc
           run: azure
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand
     skip: "https://linear.app/materializeinc/issue/SS-552"
 
   - id: http-auth
@@ -1093,7 +1093,7 @@ steps:
               limit: 1
         agents:
           # Because of scratch-aws-access
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/scratch-aws-access: ~
           - ./ci/plugins/mzcompose:
@@ -1121,7 +1121,7 @@ steps:
               limit: 1
         agents:
           # Because of scratch-aws-access
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/scratch-aws-access: ~
           - ./ci/plugins/mzcompose:
@@ -1148,7 +1148,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # because of GCP access
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/mzcompose:
               composition: gcp
@@ -1682,7 +1682,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # Requires LAUNCHDARKLY_API_TOKEN
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/mzcompose:
               composition: launchdarkly
@@ -1693,7 +1693,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # Requires LAUNCHDARKLY_API_TOKEN
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/mzcompose:
               composition: launchdarkly-flag-consistency
@@ -1721,7 +1721,7 @@ steps:
       concurrency: 1
       concurrency_group: 'cloud-canary'
       agents:
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       plugins:
         - ./ci/plugins/mzcompose:
             composition: cloud-canary
@@ -1735,7 +1735,7 @@ steps:
       concurrency_group: 'mz-e2e-test'
       agents:
         # Requires real Mz access, CONFLUENT_CLOUD_QA_CANARY_KAFKA_USERNAME, etc.
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       plugins:
         - ./ci/plugins/mzcompose:
             composition: mz-e2e

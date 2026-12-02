@@ -143,6 +143,14 @@ ERROR_RE = re.compile(
     re.VERBOSE | re.MULTILINE,
 )
 
+# An Antithesis failure of ERROR_RE that links its report, as
+# test/antithesis-results prints it.
+ANTITHESIS_FAILURE_RE = re.compile(
+    r"---------- ANTITHESIS FAILURE START ----------\n(?P<body>.*)\n"
+    r"report: (?P<report>https://\S+)\n---------- ANTITHESIS FAILURE END ----------",
+    re.DOTALL,
+)
+
 # Panics are multiline and our log lines of multiple services are interleaved,
 # making them complex to handle in regular expressions, thus handle them
 # separately.
@@ -292,6 +300,7 @@ class ObservedError(ObservedBaseError):
     max_error_length: int = 10000
     max_details_length: int = 10000
     occurrences: int = 1
+    report_url: str | None = None
 
     def error_message_as_markdown(self) -> str:
         message = self.error_message
@@ -306,6 +315,12 @@ class ObservedError(ObservedBaseError):
             return ""
 
         return f"\n{format_message_as_code_block(self.error_details, self.max_details_length)}"
+
+    def report_as_markdown(self) -> str:
+        if self.report_url is None:
+            return ""
+
+        return f'\n<a href="{self.report_url}">Report</a>'
 
     def error_message_as_text(self) -> str:
         return crop_text(self.error_message, self.max_error_length)
@@ -362,7 +377,7 @@ class ObservedErrorWithIssue(ObservedError, WithIssue):
 
     def to_markdown(self) -> str:
         ci_failures_url = f"https://ci.dev.materialize.com/#failures?issue={urllib.parse.quote(self._get_issue_id(), safe='')}"
-        return f'<a href="{ci_failures_url}">{self.error_type}</a> <a href="{self.issue_url}">{self.issue_title} ({self._get_issue_presentation()})</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
+        return f'<a href="{ci_failures_url}">{self.error_type}</a> <a href="{self.issue_url}">{self.issue_title} ({self._get_issue_presentation()})</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.report_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
 
 
 @dataclass(kw_only=True, unsafe_hash=True)
@@ -372,7 +387,7 @@ class ObservedErrorWithLocation(ObservedError):
 
     def to_markdown(self) -> str:
         ci_failures_url = f"https://ci.dev.materialize.com/#failures?content={urllib.parse.quote(self.error_message_as_text()[:2000], safe='')}"
-        return f'<a href="{ci_failures_url}">{self.error_type}</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
+        return f'<a href="{ci_failures_url}">{self.error_type}</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.report_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
 
 
 @dataclass(kw_only=True, unsafe_hash=True)
@@ -710,6 +725,7 @@ def annotate_logged_errors(
         location_url: str | None,
         additional_collapsed_error_details_header: str | None = None,
         additional_collapsed_error_details: str | None = None,
+        report_url: str | None = None,
     ):
         search_string = error_message.encode()
         if error_details is not None:
@@ -742,6 +758,7 @@ def annotate_logged_errors(
                             location_url=location_url,
                             additional_collapsed_error_details=additional_collapsed_error_details,
                             additional_collapsed_error_details_header=additional_collapsed_error_details_header,
+                            report_url=report_url,
                         )
                     )
                     already_reported_issue_numbers.add(issue.info["number"])
@@ -774,6 +791,7 @@ def annotate_logged_errors(
                                 location_url=location_url,
                                 additional_collapsed_error_details=additional_collapsed_error_details,
                                 additional_collapsed_error_details_header=additional_collapsed_error_details_header,
+                                report_url=report_url,
                             )
                         )
                         already_reported_issue_numbers.add(issue.info["number"])
@@ -789,6 +807,7 @@ def annotate_logged_errors(
                         internal_error_type="UNKNOWN ERROR",
                         additional_collapsed_error_details=additional_collapsed_error_details,
                         additional_collapsed_error_details_header=additional_collapsed_error_details_header,
+                        report_url=report_url,
                     )
                 )
 
@@ -805,11 +824,18 @@ def annotate_logged_errors(
                     location: str = error.file
                     location_url = None
 
+                message = error.match.decode("utf-8", errors="replace")
+                report_url = None
+                # A link in the code block that shows the message is not
+                # clickable, so the report of an Antithesis failure moves out.
+                if block := ANTITHESIS_FAILURE_RE.fullmatch(message):
+                    message, report_url = block["body"], block["report"]
                 handle_error(
-                    error.match.decode("utf-8", errors="replace"),
+                    message,
                     None,
                     location,
                     location_url,
+                    report_url=report_url,
                 )
             elif isinstance(error, JunitError):
                 if "in Code Coverage" in error.text or "covered" in error.message:
