@@ -1509,7 +1509,10 @@ pub async fn insert_with_deterministic_timestamps(
     // have increased the global timestamp by an unknown amount.
     loop {
         tokio::select! {
-            _ = (&mut write_future) => return Ok(()),
+            result = (&mut write_future) => {
+                result?;
+                return Ok(());
+            },
             _ = timestamp_interval.tick() => {
                 current_ts += 1;
                 *now.lock().expect("lock poisoned") = current_ts;
