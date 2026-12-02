@@ -55,8 +55,8 @@ chrono-tz = { git = "https://github.com/MaterializeInc/chrono-tz.git", rev = "14
 # Waiting on https://github.com/MaterializeInc/serde-value/pull/35.
 serde-value = { git = "https://github.com/MaterializeInc/serde-value.git", rev = "a84c6b71825efaffb332c0d19f18c2bdf9ee7b40" }
 
-rdkafka = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "de1942a14cbacdc8bcd00a4237c4181118c19169" }
-rdkafka-sys = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "de1942a14cbacdc8bcd00a4237c4181118c19169" }
+rdkafka = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "be92f7bddfbef9aa80519a15514e133b61e540a6" }
+rdkafka-sys = { git = "https://github.com/MaterializeInc/rust-rdkafka.git", rev = "be92f7bddfbef9aa80519a15514e133b61e540a6" }
 
 # v0.37.1 plus the upstream rustls verifier fixes for `skip_domain_validation`
 # and `accept_invalid_certs` (blackbeam/mysql_async#408, #409). Drop this patch
