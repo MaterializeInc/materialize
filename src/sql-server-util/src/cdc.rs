@@ -358,10 +358,13 @@ impl<'a, M: SqlServerCdcMetrics> SnapshotFence<'a, M> {
         // The timeout applies to each lock request. While a request waits, the locks already
         // taken keep blocking writers to their tables. Those writers can stall for up to the
         // timeout per remaining lock. `LOCK_TIMEOUT` takes milliseconds as an `int`.
+        //
+        // -10 is the lowest deadlock priority. `LOW` is -5, and a writer that set a priority
+        // below it would be rolled back in place of the fence.
         let lock_timeout_ms = i32::try_from(lock_timeout.as_millis()).unwrap_or(i32::MAX);
         client
             .simple_query(format!(
-                "SET LOCK_TIMEOUT {lock_timeout_ms}; SET DEADLOCK_PRIORITY LOW;"
+                "SET LOCK_TIMEOUT {lock_timeout_ms}; SET DEADLOCK_PRIORITY -10;"
             ))
             .await?;
 
