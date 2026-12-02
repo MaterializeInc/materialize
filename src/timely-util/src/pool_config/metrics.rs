@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 
 use mz_ore::metric;
 use mz_ore::metrics::{ComputedUIntGauge, MakeCollectorOpts, MetricsRegistry};
-use mz_ore::pool::{BackendKind, READ_LATENCY_BUCKETS};
+use mz_ore::pool::{BackendKind, DEPTH_BANDS, READ_LATENCY_BUCKETS};
 
 /// Install the buffer-pool metrics and the columnar chunk work counters into
 /// `registry`. Idempotent. Repeated calls after the first one are no-ops.
@@ -83,6 +83,7 @@ pub fn register(registry: &MetricsRegistry) {
         gauge(registry, metric!(name: "mz_column_pool_extent_file_write_errors_total", help: "File store I/O errors, after which demotion writes are disabled."), |s| s.extent_file_write_errors);
         gauge(registry, metric!(name: "mz_column_pool_extent_file_holes_punched_bytes_total", help: "Bytes of free file store slots returned to the filesystem."), |s| s.extent_file_holes_punched_bytes);
         read_latency_gauges(registry);
+        band_gauges(registry);
         backend_gauges(registry);
         let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
             metric!(
@@ -129,7 +130,7 @@ fn adaptive_gauges(registry: &MetricsRegistry) {
 fn gauge(
     registry: &MetricsRegistry,
     opts: MakeCollectorOpts,
-    field: fn(&mz_ore::pool::PoolStats) -> u64,
+    field: impl Fn(&mz_ore::pool::PoolStats) -> u64 + Send + Sync + 'static,
 ) {
     let _gauge: ComputedUIntGauge = registry.register_computed_gauge(opts, move || {
         crate::pool_config::global_pool_peek()
@@ -165,6 +166,33 @@ fn read_latency_gauges(registry: &MetricsRegistry) {
                     })
                     .unwrap_or(0)
             },
+        );
+    }
+}
+
+/// Registers the extent traffic split by the chunk's depth band, one gauge per
+/// band and direction. The `depth_band` label is the band's depth, and the
+/// last band, labeled with a `+`, holds every deeper chunk.
+fn band_gauges(registry: &MetricsRegistry) {
+    const LABELS: [&str; DEPTH_BANDS] = ["0", "1", "2", "3+"];
+    for (band, label) in LABELS.into_iter().enumerate() {
+        gauge(
+            registry,
+            metric!(
+                name: "mz_column_pool_band_extent_bytes_written_total",
+                help: "Compressed bytes written into extents by chunks of the labeled depth band.",
+                const_labels: {"depth_band" => label}
+            ),
+            move |s| s.extent_bytes_written_by_band[band],
+        );
+        gauge(
+            registry,
+            metric!(
+                name: "mz_column_pool_band_extent_bytes_read_total",
+                help: "Compressed bytes of extents read back while their chunk was evicted, by the chunk's depth band.",
+                const_labels: {"depth_band" => label}
+            ),
+            move |s| s.extent_bytes_read_by_band[band],
         );
     }
 }

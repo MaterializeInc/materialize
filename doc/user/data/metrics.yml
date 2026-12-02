@@ -744,6 +744,20 @@ metrics:
   help: "1 if the buffer pool was configured for the file store and installed on swap instead, else 0. Covers installation only: a store that later disables writes on an I/O error reports through mz_column_pool_extent_file_write_errors_total."
   source: src/timely-util/src/pool_config/metrics.rs
   visibility: internal
+- name: mz_column_pool_band_extent_bytes_read_total
+  help: >-
+    Compressed bytes of extents read back while their chunk was evicted, by the
+    chunk's depth band.
+  labels:
+  - depth_band
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
+- name: mz_column_pool_band_extent_bytes_written_total
+  help: Compressed bytes written into extents by chunks of the labeled depth band.
+  labels:
+  - depth_band
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
 - name: mz_column_pool_budget_bytes
   help: >-
     The resident-bytes budget last applied to the buffer pool, configured or
