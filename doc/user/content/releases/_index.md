@@ -38,6 +38,9 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 - **Read-only root filesystems in Self-Managed deployments**: With the security context enabled, the operator now runs `environmentd`, `clusterd`, `balancerd`, and the Console with `readOnlyRootFilesystem: true`, writing only to dedicated temporary volumes, which clears Trivy KSV-0014 for those pods; upgrading the operator rolls the existing `balancerd` and Console deployments, because their pod templates change.
 - **Self-Managed instances can keep their resource ID across a recreate**: A `Materialize` resource recreated during a restore can carry a `materialize.cloud/last-known-resource-id` annotation so the operator reuses the old resource ID, and so the names derived from it, instead of generating a new one; the operator validates the annotation's format and refuses an ID another resource already holds, and a malformed `materialize.cloud/last-known-active-generation` annotation now fails reconciliation with an error rather than panicking the operator.
 
+### Agent Skills {#v26.53-agent-skills}
+- **mz-debug-freshness and mz-optimize-memory**: Both skills now ask before running `EXPLAIN ANALYZE` and `mz_introspection` reads against a production replica, because those reads run as dataflows on the replica they read and can push the lag of its objects higher for a while, or risk a memory kill near the memory limit.
+
 ### Bug Fixes {#v26.53-bug-fixes}
 - Fixed renaming a view or materialized view being rejected when the destination name appears in the view's own query even though the name was free, and fixed a rename rewriting the input names stored in that query, which left `SHOW CREATE VIEW` displaying an input under the wrong name.
 - Fixed `DELETE ... USING` resolving a reference to the target table at the wrong nesting depth, so a predicate can now refer to the intended target row from inside a subquery.
