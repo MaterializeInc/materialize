@@ -5427,12 +5427,13 @@ dependencies = [
 
 [[package]]
 name = "k8s-controller"
-version = "0.15.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a3b0942b7474d1a2fd03662b6e233ee9d92231dc6b1cd09a0ff757f317ad812"
+checksum = "24521d5a1ad4dfc6a7f6d9a7758919b5d2402ce03554ccfe55b3ca208b4e10e8"
 dependencies = [
  "async-trait",
  "futures",
+ "json-patch",
  "k8s-openapi",
  "kube",
  "kube-runtime",
