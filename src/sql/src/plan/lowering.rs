@@ -1256,7 +1256,7 @@ impl HirScalarExpr {
                                 subquery_map,
                                 context,
                             )?;
-                            let mir_encoded_args = Self::describe_window_args(
+                            let mir_encoded_args = Self::hoist_constant_window_args(
                                 mir_aggr_func,
                                 mir_encoded_args,
                                 &get_inner.typ().column_types,
@@ -1376,12 +1376,12 @@ impl HirScalarExpr {
         })
     }
 
-    /// Moves the `offset` and `default` arguments of a `lag`/`lead` call into the function when
-    /// both fold to literals, see [`mz_expr::ConstantLagLeadArgs`]. Returns the arguments that
-    /// stay encoded per row.
+    /// Hoists the constant `offset` and `default` of each `lag`/`lead` in `mir_aggr_func`, a fused
+    /// call's constituents included, into its `constant_args`, see
+    /// [`mz_expr::ConstantLagLeadArgs`]. Returns the arguments that stay encoded per row.
     ///
     /// `column_types` are the types of the columns that `encoded_args` refers to.
-    fn describe_window_args(
+    fn hoist_constant_window_args(
         mir_aggr_func: &mut AggregateFunc,
         encoded_args: MirScalarExpr,
         column_types: &[ReprColumnType],
@@ -1406,10 +1406,8 @@ impl HirScalarExpr {
                 offset.reduce(column_types);
                 let mut default = default.clone();
                 default.reduce(column_types);
-                // A NULL `offset`, which makes every result NULL, stays per row: it is too
-                // rare to be worth an optional field in `ConstantLagLeadArgs`.
                 let hoisted = match (offset.as_literal(), default.as_literal()) {
-                    (Some(Ok(Datum::Int32(offset))), Some(Ok(default))) => {
+                    (Some(Ok(offset)), Some(Ok(default))) => {
                         mz_expr::ConstantLagLeadArgs::new(offset, default)
                     }
                     _ => None,
@@ -1422,8 +1420,9 @@ impl HirScalarExpr {
                     None => encoded_args,
                 }
             }
-            // Fusion builds the arguments of a fused call as a record with one field per
-            // constituent call, so each field is described against its own function.
+            // Fusion (`transform_hir::fuse_window_functions`) builds the arguments of a fused call
+            // as a record with one field per constituent call, so each field is hoisted against its
+            // own function.
             AggregateFunc::FusedValueWindowFunc { funcs, .. } => match encoded_args {
                 MirScalarExpr::CallVariadic {
                     func: mz_expr::VariadicFunc::RecordCreate(record_create),
@@ -1433,7 +1432,9 @@ impl HirScalarExpr {
                     exprs: exprs
                         .into_iter()
                         .zip_eq(funcs.iter_mut())
-                        .map(|(expr, func)| Self::describe_window_args(func, expr, column_types))
+                        .map(|(expr, func)| {
+                            Self::hoist_constant_window_args(func, expr, column_types)
+                        })
                         .collect(),
                 },
                 encoded_args => {

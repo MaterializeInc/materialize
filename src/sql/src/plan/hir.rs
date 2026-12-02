@@ -807,7 +807,7 @@ impl ValueWindowFunc {
     ) -> mz_expr::AggregateFunc {
         match self {
             // Lag and Lead are fundamentally the same function, just with opposite directions
-            // (`constant_args` is filled in by lowering, see `HirScalarExpr::describe_window_args`)
+            // (`constant_args` is filled in by lowering, see `HirScalarExpr::hoist_constant_window_args`)
             ValueWindowFunc::Lag => mz_expr::AggregateFunc::LagLead {
                 order_by,
                 lag_lead: mz_expr::LagLeadType::Lag,

@@ -691,6 +691,8 @@ where
 ///
 /// lag(x*y, x, null) over (partition by x+y order by x-y, x/y)
 ///
+/// (with a per-row `offset`, so that `EncodedArgs` is the full record, see [`ConstantLagLeadArgs`])
+///
 /// list of:
 /// row(
 ///   row(
@@ -1971,11 +1973,17 @@ impl ConstantLagLeadArgs {
     /// Returns the hoisted form of a constant `offset` and `default`, or `None`
     /// if they must stay in the per-row record.
     ///
-    /// A container `default` (a record, list, array or map) stays per row:
-    /// a hoisted `default` is typed as the `value` argument's type (for example
-    /// in `AggregateExpr::on_unique`), and a container can hold a NULL where
-    /// that type declares a record field non-nullable.
-    pub fn new(offset: i32, default: Datum) -> Option<Self> {
+    /// A NULL `offset`, which makes every result NULL, stays per row, because it
+    /// is too rare to be worth an optional field. A container `default` (a
+    /// record, list, array or map) stays per row, because a hoisted `default` is
+    /// typed as the `value` argument's type (for example in
+    /// `AggregateExpr::on_unique`), and a container can hold a NULL where that
+    /// type declares a record field non-nullable.
+    pub fn new(offset: Datum, default: Datum) -> Option<Self> {
+        let Datum::Int32(offset) = offset else {
+            return None;
+        };
+        // No wildcard arm, so that a new container variant of `Datum` has to be classified here.
         match default {
             Datum::List(_) | Datum::Array(_) | Datum::Map(_) => None,
             Datum::False
@@ -3005,18 +3013,14 @@ impl AggregateFunc {
     }
 
     /// The type of a `lag`/`lead` result, given the `EncodedArgs` part of
-    /// `((OriginalRow, EncodedArgs), OrderByExprs...)`.
+    /// `((OriginalRow, EncodedArgs), OrderByExprs...)` and the call's
+    /// `constant_args` (see [`ConstantLagLeadArgs`]). This is the first field of
+    /// the aggregate's output type. The rest is the original row.
     ///
-    /// This is the first field of the aggregate's output type; the rest is the
-    /// original row.
-    ///
-    /// The result has the type of the `value` argument, made nullable: it is
-    /// null when `offset` is NULL, when the value it reads is NULL, or when
-    /// the computation reaches past the bounds of the window partition and
-    /// `default` is NULL. (With a non-null `value`, `offset` and `default` it
-    /// could be non-nullable, which this does not exploit.) Where to find
-    /// `value` depends on whether `offset` and `default` were hoisted into the
-    /// function; see [`ConstantLagLeadArgs`].
+    /// The result has the `value` argument's type, made nullable, because a NULL
+    /// `offset`, a NULL `value` at the target row, or a NULL `default` past the
+    /// partition's bounds yields NULL. (The type is nullable even where none of
+    /// these can be NULL.)
     fn lag_lead_output_type_inner_from_encoded_args(
         encoded_args_type: &SqlScalarType,
         constant_args: Option<&ConstantLagLeadArgs>,
