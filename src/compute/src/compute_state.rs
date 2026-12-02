@@ -1899,8 +1899,7 @@ impl IndexPeek {
         metrics: &IndexPeekMetrics<'_>,
     ) -> PeekStatus {
         let peek = &self.peek;
-        let (oks, errs) = self.trace_bundle.oks_errs_mut();
-        let mut scan = PeekScan::new(peek, errs, oks, max_result_size, stash);
+        let mut scan = PeekScan::new(peek, &mut self.trace_bundle, max_result_size, stash);
 
         let outcome = scan.step(row_iteration_limit, fuel);
 

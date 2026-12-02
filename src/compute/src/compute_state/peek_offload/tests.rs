@@ -118,11 +118,9 @@ fn open(
     peek: &Peek,
     stash_threshold_bytes: Option<usize>,
 ) -> IndexPeekScan {
-    let (oks, errs) = bundle.oks_errs_mut();
     PeekScan::new(
         peek,
-        errs,
-        oks,
+        bundle,
         u64::MAX,
         StashBounds {
             eligible: stash_threshold_bytes.is_some(),

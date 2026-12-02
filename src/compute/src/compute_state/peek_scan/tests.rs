@@ -604,8 +604,7 @@ fn later_batches_are_cut_at_the_batch_size_rather_than_the_threshold() {
     assert_eq!(collected, expected(0..12));
 }
 
-/// Opens a scan of `peek` over `bundle`, the way the peek path opens one: through
-/// [`PeekScan::new`], from the pair of handles [`TraceBundle::oks_errs_mut`] hands out.
+/// Opens the production scan with the given result-size and stash bounds.
 fn open(
     bundle: &mut TraceBundle,
     peek: &Peek,
@@ -613,11 +612,9 @@ fn open(
     peek_stash_eligible: bool,
     peek_stash_threshold_bytes: usize,
 ) -> PeekScan<OksHandle> {
-    let (oks, errs) = bundle.oks_errs_mut();
     PeekScan::new(
         peek,
-        errs,
-        oks,
+        bundle,
         max_result_size,
         StashBounds {
             eligible: peek_stash_eligible,
@@ -625,6 +622,51 @@ fn open(
             batch_bytes: 0,
         },
     )
+}
+
+#[mz_ore::test]
+fn non_owner_scans_errors_before_returning_empty_rows() {
+    let workers = timely::execute(timely::Config::process(3), |worker| {
+        let partition = worker.dataflow::<Timestamp, _, _>(|scope| {
+            crate::arrangement::manager::RowKeyPartition::at_exchange(scope).unwrap()
+        });
+        let key = (0..100).map(row).find(|key| !partition.owns(key)).unwrap();
+        let peek = index_peek(trivial_finishing(), Some(vec![key.clone()]));
+        let mut unknown = trace_bundle(std::slice::from_ref(&key), vec![]);
+        let mut scan = open(&mut unknown, &peek, u64::MAX, false, 0);
+        assert_eq!(
+            scan.step(None, &mut 10),
+            ScanOutcome::Finished(Ok(vec![(key, NonZeroI64::new(1).unwrap())]))
+        );
+
+        let owned = (0..100).map(row).find(|key| partition.owns(key)).unwrap();
+        let mut local = trace_bundle(&[owned], vec![]);
+        local.ok_key_partition = Some(partition);
+        let batch = local
+            .oks_mut()
+            .batches_through(Antichain::new().borrow())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let references = std::sync::Arc::strong_count(&batch.0);
+        let mut scan = open(&mut local, &peek, u64::MAX, false, 0);
+        assert_eq!(std::sync::Arc::strong_count(&batch.0), references);
+        assert_eq!(scan.step(None, &mut 0), ScanOutcome::Finished(Ok(vec![])));
+
+        let (errors, expected) = answering_errors(2);
+        let mut failing = trace_bundle(&[], errors);
+        failing.ok_key_partition = Some(partition);
+        let mut scan = open(&mut failing, &peek, u64::MAX, false, 0);
+        assert_eq!(scan.step(None, &mut 1), ScanOutcome::Suspended);
+        assert_eq!(
+            scan.step(None, &mut 10),
+            ScanOutcome::Finished(Err(expected))
+        );
+    })
+    .unwrap();
+    for result in workers.join() {
+        result.unwrap();
+    }
 }
 
 /// Runs `subject` to an answer in slices of `fuel_per_step` units, taking every batch it
@@ -656,7 +698,7 @@ fn run_sliced(
     panic!("scan did not answer within {RESUMPTION_BOUND} resumptions");
 }
 
-/// Opening a scan opens both cursors and reads through neither: the ok walk has evaluated no
+/// Opening an unconstrained scan advances neither cursor: the ok walk has evaluated no
 /// cursor position, and the error walk has not yet reported the error trace clean.
 ///
 /// This is what makes the eager open of the ok cursor safe. A scan that read an ok row before

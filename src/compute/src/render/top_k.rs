@@ -201,7 +201,7 @@ impl<'scope, T: crate::render::RenderTimestamp + crate::render::MaybeBucketByTim
                         errs.mz_arrange::<ErrBatcher<_, _>, _>("Arrange bundle err");
                     CollectionBundle::from_columns(
                         group_key.iter().copied(),
-                        ArrangementFlavor::Local(arrangement, err_arrangement),
+                        ArrangementFlavor::Local(arrangement, err_arrangement, None),
                     )
                 }
                 TopKPlan::MonotonicTopK(MonotonicTopKPlan {

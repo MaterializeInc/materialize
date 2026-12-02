@@ -79,15 +79,15 @@ pub fn build_threshold_basic<'scope, T: RenderTimestamp>(
         .arrangement(&key)
         .expect("Arrangement ensured to exist");
     match arrangement {
-        ArrangementFlavor::Local(oks, errs) => {
+        ArrangementFlavor::Local(oks, errs, partition) => {
             let oks = threshold_local(oks, "Threshold local");
-            CollectionBundle::from_expressions(key, ArrangementFlavor::Local(oks, errs))
+            CollectionBundle::from_expressions(key, ArrangementFlavor::Local(oks, errs, partition))
         }
         ArrangementFlavor::Trace(_, oks, errs) => {
             let oks = threshold_trace(oks, "Threshold trace");
             let errs: KeyCollection<_, _, _> = errs.as_collection(|k, _| k.clone()).into();
             let errs = errs.mz_arrange::<ErrBatcher<_, _>, _>("Arrange threshold basic err");
-            CollectionBundle::from_expressions(key, ArrangementFlavor::Local(oks, errs))
+            CollectionBundle::from_expressions(key, ArrangementFlavor::Local(oks, errs, None))
         }
     }
 }

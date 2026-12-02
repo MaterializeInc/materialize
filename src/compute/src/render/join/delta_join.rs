@@ -314,7 +314,9 @@ fn bundle_errs<'scope, T: RenderTimestamp>(
     }
     for flavor in bundle.arranged.values() {
         let errs = match flavor {
-            ArrangementFlavor::Local(_oks, errs) => errs.clone().as_collection(|k, _v| k.clone()),
+            ArrangementFlavor::Local(_oks, errs, _) => {
+                errs.clone().as_collection(|k, _v| k.clone())
+            }
             ArrangementFlavor::Trace(_id, _oks, errs) => {
                 errs.clone().as_collection(|k, _v| k.clone())
             }
@@ -350,7 +352,7 @@ where
     T: RenderTimestamp,
 {
     match bundle.arrangement(&lookup_key) {
-        Some(ArrangementFlavor::Local(oks, _errs)) => {
+        Some(ArrangementFlavor::Local(oks, _errs, _)) => {
             let (oks, errs2) = build_halfjoin_trace::<_, RowRowAgent<_, _>>(
                 updates,
                 oks,
@@ -586,7 +588,7 @@ where
         return build_update_stream_stream(oks, as_of, source_relation, initial_closure);
     };
     match bundle.arrangement(&source_key) {
-        Some(ArrangementFlavor::Local(oks, _errs)) => {
+        Some(ArrangementFlavor::Local(oks, _errs, _)) => {
             build_update_stream_trace::<_, RowRowAgent<_, _>>(
                 oks,
                 as_of,

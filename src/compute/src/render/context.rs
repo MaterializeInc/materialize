@@ -44,6 +44,7 @@ use timely::dataflow::{Scope, Stream};
 use timely::progress::operate::FrontierInterest;
 use timely::progress::{Antichain, Timestamp};
 
+use crate::arrangement::manager::RowKeyPartition;
 use crate::compute_state::ComputeState;
 use crate::extensions::arrange::{ArrangementBatcher, KeyCollection, MzArrange, MzArrangeCore};
 use crate::extensions::reduce::MzReduce;
@@ -219,6 +220,7 @@ pub enum ArrangementFlavor<'scope, T: RenderTimestamp> {
     Local(
         Arranged<'scope, RowRowAgent<T, Diff>>,
         Arranged<'scope, ErrAgent<T, Diff>>,
+        Option<RowKeyPartition>,
     ),
     /// An imported trace from outside the dataflow.
     ///
@@ -287,7 +289,7 @@ impl<'scope, T: RenderTimestamp> ArrangementFlavor<'scope, T> {
         // `logic` is passed straight through to `flat_map_core_fallible`, which owns the per-row
         // decode (and the activation-scoped arena it decodes into).
         match &self {
-            ArrangementFlavor::Local(oks, errs) => {
+            ArrangementFlavor::Local(oks, errs, _) => {
                 let (oks, mfp_errs) = CollectionBundle::<T>::flat_map_core_fallible::<_, DCB, _>(
                     oks.clone(),
                     key,
@@ -335,7 +337,7 @@ impl<'scope, T: RenderTimestamp> ArrangementFlavor<'scope, T> {
             + 'static,
     {
         match &self {
-            ArrangementFlavor::Local(oks, errs) => {
+            ArrangementFlavor::Local(oks, errs, _) => {
                 let oks = CollectionBundle::<T>::flat_map_core_ok::<_, DCB, _>(
                     oks.clone(),
                     key,
@@ -364,7 +366,7 @@ impl<'scope, T: RenderTimestamp> ArrangementFlavor<'scope, T> {
     /// The scope containing the collection bundle.
     pub fn scope(&self) -> Scope<'scope, T> {
         match self {
-            ArrangementFlavor::Local(oks, _errs) => oks.stream.scope(),
+            ArrangementFlavor::Local(oks, _, _) => oks.stream.scope(),
             ArrangementFlavor::Trace(_gid, oks, _errs) => oks.stream.scope(),
         }
     }
@@ -372,9 +374,10 @@ impl<'scope, T: RenderTimestamp> ArrangementFlavor<'scope, T> {
     /// Brings the arrangement flavor into a region.
     pub fn enter_region<'a>(&self, region: Scope<'a, T>) -> ArrangementFlavor<'a, T> {
         match self {
-            ArrangementFlavor::Local(oks, errs) => ArrangementFlavor::Local(
+            ArrangementFlavor::Local(oks, errs, partition) => ArrangementFlavor::Local(
                 oks.clone().enter_region(region),
                 errs.clone().enter_region(region),
+                *partition,
             ),
             ArrangementFlavor::Trace(gid, oks, errs) => ArrangementFlavor::Trace(
                 *gid,
@@ -388,9 +391,10 @@ impl<'scope, T: RenderTimestamp> ArrangementFlavor<'scope, T> {
     /// Extracts the arrangement flavor from a region.
     pub fn leave_region<'outer>(&self, outer: Scope<'outer, T>) -> ArrangementFlavor<'outer, T> {
         match self {
-            ArrangementFlavor::Local(oks, errs) => ArrangementFlavor::Local(
+            ArrangementFlavor::Local(oks, errs, partition) => ArrangementFlavor::Local(
                 oks.clone().leave_region(outer),
                 errs.clone().leave_region(outer),
+                *partition,
             ),
             ArrangementFlavor::Trace(gid, oks, errs) => ArrangementFlavor::Trace(
                 *gid,
@@ -527,11 +531,11 @@ impl<'scope, T: RenderTimestamp> CollectionBundle<'scope, T> {
         }
         for (key, flavor) in std::mem::take(&mut self.arranged) {
             let flavor = match flavor {
-                ArrangementFlavor::Local(oks, errs) => {
+                ArrangementFlavor::Local(oks, errs, partition) => {
                     // Names the key, not the binding: an operator name carrying a `LocalId` would
                     // churn the introspection goldens every time the optimizer renumbers locals.
                     let name = format!("Distinct errors[{key:?}]");
-                    ArrangementFlavor::Local(oks, distinct_arranged_errs(errs, &name))
+                    ArrangementFlavor::Local(oks, distinct_arranged_errs(errs, &name), partition)
                 }
                 flavor @ ArrangementFlavor::Trace(..) => flavor,
             };
@@ -1120,14 +1124,14 @@ impl<'scope, T: RenderTimestamp> CollectionBundle<'scope, T> {
                     oks
                 };
                 let batcher = ArrangementBatcher::from_config(config_set);
-                let (oks, errs_keyed, passthrough) =
+                let ((oks, partition), errs_keyed, passthrough) =
                     Self::arrange_collection(&name, oks, key.clone(), thinning.clone(), batcher);
                 let errs_concat: KeyCollection<_, _, _> = errs.clone().concat(errs_keyed).into();
                 self.collection = Some((passthrough, errs));
                 let errs = errs_concat
                     .mz_arrange::<ErrBatcher<_, _>, ErrSpine<_, _>>(&format!("{}-errors", name));
                 self.arranged
-                    .insert(key, ArrangementFlavor::Local(oks, errs));
+                    .insert(key, ArrangementFlavor::Local(oks, errs, partition));
             }
         }
         self
@@ -1150,7 +1154,10 @@ impl<'scope, T: RenderTimestamp> CollectionBundle<'scope, T> {
         thinning: Vec<usize>,
         batcher: ArrangementBatcher,
     ) -> (
-        Arranged<'scope, RowRowAgent<T, Diff>>,
+        (
+            Arranged<'scope, RowRowAgent<T, Diff>>,
+            Option<RowKeyPartition>,
+        ),
         VecCollection<'scope, T, DataflowErrorSer, Diff>,
         ColCollection<'scope, T>,
     ) {
@@ -1217,6 +1224,7 @@ impl<'scope, T: RenderTimestamp> CollectionBundle<'scope, T> {
             (ok_stream, err_stream, passthrough_stream.as_collection())
         };
 
+        let partition = RowKeyPartition::at_exchange(ok_stream.scope());
         let exchange =
             ExchangeCore::<ColumnBuilder<_>, _>::new_core(columnar_exchange::<Row, Row, T, Diff>);
         let oks = match batcher {
@@ -1229,7 +1237,7 @@ impl<'scope, T: RenderTimestamp> CollectionBundle<'scope, T> {
                     exchange, name,
                 ),
         };
-        (oks, err_stream.as_collection(), passthrough)
+        ((oks, partition), err_stream.as_collection(), passthrough)
     }
 }
 
@@ -1468,7 +1476,7 @@ mod tests {
         let (ok, err) = timely::execute_directly(move |worker| {
             worker.dataflow::<Timestamp, _, _>(|scope| {
                 let (mut input, collection) = scope.new_collection();
-                let (arranged, errs, _passthrough) =
+                let ((arranged, _), errs, _passthrough) =
                     CollectionBundle::<Timestamp>::arrange_collection(
                         &"col".to_string(),
                         vec_to_columnar(collection),
@@ -1522,6 +1530,50 @@ mod tests {
         let (ok, err) = arrange_columnar(rows, vec![LirScalarExpr::column(0)]);
         assert_eq!(ok, expected);
         assert!(err.is_empty());
+    }
+
+    #[mz_ore::test]
+    fn row_key_partition_matches_arrangement_exchange() {
+        let workers = timely::execute(timely::Config::process(3), |worker| {
+            let id = worker.index();
+            let received = worker.dataflow::<Timestamp, _, _>(|scope| {
+                let (mut input, rows) = scope.new_collection();
+                let ((oks, partition), _, _) = CollectionBundle::arrange_collection(
+                    &"ownership".to_string(),
+                    vec_to_columnar(rows),
+                    vec![LirScalarExpr::column(0), LirScalarExpr::column(1)],
+                    Vec::new(),
+                    ArrangementBatcher::Columnation,
+                );
+                let partition = partition.expect("three workers");
+                let received = oks
+                    .as_collection(move |key, _| {
+                        assert!(partition.owns(&key.to_row()));
+                    })
+                    .inner
+                    .capture();
+                if id == 0 {
+                    for i in 0..100 {
+                        input.update(Row::pack_slice(&[Datum::Int32(i), Datum::Null]), Diff::ONE);
+                    }
+                }
+                received
+            });
+            while worker.step() {}
+            received
+                .extract()
+                .into_iter()
+                .map(|(_, batch)| batch.len())
+                .sum::<usize>()
+        })
+        .expect("start workers");
+        let counts = workers
+            .join()
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(counts.iter().all(|count| *count > 0));
+        assert_eq!(counts.iter().sum::<usize>(), 100);
     }
 
     /// A key expression that always errors drives every record onto the error path.
@@ -1741,7 +1793,7 @@ mod tests {
         let captured = timely::execute_directly(move |worker| {
             worker.dataflow::<Timestamp, _, _>(|scope| {
                 let (mut input, collection) = scope.new_collection();
-                let (arranged, arr_errs, _passthrough) =
+                let ((arranged, partition), arr_errs, _passthrough) =
                     CollectionBundle::<Timestamp>::arrange_collection(
                         &"agg".to_string(),
                         vec_to_columnar(collection),
@@ -1756,7 +1808,7 @@ mod tests {
                 // An arrangement-only bundle, as Reduce/Threshold/TopK produce.
                 let bundle = CollectionBundle::from_columns(
                     0..1,
-                    ArrangementFlavor::Local(arranged, err_arranged),
+                    ArrangementFlavor::Local(arranged, err_arranged, partition),
                 );
                 let (edge, _errs) = bundle.as_specific_collection(Some(&key));
                 let captured = columnar_to_vec(edge).inner.capture();

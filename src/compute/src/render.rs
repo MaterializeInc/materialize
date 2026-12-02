@@ -783,7 +783,7 @@ impl<'g> Context<'g, mz_repr::Timestamp> {
 
         let key = &idx.key;
         match bundle.arrangement(key) {
-            Some(ArrangementFlavor::Local(mut oks, mut errs)) => {
+            Some(ArrangementFlavor::Local(mut oks, mut errs, partition)) => {
                 // NOTE: Do not give an exported arrangement a second reader that holds a trace
                 // handle, such as a `reduce`. Such a reader pins the shared spine's physical
                 // frontier at its own lagging progress, and `ArrangementManager::maintenance` can
@@ -817,7 +817,7 @@ impl<'g> Context<'g, mz_repr::Timestamp> {
 
                 compute_state.traces.set(
                     idx_id,
-                    TraceBundle::new(oks.trace, errs.trace).with_drop(needed_tokens),
+                    TraceBundle::new(oks.trace, errs.trace, partition).with_drop(needed_tokens),
                 );
             }
             Some(ArrangementFlavor::Trace(gid, _, _)) => {
@@ -874,10 +874,11 @@ where
 
         let key = &idx.key;
         match bundle.arrangement(key) {
-            Some(ArrangementFlavor::Local(oks, errs)) => {
+            Some(ArrangementFlavor::Local(oks, errs, _)) => {
                 // TODO: The following as_collection/leave/arrange sequence could be optimized.
                 //   * Combine as_collection and leave into a single function.
                 //   * Use columnar to extract columns from the batches to implement leave.
+                let partition = crate::arrangement::manager::RowKeyPartition::at_exchange(outer);
                 let mut oks = oks
                     .as_collection(|k, v| (k.to_row(), v.to_row()))
                     .leave(outer)
@@ -910,7 +911,7 @@ where
 
                 compute_state.traces.set(
                     idx_id,
-                    TraceBundle::new(oks.trace, errs.trace).with_drop(needed_tokens),
+                    TraceBundle::new(oks.trace, errs.trace, partition).with_drop(needed_tokens),
                 );
             }
             Some(ArrangementFlavor::Trace(gid, _, _)) => {
@@ -1590,7 +1591,7 @@ impl<'scope, T: RenderTimestamp + MaybeBucketByTime> Context<'scope, T> {
                 use ArrangementFlavor::*;
 
                 match arrangement {
-                    Local(a, _) => {
+                    Local(a, ..) => {
                         a.stream = self.log_operator_hydration_inner(a.stream.clone(), lir_id);
                     }
                     Trace(_, a, _) => {

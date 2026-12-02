@@ -27,7 +27,8 @@ use mz_repr::fixed_length::ExtendDatums;
 use mz_repr::{Diff, GlobalId, Row, Timestamp};
 use timely::order::PartialOrder;
 
-use crate::compute_state::error_scan::{ErrorScan, ErrorScanStep, ErrsHandle};
+use crate::arrangement::manager::TraceBundle;
+use crate::compute_state::error_scan::{ErrorScan, ErrorScanStep};
 use crate::compute_state::peek_result_iterator::{PeekResultIterator, Step};
 
 /// The scan an index peek builds, over the ok trace of the arrangement that answers it.
@@ -156,7 +157,7 @@ where
     target_id: GlobalId,
     error_phase: ErrorPhase,
     /// The walk over the ok trace, reached only once the error walk reports the error trace
-    /// clean. Its cursor is opened with the scan, and nothing advances it before then.
+    /// clean.
     oks: PeekResultIterator<Tr>,
     /// The outcome the scan ended with, or `None` while it can still be stepped. The `Ok` carries
     /// no rows: those left with the [`ScanOutcome::Finished`] that reported the end.
@@ -195,40 +196,40 @@ where
     pub(super) rows_thinned: usize,
 }
 
-impl<Tr> PeekScan<Tr>
-where
-    Tr: TraceReader<Batch: Navigable>,
-    for<'a> BatchCursor<Tr>: Cursor<
-            Key<'a>: ExtendDatums + Eq,
-            KeyContainer: BatchContainer<Owned = Row>,
-            Val<'a>: ExtendDatums,
-            TimeGat<'a>: PartialOrder<Timestamp>,
-            DiffGat<'a> = &'a Diff,
-        >,
-{
+impl IndexPeekScan {
     /// Opens a scan of `peek` over the traces that answer it.
     ///
-    /// Both cursors are opened here, so that the scan holds everything it reads and needs neither
+    /// The scan acquires its batches here so it holds everything it reads and needs neither
     /// trace handle again. The walks start without a row-iteration limit. The limit in effect is
     /// the caller's to supply to each [`PeekScan::step`].
     pub(super) fn new(
         peek: &Peek,
-        errs_handle: &mut ErrsHandle,
-        oks_handle: &mut Tr,
+        bundle: &mut TraceBundle,
         max_result_size: u64,
         stash: StashBounds,
     ) -> Self {
+        let partition = bundle.ok_key_partition;
+        let (oks_handle, errs_handle) = bundle.oks_errs_mut();
         let error_scan = ErrorScan::new(errs_handle);
         let error_scan_time = error_scan.scan_time;
 
         let cursor_setup_start = Instant::now();
         // The literal constraints are cloned rather than moved out of the peek, which outlives
         // this scan.
+        let mut literals = match (&peek.literal_constraints, partition) {
+            (Some(keys), Some(partition)) => Some(
+                keys.iter()
+                    .filter(|key| partition.owns(key))
+                    .cloned()
+                    .collect(),
+            ),
+            (keys, _) => keys.clone(),
+        };
         let oks = PeekResultIterator::new(
             peek.target.id(),
             peek.map_filter_project.clone(),
             peek.timestamp,
-            peek.literal_constraints.clone().as_deref_mut(),
+            literals.as_deref_mut(),
             oks_handle,
             None,
             0,
@@ -259,7 +260,19 @@ where
             rows_thinned: 0,
         }
     }
+}
 
+impl<Tr> PeekScan<Tr>
+where
+    Tr: TraceReader<Batch: Navigable>,
+    for<'a> BatchCursor<Tr>: Cursor<
+            Key<'a>: ExtendDatums + Eq,
+            KeyContainer: BatchContainer<Owned = Row>,
+            Val<'a>: ExtendDatums,
+            TimeGat<'a>: PartialOrder<Timestamp>,
+            DiffGat<'a> = &'a Diff,
+        >,
+{
     /// Advances the scan until it has an answer for the peek, the accumulated rows make a full
     /// batch, or `fuel` runs out, whichever comes first. Decrements `fuel` by the number of cursor
     /// positions visited, in either phase.

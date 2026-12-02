@@ -103,7 +103,7 @@ fn errs_trace(updates: ErrorUpdates) -> ErrAgent<Timestamp, Diff> {
 
 /// The traces of an index whose ok side holds `keys` and whose error side holds `errors`.
 pub(crate) fn trace_bundle(keys: &[Row], errors: ErrorUpdates) -> TraceBundle {
-    TraceBundle::new(oks_trace(keys), errs_trace(errors))
+    TraceBundle::new(oks_trace(keys), errs_trace(errors), None)
 }
 
 /// Errors that a walk over them examines one by one and finds none of, because each cancels to

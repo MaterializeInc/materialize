@@ -14,11 +14,13 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
+use differential_dataflow::Hashable;
 use differential_dataflow::lattice::antichain_join;
 use differential_dataflow::operators::arrange::{Arranged, ShutdownButton, TraceAgent};
 use differential_dataflow::trace::wrappers::frontier::TraceFrontier;
 use differential_dataflow::trace::{Span, TraceReader};
-use mz_repr::{Diff, GlobalId, Timestamp};
+use mz_ore::cast::CastFrom;
+use mz_repr::{Diff, GlobalId, Row, Timestamp};
 use timely::PartialOrder;
 use timely::dataflow::Scope;
 use timely::dataflow::operators::CapabilitySet;
@@ -235,11 +237,35 @@ where
     }
 }
 
+/// This worker's partition of an arrangement exchanged by the hash of its packed row key.
+#[derive(Clone, Copy)]
+pub struct RowKeyPartition {
+    index: u64,
+    peers: u64,
+}
+
+impl RowKeyPartition {
+    /// Record the global Timely worker coordinates at the key exchange.
+    pub(crate) fn at_exchange<T: timely::progress::Timestamp>(scope: Scope<'_, T>) -> Option<Self> {
+        (scope.peers() > 1).then(|| Self {
+            index: u64::cast_from(scope.index()),
+            peers: u64::cast_from(scope.peers()),
+        })
+    }
+
+    pub(crate) fn owns(&self, key: &Row) -> bool {
+        // Timely's Exchange reduces the u64 hash modulo the global peer count.
+        key.as_row_ref().hashed() % self.peers == self.index
+    }
+}
+
 /// Bundles together traces for the successful computations (`oks`), the
 /// failed computations (`errs`), additional tokens that should share
 /// the lifetime of the bundled traces (`to_drop`).
 #[derive(Clone)]
 pub struct TraceBundle {
+    /// Present only for OK updates exchanged by their packed row key.
+    pub(crate) ok_key_partition: Option<RowKeyPartition>,
     oks: PaddedTrace<RowRowAgent<Timestamp, Diff>>,
     errs: PaddedTrace<ErrAgent<Timestamp, Diff>>,
     to_drop: Option<Rc<dyn Any>>,
@@ -247,12 +273,13 @@ pub struct TraceBundle {
 
 impl TraceBundle {
     /// Constructs a new trace bundle out of an `oks` trace and `errs` trace.
-    pub fn new<O, E>(oks: O, errs: E) -> TraceBundle
+    pub fn new<O, E>(oks: O, errs: E, ok_key_partition: Option<RowKeyPartition>) -> TraceBundle
     where
         O: Into<PaddedTrace<RowRowAgent<Timestamp, Diff>>>,
         E: Into<PaddedTrace<ErrAgent<Timestamp, Diff>>>,
     {
         TraceBundle {
+            ok_key_partition,
             oks: oks.into(),
             errs: errs.into(),
             to_drop: None,
@@ -317,7 +344,7 @@ impl TraceBundle {
         Self {
             oks: self.oks.into_padded(),
             errs: self.errs.into_padded(),
-            to_drop: self.to_drop,
+            ..self
         }
     }
 }

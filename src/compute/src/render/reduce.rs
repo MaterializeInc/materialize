@@ -211,6 +211,7 @@ impl<'scope, T: RenderTimestamp> Context<'scope, T> {
             ArrangementFlavor::Local(
                 arrangement,
                 errs.mz_arrange::<ErrBatcher<_, _>, _>("Arrange bundle err"),
+                None,
             ),
         )
     }

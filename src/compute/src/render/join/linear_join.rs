@@ -309,7 +309,7 @@ where
             .and_then(|stage| inputs[linear_plan.source_relation].arrangement(&stage.stream_key));
         // We can use an arrangement if it exists and an initial closure does not.
         let mut joined = match (arrangement, linear_plan.initial_closure) {
-            (Some(ArrangementFlavor::Local(oks, errs)), None) => {
+            (Some(ArrangementFlavor::Local(oks, errs, _)), None) => {
                 errors.push(errs.as_collection(|k, _v| k.clone()).enter_region(inner));
                 JoinedFlavor::Local(oks.enter_region(inner))
             }
@@ -437,7 +437,7 @@ where
                 unreachable!("streamed join input arranged at top of method");
             }
             JoinedFlavor::Local(local) => match arrangement {
-                ArrangementFlavor::Local(oks, errs1) => {
+                ArrangementFlavor::Local(oks, errs1, _) => {
                     let (oks, errs2) = self
                         .differential_join_inner::<RowRowAgent<_, _>, RowRowAgent<_, _>>(
                             local, oks, closure, terminal,
@@ -459,7 +459,7 @@ where
                 }
             },
             JoinedFlavor::Trace(trace) => match arrangement {
-                ArrangementFlavor::Local(oks, errs1) => {
+                ArrangementFlavor::Local(oks, errs1, _) => {
                     let (oks, errs2) = self
                         .differential_join_inner::<RowRowEnter<_, _, _>, RowRowAgent<_, _>>(
                             trace, oks, closure, terminal,

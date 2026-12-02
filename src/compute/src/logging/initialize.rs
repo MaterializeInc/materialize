@@ -208,7 +208,7 @@ impl LoggingContext<'_> {
                 let traces = collections
                     .into_iter()
                     .map(|(log, collection)| {
-                        let bundle = TraceBundle::new(collection.trace, errs.clone())
+                        let bundle = TraceBundle::new(collection.trace, errs.clone(), None)
                             .with_drop(collection.token);
                         (log, bundle)
                     })

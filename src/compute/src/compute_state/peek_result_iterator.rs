@@ -205,7 +205,12 @@ where
         row_iteration_limit: Option<usize>,
         rows_iterated: usize,
     ) -> Self {
-        let (cursor, storage) = trace_cursor(trace_reader);
+        let (cursor, storage) = if matches!(literal_constraints, Some([])) {
+            // A non-owner can avoid pinning its OK batches for the lifetime of the scan.
+            cursor_list(Vec::new())
+        } else {
+            trace_cursor(trace_reader)
+        };
         Self::from_cursor(
             target_id,
             map_filter_project,
