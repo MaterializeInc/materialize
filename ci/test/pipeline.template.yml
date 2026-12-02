@@ -891,7 +891,7 @@ steps:
         concurrency_group: "console-e2e-staging"
         artifact_paths: console/run.log
         agents:
-          queue: linux-x86_64
+          queue: linux-x86_64-ondemand
         env:
           CI: "true"
           # The kind cluster setup hands repository paths to the host Docker
@@ -914,7 +914,7 @@ steps:
         concurrency_group: "console-e2e-prod"
         artifact_paths: console/run.log
         agents:
-          queue: linux-x86_64
+          queue: linux-x86_64-ondemand
         env:
           CI: "true"
         coverage: skip

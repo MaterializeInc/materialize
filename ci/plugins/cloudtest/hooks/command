@@ -136,6 +136,9 @@ cleanup() {
   docker stop kail
 
   ci_unimportant_heading "cloudtest: Uploading logs..."
+  # ci-annotate-errors crashes on a missing file, and a test that fails during
+  # setup has no pods to write these.
+  touch kubectl-get-logs.log kubectl-get-logs-previous.log
   for pod in $(kubectl get pods -o name | grep -v -E 'kubernetes|minio|cockroach|redpanda'); do
     kubectl logs --prefix=true "$pod" &>> kubectl-get-logs.log
     kubectl logs --previous --prefix=true "$pod" &>> kubectl-get-logs-previous.log
@@ -195,7 +198,9 @@ cleanup() {
   # File should not be empty, see database-issues#7569. An empty file means no
   # pods were found at all, which is a broken environment. This runs under
   # `set +e`, so enforce it explicitly instead of relying on the exit status.
-  if [ ! -s kubectl-get-logs-previous.log ]; then
+  # A job that already failed keeps its exit code, so that Buildkite's automatic
+  # retry rules can still match a retryable one like 128.
+  if [ ! -s kubectl-get-logs-previous.log ] && [[ $CI_ANNOTATE_ERRORS_RESULT -eq 0 ]]; then
       echo "+++ kubectl-get-logs-previous.log is empty, failing (see database-issues#7569)"
       CI_ANNOTATE_ERRORS_RESULT=1
   fi
