@@ -9,7 +9,8 @@
 
 import deepEqual from "fast-deep-equal";
 import { atom, Getter, Setter, WritableAtom } from "jotai";
-import { atomFamily, atomWithDefault, RESET } from "jotai/utils";
+import { atomWithDefault, RESET } from "jotai/utils";
+import { atomFamily } from "jotai-family";
 
 import { SUBSCRIBE_METADATA_COLUMNS } from "~/api/materialize/SubscribeManager";
 import {

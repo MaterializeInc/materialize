@@ -12,7 +12,8 @@ import { useSuspenseQuery } from "@tanstack/react-query";
 import { add, Duration, formatDuration, sub } from "date-fns";
 import deepEqual from "fast-deep-equal";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
-import { atomFamily, loadable } from "jotai/utils";
+import { unwrap } from "jotai/utils";
+import { atomFamily } from "jotai-family";
 import { sql } from "kysely";
 import { PostgresError } from "pg-error-enum";
 import React from "react";
@@ -30,7 +31,7 @@ import NetworkPolicyError from "~/api/materialize/NetworkPolicyError";
 import { OpenApiFetchError } from "~/api/OpenApiFetchError";
 import { AppConfig } from "~/config/AppConfig";
 import { appConfigAtom } from "~/config/store";
-import { getStore } from "~/jotai";
+import { getStore, loadable } from "~/jotai";
 import {
   getRegionId,
   preferredCloudRegion,
@@ -674,12 +675,17 @@ const _currentRegionIdAtom = atom<string | null>(null);
  */
 export const currentRegionIdSyncAtom = atom((get) => get(_currentRegionIdAtom));
 
+const resolvedDefaultRegion = unwrap(defaultRegionSelector);
+
 /** The ID of the currently selected region. */
 export const currentRegionIdAtom = atom(
-  async (get) => {
+  (get) => {
     const region = get(_currentRegionIdAtom);
     if (region) return region;
-    return get(defaultRegionSelector);
+    // NOTE: Only a promise while the default region loads. A settled promise
+    // still suspends a component that reads it for the first time, and
+    // `loadable` reports it as loading.
+    return get(resolvedDefaultRegion) ?? get(defaultRegionSelector);
   },
   (_get, set, newRegionId: string) => {
     set(_currentRegionIdAtom, newRegionId);
@@ -692,11 +698,15 @@ export const currentRegionIdAtom = atom(
 export const currentRegionIdAtomLoadable = loadable(currentRegionIdAtom);
 
 /** The state for the currently selected environment. */
-export const currentEnvironmentState = atom(async (get) => {
-  const currentRegionId = await get(currentRegionIdAtom);
+export const currentEnvironmentState = atom((get) => {
+  // Not async, so that components read it without suspending once the region
+  // is known.
   const envs = get(environmentsWithHealth);
-  if (!envs || !currentRegionId) return undefined;
-  return envs.get(currentRegionId);
+  const findEnvironment = (regionId: string) => envs?.get(regionId);
+  const currentRegionId = get(currentRegionIdAtom);
+  return typeof currentRegionId === "string"
+    ? findEnvironment(currentRegionId)
+    : currentRegionId.then(findEnvironment);
 });
 
 /** The current environment's http address */
