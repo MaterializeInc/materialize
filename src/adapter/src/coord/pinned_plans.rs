@@ -66,9 +66,22 @@ impl PinnedPlanFiles {
     fn store(&self, id: GlobalId, pinned: &PinnedDataflow) -> Result<(), String> {
         let path = self.path(id);
         let json = serde_json::to_vec_pretty(pinned).expect("pinned plans serialize");
+        // A crash or a full disk mid-write leaves only the temporary file, so
+        // `load` never sees a partial pin.
+        let tmp = path.with_extension("json.tmp");
         fs::create_dir_all(&self.dir)
-            .and_then(|()| fs::write(&path, json))
+            .and_then(|()| fs::write(&tmp, json))
+            .and_then(|()| fs::rename(&tmp, &path))
             .map_err(|e| format!("writing {}: {e}", path.display()))
+    }
+
+    fn remove(&self, id: GlobalId) -> Result<(), String> {
+        let path = self.path(id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("removing {}: {e}", path.display())),
+        }
     }
 }
 
@@ -127,5 +140,15 @@ impl Coordinator {
             Err(e) => fallback(format!("pinning: {e}")),
         }
         plan
+    }
+
+    /// Removes the plan stored for `id`, the export of a dropped index or
+    /// materialized view.
+    pub(crate) fn drop_pinned_plan(&self, id: GlobalId) {
+        if let Some(files) = &self.pinned_plans {
+            if let Err(e) = files.remove(id) {
+                warn!("pinned plan for {id}: {e}");
+            }
+        }
     }
 }
