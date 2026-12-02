@@ -88,8 +88,8 @@ pub struct Database {
     pub id: DatabaseId,
     pub oid: u32,
     #[serde(serialize_with = "mz_ore::serde::map_key_to_string")]
-    pub schemas_by_id: BTreeMap<SchemaId, Schema>,
-    pub schemas_by_name: BTreeMap<String, SchemaId>,
+    pub schemas_by_id: imbl::OrdMap<SchemaId, Schema>,
+    pub schemas_by_name: imbl::OrdMap<String, SchemaId>,
     pub owner_id: RoleId,
     pub privileges: PrivilegeMap,
 }
@@ -119,8 +119,8 @@ impl From<durable::Database> for Database {
         Database {
             id,
             oid,
-            schemas_by_id: BTreeMap::new(),
-            schemas_by_name: BTreeMap::new(),
+            schemas_by_id: imbl::OrdMap::new(),
+            schemas_by_name: imbl::OrdMap::new(),
             name,
             owner_id,
             privileges: PrivilegeMap::from_mz_acl_items(privileges),
@@ -152,9 +152,9 @@ pub struct Schema {
     pub name: QualifiedSchemaName,
     pub id: SchemaSpecifier,
     pub oid: u32,
-    pub items: BTreeMap<String, CatalogItemId>,
-    pub functions: BTreeMap<String, CatalogItemId>,
-    pub types: BTreeMap<String, CatalogItemId>,
+    pub items: imbl::OrdMap<String, CatalogItemId>,
+    pub functions: imbl::OrdMap<String, CatalogItemId>,
+    pub types: imbl::OrdMap<String, CatalogItemId>,
     pub owner_id: RoleId,
     pub privileges: PrivilegeMap,
 }
@@ -190,9 +190,9 @@ impl From<durable::Schema> for Schema {
             },
             id: id.into(),
             oid,
-            items: BTreeMap::new(),
-            functions: BTreeMap::new(),
-            types: BTreeMap::new(),
+            items: imbl::OrdMap::new(),
+            functions: imbl::OrdMap::new(),
+            types: imbl::OrdMap::new(),
             owner_id,
             privileges: PrivilegeMap::from_mz_acl_items(privileges),
         }
@@ -4054,8 +4054,8 @@ impl mz_sql::catalog::CatalogDatabase for Database {
         !self.schemas_by_name.is_empty()
     }
 
-    fn schema_ids(&self) -> &BTreeMap<String, SchemaId> {
-        &self.schemas_by_name
+    fn schema_ids(&self) -> Box<dyn Iterator<Item = SchemaId> + '_> {
+        Box::new(self.schemas_by_name.values().copied())
     }
 
     // `as` is ok to use to cast to a trait object.

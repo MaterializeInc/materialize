@@ -145,8 +145,8 @@ impl CatalogDatabase for LocalDatabase {
         true
     }
 
-    fn schema_ids(&self) -> &BTreeMap<String, SchemaId> {
-        &self.schema_ids
+    fn schema_ids(&self) -> Box<dyn Iterator<Item = SchemaId> + '_> {
+        Box::new(self.schema_ids.values().copied())
     }
 
     fn schemas(&self) -> Vec<&dyn CatalogSchema> {

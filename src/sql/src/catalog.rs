@@ -472,9 +472,8 @@ pub trait CatalogDatabase {
     /// Returns whether the database contains schemas.
     fn has_schemas(&self) -> bool;
 
-    /// Returns the schemas of the database as a map from schema name to
-    /// schema ID.
-    fn schema_ids(&self) -> &BTreeMap<String, SchemaId>;
+    /// Returns the database's schema IDs in schema-name order.
+    fn schema_ids(&self) -> Box<dyn Iterator<Item = SchemaId> + '_>;
 
     /// Returns the schemas of the database.
     fn schemas(&self) -> Vec<&dyn CatalogSchema>;

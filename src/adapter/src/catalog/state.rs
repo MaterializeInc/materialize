@@ -260,9 +260,9 @@ impl TemporaryNamespaces {
                 },
                 id: SchemaSpecifier::Temporary,
                 oid,
-                items: BTreeMap::new(),
-                functions: BTreeMap::new(),
-                types: BTreeMap::new(),
+                items: imbl::OrdMap::new(),
+                functions: imbl::OrdMap::new(),
+                types: imbl::OrdMap::new(),
                 owner_id,
                 privileges: PrivilegeMap::from_mz_acl_items(vec![rbac::owner_privilege(
                     mz_sql::catalog::ObjectType::Schema,
@@ -838,10 +838,10 @@ impl CatalogState {
         if !seen.contains(&object_id) {
             seen.insert(object_id.clone());
             let database = self.get_database(&database_id);
-            for schema_id in database.schema_ids().values() {
+            for schema_id in database.schema_ids() {
                 dependents.extend_from_slice(&self.schema_dependents(
                     ResolvedDatabaseSpecifier::Id(database_id),
-                    SchemaSpecifier::Id(*schema_id),
+                    SchemaSpecifier::Id(schema_id),
                     conn_id,
                     seen,
                 ));
@@ -2558,7 +2558,7 @@ impl CatalogState {
     #[allow(clippy::useless_let_if_seq)]
     pub fn resolve(
         &self,
-        get_schema_entries: fn(&Schema) -> &BTreeMap<String, CatalogItemId>,
+        get_schema_entries: fn(&Schema) -> &imbl::OrdMap<String, CatalogItemId>,
         current_database: Option<&DatabaseId>,
         search_path: &Vec<(ResolvedDatabaseSpecifier, SchemaSpecifier)>,
         name: &PartialItemName,
