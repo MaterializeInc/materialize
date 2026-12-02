@@ -18,7 +18,7 @@ observability. The server is provided directly by Materialize; no sidecar
 process or external server is required.
 
 {{< tip >}}
-For new setups, we recommend the [`materialize-mcp`
+For new setups, we recommend the [`materialize-mcp` MCP
 server](/developer-tools/mcp-server/materialize-mcp/) at `/api/mcp`. Its
 `query` tool reads the system catalog and your objects, and the server also
 lists your data products.

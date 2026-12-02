@@ -10,7 +10,7 @@ menu:
     identifier: "mcp-server-unified"
 ---
 
-*Available starting in v26.NN*
+*Available starting in $TODO*
 
 Materialize provides a built-in `materialize-mcp` Model Context Protocol (MCP)
 server at `/api/mcp` (port 6876). The server runs inside Materialize. You do
@@ -86,7 +86,8 @@ To find it in the [Materialize Console](https://console.materialize.com/):
 1. In the **Connect your client** section, find the MCP server URL in the code
    block. The base URL is the part before `/api/mcp/...`.
 
-<!-- TODO: verify the Console Connect modal once it shows /api/mcp. Today it lists only the Agent and Developer tabs (console/src/components/connect/connectOptions.ts). -->
+$TODO: Confirm these steps once the **Connect** modal shows the `/api/mcp`
+URL.
 
 {{< /tab >}}
 
@@ -202,7 +203,7 @@ In the following, replace `<baseURL>` with the base URL from [Step
 
    - **OAuth**, or the Emulator without authentication:
 
-     ```sh
+     ```bash
      claude mcp add --transport http materialize "<baseURL>/api/mcp"
      ```
 
@@ -212,7 +213,7 @@ In the following, replace `<baseURL>` with the base URL from [Step
 
    - **Token-based**:
 
-     ```sh
+     ```bash
      claude mcp add --transport http materialize "<baseURL>/api/mcp" \
        --header "Authorization: Basic <mcp-token>"
      ```

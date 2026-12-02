@@ -9,9 +9,9 @@ menu:
     name: "Available tools"
 ---
 
-The `materialize-mcp` server at `/api/mcp` has three tools. Every role sees all
-three. Each call runs as the connected role, so it can only read what that role
-can read. See [Limit access by
+The `materialize-mcp` MCP server at `/api/mcp` has three tools. Every role sees
+all three. Each call runs as the connected role, so it can only read what that
+role can read. See [Limit access by
 role](/developer-tools/mcp-server/materialize-mcp-access/).
 
 All tools are read-only. Each response is limited by
@@ -29,9 +29,9 @@ Returns the data products your role can read. Each row has:
 - The description, taken from the index comment if there is one, otherwise from
   the object comment.
 
-A data product is a materialized view, or an indexed view whose index is on a
-cluster your role can use, that your role has `SELECT` on. Views without an
-index are not listed.
+A data product is an object your role has `SELECT` on. It is either a
+materialized view, or an indexed view whose index is on a cluster your role has
+`USAGE` on. Views without an index are not listed.
 
 **Parameters:** None.
 
@@ -51,9 +51,11 @@ schema of its columns, and a `hydration` object.
 
 The `hydration` object has the fields `hydrated`, `replica_count`, and
 `hydrated_replica_count`. Reads never return partial data. A read of a data
-product that is not hydrated waits until the dataflow catches up, and can time
-out. If `replica_count` is 0, the cluster has no replicas, and reads cannot
-finish until a replica is added.
+product that is not hydrated waits until the dataflow catches up. If it takes
+longer than
+[`mcp_request_timeout`](/developer-tools/mcp-server/materialize-mcp-config/#mcp_request_timeout),
+the read fails with a timeout error. If `replica_count` is 0, the cluster has no
+replicas, and reads cannot finish until a replica is added.
 
 ### `query`
 
@@ -130,7 +132,7 @@ The following tools are not available on `/api/mcp`. A call to them returns a
 | `read_data_product` | [Agent](/developer-tools/mcp-server/mcp-agent-tools/#read_data_product) | `query`, with the data product's `cluster`. |
 | `query_system_catalog` | [Developer](/developer-tools/mcp-server/mcp-developer-tools/#query_system_catalog) | `query`, with schema-qualified system object names. |
 
-## See also
+## Related pages
 
 - [System catalog](/sql/system-catalog/)
 - [Key system catalog tables](/developer-tools/mcp-server/mcp-developer-tools/#key-system-catalog-tables)

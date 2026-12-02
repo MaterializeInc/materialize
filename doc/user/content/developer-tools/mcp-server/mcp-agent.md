@@ -18,9 +18,9 @@ products. The server is provided directly by Materialize; no sidecar process or
 external server is required.
 
 {{< tip >}}
-For new setups, we recommend the [`materialize-mcp`
+For new setups, we recommend the [`materialize-mcp` MCP
 server](/developer-tools/mcp-server/materialize-mcp/) at `/api/mcp`. It has the
-same data product tools and the `query` tool, and it can also read the system
+data product discovery tools and a `query` tool that also reads the system
 catalog.
 {{< /tip >}}
 

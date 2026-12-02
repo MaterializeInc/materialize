@@ -496,9 +496,11 @@ MCP clients can authenticate with OAuth instead of an [MCP
 token](/developer-tools/mcp-server/materialize-mcp/#step-2-get-your-mcp-token).
 Materialize publishes OAuth 2.0 Protected Resource Metadata ([RFC
 9728](https://datatracker.ietf.org/doc/html/rfc9728)) at
-`/.well-known/oauth-protected-resource` and at
-`/.well-known/oauth-protected-resource/api/mcp`. MCP-aware clients use it to
-discover your identity provider automatically.
+`/.well-known/oauth-protected-resource`. It also publishes the metadata for
+each MCP server at `/.well-known/oauth-protected-resource/api/mcp`,
+`/.well-known/oauth-protected-resource/api/mcp/agent`, and
+`/.well-known/oauth-protected-resource/api/mcp/developer`. MCP-aware clients
+read this metadata to discover your identity provider automatically.
 
 Unlike the Console, which authenticates with an ID token, MCP clients present an
 OAuth **access token**. Access tokens have additional configuration
@@ -563,8 +565,8 @@ requirements:
 ### Configure your MCP client
 
 1. **Connect.** For example, to connect Claude Code to the
-   [`/api/mcp`](/developer-tools/mcp-server/materialize-mcp/) MCP server with a
-   pre-registered client:
+   [`materialize-mcp` MCP server](/developer-tools/mcp-server/materialize-mcp/)
+   with a pre-registered client:
 
    ```shell
    claude mcp add --transport http materialize \

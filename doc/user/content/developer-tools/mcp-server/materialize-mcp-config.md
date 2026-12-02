@@ -14,12 +14,11 @@ menu:
 
 The following configurations are available for the `/api/mcp` endpoint:
 
-<!-- TODO: verify the enable_mcp_unified default. It is false in src/adapter-dyncfgs/src/dyncfgs.rs today. This page assumes the launch change turns it on. -->
-
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `enable_mcp_unified` | `true` | Available starting in v26.NN. Enable or disable the `/api/mcp` endpoint. When disabled, requests return HTTP 503 (Service Unavailable). This parameter does not affect `/api/mcp/agent` or `/api/mcp/developer`. |
+| `enable_mcp_unified` | $TODO | Available starting in $TODO. Enable or disable the `/api/mcp` endpoint. When disabled, requests return HTTP 503 (Service Unavailable). This parameter does not affect `/api/mcp/agent` or `/api/mcp/developer`. |
 | `mcp_max_response_size` | `1000000` | Maximum response size in bytes. Queries exceeding this limit return an error. This parameter applies to all MCP endpoints. |
+| `mcp_request_timeout` <a name="mcp_request_timeout"></a> | `60s` | Maximum time an MCP request can run before it fails with a timeout error. This parameter applies to all MCP endpoints. |
 
 The [`query` tool](/developer-tools/mcp-server/materialize-mcp-tools/#query) on
 `/api/mcp` has no parameter of its own. It is available whenever the endpoint
@@ -39,40 +38,7 @@ disable the `/api/mcp` endpoint for your environment.
 
 {{< tab "Self-Managed" >}}
 
-Disable the endpoint using one of these methods:
-
-**Option 1: Configuration file**
-
-Set the parameter in your
-[system parameters configuration file](/self-managed-deployments/configuration-system-parameters/):
-
-```yaml
-system_parameters:
-  enable_mcp_unified: "false"
-```
-
-**Option 2: Terraform**
-
-Set the parameter via the [Materialize Terraform module](https://github.com/MaterializeInc/materialize-terraform-self-managed):
-
-```hcl
-system_parameters = {
-  enable_mcp_unified = "false"
-}
-```
-
-**Option 3: SQL**
-
-Connect as `mz_system` and run:
-
-```mzsql
-ALTER SYSTEM SET enable_mcp_unified = false;
-```
-
-{{< note >}}
-These parameters are only accessible to the `mz_system` and `mz_support`
-roles. Regular database users cannot view or modify them.
-{{< /note >}}
+{{< include-headless-with file="/headless/mcp-disable-endpoint-self-managed" parameter="enable_mcp_unified" >}}
 
 {{< /tab >}}
 
@@ -81,12 +47,13 @@ roles. Regular database users cannot view or modify them.
 ## Listener configuration (Self-Managed)
 
 Each HTTP listener serves `/api/mcp` only if its `mcp` route group is enabled.
-This route group sits next to the `mcp_agent` and `mcp_developer` route groups.
+This route group is separate from the `mcp_agent` and `mcp_developer` route
+groups.
 
 - **Materialize Operator:** The Operator enables the `mcp` route group on every
   listener that serves `/api/mcp/agent` or `/api/mcp/developer`. An older
   Operator does not know the `mcp` route group, so `/api/mcp` is not served,
-  even when `enable_mcp_unified` is on. Upgrade the Operator to v26.NN or
+  even when `enable_mcp_unified` is on. Upgrade the Operator to $TODO or
   later.
 
 - **Your own listener configuration file:** A listener without an `mcp` key
@@ -103,5 +70,5 @@ This route group sits next to the `mcp_agent` and `mcp_developer` route groups.
   }
   ```
 
-<!-- TODO: verify the Operator version that first writes the mcp route group (added in #40477 and #40478). -->
-<!-- TODO: verify that a custom listener configuration file is a supported Self-Managed setup. No other user doc describes the listener file. -->
+$TODO: Confirm that a custom listener configuration file is a supported
+Self-Managed setup.

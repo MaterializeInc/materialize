@@ -145,11 +145,12 @@ Skills](/developer-tools/mcp-server/coding-agent-skills/).
 
 #### Connect to the MCP server
 
-The Materialize Emulator includes a built-in [MCP
+The Materialize Emulator includes a built-in [`materialize-mcp` MCP
 server](/developer-tools/mcp-server/materialize-mcp/) at `/api/mcp`. Your
 agent can use it to run read-only queries on your data products and on the
-system catalog for troubleshooting. The Emulator does not require authentication, so your MCP client only needs the MCP
-server URL `http://localhost:6876/api/mcp`.
+system catalog for troubleshooting. The Emulator does not require
+authentication, so your MCP client only needs the MCP server URL
+`http://localhost:6876/api/mcp`.
 
 1. Configure your MCP client with the Emulator's MCP server URL. For example,
    if using [Claude Code](https://docs.anthropic.com/en/docs/claude-code):
