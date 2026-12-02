@@ -295,19 +295,6 @@ pub const COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION: Config<f64> = Config::
     ParameterScope::Replica,
 );
 
-/// Under [`COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET`], whether the slot budget
-/// grows along with the buffer pool's RSS target. Off, only the RSS target
-/// grows, so the added room holds chunks evicted past the configured budget,
-/// encoded as they would be for swap but kept in RAM. On, the added room holds
-/// chunks unencoded, which spares the encode at a larger footprint.
-pub const COLUMN_PAGED_BATCHER_ADAPTIVE_GROW_BUDGET: Config<bool> = Config::new(
-    "column_paged_batcher_adaptive_grow_budget",
-    false,
-    "With the adaptive pool budget, grow the slot budget along with the RSS target instead of \
-     only the compressed tier.",
-    ParameterScope::Replica,
-);
-
 /// Under [`COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET`], the time the buffer pool
 /// may take to evict the memory it holds above its configured RSS target. The
 /// pool never grows past what its spill threads can evict in this window.
@@ -965,6 +952,5 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION)
         .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION)
         .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW)
-        .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_GROW_BUDGET)
         .add(&COLUMN_CHUNK_COMPRESS_MIN_DEPTH)
 }

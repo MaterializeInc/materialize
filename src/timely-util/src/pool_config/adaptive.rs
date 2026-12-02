@@ -22,13 +22,12 @@
 //! pool, and lets the pool's RSS target grow to `target × RAM − heap`, between
 //! the configured target as a floor and `ceiling × RAM`.
 //!
-//! By default only the RSS target grows and the budget stays at its floor, so
-//! the added room holds the compressed tier: chunks evicted past the budget are
-//! encoded as they are today, which keeps their compressed footprint, but stay
-//! in RAM instead of paging out, so reading them back does not fault. With
-//! `grow_budget`, the budget follows the RSS target down by the configured gap
-//! instead, which also spares the encode but holds the added room
-//! uncompressed.
+//! The budget follows the RSS target, below it by the configured gap that
+//! holds the compressed tier. Growing only the RSS target, with the budget at
+//! its floor, leaves MV sinks where they were: their chunks are stored
+//! unencoded and skip the compressed tier, so past the budget they still page
+//! out. On staging, a sink under that scheme wrote as much to its extents as
+//! under the static budget.
 //!
 //! The pool has to give memory back by evicting it when the heap grows, and
 //! eviction runs at a bounded rate. Memory it cannot evict in time the kernel
@@ -71,9 +70,6 @@ pub struct AdaptiveBudget {
     pub ceiling_fraction: f64,
     /// How long the pool may take to give its memory above the floor back.
     pub shed_window: Duration,
-    /// Whether the budget grows with the RSS target, rather than staying at
-    /// its floor while only the compressed tier grows.
-    pub grow_budget: bool,
 }
 
 /// What the controller works from: the configured budget and RSS target as
@@ -208,13 +204,9 @@ fn limits(params: &Params, heap: usize) -> (usize, usize) {
     (budget_for(params, rss), rss)
 }
 
-/// The budget under an RSS target of `rss`: the floor, or with `grow_budget`
-/// the configured gap that holds the compressed tier below `rss`, and never
-/// below the floor.
+/// The budget under an RSS target of `rss`: the configured gap that holds the
+/// compressed tier below `rss`, and never below the floor.
 fn budget_for(params: &Params, rss: usize) -> usize {
-    if !params.adaptive.grow_budget {
-        return params.floor_budget;
-    }
     let tier = params.floor_rss.saturating_sub(params.floor_budget);
     rss.saturating_sub(tier).max(params.floor_budget)
 }
@@ -257,8 +249,7 @@ mod tests {
 
     /// The production defaults on a 100 GiB replica: budget 0.2 and RSS
     /// target 0.25 as floors, target 0.8 and ceiling 0.6. Spill threads that
-    /// shed 2 GiB/s over a 30 s window leave the ceiling in charge. The budget
-    /// grows, so the tests below see both limits move.
+    /// shed 2 GiB/s over a 30 s window leave the ceiling in charge.
     fn params() -> Params {
         Params {
             floor_budget: 20 * GIB,
@@ -269,25 +260,8 @@ mod tests {
                 target_fraction: 0.8,
                 ceiling_fraction: 0.6,
                 shed_window: Duration::from_secs(30),
-                grow_budget: true,
             },
         }
-    }
-
-    #[mz_ore::test]
-    fn by_default_only_the_compressed_tier_grows() {
-        let mut params = params();
-        params.adaptive.grow_budget = false;
-        assert_eq!(limits(&params, 30 * GIB), (20 * GIB, 50 * GIB));
-        assert_eq!(
-            damped(
-                &params,
-                (20 * GIB, 50 * GIB),
-                25 * GIB,
-                Duration::from_secs(5)
-            ),
-            (20 * GIB, 35 * GIB),
-        );
     }
 
     #[mz_ore::test]

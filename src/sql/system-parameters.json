@@ -245,15 +245,6 @@
       "dyncfg": true
     },
     {
-      "name": "column_paged_batcher_adaptive_grow_budget",
-      "typeName": "boolean",
-      "default": "off",
-      "description": "With the adaptive pool budget, grow the slot budget along with the RSS target instead of only the compressed tier.",
-      "scope": "replica",
-      "userVisible": false,
-      "dyncfg": true
-    },
-    {
       "name": "column_paged_batcher_adaptive_shed_window",
       "typeName": "duration",
       "default": "30 s",
