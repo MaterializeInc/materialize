@@ -119,18 +119,22 @@ impl PinningContext for CatalogState {
             .ok_or(PinError::UnknownItem(id))?;
         let mut builtins = BTreeSet::new();
         let mut seen = BTreeSet::new();
-        // The export and the user views it reads, directly or through other
-        // user views, are what planning inlines. Every other item reached is
-        // referenced by one of them.
+        // This walk enters the export, user views, and pending replacements,
+        // whose collections cannot be read yet, and checks every other item it
+        // reaches. It differs from `DataflowBuilder::import_into_dataflow` in
+        // three ways:
+        // - That imports an indexed user view through its index. This walk
+        //   enters the view's definition anyway.
+        // - That also inlines builtin views. This walk stops at one and refuses
+        //   the pin.
+        // - That inlines a view's locally optimized expression. This walk
+        //   follows `uses()`, so it also sees reads that optimization removes.
         let mut todo = vec![exported.id()];
         while let Some(item_id) = todo.pop() {
             if !seen.insert(item_id) {
                 continue;
             }
             let entry = self.get_entry(&item_id);
-            // Mirrors `DataflowBuilder::import_into_dataflow`, which inlines
-            // user views and pending replacements, whose collections cannot
-            // be read yet, and imports everything else.
             let inlined = item_id == exported.id()
                 || match entry.item() {
                     CatalogItem::View(_) => !item_id.is_system(),
