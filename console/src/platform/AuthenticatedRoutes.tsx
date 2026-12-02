@@ -30,6 +30,7 @@ import { getIsFronteggRoute } from "~/fronteggRoutes";
 import { useFlags } from "~/hooks/useFlags";
 import { BaseLayout } from "~/layouts/BaseLayout";
 import { ShellLayout } from "~/layouts/ShellLayout";
+import { ByocRoutes } from "~/platform/byoc/ByocRoutes";
 import ClusterRoutes from "~/platform/clusters/ClusterRoutes";
 import BlockedState from "~/platform/environment-not-ready/BlockedState";
 import { EnvironmentNotReadyRoutes } from "~/platform/environment-not-ready/EnvironmentNotReadyRoutes";
@@ -107,6 +108,24 @@ const SupportPageWrapper = () => {
         ) : (
           <BaseLayout>
             <SupportPage />
+          </BaseLayout>
+        )
+      }
+      selfManagedConfigElement={<RedirectToHome />}
+    />
+  );
+};
+
+const ByocRoutesWrapper = () => {
+  return (
+    <AppConfigSwitch
+      // Impersonation turns stack writes into GETs, as on the support page.
+      cloudConfigElement={({ runtimeConfig }) =>
+        runtimeConfig.isImpersonating ? (
+          <RedirectToHome />
+        ) : (
+          <BaseLayout>
+            <ByocRoutes />
           </BaseLayout>
         )
       }
@@ -219,6 +238,9 @@ export const AuthenticatedRoutes = () => {
         </Route>
         {flags["support-page-cns-147"] && (
           <Route path="support/*" element={<SupportPageWrapper />} />
+        )}
+        {flags["byoc-setup-cdx-22"] && (
+          <Route path="byoc/*" element={<ByocRoutesWrapper />} />
         )}
         {flags["internal-apps"] && (
           <Route path="internal">
