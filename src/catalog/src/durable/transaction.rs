@@ -91,6 +91,7 @@ struct CommitCapability;
 #[derive(Derivative)]
 #[derivative(Debug)]
 pub struct Transaction<'a> {
+    initial_oid_counts: Arc<BTreeMap<u32, Diff>>,
     #[derivative(Debug = "ignore")]
     #[derivative(PartialEq = "ignore")]
     durable_catalog: &'a mut dyn DurableCatalogState,
@@ -162,7 +163,7 @@ impl<'a> DryRunTransaction<'a> {
     }
 }
 
-/// Durable catalog collections decoded into Rust key/value maps for transaction reads.
+/// Durable catalog collections decoded into Rust key/value maps and derived OID occupancy.
 ///
 /// The durable handle retains this base across transactions. It represents the same
 /// collections as the protobuf [`Snapshot`], not the adapter's derived planning
@@ -174,6 +175,8 @@ impl<'a> DryRunTransaction<'a> {
 /// commit consumes its base references before returning the durable handle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DecodedCatalogState {
+    // Counts preserve occupancy when multiple durable rows share an OID.
+    oid_counts: Arc<BTreeMap<u32, Diff>>,
     databases: Arc<BTreeMap<DatabaseKey, DatabaseValue>>,
     schemas: Arc<BTreeMap<SchemaKey, SchemaValue>>,
     roles: Arc<BTreeMap<RoleKey, RoleValue>>,
@@ -224,7 +227,8 @@ impl TryFrom<Snapshot> for DecodedCatalogState {
                 .map(Arc::new)
         }
 
-        Ok(Self {
+        let mut state = Self {
+            oid_counts: Arc::default(),
             databases: decode(snapshot.databases)?,
             schemas: decode(snapshot.schemas)?,
             roles: decode(snapshot.roles)?,
@@ -252,11 +256,36 @@ impl TryFrom<Snapshot> for DecodedCatalogState {
             storage_collection_metadata: decode(snapshot.storage_collection_metadata)?,
             unfinalized_shards: decode(snapshot.unfinalized_shards)?,
             txn_wal_shard: decode(snapshot.txn_wal_shard)?,
-        })
+        };
+        let counts = Arc::get_mut(&mut state.oid_counts).expect("newly decoded state is unshared");
+        for oid in state
+            .databases
+            .values()
+            .map(|v| v.oid)
+            .chain(state.schemas.values().map(|v| v.oid))
+            .chain(state.roles.values().map(|v| v.oid))
+            .chain(state.query_policies.values().map(|v| v.oid))
+            .chain(state.items.values().map(|v| v.oid))
+            .chain(state.introspection_sources.values().map(|v| v.oid))
+        {
+            *counts.entry(oid).or_insert(Diff::ZERO) += Diff::ONE;
+        }
+        Ok(state)
     }
 }
 
 impl DecodedCatalogState {
+    fn update_oid_count(&mut self, oid: u32, diff: Diff) {
+        let counts = Arc::get_mut(&mut self.oid_counts)
+            .expect("transaction base must be released before refreshing durable state");
+        let count = counts.entry(oid).or_insert(Diff::ZERO);
+        *count += diff;
+        assert!(*count >= Diff::ZERO, "OID occupancy cannot be negative");
+        if *count == Diff::ZERO {
+            counts.remove(&oid);
+        }
+    }
+
     /// Applies an insertion or retraction to an exclusively owned decoded base.
     ///
     /// Retractions must precede replacement insertions and match the existing value.
@@ -331,6 +360,7 @@ impl DecodedCatalogState {
             }
             StateUpdateKind::Database(key, value) => {
                 apply(&mut self.databases, key, value, diff)?;
+                self.update_oid_count(value.oid, diff);
             }
             StateUpdateKind::DefaultPrivilege(key, value) => {
                 apply(&mut self.default_privileges, key, value, diff)?;
@@ -343,21 +373,26 @@ impl DecodedCatalogState {
             }
             StateUpdateKind::IntrospectionSourceIndex(key, value) => {
                 apply(&mut self.introspection_sources, key, value, diff)?;
+                self.update_oid_count(value.oid, diff);
             }
             StateUpdateKind::Item(key, value) => {
                 apply(&mut self.items, key, value, diff)?;
+                self.update_oid_count(value.oid, diff);
             }
             StateUpdateKind::NetworkPolicy(key, value) => {
                 apply(&mut self.network_policies, key, value, diff)?;
             }
             StateUpdateKind::QueryPolicy(key, value) => {
                 apply(&mut self.query_policies, key, value, diff)?;
+                self.update_oid_count(value.oid, diff);
             }
             StateUpdateKind::Role(key, value) => {
                 apply(&mut self.roles, key, value, diff)?;
+                self.update_oid_count(value.oid, diff);
             }
             StateUpdateKind::Schema(key, value) => {
                 apply(&mut self.schemas, key, value, diff)?;
+                self.update_oid_count(value.oid, diff);
             }
             StateUpdateKind::Setting(key, value) => {
                 apply(&mut self.settings, key, value, diff)?;
@@ -413,6 +448,7 @@ impl<'a> Transaction<'a> {
     pub(super) fn from_shared(
         durable_catalog: &'a mut dyn DurableCatalogState,
         DecodedCatalogState {
+            oid_counts,
             databases,
             schemas,
             roles,
@@ -461,6 +497,7 @@ impl<'a> Transaction<'a> {
             |a, b| a.cluster_id == b.cluster_id && a.name == b.name;
 
         Transaction {
+            initial_oid_counts: oid_counts,
             durable_catalog,
             databases: TableTransaction::from_shared_with_uniqueness_fn(
                 databases,
@@ -1526,40 +1563,62 @@ impl<'a> Transaction<'a> {
             return Err(CatalogError::Catalog(SqlCatalogError::OidExhaustion));
         }
 
-        // This is potentially slow to do everytime we allocate an OID. A faster approach might be
-        // to have an ID allocator that is updated everytime an OID is allocated or de-allocated.
-        // However, benchmarking shows that this doesn't make a noticeable difference and the other
-        // approach requires making sure that allocator always stays in-sync which can be
-        // error-prone. If DDL starts slowing down, this is a good place to try and optimize.
-        let mut allocated_oids = HashSet::with_capacity(
-            self.databases.len()
-                + self.schemas.len()
-                + self.roles.len()
-                + self.query_policies.len()
-                + self.items.len()
-                + self.introspection_sources.len()
-                + temporary_oids.len(),
-        );
-        self.databases.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.schemas.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.roles.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.query_policies.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.items.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-        self.introspection_sources.for_values(|_, value| {
-            allocated_oids.insert(value.oid);
-        });
-
-        let is_allocated = |oid| allocated_oids.contains(&oid) || temporary_oids.contains(&oid);
+        // The base index is shared with the durable handle. Only pending changes
+        // need to be visited here, including retractions that make OIDs reusable.
+        let mut pending_oid_counts = BTreeMap::new();
+        let updates = self
+            .databases
+            .pending
+            .values()
+            .flatten()
+            .map(|u| (u.value.oid, u.diff))
+            .chain(
+                self.schemas
+                    .pending
+                    .values()
+                    .flatten()
+                    .map(|u| (u.value.oid, u.diff)),
+            )
+            .chain(
+                self.roles
+                    .pending
+                    .values()
+                    .flatten()
+                    .map(|u| (u.value.oid, u.diff)),
+            )
+            .chain(
+                self.query_policies
+                    .pending
+                    .values()
+                    .flatten()
+                    .map(|u| (u.value.oid, u.diff)),
+            )
+            .chain(
+                self.items
+                    .pending
+                    .values()
+                    .flatten()
+                    .map(|u| (u.value.oid, u.diff)),
+            )
+            .chain(
+                self.introspection_sources
+                    .pending
+                    .values()
+                    .flatten()
+                    .map(|u| (u.value.oid, u.diff)),
+            );
+        for (oid, diff) in updates {
+            *pending_oid_counts.entry(oid).or_insert(Diff::ZERO) += diff;
+        }
+        let is_allocated = |oid| {
+            self.initial_oid_counts
+                .get(&oid)
+                .copied()
+                .unwrap_or(Diff::ZERO)
+                + pending_oid_counts.get(&oid).copied().unwrap_or(Diff::ZERO)
+                > Diff::ZERO
+                || temporary_oids.contains(&oid)
+        };
 
         let start_oid: u32 = self
             .id_allocator
@@ -3077,6 +3136,7 @@ impl<'a> Transaction<'a> {
         }
 
         let Transaction {
+            initial_oid_counts: _,
             durable_catalog: _,
             databases,
             schemas,
@@ -3317,6 +3377,7 @@ impl<'a> Transaction<'a> {
             upper: self.upper,
             _commit_capability: commit_capability,
         };
+        drop(self.initial_oid_counts);
         Ok((txn_batch, self.durable_catalog))
     }
 
@@ -4059,15 +4120,6 @@ where
         items
     }
 
-    /// Returns the number of items viewable in the current transaction.
-    fn len(&self) -> usize {
-        let mut count = 0;
-        self.for_values(|_, _| {
-            count += 1;
-        });
-        count
-    }
-
     /// Iterates over the items viewable in the current transaction, and provides a
     /// map where additional pending items can be inserted, which will be appended
     /// to current pending items. Does not verify uniqueness.
@@ -4401,6 +4453,65 @@ mod tests {
         ReplicaConfig, ReplicaLocation, TestCatalogStateBuilder, test_bootstrap_args,
     };
     use crate::memory;
+
+    #[mz_ore::test]
+    fn decoded_oid_counts_follow_replayed_rows() {
+        use crate::durable::objects::state_update::StateUpdateKind;
+
+        let first = DatabaseKey {
+            id: DatabaseId::User(1),
+        };
+        let second = DatabaseKey {
+            id: DatabaseId::User(2),
+        };
+        let value = DatabaseValue {
+            name: "first".into(),
+            owner_id: RoleId::User(1),
+            privileges: Vec::new(),
+            oid: FIRST_USER_OID,
+        };
+        let other = DatabaseValue {
+            name: "second".into(),
+            ..value.clone()
+        };
+        let replacement = DatabaseValue {
+            oid: FIRST_USER_OID + 1,
+            ..value.clone()
+        };
+        let mut snapshot = Snapshot::default();
+        let mut state = DecodedCatalogState::default();
+        for (key, value, diff) in [
+            (first, value.clone(), Diff::ONE),
+            (second, other.clone(), Diff::ONE),
+            (first, value, Diff::MINUS_ONE),
+            (first, replacement.clone(), Diff::ONE),
+            (second, other, Diff::MINUS_ONE),
+            (first, replacement, Diff::MINUS_ONE),
+        ] {
+            let key = key.into_proto();
+            let value = value.into_proto();
+            state
+                .apply(&StateUpdateKind::Database(key.clone(), value.clone()), diff)
+                .unwrap();
+            if diff == Diff::ONE {
+                assert!(snapshot.databases.insert(key, value).is_none());
+            } else {
+                assert_eq!(snapshot.databases.remove(&key), Some(value));
+            }
+            let mut expected = BTreeMap::new();
+            for value in snapshot.databases.values() {
+                *expected.entry(value.oid).or_insert(Diff::ZERO) += Diff::ONE;
+            }
+            assert_eq!(*state.oid_counts, expected);
+            assert_eq!(
+                state,
+                DecodedCatalogState::try_from(snapshot.clone()).unwrap()
+            );
+            let shared = state.clone();
+            assert!(Arc::ptr_eq(&state.oid_counts, &shared.oid_counts));
+        }
+        assert!(state.oid_counts.is_empty());
+    }
 
     #[mz_ore::test]
     fn empty_key_verification_preserves_full_soft_check() {
@@ -5097,6 +5208,230 @@ mod tests {
         );
         commit(&mut table, pending);
         assert_eq!(table, BTreeMap::new());
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn oid_allocation_matches_current_transaction_scan() {
+        fn check(txn: &mut Transaction<'_>, start: u32, temporary: &HashSet<u32>) {
+            let key = IdAllocKey {
+                name: OID_ALLOC_KEY.into(),
+            };
+            txn.id_allocator
+                .set(
+                    key.clone(),
+                    Some(IdAllocValue {
+                        next_id: start.into(),
+                    }),
+                    txn.op_id,
+                )
+                .unwrap();
+            let mut occupied = HashSet::new();
+            txn.databases.for_values(|_, v| {
+                occupied.insert(v.oid);
+            });
+            txn.schemas.for_values(|_, v| {
+                occupied.insert(v.oid);
+            });
+            txn.roles.for_values(|_, v| {
+                occupied.insert(v.oid);
+            });
+            txn.query_policies.for_values(|_, v| {
+                occupied.insert(v.oid);
+            });
+            txn.items.for_values(|_, v| {
+                occupied.insert(v.oid);
+            });
+            txn.introspection_sources.for_values(|_, v| {
+                occupied.insert(v.oid);
+            });
+            let mut expected = Vec::new();
+            let mut next = start;
+            while expected.len() < 4 {
+                if !occupied.contains(&next) && !temporary.contains(&next) {
+                    expected.push(next);
+                }
+                next = next.checked_add(1).unwrap_or(FIRST_USER_OID);
+            }
+            assert_eq!(txn.allocate_oids(4, temporary).unwrap(), expected);
+            assert_eq!(txn.id_allocator.get(&key).unwrap().next_id, u64::from(next));
+        }
+
+        const VERSION: Version = Version::new(26, 0, 0);
+        let mut persist_cache = PersistClientCache::new_no_metrics();
+        persist_cache.cfg.build_version = VERSION;
+        let persist_client = persist_cache
+            .open(PersistLocation::new_in_mem())
+            .await
+            .unwrap();
+        let mut state = TestCatalogStateBuilder::new(persist_client)
+            .with_default_deploy_generation()
+            .with_version(VERSION)
+            .unwrap_build()
+            .await
+            .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+            .await
+            .unwrap();
+        state.sync_to_current_updates().await.unwrap();
+        let mut txn = state.transaction().await.unwrap();
+        let (id, oid) = txn
+            .insert_user_database("oid_test", RoleId::User(1), Vec::new(), &HashSet::new())
+            .unwrap();
+        let commit_ts = txn.upper();
+        txn.commit_internal(commit_ts).await.unwrap();
+
+        state.sync_to_current_updates().await.unwrap();
+        let mut txn = state.transaction().await.unwrap();
+        let first = DatabaseKey { id };
+        let second = DatabaseKey {
+            id: DatabaseId::User(100_000),
+        };
+        assert!(txn.databases.get(&second).is_none());
+        let original = txn.databases.get(&first).unwrap().clone();
+        let replacement = DatabaseValue {
+            oid: u32::MAX - 1,
+            ..original.clone()
+        };
+        let duplicate = DatabaseValue {
+            name: "oid_duplicate".into(),
+            ..replacement.clone()
+        };
+        let temporary = HashSet::from_iter([oid + 1, u32::MAX]);
+        check(&mut txn, oid, &temporary);
+        for (key, value) in [
+            (first, Some(replacement)),
+            (second, Some(duplicate)),
+            (first, None),
+            (second, None),
+            (first, Some(original)),
+        ] {
+            txn.databases.set(key, value, txn.op_id).unwrap();
+            let _ = txn.get_and_commit_op_updates();
+            check(&mut txn, oid, &temporary);
+            check(&mut txn, u32::MAX - 1, &temporary);
+        }
+        let original = txn.databases.get(&first).unwrap().clone();
+        macro_rules! check_collection {
+            ($field:ident, $variant:ident, $key:expr, $value:expr) => {{
+                let key = $key;
+                let value = $value;
+                assert!(txn.$field.get(&key).is_none());
+                let update = crate::durable::objects::state_update::StateUpdateKind::$variant(
+                    key.into_proto(),
+                    value.into_proto(),
+                );
+                let mut replay = DecodedCatalogState::default();
+                replay.apply(&update, Diff::ONE).unwrap();
+                assert_eq!(replay.oid_counts.get(&oid), Some(&Diff::ONE));
+                replay.apply(&update, Diff::MINUS_ONE).unwrap();
+                assert!(replay.oid_counts.is_empty());
+
+                txn.$field.set(key.clone(), Some(value), txn.op_id).unwrap();
+                txn.databases.set(first, None, txn.op_id).unwrap();
+                let _ = txn.get_and_commit_op_updates();
+                check(&mut txn, oid, &temporary);
+                let exported = DecodedCatalogState::try_from(txn.current_snapshot()).unwrap();
+                assert_eq!(exported.oid_counts.get(&oid), Some(&Diff::ONE));
+                txn.databases
+                    .set(first, Some(original.clone()), txn.op_id)
+                    .unwrap();
+                txn.$field.set(key, None, txn.op_id).unwrap();
+                let _ = txn.get_and_commit_op_updates();
+                check(&mut txn, oid, &temporary);
+            }};
+        }
+        check_collection!(
+            schemas,
+            Schema,
+            SchemaKey {
+                id: SchemaId::User(100_000)
+            },
+            SchemaValue {
+                database_id: Some(id),
+                name: "oid_schema".into(),
+                owner_id: RoleId::User(1),
+                privileges: Vec::new(),
+                oid,
+            }
+        );
+        check_collection!(
+            roles,
+            Role,
+            RoleKey {
+                id: RoleId::User(100_000)
+            },
+            RoleValue {
+                name: "oid_role".into(),
+                attributes: mz_sql::catalog::RoleAttributes::new(),
+                membership: RoleMembership::new(),
+                vars: RoleVars::default(),
+                oid,
+            }
+        );
+        check_collection!(
+            query_policies,
+            QueryPolicy,
+            QueryPolicyKey {
+                id: QueryPolicyId::User(100_000)
+            },
+            QueryPolicyValue {
+                name: "oid_policy".into(),
+                mode: QueryPolicyMode::Warn,
+                rules: Vec::new(),
+                owner_id: RoleId::User(1),
+                privileges: Vec::new(),
+                oid,
+            }
+        );
+        check_collection!(
+            items,
+            Item,
+            ItemKey {
+                id: CatalogItemId::User(100_000)
+            },
+            ItemValue {
+                schema_id: SchemaId::User(100_000),
+                name: "oid_item".into(),
+                create_sql: "CREATE TABLE oid_item (a int)".into(),
+                owner_id: RoleId::User(1),
+                privileges: Vec::new(),
+                oid,
+                global_id: GlobalId::User(100_000),
+                extra_versions: BTreeMap::new(),
+                ephemeral_owner_session: None,
+            }
+        );
+        check_collection!(
+            introspection_sources,
+            IntrospectionSourceIndex,
+            ClusterIntrospectionSourceIndexKey {
+                cluster_id: ClusterId::User(100_000),
+                name: "oid_index".into()
+            },
+            ClusterIntrospectionSourceIndexValue {
+                catalog_id: CatalogItemId::IntrospectionSourceIndex(100_000)
+                    .try_into()
+                    .unwrap(),
+                global_id: GlobalId::IntrospectionSourceIndex(100_000)
+                    .try_into()
+                    .unwrap(),
+                oid,
+            }
+        );
+        let conflict = DatabaseValue {
+            oid: u32::MAX - 1,
+            ..original.clone()
+        };
+        assert!(matches!(
+            txn.databases.set(second, Some(conflict), txn.op_id),
+            Err(DurableCatalogError::UniquenessViolation)
+        ));
+        check(&mut txn, u32::MAX - 1, &temporary);
+        drop(txn);
+        let mut txn = state.transaction().await.unwrap();
+        assert_eq!(txn.databases.get(&first).unwrap().oid, oid);
+        assert!(txn.databases.get(&second).is_none());
+        check(&mut txn, oid, &temporary);
     }
 
     #[mz_ore::test(tokio::test)]
