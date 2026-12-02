@@ -3526,6 +3526,12 @@ metrics:
   - message_type
   source: src/adapter/src/metrics.rs
   visibility: internal
+- name: mz_pinned_plan_fallbacks_total
+  help: >-
+    The number of times a pinned plan could not be loaded, instantiated, pinned, or
+    stored since process start.
+  source: src/adapter/src/metrics.rs
+  visibility: internal
 - name: mz_postgres_per_source_deletes
   help: The number of deletes for all tables in this source
   labels:
