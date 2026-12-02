@@ -287,21 +287,148 @@ impl Context {
                 resource_id: mz.status().resource_id,
                 resources_hash,
                 last_completed_rollout_hash: None,
-                conditions: vec![Condition {
-                    type_: "UpToDate".into(),
-                    status: "True".into(),
-                    last_transition_time: Time(Timestamp::now()),
-                    message: format!(
-                        "Successfully applied changes for generation {desired_generation}"
-                    ),
-                    observed_generation: mz.meta().generation,
-                    reason: "Applied".into(),
-                }],
+                conditions: up_to_date_condition(
+                    mz,
+                    "True",
+                    "Applied",
+                    format!("Successfully applied changes for generation {desired_generation}"),
+                ),
             },
             false,
         )
         .await?;
         Ok(None)
+    }
+
+    async fn apply_global_resources(
+        &self,
+        metadata: &TraceMetadata,
+        client: &Client,
+        mz: &Materialize,
+    ) -> Result<(), Error> {
+        let step = metadata.step("global_resources");
+        global::Resources::new(&self.config, mz)?
+            .apply(client, &mz.namespace())
+            .await?;
+        step.finish(Outcome::Completed);
+        Ok(())
+    }
+
+    /// Applies the balancer, returning the action to retry with while it is
+    /// not ready.
+    async fn sync_balancer(
+        &self,
+        metadata: &TraceMetadata,
+        client: &Client,
+        mz: &Materialize,
+        resource_id: &str,
+    ) -> Result<Option<Action>, Error> {
+        let balancer_api: Api<Balancer> = Api::namespaced(client.clone(), &mz.namespace());
+        let step = metadata.step("balancer");
+        if self.config.create_balancers {
+            let balancer = Balancer {
+                metadata: mz.managed_resource_meta(mz.name_unchecked()),
+                spec: BalancerSpec {
+                    balancerd_image_ref: matching_image_from_environmentd_image_ref(
+                        mz.active_environmentd_image_ref(),
+                        "balancerd",
+                        None,
+                    ),
+                    resource_requirements: mz.spec.balancerd_resource_requirements.clone(),
+                    configmap_name: mz.spec.balancerd_configmap_name.clone(),
+                    replicas: Some(mz.balancerd_replicas()),
+                    externally_scaled: mz.spec.balancerd_externally_scaled,
+                    external_certificate_spec: mz.spec.balancerd_external_certificate_spec.clone(),
+                    internal_certificate_spec: mz.spec.internal_certificate_spec.clone(),
+                    pod_annotations: mz.spec.pod_annotations.clone(),
+                    pod_labels: mz.spec.pod_labels.clone(),
+                    static_routing: Some(
+                        mz_cloud_resources::crd::balancer::v1alpha1::StaticRoutingConfig {
+                            environmentd_namespace: mz.namespace(),
+                            environmentd_service_name: mz.environmentd_service_name(),
+                        },
+                    ),
+                    frontegg_routing: None,
+                    resource_id: Some(resource_id.to_owned()),
+                },
+                status: None,
+            };
+            let balancer = apply_resource(&balancer_api, &balancer).await?;
+            let result = wait_for_balancer(&balancer)?;
+            step.finish(match result {
+                Some(_) => Outcome::Waiting,
+                None => Outcome::Completed,
+            });
+            Ok(result)
+        } else {
+            delete_resource(&balancer_api, &mz.name_unchecked()).await?;
+            step.finish(Outcome::Skipped);
+            Ok(None)
+        }
+    }
+
+    async fn sync_console(
+        &self,
+        metadata: &TraceMetadata,
+        client: &Client,
+        mz: &Materialize,
+        resource_id: &str,
+    ) -> Result<(), Error> {
+        let console_api: Api<Console> = Api::namespaced(client.clone(), &mz.namespace());
+        let step = metadata.step("console");
+        if self.config.create_console {
+            let active_environmentd_image_ref = mz.active_environmentd_image_ref();
+            let environmentd_image_tag =
+                parse_image_tag(active_environmentd_image_ref).unwrap_or("latest");
+            let console_image_tag = self
+                .config
+                .console_image_tag_map
+                .iter()
+                .find(|kv| kv.key == environmentd_image_tag)
+                .map(|kv| kv.value.clone())
+                .unwrap_or_else(|| self.config.console_image_tag_default.clone());
+            let console = Console {
+                metadata: mz.managed_resource_meta(mz.name_unchecked()),
+                spec: ConsoleSpec {
+                    console_image_ref: matching_image_from_environmentd_image_ref(
+                        active_environmentd_image_ref,
+                        "console",
+                        Some(&console_image_tag),
+                    ),
+                    resource_requirements: mz.spec.console_resource_requirements.clone(),
+                    replicas: Some(mz.console_replicas()),
+                    external_certificate_spec: mz.spec.console_external_certificate_spec.clone(),
+                    pod_annotations: mz.spec.pod_annotations.clone(),
+                    pod_labels: mz.spec.pod_labels.clone(),
+                    balancerd: BalancerdRef {
+                        service_name: mz.balancerd_service_name(),
+                        namespace: mz.namespace(),
+                        scheme: if issuer_ref_defined(
+                            &self.config.default_certificate_specs.balancerd_external,
+                            &mz.spec.balancerd_external_certificate_spec,
+                        ) {
+                            HttpConnectionScheme::Https
+                        } else {
+                            HttpConnectionScheme::Http
+                        },
+                        dns_names: resolved_dns_names(
+                            &self.config.default_certificate_specs.balancerd_external,
+                            &mz.spec.balancerd_external_certificate_spec,
+                        ),
+                    },
+                    authenticator_kind: mz.spec.authenticator_kind,
+                    resource_id: Some(resource_id.to_owned()),
+                },
+                status: None,
+            };
+            apply_resource(&console_api, &console).await?;
+            step.finish(Outcome::Completed);
+        } else {
+            delete_resource(&console_api, &mz.name_unchecked()).await?;
+            step.finish(Outcome::Skipped);
+        }
+
+        Ok(())
     }
 
     async fn check_environment_id_conflicts(
@@ -407,8 +534,6 @@ impl k8s_controller::Context for Context {
             mz.status.as_ref().map(|status| status.active_generation),
         );
         let mz_api: Api<Materialize> = Api::namespaced(client.clone(), &mz.namespace());
-        let balancer_api: Api<Balancer> = Api::namespaced(client.clone(), &mz.namespace());
-        let console_api: Api<Console> = Api::namespaced(client.clone(), &mz.namespace());
         let secret_api: Api<Secret> = Api::namespaced(client.clone(), &mz.namespace());
 
         let status = mz.status();
@@ -528,11 +653,7 @@ impl k8s_controller::Context for Context {
         self.check_environment_id_conflicts(&client, mz).await?;
         step.finish(Outcome::Completed);
 
-        let step = metadata.step("global_resources");
-        global::Resources::new(&self.config, mz)?
-            .apply(&client, &mz.namespace())
-            .await?;
-        step.finish(Outcome::Completed);
+        self.apply_global_resources(metadata, &client, mz).await?;
 
         // we compare the hash against the environment resources generated
         // for the current active generation, since that's what we expect to
@@ -555,7 +676,7 @@ impl k8s_controller::Context for Context {
         let resources = generation::Resources::new(&self.config, mz, desired_generation)?;
         let resources_hash = resources.generate_hash();
 
-        let mut result = match (
+        let result = match (
             mz.is_promoting(),
             has_current_changes,
             mz.rollout_requested(),
@@ -625,19 +746,17 @@ impl k8s_controller::Context for Context {
                                     resource_id: status.resource_id.clone(),
                                     resources_hash: status.resources_hash.clone(),
                                     last_completed_rollout_hash: None,
-                                    conditions: vec![Condition {
-                                        type_: "UpToDate".into(),
-                                        status: "False".into(),
-                                        last_transition_time: Time(Timestamp::now()),
-                                        message: format!(
+                                    conditions: up_to_date_condition(
+                                        mz,
+                                        "False",
+                                        "RolloutTimeout",
+                                        format!(
                                             "Cancelled rollout to generation \
                                              {desired_generation} after it \
                                              exceeded the rollout timeout of {}",
                                             humantime::format_duration(timeout),
                                         ),
-                                        observed_generation: mz.meta().generation,
-                                        reason: "RolloutTimeout".into(),
-                                    }],
+                                    ),
                                 },
                                 active_generation != desired_generation,
                             )
@@ -663,11 +782,11 @@ impl k8s_controller::Context for Context {
                             resource_id: status.resource_id,
                             resources_hash: status.resources_hash,
                             last_completed_rollout_hash: None,
-                            conditions: vec![Condition {
-                                type_: "UpToDate".into(),
-                                status: "False".into(),
-                                last_transition_time: Time(Timestamp::now()),
-                                message: format!(
+                            conditions: up_to_date_condition(
+                                mz,
+                                "False",
+                                "FailedDeploy",
+                                format!(
                                     "Refusing to upgrade from {} to {}. \
                                      More than one major version from \
                                      last successful rollout. If coming \
@@ -678,9 +797,7 @@ impl k8s_controller::Context for Context {
                                         .expect("should be set if upgrade window check fails"),
                                     mz.spec.environmentd_image_ref,
                                 ),
-                                observed_generation: mz.meta().generation,
-                                reason: "FailedDeploy".into(),
-                            }],
+                            ),
                         },
                         active_generation != desired_generation,
                     )
@@ -720,16 +837,12 @@ impl k8s_controller::Context for Context {
                                 resource_id: status.resource_id.clone(),
                                 resources_hash: String::new(),
                                 last_completed_rollout_hash: None,
-                                conditions: vec![Condition {
-                                    type_: "UpToDate".into(),
-                                    status: "Unknown".into(),
-                                    last_transition_time: Time(Timestamp::now()),
-                                    message: format!(
-                                        "Applying changes for generation {desired_generation}"
-                                    ),
-                                    observed_generation: mz.meta().generation,
-                                    reason: "Applying".into(),
-                                }],
+                                conditions: up_to_date_condition(
+                                    mz,
+                                    "Unknown",
+                                    "Applying",
+                                    format!("Applying changes for generation {desired_generation}"),
+                                ),
                             },
                             active_generation != desired_generation,
                         )
@@ -749,9 +862,14 @@ impl k8s_controller::Context for Context {
 
                 trace!("applying environment resources");
                 let step = metadata.step("generation_resources");
-                let applied = resources
-                    .apply(&client, mz.should_force_promote(), &mz.namespace())
-                    .await;
+                let applied = match resources.apply(&client, &mz.namespace()).await {
+                    Ok(()) => {
+                        resources
+                            .await_ready(&client, mz.should_force_promote(), &mz.namespace())
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
                 step.finish_with(&applied);
                 match applied {
                     Ok(Some(action)) => {
@@ -826,16 +944,14 @@ impl k8s_controller::Context for Context {
                                 resource_id: status.resource_id,
                                 resources_hash: resources_hash.clone(),
                                 last_completed_rollout_hash: None,
-                                conditions: vec![Condition {
-                                    type_: "UpToDate".into(),
-                                    status: "Unknown".into(),
-                                    last_transition_time: Time(Timestamp::now()),
-                                    message: format!(
+                                conditions: up_to_date_condition(
+                                    mz,
+                                    "Unknown",
+                                    "Promoting",
+                                    format!(
                                         "Attempting to promote generation {desired_generation}"
                                     ),
-                                    observed_generation: mz.meta().generation,
-                                    reason: "Promoting".into(),
-                                }],
+                                ),
                             },
                             active_generation != desired_generation,
                         )
@@ -869,17 +985,15 @@ impl k8s_controller::Context for Context {
                                 resource_id: status.resource_id,
                                 resources_hash: status.resources_hash,
                                 last_completed_rollout_hash: None,
-                                conditions: vec![Condition {
-                                    type_: "UpToDate".into(),
-                                    status: "False".into(),
-                                    last_transition_time: Time(Timestamp::now()),
-                                    message: format!(
+                                conditions: up_to_date_condition(
+                                    mz,
+                                    "False",
+                                    "FailedDeploy",
+                                    format!(
                                         "Failed to apply changes for \
                                          generation {desired_generation}: {e}"
                                     ),
-                                    observed_generation: mz.meta().generation,
-                                    reason: "FailedDeploy".into(),
-                                }],
+                                ),
                             },
                             active_generation != desired_generation,
                         )
@@ -907,16 +1021,14 @@ impl k8s_controller::Context for Context {
                             resource_id: status.resource_id.clone(),
                             resources_hash: status.resources_hash,
                             last_completed_rollout_hash: None,
-                            conditions: vec![Condition {
-                                type_: "UpToDate".into(),
-                                status: "False".into(),
-                                last_transition_time: Time(Timestamp::now()),
-                                message: format!(
+                            conditions: up_to_date_condition(
+                                mz,
+                                "False",
+                                "WaitingForApproval",
+                                format!(
                                     "Changes detected, waiting for approval for generation {desired_generation}"
                                 ),
-                                observed_generation: mz.meta().generation,
-                                reason: "WaitingForApproval".into(),
-                            }],
+                            ),
                         },
                         active_generation != desired_generation,
                     )
@@ -950,16 +1062,12 @@ impl k8s_controller::Context for Context {
                             resource_id: status.resource_id.clone(),
                             resources_hash: status.resources_hash,
                             last_completed_rollout_hash: None,
-                            conditions: vec![Condition {
-                                type_: "UpToDate".into(),
-                                status: "True".into(),
-                                last_transition_time: Time(Timestamp::now()),
-                                message: format!(
-                                    "No changes found from generation {active_generation}"
-                                ),
-                                observed_generation: mz.meta().generation,
-                                reason: "Applied".into(),
-                            }],
+                            conditions: up_to_date_condition(
+                                mz,
+                                "True",
+                                "Applied",
+                                format!("No changes found from generation {active_generation}"),
+                            ),
                         },
                         active_generation != desired_generation,
                     )
@@ -978,107 +1086,20 @@ impl k8s_controller::Context for Context {
         // enforced by the environmentd rollout process being able to call
         // into the promotion endpoint
 
-        let step = metadata.step("balancer");
-        if self.config.create_balancers {
-            let balancer = Balancer {
-                metadata: mz.managed_resource_meta(mz.name_unchecked()),
-                spec: BalancerSpec {
-                    balancerd_image_ref: matching_image_from_environmentd_image_ref(
-                        mz.active_environmentd_image_ref(),
-                        "balancerd",
-                        None,
-                    ),
-                    resource_requirements: mz.spec.balancerd_resource_requirements.clone(),
-                    configmap_name: mz.spec.balancerd_configmap_name.clone(),
-                    replicas: Some(mz.balancerd_replicas()),
-                    externally_scaled: mz.spec.balancerd_externally_scaled,
-                    external_certificate_spec: mz.spec.balancerd_external_certificate_spec.clone(),
-                    internal_certificate_spec: mz.spec.internal_certificate_spec.clone(),
-                    pod_annotations: mz.spec.pod_annotations.clone(),
-                    pod_labels: mz.spec.pod_labels.clone(),
-                    static_routing: Some(
-                        mz_cloud_resources::crd::balancer::v1alpha1::StaticRoutingConfig {
-                            environmentd_namespace: mz.namespace(),
-                            environmentd_service_name: mz.environmentd_service_name(),
-                        },
-                    ),
-                    frontegg_routing: None,
-                    resource_id: Some(status.resource_id.clone()),
-                },
-                status: None,
-            };
-            let balancer = apply_resource(&balancer_api, &balancer).await?;
-            result = wait_for_balancer(&balancer)?;
-            step.finish(match result {
-                Some(_) => Outcome::Waiting,
-                None => Outcome::Completed,
-            });
-        } else {
-            delete_resource(&balancer_api, &mz.name_unchecked()).await?;
-            step.finish(Outcome::Skipped);
-        }
-
-        if let Some(action) = result {
+        if let Some(action) = self
+            .sync_balancer(metadata, &client, mz, &status.resource_id)
+            .await?
+        {
             return Ok(Some(action));
         }
 
         // and the console relies on the balancer service existing, which is
         // enforced by wait_for_balancer
 
-        let step = metadata.step("console");
-        if self.config.create_console {
-            let active_environmentd_image_ref = mz.active_environmentd_image_ref();
-            let environmentd_image_tag =
-                parse_image_tag(active_environmentd_image_ref).unwrap_or("latest");
-            let console_image_tag = self
-                .config
-                .console_image_tag_map
-                .iter()
-                .find(|kv| kv.key == environmentd_image_tag)
-                .map(|kv| kv.value.clone())
-                .unwrap_or_else(|| self.config.console_image_tag_default.clone());
-            let console = Console {
-                metadata: mz.managed_resource_meta(mz.name_unchecked()),
-                spec: ConsoleSpec {
-                    console_image_ref: matching_image_from_environmentd_image_ref(
-                        active_environmentd_image_ref,
-                        "console",
-                        Some(&console_image_tag),
-                    ),
-                    resource_requirements: mz.spec.console_resource_requirements.clone(),
-                    replicas: Some(mz.console_replicas()),
-                    external_certificate_spec: mz.spec.console_external_certificate_spec.clone(),
-                    pod_annotations: mz.spec.pod_annotations.clone(),
-                    pod_labels: mz.spec.pod_labels.clone(),
-                    balancerd: BalancerdRef {
-                        service_name: mz.balancerd_service_name(),
-                        namespace: mz.namespace(),
-                        scheme: if issuer_ref_defined(
-                            &self.config.default_certificate_specs.balancerd_external,
-                            &mz.spec.balancerd_external_certificate_spec,
-                        ) {
-                            HttpConnectionScheme::Https
-                        } else {
-                            HttpConnectionScheme::Http
-                        },
-                        dns_names: resolved_dns_names(
-                            &self.config.default_certificate_specs.balancerd_external,
-                            &mz.spec.balancerd_external_certificate_spec,
-                        ),
-                    },
-                    authenticator_kind: mz.spec.authenticator_kind,
-                    resource_id: Some(status.resource_id),
-                },
-                status: None,
-            };
-            apply_resource(&console_api, &console).await?;
-            step.finish(Outcome::Completed);
-        } else {
-            delete_resource(&console_api, &mz.name_unchecked()).await?;
-            step.finish(Outcome::Skipped);
-        }
+        self.sync_console(metadata, &client, mz, &status.resource_id)
+            .await?;
 
-        Ok(result)
+        Ok(None)
     }
 
     #[instrument(fields(organization_name=mz.name_unchecked()))]
@@ -1106,6 +1127,22 @@ fn transition_event_type(condition: &Condition) -> EventType {
         _ if condition.status == "False" => EventType::Warning,
         _ => EventType::Normal,
     }
+}
+
+fn up_to_date_condition(
+    mz: &Materialize,
+    status: &str,
+    reason: &str,
+    message: String,
+) -> Vec<Condition> {
+    vec![Condition {
+        type_: "UpToDate".into(),
+        status: status.into(),
+        last_transition_time: Time(Timestamp::now()),
+        message,
+        observed_generation: mz.meta().generation,
+        reason: reason.into(),
+    }]
 }
 
 fn wait_for_balancer(balancer: &Balancer) -> Result<Option<Action>, Error> {
