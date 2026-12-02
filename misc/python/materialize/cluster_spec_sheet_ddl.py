@@ -20,6 +20,15 @@ import psycopg
 from psycopg import sql
 
 
+def wait_for_disabled_config_sync(read_enabled: Callable[[], bool | None]) -> None:
+    """Poll for disabled sync with a five-minute budget, checked between probes."""
+    deadline = time.monotonic() + 300
+    while read_enabled() is not False:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Configuration sync was not disabled before DDL setup")
+        time.sleep(1)
+
+
 def ddl_statements(
     kind: str, schema: str, cluster: str, name: str, *, index_table: str = "base"
 ) -> tuple:

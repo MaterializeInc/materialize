@@ -676,3 +676,48 @@ def test_clock_connection_errors_preserve_partial_artifact(fail_at):
     assert records[-1]["sample"] == (1 if fail_at else 0)
     assert "private" not in output.getvalue()
     assert conn.closed == bool(fail_at)
+
+
+def test_wait_for_disabled_config_sync(monkeypatch):
+    read_enabled = Mock(side_effect=[None, True, False])
+    sleep = Mock()
+    monkeypatch.setattr(ddl.time, "sleep", sleep)
+    ddl.wait_for_disabled_config_sync(read_enabled)
+    assert read_enabled.call_count == 3
+    assert sleep.call_count == 2
+
+
+def test_config_sync_gate_times_out(monkeypatch):
+    monkeypatch.setattr(ddl.time, "monotonic", Mock(side_effect=[0, 301]))
+    with pytest.raises(TimeoutError, match="Configuration sync was not disabled"):
+        ddl.wait_for_disabled_config_sync(lambda: True)
+
+
+def test_config_sync_gate_precedes_fixture_setup(harness, monkeypatch):
+    scenario = harness["DdlCatalogScalingScenario"](
+        "mixed", [1], 20, 1, require_config_sync_disabled=True
+    )
+    statuses = iter([[], [(True,)], [(False,)]])
+    runner = Mock()
+    runner.run_query.side_effect = lambda query, **kwargs: (
+        next(statuses) if "enable_launchdarkly" in query else [(12,)]
+    )
+    monkeypatch.setattr(ddl.time, "sleep", lambda _: None)
+    scenario.init(runner)
+    queries = [call.args[0] for call in runner.run_query.call_args_list]
+    assert all("enable_launchdarkly" in query for query in queries[:3])
+    assert queries[3].startswith("DROP SCHEMA")
+    assert scenario.base_objects == 12
+
+
+def test_config_sync_timeout_prevents_fixture_setup(harness, monkeypatch):
+    scenario = harness["DdlCatalogScalingScenario"](
+        "mixed", [1], 20, 1, require_config_sync_disabled=True
+    )
+    runner = Mock()
+    runner.run_query.return_value = [(True,)]
+    monkeypatch.setattr(ddl.time, "monotonic", Mock(side_effect=[0, 301]))
+    with pytest.raises(TimeoutError):
+        scenario.init(runner)
+    runner.run_query.assert_called_once()
+    assert "enable_launchdarkly" in runner.run_query.call_args.args[0]

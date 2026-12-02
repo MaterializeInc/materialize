@@ -44,6 +44,7 @@ from materialize.cluster_spec_sheet_ddl import (
     responsiveness_duration,
     responsiveness_fixture_statements,
     run_responsiveness,
+    wait_for_disabled_config_sync,
 )
 from materialize.cluster_spec_sheet_qps import (
     QPS_CONCURRENCIES,
@@ -2666,6 +2667,7 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         tail_size: int | None = None,
         tail_duration: float = 0,
         responsiveness_seconds: float = 0,
+        require_config_sync_disabled: bool = False,
     ):
         super().__init__()
         if (
@@ -2687,6 +2689,7 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         self.tail_size = tail_size
         self.tail_duration = tail_duration
         self.responsiveness_duration = responsiveness_duration(responsiveness_seconds)
+        self.require_config_sync_disabled = require_config_sync_disabled
         self.expected_configuration = expected_configuration
         self.configuration: str | None = None
 
@@ -2748,6 +2751,18 @@ class DdlCatalogScalingScenario(EnvdObjectsScalabilityScenario):
         return SCENARIO_DDL_CATALOG_SCALING
 
     def init(self, runner: ScenarioRunner) -> None:
+        if self.require_config_sync_disabled:
+
+            def read_enabled() -> bool | None:
+                rows = runner.run_query(
+                    "SELECT value::bool FROM mz_internal.mz_overridden_system_parameters "
+                    "WHERE name = 'enable_launchdarkly'",
+                    fetch=True,
+                    retries=0,
+                )
+                return rows[0][0] if rows else None
+
+            wait_for_disabled_config_sync(read_enabled)
         super().init(runner)
         runner.run_query(f"CREATE SCHEMA {self.PROBE_SCHEMA}")
         runner.run_query(f"CREATE TABLE {self.PROBE_SCHEMA}.base (a int, b text)")
@@ -4377,6 +4392,11 @@ def workflow_default(composition: Composition, parser: WorkflowArgumentParser) -
     )
     parser.add_argument("--ddl-duration", type=float, default=60)
     parser.add_argument("--ddl-repeats", type=int, default=3)
+    parser.add_argument(
+        "--ddl-require-config-sync-disabled",
+        action="store_true",
+        help="Wait for an external owner to disable periodic configuration sync before DDL setup",
+    )
     parser.add_argument("--ddl-idle-duration", type=float)
     parser.add_argument("--ddl-tail-size", type=int)
     parser.add_argument("--ddl-tail-duration", type=float, default=0)
@@ -4883,6 +4903,7 @@ SCENARIOS: list[ScenarioSpec] = [
                 a.ddl_tail_size,
                 a.ddl_tail_duration,
                 a.ddl_responsiveness_duration,
+                a.ddl_require_config_sync_disabled,
             ),
             sizes=a.envd_objects_scalability_sizes,
         ),
