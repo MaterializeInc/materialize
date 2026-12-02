@@ -9172,6 +9172,9 @@ fn test_pinned_plans_dir() {
             &format!("CREATE VIEW v AS {join}"),
             "CREATE INDEX idx ON v (a)",
             "CREATE MATERIALIZED VIEW builtin_mv AS SELECT count(*) FROM mz_tables",
+            "CREATE MATERIALIZED VIEW builtin_relation_mv AS SELECT name FROM mz_timezone_names",
+            "CREATE MATERIALIZED VIEW unstable_mv AS \
+             SELECT mz_catalog.has_role(NULL::oid, 1::oid, 'USAGE')",
             "CREATE INDEX t1_a ON t1 (a)",
         ] {
             client.batch_execute(statement).unwrap();
@@ -9179,13 +9182,18 @@ fn test_pinned_plans_dir() {
         let mv = global_id(&mut client, "mv");
         let idx = global_id(&mut client, "idx");
         let control = global_id(&mut client, "control");
-        let builtin_mv = global_id(&mut client, "builtin_mv");
         assert!(pin_file(&mv).exists(), "creating {mv} pinned it");
         assert!(pin_file(&idx).exists(), "creating {idx} pinned it");
-        assert!(
-            !pin_file(&builtin_mv).exists(),
-            "{builtin_mv} reads a builtin"
-        );
+        // Refused pins do not count as fallbacks, which the assertion below
+        // checks.
+        for (name, refusal) in [
+            ("builtin_mv", "reads a builtin collection"),
+            ("builtin_relation_mv", "depends on a builtin relation"),
+            ("unstable_mv", "depends on an unstable builtin"),
+        ] {
+            let id = global_id(&mut client, name);
+            assert!(!pin_file(&id).exists(), "{name} ({id}) {refusal}");
+        }
         assert_eq!(fallbacks(&server), 0);
         std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
         (mv, idx, control)
