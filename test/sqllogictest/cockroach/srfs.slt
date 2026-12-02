@@ -1411,6 +1411,7 @@ mz_dataflow_operators_per_worker  2
 mz_dataflow_operators_per_worker  2
 mz_dataflow_operators_per_worker  2
 mz_frontiers  1
+mz_functions  2
 mz_hydration_statuses  1
 mz_hydration_statuses  2
 mz_indexes  1
@@ -1499,6 +1500,7 @@ mz_object_history  1
 mz_object_lifetimes  1
 mz_object_transitive_dependencies  1
 mz_objects  3
+mz_operators  1
 mz_peek_durations_histogram_raw  1
 mz_peek_durations_histogram_raw  1
 mz_peek_durations_histogram_raw  1
