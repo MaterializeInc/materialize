@@ -16,9 +16,12 @@ use std::{
 };
 
 use axum_server::tls_rustls::RustlsConfig;
-use futures::future::{Either, join4, select};
+use futures::{
+    FutureExt,
+    future::{Either, join4, select},
+};
 use http::HeaderValue;
-use k8s_controller::{PrometheusMetrics, ReconcileObserver, events::EventRecorder};
+use k8s_controller::{LeaseOutcome, PrometheusMetrics, ReconcileObserver, events::EventRecorder};
 use k8s_openapi::{
     api::{
         apps::v1::Deployment,
@@ -59,13 +62,15 @@ use mz_ore::{
 const BUILD_INFO: BuildInfo = build_info!();
 static VERSION: LazyLock<String> = LazyLock::new(|| BUILD_INFO.human_version(None));
 
-/// How long to spend releasing the leadership lease during shutdown. Releasing
-/// is best-effort, since the lease expires on its own anyway, and it must be
-/// bounded because it precedes the webhook drain: the kube client's default
+/// How long the controllers get during shutdown to finish their in-flight
+/// reconciliations and release the leadership lease. Both are best-effort,
+/// since an aborted reconciliation is retried by the next leader and the lease
+/// expires on its own anyway. They must be bounded because they precede the
+/// webhook drain: a reconciliation can run long, and the kube client's default
 /// read timeout is far longer than the termination grace period, so an
 /// unreachable API server would otherwise consume the whole grace period here
 /// and leave no time to drain.
-const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROLLER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long to keep accepting conversion webhook requests after receiving
 /// SIGTERM. Kubernetes removes the pod from the webhook service's endpoints
@@ -76,7 +81,7 @@ const WEBHOOK_SHUTDOWN_DELAY: Duration = Duration::from_secs(5);
 /// How long to wait for in-flight conversion webhook requests to finish once
 /// the server has stopped accepting connections.
 ///
-/// This, [`LEASE_RELEASE_TIMEOUT`] and [`WEBHOOK_SHUTDOWN_DELAY`] run in
+/// This, [`CONTROLLER_SHUTDOWN_TIMEOUT`] and [`WEBHOOK_SHUTDOWN_DELAY`] run in
 /// sequence during shutdown, so their sum must stay well inside the pod's
 /// termination grace period, otherwise Kubernetes kills the process mid-drain.
 /// Our Helm chart sets that grace period explicitly to keep the two in sync.
@@ -693,11 +698,20 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         ))
     };
 
+    // Completes on SIGTERM. The controllers stop on it by themselves, after
+    // finishing their in-flight reconciliations.
+    let shutdown = async move {
+        sigterm.recv().await;
+    }
+    .boxed()
+    .shared();
+
     // Each of these is rebuilt every time this replica wins the election, since
     // running a controller consumes it and we rejoin the election after losing
     // the lease.
     let make_materialize_controller = {
         let client = client.clone();
+        let shutdown = shutdown.clone();
         let metrics = Arc::clone(&metrics);
         let observer = Arc::clone(&observer);
         let events = event_recorder(controller::materialize::CONTROLLER_NAME);
@@ -800,6 +814,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             .with_event_recorder(Arc::clone(&events))
             .with_controller(|controller| {
                 let controller = controller
+                    .graceful_shutdown_on(shutdown.clone())
                     .owns(
                         Api::<NetworkPolicy>::all(client.clone()),
                         watcher::Config::default()
@@ -839,6 +854,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     };
     let make_balancer_controller = {
         let client = client.clone();
+        let shutdown = shutdown.clone();
         let observer = Arc::clone(&observer);
         let events = event_recorder(controller::balancer::CONTROLLER_NAME);
         let config = controller::balancer::Config {
@@ -872,6 +888,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             .with_event_recorder(Arc::clone(&events))
             .with_controller(|controller| {
                 let controller = controller
+                    .graceful_shutdown_on(shutdown.clone())
                     .owns(
                         Api::<Deployment>::all(client.clone()),
                         watcher::Config::default()
@@ -905,6 +922,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     };
     let make_console_controller = {
         let client = client.clone();
+        let shutdown = shutdown.clone();
         let observer = Arc::clone(&observer);
         let events = event_recorder(controller::console::CONTROLLER_NAME);
         let config = controller::console::Config {
@@ -935,6 +953,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             .with_event_recorder(Arc::clone(&events))
             .with_controller(|controller| {
                 let controller = controller
+                    .graceful_shutdown_on(shutdown.clone())
                     .owns(
                         Api::<Deployment>::all(client.clone()),
                         watcher::Config::default()
@@ -980,17 +999,23 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     };
     let make_gcp_node_upgrade_watcher = {
         let client = client.clone();
+        let shutdown = shutdown.clone();
         move || {
             let client = client.clone();
             let config = gcp_node_upgrade_config.clone();
+            let shutdown = shutdown.clone();
             async move {
-                match config {
-                    Some(config) => gcp_node_upgrade::run(client, config).await,
-                    // The trigger is disabled, so there is nothing to watch.
-                    // This future must still never complete, since completing
-                    // is how the joined futures below report that they stopped.
-                    None => future::pending().await,
-                }
+                let watcher = async {
+                    match config {
+                        Some(config) => gcp_node_upgrade::run(client, config).await,
+                        // The trigger is disabled, so there is nothing to
+                        // watch. This future must still not complete before
+                        // shutdown, since completing is how the joined
+                        // futures below report that they stopped.
+                        None => future::pending().await,
+                    }
+                };
+                select(pin!(watcher), shutdown).await;
             }
         }
     };
@@ -999,7 +1024,8 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             // All of the controllers, and the node upgrade watcher, run under
             // the single leadership lease, on whichever replica holds it. The
             // watcher belongs here because it triggers rollouts, which only the
-            // leader may do. None of these futures ever complete on their own.
+            // leader may do. None of these futures complete before shutdown on
+            // their own.
             //
             // `with_lease` polls this future only once it holds the lease, so
             // building the controllers here, rather than passing them in, ties
@@ -1010,7 +1036,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             // the lease renewal that `with_lease` runs alongside them. Their
             // handles abort the tasks when dropped, so that none of them
             // outlives the lease.
-            let controllers = Box::pin(leader_election.with_lease(async {
+            let controllers = Box::pin(leader_election.with_lease(shutdown.clone(), async {
                 metrics.leadership_acquired();
                 join4(
                     mz_ore::task::spawn(
@@ -1030,8 +1056,23 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
                 )
                 .await
             }));
-            match select(controllers, pin!(sigterm.recv())).await {
-                Either::Left((None, _)) => {
+            let outcome = match select(controllers, shutdown.clone()).await {
+                Either::Left((outcome, _)) => outcome,
+                Either::Right(((), controllers)) => {
+                    match tokio::time::timeout(CONTROLLER_SHUTDOWN_TIMEOUT, controllers).await {
+                        Ok(outcome) => outcome,
+                        Err(_) => {
+                            // Dropping the timed out future drops the handles
+                            // above, which aborts whatever is still running.
+                            // The lease is left to expire.
+                            tracing::warn!("timed out stopping the controllers, aborting them");
+                            LeaseOutcome::Shutdown
+                        }
+                    }
+                }
+            };
+            match outcome {
+                LeaseOutcome::Lost => {
                     // Losing the lease dropped the handles above, which aborts
                     // the in-flight reconciliations and the node upgrade watch,
                     // so we can rejoin the election in process instead of
@@ -1049,31 +1090,26 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
                     // while it was reconciling, and this process outlives its
                     // own leadership, so leaving them set would keep publishing
                     // a stale count alongside the new leader's.
+                    //
+                    // If shutdown was requested meanwhile, the next
+                    // `with_lease` returns `Shutdown` without rejoining.
                     metrics.leadership_lost();
                     tracing::warn!("lost leadership lease, rejoining the election");
                 }
-                Either::Left((Some(_), _)) => {
-                    // The controllers only finish if their watches end, which
-                    // leaves this process unable to reconcile anything.
-                    // `with_lease` released the lease before returning, so a
-                    // standby has taken leadership over already. Let Kubernetes
-                    // restart us rather than rejoining the election only to
-                    // fall over the same way again.
+                LeaseOutcome::Completed(_) if shutdown.peek().is_none() => {
+                    // Before shutdown, the controllers only finish if their
+                    // watches end, which leaves this process unable to
+                    // reconcile anything. `with_lease` released the lease
+                    // before returning, so a standby has taken leadership over
+                    // already. Let Kubernetes restart us rather than rejoining
+                    // the election only to fall over the same way again.
                     tracing::error!("controllers exited unexpectedly, exiting");
                     std::process::exit(1);
                 }
-                Either::Right((_, controllers)) => {
-                    // Abort the controllers before releasing the lease, so that
-                    // reconciliation stops before another replica picks
-                    // leadership up. Releasing hands leadership over
-                    // immediately rather than making the other replicas wait
-                    // for the lease to expire.
-                    drop(controllers);
+                LeaseOutcome::Completed(_) | LeaseOutcome::Shutdown => {
                     // The webhook keeps serving for a while below, so this
                     // replica is still scraped after it stops reconciling.
                     metrics.leadership_lost();
-                    let _ = tokio::time::timeout(LEASE_RELEASE_TIMEOUT, leader_election.release())
-                        .await;
                     if let Some((webhook_handle, webhook_task)) = webhook_server {
                         // Removing this pod from the webhook service's
                         // endpoints is not synchronous with SIGTERM, so
@@ -1085,7 +1121,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
                         webhook_handle.graceful_shutdown(Some(WEBHOOK_DRAIN_TIMEOUT));
                         let _ = webhook_task.await;
                     }
-                    info!("received SIGTERM, shut down cleanly");
+                    info!("received SIGTERM, exiting");
                     std::process::exit(0);
                 }
             }

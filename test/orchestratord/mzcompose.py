@@ -5431,6 +5431,18 @@ def workflow_leader_failover(
         ["kubectl", "delete", "pod", old_leader, "-n", "materialize", "--wait=false"]
     )
 
+    # Following the logs blocks until the container exits. The lease is only
+    # released once every controller has stopped on the signal, so a controller
+    # that ignores it shows up as the timeout instead.
+    shutdown_logs = spawn.capture(
+        ["kubectl", "logs", "-f", old_leader, "-n", "materialize"]
+    )
+    assert (
+        "released leadership lease" in shutdown_logs
+        and "timed out stopping the controllers" not in shutdown_logs
+    ), f"leader {old_leader} did not shut down gracefully:\n{shutdown_logs}"
+    print("The deleted leader stopped its controllers and released the lease")
+
     # The dead leader stops renewing, so after the lease duration (15s by
     # default) a standby replica (or the replacement pod) must take over.
     def new_leader_elected() -> None:
