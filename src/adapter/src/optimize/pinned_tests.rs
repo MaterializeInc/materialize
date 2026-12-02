@@ -599,7 +599,9 @@ async fn retyped_source_import_is_detected() {
     .await
 }
 /// Applying a replacement leaves the target's id resolving to the merged
-/// item, but only the replacement's id still names a sink.
+/// item, but only the replacement's id still names a sink. An index on the
+/// target moves to the replacement's id, while plans pinned before the apply
+/// name the target's id.
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
 async fn applied_replacement_instantiates_only_under_its_own_id() {
@@ -656,6 +658,30 @@ async fn applied_replacement_instantiates_only_under_its_own_id() {
             target.desc.latest().typ(),
             "the replacement keeps the target's type"
         );
+        let index_gid = GlobalId::User(4);
+        let CatalogItem::Index(index) = create_item(
+            &mut catalog,
+            4,
+            "ti",
+            "CREATE INDEX \"ti\" IN CLUSTER \"quickstart\" \
+             ON \"materialize\".\"public\".\"t\" (\"a\")",
+        )
+        .await
+        else {
+            panic!("expected an index");
+        };
+        let CatalogItem::MaterializedView(reader) = create_item(
+            &mut catalog,
+            5,
+            "reader",
+            "CREATE MATERIALIZED VIEW \"materialize\".\"public\".\"reader\" \
+             IN CLUSTER \"quickstart\" \
+             AS SELECT \"a\" FROM \"materialize\".\"public\".\"t\" WHERE \"a\" = 1",
+        )
+        .await
+        else {
+            panic!("expected a materialized view");
+        };
 
         let catalog = Arc::new(catalog);
         let target_df =
@@ -664,6 +690,20 @@ async fn applied_replacement_instantiates_only_under_its_own_id() {
         let replacement_df =
             optimize_materialized_view(&catalog, &replacement, "r".to_string(), BTreeSet::new());
         let replacement_pinned = assert_round_trips(&catalog, replacement_df.clone());
+        let index_name = catalog.get_entry(&CatalogItemId::User(4)).name().clone();
+        let index_df = optimize_index(&catalog, index_name, &index, BTreeSet::new());
+        let index_pinned = assert_round_trips(&catalog, index_df.clone());
+        let reader_df = optimize_materialized_view(
+            &catalog,
+            &reader,
+            "reader".to_string(),
+            BTreeSet::from([index_gid]),
+        );
+        assert!(
+            reader_df.index_imports.contains_key(&index_gid),
+            "the reader imports the index"
+        );
+        let reader_pinned = assert_round_trips(&catalog, reader_df.clone());
 
         let mut catalog = Arc::try_unwrap(catalog).expect("the optimizer released the catalog");
         let commit_ts = catalog.current_upper().await;
@@ -685,6 +725,11 @@ async fn applied_replacement_instantiates_only_under_its_own_id() {
             .materialized_view()
             .expect("to the merged materialized view");
         assert_eq!(merged.global_id_writes(), replacement_gid);
+        let moved = catalog
+            .try_get_entry_by_global_id(&index_gid)
+            .and_then(|entry| entry.index())
+            .expect("the index survives the apply");
+        assert_eq!(moved.on, replacement_gid, "the index is on the new id");
 
         let ctx = CatalogInstantiationContext {
             catalog: catalog.state(),
@@ -702,6 +747,22 @@ async fn applied_replacement_instantiates_only_under_its_own_id() {
                 kind: "materialized view"
             }),
             "a plan pinned for the target must not bring back its dropped writer"
+        );
+        assert_eq!(
+            index_pinned.instantiate(&ctx, index_df.debug_name.clone()),
+            Ok(index_df),
+            "an index pinned on the target's id survives the apply"
+        );
+        // A fresh context, so that the reader's transient ids match the
+        // original's.
+        let ctx = CatalogInstantiationContext {
+            catalog: catalog.state(),
+            transient_ids: &TransientIdGen::new(),
+        };
+        assert_eq!(
+            reader_pinned.instantiate(&ctx, "reader".to_string()),
+            Ok(reader_df),
+            "a reader of that index pinned before the apply survives it"
         );
     })
     .await

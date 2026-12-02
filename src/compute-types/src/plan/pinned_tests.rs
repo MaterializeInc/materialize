@@ -215,6 +215,13 @@ impl InstantiationContext for Ctx {
     fn metric_sink(&self, _id: GlobalId) -> Option<MetricSinkInfo> {
         None
     }
+    fn item_id(&self, id: GlobalId) -> Option<CatalogItemId> {
+        match id {
+            GlobalId::User(id) => Some(CatalogItemId::User(id)),
+            GlobalId::Transient(id) => Some(CatalogItemId::Transient(id)),
+            _ => None,
+        }
+    }
     fn allocate_transient_id(&self) -> GlobalId {
         let id = self.next_transient.get();
         self.next_transient.set(id + 1);

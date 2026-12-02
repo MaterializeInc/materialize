@@ -28,7 +28,9 @@ use mz_compute_types::plan::pinned::{
 };
 use mz_expr::MirRelationExpr;
 use mz_repr::global_id::TransientIdGen;
-use mz_repr::{GlobalId, RelationVersionSelector, ReprRelationType, SqlRelationType};
+use mz_repr::{
+    CatalogItemId, GlobalId, RelationVersionSelector, ReprRelationType, SqlRelationType,
+};
 
 use crate::catalog::CatalogState;
 use crate::optimize::metric_sink::shape_metric_sink_source;
@@ -105,6 +107,10 @@ impl InstantiationContext for CatalogInstantiationContext<'_> {
             label: id.to_string(),
             from_desc: shaped_desc,
         })
+    }
+
+    fn item_id(&self, id: GlobalId) -> Option<CatalogItemId> {
+        Some(self.catalog.try_get_entry_by_global_id(&id)?.id())
     }
 
     fn allocate_transient_id(&self) -> GlobalId {
