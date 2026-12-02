@@ -9194,6 +9194,27 @@ fn test_pinned_plans_dir() {
             let id = global_id(&mut client, name);
             assert!(!pin_file(&id).exists(), "{name} ({id}) {refusal}");
         }
+        for (create, name, drop) in [
+            (
+                "CREATE MATERIALIZED VIEW dropped_mv AS SELECT a FROM t1",
+                "dropped_mv",
+                "DROP MATERIALIZED VIEW dropped_mv",
+            ),
+            (
+                "CREATE INDEX dropped_idx ON t2 (a)",
+                "dropped_idx",
+                "DROP INDEX dropped_idx",
+            ),
+        ] {
+            client.batch_execute(create).unwrap();
+            let id = global_id(&mut client, name);
+            assert!(pin_file(&id).exists(), "creating {name} ({id}) pinned it");
+            client.batch_execute(drop).unwrap();
+            assert!(
+                !pin_file(&id).exists(),
+                "dropping {name} ({id}) removed its pin"
+            );
+        }
         assert_eq!(fallbacks(&server), 0);
         std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
         (mv, idx, control)
@@ -9314,6 +9335,26 @@ fn test_pinned_plans_survive_apply_replacement() {
             client.batch_execute(statement).unwrap();
         }
         assert_eq!(rows(&mut client), [(1, 2)]);
+        for name in ["tgt", "tgt_i"] {
+            // The newest of the item's ids, which for `tgt` is the one the
+            // replacement wrote under.
+            let id = client
+                .query(
+                    "SELECT g.global_id
+                     FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                     WHERE o.name = $1",
+                    &[&name],
+                )
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get::<_, String>(0))
+                .max_by_key(|id| id[1..].parse::<u64>().unwrap())
+                .unwrap();
+            assert!(
+                pins_dir.path().join(format!("{id}.json")).exists(),
+                "{name} ({id}) keeps its pin through the apply"
+            );
+        }
     }
 
     let server = harness.start_blocking();
