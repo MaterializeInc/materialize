@@ -50,7 +50,6 @@ const objectsById = new Map<string, FreshnessObject>(
       clusterId: "u1",
       clusterName: "quickstart",
       objectType: "materialized-view",
-      tableSourceId: null,
     },
   ]),
 );

@@ -242,7 +242,6 @@ export function buildDatabaseObject(
     databaseName: "materialize",
     sourceType: null,
     isWebhookTable: "false",
-    tableSourceId: null,
     clusterId: "u1",
     clusterName: "quickstart",
     ...overrides,

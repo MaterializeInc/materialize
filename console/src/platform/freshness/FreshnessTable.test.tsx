@@ -28,7 +28,6 @@ const buildRow = (overrides: Partial<FreshnessRow>): FreshnessRow => ({
   clusterId: "u1",
   clusterName: "quickstart",
   objectType: "materialized-view",
-  tableSourceId: null,
   hydratedReplicas: 2,
   totalReplicas: 2,
   current: 420,
@@ -82,21 +81,17 @@ describe("FreshnessTable", () => {
   });
 
   it.each([
-    ["written with INSERT or by a webhook", null, false],
-    ["fed by a source", "u20", true],
+    ["written with INSERT or by a webhook", new Set<string>(), false],
+    ["fed by a source", new Set(["u1"]), true],
+    ["while the source-fed tables load", undefined, false],
   ])(
     "offers a critical path for a table %s: %s",
-    async (_label, tableSourceId, offered) => {
+    async (_label, sourceFedTableIds, offered) => {
       await renderComponent(
         <FreshnessTable
           scope="schema"
-          rows={[
-            buildRow({
-              objectName: "orders",
-              objectType: "table",
-              tableSourceId,
-            }),
-          ]}
+          sourceFedTableIds={sourceFedTableIds}
+          rows={[buildRow({ objectName: "orders", objectType: "table" })]}
         />,
       );
 

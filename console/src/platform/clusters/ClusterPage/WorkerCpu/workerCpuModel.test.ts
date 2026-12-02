@@ -1287,7 +1287,6 @@ describe("runsStorageDataflow", () => {
     databaseName: "materialize",
     sourceType,
     isWebhookTable: null,
-    tableSourceId: null,
     clusterId: "u4",
     clusterName: "c",
   });

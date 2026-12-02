@@ -195,7 +195,13 @@ const PlacementCell = ({
 };
 
 /** Opens the object's critical path, on Monitoring's Objects page. */
-const CriticalPathCell = ({ row }: { row: FreshnessRow }) => {
+const CriticalPathCell = ({
+  row,
+  sourceFedTableIds,
+}: {
+  row: FreshnessRow;
+  sourceFedTableIds: ReadonlySet<string> | undefined;
+}) => {
   const regionSlug = useRegionSlug();
   // Null schema only for a line whose object is no longer in the list, which
   // the Objects page has no drawer for. A table without a source, written with
@@ -203,7 +209,9 @@ const CriticalPathCell = ({ row }: { row: FreshnessRow }) => {
   // has nothing upstream to show, and the Objects page does not list it.
   if (
     row.schemaName === null ||
-    (row.objectType === "table" && row.tableSourceId === null)
+    // Hidden too while the table IDs load or after they fail, since a
+    // button that might lead nowhere is worse than one that appears late.
+    (row.objectType === "table" && !sourceFedTableIds?.has(row.key))
   ) {
     return null;
   }
@@ -222,7 +230,11 @@ const CriticalPathCell = ({ row }: { row: FreshnessRow }) => {
 
 const columnHelper = createColumnHelper<FreshnessRow>();
 
-const buildColumns = (scope: FreshnessScope, placementPathname?: string) => [
+const buildColumns = (
+  scope: FreshnessScope,
+  sourceFedTableIds: ReadonlySet<string> | undefined,
+  placementPathname?: string,
+) => [
   columnHelper.display({
     id: "swatch",
     header: () => <Box aria-label="Graph color" />,
@@ -299,7 +311,12 @@ const buildColumns = (scope: FreshnessScope, placementPathname?: string) => [
   columnHelper.display({
     id: "criticalPath",
     header: () => <Box aria-label="Critical path" />,
-    cell: (info) => <CriticalPathCell row={info.row.original} />,
+    cell: (info) => (
+      <CriticalPathCell
+        row={info.row.original}
+        sourceFedTableIds={sourceFedTableIds}
+      />
+    ),
   }),
 ];
 
@@ -307,6 +324,8 @@ export interface FreshnessTableProps {
   rows: FreshnessRow[];
   /** What the page is gathered by, which decides the placement column. */
   scope: FreshnessScope;
+  /** Which tables get a Critical Path button. Undefined while loading. */
+  sourceFedTableIds?: ReadonlySet<string>;
   /** Names the rows in the pagination footer. */
   itemLabel?: string;
   /** Where the placement links go. The current page when absent. */
@@ -323,14 +342,15 @@ export interface FreshnessTableProps {
 const FreshnessTableBase = ({
   rows,
   scope,
+  sourceFedTableIds,
   itemLabel = "objects",
   placementPathname,
 }: FreshnessTableProps) => {
   // Memoized so a threshold drag does not hand the table new columns, which
   // would rebuild every row.
   const columns = React.useMemo(
-    () => buildColumns(scope, placementPathname),
-    [scope, placementPathname],
+    () => buildColumns(scope, sourceFedTableIds, placementPathname),
+    [scope, sourceFedTableIds, placementPathname],
   );
   const table = useUniversalTable({
     data: rows,

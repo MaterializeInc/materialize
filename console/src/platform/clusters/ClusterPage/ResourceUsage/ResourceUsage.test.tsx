@@ -125,7 +125,6 @@ const setClusterObjects = (objects: CreatedObject[]) =>
       objectType,
       sourceType: null,
       isWebhookTable: null,
-      tableSourceId: null,
       clusterId: "u9",
       clusterName: "prod",
     })),

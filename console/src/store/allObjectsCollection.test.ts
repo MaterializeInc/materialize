@@ -34,7 +34,6 @@ const object = (
   objectType,
   sourceType: null,
   isWebhookTable: null,
-  tableSourceId: null,
   clusterId,
   clusterName: clusterId,
 });

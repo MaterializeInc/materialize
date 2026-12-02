@@ -57,7 +57,6 @@ const catalogObject = (id: string, name: string): DatabaseObject => ({
   objectType: "index",
   sourceType: null,
   isWebhookTable: null,
-  tableSourceId: null,
   clusterId: "u9",
   clusterName: "analytics",
 });

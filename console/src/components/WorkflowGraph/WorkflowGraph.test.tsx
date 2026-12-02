@@ -67,7 +67,6 @@ const catalogObject = (
   objectType: "materialized-view",
   sourceType: null,
   isWebhookTable: null,
-  tableSourceId: null,
   clusterId: "u1",
   clusterName: "quickstart",
   ...overrides,

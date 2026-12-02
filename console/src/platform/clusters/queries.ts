@@ -1926,7 +1926,6 @@ export function useFreshnessObjectsWhere(
       clusterId: object.clusterId,
       clusterName: object.clusterName,
       objectType: object.objectType,
-      tableSourceId: object.tableSourceId,
     }));
   // JSON keeps a null name apart from an empty one, and no name can break it.
   const objectsKey = JSON.stringify(objects);
@@ -1950,8 +1949,6 @@ export interface FreshnessObject {
   clusterId: string | null;
   clusterName: string | null;
   objectType: string;
-  /** The source that feeds a table, as `DatabaseObject` has it. */
-  tableSourceId: string | null;
 }
 
 type LagReading = Awaited<
