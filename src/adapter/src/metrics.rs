@@ -83,6 +83,8 @@ pub struct Metrics {
     pub apply_catalog_implications_seconds: Histogram,
     pub group_commit_catalog_upper_seconds: Histogram,
     pub table_write_stage_seconds: HistogramVec,
+    pub timeline_read_hold_downgrade_seconds: HistogramVec,
+    pub timeline_read_hold_downgrade_holds_total: IntCounterVec,
     pub occ_retry_count: HistogramVec,
     pub by_cluster: ClusterLabeledMetrics,
 }
@@ -95,6 +97,15 @@ impl Metrics {
             var_labels: ["type", "immediately_handled"],
             buckets: histogram_seconds_buckets(0.000_128, 8.0),
         ));
+        let timeline_read_hold_downgrade_seconds: HistogramVec = registry.register(metric!(
+                name: "mz_timeline_read_hold_downgrade_seconds",
+                help: "Epoch-millisecond timeline read-hold maintenance time, including calls skipped within an already processed granule.",
+                var_labels: ["outcome"],
+                buckets: histogram_seconds_buckets(0.000_001, 1.0),
+        ));
+        for outcome in ["processed", "skipped"] {
+            timeline_read_hold_downgrade_seconds.with_label_values(&[outcome]);
+        }
         Self {
             query_total: registry.register(metric!(
                 name: "mz_query_total",
@@ -334,6 +345,12 @@ impl Metrics {
                 name: "mz_group_commit_catalog_upper_seconds",
                 help: "The time it takes to advance the catalog shard upper for a txns-shard write (group commits and table register/forget).",
                 buckets: histogram_seconds_buckets(0.001, 32.0),
+            )),
+            timeline_read_hold_downgrade_seconds,
+            timeline_read_hold_downgrade_holds_total: registry.register(metric!(
+                name: "mz_timeline_read_hold_downgrade_holds_total",
+                help: "Holds visited or advanced by epoch-millisecond timeline maintenance. Other read holds are excluded.",
+                var_labels: ["kind"],
             )),
             table_write_stage_seconds: registry.register(metric!(
                 name: "mz_table_write_stage_seconds",

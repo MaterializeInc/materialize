@@ -94,6 +94,22 @@ impl ReadHolds {
         }
     }
 
+    pub(super) fn downgrade_counted(&mut self, time: Timestamp) -> usize {
+        let frontier = Antichain::from_elem(time);
+        let mut changed = 0;
+        for hold in self
+            .storage_holds
+            .values_mut()
+            .chain(self.compute_holds.values_mut())
+        {
+            if timely::PartialOrder::less_than(hold.since(), &frontier) {
+                changed += 1;
+            }
+            let _ = hold.try_downgrade(frontier.clone());
+        }
+        changed
+    }
+
     pub fn remove_storage_collection(&mut self, id: GlobalId) {
         self.storage_holds.remove(&id);
     }
@@ -417,5 +433,42 @@ impl crate::coord::Coordinator {
                 o.get_mut().merge(read_holds);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn counted_downgrade_preserves_ahead_holds() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let storage_id = GlobalId::User(1);
+        let compute_id = GlobalId::User(2);
+        let instance = ComputeInstanceId::User(1);
+        let mut holds = ReadHolds::new();
+        holds.storage_holds.insert(
+            storage_id,
+            ReadHold::with_channel(
+                storage_id,
+                Antichain::from_elem(Timestamp::new(0)),
+                tx.clone(),
+            ),
+        );
+        holds.compute_holds.insert(
+            (instance, compute_id),
+            ReadHold::with_channel(compute_id, Antichain::from_elem(Timestamp::new(2000)), tx),
+        );
+        assert_eq!(holds.downgrade_counted(Timestamp::new(1000)), 1);
+        assert_eq!(rx.try_recv().expect("hold update").0, storage_id);
+        assert_eq!(
+            holds.since(&compute_id),
+            Antichain::from_elem(Timestamp::new(2000))
+        );
+        assert_eq!(holds.downgrade_counted(Timestamp::new(1000)), 0);
+        assert!(rx.try_recv().is_err());
+        holds.downgrade(Timestamp::new(2000));
+        assert_eq!(rx.try_recv().expect("hold update").0, storage_id);
+        assert!(rx.try_recv().is_err());
     }
 }

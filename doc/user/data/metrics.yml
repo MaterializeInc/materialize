@@ -4781,6 +4781,39 @@ metrics:
   - strategy
   source: src/adapter/src/metrics.rs
   visibility: internal
+- name: mz_timeline_read_hold_downgrade_holds_total
+  help: >-
+    Holds visited or advanced by epoch-millisecond timeline maintenance. Other read
+    holds are excluded.
+  labels:
+  - kind
+  source: src/adapter/src/metrics.rs
+  visibility: internal
+- name: mz_timeline_read_hold_downgrade_seconds_bucket
+  help: >-
+    Epoch-millisecond timeline read-hold maintenance time, including calls skipped
+    within an already processed granule.
+  labels:
+  - le
+  - outcome
+  source: src/adapter/src/metrics.rs
+  visibility: internal
+- name: mz_timeline_read_hold_downgrade_seconds_count
+  help: >-
+    Epoch-millisecond timeline read-hold maintenance time, including calls skipped
+    within an already processed granule.
+  labels:
+  - outcome
+  source: src/adapter/src/metrics.rs
+  visibility: internal
+- name: mz_timeline_read_hold_downgrade_seconds_sum
+  help: >-
+    Epoch-millisecond timeline read-hold maintenance time, including calls skipped
+    within an already processed granule.
+  labels:
+  - outcome
+  source: src/adapter/src/metrics.rs
+  visibility: internal
 - name: mz_timely_step_duration_seconds_bucket
   help: The time spent in each compute step_or_park call
   labels:
