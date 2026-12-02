@@ -7084,6 +7084,94 @@ fn test_mcp_unified_ignores_route_query_flags() {
     assert!(text.contains("42"), "query should run on /api/mcp: {body}");
 }
 
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_query_rejects_side_effecting_functions() {
+    #[derive(serde::Deserialize)]
+    struct ToolCallResponse {
+        result: Option<ToolCallResult>,
+        error: Option<RpcError>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ToolCallResult {
+        content: Vec<TextContent>,
+        #[serde(rename = "isError")]
+        is_error: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct TextContent {
+        text: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct RpcError {
+        message: String,
+    }
+
+    let server = test_util::TestHarness::default()
+        .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
+        .start_blocking();
+    let mut target = server
+        .pg_config_internal()
+        .user(&SYSTEM_USER.name)
+        .connect(postgres::NoTls)
+        .unwrap();
+    let pid: i32 = target
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+
+    for route in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
+        let res = Client::new()
+            .post(format!(
+                "http://{}{route}",
+                server.internal_http_local_addr()
+            ))
+            .header("x-materialize-user", &SYSTEM_USER.name)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "query",
+                    "arguments": {
+                        "cluster": "mz_catalog_server",
+                        "sql_query": format!("SELECT pg_cancel_backend({pid})"),
+                    }
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: ToolCallResponse = res.json().unwrap();
+        let message = match (body.result, body.error) {
+            (_, Some(error)) => error.message,
+            (Some(result), None) if result.is_error => result
+                .content
+                .into_iter()
+                .map(|content| content.text)
+                .collect(),
+            (Some(result), None) => panic!(
+                "{route}: pg_cancel_backend must be rejected, got: {}",
+                result
+                    .content
+                    .into_iter()
+                    .map(|c| c.text)
+                    .collect::<String>()
+            ),
+            (None, None) => panic!("{route}: empty JSON-RPC response"),
+        };
+        assert!(
+            message.contains("pg_cancel_backend"),
+            "{route}: unexpected error: {message}"
+        );
+    }
+}
+
 /// Helper to POST a JSON-RPC request to an MCP endpoint and return the parsed response.
 fn mcp_post(url: &str, json: serde_json::Value) -> (reqwest::StatusCode, serde_json::Value) {
     let res = Client::new().post(url).json(&json).send().unwrap();

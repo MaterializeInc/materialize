@@ -280,6 +280,11 @@ pub static PG_CATALOG_SEF_BUILTINS: LazyLock<BTreeMap<u32, SideEffectingFuncImpl
             .collect()
     });
 
+/// Reports whether `name` is the name of a side-effecting function.
+pub fn is_side_effecting_func_name(name: &str) -> bool {
+    PG_CATALOG_SEF_BUILTINS.values().any(|f| f.name == name)
+}
+
 // Implementations of each side-effecting function follow.
 //
 // If you add a new side-effecting function, be sure to add it to the map above.
