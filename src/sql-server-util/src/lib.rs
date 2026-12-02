@@ -18,6 +18,7 @@ use derivative::Derivative;
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use mz_ore::result::ResultExt;
+use mz_ore::task::AbortOnDropHandle;
 use mz_repr::SqlScalarType;
 use smallvec::{SmallVec, smallvec};
 use tiberius::ToSql;
@@ -49,6 +50,13 @@ pub struct Client {
     // Cached engine edition of the connected instance. Immutable for the life
     // of a connection, so we query it at most once and reuse it.
     engine_edition: Option<EngineEdition>,
+    // Aborts the task that drives the [`Connection`] when the client is dropped, which closes
+    // the socket. SQL Server then cancels the statement the session is running and rolls back
+    // its open transaction. A task left running finishes that statement first, and a statement
+    // blocked on a lock keeps the session's other locks until it does.
+    //
+    // `None` when the caller drives the [`Connection`] itself.
+    _connection_task: Option<AbortOnDropHandle<()>>,
 }
 // While a Client could implement Clone, it's not obvious how multiple Clients
 // using the same SQL Server connection would interact, so ban it for now.
@@ -109,10 +117,11 @@ impl Client {
 
         tcp.set_nodelay(true)?;
 
-        let (client, connection) = Self::connect_raw(config, tcp, resources).await?;
-        mz_ore::task::spawn(|| "sql-server-client-connection", async move {
+        let (mut client, connection) = Self::connect_raw(config, tcp, resources).await?;
+        let connection_task = mz_ore::task::spawn(|| "sql-server-client-connection", async move {
             connection.await
         });
+        client._connection_task = Some(connection_task.abort_on_drop());
 
         Ok(client)
     }
@@ -138,6 +147,7 @@ impl Client {
                 tx,
                 config,
                 engine_edition: None,
+                _connection_task: None,
             },
             Connection {
                 rx,
