@@ -600,7 +600,7 @@ and will stay updated as any changes are made.
 To add the completions to bash, add the following to your `~/.bashrc`:
 
 ```shell
-source /path/to/materialize/misc/completions/bash/*
+for f in /path/to/materialize/misc/completions/bash/*; do source "$f"; done
 ```
 
 For zsh, add the following to your `~/.zshrc` **before** `compinit`:
@@ -608,6 +608,9 @@ For zsh, add the following to your `~/.zshrc` **before** `compinit`:
 ```shell
 fpath=(/path/to/materialize/misc/completions/zsh $fpath)
 ```
+
+If a system-wide zshrc already runs `compinit`, as Debian's does, add it to
+`~/.zshenv` instead.
 
 [Apache Kafka]: https://kafka.apache.org
 [Apache ZooKeeper]: https://zookeeper.apache.org

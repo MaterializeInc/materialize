@@ -267,7 +267,9 @@ def enable_nightly_for_changed_tests(
             # This build's `buildkite/test` status is the required check for
             # merging, and an async trigger's result never reaches it.
             step["async"] = False
-            env = step.setdefault("build", {}).setdefault("env", {})
+            # Buildkite cancels older Nightly builds on the same branch.
+            step["build"]["branch"] = "${BUILDKITE_BRANCH}-auto"
+            env = step["build"].setdefault("env", {})
             # See `enable_nightly_for_labeled_pr`.
             env["BUILDKITE_PULL_REQUEST"] = "$BUILDKITE_PULL_REQUEST"
             if lto:

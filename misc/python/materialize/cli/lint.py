@@ -10,6 +10,8 @@ import argparse
 import os
 from pathlib import Path
 
+import shtab
+
 from materialize import MZ_ROOT
 from materialize.parallel_task import FAIL, OK, _prefix, run_parallel
 
@@ -30,6 +32,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--offline", action="store_true")
+    shtab.add_argument_to(parser, "--print-completion")
     return parser.parse_args()
 
 

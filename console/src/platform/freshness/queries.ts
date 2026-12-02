@@ -22,6 +22,7 @@ import {
   fetchScopeLagPercentiles,
   LATEST_READING_INTERVAL_MS,
 } from "~/api/materialize/freshness/lagHistory";
+import { fetchSourceFedTableIds } from "~/api/materialize/freshness/sourceFedTables";
 import { DatabaseObject } from "~/api/materialize/objects";
 import { isOnCluster } from "~/platform/clusters/queries";
 import { sumPostgresIntervalMs } from "~/util";
@@ -76,6 +77,11 @@ export const freshnessQueryKeys = {
         objectIds: [...params.objectIds].sort().join(","),
       }),
     ] as const,
+  sourceFedTableIds: () =>
+    [
+      ...freshnessQueryKeys.all(),
+      buildQueryKeyPart("sourceFedTableIds"),
+    ] as const,
   // No lookback: the newest reading is the newest reading whatever range is
   // being graphed, so changing the range must not refetch it.
   latestLag: (objectIds: string[]) =>
@@ -86,6 +92,23 @@ export const freshnessQueryKeys = {
       }),
     ] as const,
 };
+
+/**
+ * The IDs of the tables a source feeds. Fetched once per mount, so a table
+ * created while the page is open is missing until it is next opened.
+ */
+export function useSourceFedTableIds() {
+  return useQuery({
+    queryKey: freshnessQueryKeys.sourceFedTableIds(),
+    queryFn: async ({ queryKey, signal }) => {
+      const { rows } = await fetchSourceFedTableIds({
+        queryKey,
+        requestOptions: { signal },
+      });
+      return new Set(rows.map((row) => row.id));
+    },
+  });
+}
 
 /**
  * Each object's newest lag in milliseconds, keyed by object ID.

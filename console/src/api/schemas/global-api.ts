@@ -284,6 +284,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/organization/support/tickets/{ticket_id}/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add files to one of the signed-in user's tickets, as a reply from them. */
+        post: operations["attach_support_ticket_files"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/region/:cloud_provider/:region": {
         parameters: {
             query?: never;
@@ -370,10 +387,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/stack/{name}/grant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set or replace the customer's grant on a GCP Stack. The stack-deployer
+         *     starts provisioning a stack once it has a grant. Internal users only while
+         *     BYOC is pre-GA.
+         */
+        post: operations["set_stack_grant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/stack/{name}/outputs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the outputs of a Stack the caller's org owns: the network, subnet and
+         *     cluster details a customer needs to set up their own ingress (IAP,
+         *     Private Service Connect, PrivateLink, Tailscale, firewall rules) in
+         *     terraform. Organization Admins only.
+         */
+        get: operations["get_stack_outputs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Files to add to a ticket. */
+        AttachSupportTicketFilesRequest: {
+            /** @description Up to 10 files: 5 MB in total. */
+            files: components["schemas"]["SupportTicketFile"][];
+        };
+        /** @description Files added to a ticket. */
+        AttachedSupportTicketFiles: {
+            /** @description How many files were added. */
+            attached: number;
+        };
         /** @description Describe a cloud region in which Materialize is available -- for example, AWS's `us-east-1` */
         AvailableRegion: {
             /** @description A unique identifier for the region, e.g. `aws/us-east-1` */
@@ -388,6 +458,26 @@ export interface components {
              */
             url?: string | null;
         };
+        AwsStackOutputsResponse: {
+            accountId: string;
+            /**
+             * @description The stack's VPC, e.g. for a PrivateLink endpoint service or a VPC
+             *     peering or Transit Gateway attachment.
+             */
+            vpcId: string;
+            /**
+             * @description Primary CIDR block of the VPC, e.g. for a Tailscale subnet router to
+             *     advertise or a security group rule.
+             */
+            vpcCidr: string;
+            /** @description Private subnets the cluster's nodes and internal load balancers use. */
+            privateSubnetIds: string[];
+            /**
+             * @description Security group on the cluster's nodes. Load balancer traffic reaches
+             *     Materialize through the nodes, so ingress rules go here.
+             */
+            nodeSecurityGroupId: string;
+        };
         /** @description AWS-specific fields of a [`CreateStackRequest`]. */
         AwsStackRequest: {
             accountId: string;
@@ -397,6 +487,10 @@ export interface components {
             vpcCidr?: string | null;
             /** @description Availability zones. Defaults to `["{region}a", "{region}b", "{region}c"]`. */
             availabilityZones?: string[] | null;
+        };
+        AwsStackResponse: {
+            accountId: string;
+            infrastructureManagementRoleArn: string;
         };
         Card: {
             /** @description The last 4 digits of the card number. */
@@ -413,6 +507,15 @@ export interface components {
             expYear: number;
         };
         /**
+         * @description The provider-specific half of a [`StackOutputsResponse`]: a single `aws`
+         *     or `gcp` key.
+         */
+        CloudStackOutputsResponse: {
+            aws: components["schemas"]["AwsStackOutputsResponse"];
+        } | {
+            gcp: components["schemas"]["GcpStackOutputsResponse"];
+        };
+        /**
          * @description The provider-specific half of a [`CreateStackRequest`]. Mirrors
          *     `CloudConfig`: a single `aws` or `gcp` key.
          */
@@ -420,6 +523,15 @@ export interface components {
             aws: components["schemas"]["AwsStackRequest"];
         } | {
             gcp: components["schemas"]["GcpStackRequest"];
+        };
+        /**
+         * @description The provider-specific half of a [`StackResponse`]. Mirrors
+         *     [`CloudStackRequest`]: a single `aws` or `gcp` key.
+         */
+        CloudStackResponse: {
+            aws: components["schemas"]["AwsStackResponse"];
+        } | {
+            gcp: components["schemas"]["GcpStackResponse"];
         };
         /**
          * @description Enum version of the Kubernetes Condition.status field
@@ -518,7 +630,6 @@ export interface components {
              */
             namePrefix: string;
             region: string;
-            externalId: string;
             cloud: components["schemas"]["CloudStackRequest"];
             /**
              * @description Extra CIDR blocks permitted to reach the cluster's public API
@@ -529,6 +640,11 @@ export interface components {
             apiServerAllowedCidrs?: string[] | null;
             enableCustomerMetricsAggregator?: boolean | null;
             enableCustomerLogsAggregator?: boolean | null;
+            /**
+             * @description Deploy Ory on the stack. Defaults to true, and can't change after
+             *     creation.
+             */
+            enableOry?: boolean | null;
             /**
              * @description Extra tags stamped on every taggable resource the stack and its
              *     environments create.  Needed to deploy into an account that requires
@@ -589,12 +705,10 @@ export interface components {
             paymentMethodId: string;
         };
         /**
-         * @description GCP-specific fields of a [`CreateStackRequest`]. The first three are the
-         *     outputs of the customer's `misc/byoc/gcp` terraform module.
+         * @description Body of `POST /api/stack/{name}/grant`: the outputs of the customer's
+         *     `misc/byoc/gcp` terraform module.
          */
-        GcpStackRequest: {
-            /** @description Dedicated GCP project for the stack. */
-            projectId: string;
+        GcpGrantRequest: {
             /** @description Service account the Materialize stack-deployer impersonates. */
             deployerServiceAccountEmail: string;
             /**
@@ -602,12 +716,53 @@ export interface components {
              *     trusts the Materialize control plane.
              */
             workloadIdentityProvider: string;
+        };
+        GcpStackOutputsResponse: {
+            projectId: string;
+            /** @description VPC network name, e.g. for firewall rules. */
+            networkName: string;
+            /** @description VPC network ID, e.g. for a Private Service Connect NAT subnet. */
+            networkId: string;
+            /** @description The stack's regional subnet. */
+            subnetName: string;
+            /**
+             * @description Primary range of the subnet, e.g. for a Tailscale subnet router to
+             *     advertise.
+             */
+            subnetCidr: string;
+            /**
+             * @description Secondary range for pods. Container-native load balancers send
+             *     traffic straight to pod IPs, so firewall rules must allow it.
+             */
+            podsCidr: string;
+            /**
+             * @description Service account on the cluster's nodes, for firewall rules that
+             *     target the nodes by service account.
+             */
+            nodeServiceAccountEmail: string;
+        };
+        /**
+         * @description GCP-specific fields of a [`CreateStackRequest`]. The stack waits until
+         *     the customer's grant arrives with the global API's
+         *     `POST /api/stack/{name}/grant`.
+         */
+        GcpStackRequest: {
+            /** @description Dedicated GCP project for the stack. */
+            projectId: string;
             /** @description Primary range of the regional subnet. Defaults to `"10.0.0.0/20"`. */
             subnetCidr?: string | null;
             /** @description Secondary range for pods. Defaults to `"10.4.0.0/14"`. */
             podsCidr?: string | null;
             /** @description Secondary range for services. Defaults to `"10.8.0.0/20"`. */
             servicesCidr?: string | null;
+        };
+        GcpStackResponse: {
+            projectId: string;
+            /**
+             * @description The stack is waiting for the customer's grant and has not started
+             *     provisioning.
+             */
+            awaitingGrant: boolean;
         };
         GetSelfManagedSubscriptionResponse: {
             /** Format: date-time */
@@ -792,7 +947,8 @@ export interface components {
                 displayName?: string | null;
                 phase: string;
                 region: string;
-                provider: string;
+                namePrefix: string;
+                cloud: components["schemas"]["CloudStackResponse"];
                 deploymentMode: string;
                 clusterEndpoint?: string | null;
                 /**
@@ -802,6 +958,11 @@ export interface components {
                 appliedCommit?: string | null;
                 failureMessage?: string | null;
                 createdAt?: string | null;
+                /**
+                 * @description Server-generated. The customer's grant must trust it: the GCP grant
+                 *     module's `external_id`, or the AWS CloudFormation `ExternalId`.
+                 */
+                externalId: string;
             }[];
             /**
              * @description The cursor to provide to the next API call to retrieve the next
@@ -901,13 +1062,34 @@ export interface components {
             /** @description The status of the SetupIntent. */
             status: string;
         };
+        /**
+         * @description Body of `GET /api/stack/{name}/outputs`: what a customer needs to build
+         *     their own ingress (IAP, Private Service Connect, PrivateLink, Tailscale,
+         *     firewall rules) around a stack, in a shape fit to feed into terraform.
+         *
+         *     This is a deliberately limited, stable view, built field by field from
+         *     the Stack CR so the CR can change without breaking the API. It leaves out
+         *     what only the control plane uses: the cluster API endpoint, the
+         *     cert-manager issuer, and the IAM wiring (OIDC issuer, workload identity
+         *     pool).
+         */
+        StackOutputsResponse: {
+            /** @description The stack's server-generated name. */
+            name: string;
+            /** @description Cloud region the stack runs in, e.g. `us-east-1` or `us-central1`. */
+            region: string;
+            /** @description Name of the stack's EKS or GKE cluster. */
+            clusterName: string;
+            cloud: components["schemas"]["CloudStackOutputsResponse"];
+        };
         /** @description API response for a Stack resource. */
         StackResponse: {
             name: string;
             displayName?: string | null;
             phase: string;
             region: string;
-            provider: string;
+            namePrefix: string;
+            cloud: components["schemas"]["CloudStackResponse"];
             deploymentMode: string;
             clusterEndpoint?: string | null;
             /**
@@ -917,6 +1099,11 @@ export interface components {
             appliedCommit?: string | null;
             failureMessage?: string | null;
             createdAt?: string | null;
+            /**
+             * @description Server-generated. The customer's grant must trust it: the GCP grant
+             *     module's `external_id`, or the AWS CloudFormation `ExternalId`.
+             */
+            externalId: string;
         };
         Subscription: {
             /** @description Possible plans that customers may be subscribed to. */
@@ -992,6 +1179,20 @@ export interface components {
         };
         /** @enum {string} */
         SupportTicketEnvironmentType: "production" | "staging" | "development";
+        /** @description A file to add to a ticket. */
+        SupportTicketFile: {
+            /**
+             * @description The file name, whose extension decides the type: gif, jpeg, jpg, pdf,
+             *     png or txt. It needs a name before the extension, and can't have
+             *     slashes, control characters or invisible characters.
+             */
+            name: string;
+            /**
+             * Format: byte
+             * @description The file's contents, base64-encoded with padding: 1 byte to 5 MB.
+             */
+            data: string;
+        };
         SupportTicketMessage: {
             id: string;
             /** @description Whether the signed-in user wrote this reply. */
@@ -1265,6 +1466,13 @@ export interface operations {
                     "application/json": components["schemas"]["OrganizationResponse"];
                 };
             };
+            /** @description No permissions to get the organization */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     issue_intercom_jwt: {
@@ -1339,6 +1547,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description No permissions to manage payment methods */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     detach_payment_method: {
@@ -1356,6 +1571,13 @@ export interface operations {
         responses: {
             /** @description Payment method detached */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No permissions to manage payment methods */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1380,6 +1602,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SetupIntent"];
                 };
+            };
+            /** @description No permissions to manage payment methods */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -1571,6 +1800,91 @@ export interface operations {
             };
             /** @description Support tickets are not configured */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    attach_support_ticket_files: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Intercom's ID for the ticket */
+                ticket_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachSupportTicketFilesRequest"];
+            };
+        };
+        responses: {
+            /** @description Files added */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttachedSupportTicketFiles"];
+                };
+            };
+            /** @description Too many or too large files, or a file type that can't be attached */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No permissions to add files to support tickets */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No such ticket for this user */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The attachment request body took too long to upload */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The request is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The support system could not be reached, or rejected the files */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many uploads are running (safe to retry after `Retry-After` seconds), or support tickets are not configured */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying a busy server */
+                    "Retry-After"?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The support system didn't confirm the upload; the files may have been added, so check the ticket before retrying */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1914,6 +2228,105 @@ export interface operations {
             };
             /** @description Stack not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    set_stack_grant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The stack's server-generated name, e.g. `byoc-<uuid>` */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GcpGrantRequest"];
+            };
+        };
+        responses: {
+            /** @description Grant set */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StackResponse"];
+                };
+            };
+            /** @description Invalid grant */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authorization error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stack not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stack is not a GCP stack, or kept changing while the grant was set */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_stack_outputs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The stack's server-generated name, e.g. `byoc-<uuid>` */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stack outputs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StackOutputsResponse"];
+                };
+            };
+            /** @description Authorization error */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stack not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stack has no outputs yet; they are recorded after its first successful apply */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

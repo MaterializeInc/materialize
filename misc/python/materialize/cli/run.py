@@ -27,8 +27,9 @@ from urllib.parse import urlparse
 
 import psutil
 import psycopg
+import shtab
 
-from materialize import MZ_ROOT, rustc_flags, spawn, ui
+from materialize import MZ_ROOT, rustc_flags, shell_completion, spawn, ui
 from materialize.mzcompose import (
     bootstrap_cluster_replica_size,
     cluster_replica_size_map,
@@ -89,22 +90,31 @@ def update_sqlite_repo() -> None:
         )
 
 
-def main() -> int:
+# Completes files in zsh. bash completes them with the `-o default` fallback that
+# `main` registers, because shtab's bash file completer expands a glob being
+# completed and, on Bash 3.2, inserts names unquoted.
+_COMPLETE_FILE = {"zsh": "_files"}
+
+
+def _parser(program: str | None = None) -> argparse.ArgumentParser:
+    """Returns the parser for `bin/run`, or with `program`, the parser that
+    completes the `bin/` wrapper passing it."""
     parser = argparse.ArgumentParser(
-        prog="run",
+        prog="cargo-test" if program == "test" else program or "run",
         description="""Build and run a core service or test.
         Wraps `cargo run` and `cargo test` with Materialize-specific logic.""",
     )
-    parser.add_argument(
-        "program",
-        help="the name of the program to run",
-        choices=[*KNOWN_PROGRAMS, "test"],
-    )
+    if program is None:
+        parser.add_argument(
+            "program",
+            help="the name of the program to run",
+            choices=[*KNOWN_PROGRAMS, "test"],
+        )
     parser.add_argument(
         "args",
         help="Arguments to pass to the program",
-        nargs="*",
-    )
+        nargs="*" if program is None else shell_completion.REST_NARGS,
+    ).complete = _COMPLETE_FILE  # type: ignore
     parser.add_argument(
         "--reset",
         help="Delete data from prior runs of the program",
@@ -144,19 +154,21 @@ def main() -> int:
         help="Do not activate the `default` feature",
         action="store_true",
     )
-    parser.add_argument(
-        "-p",
-        "--package",
-        help="Package to run tests for",
-        action="append",
-        default=[],
-    )
-    parser.add_argument(
-        "--test",
-        help="Test only the specified test target",
-        action="append",
-        default=[],
-    )
+    # Only `cargo test` reads these.
+    if program in (None, "test"):
+        parser.add_argument(
+            "-p",
+            "--package",
+            help="Package to run tests for",
+            action="append",
+            default=[],
+        )
+        parser.add_argument(
+            "--test",
+            help="Test only the specified test target",
+            action="append",
+            default=[],
+        )
     parser.add_argument(
         "--tokio-console",
         help="Activate the Tokio console",
@@ -198,8 +210,27 @@ def main() -> int:
         "--listeners-config-path",
         help="Path to json file with environmentd listeners configuration.",
         default=f"{MZ_ROOT}/src/materialized/ci/listener_configs/v26_32_0/no_auth.json",
+    ).complete = _COMPLETE_FILE  # type: ignore
+    parser.add_argument(
+        "--print-completion",
+        choices=shtab.SUPPORTED_SHELLS,
+        help="print the shell completion script for the bin/ wrapper of PROGRAM",
     )
-    args = parser.parse_intermixed_args()
+    return parser
+
+
+def main() -> int:
+    args = _parser().parse_intermixed_args()
+    if args.print_completion:
+        parser = _parser(args.program)
+        print(shtab.complete(parser, args.print_completion))
+        if args.print_completion == "bash":
+            # See `_COMPLETE_FILE`.
+            print(
+                "complete -o default -o bashdefault"
+                f" -F _shtab_{parser.prog.replace('-', '_')} {parser.prog}"
+            )
+        return 0
 
     # Handle `+toolchain` like rustup.
     args.channel = None
