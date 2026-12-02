@@ -80,7 +80,7 @@ use crate::catalog::migrate::get_migration_version;
 /// can delete all migration steps with versions before `(N-1).0.0`.
 ///
 /// Exception: when a builtin's `SystemObjectDescription` changes — e.g. a builtin table is
-/// converted to a materialized view (see `migrate_builtin_tables_to_mvs`), or a builtin is
+/// converted to a materialized view (see `migrate_builtin_item_types`), or a builtin is
 /// renamed or removed — existing steps naming the old description must be removed regardless
 /// of version, because `validate_migration_steps` panics on steps that don't resolve to a
 /// current builtin. This is safe only if a `Replacement` step for the new description is added
