@@ -8,15 +8,22 @@
 # by the Apache License, Version 2.0.
 
 import json
+from importlib import import_module
 from pathlib import Path
+from unittest.mock import Mock
 
+import pytest
+
+from materialize import MZ_ROOT
 from materialize.cargo_bench.compare import (
     Verdict,
     compare,
     confirm,
+    failure_details,
     format_duration,
     render_markdown,
 )
+from materialize.cargo_bench.targets import BenchTarget, BuiltBench
 
 
 def _estimate(point: float, lower: float, upper: float) -> dict:
@@ -148,6 +155,46 @@ def test_no_regressions(tmp_path: Path) -> None:
     assert not compare(tmp_path, threshold=0.10).has_regressions
 
 
+def test_current_first_confirmation_uses_current_over_ancestor(tmp_path: Path) -> None:
+    # Criterion timed current first (125) and reported ancestor (100) relative to it.
+    _bench(tmp_path, "id", "id", 100, 125, (-0.20, -0.25, -0.10))
+    (tmp_path / "id/ancestor").rename(tmp_path / "id/current")
+    _write(tmp_path / "id/current/benchmark.json", {"full_id": "id"})
+    [result] = compare(tmp_path, 0.10, current_first=True).results
+
+    assert (result.current_mean, result.ancestor_mean) == (125, 100)
+    assert result.change_mean == pytest.approx(0.25)
+    assert result.change_lower == pytest.approx(1 / 9)
+    assert result.change_upper == pytest.approx(1 / 3)
+    assert result.verdict == Verdict.REGRESSION
+
+
+def test_regression_reruns_current_first(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(MZ_ROOT / "test"))
+    runner = import_module("cargo-bench.mzcompose")
+    target = BenchTarget("pkg", "bench", ())
+    ancestor, head = [
+        BuiltBench("pkg", "bench", tmp_path / side, tmp_path)
+        for side in ("ancestor", "current")
+    ]
+    _bench(tmp_path, "id", "id", 125, 100, (0.25, 0.21, 0.29))
+    monkeypatch.setattr(runner, "compare", Mock(return_value=compare(tmp_path, 0.10)))
+    monkeypatch.setattr(runner, "cargo_bench_dir", lambda: tmp_path)
+    monkeypatch.setattr(runner, "loaded_image_digest", lambda *_: None)
+    measure = Mock(side_effect=[None, None, 17, None])
+    monkeypatch.setattr(runner, "run_bench", measure)
+    _, current_failures, _, _ = runner.run_benches(
+        [head], [ancestor], [target], [target], {}, tmp_path, 0.10
+    )
+    assert [(c.args[0], c.args[1][-2:]) for c in measure.call_args_list] == [
+        (ancestor, ["--save-baseline", "ancestor"]),
+        (head, ["--baseline-lenient", "ancestor"]),
+        (head, ["--save-baseline", "current"]),
+        (ancestor, ["--baseline-lenient", "current"]),
+    ]
+    assert current_failures == [runner.TargetFailure(target, 17)]
+
+
 def test_ancestor_without_raw_csv_measured_wall_time(tmp_path: Path) -> None:
     _bench(tmp_path, "w", "w", 2.5e7, 2.0e6, (11.5, 11.4, 11.6))
     (tmp_path / "w" / "new" / "raw.csv").write_text(
@@ -187,6 +234,17 @@ def test_render_markdown(tmp_path: Path) -> None:
         "| g/regressed | 100.00 ns | 120.00 ns | +20.0% | [+15.0%, +25.0%] |  | **regression** |"
     )
     assert lines[3] == "| g/brand_new |  | 50.00 ns |  |  |  | new |"
+
+
+def test_target_failure_keeps_regression_table(tmp_path: Path) -> None:
+    _bench(tmp_path, "slow", "slow", 125, 100, (0.25, 0.21, 0.29))
+    _bench(tmp_path, "new", "added", 50)
+    report = compare(tmp_path, 0.10)
+    target, regression, closure = failure_details(report, 1, ["pkg"])
+    assert "1 bench target" in target.message
+    assert regression.message == "benchmark regressions: slow"
+    assert regression.details == "\n".join(render_markdown(report).splitlines()[:3])
+    assert "pkg" in closure.message
 
 
 def test_confirm_keeps_regression_the_rerun_reproduces(tmp_path: Path) -> None:

@@ -24,7 +24,7 @@ import urllib.parse
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from textwrap import dedent
 from typing import Any
@@ -433,21 +433,34 @@ class Annotation:
 
             error_markdown = ""
             for error in errors:
-                if len(error_markdown) > available_length:
+                if available_length <= 0:
                     error_markdown = error_markdown + "* Further errors exist!\n"
                     break
 
-                error_markdown = error_markdown + (
-                    f"* {error.to_markdown()}{error.occurrences_to_markdown()}\n"
-                )
+                if (
+                    os.getenv("BUILDKITE_STEP_KEY") == "cargo-bench"
+                    and isinstance(error, ObservedError)
+                    and error.error_message.startswith("benchmark regressions:")
+                    and error.error_details
+                ):
+                    heading = replace(error, error_details=None).to_markdown()
+                    table = fit_regression_table(
+                        error.error_details, available_length - len(heading.encode())
+                    )
+                    rendered = f"{heading}\n\n{table}\n"
+                else:
+                    rendered = error.to_markdown()
+                entry = f"* {rendered}{error.occurrences_to_markdown()}\n"
+                error_markdown += entry
+                available_length -= len(entry.encode())
 
             return "\n" + error_markdown.strip()
 
         markdown += errors_to_markdown(
-            self.unknown_errors, approx_max_length - len(markdown)
+            self.unknown_errors, approx_max_length - len(markdown.encode())
         )
         markdown += errors_to_markdown(
-            self.known_errors, approx_max_length - len(markdown)
+            self.known_errors, approx_max_length - len(markdown.encode())
         )
 
         markdown += f"\n<details><summary>Test details & reproducer</summary>\n{self.test_desc}\n<pre>{self.test_cmd}</pre>\n</details>\n"
@@ -1084,6 +1097,21 @@ def crop_text(text: str | None, max_length: int = 10_000) -> str:
         text = text[:max_length] + " [...]"
 
     return text
+
+
+def fit_regression_table(table: str, budget: int) -> str:
+    """Keep complete regression rows within the annotation's remaining byte budget."""
+    data = table.encode()
+    if len(data) <= budget:
+        return table
+    row_count = len(data.splitlines()) - 2
+    notice = f"{row_count} regression rows omitted."
+    # Reserve room for the omission notice before taking the last complete line.
+    prefix = data[: max(0, budget - len(notice) - 2)].rpartition(b"\n")[0]
+    shown = max(0, prefix.count(b"\n") - 1)
+    if not shown:
+        return notice
+    return f"{prefix.decode()}\n\n{row_count - shown} regression rows omitted."
 
 
 def sanitize_text(text: str, max_length: int = 4_000) -> str:
