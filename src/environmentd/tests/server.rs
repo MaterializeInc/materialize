@@ -9119,8 +9119,9 @@ fn test_cluster_labeled_metrics_are_removed_at_zero_replicas() {
 /// Within one build, items are only replanned at boot when the optimizer
 /// features differ from their cached plans', so the restart changes
 /// `persist_fast_path_limit`, which affects no index or materialized view
-/// plan. The `control` view, whose pin is deleted, checks that the restart
-/// replanned: otherwise the pinned items would keep their plans regardless.
+/// plan. The `control` view, whose pin is made unreadable, checks that the
+/// restart replanned: otherwise the pinned items would keep their plans
+/// regardless. It is also the only fallback to a fresh plan.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
@@ -9150,8 +9151,15 @@ fn test_pinned_plans_dir() {
             .get(0)
     };
     let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
+    let fallbacks = |server: &test_util::TestServerWithRuntime| {
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        )
+    };
 
-    let (mv, idx) = {
+    let (mv, idx, control) = {
         let server = harness.clone().start_blocking();
         let mut client = server.connect(postgres::NoTls).unwrap();
         for statement in [
@@ -9178,8 +9186,9 @@ fn test_pinned_plans_dir() {
             !pin_file(&builtin_mv).exists(),
             "{builtin_mv} reads a builtin"
         );
-        std::fs::remove_file(pin_file(&control)).unwrap();
-        (mv, idx)
+        assert_eq!(fallbacks(&server), 0);
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (mv, idx, control)
     };
 
     let server = harness
@@ -9189,7 +9198,13 @@ fn test_pinned_plans_dir() {
     let plan = explain(&mut client, "MATERIALIZED VIEW control");
     assert!(
         plan.contains("t1_a"),
-        "the restart replanned the unpinned control, which now uses the newer index:\n{plan}"
+        "the restart replanned the control, which now uses the newer index:\n{plan}"
+    );
+    assert_eq!(fallbacks(&server), 1, "only the control fell back");
+    let repinned = std::fs::read(pin_file(&control)).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&repinned).is_ok(),
+        "the control's fresh plan replaced its unreadable pin"
     );
     for item in ["MATERIALIZED VIEW mv", "INDEX idx"] {
         let plan = explain(&mut client, item);
