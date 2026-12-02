@@ -804,6 +804,7 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "column_paged_batcher_adaptive_target_fraction",
     "column_paged_batcher_adaptive_ceiling_fraction",
     "column_paged_batcher_adaptive_shed_window",
+    "column_paged_batcher_adaptive_growth_lookahead",
     "column_paged_batcher_file_release_interval",
     "column_paged_batcher_file_release_bytes",
     "enable_lgalloc_eager_reclamation",

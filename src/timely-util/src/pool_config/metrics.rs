@@ -97,9 +97,9 @@ pub fn register(registry: &MetricsRegistry) {
 }
 
 /// Registers the budget and RSS target last applied to the pool, and the heap
-/// bytes the adaptive budget last read.
+/// bytes the adaptive budget last read and the room it held back for growth.
 fn adaptive_gauges(registry: &MetricsRegistry) {
-    use crate::pool_config::adaptive::{BUDGET_BYTES, HEAP_BYTES, RSS_TARGET_BYTES};
+    use crate::pool_config::adaptive::{BUDGET_BYTES, HEAP_BYTES, RESERVE_BYTES, RSS_TARGET_BYTES};
     use std::sync::atomic::Ordering::Relaxed;
     let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
         metric!(
@@ -121,6 +121,13 @@ fn adaptive_gauges(registry: &MetricsRegistry) {
             help: "The heap bytes outside the buffer pool that the adaptive budget last read, 0 while the budget is static.",
         ),
         || HEAP_BYTES.load(Relaxed),
+    );
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_adaptive_reserve_bytes",
+            help: "The room the adaptive budget last held back for heap growth, 0 while the budget is static.",
+        ),
+        || RESERVE_BYTES.load(Relaxed),
     );
 }
 

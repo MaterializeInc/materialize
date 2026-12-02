@@ -512,6 +512,8 @@ impl ComputeState {
                             ceiling_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION
                                 .get(config),
                             shed_window: COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW.get(config),
+                            growth_lookahead: COLUMN_PAGED_BATCHER_ADAPTIVE_GROWTH_LOOKAHEAD
+                                .get(config),
                         });
 
                 // The file store lives in its own subdirectory so its files

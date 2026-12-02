@@ -3286,6 +3286,10 @@ class FlipFlagsAction(Action):
             "'0s'",
             "'30s'",
         ]
+        self.flags_with_values["column_paged_batcher_adaptive_growth_lookahead"] = [
+            "'0s'",
+            "'30s'",
+        ]
         self.flags_with_values["enable_upsert_paged_spill"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["enable_compute_correction_v2_spill"] = (
             BOOLEAN_FLAG_VALUES

@@ -245,6 +245,15 @@
       "dyncfg": true
     },
     {
+      "name": "column_paged_batcher_adaptive_growth_lookahead",
+      "typeName": "duration",
+      "default": "0 s",
+      "description": "With the adaptive pool budget, how far ahead the buffer pool holds back room for a growing heap, at the heap's current rate of growth.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "column_paged_batcher_adaptive_shed_window",
       "typeName": "duration",
       "default": "30 s",

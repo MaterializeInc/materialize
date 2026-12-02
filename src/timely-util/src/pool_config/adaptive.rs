@@ -35,6 +35,13 @@
 //! what the spill threads can evict within the shed window, and the target
 //! grows no faster than they evict. It shrinks at once.
 //!
+//! A shrink only starts the eviction, so a heap that grows faster than the
+//! pool evicts still reaches the kernel first. While the heap grows, the
+//! controller therefore also holds back the room the heap would take over the
+//! growth lookahead at its current rate, so the pool starts evicting before
+//! the heap arrives. The rate is an exponential average of the readings, and a
+//! shrinking heap holds back nothing.
+//!
 //! The pool's slots and extents are mappings of its own, so the global
 //! allocator does not count them, and the heap reading excludes the pool.
 //! Pool chunks that fall back to the heap count twice, which errs toward a
@@ -59,6 +66,11 @@ const INTERVAL: Duration = Duration::from_millis(250);
 /// on M.1-medium wrote extents at about 600 MB/s with two spill threads.
 const SHED_BYTES_PER_THREAD: usize = 256 << 20;
 
+/// Time constant of the heap growth rate's exponential average: long enough
+/// to ride over a single allocation burst, short enough to follow an
+/// arrangement as it builds.
+const GROWTH_SMOOTHING: Duration = Duration::from_secs(2);
+
 /// Settings for the adaptive budget. See the module docs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdaptiveBudget {
@@ -70,6 +82,9 @@ pub struct AdaptiveBudget {
     pub ceiling_fraction: f64,
     /// How long the pool may take to give its memory above the floor back.
     pub shed_window: Duration,
+    /// How far ahead to hold back room for a growing heap, at its current
+    /// rate of growth. Zero holds back nothing.
+    pub growth_lookahead: Duration,
 }
 
 /// What the controller works from: the configured budget and RSS target as
@@ -95,6 +110,8 @@ pub(super) static BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(super) static RSS_TARGET_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The heap bytes the controller last read, zero while it is not running.
 pub(super) static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The room last held back for heap growth, zero while it is not running.
+pub(super) static RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Registers how the process reads the bytes its heap holds. The first
 /// registration wins. Without one the adaptive budget stays at its floor.
@@ -148,6 +165,7 @@ fn run() {
     // The limits last applied and when, starting from the floors `configure`
     // applies.
     let mut applied: Option<((usize, usize), Instant)> = None;
+    let mut trend = HeapTrend::default();
     loop {
         std::thread::sleep(INTERVAL);
         let Some(pool) = super::global_pool_peek() else {
@@ -159,14 +177,20 @@ fn run() {
         let params = PARAMS.lock().expect("lock poisoned");
         let Some(params) = *params else {
             applied = None;
+            trend = HeapTrend::default();
             HEAP_BYTES.store(0, Ordering::Relaxed);
+            RESERVE_BYTES.store(0, Ordering::Relaxed);
             continue;
         };
         HEAP_BYTES.store(u64::cast_from(heap.unwrap_or(0)), Ordering::Relaxed);
         let now = Instant::now();
         let (prev, since) = *applied.get_or_insert(((params.floor_budget, params.floor_rss), now));
         let target = match heap {
-            Some(heap) => limits(&params, heap),
+            Some(heap) => {
+                let held = reserve(trend.observe(heap, now), params.adaptive.growth_lookahead);
+                RESERVE_BYTES.store(u64::cast_from(held), Ordering::Relaxed);
+                limits(&params, heap.saturating_add(held))
+            }
             None => (params.floor_budget, params.floor_rss),
         };
         let next = damped(&params, target, prev.1, now.duration_since(since));
@@ -175,6 +199,36 @@ fn run() {
             applied = Some((next, now));
         }
     }
+}
+
+/// The heap's rate of growth in bytes per second, an exponential average over
+/// [`GROWTH_SMOOTHING`].
+#[derive(Debug, Default)]
+struct HeapTrend {
+    last: Option<(usize, Instant)>,
+    rate: f64,
+}
+
+impl HeapTrend {
+    /// Folds in a reading of `heap` bytes at `now` and returns the rate.
+    fn observe(&mut self, heap: usize, now: Instant) -> f64 {
+        if let Some((last, at)) = self.last {
+            let dt = now.saturating_duration_since(at).as_secs_f64();
+            if dt > 0.0 {
+                let sample = (f64::cast_lossy(heap) - f64::cast_lossy(last)) / dt;
+                let weight = dt / (GROWTH_SMOOTHING.as_secs_f64() + dt);
+                self.rate += weight * (sample - self.rate);
+            }
+        }
+        self.last = Some((heap, now));
+        self.rate
+    }
+}
+
+/// The room to hold back for a heap growing at `rate` bytes per second over
+/// `lookahead`. A shrinking heap holds back nothing.
+fn reserve(rate: f64, lookahead: Duration) -> usize {
+    usize::cast_lossy(rate.max(0.0) * lookahead.as_secs_f64())
 }
 
 /// Sets the budget before the RSS target: a shrinking budget evicts slots into
@@ -260,6 +314,7 @@ mod tests {
                 target_fraction: 0.8,
                 ceiling_fraction: 0.6,
                 shed_window: Duration::from_secs(30),
+                growth_lookahead: Duration::ZERO,
             },
         }
     }
@@ -345,5 +400,35 @@ mod tests {
         assert!(moved(prev, (40 * GIB - step, 45 * GIB), step));
         assert!(moved(prev, (40 * GIB, 45 * GIB + step), step));
         assert_eq!(step_bytes(GIB), 64 << 20, "small replicas step by 64 MiB");
+    }
+
+    #[mz_ore::test]
+    fn the_trend_follows_steady_growth() {
+        let mut trend = HeapTrend::default();
+        let start = Instant::now();
+        let mut rate = 0.0;
+        for tick in 0..=80u32 {
+            let heap = 10 * GIB + usize::cast_from(tick) * (GIB / 4);
+            rate = trend.observe(heap, start + INTERVAL * tick);
+        }
+        let per_sec = f64::cast_lossy(GIB);
+        assert!(
+            (rate - per_sec).abs() < per_sec / 100.0,
+            "20 s of 1 GiB/s growth reads {rate}"
+        );
+    }
+
+    #[mz_ore::test]
+    fn growth_holds_back_room_and_shrinking_holds_none() {
+        let gib = f64::cast_lossy(GIB);
+        assert_eq!(reserve(gib, Duration::from_secs(30)), 30 * GIB);
+        assert_eq!(reserve(-gib, Duration::from_secs(30)), 0);
+        assert_eq!(reserve(gib, Duration::ZERO), 0, "a zero lookahead is off");
+        let params = params();
+        assert_eq!(
+            limits(&params, 30 * GIB + reserve(gib, Duration::from_secs(10))),
+            (35 * GIB, 40 * GIB),
+            "10 GiB held back for growth comes off the 50 GiB target"
+        );
     }
 }

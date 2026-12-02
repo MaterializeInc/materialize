@@ -716,6 +716,12 @@ metrics:
     while the budget is static.
   source: src/timely-util/src/pool_config/metrics.rs
   visibility: internal
+- name: mz_column_pool_adaptive_reserve_bytes
+  help: >-
+    The room the adaptive budget last held back for heap growth, 0 while the budget
+    is static.
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
 - name: mz_column_pool_admissions_budget_total
   help: >-
     Evicted chunks re-admitted to compressed-but-resident by an admitting read out

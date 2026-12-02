@@ -306,6 +306,17 @@ pub const COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW: Config<Duration> = Config::
     ParameterScope::Replica,
 );
 
+/// Under [`COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET`], how far ahead the buffer
+/// pool holds back room for a growing heap, at the heap's current rate of
+/// growth. Zero holds back nothing.
+pub const COLUMN_PAGED_BATCHER_ADAPTIVE_GROWTH_LOOKAHEAD: Config<Duration> = Config::new(
+    "column_paged_batcher_adaptive_growth_lookahead",
+    Duration::ZERO,
+    "With the adaptive pool budget, how far ahead the buffer pool holds back room for a growing \
+     heap, at the heap's current rate of growth.",
+    ParameterScope::Replica,
+);
+
 /// Whether rendering should use `mz_join_core` rather than DD's `JoinCore::join_core`.
 pub const ENABLE_MZ_JOIN_CORE: Config<bool> = Config::new(
     "enable_mz_join_core",
@@ -952,5 +963,6 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION)
         .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION)
         .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW)
+        .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_GROWTH_LOOKAHEAD)
         .add(&COLUMN_CHUNK_COMPRESS_MIN_DEPTH)
 }
