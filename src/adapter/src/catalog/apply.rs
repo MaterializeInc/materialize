@@ -2744,3 +2744,191 @@ fn lookup_builtin_view_addition(
         mapping.unique_identifier.global_id,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use mz_sql::catalog::CatalogDatabase;
+    use mz_sql::names::{DatabaseId, SchemaId};
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[mz_ore::test]
+    fn nested_namespace_snapshots_are_isolated() {
+        let mut state = CatalogState::empty_test();
+        let mut retractions = InProgressRetractions::default();
+        let database = mz_catalog::durable::Database {
+            id: DatabaseId::User(1),
+            oid: 1,
+            name: "database".into(),
+            owner_id: RoleId::User(1),
+            privileges: Vec::new(),
+        };
+        state.apply_database_update(database.clone(), StateDiff::Addition, &mut retractions);
+        let schema = mz_catalog::durable::Schema {
+            id: SchemaId::User(1),
+            oid: 2,
+            name: "schema".into(),
+            database_id: Some(database.id),
+            owner_id: database.owner_id,
+            privileges: Vec::new(),
+        };
+        state.apply_schema_update(schema.clone(), StateDiff::Addition, &mut retractions);
+        let sibling = mz_catalog::durable::Schema {
+            id: SchemaId::User(2),
+            name: "a_first".into(),
+            ..schema.clone()
+        };
+        state.apply_schema_update(sibling.clone(), StateDiff::Addition, &mut retractions);
+        let ambient = mz_catalog::durable::Schema {
+            id: SchemaId::System(1),
+            database_id: None,
+            ..schema.clone()
+        };
+        state.apply_schema_update(ambient.clone(), StateDiff::Addition, &mut retractions);
+        let conn = ConnectionId::Static(1);
+        state
+            .temporary_namespaces
+            .register(conn.clone(), Uuid::nil());
+        state
+            .temporary_namespaces
+            .ensure_schema(&conn, database.owner_id);
+        let namespaces = [
+            (
+                ResolvedDatabaseSpecifier::Id(database.id),
+                SchemaSpecifier::Id(schema.id),
+            ),
+            (
+                ResolvedDatabaseSpecifier::Ambient,
+                SchemaSpecifier::Id(ambient.id),
+            ),
+            (
+                ResolvedDatabaseSpecifier::Ambient,
+                SchemaSpecifier::Temporary,
+            ),
+        ];
+        let mut next_id = 1;
+        for (database, schema) in &namespaces {
+            let schema = state.get_schema_mut(database, schema, &conn);
+            for map in [&mut schema.items, &mut schema.functions, &mut schema.types] {
+                for i in 0..64 {
+                    map.insert(format!("name_{i:02}"), CatalogItemId::User(next_id));
+                    next_id += 1;
+                }
+            }
+        }
+        state
+            .get_schema_mut(
+                &ResolvedDatabaseSpecifier::Id(database.id),
+                &SchemaSpecifier::Id(sibling.id),
+                &conn,
+            )
+            .items
+            .insert("sibling_item".into(), CatalogItemId::User(next_id));
+        next_id += 1;
+        let snapshot = state.clone();
+        let before = namespaces
+            .iter()
+            .map(|(database, schema)| {
+                serde_json::to_value(state.get_schema(database, schema, &conn))
+                    .expect("schema serializes")
+            })
+            .collect::<Vec<_>>();
+        for (database, schema) in &namespaces {
+            let schema = state.get_schema_mut(database, schema, &conn);
+            schema.items.remove("name_00");
+            schema
+                .functions
+                .insert("name_00".into(), CatalogItemId::User(next_id));
+            next_id += 1;
+            schema
+                .types
+                .insert("new_type".into(), CatalogItemId::User(next_id));
+            next_id += 1;
+        }
+        for ((database, schema), expected) in namespaces.iter().zip_eq(&before) {
+            let old = snapshot.get_schema(database, schema, &conn);
+            assert_eq!(
+                &serde_json::to_value(old).expect("schema serializes"),
+                expected
+            );
+            let new = state.get_schema(database, schema, &conn);
+            assert!(!new.items.contains_key("name_00"));
+            assert_ne!(new.functions["name_00"], old.functions["name_00"]);
+            assert!(new.types.contains_key("new_type"));
+            assert_eq!(
+                new.items.keys().cloned().collect::<Vec<_>>(),
+                (1..64).map(|i| format!("name_{i:02}")).collect::<Vec<_>>()
+            );
+            assert_eq!(new.functions.len(), 64);
+            assert_eq!(new.types.len(), 65);
+        }
+        assert!(
+            state
+                .try_get_schema(
+                    &ResolvedDatabaseSpecifier::Ambient,
+                    &SchemaSpecifier::Temporary,
+                    &ConnectionId::Static(2)
+                )
+                .is_none()
+        );
+
+        let before_rename = state.clone();
+        let mut renamed_schema = schema.clone();
+        renamed_schema.name = "renamed_schema".into();
+        state.apply_schema_update(schema.clone(), StateDiff::Retraction, &mut retractions);
+        state.apply_schema_update(
+            renamed_schema.clone(),
+            StateDiff::Addition,
+            &mut retractions,
+        );
+        let mut renamed_database = database.clone();
+        renamed_database.name = "renamed_database".into();
+        state.apply_database_update(database.clone(), StateDiff::Retraction, &mut retractions);
+        state.apply_database_update(renamed_database, StateDiff::Addition, &mut retractions);
+        assert_eq!(
+            snapshot.database_by_name.get("database"),
+            Some(&database.id)
+        );
+        assert!(!snapshot.database_by_name.contains_key("renamed_database"));
+        assert!(!state.database_by_name.contains_key("database"));
+        assert_eq!(
+            state.database_by_name.get("renamed_database"),
+            Some(&database.id)
+        );
+        let spec = ResolvedDatabaseSpecifier::Id(database.id);
+        let old_schema = before_rename
+            .resolve_schema_in_database(&spec, "schema", &conn)
+            .expect("old name remains in the snapshot");
+        let new_schema = state
+            .resolve_schema_in_database(&spec, "renamed_schema", &conn)
+            .expect("new name resolves in the current state");
+        assert_eq!(old_schema.items, new_schema.items);
+        assert_eq!(old_schema.functions, new_schema.functions);
+        assert_eq!(old_schema.types, new_schema.types);
+        let old_sibling = before_rename
+            .resolve_schema_in_database(&spec, "a_first", &conn)
+            .expect("snapshot retains the sibling schema");
+        let new_sibling = state
+            .resolve_schema_in_database(&spec, "a_first", &conn)
+            .expect("database replacement retains the sibling schema");
+        assert_eq!(old_sibling, new_sibling);
+        assert_eq!(new_sibling.items.len(), 1);
+        assert!(
+            state
+                .resolve_schema_in_database(&spec, "schema", &conn)
+                .is_err()
+        );
+        assert!(
+            before_rename
+                .resolve_schema_in_database(&spec, "renamed_schema", &conn)
+                .is_err()
+        );
+        assert_eq!(
+            state.database_by_id[&database.id]
+                .schema_ids()
+                .collect::<Vec<_>>(),
+            vec![sibling.id, schema.id]
+        );
+    }
+}
