@@ -445,7 +445,7 @@ mod tests {
         Value::TimestampTz(Timestamp { seconds, nanos })
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn int64_is_a_string_and_keeps_precision() {
         assert_eq!(
             j(&DataType::Int64, json!("9007199254740993")),
@@ -460,7 +460,7 @@ mod tests {
         assert!(decode(&DataType::Int64, &json!("1.5")).is_err());
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn floats_and_special_values() {
         assert_eq!(j(&DataType::Float64, json!(1.5)), Value::Float64(1.5));
         assert_eq!(j(&DataType::Float32, json!(0.1)), Value::Float32(0.1));
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(j(&DataType::Float64, json!(null)), Value::Null);
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn text_types() {
         assert_eq!(
             j(
@@ -513,7 +513,7 @@ mod tests {
         assert!(decode(&DataType::Bytes, &json!("not base64!")).is_err());
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn uuids_are_bytes() {
         let expected = [
             0x12, 0x3e, 0x45, 0x67, 0xe8, 0x9b, 0x12, 0xd3, 0xa4, 0x56, 0x42, 0x66, 0x14, 0x17,
@@ -542,7 +542,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn dates_and_timestamps() {
         assert_eq!(
             j(&DataType::Date, json!("1970-01-02")),
@@ -587,7 +587,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn arrays() {
         let ints = DataType::Array(Box::new(DataType::Int64));
         assert_eq!(
@@ -615,7 +615,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn type_names() {
         assert_eq!(
             column_type_from_spanner_type("ARRAY<STRING(MAX)>"),
@@ -663,7 +663,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn offsets() {
         let o = parse_offset("2026-12-03T05:22:01.062124Z").unwrap();
         assert_eq!(CommitTs(o).to_string(), "2026-12-03T05:22:01.062124Z");
@@ -671,7 +671,7 @@ mod tests {
         assert!(offset_to_timestamp(Offset(u64::MAX)).is_err());
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn keys_have_a_total_order() {
         let nan = Value::Float64(f64::NAN);
         assert_eq!(total_cmp(&nan, &nan), Ordering::Equal);

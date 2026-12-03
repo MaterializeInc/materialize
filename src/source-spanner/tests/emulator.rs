@@ -29,7 +29,7 @@ use mz_source_sdk::config::{Config, ConfigValue};
 use mz_source_sdk::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, TableId,
 };
-use mz_source_sdk::testkit::{Mutation, Upstream, conformance};
+use mz_source_sdk::testkit::{Mutation, Upstream, UpstreamError, conformance};
 use mz_source_sdk::types::{DataType, Date, Key, Row, Timestamp, Value};
 use mz_source_sdk::validate::{self, ChangeChecker, Projection, SnapshotChecker};
 use mz_source_sdk::{
@@ -362,7 +362,7 @@ fn options() -> ChangeStreamOptions {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -432,7 +432,7 @@ async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn multi_table_transactions_are_atomic_and_coalesced() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -496,7 +496,7 @@ async fn multi_table_transactions_are_atomic_and_coalesced() -> anyhow::Result<(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn all_types_round_trip_through_snapshot_and_stream() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -613,7 +613,7 @@ async fn all_types_round_trip_through_snapshot_and_stream() -> anyhow::Result<()
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn resume_from_progress_under_partition_churn() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -710,7 +710,7 @@ async fn resume_from_progress_under_partition_churn() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn discovery_follows_the_stream_and_rejects_bad_options() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -764,8 +764,14 @@ async fn discovery_follows_the_stream_and_rejects_bad_options() -> anyhow::Resul
     assert!(!err.is_transient());
     assert_eq!(
         err.to_string(),
-        "change stream cs_default uses OLD_AND_NEW_VALUES; Materialize requires NEW_ROW: \
-         ALTER CHANGE STREAM cs_default SET OPTIONS (value_capture_type = 'NEW_ROW')"
+        "change stream cs_default uses OLD_AND_NEW_VALUES; Materialize requires NEW_ROW"
+    );
+    let Error::InvalidChangeStream { fixes, .. } = &err else {
+        panic!("unexpected error {err}");
+    };
+    assert_eq!(
+        fixes,
+        &["ALTER CHANGE STREAM cs_default SET OPTIONS (value_capture_type = 'NEW_ROW')"]
     );
 
     // NOTE: the emulator lists only string options in
@@ -793,7 +799,7 @@ async fn discovery_follows_the_stream_and_rejects_bad_options() -> anyhow::Resul
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn schema_changes_and_definite_stream_errors() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -912,7 +918,7 @@ async fn schema_changes_and_definite_stream_errors() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn postgres_dialect_round_trip() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -1246,7 +1252,7 @@ async fn open(
     Ok(connector.open(request).await?)
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -1397,7 +1403,7 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
@@ -1414,14 +1420,16 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
             ],
         )
         .await?;
-    // A misconfigured stream fails discovery with the fix.
+    // A misconfigured stream fails discovery with the fix in the hint.
     let err = CONNECTOR
         .discover(&db.connection(), &source("old_values"))
         .await
         .unwrap_err();
+    assert!(err.message().contains("uses OLD_AND_NEW_VALUES"), "{err}");
     assert!(
-        err.message()
-            .contains("SET OPTIONS (value_capture_type = 'NEW_ROW')"),
+        err.hint().is_some_and(|h| h.contains(
+            "ALTER CHANGE STREAM old_values SET OPTIONS (value_capture_type = 'NEW_ROW')"
+        )),
         "{err}"
     );
     let err = CONNECTOR
@@ -1489,6 +1497,10 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
     assert_eq!(err.scope(), ErrorScope::Table(gone), "{err}");
+    assert!(
+        err.hint().is_some_and(|h| h.contains("Drop the table")),
+        "{err}"
+    );
 
     // A dropped change stream is the source's definite error.
     let rest: Vec<_> = rest.into_iter().filter(|r| r.id != gone).collect();
@@ -1514,7 +1526,14 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
 /// a value the write or read path changes would otherwise pass unnoticed.
 struct SpannerUpstream<'a> {
     db: &'a TestDb,
-    written: BTreeMap<TableRef, Vec<Row>>,
+    written: BTreeMap<TableRef, Written>,
+}
+
+/// What the workload wrote to one table: its current columns, and its rows
+/// in them.
+struct Written {
+    columns: Vec<String>,
+    rows: Vec<Vec<Value>>,
 }
 
 /// One mutation as DML: run `first`, then `if_absent` if `first` touched no row.
@@ -1537,37 +1556,134 @@ impl Upstream for SpannerUpstream<'_> {
         });
         result.await.map_err(|e| e.to_string())??;
         for m in txn {
-            let ChangeShape::Upsert { key } = &m.table.shape else {
-                unreachable!("write accepted only upsert tables");
-            };
-            let rows = self.written.entry(m.table.reference.clone()).or_default();
-            let (target, row) = match &m.kind {
-                ChangeKind::Upsert(row) => {
-                    (key.iter().map(|&i| row.0[i].clone()).collect(), Some(row))
-                }
-                ChangeKind::Delete(Key(values)) => (values.clone(), None),
-                other => unreachable!("write rejected {other:?}"),
-            };
-            rows.retain(|r| key.iter().map(|&i| &r.0[i]).ne(target.iter()));
-            rows.extend(row.cloned());
+            self.mirror(m)?;
         }
         Ok(())
     }
 
     async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String> {
         let rows = self.read(table).await.map_err(|e| format!("{e:#}"))?;
-        let written = self
-            .written
-            .get(&table.reference)
-            .map_or(&[][..], Vec::as_slice);
+        let written = match self.written.get(&table.reference) {
+            None => vec![],
+            Some(written) => {
+                let columns = table
+                    .columns
+                    .iter()
+                    .map(|c| position(&written.columns, &c.name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                written
+                    .rows
+                    .iter()
+                    .map(|r| Row(columns.iter().map(|&i| r[i].clone()).collect()))
+                    .collect()
+            }
+        };
         if rows.len() != written.len() || written.iter().any(|w| !rows.contains(w)) {
             return Err(format!("read back {rows:?}, but wrote {written:?}"));
         }
         Ok(rows)
     }
+
+    async fn add_column(&mut self, table: &TableRef, column: &Column) -> Result<(), UpstreamError> {
+        let ty = match &column.ty {
+            DataType::Text => "STRING(MAX)",
+            DataType::Bytes => "BYTES(MAX)",
+            ty => element_type(ty)?,
+        };
+        let name = table_name(table)?;
+        self.ddl(format!(
+            "ALTER TABLE {name} ADD COLUMN `{}` {ty}",
+            column.name
+        ))
+        .await?;
+        if let Some(written) = self.written.get_mut(table) {
+            written.columns.push(column.name.clone());
+            for row in &mut written.rows {
+                row.push(Value::Null);
+            }
+        }
+        Ok(())
+    }
+
+    async fn drop_column(&mut self, table: &TableRef, column: &str) -> Result<(), UpstreamError> {
+        let name = table_name(table)?;
+        self.ddl(format!("ALTER TABLE {name} DROP COLUMN `{column}`"))
+            .await?;
+        if let Some(written) = self.written.get_mut(table) {
+            let i = position(&written.columns, column)?;
+            written.columns.remove(i);
+            for row in &mut written.rows {
+                row.remove(i);
+            }
+        }
+        Ok(())
+    }
+
+    async fn drop_table(&mut self, table: &TableRef) -> Result<(), UpstreamError> {
+        let name = table_name(table)?;
+        self.ddl(format!("DROP TABLE {name}")).await?;
+        self.written.remove(table);
+        Ok(())
+    }
+}
+
+fn position(columns: &[String], name: &str) -> Result<usize, String> {
+    columns
+        .iter()
+        .position(|c| c == name)
+        .ok_or_else(|| format!("the upstream has no column {name}"))
 }
 
 impl SpannerUpstream<'_> {
+    async fn ddl(&self, statement: String) -> Result<(), String> {
+        self.db
+            .ddl(&[&statement])
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Applies `m` to `written`. An upsert keeps the values of columns
+    /// `m.table` does not name, as the `UPDATE` in [`write`] does.
+    fn mirror(&mut self, m: &Mutation) -> Result<(), String> {
+        let ChangeShape::Upsert { key } = &m.table.shape else {
+            unreachable!("write accepted only upsert tables");
+        };
+        let written = self
+            .written
+            .entry(m.table.reference.clone())
+            .or_insert_with(|| Written {
+                columns: m.table.columns.iter().map(|c| c.name.clone()).collect(),
+                rows: vec![],
+            });
+        let columns = m
+            .table
+            .columns
+            .iter()
+            .map(|c| position(&written.columns, &c.name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let key_values = |row: &[Value]| -> Vec<Value> {
+            key.iter().map(|&k| row[columns[k]].clone()).collect()
+        };
+        let target = match &m.kind {
+            ChangeKind::Upsert(Row(row)) => key.iter().map(|&k| row[k].clone()).collect(),
+            ChangeKind::Delete(Key(values)) => values.clone(),
+            other => unreachable!("write rejected {other:?}"),
+        };
+        let old = written
+            .rows
+            .iter()
+            .position(|r| key_values(r) == target)
+            .map(|i| written.rows.remove(i));
+        if let ChangeKind::Upsert(Row(row)) = &m.kind {
+            let mut new = old.unwrap_or_else(|| vec![Value::Null; written.columns.len()]);
+            for (j, value) in row.iter().enumerate() {
+                new[columns[j]] = value.clone();
+            }
+            written.rows.push(new);
+        }
+        Ok(())
+    }
+
     async fn read(&self, table: &TableDesc) -> anyhow::Result<Vec<Row>> {
         let ChangeShape::Upsert { key } = &table.shape else {
             bail!("{} is not an upsert table", table.reference);
@@ -1625,11 +1741,7 @@ fn write(m: &Mutation) -> Result<Write, String> {
     let ChangeShape::Upsert { key } = &table.shape else {
         return Err(format!("{} is not an upsert table", table.reference));
     };
-    let name = match table.reference.0.as_slice() {
-        [table] => format!("`{table}`"),
-        [schema, table] => format!("`{schema}`.`{table}`"),
-        other => return Err(format!("unexpected table reference {other:?}")),
-    };
+    let name = table_name(&table.reference)?;
     let eq = |i: usize, value: &Value| -> Result<String, String> {
         let column = &table.columns[i];
         Ok(format!(
@@ -1684,6 +1796,32 @@ fn write(m: &Mutation) -> Result<Write, String> {
     }
 }
 
+fn table_name(reference: &TableRef) -> Result<String, String> {
+    match reference.0.as_slice() {
+        [table] => Ok(format!("`{table}`")),
+        [schema, table] => Ok(format!("`{schema}`.`{table}`")),
+        other => Err(format!("unexpected table reference {other:?}")),
+    }
+}
+
+/// The GoogleSQL name of `ty` in an `ARRAY<...>` literal.
+fn element_type(ty: &DataType) -> Result<&'static str, String> {
+    Ok(match ty {
+        DataType::Bool => "BOOL",
+        DataType::Int64 => "INT64",
+        DataType::Float32 => "FLOAT32",
+        DataType::Float64 => "FLOAT64",
+        DataType::Numeric { .. } => "NUMERIC",
+        DataType::Text => "STRING",
+        DataType::Bytes => "BYTES",
+        DataType::Date => "DATE",
+        DataType::TimestampTz => "TIMESTAMP",
+        DataType::Jsonb => "JSON",
+        DataType::Uuid => "UUID",
+        other => return Err(format!("no Spanner type for {other:?}")),
+    })
+}
+
 /// A GoogleSQL literal for `value`, a value of type `ty`.
 fn literal(ty: &DataType, value: &Value) -> Result<String, String> {
     let quoted = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
@@ -1731,20 +1869,7 @@ fn literal(ty: &DataType, value: &Value) -> Result<String, String> {
             let DataType::Array(element) = ty else {
                 return Err(format!("array value for a column of type {ty:?}"));
             };
-            let element_type = match **element {
-                DataType::Bool => "BOOL",
-                DataType::Int64 => "INT64",
-                DataType::Float32 => "FLOAT32",
-                DataType::Float64 => "FLOAT64",
-                DataType::Numeric { .. } => "NUMERIC",
-                DataType::Text => "STRING",
-                DataType::Bytes => "BYTES",
-                DataType::Date => "DATE",
-                DataType::TimestampTz => "TIMESTAMP",
-                DataType::Jsonb => "JSON",
-                DataType::Uuid => "UUID",
-                ref other => return Err(format!("no Spanner array of {other:?}")),
-            };
+            let element_type = element_type(element)?;
             let items = items
                 .iter()
                 .map(|v| literal(element, v))
@@ -1755,7 +1880,7 @@ fn literal(ty: &DataType, value: &Value) -> Result<String, String> {
     })
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn conformance_suite() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());

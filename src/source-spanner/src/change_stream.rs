@@ -79,7 +79,8 @@ pub struct ChangeStreamOptions {
     /// accepts 100ms to 300s.
     pub heartbeat: Duration,
     /// How often to recheck the change stream options and table schemas,
-    /// which change records do not report. `None` disables the checks.
+    /// which change records do not report, after checking them once when
+    /// reading starts. `None` disables the checks.
     pub revalidate_interval: Option<Duration>,
 }
 
@@ -205,6 +206,11 @@ impl ChangeStreamReader {
             .options
             .revalidate_interval
             .map(|i| tokio::time::interval_at(Instant::now() + i, i));
+        // Dropped and untracked tables leave no trace in the stream, so a
+        // reader started after such a change reports it before reading.
+        if revalidate.is_some() {
+            self.revalidate().await?;
+        }
 
         live.insert(None, start);
         partitions.push(self.partition_stream(None, start, end));
@@ -407,12 +413,12 @@ pub(crate) async fn probe(client: &SpannerClient, stream: &str, at: Offset) -> R
         .map_err(|e| Error::change_stream(stream, at, e))?;
     while let Some(row) = rs.next().await {
         row.map_err(|e| Error::change_stream(stream, at, e))?;
-        check_record_type(stream, &rs)?;
+        check_record_type(client.dialect(), stream, &rs)?;
     }
     Ok(())
 }
 
-fn check_record_type(stream: &str, rs: &ResultSet) -> Result<(), Error> {
+fn check_record_type(dialect: Dialect, stream: &str, rs: &ResultSet) -> Result<(), Error> {
     let is_proto = rs
         .metadata()
         .column_types()
@@ -425,6 +431,9 @@ fn check_record_type(stream: &str, rs: &ResultSet) -> Result<(), Error> {
                 "change stream {stream} uses partition_mode MUTABLE_KEY_RANGE, which is not \
                  supported"
             )],
+            fixes: vec![
+                dialect.alter_change_stream(stream, "partition_mode = 'IMMUTABLE_KEY_RANGE'"),
+            ],
         });
     }
     Ok(())
@@ -562,7 +571,7 @@ fn partition_stream(
                 Some(Err(e)) => failed(Error::change_stream(&ctx.stream, start, e)),
                 Some(Ok(row)) => {
                     if ty.is_none() {
-                        if let Err(e) = check_record_type(&ctx.stream, &rs) {
+                        if let Err(e) = check_record_type(ctx.dialect, &ctx.stream, &rs) {
                             return failed(e);
                         }
                         ty = rs
@@ -658,6 +667,10 @@ fn parse_data_record(ctx: &Context, d: &JsonValue) -> Result<DataRecord, Error> 
                 "change stream {} now uses {value_capture_type}; Materialize requires NEW_ROW",
                 ctx.stream
             )],
+            fixes: vec![
+                ctx.dialect
+                    .alter_change_stream(&ctx.stream, "value_capture_type = 'NEW_ROW'"),
+            ],
         });
     }
     let is_delete = match str_field(d, "mod_type")? {
@@ -998,7 +1011,7 @@ mod tests {
             .collect()
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn release_waits_for_frontier_and_coalesces_per_key() {
         let mut pending = Pending::default();
         pending.add(record(10, "t1", 1, 2, vec![upsert(1, "late")]));
@@ -1023,7 +1036,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn ties_apply_in_transaction_id_order() {
         let mut pending = Pending::default();
         pending.add(record(10, "b", 0, 1, vec![upsert(1, "from b")]));
@@ -1034,7 +1047,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn release_rejects_incomplete_transactions() {
         let mut pending = Pending::default();
         pending.add(record(10, "t1", 0, 2, vec![upsert(1, "a")]));
@@ -1044,7 +1057,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn untracked_tables_count_towards_the_transaction() {
         let mut pending = Pending::default();
         pending.add(record(10, "t1", 0, 2, vec![upsert(1, "a")]));
@@ -1057,7 +1070,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn redeclares_only_on_name_or_type_changes() {
         let declared = table().columns;
         let mut same = declared.clone();
@@ -1080,7 +1093,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn parses_googlesql_and_postgres_records_alike() {
         let ctx = |dialect| Context {
             stream: "cs".into(),

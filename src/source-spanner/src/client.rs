@@ -75,6 +75,14 @@ impl Dialect {
             Dialect::PostgreSql => format!("\"{}\"", ident.replace('"', "\"\"")),
         }
     }
+
+    /// The statement that sets one option of change stream `stream`.
+    pub(crate) fn alter_change_stream(self, stream: &str, setting: &str) -> String {
+        match self {
+            Dialect::GoogleSql => format!("ALTER CHANGE STREAM {stream} SET OPTIONS ({setting})"),
+            Dialect::PostgreSql => format!("ALTER CHANGE STREAM {stream} SET ({setting})"),
+        }
+    }
 }
 
 /// A connection to one Spanner database. Cheap to clone.

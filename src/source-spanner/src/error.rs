@@ -44,19 +44,22 @@ pub enum Error {
     #[error("change stream {0} does not exist")]
     ChangeStreamNotFound(String),
     /// The change stream exists but is configured in a way that cannot be
-    /// ingested correctly. Each problem names the stream and its fix.
+    /// ingested correctly. Each problem names the stream, and `fixes` holds
+    /// the statements that fix them.
     #[error("{}", problems.join("\n"))]
     InvalidChangeStream {
         stream: String,
         problems: Vec<String>,
+        fixes: Vec<String>,
     },
     /// An ingested table was dropped, or the change stream stopped tracking
-    /// it. `table` indexes the reader's tables.
+    /// it. `table` indexes the reader's tables, and `hint` says what to do.
     #[error("table {name} {detail}")]
     TableUnavailable {
         table: usize,
         name: String,
         detail: String,
+        hint: String,
     },
     /// A value could not be decoded into its column type.
     #[error("cannot decode {table}.{column}: {detail}")]

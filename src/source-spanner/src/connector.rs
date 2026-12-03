@@ -364,10 +364,13 @@ fn ddl_error(err: Error) -> ConnectorError {
     let hint = match &err {
         Error::ChangeStreamNotFound(_) => Some(
             "Check the CHANGE STREAM option. `SELECT change_stream_name FROM \
-             information_schema.change_streams` lists the database's change streams.",
+             information_schema.change_streams` lists the database's change streams."
+                .into(),
         ),
-        Error::InvalidChangeStream { .. } => Some("Change the stream as described above."),
-        Error::Spanner { source, .. } => status_hint(source),
+        Error::InvalidChangeStream { fixes, .. } => {
+            Some(format!("Fix the stream with: {}", fixes.join("; ")))
+        }
+        Error::Spanner { source, .. } => status_hint(source).map(Into::into),
         _ => None,
     };
     if let Some(hint) = hint {
@@ -384,37 +387,36 @@ fn ddl_error(err: Error) -> ConnectorError {
 /// connector, so that a release can recover without recreating anything.
 fn reader_error(err: Error, ids: &[TableId]) -> ConnectorError {
     let message = err.to_string();
-    let out = match &err {
-        Error::StartOutsideRetention { stream, .. } => {
-            ConnectorError::definite(message).with_hint(format!(
-                "The source fell further behind than change stream {stream} retains changes. \
+    let out =
+        match &err {
+            Error::StartOutsideRetention { stream, .. } => ConnectorError::definite(message)
+                .with_hint(format!(
+                    "The source fell further behind than change stream {stream} retains changes. \
                  Recreate the source, and consider raising the stream's retention_period."
-            ))
-        }
-        Error::ChangeStreamNotFound(stream) => ConnectorError::definite(message).with_hint(
-            format!("Recreate change stream {stream}, then recreate the source."),
-        ),
-        Error::InvalidChangeStream { .. } => ConnectorError::definite(message).with_hint(
-            "Changes may have been missed while the change stream was configured this way. \
-             Change the stream as described above, then recreate the source.",
-        ),
-        Error::TableUnavailable { table, .. } => ConnectorError::definite(message)
-            .for_table(ids[*table])
-            .with_hint(
-                "Make sure the table exists and the change stream tracks it, then recreate the \
-                 table in Materialize.",
+                )),
+            Error::ChangeStreamNotFound(stream) => ConnectorError::definite(message).with_hint(
+                format!("Recreate change stream {stream}, then recreate the source."),
             ),
-        Error::Spanner { source, .. } => {
-            let out = ConnectorError::transient(message);
-            match status_hint(source) {
-                Some(hint) => out.with_hint(hint),
-                None => out,
+            Error::InvalidChangeStream { fixes, .. } => ConnectorError::definite(message)
+                .with_hint(format!(
+                    "Changes may have been missed while the change stream was configured this way. \
+                 Recreate the source after fixing the stream with: {}",
+                    fixes.join("; ")
+                )),
+            Error::TableUnavailable { table, hint, .. } => ConnectorError::definite(message)
+                .for_table(ids[*table])
+                .with_hint(hint.clone()),
+            Error::Spanner { source, .. } => {
+                let out = ConnectorError::transient(message);
+                match status_hint(source) {
+                    Some(hint) => out.with_hint(hint),
+                    None => out,
+                }
             }
-        }
-        Error::Decode { .. } | Error::Protocol(_) | Error::Config(_) => {
-            ConnectorError::transient(message)
-        }
-    };
+            Error::Decode { .. } | Error::Protocol(_) | Error::Config(_) => {
+                ConnectorError::transient(message)
+            }
+        };
     out.with_cause(err)
 }
 
@@ -629,7 +631,7 @@ mod tests {
         config
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn info_is_valid() {
         let info = CONNECTOR.info();
         info.validate().unwrap();
@@ -655,7 +657,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn exactly_one_of_credentials_and_emulator_host() {
         let secret = ConfigValue::Secret(Secret::new(b"{}".to_vec()));
         let emulator = ConfigValue::Text("localhost:9010".into());
@@ -689,7 +691,7 @@ mod tests {
         assert!(matches!(config.auth, Auth::Emulator { host } if host == "localhost:9010"));
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn change_stream_names_are_identifiers() {
         let source = |name: &str| {
             let mut config = Config::new();
@@ -701,7 +703,7 @@ mod tests {
         assert!(source("1cs").is_err());
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn details_round_trip_and_name_the_table() {
         let column = |name: &str| Column {
             name: name.into(),
@@ -752,7 +754,7 @@ mod tests {
         assert_eq!(err.kind(), mz_source_sdk::ErrorKind::Transient);
     }
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn data_plane_errors_are_definite_only_when_retrying_cannot_help() {
         use mz_source_sdk::{ErrorKind, ErrorScope};
         let ids = [TableId(3), TableId(5)];
@@ -761,6 +763,7 @@ mod tests {
                 table: 1,
                 name: "t".into(),
                 detail: "was dropped".into(),
+                hint: "Drop the table in Materialize.".into(),
             },
             &ids,
         );

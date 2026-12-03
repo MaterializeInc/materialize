@@ -64,6 +64,37 @@ impl ChangeStreamInfo {
         }
     }
 
+    /// The statement that makes the stream track `schema.table` as well,
+    /// for a stream with a `FOR` list.
+    fn track_statement(&self, dialect: Dialect, schema: &str, table: &str) -> String {
+        let name = |schema: &str, table: &str| match schema {
+            "" => dialect.quote_ident(table),
+            schema => format!(
+                "{}.{}",
+                dialect.quote_ident(schema),
+                dialect.quote_ident(table)
+            ),
+        };
+        let mut entries: Vec<String> = self
+            .tracked
+            .iter()
+            .flatten()
+            .map(|((s, t), columns)| match columns {
+                None => name(s, t),
+                Some(columns) => {
+                    let columns: Vec<_> = columns.iter().map(|c| dialect.quote_ident(c)).collect();
+                    format!("{}({})", name(s, t), columns.join(", "))
+                }
+            })
+            .collect();
+        entries.push(name(schema, table));
+        format!(
+            "ALTER CHANGE STREAM {} SET FOR {}",
+            self.name,
+            entries.join(", ")
+        )
+    }
+
     fn tracks_column(&self, schema: &str, table: &str, column: &str) -> bool {
         match &self.tracked {
             None => true,
@@ -290,12 +321,12 @@ impl SpannerClient {
         }
         let option = |name: &str| options.get(name).map(String::as_str);
         let is_true = |name: &str| option(name).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        let alter = |setting: &str| match self.dialect() {
-            Dialect::GoogleSql => format!("ALTER CHANGE STREAM {stream} SET OPTIONS ({setting})"),
-            Dialect::PostgreSql => format!("ALTER CHANGE STREAM {stream} SET ({setting})"),
-        };
-
         let mut problems = Vec::new();
+        let mut fixes = Vec::new();
+        let mut problem = |problem: String, setting: &str| {
+            problems.push(problem);
+            fixes.push(self.dialect().alter_change_stream(stream, setting));
+        };
         // OLD_AND_NEW_VALUES is the server default.
         let value_capture_type = option("value_capture_type")
             .unwrap_or("OLD_AND_NEW_VALUES")
@@ -304,10 +335,12 @@ impl SpannerClient {
             value_capture_type.as_str(),
             "NEW_ROW" | "NEW_ROW_AND_OLD_VALUES"
         ) {
-            problems.push(format!(
-                "change stream {stream} uses {value_capture_type}; Materialize requires NEW_ROW: {}",
-                alter("value_capture_type = 'NEW_ROW'")
-            ));
+            problem(
+                format!(
+                    "change stream {stream} uses {value_capture_type}; Materialize requires NEW_ROW"
+                ),
+                "value_capture_type = 'NEW_ROW'",
+            );
         }
         for name in [
             "exclude_insert",
@@ -316,31 +349,38 @@ impl SpannerClient {
             "exclude_ttl_deletes",
         ] {
             if is_true(name) {
-                problems.push(format!(
-                    "change stream {stream} sets {name}, so it omits changes and the ingested \
-                     tables would diverge: {}",
-                    alter(&format!("{name} = false"))
-                ));
+                problem(
+                    format!(
+                        "change stream {stream} sets {name}, so it omits changes and the ingested \
+                         tables would diverge"
+                    ),
+                    &format!("{name} = false"),
+                );
             }
         }
         if is_true("allow_txn_exclusion") {
-            problems.push(format!(
-                "change stream {stream} sets allow_txn_exclusion, so writers can hide \
-                 transactions from it: {}",
-                alter("allow_txn_exclusion = false")
-            ));
+            problem(
+                format!(
+                    "change stream {stream} sets allow_txn_exclusion, so writers can hide \
+                     transactions from it"
+                ),
+                "allow_txn_exclusion = false",
+            );
         }
         if option("partition_mode").is_some_and(|m| m.eq_ignore_ascii_case("MUTABLE_KEY_RANGE")) {
-            problems.push(format!(
-                "change stream {stream} uses partition_mode MUTABLE_KEY_RANGE, which is not \
-                 supported: {}",
-                alter("partition_mode = 'IMMUTABLE_KEY_RANGE'")
-            ));
+            problem(
+                format!(
+                    "change stream {stream} uses partition_mode MUTABLE_KEY_RANGE, which is not \
+                     supported"
+                ),
+                "partition_mode = 'IMMUTABLE_KEY_RANGE'",
+            );
         }
         if !problems.is_empty() {
             return Err(Error::InvalidChangeStream {
                 stream: stream.to_string(),
                 problems,
+                fixes,
             });
         }
 
@@ -413,18 +453,29 @@ impl SpannerClient {
         let existing: BTreeSet<_> = self.table_names().await?.into_iter().collect();
         for (i, table) in tables.iter().enumerate() {
             let (schema, name) = (table.schema_name(), table.table_name());
-            let unavailable = |detail: String| Error::TableUnavailable {
+            let unavailable = |detail: String, hint: String| Error::TableUnavailable {
                 table: i,
                 name: table.qualified_name(),
                 detail,
+                hint,
             };
             if !existing.contains(&(schema.to_string(), name.to_string())) {
-                return Err(unavailable("was dropped".into()));
+                return Err(unavailable(
+                    "was dropped".into(),
+                    "Drop the table in Materialize, and create it again if the upstream table \
+                     was recreated."
+                        .into(),
+                ));
             }
             if !info.tracks_table(schema, name) {
-                return Err(unavailable(format!(
-                    "is no longer tracked by change stream {stream}"
-                )));
+                return Err(unavailable(
+                    format!("is no longer tracked by change stream {stream}"),
+                    format!(
+                        "Changes made while the stream did not track it are lost. Run {}, then \
+                         recreate the table in Materialize.",
+                        info.track_statement(self.dialect(), schema, name)
+                    ),
+                ));
             }
         }
         Ok(())
@@ -476,12 +527,41 @@ fn parse_duration(s: &str) -> Option<Duration> {
 mod tests {
     use super::*;
 
-    #[test]
+    #[test] // allow(test-attribute)
     fn retention_periods() {
         assert_eq!(parse_duration("36h"), Some(Duration::from_secs(36 * 3600)));
         assert_eq!(parse_duration("7d"), Some(Duration::from_secs(7 * 86400)));
         assert_eq!(parse_duration("90m"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("7"), None);
         assert_eq!(parse_duration("1w"), None);
+    }
+
+    #[test] // allow(test-attribute)
+    fn track_statement_keeps_the_tables_already_tracked() {
+        let tracked = BTreeMap::from([
+            (("".to_string(), "Singers".to_string()), None),
+            (
+                ("".to_string(), "Albums".to_string()),
+                Some(BTreeSet::from(["title".to_string()])),
+            ),
+        ]);
+        let info = ChangeStreamInfo {
+            name: "cs".into(),
+            value_capture_type: "NEW_ROW".into(),
+            retention: None,
+            tracked: Some(tracked),
+        };
+        assert_eq!(
+            info.track_statement(Dialect::GoogleSql, "", "Songs"),
+            "ALTER CHANGE STREAM cs SET FOR `Albums`(`title`), `Singers`, `Songs`"
+        );
+        let info = ChangeStreamInfo {
+            tracked: Some(BTreeMap::new()),
+            ..info
+        };
+        assert_eq!(
+            info.track_statement(Dialect::PostgreSql, "public", "songs"),
+            "ALTER CHANGE STREAM cs SET FOR \"public\".\"songs\""
+        );
     }
 }

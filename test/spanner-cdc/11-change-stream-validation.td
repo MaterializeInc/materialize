@@ -8,7 +8,7 @@
 # by the Apache License, Version 2.0.
 
 # Misconfigured change streams fail CREATE SOURCE, with the statement that
-# fixes them in the message. Tables and columns the stream does not watch are
+# fixes them in the hint. Tables and columns the stream does not watch are
 # left out.
 #
 # NOTE: The emulator allows three change streams per table, so each stream
@@ -55,13 +55,16 @@ contains:change stream no_such_stream does not exist
 contains:invalid change stream name
 
 ! CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'cs_old')
-contains:change stream cs_old uses OLD_AND_NEW_VALUES; Materialize requires NEW_ROW: ALTER CHANGE STREAM cs_old SET OPTIONS (value_capture_type = 'NEW_ROW')
+contains:change stream cs_old uses OLD_AND_NEW_VALUES; Materialize requires NEW_ROW
+hint:ALTER CHANGE STREAM cs_old SET OPTIONS (value_capture_type = 'NEW_ROW')
 
 ! CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'cs_new_values')
-contains:change stream cs_new_values uses NEW_VALUES; Materialize requires NEW_ROW: ALTER CHANGE STREAM cs_new_values SET OPTIONS (value_capture_type = 'NEW_ROW')
+contains:change stream cs_new_values uses NEW_VALUES; Materialize requires NEW_ROW
+hint:ALTER CHANGE STREAM cs_new_values SET OPTIONS (value_capture_type = 'NEW_ROW')
 
 ! CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'cs_mutable')
-contains:change stream cs_mutable uses partition_mode MUTABLE_KEY_RANGE, which is not supported: ALTER CHANGE STREAM cs_mutable SET OPTIONS (partition_mode = 'IMMUTABLE_KEY_RANGE')
+contains:change stream cs_mutable uses partition_mode MUTABLE_KEY_RANGE, which is not supported
+hint:ALTER CHANGE STREAM cs_mutable SET OPTIONS (partition_mode = 'IMMUTABLE_KEY_RANGE')
 
 # NEW_ROW_AND_OLD_VALUES also carries full rows.
 > CREATE SOURCE src_new_row_old FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'cs_new_row_old')
