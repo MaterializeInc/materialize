@@ -129,6 +129,72 @@ mod tests {
     }
 
     #[test] // allow(test-attribute)
+    fn agrees_with_the_validator_order() {
+        use crate::types::{Date, Interval, Time, Timestamp};
+        use crate::validate::Values;
+
+        let ts = |seconds, nanos| Timestamp { seconds, nanos };
+        let interval = |months, days, micros| Interval {
+            months,
+            days,
+            micros,
+        };
+        let samples = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int16(-1),
+            Value::Int16(3),
+            Value::Int32(-1),
+            Value::Int32(3),
+            Value::Int64(i64::MIN),
+            Value::Int64(3),
+            Value::Float32(-0.0),
+            Value::Float32(0.0),
+            Value::Float32(f32::NAN),
+            Value::Float64(f64::NEG_INFINITY),
+            Value::Float64(-0.0),
+            Value::Float64(0.0),
+            Value::Float64(f64::NAN),
+            Value::Numeric("1.5".into()),
+            Value::Numeric("10".into()),
+            Value::Text(String::new()),
+            Value::Text("a".into()),
+            Value::Text("ab".into()),
+            Value::Bytes(vec![]),
+            Value::Bytes(vec![0, 1]),
+            Value::Date(Date { days: -1 }),
+            Value::Date(Date { days: 1 }),
+            Value::Time(Time { nanos: 0 }),
+            Value::Time(Time { nanos: 1_000 }),
+            Value::Timestamp(ts(0, 1)),
+            Value::Timestamp(ts(1, 0)),
+            Value::TimestampTz(ts(-1, 0)),
+            Value::TimestampTz(ts(0, 0)),
+            Value::Interval(interval(1, 0, 0)),
+            Value::Interval(interval(0, 30, 0)),
+            Value::Interval(interval(0, 0, 1)),
+            Value::Uuid([0; 16]),
+            Value::Uuid([1; 16]),
+            Value::Jsonb("{\"a\":1}".into()),
+            Value::Jsonb("[]".into()),
+            Value::Array(vec![]),
+            Value::Array(vec![Value::Int32(1)]),
+            Value::Array(vec![Value::Int32(1), Value::Null]),
+            Value::Array(vec![Value::Text("a".into())]),
+        ];
+        for a in &samples {
+            for b in &samples {
+                assert_eq!(
+                    OrderedValues(vec![a.clone()]).cmp(&OrderedValues(vec![b.clone()])),
+                    Values(vec![a.clone()]).cmp(&Values(vec![b.clone()])),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test] // allow(test-attribute)
     fn ordered_values_key_a_map() {
         let key =
             |id: i64, name: &str| OrderedValues(vec![Value::Int64(id), Value::Text(name.into())]);
