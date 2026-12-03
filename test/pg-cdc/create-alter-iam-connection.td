@@ -33,7 +33,7 @@ pg_iam_conn postgres
 ! ALTER CONNECTION pg_iam_conn SET (PASSWORD SECRET pgpass);
 contains:IAM authentication is not supported with password
 
-! ALTER CONNECTION pg_iam_conn DROP (SSL MODE);
+! ALTER CONNECTION pg_iam_conn SET (SSL MODE disable);
 contains:IAM authentication requires SSL to be enabled
 
 > DROP CONNECTION pg_iam_conn;
@@ -51,14 +51,6 @@ contains:IAM authentication requires SSL to be enabled
     AWS CONNECTION aws_conn
     );
 contains:IAM authentication is not supported with password
-
-! CREATE CONNECTION iam_requires_ssl TO POSTGRES (
-    HOST postgres,
-    DATABASE postgres,
-    USER postgres,
-    AWS CONNECTION aws_conn
-    );
-contains:IAM authentication requires SSL to be enabled
 
 ! CREATE CONNECTION iam_requires_ssl TO POSTGRES (
     HOST postgres,

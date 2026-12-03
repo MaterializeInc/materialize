@@ -42,6 +42,9 @@ pub enum PlanNotice {
         name: String,
     },
     ReplicaDiskOptionDeprecated,
+    PlaintextConnection {
+        connection_type: &'static str,
+    },
 }
 
 impl PlanNotice {
@@ -68,6 +71,9 @@ impl PlanNotice {
         match self {
             PlanNotice::UpsertSinkKeyNotEnforced { .. } => {
                 Some("See: https://materialize.com/s/sink-key-selection".into())
+            }
+            PlanNotice::PlaintextConnection { .. } => {
+                Some("Set SSL MODE to 'require' or stricter to encrypt the connection.".into())
             }
             _ => None,
         }
@@ -101,6 +107,12 @@ impl fmt::Display for PlanNotice {
             }
             PlanNotice::ReplicaDiskOptionDeprecated => {
                 write!(f, "the DISK option is deprecated and has no effect")
+            }
+            PlanNotice::PlaintextConnection { connection_type } => {
+                write!(
+                    f,
+                    "{connection_type} connection does not use SSL, credentials and data are sent in plaintext"
+                )
             }
         }
     }

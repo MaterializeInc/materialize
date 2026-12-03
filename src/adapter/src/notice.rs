@@ -216,6 +216,7 @@ impl AdapterNotice {
                 PlanNotice::ColumnAlreadyExists { .. } => Severity::Notice,
                 PlanNotice::UpsertSinkKeyNotEnforced { .. } => Severity::Warning,
                 PlanNotice::ReplicaDiskOptionDeprecated { .. } => Severity::Notice,
+                PlanNotice::PlaintextConnection { .. } => Severity::Warning,
             },
             AdapterNotice::UnknownSessionDatabase(_) => Severity::Notice,
             AdapterNotice::OptimizerNotice { .. } => Severity::Notice,
@@ -359,6 +360,7 @@ impl AdapterNotice {
                 PlanNotice::ReplicaDiskOptionDeprecated { .. } => {
                     SqlState::WARNING_DEPRECATED_FEATURE
                 }
+                PlanNotice::PlaintextConnection { .. } => SqlState::WARNING,
             },
             AdapterNotice::UnknownSessionDatabase(_) => SqlState::from_code("MZ004"),
             AdapterNotice::DefaultClusterDoesNotExist { .. } => SqlState::from_code("MZ005"),
