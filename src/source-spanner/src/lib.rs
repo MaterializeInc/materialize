@@ -41,6 +41,8 @@
 //! splits a transaction across partitions, and it churns partitions about
 //! every 20 seconds.
 
+#[cfg(test)]
+mod bench;
 mod change_stream;
 mod client;
 mod connector;
