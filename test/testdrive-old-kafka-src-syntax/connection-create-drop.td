@@ -327,7 +327,7 @@ contains:SSH TUNNEL connections do not support REGION values
     PORT 1
   );
 
-> SELECT name, public_key_1 LIKE 'ssh-ed25519%' public_key_1
+> SELECT name, public_key_1 LIKE 'ecdsa-sha2-nistp384%' public_key_1
   FROM mz_ssh_tunnel_connections
   JOIN mz_connections USING (id)
 name public_key_1

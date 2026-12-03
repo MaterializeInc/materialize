@@ -1193,15 +1193,11 @@ authentication. To allow key pair rotation without downtime, you should
 configure your SSH bastion server to accept both key pairs. You can
 then **rotate the key pairs** using [`ALTER CONNECTION`].
 
-Materialize currently generates SSH key pairs using the [Ed25519 algorithm],
-which is fast, secure, and [recommended by security
-professionals][latacora-crypto]. Some legacy SSH servers do not support the
-Ed25519 algorithm. You will not be able to use these servers with Materialize's
-SSH tunnel connections.
-
-We routinely evaluate the security of the cryptographic algorithms in use in
-Materialize. Future versions of Materialize may use a different SSH key
-generation algorithm as security best practices evolve.
+By default, Materialize generates ECDSA key pairs on the NIST P-384 curve
+(`ecdsa-sha2-nistp384`). To generate Ed25519 key pairs instead, set
+`KEY ALGORITHM 'ssh-ed25519'`. The algorithm is fixed when the connection is
+created, and key rotation keeps it. Connections created before P-384 became the
+default keep their Ed25519 key pairs.
 
 #### Examples {#ssh-tunnel-example}
 
@@ -1230,8 +1226,8 @@ WHERE
 ```
 ```
  id    | public_key_1                          | public_key_2
--------+---------------------------------------+---------------------------------------
- ...   | ssh-ed25519 AAAA...76RH materialize   | ssh-ed25519 AAAA...hLYV materialize
+-------+---------------------------------------------+---------------------------------------------
+ ...   | ecdsa-sha2-nistp384 AAAA...76RH materialize | ecdsa-sha2-nistp384 AAAA...hLYV materialize
 ```
 
 ## Connection validation {#connection-validation}
@@ -1286,7 +1282,5 @@ The privileges required to execute this statement are:
 [`mz_aws_privatelink_connections`]: /sql/system-catalog/mz_catalog/#mz_aws_privatelink_connections
 [`mz_connections`]: /sql/system-catalog/mz_catalog/#mz_connections
 [`mz_ssh_tunnel_connections`]: /sql/system-catalog/mz_catalog/#mz_ssh_tunnel_connections
-[Ed25519 algorithm]: https://ed25519.cr.yp.to
-[latacora-crypto]: https://latacora.micro.blog/2018/04/03/cryptographic-right-answers.html
 [trust policy]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_terms-and-concepts.html#term_trust-policy
 [external ID]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-user_externalid.html
