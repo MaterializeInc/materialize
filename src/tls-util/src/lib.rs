@@ -190,7 +190,7 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
-    let tls_config = match (config.get_ssl_cert(), config.get_ssl_key()) {
+    let mut tls_config = match (config.get_ssl_cert(), config.get_ssl_key()) {
         (Some(ssl_cert), Some(ssl_key)) => {
             let certs = CertificateDer::pem_slice_iter(ssl_cert)
                 .collect::<Result<Vec<_>, _>>()
@@ -209,6 +209,9 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
         }
         (None, None) => builder.with_no_client_auth(),
     };
+    // The openssl connector never resumes sessions. A resumed session skips
+    // the verifier and trusts the certificate checked on the first handshake.
+    tls_config.resumption = rustls::client::Resumption::disabled();
 
     Ok(MakeRustlsConnect {
         config: Arc::new(tls_config),
