@@ -25,11 +25,13 @@ use google_cloud_spanner::model::PartitionOptions;
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::transaction::TimestampBound;
+use mz_source_sdk::Offset;
+use mz_source_sdk::types::{DataType, Row};
 use serde::{Deserialize, Serialize};
 
 use crate::client::SpannerClient;
 use crate::error::Error;
-use crate::types::{ColumnType, Offset, TableSchema, Value, decode};
+use crate::types::{CommitTs, TableSchema, decode, offset_to_timestamp};
 
 /// One independently readable piece of a snapshot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,10 +51,10 @@ impl SpannerClient {
         let tx = self
             .db()
             .batch_read_only_transaction()
-            .set_timestamp_bound(TimestampBound::read_timestamp(at.to_timestamp()?))
+            .set_timestamp_bound(TimestampBound::read_timestamp(offset_to_timestamp(at)?))
             .build()
             .await
-            .map_err(|e| Error::spanner(format!("starting a snapshot at {at}"), e))?;
+            .map_err(|e| Error::spanner(format!("starting a snapshot at {}", CommitTs(at)), e))?;
         let mut out = Vec::new();
         for (table_idx, table) in tables.iter().enumerate() {
             let partitions = tx
@@ -122,12 +124,12 @@ impl SpannerClient {
 pub struct SnapshotRows {
     rs: ResultSet,
     table_name: String,
-    columns: Vec<(String, ColumnType)>,
+    columns: Vec<(String, DataType)>,
 }
 
 impl SnapshotRows {
     /// The next row, in [`TableSchema::columns`] order, or `None` at the end.
-    pub async fn next(&mut self) -> Option<Result<Vec<Value>, Error>> {
+    pub async fn next(&mut self) -> Option<Result<Row, Error>> {
         let row = match self.rs.next().await? {
             Ok(row) => row,
             Err(e) => {
@@ -159,6 +161,6 @@ impl SnapshotRows {
                 }
             }
         }
-        Some(Ok(out))
+        Some(Ok(Row(out)))
     }
 }

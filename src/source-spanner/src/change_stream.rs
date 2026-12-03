@@ -33,6 +33,12 @@
 //! timestamp become one [`Event::Transaction`], and within it the last
 //! change to a key wins. Then [`Event::Progress`] reports G.
 //!
+//! Every insert and update record lists the table's tracked columns at its
+//! commit timestamp, and its rows follow that list. When the list differs
+//! from the one last reported for the table, an [`Event::Schema`] precedes
+//! the transaction. Deciding what a dropped or retyped column means is left
+//! to the consumer.
+//!
 //! Resuming from the last reported progress offset is exact: records at
 //! exactly that offset are read again, but they were never released, so no
 //! deduplication state is needed. Partition tokens are not persisted.
@@ -50,6 +56,10 @@ use google_cloud_spanner::model;
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::value::Value as SpannerValue;
+use mz_source_sdk::Offset;
+use mz_source_sdk::catalog::Column;
+use mz_source_sdk::reader::ChangeKind;
+use mz_source_sdk::types::{Key, Row, Value};
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval};
@@ -57,7 +67,8 @@ use tokio::time::{Instant, Interval};
 use crate::client::{Dialect, SpannerClient};
 use crate::error::Error;
 use crate::types::{
-    Change, Offset, TableSchema, Value, cmp_values, column_type_from_record_type, decode,
+    CommitTs, TableSchema, cmp_values, column_type_from_record_type, decode, offset_to_timestamp,
+    parse_offset,
 };
 
 /// Change stream reader settings.
@@ -72,24 +83,34 @@ pub struct ChangeStreamOptions {
     pub revalidate_interval: Option<Duration>,
 }
 
+impl ChangeStreamOptions {
+    pub const DEFAULT: ChangeStreamOptions = ChangeStreamOptions {
+        heartbeat: Duration::from_secs(1),
+        revalidate_interval: Some(Duration::from_secs(60)),
+    };
+}
+
 impl Default for ChangeStreamOptions {
     fn default() -> Self {
-        ChangeStreamOptions {
-            heartbeat: Duration::from_secs(1),
-            revalidate_interval: Some(Duration::from_secs(60)),
-        }
+        Self::DEFAULT
     }
 }
 
-/// Output of [`ChangeStreamReader::run`].
+/// Output of [`ChangeStreamReader::run`]. Tables are named by their index in
+/// the reader's table list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// Every change committed at `offset`, at most one per key, keyed by the
-    /// index of the table in the reader's table list. Offsets strictly
-    /// increase.
+    /// The table's tracked columns changed: rows of later changes to it
+    /// follow `columns`, until the next `Schema` event for it. Rows start out
+    /// in the order of [`TableSchema::columns`]. Nullability is carried over
+    /// for known columns and reported as nullable for new ones, because
+    /// change records do not carry it.
+    Schema { table: usize, columns: Vec<Column> },
+    /// Every change committed at `offset`, at most one per key, sorted by
+    /// table and key. Offsets strictly increase.
     Transaction {
         offset: Offset,
-        changes: Vec<(usize, Change)>,
+        changes: Vec<(usize, ChangeKind)>,
     },
     /// Every transaction with a commit timestamp below this offset has been
     /// emitted. Progress offsets strictly increase.
@@ -178,6 +199,8 @@ impl ChangeStreamReader {
         let mut started: BTreeSet<Arc<str>> = BTreeSet::new();
         let mut pending = Pending::default();
         let mut reported = start;
+        let mut declared: Vec<Vec<Column>> =
+            self.ctx.tables.iter().map(|t| t.columns.clone()).collect();
         let mut revalidate = self
             .options
             .revalidate_interval
@@ -203,7 +226,7 @@ impl ChangeStreamReader {
                                 pending.add(data);
                             }
                             Record::Heartbeat(ts) => {
-                                advance(&mut live, &token, ts.step_forward());
+                                advance(&mut live, &token, Offset(ts.0 + 1));
                             }
                             Record::ChildPartitions { start, tokens } => {
                                 advance(&mut live, &token, start);
@@ -215,8 +238,8 @@ impl ChangeStreamReader {
                                 for child in tokens {
                                     if started.insert(Arc::clone(&child)) {
                                         tracing::debug!(
-                                            stream = %self.ctx.stream, %start, token = %child,
-                                            "starting change stream partition"
+                                            stream = %self.ctx.stream, start = %CommitTs(start),
+                                            token = %child, "starting change stream partition"
                                         );
                                         live.insert(Some(Arc::clone(&child)), start);
                                         partitions.push(self.partition_stream(
@@ -255,10 +278,26 @@ impl ChangeStreamReader {
                 }
             };
             if frontier > reported {
-                for (offset, changes) in pending.release(frontier, &self.ctx.tables)? {
-                    let event = Event::Transaction { offset, changes };
-                    if events.send(event).await.is_err() {
-                        return Ok(());
+                for (offset, released) in pending.release(frontier)? {
+                    let mut out = Vec::with_capacity(released.len() + 1);
+                    let mut changes = Vec::with_capacity(released.len());
+                    for change in released {
+                        if let Some(columns) = &change.columns {
+                            if let Some(columns) = redeclare(&declared[change.table], columns) {
+                                declared[change.table].clone_from(&columns);
+                                out.push(Event::Schema {
+                                    table: change.table,
+                                    columns,
+                                });
+                            }
+                        }
+                        changes.push((change.table, change.kind));
+                    }
+                    out.push(Event::Transaction { offset, changes });
+                    for event in out {
+                        if events.send(event).await.is_err() {
+                            return Ok(());
+                        }
                     }
                 }
                 if events.send(Event::Progress(frontier)).await.is_err() {
@@ -288,13 +327,10 @@ impl ChangeStreamReader {
     }
 
     async fn revalidate(&self) -> Result<(), Error> {
-        let result = async {
-            self.client
-                .check_change_stream(&self.ctx.stream, &self.ctx.tables)
-                .await?;
-            self.client.check_tables_unchanged(&self.ctx.tables).await
-        }
-        .await;
+        let result = self
+            .client
+            .revalidate(&self.ctx.stream, &self.ctx.tables)
+            .await;
         match result {
             Err(e) if e.is_transient() => {
                 tracing::warn!(stream = %self.ctx.stream, "change stream revalidation failed: {e}");
@@ -312,6 +348,28 @@ async fn tick(interval: &mut Option<Interval>) {
         }
         None => std::future::pending().await,
     }
+}
+
+/// The columns to declare when a record lists `record` for a table whose
+/// rows last followed `declared`, or `None` if the two match by name and type.
+fn redeclare(declared: &[Column], record: &[Column]) -> Option<Vec<Column>> {
+    let same = declared.len() == record.len()
+        && (0..declared.len())
+            .all(|i| declared[i].name == record[i].name && declared[i].ty == record[i].ty);
+    if same {
+        return None;
+    }
+    let columns = record
+        .iter()
+        .map(|r| Column {
+            nullable: declared
+                .iter()
+                .find(|d| d.name == r.name)
+                .is_none_or(|d| d.nullable),
+            ..r.clone()
+        })
+        .collect();
+    Some(columns)
 }
 
 fn advance(live: &mut BTreeMap<Option<Arc<str>>, Offset>, token: &Option<Arc<str>>, to: Offset) {
@@ -381,13 +439,13 @@ fn read_statement(
     end: Option<Offset>,
     heartbeat_millis: i64,
 ) -> Result<Statement, Error> {
-    let mut params: Vec<SpannerValue> = vec![start.to_timestamp()?.into()];
+    let mut params: Vec<SpannerValue> = vec![offset_to_timestamp(start)?.into()];
     let mut next_param = |value: SpannerValue| {
         params.push(value);
         dialect.param(params.len())
     };
     let end = match end {
-        Some(end) => next_param(end.to_timestamp()?.into()),
+        Some(end) => next_param(offset_to_timestamp(end)?.into()),
         None => match dialect {
             Dialect::GoogleSql => "NULL".into(),
             Dialect::PostgreSql => "NULL::timestamptz".into(),
@@ -446,7 +504,11 @@ struct DataRecord {
     /// `None` for tables that are not ingested, whose records still count
     /// towards `records_in_transaction`.
     table: Option<usize>,
-    changes: Vec<Change>,
+    /// The columns of the rows in `changes`, in table order. `None` for
+    /// deletes, which carry only keys.
+    columns: Option<Arc<[Column]>>,
+    /// Each change with its key's values.
+    changes: Vec<(Vec<Value>, ChangeKind)>,
 }
 
 type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
@@ -482,7 +544,7 @@ fn partition_stream(
                         &ctx.stream,
                         token.as_deref(),
                         start,
-                        end.map(Offset::step_back),
+                        end.map(|end| Offset(end.0 - 1)),
                         ctx.heartbeat_millis,
                     );
                     let stmt = match stmt {
@@ -579,6 +641,7 @@ fn parse_data_record(ctx: &Context, d: &JsonValue) -> Result<DataRecord, Error> 
         record_sequence,
         records_in_transaction,
         table: None,
+        columns: None,
         changes: Vec::new(),
     };
     let Some(&table_idx) = ctx.by_name.get(table_name) else {
@@ -597,82 +660,80 @@ fn parse_data_record(ctx: &Context, d: &JsonValue) -> Result<DataRecord, Error> 
             )],
         });
     }
-    let mod_type = str_field(d, "mod_type")?;
-    let is_delete = match mod_type {
+    let is_delete = match str_field(d, "mod_type")? {
         "DELETE" => true,
         "INSERT" | "UPDATE" => false,
         other => return Err(Error::Protocol(format!("unknown mod_type {other}"))),
     };
-
-    // Check the record's column types, by name because ordinal positions
-    // shift when columns are dropped. DELETE records only need the key.
-    let mut record_types = BTreeMap::new();
-    for c in items(d.get("column_types")) {
-        record_types.insert(str_field(c, "name")?, embedded_json(c.get("type"))?);
-    }
-    let schema_changed = |detail: String| Error::SchemaChanged {
-        table: table.qualified_name(),
-        detail,
+    // Primary keys cannot change, so keys always decode as discovered.
+    let key_columns: Vec<&Column> = table.key.iter().map(|&i| &table.columns[i]).collect();
+    let row_columns = if is_delete {
+        Vec::new()
+    } else {
+        record_columns(d)?
     };
-    for (i, column) in table.columns.iter().enumerate() {
-        if is_delete && !table.key.contains(&i) {
-            continue;
-        }
-        let Some(ty) = record_types.get(column.name.as_str()) else {
-            return Err(schema_changed(format!(
-                "column {} is no longer in the change stream",
+    let field = |source: &JsonValue, column: &Column| -> Result<Value, Error> {
+        let wire = source.get(&column.name).ok_or_else(|| {
+            Error::Protocol(format!(
+                "change record of {} has no value for column {}",
+                table.qualified_name(),
                 column.name
-            )));
-        };
-        let record_ty = column_type_from_record_type(ty);
-        if record_ty.as_ref() != Some(&column.ty) {
-            return Err(schema_changed(format!(
-                "column {} changed type from {:?} to {ty}",
-                column.name, column.ty
-            )));
-        }
-    }
+            ))
+        })?;
+        decode(&column.ty, wire).map_err(|detail| Error::Decode {
+            table: table.qualified_name(),
+            column: column.name.clone(),
+            detail,
+        })
+    };
 
     for m in items(d.get("mods")) {
         let keys = embedded_json(m.get("keys"))?;
-        let column_value = |i: usize, source: &JsonValue| -> Result<Value, Error> {
-            let column = &table.columns[i];
-            let wire = source.get(&column.name).ok_or_else(|| {
-                schema_changed(format!(
-                    "column {} is missing from a change record",
-                    column.name
-                ))
-            })?;
-            decode(&column.ty, wire).map_err(|detail| Error::Decode {
-                table: table.qualified_name(),
-                column: column.name.clone(),
-                detail,
-            })
-        };
-        let change = if is_delete {
-            let key = table
-                .key
-                .iter()
-                .map(|&i| column_value(i, &keys))
-                .collect::<Result<_, _>>()?;
-            Change::Delete(key)
+        let key = key_columns
+            .iter()
+            .map(|c| field(&keys, c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let kind = if is_delete {
+            ChangeKind::Delete(Key(key.clone()))
         } else {
             let new_values = embedded_json(m.get("new_values"))?;
-            let row = (0..table.columns.len())
-                .map(|i| {
-                    let source = if table.key.contains(&i) {
-                        &keys
-                    } else {
-                        &new_values
-                    };
-                    column_value(i, source)
-                })
+            let row = row_columns
+                .iter()
+                .map(|(column, is_key)| field(if *is_key { &keys } else { &new_values }, column))
                 .collect::<Result<_, _>>()?;
-            Change::Upsert(row)
+            ChangeKind::Upsert(Row(row))
         };
-        record.changes.push(change);
+        record.changes.push((key, kind));
+    }
+    if !is_delete {
+        record.columns = Some(row_columns.into_iter().map(|(c, _)| c).collect());
     }
     Ok(record)
+}
+
+/// The columns a record lists, in table order, and whether each is part of
+/// the key. Columns of unsupported types are left out, as discovery does.
+fn record_columns(d: &JsonValue) -> Result<Vec<(Column, bool)>, Error> {
+    let mut columns = Vec::new();
+    for c in items(d.get("column_types")) {
+        let name = str_field(c, "name")?;
+        let Some(ty) = column_type_from_record_type(&*embedded_json(c.get("type"))?) else {
+            continue;
+        };
+        let position = u64_field(c, "ordinal_position")?;
+        let is_key = c.get("is_primary_key").and_then(|k| k.as_bool()) == Some(true);
+        let column = Column {
+            name: name.to_string(),
+            ty,
+            nullable: true,
+        };
+        columns.push((position, column, is_key));
+    }
+    columns.sort_by_key(|(position, _, _)| *position);
+    Ok(columns
+        .into_iter()
+        .map(|(_, column, is_key)| (column, is_key))
+        .collect())
 }
 
 /// Converts a GoogleSQL protobuf value to JSON, turning structs into objects
@@ -762,7 +823,7 @@ fn u64_field(v: &JsonValue, name: &str) -> Result<u64, Error> {
 }
 
 fn timestamp_field(v: &JsonValue, name: &str) -> Result<Offset, Error> {
-    Offset::parse(str_field(v, name)?).map_err(Error::Protocol)
+    parse_offset(str_field(v, name)?).map_err(Error::Protocol)
 }
 
 /// Transactions read but not yet released.
@@ -774,8 +835,17 @@ struct Pending {
 struct PendingTransaction {
     expected_records: u64,
     seen_records: u64,
-    /// `(record_sequence, table index, changes)` for ingested tables.
-    records: Vec<(u64, usize, Vec<Change>)>,
+    /// The records of ingested tables.
+    records: Vec<DataRecord>,
+}
+
+/// A released change.
+#[derive(Debug, PartialEq)]
+struct Released {
+    table: usize,
+    /// See [`DataRecord::columns`].
+    columns: Option<Arc<[Column]>>,
+    kind: ChangeKind,
 }
 
 impl Pending {
@@ -784,53 +854,55 @@ impl Pending {
             .by_commit
             .entry(record.commit_ts)
             .or_default()
-            .entry(record.transaction_id)
+            .entry(record.transaction_id.clone())
             .or_insert_with(|| PendingTransaction {
                 expected_records: record.records_in_transaction,
                 seen_records: 0,
                 records: Vec::new(),
             });
         txn.seen_records += 1;
-        if let Some(table) = record.table {
-            txn.records
-                .push((record.record_sequence, table, record.changes));
+        if record.table.is_some() {
+            txn.records.push(record);
         }
     }
 
     /// Removes and returns, in commit order, the changes of every commit
     /// timestamp below `frontier`, coalesced to the last change per key.
-    fn release(
-        &mut self,
-        frontier: Offset,
-        tables: &[TableSchema],
-    ) -> Result<Vec<(Offset, Vec<(usize, Change)>)>, Error> {
+    ///
+    /// Transactions that share a commit timestamp apply in order of their
+    /// server transaction ids, which makes "last" deterministic.
+    fn release(&mut self, frontier: Offset) -> Result<Vec<(Offset, Vec<Released>)>, Error> {
         let mut out = Vec::new();
         while let Some(entry) = self.by_commit.first_entry() {
             if *entry.key() >= frontier {
                 break;
             }
             let (offset, transactions) = entry.remove_entry();
-            let mut changes: BTreeMap<(usize, Key), Change> = BTreeMap::new();
+            let mut changes: BTreeMap<(usize, KeyOrd), Released> = BTreeMap::new();
             for (id, mut txn) in transactions {
                 if txn.seen_records != txn.expected_records {
                     return Err(Error::Protocol(format!(
-                        "transaction {id} at {offset} has {} records, expected {}",
-                        txn.seen_records, txn.expected_records
+                        "transaction {id} at {} has {} records, expected {}",
+                        CommitTs(offset),
+                        txn.seen_records,
+                        txn.expected_records
                     )));
                 }
-                txn.records.sort_by_key(|(sequence, _, _)| *sequence);
-                for (_, table, table_changes) in txn.records {
-                    for change in table_changes {
-                        let key = Key::of(&tables[table], &change);
-                        changes.insert((table, key), change);
+                txn.records.sort_by_key(|r| r.record_sequence);
+                for record in txn.records {
+                    let table = record.table.expect("only ingested tables are kept");
+                    for (key, kind) in record.changes {
+                        let released = Released {
+                            table,
+                            columns: record.columns.clone(),
+                            kind,
+                        };
+                        changes.insert((table, KeyOrd(key)), released);
                     }
                 }
             }
             if !changes.is_empty() {
-                out.push((
-                    offset,
-                    changes.into_iter().map(|((t, _), c)| (t, c)).collect(),
-                ));
+                out.push((offset, changes.into_values().collect()));
             }
         }
         Ok(out)
@@ -838,79 +910,96 @@ impl Pending {
 }
 
 /// A primary key, totally ordered so it can key a map.
-struct Key(Vec<Value>);
+struct KeyOrd(Vec<Value>);
 
-impl Key {
-    fn of(table: &TableSchema, change: &Change) -> Key {
-        match change {
-            Change::Delete(key) => Key(key.clone()),
-            Change::Upsert(row) => Key(table.key.iter().map(|&i| row[i].clone()).collect()),
-        }
-    }
-}
-
-impl Ord for Key {
+impl Ord for KeyOrd {
     fn cmp(&self, other: &Self) -> Ordering {
         cmp_values(&self.0, &other.0)
     }
 }
 
-impl PartialOrd for Key {
+impl PartialOrd for KeyOrd {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for Key {
+impl PartialEq for KeyOrd {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for Key {}
+impl Eq for KeyOrd {}
 
 #[cfg(test)]
 mod tests {
+    use mz_source_sdk::types::DataType;
+
     use super::*;
-    use crate::types::{Column, ColumnType};
+
+    fn column(name: &str, ty: DataType) -> Column {
+        Column {
+            name: name.into(),
+            ty,
+            nullable: true,
+        }
+    }
 
     fn table() -> TableSchema {
         TableSchema {
             reference: vec![String::new(), "t".into()],
             columns: vec![
                 Column {
-                    name: "id".into(),
-                    ty: ColumnType::Int64,
                     nullable: false,
+                    ..column("id", DataType::Int64)
                 },
-                Column {
-                    name: "a".into(),
-                    ty: ColumnType::String,
-                    nullable: true,
-                },
+                column("a", DataType::Text),
             ],
             key: vec![0],
         }
     }
 
-    fn record(ts: u64, txn: &str, seq: u64, n: u64, changes: Vec<Change>) -> DataRecord {
+    fn record(ts: u64, txn: &str, seq: u64, n: u64, changes: Vec<ChangeKind>) -> DataRecord {
+        let columns: Arc<[Column]> = table().columns.into();
         DataRecord {
             commit_ts: Offset(ts),
             transaction_id: txn.into(),
             record_sequence: seq,
             records_in_transaction: n,
             table: Some(0),
-            changes,
+            columns: Some(columns),
+            changes: changes
+                .into_iter()
+                .map(|kind| {
+                    let key = match &kind {
+                        ChangeKind::Upsert(row) => vec![row.0[0].clone()],
+                        ChangeKind::Delete(key) => key.0.clone(),
+                        _ => unreachable!(),
+                    };
+                    (key, kind)
+                })
+                .collect(),
         }
     }
 
-    fn upsert(id: i64, a: &str) -> Change {
-        Change::Upsert(vec![Value::Int64(id), Value::String(a.into())])
+    fn upsert(id: i64, a: &str) -> ChangeKind {
+        ChangeKind::Upsert(Row(vec![Value::Int64(id), Value::Text(a.into())]))
+    }
+
+    fn delete(id: i64) -> ChangeKind {
+        ChangeKind::Delete(Key(vec![Value::Int64(id)]))
+    }
+
+    fn kinds(released: Vec<(Offset, Vec<Released>)>) -> Vec<(Offset, Vec<ChangeKind>)> {
+        released
+            .into_iter()
+            .map(|(o, changes)| (o, changes.into_iter().map(|c| c.kind).collect()))
+            .collect()
     }
 
     #[test]
     fn release_waits_for_frontier_and_coalesces_per_key() {
-        let tables = [table()];
         let mut pending = Pending::default();
         pending.add(record(10, "t1", 1, 2, vec![upsert(1, "late")]));
         pending.add(record(
@@ -920,53 +1009,74 @@ mod tests {
             2,
             vec![upsert(1, "early"), upsert(2, "x")],
         ));
-        pending.add(record(
-            20,
-            "t2",
-            0,
-            1,
-            vec![Change::Delete(vec![Value::Int64(2)])],
-        ));
+        pending.add(record(20, "t2", 0, 1, vec![delete(2)]));
 
         // Commit timestamp 10 is not complete until the frontier passes it.
-        assert_eq!(pending.release(Offset(10), &tables).unwrap(), vec![]);
-        let released = pending.release(Offset(11), &tables).unwrap();
+        assert_eq!(kinds(pending.release(Offset(10)).unwrap()), vec![]);
         assert_eq!(
-            released,
-            vec![(
-                Offset(10),
-                vec![(0, upsert(1, "late")), (0, upsert(2, "x"))]
-            )]
+            kinds(pending.release(Offset(11)).unwrap()),
+            vec![(Offset(10), vec![upsert(1, "late"), upsert(2, "x")])]
         );
-        let released = pending.release(Offset(100), &tables).unwrap();
         assert_eq!(
-            released,
-            vec![(Offset(20), vec![(0, Change::Delete(vec![Value::Int64(2)]))])]
+            kinds(pending.release(Offset(100)).unwrap()),
+            vec![(Offset(20), vec![delete(2)])]
+        );
+    }
+
+    #[test]
+    fn ties_apply_in_transaction_id_order() {
+        let mut pending = Pending::default();
+        pending.add(record(10, "b", 0, 1, vec![upsert(1, "from b")]));
+        pending.add(record(10, "a", 0, 1, vec![upsert(1, "from a"), delete(2)]));
+        assert_eq!(
+            kinds(pending.release(Offset(11)).unwrap()),
+            vec![(Offset(10), vec![upsert(1, "from b"), delete(2)])]
         );
     }
 
     #[test]
     fn release_rejects_incomplete_transactions() {
-        let tables = [table()];
         let mut pending = Pending::default();
         pending.add(record(10, "t1", 0, 2, vec![upsert(1, "a")]));
         assert!(matches!(
-            pending.release(Offset(11), &tables),
+            pending.release(Offset(11)),
             Err(Error::Protocol(_))
         ));
     }
 
     #[test]
     fn untracked_tables_count_towards_the_transaction() {
-        let tables = [table()];
         let mut pending = Pending::default();
         pending.add(record(10, "t1", 0, 2, vec![upsert(1, "a")]));
         let mut other = record(10, "t1", 1, 2, vec![]);
         other.table = None;
         pending.add(other);
         assert_eq!(
-            pending.release(Offset(11), &tables).unwrap(),
-            vec![(Offset(10), vec![(0, upsert(1, "a"))])]
+            kinds(pending.release(Offset(11)).unwrap()),
+            vec![(Offset(10), vec![upsert(1, "a")])]
+        );
+    }
+
+    #[test]
+    fn redeclares_only_on_name_or_type_changes() {
+        let declared = table().columns;
+        let mut same = declared.clone();
+        same[0].nullable = true;
+        assert_eq!(redeclare(&declared, &same), None);
+
+        let added = vec![
+            column("id", DataType::Int64),
+            column("a", DataType::Text),
+            column("b", DataType::Bytes),
+        ];
+        let columns = redeclare(&declared, &added).unwrap();
+        assert_eq!(columns[..2], declared[..]);
+        assert_eq!(columns[2], added[2]);
+
+        let retyped = vec![column("id", DataType::Int64), column("a", DataType::Bytes)];
+        assert_eq!(
+            redeclare(&declared, &retyped).unwrap()[1].ty,
+            DataType::Bytes
         );
     }
 
@@ -986,8 +1096,8 @@ mod tests {
             "server_transaction_id": "17",
             "table_name": "t",
             "column_types": [
-                {"name": "id", "type": "{\"code\":\"INT64\"}", "is_primary_key": true},
-                {"name": "a", "type": "{\"code\":\"STRING\"}", "is_primary_key": false}
+                {"name": "a", "type": "{\"code\":\"STRING\"}", "is_primary_key": false, "ordinal_position": "2"},
+                {"name": "id", "type": "{\"code\":\"INT64\"}", "is_primary_key": true, "ordinal_position": "1"}
             ],
             "mods": [{"keys": "{\"id\":\"1\"}", "new_values": "{\"a\":\"x\"}", "old_values": "{}"}],
             "mod_type": "UPDATE",
@@ -1001,8 +1111,8 @@ mod tests {
             "server_transaction_id": "17",
             "table_name": "t",
             "column_types": [
-                {"name": "id", "type": {"code": "INT64"}, "is_primary_key": true},
-                {"name": "a", "type": {"code": "STRING"}, "is_primary_key": false}
+                {"name": "id", "type": {"code": "INT64"}, "is_primary_key": true, "ordinal_position": 1},
+                {"name": "a", "type": {"code": "STRING"}, "is_primary_key": false, "ordinal_position": 2}
             ],
             "mods": [{"keys": {"id": "1"}, "new_values": {"a": "x"}, "old_values": {}}],
             "mod_type": "UPDATE",
@@ -1014,21 +1124,41 @@ mod tests {
         for r in [&g, &p] {
             assert_eq!(
                 r.commit_ts,
-                Offset::parse("2026-12-03T05:41:14.841538Z").unwrap()
+                parse_offset("2026-12-03T05:41:14.841538Z").unwrap()
             );
             assert_eq!(r.record_sequence, 1);
             assert_eq!(r.records_in_transaction, 2);
-            assert_eq!(r.changes, vec![upsert(1, "x")]);
+            assert_eq!(r.changes, vec![(vec![Value::Int64(1)], upsert(1, "x"))]);
+            assert_eq!(
+                redeclare(&table().columns, r.columns.as_deref().unwrap()),
+                None
+            );
         }
 
+        // A dropped column shows up as a record with fewer columns.
         let mut dropped = google.clone();
         dropped["column_types"] = serde_json::json!([
-            {"name": "id", "type": "{\"code\":\"INT64\"}", "is_primary_key": true}
+            {"name": "id", "type": "{\"code\":\"INT64\"}", "is_primary_key": true, "ordinal_position": "1"}
         ]);
-        assert!(matches!(
-            parse_data_record(&ctx(Dialect::GoogleSql), &dropped),
-            Err(Error::SchemaChanged { .. })
-        ));
+        let r = parse_data_record(&ctx(Dialect::GoogleSql), &dropped).unwrap();
+        assert_eq!(
+            redeclare(&table().columns, r.columns.as_deref().unwrap()),
+            Some(vec![Column {
+                nullable: false,
+                ..column("id", DataType::Int64)
+            }])
+        );
+        assert_eq!(
+            r.changes[0].1,
+            ChangeKind::Upsert(Row(vec![Value::Int64(1)]))
+        );
+
+        let mut deleted = google.clone();
+        deleted["mod_type"] = "DELETE".into();
+        let r = parse_data_record(&ctx(Dialect::GoogleSql), &deleted).unwrap();
+        assert_eq!(r.columns, None);
+        assert_eq!(r.changes, vec![(vec![Value::Int64(1)], delete(1))]);
+
         let mut old_values = google;
         old_values["value_capture_type"] = "OLD_AND_NEW_VALUES".into();
         assert!(matches!(

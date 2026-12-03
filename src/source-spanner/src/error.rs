@@ -10,8 +10,9 @@
 //! Errors, classified as transient or definite.
 
 use google_cloud_gax::error::rpc::Code;
+use mz_source_sdk::Offset;
 
-use crate::types::Offset;
+use crate::types::CommitTs;
 
 /// An engine error.
 ///
@@ -30,8 +31,9 @@ pub enum Error {
     /// The requested start offset is older than the change stream retains.
     /// Recovering needs a new snapshot.
     #[error(
-        "cannot read change stream {stream} from {start}: it is outside the stream's retention \
-         period or before the stream was created ({message})"
+        "cannot read change stream {stream} from {}: it is outside the stream's retention \
+         period or before the stream was created ({message})",
+        CommitTs(*.start)
     )]
     StartOutsideRetention {
         stream: String,
@@ -48,10 +50,14 @@ pub enum Error {
         stream: String,
         problems: Vec<String>,
     },
-    /// An ingested table was dropped, or no longer has an ingested column with
-    /// the same type.
-    #[error("table {table} changed incompatibly: {detail}")]
-    SchemaChanged { table: String, detail: String },
+    /// An ingested table was dropped, or the change stream stopped tracking
+    /// it. `table` indexes the reader's tables.
+    #[error("table {name} {detail}")]
+    TableUnavailable {
+        table: usize,
+        name: String,
+        detail: String,
+    },
     /// A value could not be decoded into its column type.
     #[error("cannot decode {table}.{column}: {detail}")]
     Decode {

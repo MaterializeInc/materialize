@@ -16,9 +16,11 @@ use google_cloud_spanner::client::{DatabaseClient, Spanner};
 use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::transaction::{BeginTransactionOption, TimestampBound};
 use google_cloud_spanner::value::Value as SpannerValue;
+use mz_source_sdk::Offset;
+use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::types::Offset;
+use crate::types::offset_from_timestamp;
 
 /// Where and how to connect.
 #[derive(Clone, Debug)]
@@ -47,10 +49,13 @@ impl std::fmt::Debug for Auth {
     }
 }
 
-/// The SQL dialect of a database.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The SQL dialect of a database. Serialized as Spanner's
+/// `database_dialect` option value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dialect {
+    #[serde(rename = "GOOGLE_STANDARD_SQL")]
     GoogleSql,
+    #[serde(rename = "POSTGRESQL")]
     PostgreSql,
 }
 
@@ -146,7 +151,7 @@ impl SpannerClient {
 
     /// A server-chosen timestamp T such that every transaction with commit
     /// timestamp <= T has committed. A snapshot read at T is complete, and T
-    /// plus one microsecond is a valid upstream frontier.
+    /// plus one microsecond is an upstream frontier.
     pub async fn current_timestamp(&self) -> Result<Offset, Error> {
         let tx = self
             .db
@@ -159,7 +164,7 @@ impl SpannerClient {
         let ts = tx
             .read_timestamp()
             .ok_or_else(|| Error::Protocol("strong transaction has no read timestamp".into()))?;
-        Ok(Offset::from_timestamp(&ts))
+        Ok(offset_from_timestamp(&ts))
     }
 
     pub(crate) fn db(&self) -> &DatabaseClient {

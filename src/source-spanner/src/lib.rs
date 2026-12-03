@@ -7,24 +7,25 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! A Google Cloud Spanner source engine built on change streams.
+//! The Google Cloud Spanner source connector, built on change streams.
 //!
-//! The engine reads a consistent snapshot of a set of tables, then follows a
-//! change stream from just after the snapshot, emitting committed
-//! transactions in commit timestamp order along with a progress frontier.
-//! Its API is source-neutral (commit-timestamp [`Offset`]s, rows of
-//! [`Value`]s, upserts and deletes) so a source SDK can wrap it, and it
-//! depends on no Materialize crates.
+//! [`CONNECTOR`] implements [`mz_source_sdk::SourceConnector`] on top of an
+//! engine that knows nothing about Materialize beyond the SDK's types: it
+//! reads a consistent snapshot of a set of tables, then follows a change
+//! stream from just after the snapshot, emitting committed transactions in
+//! commit timestamp order along with a progress frontier.
 //!
 //! Ingestion, in order:
-//! 1. [`SpannerClient::connect`], [`SpannerClient::list_tables`] and
-//!    [`SpannerClient::validate_change_stream`].
+//! 1. [`SpannerClient::connect`] and [`SpannerClient::discover_tables`].
 //! 2. Pick T with [`SpannerClient::current_timestamp`], plan a snapshot at T
 //!    with [`SpannerClient::plan_snapshot`], and read every partition with
 //!    [`SpannerClient::read_snapshot_partition`]. All rows are as of T.
 //! 3. [`ChangeStreamReader::run`] from T + 1µs. Durably record the latest
-//!    [`Event::Progress`] offset and resume from it after any error;
-//!    [`Error::is_transient`] says whether retrying can help.
+//!    [`Event::Progress`] offset and resume from it after any error.
+//!
+//! Offsets are commit timestamps in microseconds since the Unix epoch, so the
+//! SDK's frontier F maps to a snapshot read at F - 1µs and a change stream
+//! read from `start_timestamp => F`.
 //!
 //! The change stream must use `value_capture_type = 'NEW_ROW'` (or
 //! `NEW_ROW_AND_OLD_VALUES`): no capture type carries the unmodified columns
@@ -42,6 +43,7 @@
 
 mod change_stream;
 mod client;
+mod connector;
 mod discover;
 mod error;
 mod snapshot;
@@ -49,7 +51,8 @@ mod types;
 
 pub use crate::change_stream::{ChangeStreamOptions, ChangeStreamReader, Event};
 pub use crate::client::{Auth, ConnectionConfig, Dialect, SpannerClient};
+pub use crate::connector::{CONNECTOR, SpannerConnector};
 pub use crate::discover::{ChangeStreamInfo, DiscoveredTable, ExcludedColumn};
 pub use crate::error::Error;
 pub use crate::snapshot::{SnapshotPartition, SnapshotRows};
-pub use crate::types::{Change, Column, ColumnType, Offset, TableSchema, Value};
+pub use crate::types::TableSchema;

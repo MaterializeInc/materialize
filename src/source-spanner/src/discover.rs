@@ -10,16 +10,18 @@
 //! Schema discovery and change stream validation, from `information_schema`.
 //!
 //! Change streams report neither dropped tables nor most option changes in
-//! their records, so these checks run before reading and again periodically
-//! while reading (see [`crate::change_stream::ChangeStreamOptions`]).
+//! their records, so the reader repeats these checks periodically (see
+//! [`crate::change_stream::ChangeStreamOptions`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use mz_source_sdk::catalog::Column;
+
 use crate::change_stream;
 use crate::client::{Dialect, SpannerClient};
 use crate::error::Error;
-use crate::types::{Column, TableSchema, column_type_from_spanner_type};
+use crate::types::{TableSchema, column_type_from_spanner_type};
 
 /// Schemas that hold system tables, in both dialects.
 const SYSTEM_SCHEMAS: &str =
@@ -48,8 +50,30 @@ pub struct ChangeStreamInfo {
     /// The stream's `retention_period`. `None` when the option is unset and
     /// the server default applies.
     pub retention: Option<Duration>,
-    /// Whether the stream is `FOR ALL`.
-    pub all_tables: bool,
+    /// The tables the stream tracks, by `(schema, table)`, or `None` for
+    /// `FOR ALL`. A table maps to its tracked columns, or to `None` when the
+    /// stream tracks all of them. Key columns are always tracked.
+    pub tracked: Option<BTreeMap<(String, String), Option<BTreeSet<String>>>>,
+}
+
+impl ChangeStreamInfo {
+    fn tracks_table(&self, schema: &str, table: &str) -> bool {
+        match &self.tracked {
+            None => true,
+            Some(tracked) => tracked.contains_key(&(schema.to_string(), table.to_string())),
+        }
+    }
+
+    fn tracks_column(&self, schema: &str, table: &str, column: &str) -> bool {
+        match &self.tracked {
+            None => true,
+            Some(tracked) => match tracked.get(&(schema.to_string(), table.to_string())) {
+                None => false,
+                Some(None) => true,
+                Some(Some(columns)) => columns.contains(column),
+            },
+        }
+    }
 }
 
 impl SpannerClient {
@@ -59,15 +83,7 @@ impl SpannerClient {
     /// change streams do not carry them. Tables whose key has an unsupported
     /// type are skipped.
     pub async fn list_tables(&self) -> Result<Vec<DiscoveredTable>, Error> {
-        let tables = self
-            .catalog_query(
-                &format!(
-                    "SELECT table_schema, table_name FROM information_schema.tables \
-                     WHERE table_type = 'BASE TABLE' AND table_schema NOT IN {SYSTEM_SCHEMAS}"
-                ),
-                &[],
-            )
-            .await?;
+        let tables = self.table_names().await?;
         let columns = self
             .catalog_query(
                 &format!(
@@ -105,20 +121,21 @@ impl SpannerClient {
         }
 
         let mut out = Vec::new();
-        for t in &tables {
-            let id = (t.str(0).to_string(), t.str(1).to_string());
+        for id in tables {
             let mut cols = columns_by_table.remove(&id).unwrap_or_default();
             cols.sort_by_key(|c| c.i64(3));
             let mut key_names = keys_by_table.remove(&id).unwrap_or_default();
             key_names.sort();
             let key_names: Vec<String> = key_names.into_iter().map(|(_, n)| n).collect();
 
-            let mut schema = TableSchema {
-                reference: vec![id.0.clone(), id.1.clone()],
-                columns: Vec::new(),
-                key: Vec::new(),
+            let mut table = DiscoveredTable {
+                schema: TableSchema {
+                    reference: vec![id.0.clone(), id.1.clone()],
+                    columns: Vec::new(),
+                    key: Vec::new(),
+                },
+                excluded_columns: Vec::new(),
             };
-            let mut excluded_columns = Vec::new();
             let mut unsupported_key = None;
             for c in cols {
                 let name = c.str(2).to_string();
@@ -130,7 +147,7 @@ impl SpannerClient {
                         Some("generated columns are not in change streams")
                     }
                     Some(ty) => {
-                        schema.columns.push(Column {
+                        table.schema.columns.push(Column {
                             name,
                             ty,
                             nullable: c.str(4) == "YES",
@@ -142,7 +159,7 @@ impl SpannerClient {
                     if is_key {
                         unsupported_key = Some(spanner_type.clone());
                     }
-                    excluded_columns.push(ExcludedColumn {
+                    table.excluded_columns.push(ExcludedColumn {
                         name: c.str(2).to_string(),
                         spanner_type,
                         reason: reason.to_string(),
@@ -154,44 +171,94 @@ impl SpannerClient {
                 continue;
             }
             for k in &key_names {
-                let idx = schema
+                let idx = table
+                    .schema
                     .columns
                     .iter()
                     .position(|c| &c.name == k)
                     .ok_or_else(|| {
                         Error::Protocol(format!("key column {k} of {id:?} is not a column"))
                     })?;
-                schema.key.push(idx);
+                table.schema.key.push(idx);
             }
-            out.push(DiscoveredTable {
-                schema,
-                excluded_columns,
-            });
+            out.push(table);
         }
         Ok(out)
     }
 
-    /// Validates that `stream` exists, carries full new rows for every column
-    /// of `tables`, and can be read. Returns its settings.
-    pub async fn validate_change_stream(
-        &self,
-        stream: &str,
-        tables: &[TableSchema],
-    ) -> Result<ChangeStreamInfo, Error> {
-        let info = self.check_change_stream(stream, tables).await?;
+    /// The `(schema, table)` of every user table, sorted.
+    async fn table_names(&self) -> Result<Vec<(String, String)>, Error> {
+        let rows = self
+            .catalog_query(
+                &format!(
+                    "SELECT table_schema, table_name FROM information_schema.tables \
+                     WHERE table_type = 'BASE TABLE' AND table_schema NOT IN {SYSTEM_SCHEMAS}"
+                ),
+                &[],
+            )
+            .await?;
+        let mut names: Vec<_> = rows
+            .iter()
+            .map(|t| (t.str(0).to_string(), t.str(1).to_string()))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Validates that `stream` exists and carries full new rows, and lists
+    /// the tables it tracks, restricted to their tracked columns.
+    ///
+    /// The discovered columns of a table are exactly those its change records
+    /// list, which is what lets the reader treat a record with other columns
+    /// as a schema change.
+    pub async fn discover_tables(&self, stream: &str) -> Result<Vec<DiscoveredTable>, Error> {
+        let info = self.change_stream(stream).await?;
         // A zero-width read checks read permissions and the record format,
         // neither of which the catalog shows.
         let now = self.current_timestamp().await?;
         change_stream::probe(self, stream, now).await?;
-        Ok(info)
+
+        let mut out = Vec::new();
+        for mut table in self.list_tables().await? {
+            let (schema, name) = (table.schema.schema_name(), table.schema.table_name());
+            if !info.tracks_table(schema, name) {
+                continue;
+            }
+            let mut kept = TableSchema {
+                reference: table.schema.reference.clone(),
+                columns: Vec::new(),
+                key: Vec::new(),
+            };
+            for (i, column) in table.schema.columns.iter().enumerate() {
+                let is_key = table.schema.key.contains(&i);
+                if is_key || info.tracks_column(schema, name, &column.name) {
+                    kept.columns.push(column.clone());
+                } else {
+                    table.excluded_columns.push(ExcludedColumn {
+                        name: column.name.clone(),
+                        spanner_type: format!("{:?}", column.ty),
+                        reason: format!("not tracked by change stream {stream}"),
+                    });
+                }
+            }
+            for &k in &table.schema.key {
+                let name = &table.schema.columns[k].name;
+                let idx = kept
+                    .columns
+                    .iter()
+                    .position(|c| &c.name == name)
+                    .expect("key columns are kept");
+                kept.key.push(idx);
+            }
+            table.schema = kept;
+            out.push(table);
+        }
+        Ok(out)
     }
 
-    /// The catalog half of [`SpannerClient::validate_change_stream`].
-    pub(crate) async fn check_change_stream(
-        &self,
-        stream: &str,
-        tables: &[TableSchema],
-    ) -> Result<ChangeStreamInfo, Error> {
+    /// Reads `stream`'s settings and checks that it carries full new rows of
+    /// every change.
+    pub async fn change_stream(&self, stream: &str) -> Result<ChangeStreamInfo, Error> {
         change_stream::check_identifier(stream)?;
         let p1 = self.dialect().param(1);
         let streams = self
@@ -270,8 +337,16 @@ impl SpannerClient {
                 alter("partition_mode = 'IMMUTABLE_KEY_RANGE'")
             ));
         }
+        if !problems.is_empty() {
+            return Err(Error::InvalidChangeStream {
+                stream: stream.to_string(),
+                problems,
+            });
+        }
 
-        if !all_tables {
+        let tracked = if all_tables {
+            None
+        } else {
             let mut tracked = BTreeMap::new();
             for t in self
                 .catalog_query(
@@ -283,15 +358,13 @@ impl SpannerClient {
                 )
                 .await?
             {
-                tracked.insert(
-                    (
-                        t.str("table_schema").to_string(),
-                        t.str("table_name").to_string(),
-                    ),
-                    t.bool("all_columns"),
+                let id = (
+                    t.str("table_schema").to_string(),
+                    t.str("table_name").to_string(),
                 );
+                let columns = (!t.bool("all_columns")).then(BTreeSet::new);
+                tracked.insert(id, columns);
             }
-            let mut tracked_columns = BTreeSet::new();
             for c in self
                 .catalog_query(
                     &format!(
@@ -303,50 +376,14 @@ impl SpannerClient {
                 )
                 .await?
             {
-                tracked_columns.insert((
-                    c.str(0).to_string(),
-                    c.str(1).to_string(),
-                    c.str(2).to_string(),
-                ));
-            }
-            for table in tables {
-                let id = (
-                    table.schema_name().to_string(),
-                    table.table_name().to_string(),
-                );
-                let name = table.qualified_name();
-                match tracked.get(&id) {
-                    None => problems.push(format!(
-                        "change stream {stream} does not track table {name}: add it to the \
-                         stream's FOR clause with ALTER CHANGE STREAM {stream} SET FOR ..."
-                    )),
-                    Some(true) => {}
-                    Some(false) => {
-                        for (i, c) in table.columns.iter().enumerate() {
-                            let tracked = tracked_columns.contains(&(
-                                id.0.clone(),
-                                id.1.clone(),
-                                c.name.clone(),
-                            ));
-                            if !tracked && !table.key.contains(&i) {
-                                problems.push(format!(
-                                    "change stream {stream} does not track column {name}.{}: \
-                                     track all columns with ALTER CHANGE STREAM {stream} SET FOR {name}",
-                                    c.name
-                                ));
-                            }
-                        }
-                    }
+                let id = (c.str(0).to_string(), c.str(1).to_string());
+                if let Some(Some(columns)) = tracked.get_mut(&id) {
+                    columns.insert(c.str(2).to_string());
                 }
             }
-        }
+            Some(tracked)
+        };
 
-        if !problems.is_empty() {
-            return Err(Error::InvalidChangeStream {
-                stream: stream.to_string(),
-                problems,
-            });
-        }
         let retention = option("retention_period")
             .map(|r| {
                 parse_duration(r)
@@ -357,49 +394,65 @@ impl SpannerClient {
             name: stream.to_string(),
             value_capture_type,
             retention,
-            all_tables,
+            tracked,
         })
     }
 
-    /// Checks that every table still exists with every ingested column at
-    /// the same type.
-    pub(crate) async fn check_tables_unchanged(&self, tables: &[TableSchema]) -> Result<(), Error> {
-        let current: BTreeMap<_, _> = self
-            .list_tables()
-            .await?
-            .into_iter()
-            .map(|t| (t.schema.reference.clone(), t.schema))
-            .collect();
-        for table in tables {
-            let name = table.qualified_name();
-            let Some(now) = current.get(&table.reference) else {
-                return Err(Error::SchemaChanged {
-                    table: name,
-                    detail: "the table was dropped".into(),
-                });
+    /// Checks what change records do not show: that `stream` still carries
+    /// full new rows, and that every one of `tables` still exists and is
+    /// still tracked by it.
+    ///
+    /// Column changes are left to the records, which list each table's
+    /// current columns.
+    pub(crate) async fn revalidate(
+        &self,
+        stream: &str,
+        tables: &[TableSchema],
+    ) -> Result<(), Error> {
+        let info = self.change_stream(stream).await?;
+        let existing: BTreeSet<_> = self.table_names().await?.into_iter().collect();
+        for (i, table) in tables.iter().enumerate() {
+            let (schema, name) = (table.schema_name(), table.table_name());
+            let unavailable = |detail: String| Error::TableUnavailable {
+                table: i,
+                name: table.qualified_name(),
+                detail,
             };
-            for c in &table.columns {
-                match now.columns.iter().find(|n| n.name == c.name) {
-                    None => {
-                        return Err(Error::SchemaChanged {
-                            table: name,
-                            detail: format!("column {} was dropped", c.name),
-                        });
-                    }
-                    Some(n) if n.ty != c.ty => {
-                        return Err(Error::SchemaChanged {
-                            table: name,
-                            detail: format!(
-                                "column {} changed type from {:?} to {:?}",
-                                c.name, c.ty, n.ty
-                            ),
-                        });
-                    }
-                    Some(_) => {}
-                }
+            if !existing.contains(&(schema.to_string(), name.to_string())) {
+                return Err(unavailable("was dropped".into()));
+            }
+            if !info.tracks_table(schema, name) {
+                return Err(unavailable(format!(
+                    "is no longer tracked by change stream {stream}"
+                )));
             }
         }
         Ok(())
+    }
+
+    /// Why `table` can no longer be read with its columns, if it cannot: it
+    /// was dropped, or one of its columns was dropped or changed type.
+    pub(crate) async fn table_problem(&self, table: &TableSchema) -> Result<Option<String>, Error> {
+        let tables = self.list_tables().await?;
+        let Some(now) = tables
+            .iter()
+            .find(|t| t.schema.reference == table.reference)
+        else {
+            return Ok(Some("was dropped".into()));
+        };
+        for c in &table.columns {
+            match now.schema.columns.iter().find(|n| n.name == c.name) {
+                None => return Ok(Some(format!("no longer has column {}", c.name))),
+                Some(n) if n.ty != c.ty => {
+                    return Ok(Some(format!(
+                        "column {} changed type from {:?} to {:?}",
+                        c.name, c.ty, n.ty
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(None)
     }
 }
 
