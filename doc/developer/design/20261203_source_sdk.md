@@ -358,7 +358,7 @@ accepted) and `Connection(kind)` (only `CONNECTION name`, so the dependency is r
 generic SQL is:
 
 ```sql
-CREATE CONNECTION c TO spanner (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', GCP CONNECTION = CONNECTION g);
+CREATE CONNECTION c TO spanner (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = SECRET key);
 CREATE SOURCE s FROM spanner CONNECTION c (CHANGE STREAM = 'cs');
 CREATE TABLE t FROM SOURCE s (REFERENCE "orders");
 ```
@@ -706,7 +706,9 @@ streams. It would reuse this crate's type system and error model, but not the re
 - `ExactAt` only. `AtCurrent` is designed and the contract will not change, but the adapter rejects
   it.
 - Total-order offsets only. No partitioned offsets or opaque cursors.
-- First-party, in-process connectors only.
+- First-party, in-process connectors only. The gRPC bridge is a prototype behind unsafe mode.
+- `Connection`-typed options are designed but rejected by the planner, so a connector cannot yet
+  reuse an existing `CREATE CONNECTION ... TO GCP` (or AWS) object.
 - Public endpoints only: no SSH tunnels or PrivateLink.
 - Schemas are frozen at table creation. New upstream columns need the table to be recreated.
 - `CREATE TABLE ... FROM SOURCE` only. No subsource syntax and no `INCLUDE` metadata columns.
@@ -729,8 +731,8 @@ The engine (client, exact-timestamp snapshot, change-stream partitions and front
 
 | Contract | Spanner |
 |---|---|
-| Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `GCP CONNECTION` (connection, GCP), `EMULATOR HOST` (text, unsafe only), `DATABASE ROLE` (text, for fine-grained access control). `validate_config`: exactly one of `GCP CONNECTION` and `EMULATOR HOST` |
-| Source options | `CHANGE STREAM` (required text), `HEARTBEAT INTERVAL` (duration, default 1s) |
+| Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `CREDENTIALS` (secret holding a service-account key JSON), `EMULATOR HOST` (text, unsafe only). `validate_config`: exactly one of `CREDENTIALS` and `EMULATOR HOST`. Planned: `GCP CONNECTION` once `Connection`-typed options are planned, and `DATABASE ROLE` for fine-grained access control |
+| Source options | `CHANGE STREAM` (required text) |
 | Capabilities | `ExactAt`, `read_only_safe = true`, `prefers_single_replica = true` (each replica would repeat snapshot reads and change stream queries) |
 | Offset | commit timestamp in microseconds since the Unix epoch. Never 0. Fits `u64` |
 | Atomic unit | one transaction, or several transactions with the same commit timestamp |
@@ -966,9 +968,10 @@ definite). The kit's own tests show it fails every one, at the check and rule th
 7. **Registry injection into `mz-sql`.** Through `SessionCatalog` or through the statement context.
 8. **Out-of-process runtime placement.** Sidecar in the clusterd pod or a separate service.
 9. **Discovery cost.** Should `discover` accept a reference filter for upstreams with many tables?
-10. **Credentials reuse.** Spanner reuses `CREATE CONNECTION ... TO GCP`, which needs a public
-    credentials accessor in `src/storage-types/src/connections/gcp.rs` and does not support
-    workload identity. Is a service-account key acceptable for preview?
+10. **Credentials reuse.** v1 Spanner takes a service-account key in its own `CREDENTIALS` secret.
+    Reusing `CREATE CONNECTION ... TO GCP` needs `Connection`-typed options in the planner and a
+    public credentials accessor in `src/storage-types/src/connections/gcp.rs`, and neither path
+    supports workload identity yet. Is a service-account key acceptable for preview?
 11. **`committed()` can outrun a new table's snapshot frontier.** `CREATE TABLE ... FROM SOURCE`
     pins the table's snapshot frontier at purification, but the running reader keeps acknowledging
     frontiers of the existing tables until the dataflow restarts with the new one. A connector that
