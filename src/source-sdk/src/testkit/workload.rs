@@ -333,7 +333,10 @@ fn signed(rng: &mut Rng, range: u64) -> i64 {
     i64::try_from(rng.below(range)).expect("small range") - half
 }
 
-/// A random non-null value of type `ty`, or `None` for unsupported types.
+/// A random non-null value of type `ty`, or `None` for unsupported types. [`Upstream`] documents
+/// the range of values for connector authors.
+///
+/// [`Upstream`]: crate::testkit::Upstream
 fn random_value(ty: &DataType, rng: &mut Rng) -> Option<Value> {
     Some(match ty {
         DataType::Bool => Value::Bool(rng.one_in(2)),

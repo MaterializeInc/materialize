@@ -248,12 +248,14 @@ impl Report {
     }
 
     /// Panics with the report if a check failed.
+    #[track_caller]
     pub fn assert_passed(&self) {
         assert!(self.passed(), "{self}");
     }
 
     /// Panics with the report if a check failed, or if a check in `required` was skipped, so that
     /// a test notices when an optional [`Upstream`] method it relies on stops working.
+    #[track_caller]
     pub fn assert_passed_requiring(&self, required: &[Check]) {
         self.assert_passed();
         let skipped: Vec<&str> = self
@@ -431,7 +433,10 @@ async fn discover(
         })
         .collect();
     if tables.is_empty() {
-        return Err(Failure::new("discovery found no tables to check"));
+        return Err(Failure::new(
+            "discovery found no tables to check. The suite checks the tables the upstream has \
+             when it starts, so create them before calling it",
+        ));
     }
     Ok(tables)
 }

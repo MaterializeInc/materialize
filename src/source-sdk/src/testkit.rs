@@ -50,6 +50,18 @@ pub use options::resolve_config;
 /// Only [`apply`](Self::apply) and [`read_table`](Self::read_table) are required. The other methods
 /// default to [`UpstreamError::Unsupported`], and the conformance checks that need them report
 /// themselves skipped. The kit awaits the methods inline, so their futures need not be `Send`.
+///
+/// The conformance suite checks the tables the connector discovers when it starts, so a test
+/// creates them first, covering every type the connector maps. The suite writes these values,
+/// which `apply` must encode for the upstream:
+///
+/// - Nulls in nullable columns only, and never in keys.
+/// - Integers in small signed ranges, and floats that are multiples of 0.25.
+/// - Numerics as plain decimal text with at most one fractional digit.
+/// - Text of up to 7 ASCII letters and digits, and up to 8 arbitrary bytes.
+/// - Times and timestamps in whole microseconds, with timestamps between 1970 and 2033.
+/// - JSON objects such as `{"a":1}`, and arrays of up to 2 non-null elements.
+/// - Null in every `Unsupported` column.
 #[async_trait(?Send)]
 pub trait Upstream {
     /// Applies `txn` as one upstream transaction.
