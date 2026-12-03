@@ -77,9 +77,17 @@ impl TlsCredentials {
     }
 }
 
-/// The rustls provider and protocol versions shared by both endpoint configs.
+/// The rustls provider shared by both endpoint configs.
+///
+/// Both ends are ours, so there is no fallback: hybrid post-quantum key exchange and AES-256 only.
+/// A peer offering anything else fails the handshake.
 fn config_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![kx_group::X25519MLKEM768],
+        ..default_provider()
+    })
 }
 
 /// TLS configuration for the client (controller) side of a CTP connection.
@@ -259,9 +267,9 @@ impl CertificateAuthority {
         params
     }
 
-    /// Generate a new CA with an ECDSA P-256 key.
+    /// Generate a new CA with an ECDSA P-384 key.
     pub fn generate(common_name: &str) -> anyhow::Result<Self> {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
             .context("generating CA key")?;
         let params = Self::ca_params(common_name);
         let cert = params
@@ -313,7 +321,7 @@ impl CertificateAuthority {
     pub fn issue(&self, identity: &str, validity: Duration) -> anyhow::Result<IssuedIdentity> {
         const CLOCK_SKEW_SLACK: Duration = Duration::from_secs(5 * 60);
 
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
             .context("generating key")?;
         let mut params = rcgen::CertificateParams::new(vec![identity.to_string()])
             .context("invalid identity")?;
@@ -340,5 +348,44 @@ impl CertificateAuthority {
             cert_pem: cert.pem(),
             key_pem: key.serialize_pem().into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // aws-lc-rs is FFI
+    async fn handshake_negotiates_hybrid_pq_and_aes256() {
+        let ca = CertificateAuthority::generate("ctp-test-ca").unwrap();
+        let credentials = |identity: &str| {
+            let issued = ca.issue(identity, Duration::from_secs(3600)).unwrap();
+            TlsCredentials {
+                ca_cert_pem: ca.cert_pem().to_string(),
+                cert_pem: issued.cert_pem,
+                key_pem: issued.key_pem,
+            }
+        };
+        let client = ClientTlsConfig::new(&credentials("client.test"), "server.test").unwrap();
+        let server = ServerTlsConfig::new(&credentials("server.test"), "client.test").unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_stream, server_stream) = tokio::join!(
+            client.connect(client_io),
+            server.accept(server_io, Duration::from_secs(10)),
+        );
+        client_stream.unwrap();
+        let server_stream = server_stream.unwrap();
+
+        let (_, session) = server_stream.get_ref();
+        assert_eq!(
+            session.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768),
+        );
+        assert_eq!(
+            session.negotiated_cipher_suite().map(|s| s.suite()),
+            Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384),
+        );
     }
 }
