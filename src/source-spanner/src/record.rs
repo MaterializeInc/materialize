@@ -12,12 +12,13 @@
 //! GoogleSQL databases return each row as a protobuf
 //! `ARRAY<STRUCT<data_change_record, heartbeat_record, child_partitions_record>>`,
 //! read here by field position, and nest the JSON-typed fields (`keys`,
-//! `new_values` and each column's `type`) as JSON text. Column values decode
-//! straight from the JSON text through [`ValueSeed`]. PostgreSQL rows still
-//! go through [`parse_row`].
+//! `new_values` and each column's `type`) as JSON text. PostgreSQL databases
+//! return the same structure as one JSONB text with those fields inline.
+//! Column values decode straight from the JSON text through [`ValueSeed`].
 
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use google_cloud_spanner::model;
@@ -26,10 +27,13 @@ use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::Column;
 use mz_source_sdk::reader::ChangeKind;
 use mz_source_sdk::types::{DataType, Key, Row, Value};
+use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as JsonValue;
+use serde_json::value::RawValue;
 
-use crate::change_stream::{Context, DataRecord, Record, parse_row};
+use crate::change_stream::{Context, DataRecord, Record};
 use crate::client::Dialect;
 use crate::error::Error;
 use crate::types::{TableSchema, ValueSeed, column_type_from_record_type, decode, parse_offset};
@@ -80,7 +84,12 @@ impl RowParser {
                     ty.ok_or_else(|| Error::Protocol("change stream row has no type".into()))?;
                 self.parse_proto(value, ty)
             }
-            Dialect::PostgreSql => parse_row(&self.ctx, values, ty),
+            Dialect::PostgreSql => {
+                let text = value.as_str().ok_or_else(|| {
+                    Error::Protocol("PostgreSQL change record is not text".into())
+                })?;
+                self.parse_json(text)
+            }
         }
     }
 
@@ -116,6 +125,40 @@ impl RowParser {
                         proto_str(child, p.partition[0]),
                         "token",
                     )?));
+                }
+                out.push(Record::ChildPartitions { start, tokens });
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_json(&mut self, text: &str) -> Result<Vec<Record>, Error> {
+        let mut out = Vec::new();
+        for record in json_items::<JsonChangeRecord>(Some(text))? {
+            for d in json_items::<JsonDataRecord>(record.data_change_record.map(RawValue::get))? {
+                let raw = RawData {
+                    commit_timestamp: d.commit_timestamp.0,
+                    server_transaction_id: d.server_transaction_id.0,
+                    record_sequence: json_u64(d.record_sequence),
+                    records_in_transaction: json_u64(d.number_of_records_in_transaction),
+                    table_name: d.table_name.0,
+                    value_capture_type: d.value_capture_type.0,
+                    mod_type: d.mod_type.0,
+                    column_types: Lists::Json(d.column_types),
+                    mods: Lists::Json(d.mods),
+                };
+                out.push(Record::Data(self.data_record(raw)?));
+            }
+            for h in json_items::<JsonHeartbeat>(record.heartbeat_record.map(RawValue::get))? {
+                out.push(Record::Heartbeat(timestamp(h.timestamp.0, "timestamp")?));
+            }
+            let children = record.child_partitions_record.map(RawValue::get);
+            for c in json_items::<JsonChildPartitions>(children)? {
+                let start = timestamp(c.start_timestamp.0, "start_timestamp")?;
+                let mut tokens = Vec::new();
+                let partitions = c.child_partitions.map(RawValue::get);
+                for child in json_items::<JsonChildPartition>(partitions)? {
+                    tokens.push(Arc::from(string(child.token.0, "token")?));
                 }
                 out.push(Record::ChildPartitions { start, tokens });
             }
@@ -277,6 +320,7 @@ struct RawData<'a> {
 /// A list field of a data change record, not yet read.
 enum Lists<'a> {
     Proto(Option<&'a SpannerValue>, Option<ProtoField>, ProtoLayout),
+    Json(Option<&'a RawValue>),
 }
 
 /// One entry of a record's `column_types`.
@@ -305,6 +349,17 @@ impl<'a> Lists<'a> {
                     is_key: proto_field(c, p.column[3]).and_then(|k| k.as_bool()) == Some(true),
                 })
                 .collect()),
+            Lists::Json(raw) => json_items::<JsonColumn>(raw.map(RawValue::get))?
+                .into_iter()
+                .map(|c| {
+                    Ok(RawColumn {
+                        name: c.name.0,
+                        ty: c.ty.map(JsonText::from_raw).transpose()?,
+                        position: json_u64(c.ordinal_position),
+                        is_key: c.is_primary_key.is_some_and(|k| k.get() == "true"),
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -316,6 +371,15 @@ impl<'a> Lists<'a> {
                     new_values: proto_json(m, p.mods[1]),
                 })
                 .collect()),
+            Lists::Json(raw) => json_items::<JsonMod>(raw.map(RawValue::get))?
+                .into_iter()
+                .map(|m| {
+                    Ok(RawMod {
+                        keys: m.keys.map(JsonText::from_raw).transpose()?,
+                        new_values: m.new_values.map(JsonText::from_raw).transpose()?,
+                    })
+                })
+                .collect(),
         }
     }
 }
@@ -329,6 +393,17 @@ enum JsonText<'a> {
 }
 
 impl<'a> JsonText<'a> {
+    /// GoogleSQL nests JSON as text in a string. PostgreSQL inlines it, but
+    /// a JSON string holding JSON text is unwrapped the same way.
+    fn from_raw(raw: &'a RawValue) -> Result<JsonText<'a>, Error> {
+        if raw.get().starts_with('"') {
+            let text: String = serde_json::from_str(raw.get()).map_err(invalid_json)?;
+            Ok(JsonText::Text(Cow::Owned(text)))
+        } else {
+            Ok(JsonText::Text(Cow::Borrowed(raw.get())))
+        }
+    }
+
     fn text(&self) -> &str {
         match self {
             JsonText::Text(text) => text,
@@ -734,6 +809,224 @@ fn proto_json(v: &SpannerValue, field: Option<ProtoField>) -> Option<JsonText<'_
     })
 }
 
+/// The items of JSON text: the elements of an array, or an object itself.
+/// Other values have none, and elements that are not objects read as
+/// objects without fields.
+fn json_items<'a, T: Deserialize<'a> + Default>(text: Option<&'a str>) -> Result<Vec<T>, Error> {
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
+    match text.trim_start().as_bytes().first() {
+        Some(b'[') => {
+            let items: Vec<Item<T>> = serde_json::from_str(text).map_err(invalid_record)?;
+            Ok(items.into_iter().map(|item| item.0).collect())
+        }
+        Some(b'{') => Ok(vec![serde_json::from_str(text).map_err(invalid_record)?]),
+        _ => {
+            serde_json::from_str::<IgnoredAny>(text).map_err(invalid_record)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// An array element of [`json_items`].
+struct Item<T>(T);
+
+impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Item<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ItemVisitor(PhantomData))
+    }
+}
+
+struct ItemVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de> + Default> Visitor<'de> for ItemVisitor<T> {
+    type Value = Item<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    // Also numbers under `serde_json`'s `arbitrary_precision`, whose one
+    // field `T` ignores.
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map)).map(Item)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        IgnoredAny.visit_seq(seq)?;
+        Ok(Item(T::default()))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Item(T::default()))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(Item(T::default()))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(Item(T::default()))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(Item(T::default()))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(Item(T::default()))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(Item(T::default()))
+    }
+}
+
+/// Reads a JSON-typed field. Unlike `Option`, keeps a null as the JSON text
+/// `null`, which reads as an object without fields, where a missing field
+/// is an error.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
+/// PostgreSQL encodes INT64 fields as numbers.
+fn json_u64(raw: Option<&RawValue>) -> Option<u64> {
+    let v: JsonValue = serde_json::from_str(raw?.get()).ok()?;
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+#[derive(Default, Deserialize)]
+struct JsonChangeRecord<'a> {
+    #[serde(borrow)]
+    data_change_record: Option<&'a RawValue>,
+    #[serde(borrow)]
+    heartbeat_record: Option<&'a RawValue>,
+    #[serde(borrow)]
+    child_partitions_record: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct JsonDataRecord<'a> {
+    #[serde(default, borrow)]
+    commit_timestamp: JsonString<'a>,
+    #[serde(default, borrow)]
+    server_transaction_id: JsonString<'a>,
+    #[serde(borrow)]
+    record_sequence: Option<&'a RawValue>,
+    #[serde(borrow)]
+    number_of_records_in_transaction: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    table_name: JsonString<'a>,
+    #[serde(default, borrow)]
+    value_capture_type: JsonString<'a>,
+    #[serde(default, borrow)]
+    mod_type: JsonString<'a>,
+    #[serde(borrow)]
+    column_types: Option<&'a RawValue>,
+    #[serde(borrow)]
+    mods: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct JsonColumn<'a> {
+    #[serde(default, borrow)]
+    name: JsonString<'a>,
+    #[serde(default, borrow, rename = "type", deserialize_with = "present")]
+    ty: Option<&'a RawValue>,
+    #[serde(borrow)]
+    ordinal_position: Option<&'a RawValue>,
+    #[serde(borrow)]
+    is_primary_key: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct JsonMod<'a> {
+    #[serde(default, borrow, deserialize_with = "present")]
+    keys: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    new_values: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct JsonHeartbeat<'a> {
+    #[serde(default, borrow)]
+    timestamp: JsonString<'a>,
+}
+
+#[derive(Default, Deserialize)]
+struct JsonChildPartitions<'a> {
+    #[serde(default, borrow)]
+    start_timestamp: JsonString<'a>,
+    #[serde(borrow)]
+    child_partitions: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct JsonChildPartition<'a> {
+    #[serde(default, borrow)]
+    token: JsonString<'a>,
+}
+
+/// A string field, borrowed from the input unless it has escapes. Values of
+/// other types read as a missing field.
+#[derive(Default)]
+struct JsonString<'a>(Option<Cow<'a, str>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for JsonString<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StringVisitor).map(JsonString)
+    }
+}
+
+struct StringVisitor;
+
+impl<'de> Visitor<'de> for StringVisitor {
+    type Value = Option<Cow<'de, str>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Borrowed(v)))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(Cow::Owned(v.to_owned())))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        IgnoredAny.visit_seq(seq).map(|_| None)
+    }
+
+    // Also numbers under `serde_json`'s `arbitrary_precision`.
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        IgnoredAny.visit_map(map).map(|_| None)
+    }
+}
+
 fn string<'a>(field: Option<Cow<'a, str>>, name: &str) -> Result<Cow<'a, str>, Error> {
     field.ok_or_else(|| Error::Protocol(format!("change record has no string field {name}")))
 }
@@ -752,6 +1045,10 @@ fn missing_json() -> Error {
 
 fn invalid_json(e: serde_json::Error) -> Error {
     Error::Protocol(format!("invalid JSON in change record: {e}"))
+}
+
+fn invalid_record(e: serde_json::Error) -> Error {
+    Error::Protocol(format!("invalid change record JSON: {e}"))
 }
 
 #[cfg(test)]

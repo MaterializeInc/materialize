@@ -43,7 +43,6 @@
 //! exactly that offset are read again, but they were never released, so no
 //! deduplication state is needed. Partition tokens are not persisted.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
@@ -59,17 +58,13 @@ use google_cloud_spanner::value::Value as SpannerValue;
 use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::Column;
 use mz_source_sdk::reader::ChangeKind;
-use mz_source_sdk::types::{Key, Row, Value};
-use serde_json::Value as JsonValue;
+use mz_source_sdk::types::Value;
 use tokio::sync::mpsc;
 
 use crate::client::{Dialect, SpannerClient};
 use crate::error::Error;
 use crate::record::RowParser;
-use crate::types::{
-    CommitTs, TableSchema, cmp_values, column_type_from_record_type, decode, offset_to_timestamp,
-    parse_offset,
-};
+use crate::types::{CommitTs, TableSchema, cmp_values, offset_to_timestamp};
 
 /// Change stream reader settings.
 #[derive(Clone, Debug)]
@@ -581,251 +576,6 @@ fn partition_stream(
     }))
 }
 
-/// Parses one result row into records. GoogleSQL rows hold an
-/// `ARRAY<STRUCT<...>>` that is converted to JSON by field name. PostgreSQL
-/// rows hold the same structure as JSONB text.
-pub(crate) fn parse_row(
-    ctx: &Context,
-    values: &[SpannerValue],
-    ty: Option<&model::Type>,
-) -> Result<Vec<Record>, Error> {
-    let value = values
-        .first()
-        .ok_or_else(|| Error::Protocol("empty change stream row".into()))?;
-    let json = match ctx.dialect {
-        Dialect::GoogleSql => {
-            let ty = ty.ok_or_else(|| Error::Protocol("change stream row has no type".into()))?;
-            proto_to_json(value, ty)
-        }
-        Dialect::PostgreSql => {
-            let text = value
-                .as_str()
-                .ok_or_else(|| Error::Protocol("PostgreSQL change record is not text".into()))?;
-            serde_json::from_str(text)
-                .map_err(|e| Error::Protocol(format!("invalid change record JSON: {e}")))?
-        }
-    };
-    let mut out = Vec::new();
-    for change_record in items(Some(&json)) {
-        for d in items(change_record.get("data_change_record")) {
-            out.push(Record::Data(parse_data_record(ctx, d)?));
-        }
-        for h in items(change_record.get("heartbeat_record")) {
-            out.push(Record::Heartbeat(timestamp_field(h, "timestamp")?));
-        }
-        for c in items(change_record.get("child_partitions_record")) {
-            let start = timestamp_field(c, "start_timestamp")?;
-            let mut tokens = Vec::new();
-            for child in items(c.get("child_partitions")) {
-                tokens.push(Arc::from(str_field(child, "token")?));
-            }
-            out.push(Record::ChildPartitions { start, tokens });
-        }
-    }
-    Ok(out)
-}
-
-fn parse_data_record(ctx: &Context, d: &JsonValue) -> Result<DataRecord, Error> {
-    let commit_ts = timestamp_field(d, "commit_timestamp")?;
-    let transaction_id = str_field(d, "server_transaction_id")?.to_string();
-    let record_sequence = u64_field(d, "record_sequence")?;
-    let records_in_transaction = u64_field(d, "number_of_records_in_transaction")?;
-    let table_name = str_field(d, "table_name")?;
-    let mut record = DataRecord {
-        commit_ts,
-        transaction_id,
-        record_sequence,
-        records_in_transaction,
-        table: None,
-        columns: None,
-        changes: Vec::new(),
-    };
-    let Some(&table_idx) = ctx.by_name.get(table_name) else {
-        return Ok(record);
-    };
-    let table = &ctx.tables[table_idx];
-    record.table = Some(table_idx);
-
-    let value_capture_type = str_field(d, "value_capture_type")?;
-    if !matches!(value_capture_type, "NEW_ROW" | "NEW_ROW_AND_OLD_VALUES") {
-        return Err(Error::InvalidChangeStream {
-            stream: ctx.stream.clone(),
-            problems: vec![format!(
-                "change stream {} now uses {value_capture_type}; Materialize requires NEW_ROW",
-                ctx.stream
-            )],
-            fixes: vec![
-                ctx.dialect
-                    .alter_change_stream(&ctx.stream, "value_capture_type = 'NEW_ROW'"),
-            ],
-        });
-    }
-    let is_delete = match str_field(d, "mod_type")? {
-        "DELETE" => true,
-        "INSERT" | "UPDATE" => false,
-        other => return Err(Error::Protocol(format!("unknown mod_type {other}"))),
-    };
-    // Primary keys cannot change, so keys always decode as discovered.
-    let key_columns: Vec<&Column> = table.key.iter().map(|&i| &table.columns[i]).collect();
-    let row_columns = if is_delete {
-        Vec::new()
-    } else {
-        record_columns(d)?
-    };
-    let field = |source: &JsonValue, column: &Column| -> Result<Value, Error> {
-        let wire = source.get(&column.name).ok_or_else(|| {
-            Error::Protocol(format!(
-                "change record of {} has no value for column {}",
-                table.qualified_name(),
-                column.name
-            ))
-        })?;
-        decode(&column.ty, wire).map_err(|detail| Error::Decode {
-            table: table.qualified_name(),
-            column: column.name.clone(),
-            detail,
-        })
-    };
-
-    for m in items(d.get("mods")) {
-        let keys = embedded_json(m.get("keys"))?;
-        let key = key_columns
-            .iter()
-            .map(|c| field(&keys, c))
-            .collect::<Result<Vec<_>, _>>()?;
-        let kind = if is_delete {
-            ChangeKind::Delete(Key(key.clone()))
-        } else {
-            let new_values = embedded_json(m.get("new_values"))?;
-            let row = row_columns
-                .iter()
-                .map(|(column, is_key)| field(if *is_key { &keys } else { &new_values }, column))
-                .collect::<Result<_, _>>()?;
-            ChangeKind::Upsert(Row(row))
-        };
-        record.changes.push((key, kind));
-    }
-    if !is_delete {
-        record.columns = Some(row_columns.into_iter().map(|(c, _)| c).collect());
-    }
-    Ok(record)
-}
-
-/// The columns a record lists, in table order, and whether each is part of
-/// the key. Columns of unsupported types are left out, as discovery does.
-fn record_columns(d: &JsonValue) -> Result<Vec<(Column, bool)>, Error> {
-    let mut columns = Vec::new();
-    for c in items(d.get("column_types")) {
-        let name = str_field(c, "name")?;
-        let Some(ty) = column_type_from_record_type(&*embedded_json(c.get("type"))?) else {
-            continue;
-        };
-        let position = u64_field(c, "ordinal_position")?;
-        let is_key = c.get("is_primary_key").and_then(|k| k.as_bool()) == Some(true);
-        let column = Column {
-            name: name.to_string(),
-            ty,
-            nullable: true,
-        };
-        columns.push((position, column, is_key));
-    }
-    columns.sort_by_key(|(position, _, _)| *position);
-    Ok(columns
-        .into_iter()
-        .map(|(_, column, is_key)| (column, is_key))
-        .collect())
-}
-
-/// Converts a GoogleSQL protobuf value to JSON, turning structs into objects
-/// keyed by field name.
-fn proto_to_json(v: &SpannerValue, ty: &model::Type) -> JsonValue {
-    if v.is_null() {
-        return JsonValue::Null;
-    }
-    match ty.code {
-        model::TypeCode::Array => {
-            let elements = v.as_list().map(|l| {
-                l.iter()
-                    .map(|e| match ty.array_element_type.as_deref() {
-                        Some(t) => proto_to_json(e, t),
-                        None => scalar_to_json(e),
-                    })
-                    .collect()
-            });
-            JsonValue::Array(elements.unwrap_or_default())
-        }
-        model::TypeCode::Struct => {
-            let mut object = serde_json::Map::new();
-            if let (Some(st), Some(list)) = (ty.struct_type.as_deref(), v.as_list()) {
-                for (i, field) in st.fields.iter().enumerate() {
-                    if let (Some(value), Some(field_ty)) = (list.get(i), field.r#type.as_deref()) {
-                        object.insert(field.name.clone(), proto_to_json(value, field_ty));
-                    }
-                }
-            }
-            JsonValue::Object(object)
-        }
-        _ => scalar_to_json(v),
-    }
-}
-
-fn scalar_to_json(v: &SpannerValue) -> JsonValue {
-    if let Some(s) = v.as_str() {
-        JsonValue::String(s.to_string())
-    } else if let Some(b) = v.as_bool() {
-        JsonValue::Bool(b)
-    } else if let Some(n) = v.as_f64() {
-        serde_json::Number::from_f64(n).map_or(JsonValue::Null, JsonValue::Number)
-    } else if let Some(l) = v.as_list() {
-        JsonValue::Array(l.iter().map(scalar_to_json).collect())
-    } else {
-        JsonValue::Null
-    }
-}
-
-/// The elements of a JSON array, a single object, or nothing for null.
-fn items(v: Option<&JsonValue>) -> impl Iterator<Item = &JsonValue> {
-    let slice: &[JsonValue] = match v {
-        Some(JsonValue::Array(a)) => a,
-        Some(v @ JsonValue::Object(_)) => std::slice::from_ref(v),
-        _ => &[],
-    };
-    slice.iter()
-}
-
-/// GoogleSQL nests JSON-typed fields (`keys`, `new_values`, `type`) as JSON
-/// text. PostgreSQL inlines them.
-fn embedded_json(v: Option<&JsonValue>) -> Result<Cow<'_, JsonValue>, Error> {
-    match v {
-        Some(JsonValue::String(text)) => serde_json::from_str(text)
-            .map(Cow::Owned)
-            .map_err(|e| Error::Protocol(format!("invalid JSON in change record: {e}"))),
-        Some(v) => Ok(Cow::Borrowed(v)),
-        None => Err(Error::Protocol(
-            "change record is missing a JSON field".into(),
-        )),
-    }
-}
-
-fn str_field<'a>(v: &'a JsonValue, name: &str) -> Result<&'a str, Error> {
-    v.get(name)
-        .and_then(|f| f.as_str())
-        .ok_or_else(|| Error::Protocol(format!("change record has no string field {name}")))
-}
-
-/// GoogleSQL encodes INT64 fields as strings, PostgreSQL as numbers.
-fn u64_field(v: &JsonValue, name: &str) -> Result<u64, Error> {
-    let field = v.get(name);
-    field
-        .and_then(|f| f.as_u64())
-        .or_else(|| field.and_then(|f| f.as_str()).and_then(|s| s.parse().ok()))
-        .ok_or_else(|| Error::Protocol(format!("change record has no integer field {name}")))
-}
-
-fn timestamp_field(v: &JsonValue, name: &str) -> Result<Offset, Error> {
-    parse_offset(str_field(v, name)?).map_err(Error::Protocol)
-}
-
 /// Transactions read but not yet released.
 #[derive(Default)]
 struct Pending {
@@ -934,7 +684,7 @@ impl Eq for KeyOrd {}
 
 #[cfg(test)]
 mod tests {
-    use mz_source_sdk::types::DataType;
+    use mz_source_sdk::types::{DataType, Key, Row};
 
     use super::*;
 
