@@ -18,7 +18,7 @@ use mz_persist_client::{PersistClient, PersistLocation};
 use mz_persist_types::codec_impls::UnitSchema;
 use mz_persist_types::part::PartBuilder;
 use mz_persist_types::stats::{BytesStats, ColumnStatKinds, JsonStats, PartStats};
-use mz_repr::Timestamp;
+use mz_repr::{Diff, Timestamp};
 use mz_storage_types::sources::SourceData;
 use uuid::Uuid;
 
@@ -27,7 +27,8 @@ use crate::durable::metrics::Metrics;
 use crate::durable::objects::serialization::proto;
 use crate::durable::objects::state_update::{StateUpdateKind, StateUpdateKindJson};
 use crate::durable::persist::{
-    CATALOG_SEED, audit_log_only_part_len, fetch_catalog_shard_version, shard_id,
+    CATALOG_SEED, UnopenedPersistCatalogState, audit_log_only_part_len,
+    fetch_catalog_shard_version, shard_id,
 };
 use crate::durable::{
     DurableCatalogError, Snapshot, TestCatalogStateBuilder, persist_desc, test_bootstrap_args,
@@ -197,21 +198,37 @@ async fn write_audit_log(builder: &TestCatalogStateBuilder, events: u64) {
     state.expire().await;
 }
 
-/// Opens the catalog read-only and returns its contents and the audit log count it reports.
+#[derive(Clone, Copy, Debug)]
+enum OpenMode {
+    ReadOnly,
+    Savepoint,
+    Writable,
+}
+
+/// Opens the catalog and returns its contents and the audit log count it reports.
 async fn read_catalog(
     builder: &TestCatalogStateBuilder,
     skip_audit_log_parts: bool,
+    mode: OpenMode,
 ) -> (Snapshot, i64) {
     let metrics = Arc::new(Metrics::new(&MetricsRegistry::new()));
-    let mut catalog = builder
+    let openable = builder
         .clone()
         .with_metrics(Arc::clone(&metrics))
         .with_skip_audit_log_parts(skip_audit_log_parts)
         .unwrap_build()
-        .await
-        .open_read_only(&test_bootstrap_args())
-        .await
-        .expect("open");
+        .await;
+    let bootstrap_args = test_bootstrap_args();
+    let mut catalog = match mode {
+        OpenMode::ReadOnly => openable.open_read_only(&bootstrap_args).await,
+        OpenMode::Savepoint => {
+            openable
+                .open_savepoint(SYSTEM_TIME().into(), &bootstrap_args)
+                .await
+        }
+        OpenMode::Writable => openable.open(SYSTEM_TIME().into(), &bootstrap_args).await,
+    }
+    .expect("open");
     let snapshot = catalog.snapshot().await.expect("snapshot");
     catalog.expire().await;
     let audit_log_count = metrics
@@ -219,6 +236,23 @@ async fn read_catalog(
         .with_label_values(&[&CollectionType::AuditLog.to_string()])
         .get();
     (snapshot, audit_log_count)
+}
+
+/// Returns the number of audit log updates in the parts that catalog init skips.
+async fn skipped_audit_log_updates(builder: &TestCatalogStateBuilder) -> Diff {
+    let state = UnopenedPersistCatalogState::new(
+        builder.persist_client.clone(),
+        builder.organization_id,
+        builder.version.clone(),
+        builder.deploy_generation,
+        Arc::clone(&builder.metrics),
+        true,
+    )
+    .await
+    .expect("init");
+    let skipped = state.update_applier.skipped_audit_log_updates;
+    Box::new(state).expire().await;
+    skipped
 }
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread"))]
@@ -230,9 +264,15 @@ async fn test_catalog_init_skips_audit_log_parts() {
         "persist_blob_target_size",
         mz_dyncfg::ConfigVal::Usize(16 * 1024),
     );
+    // Inline writes carry no stats, so catalog init would always fetch them.
+    dyncfgs.add_dynamic(
+        "persist_inline_writes_single_max_bytes",
+        mz_dyncfg::ConfigVal::Usize(0),
+    );
     dyncfgs.apply(persist_client.dyncfgs());
     let builder = TestCatalogStateBuilder::new(persist_client).with_default_deploy_generation();
     write_audit_log(&builder, 1_000).await;
+    assert!(skipped_audit_log_updates(&builder).await > Diff::ZERO);
 
     let mut skipping = builder
         .clone()
@@ -245,24 +285,41 @@ async fn test_catalog_init_skips_audit_log_parts() {
         .expect_err("catalog init skipped no part");
     assert!(err.to_string().contains("only audit log entries"), "{err}");
     skipping.expire().await;
-    let (catalog, audit_log_count) = read_catalog(&builder, false).await;
-    assert_eq!(
-        read_catalog(&builder, true).await,
-        (catalog, audit_log_count)
-    );
+
+    for mode in [OpenMode::ReadOnly, OpenMode::Savepoint, OpenMode::Writable] {
+        // A writable open writes to the catalog, so the open without the skip comes second.
+        let skipped = read_catalog(&builder, true, mode).await;
+        assert_eq!(
+            skipped,
+            read_catalog(&builder, false, mode).await,
+            "{mode:?}"
+        );
+    }
 
     // A `catalog-debug delete` retracts audit log events whose insertions are in skipped parts.
+    // The first delete also writes fence updates, so only the second retraction can be skipped.
+    let deleted = 2;
     let mut debug = builder.clone().unwrap_build().await;
     let audit_log = debug.trace_consolidated().await.expect("trace").audit_log;
     let mut debug = debug.open_debug().await.expect("open debug");
-    for ((key, ()), _, _) in audit_log.values.into_iter().skip(500).take(2) {
+    for ((key, ()), _, _) in audit_log.values.into_iter().skip(500).take(deleted) {
         debug
             .delete::<AuditLogCollection>(key)
             .await
             .expect("delete");
     }
-    let (catalog, _) = read_catalog(&builder, false).await;
-    assert_eq!(read_catalog(&builder, true).await.0, catalog);
+    assert!(skipped_audit_log_updates(&builder).await > Diff::ZERO);
+    let (catalog, audit_log_count) = read_catalog(&builder, false, OpenMode::ReadOnly).await;
+    let (skipped_catalog, skipped_audit_log_count) =
+        read_catalog(&builder, true, OpenMode::ReadOnly).await;
+    assert_eq!(skipped_catalog, catalog);
+    // Part stats hold no diffs, so a skipped part counts each retraction as an entry, until
+    // compaction consolidates it with its insertion.
+    let max_overcount = 2 * i64::try_from(deleted).expect("small");
+    assert!(
+        (audit_log_count..=audit_log_count + max_overcount).contains(&skipped_audit_log_count),
+        "{skipped_audit_log_count} audit log entries with the skip, {audit_log_count} without"
+    );
 }
 
 fn part_stats(rows: &[SourceData]) -> PartStats {

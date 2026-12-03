@@ -2097,10 +2097,10 @@ async fn fetch_catalog_shard_version(
 /// state up to, and including, `as_of`, and returns the number of audit log updates it skipped.
 ///
 /// With `skip_audit_log_parts`, parts whose stats show that they hold only audit log updates are
-/// not fetched. Part stats carry no diffs, so the count is a row count. Audit log updates whose
-/// counterparts are in skipped parts stay unconsolidated.
+/// not fetched. Part stats carry no diffs, so the count is a row count.
 ///
-/// The output is consolidated and sorted by timestamp in ascending order.
+/// The output is sorted by timestamp in descending order. It is consolidated, except for audit log
+/// updates whose counterparts are in skipped parts.
 #[mz_ore::instrument(level = "debug")]
 async fn snapshot_binary(
     read_handle: &mut ReadHandle<SourceData, (), Timestamp, StorageDiff>,
