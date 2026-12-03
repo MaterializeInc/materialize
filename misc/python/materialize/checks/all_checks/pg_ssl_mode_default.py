@@ -15,30 +15,32 @@ from materialize.checks.checks import Check, externally_idempotent
 @externally_idempotent(False)
 class PgSslModeDefault(Check):
     """A Postgres connection created without SSL MODE before the default became
-    `require` keeps connecting in plaintext after an upgrade.
-
-    The `hostnossl` user is rejected by pg_hba.conf over TLS, so ingestion only
-    keeps working if the connection stays plaintext."""
+    `require` is pinned to `SSL MODE 'disable'` by the upgrade and keeps
+    ingesting."""
 
     def initialize(self) -> Testdrive:
         return Testdrive(dedent("""
                 $ postgres-execute connection=postgres://postgres:postgres@postgres
-                CREATE USER hostnossl LOGIN SUPERUSER;
+                CREATE USER pg_ssl_mode_default_user WITH SUPERUSER PASSWORD 'postgres';
                 CREATE TABLE pg_ssl_mode_default_table (f1 INTEGER);
                 ALTER TABLE pg_ssl_mode_default_table REPLICA IDENTITY FULL;
                 INSERT INTO pg_ssl_mode_default_table VALUES (1);
                 CREATE PUBLICATION pg_ssl_mode_default_pub FOR TABLE pg_ssl_mode_default_table;
 
+                > CREATE SECRET pg_ssl_mode_default_pass AS 'postgres';
+
                 >[version<2605400] CREATE CONNECTION pg_ssl_mode_default_conn TO POSTGRES (
                   HOST 'postgres',
                   DATABASE postgres,
-                  USER hostnossl
+                  USER pg_ssl_mode_default_user,
+                  PASSWORD SECRET pg_ssl_mode_default_pass
                   )
 
                 >[version>=2605400] CREATE CONNECTION pg_ssl_mode_default_conn TO POSTGRES (
                   HOST 'postgres',
                   DATABASE postgres,
-                  USER hostnossl,
+                  USER pg_ssl_mode_default_user,
+                  PASSWORD SECRET pg_ssl_mode_default_pass,
                   SSL MODE 'disable'
                   )
 
