@@ -65,6 +65,7 @@ use tokio::sync::mpsc;
 
 use crate::client::{Dialect, SpannerClient};
 use crate::error::Error;
+use crate::record::RowParser;
 use crate::types::{
     CommitTs, TableSchema, cmp_values, column_type_from_record_type, decode, offset_to_timestamp,
     parse_offset,
@@ -122,11 +123,11 @@ pub struct ChangeStreamReader {
 /// What partition queries need to decode records.
 #[derive(Debug)]
 pub(crate) struct Context {
-    stream: String,
-    dialect: Dialect,
-    tables: Vec<TableSchema>,
+    pub(crate) stream: String,
+    pub(crate) dialect: Dialect,
+    pub(crate) tables: Vec<TableSchema>,
     /// Maps a change record `table_name` to its index in `tables`.
-    by_name: BTreeMap<String, usize>,
+    pub(crate) by_name: BTreeMap<String, usize>,
     heartbeat_millis: i64,
 }
 
@@ -492,25 +493,25 @@ pub(crate) enum Record {
 /// A decoded data change record.
 #[derive(Debug)]
 pub(crate) struct DataRecord {
-    commit_ts: Offset,
-    transaction_id: String,
-    record_sequence: u64,
-    records_in_transaction: u64,
+    pub(crate) commit_ts: Offset,
+    pub(crate) transaction_id: String,
+    pub(crate) record_sequence: u64,
+    pub(crate) records_in_transaction: u64,
     /// `None` for tables that are not ingested, whose records still count
     /// towards `records_in_transaction`.
-    table: Option<usize>,
+    pub(crate) table: Option<usize>,
     /// The columns of the rows in `changes`, in table order. `None` for
     /// deletes, which carry only keys.
-    columns: Option<Arc<[Column]>>,
+    pub(crate) columns: Option<Arc<[Column]>>,
     /// Each change with its key's values.
-    changes: Vec<(Vec<Value>, ChangeKind)>,
+    pub(crate) changes: Vec<(Vec<Value>, ChangeKind)>,
 }
 
 pub(crate) type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
 
 enum PartitionState {
     Start,
-    Reading(ResultSet, Option<model::Type>),
+    Reading(ResultSet, Option<model::Type>, RowParser),
     Done,
 }
 
@@ -530,9 +531,9 @@ fn partition_stream(
         let token = token.clone();
         async move {
             let failed = |e| Some((Msg::Failed(e), PartitionState::Done));
-            let (mut rs, mut ty) = match state {
+            let (mut rs, mut ty, mut parser) = match state {
                 PartitionState::Done => return None,
-                PartitionState::Reading(rs, ty) => (rs, ty),
+                PartitionState::Reading(rs, ty, parser) => (rs, ty, parser),
                 PartitionState::Start => {
                     let stmt = read_statement(
                         ctx.dialect,
@@ -547,7 +548,7 @@ fn partition_stream(
                         Err(e) => return failed(e),
                     };
                     match db.single_use().build().execute_query(stmt).await {
-                        Ok(rs) => (rs, None),
+                        Ok(rs) => (rs, None, RowParser::new(Arc::clone(&ctx))),
                         Err(e) => return failed(Error::change_stream(&ctx.stream, start, e)),
                     }
                 }
@@ -567,10 +568,10 @@ fn partition_stream(
                             .cloned()
                             .map(Into::into);
                     }
-                    match parse_row(&ctx, row.raw_values(), ty.as_ref()) {
+                    match parser.parse(row.raw_values(), ty.as_ref()) {
                         Ok(records) => Some((
                             Msg::Records(token, records),
-                            PartitionState::Reading(rs, ty),
+                            PartitionState::Reading(rs, ty, parser),
                         )),
                         Err(e) => failed(e),
                     }
@@ -1077,92 +1078,5 @@ mod tests {
             redeclare(&declared, &retyped).unwrap()[1].ty,
             DataType::Bytes
         );
-    }
-
-    #[test] // allow(test-attribute)
-    fn parses_googlesql_and_postgres_records_alike() {
-        let ctx = |dialect| Context {
-            stream: "cs".into(),
-            dialect,
-            tables: vec![table()],
-            by_name: [("t".to_string(), 0)].into_iter().collect(),
-            heartbeat_millis: 1000,
-        };
-        // GoogleSQL nests JSON as text and encodes INT64 as strings.
-        let google = serde_json::json!({
-            "commit_timestamp": "2026-12-03T05:41:14.841538Z",
-            "record_sequence": "00000001",
-            "server_transaction_id": "17",
-            "table_name": "t",
-            "column_types": [
-                {"name": "a", "type": "{\"code\":\"STRING\"}", "is_primary_key": false, "ordinal_position": "2"},
-                {"name": "id", "type": "{\"code\":\"INT64\"}", "is_primary_key": true, "ordinal_position": "1"}
-            ],
-            "mods": [{"keys": "{\"id\":\"1\"}", "new_values": "{\"a\":\"x\"}", "old_values": "{}"}],
-            "mod_type": "UPDATE",
-            "value_capture_type": "NEW_ROW",
-            "number_of_records_in_transaction": "2"
-        });
-        // PostgreSQL inlines JSON and encodes counts as numbers.
-        let postgres = serde_json::json!({
-            "commit_timestamp": "2026-12-03T05:41:14.841538+00:00",
-            "record_sequence": "00000001",
-            "server_transaction_id": "17",
-            "table_name": "t",
-            "column_types": [
-                {"name": "id", "type": {"code": "INT64"}, "is_primary_key": true, "ordinal_position": 1},
-                {"name": "a", "type": {"code": "STRING"}, "is_primary_key": false, "ordinal_position": 2}
-            ],
-            "mods": [{"keys": {"id": "1"}, "new_values": {"a": "x"}, "old_values": {}}],
-            "mod_type": "UPDATE",
-            "value_capture_type": "NEW_ROW",
-            "number_of_records_in_transaction": 2
-        });
-        let g = parse_data_record(&ctx(Dialect::GoogleSql), &google).unwrap();
-        let p = parse_data_record(&ctx(Dialect::PostgreSql), &postgres).unwrap();
-        for r in [&g, &p] {
-            assert_eq!(
-                r.commit_ts,
-                parse_offset("2026-12-03T05:41:14.841538Z").unwrap()
-            );
-            assert_eq!(r.record_sequence, 1);
-            assert_eq!(r.records_in_transaction, 2);
-            assert_eq!(r.changes, vec![(vec![Value::Int64(1)], upsert(1, "x"))]);
-            assert_eq!(
-                redeclare(&table().columns, r.columns.as_deref().unwrap()),
-                None
-            );
-        }
-
-        // A dropped column shows up as a record with fewer columns.
-        let mut dropped = google.clone();
-        dropped["column_types"] = serde_json::json!([
-            {"name": "id", "type": "{\"code\":\"INT64\"}", "is_primary_key": true, "ordinal_position": "1"}
-        ]);
-        let r = parse_data_record(&ctx(Dialect::GoogleSql), &dropped).unwrap();
-        assert_eq!(
-            redeclare(&table().columns, r.columns.as_deref().unwrap()),
-            Some(vec![Column {
-                nullable: false,
-                ..column("id", DataType::Int64)
-            }])
-        );
-        assert_eq!(
-            r.changes[0].1,
-            ChangeKind::Upsert(Row(vec![Value::Int64(1)]))
-        );
-
-        let mut deleted = google.clone();
-        deleted["mod_type"] = "DELETE".into();
-        let r = parse_data_record(&ctx(Dialect::GoogleSql), &deleted).unwrap();
-        assert_eq!(r.columns, None);
-        assert_eq!(r.changes, vec![(vec![Value::Int64(1)], delete(1))]);
-
-        let mut old_values = google;
-        old_values["value_capture_type"] = "OLD_AND_NEW_VALUES".into();
-        assert!(matches!(
-            parse_data_record(&ctx(Dialect::GoogleSql), &old_values),
-            Err(Error::InvalidChangeStream { .. })
-        ));
     }
 }

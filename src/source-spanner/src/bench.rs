@@ -11,7 +11,7 @@
 //!
 //! They feed synthetic Spanner responses through the production decode path:
 //! snapshot rows through [`RowDecoder`], change stream rows through
-//! [`parse_row`], and whole partitions through [`run_partitions`] into SDK
+//! [`RowParser`], and whole partitions through [`run_partitions`] into SDK
 //! [`Change`]s. Not covered: the client's gRPC and protobuf decoding, and
 //! anything in Materialize past the SDK traits. Ignored by default, run with:
 //!
@@ -35,8 +35,9 @@ use mz_source_sdk::types::Row;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc;
 
-use crate::change_stream::{Context, Event, Msg, PartitionStream, parse_row, run_partitions};
+use crate::change_stream::{Context, Event, Msg, PartitionStream, run_partitions};
 use crate::client::Dialect;
+use crate::record::RowParser;
 use crate::snapshot::RowDecoder;
 use crate::types::{CommitTs, TableSchema, column_type_from_record_type};
 
@@ -314,7 +315,7 @@ fn proto(v: &JsonValue) -> SpannerValue {
 }
 
 /// The type of the `ChangeRecord` column of a GoogleSQL change stream query.
-fn change_record_type() -> model::Type {
+pub(crate) fn change_record_type() -> model::Type {
     let scalar = |code: &str| json!({ "code": code });
     let array = |element: JsonValue| json!({"code": "ARRAY", "arrayElementType": element});
     let fields = |fields: &[(&str, JsonValue)]| {
@@ -497,6 +498,7 @@ fn bench_change_record_parse() {
             let path = format!("parse {dialect:?} {mods}/rec");
             for shape in type_shapes() {
                 let ctx = Context::new("cs", dialect, vec![shape.table()], 1000);
+                let mut parser = RowParser::new(Arc::new(ctx));
                 let input = change_rows(&shape, dialect, CHANGES / mods, mods);
                 measure(
                     &path,
@@ -506,7 +508,7 @@ fn bench_change_record_parse() {
                     |()| {
                         input
                             .iter()
-                            .map(|row| parse_row(&ctx, row, Some(&ty)).expect("parses"))
+                            .map(|row| parser.parse(row, Some(&ty)).expect("parses"))
                             .collect::<Vec<_>>()
                     },
                 );
@@ -574,11 +576,12 @@ fn bench_change_stream() {
                             };
                             let k: usize = token.parse().expect("a partition number");
                             let rows = parts[k].take().expect("each partition starts once");
-                            let (ctx, ty) = (Arc::clone(&ctx), Arc::clone(&ty));
+                            let mut parser = RowParser::new(Arc::clone(&ctx));
+                            let ty = Arc::clone(&ty);
                             let done = Msg::Finished(Some(Arc::clone(&token)));
                             Box::pin(
                                 stream::iter(rows)
-                                    .map(move |row| match parse_row(&ctx, &row, Some(&ty)) {
+                                    .map(move |row| match parser.parse(&row, Some(&ty)) {
                                         Ok(records) => {
                                             Msg::Records(Some(Arc::clone(&token)), records)
                                         }

@@ -48,6 +48,7 @@ mod client;
 mod connector;
 mod discover;
 mod error;
+mod record;
 mod snapshot;
 mod types;
 

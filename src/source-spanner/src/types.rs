@@ -25,6 +25,9 @@ use chrono::{DateTime, Datelike, NaiveDate};
 use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::Column;
 use mz_source_sdk::types::{DataType, Date, Timestamp, Value};
+use serde::Deserialize;
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::error::Error;
 
@@ -226,6 +229,139 @@ impl Wire for google_cloud_spanner::value::Value {
     }
     fn describe(&self) -> String {
         truncate(format!("{self:?}"))
+    }
+}
+
+/// A JSON string, as a `serde_json::Value::String` holding it would be.
+struct JsonStr<'a>(&'a str);
+
+impl Wire for JsonStr<'_> {
+    fn is_null(&self) -> bool {
+        false
+    }
+    fn as_bool(&self) -> Option<bool> {
+        None
+    }
+    fn as_str(&self) -> Option<&str> {
+        Some(self.0)
+    }
+    fn as_f64(&self) -> Option<f64> {
+        None
+    }
+    fn as_i64(&self) -> Option<i64> {
+        None
+    }
+    fn elements(&self) -> Option<impl Iterator<Item = &Self>> {
+        None::<std::iter::Empty<&Self>>
+    }
+    fn describe(&self) -> String {
+        serde_json::Value::String(self.0.to_string()).describe()
+    }
+}
+
+/// Deserializes one JSON value of a column of type `ty` straight into a
+/// value, without building a `serde_json::Value`. The result is what
+/// [`decode`] gives for the `serde_json::Value` parsed from the same text, in
+/// every `serde_json` feature configuration. The outer error is invalid JSON,
+/// the inner one a value that does not decode.
+#[derive(Clone, Copy)]
+pub(crate) struct ValueSeed<'t> {
+    ty: &'t DataType,
+    /// Decode as an array element, with [`decode_element`].
+    element: bool,
+}
+
+impl<'t> ValueSeed<'t> {
+    pub(crate) fn new(ty: &'t DataType) -> ValueSeed<'t> {
+        ValueSeed { ty, element: false }
+    }
+
+    fn wire<W: Wire>(self, w: &W) -> Result<Value, String> {
+        if self.element {
+            decode_element(self.ty, w)
+        } else {
+            decode(self.ty, w)
+        }
+    }
+
+    fn json(self, v: serde_json::Value) -> Result<Value, String> {
+        self.wire(&v)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
+    type Value = Result<Value, String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+// Each method hands `decode` the `serde_json::Value` that `serde_json`'s own
+// visitor would build from the same input. Strings skip that step through
+// `JsonStr`, and arrays of the column's type decode element by element.
+impl<'de> Visitor<'de> for ValueSeed<'_> {
+    type Value = Result<Value, String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(self.json(serde_json::Value::Null))
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(self.json(serde_json::Value::Bool(v)))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(self.json(serde_json::Value::from(v)))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(self.json(serde_json::Value::from(v)))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(self.json(serde_json::Value::from(v)))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(self.wire(&JsonStr(v)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let DataType::Array(element) = self.ty else {
+            let v = serde_json::Value::deserialize(SeqAccessDeserializer::new(seq))?;
+            return Ok(self.json(v));
+        };
+        let seed = ValueSeed {
+            ty: element,
+            element: true,
+        };
+        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        let mut failed = None;
+        // Read to the end even after a failure, so that invalid JSON later
+        // in the array still fails the parse.
+        while let Some(v) = seq.next_element_seed(seed)? {
+            match v {
+                Ok(v) => out.push(v),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        Ok(match failed {
+            Some(e) => Err(e),
+            None => Ok(Value::Array(out)),
+        })
+    }
+
+    // Objects, and numbers under `serde_json`'s `arbitrary_precision`.
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let v = serde_json::Value::deserialize(MapAccessDeserializer::new(map))?;
+        Ok(self.json(v))
     }
 }
 
@@ -758,6 +894,72 @@ mod tests {
         );
         assert_eq!(parse_utc("2016-12-31T23:59:60Z"), None);
         assert_eq!(parse_utc("1-01-01T00:00:00Z"), None);
+    }
+
+    #[test] // allow(test-attribute)
+    fn value_seed_decodes_like_decode() {
+        let scalars = [
+            DataType::Bool,
+            DataType::Int64,
+            DataType::Float32,
+            DataType::Float64,
+            GOOGLE_SQL_NUMERIC,
+            DataType::Text,
+            DataType::Bytes,
+            DataType::Date,
+            DataType::TimestampTz,
+            DataType::Jsonb,
+            DataType::Uuid,
+        ];
+        let texts = [
+            "null",
+            "true",
+            "0",
+            "-12",
+            "18446744073709551615",
+            "-9223372036854775809",
+            "1.5",
+            "-0.0",
+            "1e300",
+            "123456789012345678901234567890",
+            r#""12""#,
+            r#""NULL""#,
+            r#""NaN""#,
+            r#""-Infinity""#,
+            r#""1.5""#,
+            r#""h\u00e9llo \"q\"""#,
+            r#""AP9hYmM=""#,
+            r#""2024-02-29""#,
+            r#""1-01-01""#,
+            r#""2024-01-01T00:00:00.123456789Z""#,
+            r#""2016-12-31T23:59:60Z""#,
+            r#""123e4567-e89b-12d3-a456-426614174000""#,
+            r#""{\"a\":1}""#,
+            "[]",
+            r#"["1", "NULL", null, 2]"#,
+            r#"[true, "x", 1.5, [1, [2]], {"a": [null]}]"#,
+            r#"[["1"], []]"#,
+            r#"{"a": 1, "b": [1.25, "x"]}"#,
+            "{}",
+        ];
+        let mut types: Vec<DataType> = scalars.to_vec();
+        types.extend(scalars.iter().map(|t| DataType::Array(Box::new(t.clone()))));
+        types.push(DataType::Array(Box::new(DataType::Array(Box::new(
+            DataType::Int64,
+        )))));
+        for ty in &types {
+            for text in texts {
+                let parsed: serde_json::Value = serde_json::from_str(text).expect(text);
+                let mut de = serde_json::Deserializer::from_str(text);
+                let seeded = ValueSeed::new(ty).deserialize(&mut de).expect(text);
+                // Debug output compares NaN equal to itself.
+                assert_eq!(
+                    format!("{seeded:?}"),
+                    format!("{:?}", decode(ty, &parsed)),
+                    "{ty:?} {text}"
+                );
+            }
+        }
     }
 
     #[test] // allow(test-attribute)
