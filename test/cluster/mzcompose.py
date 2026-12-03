@@ -1753,6 +1753,55 @@ def workflow_sink_failure(c: Composition) -> None:
             c.run_testdrive_files("sink-failure/03-verify-data.td")
 
 
+def workflow_test_kafka_sink_incompatible_schema(c: Composition) -> None:
+    """A Kafka sink whose schema the registry rejects as incompatible must be
+    suspended. A sink that restarts or wedges can also show a single stall."""
+
+    with c.override(Testdrive(no_reset=True)):
+        c.up("materialized", "kafka", "schema-registry")
+
+        c.testdrive(dedent("""
+            > CREATE CONNECTION incompatible_kafka_conn
+              TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT)
+
+            > CREATE CONNECTION incompatible_csr_conn TO CONFLUENT SCHEMA REGISTRY (
+                URL '${testdrive.schema-registry-url}'
+              )
+
+            > CREATE TABLE incompatible_before (a text NOT NULL)
+
+            > INSERT INTO incompatible_before VALUES ('one')
+
+            > CREATE TABLE incompatible_after (b int NOT NULL)
+
+            > CREATE SINK incompatible_sink
+              IN CLUSTER quickstart
+              FROM incompatible_before
+              INTO KAFKA CONNECTION incompatible_kafka_conn (TOPIC 'testdrive-incompatible-sink-${testdrive.seed}')
+              FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION incompatible_csr_conn
+              ENVELOPE DEBEZIUM
+
+            $ kafka-verify-data format=avro sink=materialize.public.incompatible_sink sort-messages=true
+            {"before": null, "after": {"row": {"a": "one"}}}
+
+            > ALTER SINK incompatible_sink SET FROM incompatible_after
+
+            > SELECT st.status, st.error LIKE '%incompatible with an earlier schema%'
+              FROM mz_sinks s JOIN mz_internal.mz_sink_statuses st ON s.id = st.id
+              WHERE s.name = 'incompatible_sink'
+            stalled true
+            """))
+
+        logs = c.invoke("logs", "materialized", capture=True)
+        assert re.search(
+            r"suspending \S+ because of: .*incompatible with an earlier schema",
+            logs.stdout,
+        ), "sink dataflow was not suspended after the schema incompatibility"
+
+        # The composition's sanity check rejects a sink left stalled.
+        c.testdrive("> DROP SINK incompatible_sink\n")
+
+
 def workflow_test_sink_restart_after_drop(c: Composition) -> None:
     """Regression test for PER-19: a sink restarting after its drop crashed clusterd."""
 

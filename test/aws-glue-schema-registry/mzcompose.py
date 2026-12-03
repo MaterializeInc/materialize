@@ -22,6 +22,7 @@ Two workflows are provided:
 """
 
 import os
+import re
 import uuid
 from collections.abc import Iterator
 
@@ -414,6 +415,12 @@ def workflow_aws(c: Composition) -> None:
                 # moto marks every schema version available, so this needs real Glue.
                 extra_files=("glue-schema-registry-incompatible.td",),
             )
+            # A sink that restarts or wedges can also show a single stall.
+            logs = c.invoke("logs", "materialized", capture=True)
+            assert re.search(
+                r"suspending \S+ because of: .*failed its compatibility check",
+                logs.stdout,
+            ), "sink dataflow was not suspended after the Glue incompatibility"
     finally:
         _cleanup_glue(
             glue,
