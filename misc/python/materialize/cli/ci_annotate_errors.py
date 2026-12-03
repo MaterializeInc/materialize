@@ -714,14 +714,15 @@ def annotate_logged_errors(
     token = os.getenv("GITHUB_CI_ISSUE_REFERENCE_CHECKER_TOKEN") or os.getenv(
         "GITHUB_TOKEN"
     )
-    known_issues, issues_with_invalid_regex = get_known_issues_from_github(token)
-    linear_known_issues, linear_issues_with_invalid_regex = (
-        get_known_issues_from_linear()
-    )
-    known_issues.extend(linear_known_issues)
+    # The first matching issue wins, so Linear issues come first. Issues moved
+    # from database-issues to Linear stay behind closed with the same
+    # ci-regexp.
+    known_issues, linear_issues_with_invalid_regex = get_known_issues_from_linear()
+    github_known_issues, issues_with_invalid_regex = get_known_issues_from_github(token)
+    known_issues.extend(github_known_issues)
     unknown_errors: list[ObservedBaseError] = []
-    unknown_errors.extend(issues_with_invalid_regex)
     unknown_errors.extend(linear_issues_with_invalid_regex)
+    unknown_errors.extend(issues_with_invalid_regex)
 
     job = os.getenv("BUILDKITE_JOB_ID")
 

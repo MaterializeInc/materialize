@@ -508,10 +508,14 @@ case "$cmd" in
             trap 'rm -f "$cid_file"' EXIT
         fi
         image="$image_registry/ci-builder:$tag"
-        # Try downloading the image a few times in case of registry flakiness
+        # Retry for about 4 minutes, the same budget as `DependencySet.acquire`
+        # in mzbuild.py. `docker run` makes the final attempt.
         if [[ "${CI:-}" ]]; then
             if ! docker inspect "$image" > /dev/null 2>&1; then
-                docker pull "$image" || (sleep 3 && docker pull "$image") || (sleep 3 && docker pull "$image") || sleep 3
+                for delay in 1 2 4 8 16 32 60 60 60; do
+                    docker pull "$image" && break
+                    sleep "$delay"
+                done
             fi
         fi
         docker run "${args[@]}" "$image" eatmydata "${docker_command[@]}"

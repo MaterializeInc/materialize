@@ -965,6 +965,13 @@ SHARED_AUTOMATIC_RETRIES = [
         "limit": 2,
     },
     {
+        # The agent reports a job exiting 125 this way, which is what
+        # `docker run` returns when it cannot pull the ci-builder image.
+        "exit_status": -1,
+        "signal_reason": "process_run_error",
+        "limit": 2,
+    },
+    {
         "signal_reason": "agent_stop",  # Stopped by OS
         "limit": 2,
     },
