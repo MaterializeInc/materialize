@@ -100,6 +100,9 @@ pub(super) struct Events {
     in_flight: Arc<Semaphore>,
     running: Arc<AtomicBool>,
     sealed: Arc<Mutex<BTreeSet<usize>>>,
+    /// Whether `sealed` is not empty, which spares the per-change check the lock until an export
+    /// is sealed.
+    any_sealed: Arc<AtomicBool>,
 }
 
 impl Events {
@@ -110,6 +113,7 @@ impl Events {
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BYTES)),
             running: Arc::new(AtomicBool::new(false)),
             sealed: Arc::new(Mutex::new(BTreeSet::new())),
+            any_sealed: Arc::new(AtomicBool::new(false)),
         };
         (events, rx)
     }
@@ -155,6 +159,7 @@ impl Events {
     /// Ends the export at `output` with `error` unless it has already ended.
     fn seal(&self, output: usize, offset: MzOffset, error: &ConnectorError) {
         let newly_sealed = self.sealed.lock().expect("lock poisoned").insert(output);
+        self.any_sealed.store(true, Ordering::Relaxed);
         if newly_sealed {
             let message = match error.detail() {
                 Some(detail) => format!("{}: {detail}", error.message()),
@@ -173,7 +178,8 @@ impl Events {
     }
 
     fn is_sealed(&self, output: usize) -> bool {
-        self.sealed.lock().expect("lock poisoned").contains(&output)
+        self.any_sealed.load(Ordering::Relaxed)
+            && self.sealed.lock().expect("lock poisoned").contains(&output)
     }
 }
 
