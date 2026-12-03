@@ -84,6 +84,7 @@ use anyhow::{Context, anyhow, bail};
 use differential_dataflow::{AsCollection, Hashable, VecCollection};
 use futures::StreamExt;
 use maplit::btreemap;
+use mz_ccsr::PublishError;
 use mz_expr::{Eval, MirScalarExpr};
 use mz_interchange::avro::{AvroEncoder, AvroSchemaId};
 use mz_interchange::encode::Encode;
@@ -1710,8 +1711,13 @@ fn encode_collection<'scope>(
 /// The status the encode operator reports for `error`.
 fn encode_error_status(error: &anyhow::Error) -> HealthStatusMessage {
     let message = format!("{}", error.display_with_causes());
-    // A restart registers the same schema against the same Glue versions.
-    let update = if error.is::<GlueSchemaIncompatibleError>() {
+    // A restart registers the same schema against the same registered versions.
+    let incompatible = error.is::<GlueSchemaIncompatibleError>()
+        || matches!(
+            error.downcast_ref::<PublishError>(),
+            Some(PublishError::IncompatibleSchema)
+        );
+    let update = if incompatible {
         HealthStatusUpdate::suspending(message, None)
     } else {
         HealthStatusUpdate::halting(message, None)
@@ -1778,21 +1784,30 @@ mod test {
     use super::*;
 
     #[mz_ore::test]
-    fn encode_error_status_suspends_only_glue_incompatibility() {
+    fn encode_error_status_suspends_only_schema_incompatibility() {
         use crate::healthcheck::StallAction;
 
-        let incompatible = anyhow::Error::from(GlueSchemaIncompatibleError {
+        let action = |error: anyhow::Error| {
+            let error = error.context("error publishing schemas for sink");
+            encode_error_status(&error).update.stall_action()
+        };
+
+        let glue = GlueSchemaIncompatibleError {
             version_id: uuid::Uuid::nil(),
-        })
-        .context("error publishing glue schemas for sink");
+        };
+        assert_eq!(action(glue.into()), StallAction::Suspend);
         assert_eq!(
-            encode_error_status(&incompatible).update.stall_action(),
+            action(PublishError::IncompatibleSchema.into()),
             StallAction::Suspend
         );
+
+        let server = PublishError::Server {
+            code: 500,
+            message: "unavailable".into(),
+        };
+        assert_eq!(action(server.into()), StallAction::Restart);
         assert_eq!(
-            encode_error_status(&anyhow!("registry unreachable"))
-                .update
-                .stall_action(),
+            action(anyhow!("registry unreachable")),
             StallAction::Restart
         );
     }
