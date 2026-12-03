@@ -25,7 +25,7 @@ use mz_sql_parser::ast::{
     KafkaBroker, KafkaBrokerAwsPrivatelinkOption, KafkaBrokerAwsPrivatelinkOptionName,
     KafkaBrokerTunnel, KafkaMatchingBrokerRule,
 };
-use mz_ssh_util::keys::SshKeyPair;
+use mz_ssh_util::keys::{SshKeyAlgorithm, SshKeyPair};
 use mz_storage_types::connections::aws::{
     AwsAssumeRole, AwsAuth, AwsConnection, AwsConnectionReference, AwsCredentials,
 };
@@ -65,6 +65,7 @@ generate_extracted_config!(
     (Endpoint, String),
     (GcpConnection, with_options::Object),
     (Host, String),
+    (KeyAlgorithm, String),
     (Oauth2ServerUrl, String),
     (Password, with_options::Secret),
     (Port, u16),
@@ -102,6 +103,7 @@ generate_extracted_config!(
 
 /// Options which cannot be changed using ALTER CONNECTION.
 pub(crate) const INALTERABLE_OPTIONS: &[ConnectionOptionName] = &[
+    KeyAlgorithm,
     ProgressTopic,
     ProgressTopicReplicationFactor,
     // ROTATE KEYS updates the public keys together with their private keys.
@@ -172,7 +174,7 @@ pub(super) fn validate_options_per_connection_type(
             SslMode,
             User,
         ],
-        CreateConnectionType::Ssh => &[Host, Port, User, PublicKey1, PublicKey2],
+        CreateConnectionType::Ssh => &[Host, KeyAlgorithm, Port, User, PublicKey1, PublicKey2],
         CreateConnectionType::MySql => &[
             AwsPrivatelink,
             Host,
@@ -518,10 +520,24 @@ impl ConnectionOptionExtracted {
                 })
             }
             CreateConnectionType::Ssh => {
+                let key_algorithm = match self.key_algorithm {
+                    Some(algorithm) => {
+                        scx.require_feature_flag(&vars::ENABLE_SSH_KEY_ALGORITHM)?;
+                        algorithm
+                            .parse::<SshKeyAlgorithm>()
+                            .map_err(|e| sql_err!("invalid CONNECTION: {e}"))?
+                    }
+                    None if scx.is_feature_flag_enabled(&vars::ENABLE_SSH_KEY_ALGORITHM) => {
+                        SshKeyAlgorithm::EcdsaP384
+                    }
+                    None => SshKeyAlgorithm::Ed25519,
+                };
+                // Existing connections replan with their public keys, so the
+                // algorithm only applies to newly generated keys.
                 let ensure_key = |public_key| match public_key {
                     Some(public_key) => Ok::<_, anyhow::Error>(SshKey::PublicOnly(public_key)),
                     None => {
-                        let key = SshKeyPair::new().context("creating SSH key")?;
+                        let key = SshKeyPair::new(key_algorithm).context("creating SSH key")?;
                         Ok(SshKey::Both(key))
                     }
                 };
