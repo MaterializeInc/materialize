@@ -173,8 +173,6 @@ an SSH bastion server to accept connections from Materialize, check [this guide]
 
 #### AWS Glue Schema Registry
 
-{{< private-preview />}}
-
 An [AWS Glue Schema Registry connection](/sql/create-connection/#aws-glue-schema-registry)
 authenticates through a separate [AWS connection](/sql/create-connection/#aws),
 which supplies the credentials and region:

@@ -156,8 +156,6 @@ generated Avro schema.
 
 #### Using [AWS Glue Schema Registry](/sql/create-connection/#aws-glue-schema-registry)
 
-{{< public-preview />}}
-
   * Materialize registers Avro schemas for the key, if present, and the value in
     the registry named by the connection. The registry must already exist.
 

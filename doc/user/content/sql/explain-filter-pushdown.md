@@ -7,8 +7,6 @@ menu:
 ---
 
 
-{{< public-preview />}}
-
 `EXPLAIN FILTER PUSHDOWN` reports filter pushdown statistics for `SELECT`
 statements and materialized views.
 

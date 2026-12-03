@@ -82,7 +82,7 @@ snapshot](/ingest-data/#snapshotting) of table `v1.t1` will begin.
 
 {{< note >}}
 
-{{% include-headless "/headless/source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 
@@ -138,7 +138,7 @@ The [snapshotting](/ingest-data/#snapshotting) of table `v2.t1` will begin.
 
 {{< note >}}
 
-{{% include-headless "/headless/source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 
@@ -169,7 +169,7 @@ CREATE TABLE v3.t1
 
 {{< note >}}
 
-{{% include-headless "/headless/source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 
@@ -197,10 +197,6 @@ DROP SCHEMA v2;
 ```
 
 ## Handle upstream constraint drop
-
-{{< public-preview >}}
-Excluding constraints with `EXCLUDE CONSTRAINTS`, `EXCLUDE ALL NOT NULL CONSTRAINTS`, or `EXCLUDE ALL CONSTRAINTS`
-{{< /public-preview >}}
 
 Materialize ignores foreign key and `CHECK` constraints. As such, you can add or
 drop them without affecting ingestion. To handle changes in `PRIMARY KEY`,
@@ -270,7 +266,7 @@ CREATE TABLE v4.t1
 
 {{< note >}}
 
-{{% include-headless "/headless/source-versioning-snapshotting-note" %}}
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
 {{< /note >}}
 

@@ -10,8 +10,6 @@ aliases:
     - /serve-results/sink/iceberg-databricks/
 ---
 
-{{< public-preview />}}
-
 _Available starting in v26.40. Databricks on Azure is available starting in
 v26.43._
 
