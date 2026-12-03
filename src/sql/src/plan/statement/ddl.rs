@@ -179,8 +179,8 @@ use crate::postgres::PostgresSinkConfigOptionExtracted;
 use crate::session::vars::{
     self, ENABLE_AUTO_SCALING_STRATEGY, ENABLE_CLUSTER_SCHEDULE_REFRESH,
     ENABLE_COLLECTION_PARTITION_BY, ENABLE_CREATE_TABLE_FROM_SOURCE, ENABLE_KAFKA_SINK_HEADERS,
-    ENABLE_METRIC_SINK, ENABLE_REFRESH_EVERY_MVS, ENABLE_REPLICA_TARGETED_MATERIALIZED_VIEWS,
-    VarInput,
+    ENABLE_METRIC_SINK, ENABLE_POSTGRES_SINK, ENABLE_REFRESH_EVERY_MVS,
+    ENABLE_REPLICA_TARGETED_MATERIALIZED_VIEWS, VarInput,
 };
 use crate::{names, parse};
 
@@ -3909,6 +3909,8 @@ fn postgres_sink_builder(
     relation_key_indices: Option<Vec<usize>>,
     key_desc_and_indices: Option<(RelationDesc, Vec<usize>)>,
 ) -> Result<StorageSinkConnection<ReferencedConnection>, PlanError> {
+    scx.require_feature_flag(&ENABLE_POSTGRES_SINK)?;
+
     let connection_item = scx.get_item_by_resolved_name(&connection)?;
     let connection_id = connection_item.id();
     if !matches!(connection_item.connection()?, Connection::Postgres(_)) {
