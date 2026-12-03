@@ -21,7 +21,7 @@ use itertools::{Either, Itertools};
 use mz_ore::cast::CastFrom;
 
 use mz_ore::str::separated;
-use mz_ore::{soft_assert_eq_no_log, soft_assert_or_log};
+use mz_ore::{soft_assert_eq_no_log, soft_assert_or_log, soft_panic_or_log};
 use mz_repr::adt::array::ArrayDimension;
 use mz_repr::adt::date::Date;
 use mz_repr::adt::interval::Interval;
@@ -2990,22 +2990,38 @@ impl AggregateFunc {
     /// `constant_args` (see [`ConstantLagLeadArgs`]). This is the first field of
     /// the aggregate's output type. The rest is the original row.
     ///
-    /// The result has the `value` argument's type, made nullable, because a NULL
-    /// `offset`, a NULL `value` at the target row, or a NULL `default` past the
-    /// partition's bounds yields NULL. (The type is nullable even where none of
-    /// these can be NULL.)
-    ///
-    /// TODO(SQL-974): Also account for the `default`'s type, which can declare a
-    /// record field nullable that the `value`'s type declares NOT NULL.
+    /// The result is `value`, or `default` where the offset reaches past the
+    /// partition's bounds, so its type is the union of theirs. It is made
+    /// nullable, because a NULL `offset`, a NULL `value` at the target row, or a
+    /// NULL `default` yields NULL. (The type is nullable even where none of these
+    /// can be NULL.)
     fn lag_lead_output_type_inner_from_encoded_args(
         encoded_args_type: &SqlScalarType,
         constant_args: Option<&ConstantLagLeadArgs>,
     ) -> SqlColumnType {
         match constant_args {
-            Some(_) => encoded_args_type.clone().nullable(true),
-            None => encoded_args_type.unwrap_record_element_type()[0]
-                .clone()
-                .nullable(true),
+            Some(ConstantLagLeadArgs { default_type, .. }) => {
+                // The hoisted `default` has only a repr type, which can differ from the value's
+                // only in nullability. Converting it to a SQL type would drop custom type ids and
+                // modifiers, so union at the repr level and copy the nullability onto the value's
+                // SQL type.
+                let mut typ = encoded_args_type.clone().nullable(true);
+                let default_type = ReprColumnType {
+                    scalar_type: default_type.clone(),
+                    nullable: true,
+                };
+                match ReprColumnType::from(&typ).union(&default_type) {
+                    Ok(union) => typ.backport_nullability(&union),
+                    Err(e) => {
+                        soft_panic_or_log!("lag/lead default type differs from the value's: {e}")
+                    }
+                }
+                typ
+            }
+            None => {
+                let args = encoded_args_type.unwrap_record_element_column_type();
+                args[0].union(args[2]).nullable(true)
+            }
         }
     }
 

@@ -2623,6 +2623,49 @@ DROP TABLE t_rec;
 statement ok
 DROP TABLE t_enc;
 
+## lag/lead result type
+
+# The result type is the union of the value's and the default's types, so a NULL field of a record default makes that
+# field nullable in the result, both with a hoisted default and with a per-row offset.
+statement ok
+CREATE TABLE t_nn(a int NOT NULL, b int NOT NULL);
+
+statement ok
+INSERT INTO t_nn VALUES (1, 2), (3, 4);
+
+query IT
+SELECT a, ((l).f1 IS NULL)::text FROM (SELECT a, lag(ROW(a, b), 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn) q WHERE l IS NOT NULL ORDER BY a
+----
+1  true
+3  false
+
+query IT
+SELECT a, ((l).f1 IS NULL)::text FROM (SELECT a, lag(ROW(a, b), a - a + 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn) q WHERE l IS NOT NULL ORDER BY a
+----
+1  true
+3  false
+
+query II
+SELECT a, coalesce((l).f1, -1) FROM (SELECT a, lag(ROW(a, b), 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn) q WHERE l IS NOT NULL ORDER BY a
+----
+1  -1
+3  1
+
+statement ok
+CREATE MATERIALIZED VIEW mv_lag_rec AS SELECT a, lag(ROW(a, b), 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn;
+
+query IT
+SELECT a, l::text FROM mv_lag_rec ORDER BY a
+----
+1  (,5)
+3  (1,2)
+
+statement ok
+DROP MATERIALIZED VIEW mv_lag_rec;
+
+statement ok
+DROP TABLE t_nn;
+
 ## lag/lead ignore nulls
 
 statement ok
