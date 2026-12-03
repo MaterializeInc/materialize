@@ -145,3 +145,50 @@ spanner
 
 statement ok
 DROP CONNECTION spanner_cloud
+
+# --- Privileges ---------------------------------------------------------------
+
+# Statements on source connectors need the privileges native ones do, including
+# USAGE on every secret and connection they name.
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_rbac_checks TO true
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enabled_source_connectors = 'spanner'
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+CREATE ROLE sdk_user
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+GRANT CREATE, USAGE ON SCHEMA materialize.public TO sdk_user
+----
+COMPLETE 0
+
+simple conn=sdk_user,user=sdk_user
+CREATE CONNECTION sdk_user_conn TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = SECRET spanner_key) WITH (VALIDATE = false)
+----
+db error: ERROR: permission denied for SECRET "materialize.public.spanner_key"
+DETAIL: The 'sdk_user' role needs USAGE privileges on SECRET "materialize.public.spanner_key"
+
+simple conn=mz_system,user=mz_system
+GRANT USAGE ON SECRET spanner_key TO sdk_user
+----
+COMPLETE 0
+
+simple conn=sdk_user,user=sdk_user
+CREATE CONNECTION sdk_user_conn TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = SECRET spanner_key) WITH (VALIDATE = false)
+----
+COMPLETE 0
+
+simple conn=sdk_user,user=sdk_user
+CREATE SOURCE s FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'mz_stream')
+----
+db error: ERROR: permission denied for CONNECTION "materialize.public.spanner_conn"
+DETAIL: The 'sdk_user' role needs USAGE privileges on CONNECTION "materialize.public.spanner_conn"
