@@ -624,6 +624,17 @@ impl<'w> Worker<'w> {
                 );
             }
             AsyncStorageWorkerResponse::ExportFrontiersUpdated { id, description } => {
+                // NOTE: a `RunSink` that changed the sink while its as-of was fetched has
+                // already scheduled its rendering, which this stale one would replace.
+                let superseded = self
+                    .storage_state
+                    .exports
+                    .get(&id)
+                    .is_some_and(|current| !current.same_definition(&description));
+                if superseded {
+                    info!("skipping restart of sink {id}, its definition was superseded");
+                    return;
+                }
                 self.storage_state
                     .internal_cmd_tx
                     .send(InternalStorageCommand::RunSinkDataflow(id, description));
