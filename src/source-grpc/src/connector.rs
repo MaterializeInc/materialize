@@ -268,6 +268,17 @@ fn parse_url(url: &str, insecure: bool) -> Result<Uri, ConnectorError> {
     Ok(uri)
 }
 
+/// The `authorization` metadata for `token`, marked sensitive so that `Debug` output omits it and
+/// HTTP/2 header compression never indexes it.
+fn bearer(token: &Secret) -> Result<AsciiMetadataValue, ConnectorError> {
+    let token = token.expose_str()?;
+    let mut value = MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| {
+        ConnectorError::definite("TOKEN contains characters not allowed in a header")
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 /// The remote's connection options. The bridge's own options configure the transport, so the
 /// remote gets none.
 fn remote_connection() -> proto::Config {
@@ -334,13 +345,7 @@ impl Remote {
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
         let addresses = cx.check_address(host, port).await?;
         let authorization = match connection.get_opt::<&Secret>(TOKEN)? {
-            Some(token) => {
-                let token = token.expose_str()?;
-                let value = MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| {
-                    ConnectorError::definite("TOKEN contains characters not allowed in a header")
-                })?;
-                Some(value)
-            }
+            Some(token) => Some(bearer(token)?),
             None => None,
         };
         let mut endpoint = Endpoint::from(uri)
@@ -740,6 +745,15 @@ mod tests {
             url.expect("URL option").unsafe_only,
             "URL must be unsafe-only"
         );
+    }
+
+    #[test] // allow(test-attribute)
+    fn tokens_stay_out_of_debug_output() {
+        let value = bearer(&Secret::new(b"s3cret".to_vec())).unwrap();
+        assert_eq!(value.to_str().unwrap(), "Bearer s3cret");
+        assert!(!format!("{value:?}").contains("s3cret"));
+        let error = bearer(&Secret::new(b"s3cret\n".to_vec())).unwrap_err();
+        assert!(!error.message().contains("s3cret"), "{error}");
     }
 
     #[test] // allow(test-attribute)
