@@ -14,6 +14,7 @@
 
 use chrono::{DateTime, Utc};
 use mz_sql_parser::ast::{CreateClusterStatement, Raw};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -123,6 +124,17 @@ pub struct ObjectGrant {
     pub grantee: String,
     /// Privilege type (e.g., "USAGE", "CREATE")
     pub privilege_type: String,
+}
+
+/// The grants and comments of a database object in the catalog.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectState {
+    /// Grants, excluding the owner's.
+    pub grants: Vec<ObjectGrant>,
+    /// The grants that default privileges confer on the object.
+    pub default_privileges: Vec<ObjectGrant>,
+    /// Comments by column name, `None` for the comment on the object itself.
+    pub comments: BTreeMap<Option<String>, String>,
 }
 
 /// Configuration for creating a cluster (managed or unmanaged).

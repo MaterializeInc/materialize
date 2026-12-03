@@ -11,7 +11,7 @@
 
 use crate::cli::CliError;
 use crate::cli::executor::DeploymentExecutor;
-use crate::client::{Client, ObjectGrant};
+use crate::client::{Client, ObjectGrant, ObjectState};
 use crate::info;
 use crate::project::ir::object_id::ObjectId;
 use mz_sql_parser::ast::{
@@ -185,51 +185,60 @@ pub async fn reconcile_named_object(
     execute_revocations(executor, &revocations, kind.label(), &name).await
 }
 
-/// Reconcile grants for a single object: apply desired grants, revoke stale ones.
+/// Reconcile grants for a single object against `live`, its state in the
+/// catalog: apply desired grants it does not hold yet, revoke stale ones.
 ///
-/// Three-step algorithm:
-/// 1. Apply all desired GRANTs idempotently (GRANT is a no-op if already present).
-/// 2. Query the live grant state and default-privilege grants from the catalog.
-/// 3. Compute the set difference (current - desired - protected) and REVOKE stale grants.
+/// Revocations are the set difference (current - desired - default privileges).
 pub async fn reconcile(
-    client: &Client,
     executor: &DeploymentExecutor<'_>,
     obj_id: &ObjectId,
     grants: &[GrantPrivilegesStatement<Raw>],
     kind: &GrantObjectKind,
+    live: &ObjectState,
 ) -> Result<(), CliError> {
     for grant in grants {
-        executor.execute_sql(grant).await?;
+        if !is_held(grant, &live.grants, kind.all_privileges()) {
+            executor.execute_sql(grant).await?;
+        }
     }
-    let current = client
-        .introspection()
-        .get_database_object_grants(
-            kind.catalog_table(),
-            obj_id.expect_database(),
-            obj_id.schema(),
-            obj_id.object(),
-        )
-        .await
-        .map_err(CliError::Connection)?;
-    let default_privs = client
-        .introspection()
-        .get_default_privilege_grants_for_database_object(
-            kind.catalog_table(),
-            obj_id.expect_database(),
-            obj_id.schema(),
-            obj_id.object(),
-            kind.object_type_str(),
-        )
-        .await
-        .map_err(CliError::Connection)?;
-    let protected: BTreeSet<_> = default_privs
+    let protected: BTreeSet<_> = live
+        .default_privileges
         .iter()
         .map(|g| (g.grantee.to_lowercase(), g.privilege_type.to_uppercase()))
         .collect();
     let desired = desired_grants(grants, kind.all_privileges());
     let target = kind.grant_target(obj_id);
-    let revocations = stale_grant_revocations(&current, &desired, &protected, &target);
+    let revocations = stale_grant_revocations(&live.grants, &desired, &protected, &target);
     execute_revocations(executor, &revocations, kind.label(), obj_id).await
+}
+
+/// The privileges `grant` names, with `ALL` expanded to `all_privileges`.
+fn granted_privileges(
+    grant: &GrantPrivilegesStatement<Raw>,
+    all_privileges: &[&str],
+) -> Vec<String> {
+    match &grant.privileges {
+        PrivilegeSpecification::All => all_privileges.iter().map(|p| p.to_string()).collect(),
+        PrivilegeSpecification::Privileges(privs) => privs.iter().map(|p| p.to_string()).collect(),
+    }
+}
+
+/// Whether every role in `grant` already holds every privilege it names.
+fn is_held(
+    grant: &GrantPrivilegesStatement<Raw>,
+    current: &[ObjectGrant],
+    all_privileges: &[&str],
+) -> bool {
+    let privs = granted_privileges(grant, all_privileges);
+    // Role names compare case-sensitively, unlike in `desired_grants`: a
+    // case-folded match would skip a GRANT to a role that lacks it.
+    grant.roles.iter().all(|role| {
+        privs.iter().all(|p| {
+            current
+                .iter()
+                .any(|g| g.grantee == role.as_str() && g.privilege_type.eq_ignore_ascii_case(p))
+        })
+    })
 }
 
 /// Extract `(grantee, privilege_type)` pairs from parsed GRANT statements.
@@ -242,12 +251,7 @@ pub fn desired_grants(
 ) -> BTreeSet<(String, String)> {
     let mut result = BTreeSet::new();
     for grant in grants {
-        let privs: Vec<String> = match &grant.privileges {
-            PrivilegeSpecification::All => all_privileges.iter().map(|p| p.to_string()).collect(),
-            PrivilegeSpecification::Privileges(privs) => {
-                privs.iter().map(|p| p.to_string()).collect()
-            }
-        };
+        let privs = granted_privileges(grant, all_privileges);
         for role in &grant.roles {
             let role_name = role.as_str().to_lowercase();
             for priv_name in &privs {
@@ -498,6 +502,36 @@ mod tests {
         assert!(result.contains(&("admin".to_string(), "INSERT".to_string())));
         assert!(result.contains(&("admin".to_string(), "UPDATE".to_string())));
         assert!(result.contains(&("admin".to_string(), "DELETE".to_string())));
+    }
+
+    #[mz_ore::test]
+    fn test_is_held() {
+        let current = vec![
+            make_object_grant("reader", "SELECT"),
+            make_object_grant("writer", "SELECT"),
+            make_object_grant("writer", "insert"),
+            make_object_grant("admin", "SELECT"),
+            make_object_grant("admin", "INSERT"),
+            make_object_grant("admin", "UPDATE"),
+            make_object_grant("admin", "DELETE"),
+        ];
+        let held = |sql| {
+            is_held(
+                &parse_grant(sql),
+                &current,
+                GrantObjectKind::Table.all_privileges(),
+            )
+        };
+
+        assert!(held("GRANT SELECT ON TABLE db.s.t TO reader"));
+        assert!(held("GRANT SELECT, INSERT ON TABLE db.s.t TO writer"));
+        assert!(held("GRANT SELECT ON TABLE db.s.t TO reader, writer"));
+        assert!(held("GRANT ALL ON TABLE db.s.t TO admin"));
+        assert!(!held("GRANT INSERT ON TABLE db.s.t TO reader"));
+        assert!(!held("GRANT SELECT, UPDATE ON TABLE db.s.t TO writer"));
+        assert!(!held("GRANT SELECT ON TABLE db.s.t TO reader, other"));
+        assert!(!held("GRANT ALL ON TABLE db.s.t TO writer"));
+        assert!(!held("GRANT SELECT ON TABLE db.s.t TO \"Reader\""));
     }
 
     #[mz_ore::test]

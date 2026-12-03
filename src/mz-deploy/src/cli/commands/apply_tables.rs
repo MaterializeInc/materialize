@@ -61,6 +61,7 @@ pub async fn plan(
         .check_catalog_objects_exist(&target_ids, GRANT_KIND.catalog_table())
         .await
         .map_err(CliError::Connection)?;
+    let live = apply_objects::live_states(client, &target_objects, &GRANT_KIND).await?;
 
     let to_create: BTreeSet<_> = target_ids.difference(&existing).cloned().collect();
     client
@@ -89,7 +90,7 @@ pub async fn plan(
 
         if existing.contains(&obj_id) {
             apply_objects::reconcile_grants_and_comments(
-                client,
+                live.get(&obj_id),
                 executor,
                 &obj_id,
                 typed_obj,
@@ -114,7 +115,7 @@ pub async fn plan(
             executor.execute_sql(index).await?;
         }
         apply_objects::reconcile_grants_and_comments(
-            client,
+            live.get(&obj_id),
             executor,
             &obj_id,
             typed_obj,

@@ -16,7 +16,7 @@ use crate::cli::executor::ObjectAction;
 use crate::cli::executor::{
     ApplyPlan, ApplyResult, DeploymentExecutor, ObjectResult, compile_apply_project_and_connect,
 };
-use crate::client::Client;
+use crate::client::{Client, ObjectState};
 use crate::config::Settings;
 use crate::project;
 use crate::project::ast::Statement;
@@ -51,6 +51,7 @@ impl Connections {
     async fn handle_existing(
         &self,
         client: &Client,
+        live: Option<&ObjectState>,
         executor: &DeploymentExecutor<'_>,
         obj_id: &ObjectId,
         typed_obj: &compiled::DatabaseObject,
@@ -108,7 +109,7 @@ impl Connections {
         };
 
         apply_objects::reconcile_grants_and_comments(
-            client,
+            live,
             executor,
             obj_id,
             typed_obj,
@@ -121,7 +122,7 @@ impl Connections {
 
     async fn handle_new(
         &self,
-        client: &Client,
+        live: Option<&ObjectState>,
         executor: &DeploymentExecutor<'_>,
         obj_id: &ObjectId,
         typed_obj: &compiled::DatabaseObject,
@@ -138,7 +139,7 @@ impl Connections {
         executor.execute_sql(&resolved_stmt).await?;
 
         apply_objects::reconcile_grants_and_comments(
-            client,
+            live,
             executor,
             obj_id,
             typed_obj,
@@ -179,6 +180,7 @@ pub async fn plan(
         .check_catalog_objects_exist(&target_ids, GRANT_KIND.catalog_table())
         .await
         .map_err(CliError::Connection)?;
+    let live = apply_objects::live_states(client, &target_objects, &GRANT_KIND).await?;
 
     let schemas: BTreeSet<_> = target_objects
         .iter()
@@ -200,11 +202,11 @@ pub async fn plan(
         executor.take_statements();
         let action = if existing.contains(&obj_id) {
             connections
-                .handle_existing(client, executor, &obj_id, typed_obj)
+                .handle_existing(client, live.get(&obj_id), executor, &obj_id, typed_obj)
                 .await?
         } else {
             connections
-                .handle_new(client, executor, &obj_id, typed_obj)
+                .handle_new(live.get(&obj_id), executor, &obj_id, typed_obj)
                 .await?
         };
         results.push(ObjectResult {
