@@ -22,6 +22,8 @@ vi.mock("@sentry/react", async (importOriginal) => {
     init: (options: Sentry.BrowserOptions) =>
       actual.init({
         ...options,
+        // Unit tests may build with Sentry disabled, which would send nothing.
+        enabled: true,
         transport: () => ({
           send: async ([, items]) => {
             for (const [header, payload] of items) {
