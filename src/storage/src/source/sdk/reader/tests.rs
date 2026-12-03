@@ -556,3 +556,135 @@ async fn oversized_offset_stalls_the_source() {
         "no part of the oversized offset is sent"
     );
 }
+
+/// A connector whose reader's first `failures` probes fail transiently, and whose snapshot of its
+/// one table finishes only after those failures.
+#[derive(Debug)]
+struct FlakyProbes {
+    /// Lends its info, which no test here depends on.
+    mock: MockConnector,
+    failures: u32,
+}
+
+#[async_trait]
+impl SourceConnector for FlakyProbes {
+    fn info(&self) -> &ConnectorInfo {
+        self.mock.info()
+    }
+
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        Err(ConnectorError::transient("not used"))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        Ok(Offset(2))
+    }
+
+    async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        Ok(Box::new(FlakyProbesReader {
+            failures: self.failures,
+            probes: Mutex::new(0),
+            failed: Notify::new(),
+        }))
+    }
+}
+
+struct FlakyProbesReader {
+    failures: u32,
+    probes: Mutex<u32>,
+    /// Notified once every planned failure has happened.
+    failed: Notify,
+}
+
+#[async_trait]
+impl SourceReader for FlakyProbesReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        let mut probes = self.probes.lock().expect("lock poisoned");
+        *probes += 1;
+        if *probes <= self.failures {
+            return Err(ConnectorError::transient("the probe timed out"));
+        }
+        self.failed.notify_one();
+        Ok(Offset(2))
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        self.failed.notified().await;
+        let SnapshotTable { table, frontier } = tables[0];
+        out.start(table, frontier).await?;
+        out.rows(
+            table,
+            vec![SdkRow(vec![Value::Int64(1), Value::Text("a".into())])],
+        )
+        .await?;
+        out.finish(table).await
+    }
+
+    async fn stream(
+        &self,
+        _: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
+        out.progress(Offset(2)).await?;
+        std::future::pending().await
+    }
+}
+
+fn flaky_probes(failures: u32) -> Harness {
+    let connector = FlakyProbes {
+        mock: MockConnector::new(MockUpstream::new(SnapshotMode::ExactAt)),
+        failures,
+    };
+    let tables = vec![plan(0, upsert_table(), Offset(1), true)];
+    Harness::start_with(Box::new(connector), Events::channel(), 1 << 30, tables)
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn transient_probe_failures_keep_the_snapshot() {
+    let mut harness = flaky_probes(TOLERATED_PROBE_FAILURES);
+    let events = harness
+        .until(|e| matches!(e, Event::SnapshotDone { output: 0 }))
+        .await;
+    assert_eq!(updates(&events), vec![(0, upsert_shown(1, "a"), 0, 1)]);
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn failing_probes_restart_the_source() {
+    let mut harness = flaky_probes(TOLERATED_PROBE_FAILURES + 1);
+    let events = harness.until(|e| matches!(e, Event::Failed(_))).await;
+    assert!(
+        matches!(events.last(), Some(Event::Failed(SdkError::Transient(_)))),
+        "{:?}",
+        events.last()
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::SnapshotDone { .. })),
+        "the snapshot waits for a successful probe"
+    );
+}

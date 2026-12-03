@@ -542,16 +542,35 @@ async fn revalidate(
     }
 }
 
+/// Consecutive transient probe failures a reader rides out before it fails.
+///
+/// A missed probe only delays the next timestamp binding, while failing restarts the dataflow and
+/// every snapshot in flight with it. Probes that keep failing still restart the source, because
+/// without them its frontier stops advancing with no error to show for it.
+const TOLERATED_PROBE_FAILURES: u32 = 10;
+
 async fn probe_reader(
     connector: &'static dyn SourceConnector,
     reader: &dyn SourceReader,
     mut ticker: Ticker<impl Fn() -> Duration>,
     probes: &watch::Sender<Option<Probe<MzOffset>>>,
 ) -> Result<Infallible, ConnectorError> {
+    let mut failures = 0;
     loop {
         let probe_ts = ticker.tick().await;
-        let frontier = catch_connector_panic(connector, reader.upstream_frontier()).await?;
-        send_probe(probes, probe_ts, frontier);
+        match catch_connector_panic(connector, reader.upstream_frontier()).await {
+            Ok(frontier) => {
+                failures = 0;
+                send_probe(probes, probe_ts, frontier);
+            }
+            Err(error)
+                if error.kind() == ErrorKind::Transient && failures < TOLERATED_PROBE_FAILURES =>
+            {
+                failures += 1;
+                tracing::warn!(%error, failures, "probing the upstream frontier failed");
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
