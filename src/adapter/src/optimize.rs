@@ -253,6 +253,7 @@ impl From<&OptimizerConfig> for mz_sql::plan::HirToMirConfig {
             enable_simplify_from_less_existence: config
                 .features
                 .enable_simplify_from_less_existence,
+            enable_fuse_table_func_aggregates: config.features.enable_fuse_table_func_aggregates,
         }
     }
 }

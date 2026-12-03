@@ -560,6 +560,37 @@ fn unary_samples() -> Vec<Sample<UnaryFunc>> {
             list_type(SqlScalarType::Int32),
         ),
         unary(
+            TableFuncAgg::new(TableFuncAggParts {
+                table_func: crate::TableFunc::UnnestList {
+                    el_typ: SqlScalarType::Int32,
+                },
+                captures: 1,
+                args: vec![MirScalarExpr::column(0)],
+                predicates: vec![],
+                aggregate: crate::AggregateFunc::MaxInt32,
+                distinct: false,
+                expr: MirScalarExpr::column(1),
+                return_ty: SqlScalarType::Int32.nullable(true),
+            }),
+            list_type(SqlScalarType::Int32),
+        ),
+        unary(
+            TableFuncAgg::new(TableFuncAggParts {
+                table_func: crate::TableFunc::UnnestList {
+                    el_typ: SqlScalarType::Int32,
+                },
+                captures: 1,
+                args: vec![MirScalarExpr::column(0)],
+                predicates: vec![],
+                aggregate: crate::AggregateFunc::Count,
+                distinct: false,
+                expr: MirScalarExpr::column(1),
+                return_ty: SqlScalarType::Int64.nullable(false),
+            }),
+            list_type(SqlScalarType::Int32),
+        )
+        .labeled("count"),
+        unary(
             CastMapToString {
                 ty: map_type(SqlScalarType::Int32),
             },

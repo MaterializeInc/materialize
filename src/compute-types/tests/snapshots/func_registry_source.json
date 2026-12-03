@@ -570,6 +570,8 @@
     "sqrt_float64": {"display":"sqrtf64","sqlfunc_decl":"#[sqlfunc(sqlname = \"sqrtf64\")] fn sqrt_float64(a: f64) -> Result<f64, EvalError>","body_fingerprint":"a013822444a610c5"},
     "sqrt_numeric": {"display":"sqrtnumeric","sqlfunc_decl":"#[sqlfunc(sqlname = \"sqrtnumeric\")] fn sqrt_numeric(mut a: Numeric) -> Result<Numeric, EvalError>","body_fingerprint":"55d26a4e66b733b0"},
     "step_mz_timestamp": {"display":"step_mz_timestamp","sqlfunc_decl":"#[sqlfunc(sqlname = \"step_mz_timestamp\", preserves_uniqueness = true, is_monotone = true)] fn step_mz_timestamp(a: Timestamp) -> Result<Timestamp, EvalError>","body_fingerprint":"cc1e14a8675fe82f"},
+    "table_func_agg": {"display":"table_func_agg[max over unnest_list]","sqlfunc_decl":null,"body_fingerprint":null},
+    "table_func_agg[count]": {"display":"table_func_agg[count over unnest_list]","sqlfunc_decl":null,"body_fingerprint":null},
     "tan": {"display":"tan","sqlfunc_decl":"#[sqlfunc] fn tan(a: f64) -> Result<f64, EvalError>","body_fingerprint":"703eab7ab7cb2dac"},
     "tanh": {"display":"tanh","sqlfunc_decl":"#[sqlfunc] fn tanh(a: f64) -> f64","body_fingerprint":"3d605983be947ee2"},
     "timezone_time": {"display":"timezone_UTC_t","sqlfunc_decl":"#[sqlfunc(TimezoneTime, skip_display = true)] fn timezone_time(&self, a: NaiveTime) -> NaiveTime","body_fingerprint":"7c54b096e0e3e466"},
