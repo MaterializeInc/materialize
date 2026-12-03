@@ -235,11 +235,6 @@ IGNORE_RE = re.compile(
     | cannot\ load\ unknown\ system\ parameter
     # Occurs in Orchestratord test when restarting
     | comm="containerd"\ exe="/usr/local/bin/containerd"\ sig=11
-    # TODO: Reenable when https://linear.app/materializeinc/issue/SQL-402 is fixed
-    | limits-materialized-.* \| .* very\ slow\ coordinator\ message
-    | zippy-materialized.* \| .* very\ slow\ coordinator\ message
-    | sqlsmith-mz.* \| .* very\ slow\ coordinator\ message
-    | sqlsmith-mz.* \| .* panicked\ at\ src/ore/src/overflowing.rs.*\ Overflow
     # Expected on AWS in RQG because of build
     | comm="check"\ exe="/usr/bin/qemu-
     # Handled by panic already
