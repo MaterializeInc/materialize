@@ -75,3 +75,17 @@ ParseComplete
 BindComplete
 CommandComplete {"tag":"SELECT 0"}
 ReadyForQuery {"status":"I"}
+
+# After an unsynced Parse, a multi-statement query still runs as an implicit
+# transaction block.
+send
+Parse {"query": "SELECT 1"}
+Query {"query": "DROP TABLE IF EXISTS missing; DROP TABLE IF EXISTS missing"}
+----
+
+until
+ReadyForQuery
+----
+ParseComplete
+ErrorResponse {"fields":[{"typ":"S","value":"ERROR"},{"typ":"C","value":"25001"},{"typ":"M","value":"DROP TABLE IF EXISTS missing cannot be run inside a transaction block"}]}
+ReadyForQuery {"status":"I"}
