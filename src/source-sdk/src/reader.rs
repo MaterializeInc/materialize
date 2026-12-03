@@ -68,6 +68,13 @@ pub trait SourceReader: Send + Sync {
     /// Frontiers never decrease, but calls may be skipped, and Materialize never calls this in
     /// read-only mode. Correctness must not depend on it: a new reader resumes from the frontier
     /// passed to `stream`, not from the last one acknowledged here.
+    ///
+    /// NOTE: The frontier covers only this reader's tables. A table being added to the source has
+    /// a snapshot frontier pinned at `CREATE TABLE`, which can be below `frontier`, and the next
+    /// reader streams that table from its pinned frontier. A connector that releases upstream
+    /// history here can therefore release changes that reader needs. Until Materialize holds
+    /// acknowledgements for pending tables, such a connector must keep history it can still be
+    /// asked for (design doc, open question 11).
     async fn committed(&self, frontier: Offset) -> Result<(), ConnectorError> {
         let _ = frontier;
         Ok(())

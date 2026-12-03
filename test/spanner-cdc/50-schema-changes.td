@@ -79,7 +79,7 @@ INSERT INTO Albums (album_id, title) VALUES (3, 'third')
 UPDATE Other SET v = 2 WHERE id = 1
 
 ! SELECT * FROM albums
-contains:no longer has column label
+contains:upstream column label was dropped
 
 # The other tables keep ingesting, including in the same transactions.
 > SELECT * FROM other
@@ -98,7 +98,7 @@ UPDATE Albums SET title = 'first again' WHERE album_id = 1
 
 # The error is definite: later writes to the table do not clear it.
 ! SELECT * FROM albums
-contains:no longer has column label
+contains:upstream column label was dropped
 
 # Changing a column's type errors that table too.
 $ spanner-ddl name=spanner

@@ -4232,6 +4232,15 @@
       "dyncfg": true
     },
     {
+      "name": "storage_source_sdk_max_offset_bytes",
+      "typeName": "unsigned integer",
+      "default": "1073741824",
+      "description": "The most bytes of changes a Source SDK source buffers for one upstream offset.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "storage_statistics_collection_interval",
       "typeName": "duration",
       "default": "10 s",

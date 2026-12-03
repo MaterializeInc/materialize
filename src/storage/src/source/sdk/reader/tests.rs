@@ -11,11 +11,12 @@
 
 use mz_ore::now::SYSTEM_TIME;
 use mz_repr::Datum;
-use mz_source_sdk::SnapshotMode;
-use mz_source_sdk::catalog::{ChangeShape, Details, TableDesc, TableRef};
+use mz_source_sdk::catalog::{ChangeShape, Details, Discovery, TableDesc, TableRef};
 use mz_source_sdk::testkit::Mutation;
 use mz_source_sdk::testkit::mock::{Fault, MockConnector, MockUpstream};
 use mz_source_sdk::types::{DataType, Key, Value};
+use mz_source_sdk::{ConnectorInfo, SnapshotMode};
+use tokio::sync::Notify;
 
 use super::*;
 
@@ -45,6 +46,19 @@ fn differential_table() -> TableDesc {
         columns: vec![Column {
             name: "x".into(),
             ty: DataType::Int64,
+            nullable: false,
+        }],
+        shape: ChangeShape::Differential { key: None },
+        details: Details::default(),
+    }
+}
+
+fn differential_text_table() -> TableDesc {
+    TableDesc {
+        reference: TableRef(vec!["dt".into()]),
+        columns: vec![Column {
+            name: "s".into(),
+            ty: DataType::Text,
             nullable: false,
         }],
         shape: ChangeShape::Differential { key: None },
@@ -104,8 +118,16 @@ impl Harness {
         if let Some(fault) = fault {
             connector = connector.with_fault(fault);
         }
-        let connector: &'static dyn SourceConnector = Box::leak(Box::new(connector));
-        let (events, rx) = Events::channel();
+        Self::start_with(Box::new(connector), Events::channel(), 1 << 30, tables)
+    }
+
+    fn start_with(
+        connector: Box<dyn SourceConnector>,
+        (events, rx): (Events, mpsc::UnboundedReceiver<Envelope>),
+        max_offset_bytes: usize,
+        tables: Vec<TablePlan>,
+    ) -> Self {
+        let connector: &'static dyn SourceConnector = Box::leak(connector);
         let (probes_tx, probes) = watch::channel(None);
         let (committed_tx, committed) = watch::channel(None);
         let (read_only_tx, read_only) = watch::channel(false);
@@ -115,6 +137,7 @@ impl Harness {
             source: Config::new(),
             tables,
             timestamp_interval: Duration::from_millis(10),
+            max_offset_bytes,
             now: SYSTEM_TIME.clone(),
             probes: probes_tx,
             committed,
@@ -162,11 +185,10 @@ impl Harness {
 fn updates(events: &[Event]) -> Vec<(usize, String, u64, i64)> {
     let mut updates = vec![];
     for event in events {
-        if let Event::Data {
-            output,
-            updates: data,
-        } = event
-        {
+        let Event::Data(batches) = event else {
+            continue;
+        };
+        for (output, data) in batches {
             for (message, time, diff) in data {
                 let message = message.as_ref().expect("no row errors");
                 let shown = if message.key.iter().next().is_none() {
@@ -312,5 +334,173 @@ async fn no_tables_probe_the_connector() {
     assert_eq!(
         probe.upstream_frontier,
         Antichain::from_elem(MzOffset::from(at.0 + 1))
+    );
+}
+
+/// The offset at which [`FlushInterrupted`] changes both of its differential tables.
+const AT: Offset = Offset(5);
+
+/// A connector whose stream changes outputs 0 and 1 at [`AT`], and whose snapshot of output 2
+/// fails with a definite error for that table once the stream has started to flush [`AT`].
+#[derive(Debug)]
+struct FlushInterrupted {
+    /// Lends its info, which no test here depends on.
+    mock: MockConnector,
+    /// The length of the text output 1 receives.
+    big: usize,
+}
+
+#[async_trait]
+impl SourceConnector for FlushInterrupted {
+    fn info(&self) -> &ConnectorInfo {
+        self.mock.info()
+    }
+
+    async fn check_connection(&self, _: &Config) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(&self, _: &Config, _: &Config) -> Result<Discovery, ConnectorError> {
+        Err(ConnectorError::transient("not used"))
+    }
+
+    async fn upstream_frontier(&self, _: &Config, _: &Config) -> Result<Offset, ConnectorError> {
+        Ok(Offset(AT.0 + 1))
+    }
+
+    async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        Ok(Box::new(FlushInterruptedReader {
+            flushing: Notify::new(),
+            big: self.big,
+        }))
+    }
+}
+
+struct FlushInterruptedReader {
+    flushing: Notify,
+    big: usize,
+}
+
+#[async_trait]
+impl SourceReader for FlushInterruptedReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Ok(Offset(AT.0 + 1))
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        _: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        self.flushing.notified().await;
+        Err(ConnectorError::definite("the upstream table was dropped").for_table(tables[0].table))
+    }
+
+    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+        if from <= AT {
+            let changes = vec![
+                Change {
+                    table: TableId(0),
+                    kind: ChangeKind::Insert(SdkRow(vec![Value::Int64(7)])),
+                },
+                Change {
+                    table: TableId(1),
+                    kind: ChangeKind::Insert(SdkRow(vec![Value::Text("x".repeat(self.big))])),
+                },
+            ];
+            out.changes(AT, changes).await?;
+        }
+        // The snapshot fails as soon as `progress` blocks while flushing `AT`.
+        self.flushing.notify_one();
+        out.progress(Offset(AT.0 + 1)).await?;
+        std::future::pending().await
+    }
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn definite_error_mid_flush_sends_no_offset_twice() {
+    let big = 1 << 20;
+    let connector = FlushInterrupted {
+        mock: MockConnector::new(MockUpstream::new(SnapshotMode::ExactAt)),
+        big,
+    };
+    let tables = vec![
+        plan(0, differential_table(), Offset(1), false),
+        plan(1, differential_text_table(), Offset(1), false),
+        plan(2, upsert_table(), Offset(1), true),
+    ];
+    // Leave room for output 0's change at `AT`, but not for output 1's.
+    let (events, rx) = Events::channel();
+    let held = Arc::clone(&events.in_flight)
+        .acquire_many_owned(u32::try_from(MAX_IN_FLIGHT_BYTES - (64 << 10)).unwrap())
+        .await
+        .unwrap();
+    let mut harness = Harness::start_with(Box::new(connector), (events, rx), 1 << 30, tables);
+
+    let mut events = harness.until(|e| matches!(e, Event::Seal { .. })).await;
+    assert!(matches!(events.last(), Some(Event::Seal { output: 2, .. })));
+    // The reader reopens for outputs 0 and 1, from before `AT`.
+    drop(held);
+    events.extend(
+        harness
+            .until(|e| matches!(e, Event::Frontier(f) if f.offset > AT.0))
+            .await,
+    );
+
+    let big_shown = format!("{:?}", vec![Datum::String(&"x".repeat(big))]);
+    // Long values are compared by length, to keep a failure readable.
+    let shorten = |(output, shown, time, diff): (usize, String, u64, i64)| {
+        let shown = if shown.len() > 100 {
+            format!("{} bytes", shown.len())
+        } else {
+            shown
+        };
+        (output, shown, time, diff)
+    };
+    let expected: Vec<_> = vec![
+        (0, format!("{:?}", vec![Datum::Int64(7)]), AT.0, 1),
+        (1, big_shown, AT.0, 1),
+    ]
+    .into_iter()
+    .map(shorten)
+    .collect();
+    let got: Vec<_> = updates(&events).into_iter().map(shorten).collect();
+    assert_eq!(got, expected, "every change at AT arrives once");
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn oversized_offset_stalls_the_source() {
+    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    upstream.add_table(upsert_table());
+    let from = upstream.frontier();
+    let small = upstream.commit(&[upsert(1, "a")]).unwrap();
+    let large: Vec<_> = (2..100).map(|id| upsert(id, "a value")).collect();
+    let at = upstream.commit(&large).unwrap();
+    let tables = vec![plan(0, upsert_table(), from, false)];
+    let connector = Box::new(MockConnector::new(upstream.clone()));
+    let mut harness = Harness::start_with(connector, Events::channel(), 1024, tables);
+
+    let events = harness.until(|e| matches!(e, Event::Failed(_))).await;
+    let Some(Event::Failed(SdkError::Transient(error))) = events.last() else {
+        panic!("an oversized offset is transient, got {:?}", events.last());
+    };
+    assert!(
+        error.message().contains(&format!("offset {}", at.0))
+            && error
+                .message()
+                .contains("storage_source_sdk_max_offset_bytes"),
+        "{error}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Seal { .. })),
+        "an oversized offset writes no definite error"
+    );
+    let times: BTreeSet<_> = updates(&events).into_iter().map(|u| u.2).collect();
+    assert_eq!(
+        times,
+        BTreeSet::from([small.0]),
+        "no part of the oversized offset is sent"
     );
 }

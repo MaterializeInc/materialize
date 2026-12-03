@@ -23,6 +23,7 @@ CREATE TABLE Captured (id INT64 NOT NULL, v STRING(MAX)) PRIMARY KEY (id)
 CREATE TABLE Streamed (id INT64 NOT NULL, v STRING(MAX)) PRIMARY KEY (id)
 CREATE TABLE Kept (id INT64 NOT NULL, v STRING(MAX)) PRIMARY KEY (id)
 CREATE TABLE Gone (id INT64 NOT NULL, v STRING(MAX)) PRIMARY KEY (id)
+CREATE TABLE Other (id INT64 NOT NULL) PRIMARY KEY (id)
 CREATE CHANGE STREAM cs_captured FOR Captured OPTIONS (value_capture_type = 'NEW_ROW')
 CREATE CHANGE STREAM cs_streamed FOR Streamed OPTIONS (value_capture_type = 'NEW_ROW')
 CREATE CHANGE STREAM cs_all FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')
@@ -90,9 +91,14 @@ contains:Gone
 1 a
 2 b
 
-# The stream stops watching every table, silently.
+# The stream stops watching the ingested table, silently.
+#
+# NOTE: `ALTER CHANGE STREAM cs_all DROP FOR ALL` would be the harsher case,
+# but the emulator keeps reporting the stream as FOR ALL in
+# information_schema.change_streams afterwards, while emitting nothing, so
+# re-validation cannot see it there. That case needs real Spanner.
 $ spanner-ddl name=spanner
-ALTER CHANGE STREAM cs_all DROP FOR ALL
+ALTER CHANGE STREAM cs_all SET FOR Other
 
 ! SELECT * FROM kept
 contains:is no longer tracked by change stream cs_all

@@ -376,6 +376,18 @@ pub static SQL_SERVER_SOURCE_VALIDATE_RESTORE_HISTORY: Config<bool> = Config::ne
     ParameterScope::Environment,
 );
 
+// Source SDK
+
+/// The most bytes of converted changes a Source SDK source buffers for one upstream offset, which
+/// it holds in memory until the offset is complete. A larger offset stalls the source until this
+/// is raised. It never causes a definite error, so replicas may differ.
+pub const STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES: Config<usize> = Config::new(
+    "storage_source_sdk_max_offset_bytes",
+    1 << 30,
+    "The most bytes of changes a Source SDK source buffers for one upstream offset.",
+    ParameterScope::Replica,
+);
+
 // AWS
 
 /// The AWS SDK's connect timeout on the AssumeRole prefetcher's STS calls.
@@ -628,6 +640,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&SINK_PROGRESS_SEARCH)
         .add(&SQL_SERVER_SOURCE_VALIDATE_RESTORE_HISTORY)
         .add(&STORAGE_DOWNGRADE_SINCE_DURING_FINALIZATION)
+        .add(&STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES)
         .add(&STORAGE_ROCKSDB_CLEANUP_TRIES)
         .add(&STORAGE_ROCKSDB_USE_MERGE_OPERATOR)
         .add(&STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD)

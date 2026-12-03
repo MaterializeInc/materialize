@@ -27,7 +27,12 @@ from materialize.mzcompose.services.spanner_emulator import SpannerEmulator
 from materialize.mzcompose.services.testdrive import Testdrive
 
 SERVICES = [
-    Materialized(support_external_clusterd=True),
+    # Testdrive runs ALTER SYSTEM RESET ALL at the start of every file, so the
+    # connector gate must be a startup default, not set by a setup file.
+    Materialized(
+        support_external_clusterd=True,
+        additional_system_parameter_defaults={"enabled_source_connectors": "spanner"},
+    ),
     Clusterd(),
     SpannerEmulator(),
     Testdrive(

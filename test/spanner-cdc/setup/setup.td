@@ -7,10 +7,12 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-# Runs before every file. mzcompose and `bin/environmentd --all-features`
-# already enable the generic features, but a native run started without them
-# needs these too.
+# Runs before every file. Testdrive runs ALTER SYSTEM RESET ALL at the start
+# of every file, so the connector gate must be a default environmentd started
+# with (mzcompose.py and run-local.sh say how). Fail fast if it is not.
 
-$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
-ALTER SYSTEM SET enabled_source_connectors = 'spanner'
-ALTER SYSTEM SET enable_logical_compaction_window = true
+$ set-max-tries max-tries=1
+
+> CREATE CONNECTION gate_check TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', EMULATOR HOST = 'localhost:1') WITH (VALIDATE = false)
+
+> DROP CONNECTION gate_check

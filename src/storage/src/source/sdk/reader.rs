@@ -14,10 +14,11 @@
 //! [`mz_source_sdk::validate`], convert values, and send the operator [`Event`]s through a channel
 //! whose byte bound is the backpressure that writer calls await.
 //!
-//! A stream's changes are buffered until their offset is complete, so the operator never sees a
-//! partial offset. That makes the sent frontier an exact resume point for a new reader, and lets
-//! the writer keep only the last change to each `Upsert` key within an offset, which the upsert
-//! operator could not order because the changes share a time.
+//! A stream's changes are buffered until their offset is complete, then sent for every export as
+//! one event, so the operator never sees a partial offset. That makes the sent frontier an exact
+//! resume point for a new reader, and lets the writer keep only the last change to each `Upsert`
+//! key within an offset, which the upsert operator could not order because the changes share a
+//! time. One offset's buffered changes are bounded by `storage_source_sdk_max_offset_bytes`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -37,6 +38,7 @@ use mz_source_sdk::{
     ReaderTable, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader, TableId,
 };
 use mz_storage_types::connections::sdk::catch_connector_panic;
+use mz_storage_types::dyncfgs::STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES;
 use mz_storage_types::errors::{DataflowError, SourceError, SourceErrorDetails};
 use mz_storage_types::sources::{MzOffset, SdkSourceExportDetails};
 use timely::progress::Antichain;
@@ -53,11 +55,15 @@ const MAX_IN_FLIGHT_BYTES: usize = 64 << 20;
 /// An update to one export.
 pub(super) type Update = (Result<SourceMessage, DataflowError>, MzOffset, Diff);
 
+/// Updates to the exports, by output index.
+pub(super) type Batches = Vec<(usize, Vec<Update>)>;
+
 /// What the reader task tells the operator, in order.
 #[derive(Debug)]
 pub(super) enum Event {
-    /// Updates to the export at `output`, at its snapshot time or at complete offsets.
-    Data { output: usize, updates: Vec<Update> },
+    /// Updates at their export's snapshot time or at complete offsets. A stream offset's updates
+    /// to every export arrive in one event.
+    Data(Batches),
     /// The connector started serving data.
     Running,
     /// The snapshot of the export at `output` is complete.
@@ -100,21 +106,26 @@ impl Events {
         (events, rx)
     }
 
-    /// Sends `updates`, waiting while the operator is too far behind.
-    async fn data(&self, output: usize, updates: Vec<Update>) {
-        if updates.is_empty() {
+    /// Sends `batches` as one event, waiting while the operator is too far behind.
+    ///
+    /// Cancelling the returned future sends nothing, so a stream offset is never split.
+    async fn data(&self, mut batches: Batches) {
+        batches.retain(|(_, updates)| !updates.is_empty());
+        if batches.is_empty() {
             return;
         }
-        let bytes: usize = updates.iter().map(FuelSize::fuel_size).sum();
+        let bytes: usize = batches
+            .iter()
+            .flat_map(|(_, updates)| updates)
+            .map(FuelSize::fuel_size)
+            .sum();
         let permits = u32::try_from(bytes.clamp(1, MAX_IN_FLIGHT_BYTES)).expect("bounded");
         let permit = Arc::clone(&self.in_flight)
             .acquire_many_owned(permits)
             .await
             .expect("the semaphore is never closed");
         // A closed channel means the operator is gone and the task is about to be aborted.
-        let _ = self
-            .tx
-            .send((Event::Data { output, updates }, Some(permit)));
+        let _ = self.tx.send((Event::Data(batches), Some(permit)));
     }
 
     pub fn send(&self, event: Event) {
@@ -178,6 +189,8 @@ pub(super) struct ReaderArgs {
     pub source: Config,
     pub tables: Vec<TablePlan>,
     pub timestamp_interval: Duration,
+    /// The most bytes of converted changes one offset may buffer.
+    pub max_offset_bytes: usize,
     pub now: NowFn,
     pub probes: watch::Sender<Option<Probe<MzOffset>>>,
     /// The frontier every export has durably committed through.
@@ -208,6 +221,7 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
         source,
         mut tables,
         timestamp_interval,
+        max_offset_bytes,
         now,
         probes,
         mut committed,
@@ -239,6 +253,7 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
         let session = Session {
             connector,
             events: &events,
+            max_offset_bytes,
         };
         let outcome = session
             .run(
@@ -356,6 +371,7 @@ struct Outcome {
 struct Session<'a> {
     connector: &'static dyn SourceConnector,
     events: &'a Events,
+    max_offset_bytes: usize,
 }
 
 impl Session<'_> {
@@ -399,7 +415,13 @@ impl Session<'_> {
         // does not scale to production tables. The conformance kit enforces the rule instead.
         let checker = SnapshotChecker::new(mode, &reader_tables, &requests).skip_key_check();
         let mut snapshot_out = SnapshotOut::new(checker, tables, self.events);
-        let mut change_out = ChangeOut::new(&reader_tables, from, tables, self.events);
+        let mut change_out = ChangeOut::new(
+            &reader_tables,
+            from,
+            tables,
+            self.events,
+            self.max_offset_bytes,
+        );
 
         let result = {
             let snapshot = snapshot(connector, &*reader, &requests, &mut snapshot_out);
@@ -456,8 +478,9 @@ async fn stream(
     out: &mut ChangeOut<'_>,
 ) -> Result<(), ConnectorError> {
     let result = catch_connector_panic(connector, reader.stream(from, &mut *out)).await;
-    if let Some(violation) = out.violation.take() {
-        return Err(violation);
+    // An error the connector swallowed still stops the stream.
+    if let Some(error) = out.error.take() {
+        return Err(error);
     }
     result?;
     out.end().await;
@@ -604,7 +627,7 @@ impl SnapshotWriter for SnapshotOut<'_> {
             .collect();
         match converted {
             Ok(updates) => {
-                events.data(output, updates).await;
+                events.data(vec![(output, updates)]).await;
                 Ok(())
             }
             Err(error) => Err(self.fail(error)),
@@ -638,10 +661,13 @@ struct ChangeOut<'a> {
     upserts: BTreeMap<(usize, Row), SourceMessage>,
     /// Buffered `Differential` updates by export.
     differential: BTreeMap<usize, Vec<Update>>,
+    /// The size of the buffered changes.
+    buffered_bytes: usize,
+    max_offset_bytes: usize,
     /// Every change below this frontier has been sent.
     sent: Offset,
-    /// The first contract violation, which fails every later call.
-    violation: Option<ConnectorError>,
+    /// The first error a call raised, which fails every later call.
+    error: Option<ConnectorError>,
 }
 
 struct ChangeState {
@@ -658,6 +684,7 @@ impl<'a> ChangeOut<'a> {
         from: Offset,
         tables: &[TablePlan],
         events: &'a Events,
+        max_offset_bytes: usize,
     ) -> Self {
         let tables = tables
             .iter()
@@ -678,13 +705,24 @@ impl<'a> ChangeOut<'a> {
             pending: None,
             upserts: BTreeMap::new(),
             differential: BTreeMap::new(),
+            buffered_bytes: 0,
+            max_offset_bytes,
             sent: from,
-            violation: None,
+            error: None,
         }
     }
 
     fn fail(&mut self, error: impl Into<ConnectorError>) -> ConnectorError {
-        self.violation.get_or_insert_with(|| error.into()).clone()
+        self.error.get_or_insert_with(|| error.into()).clone()
+    }
+
+    /// Fails if an earlier call failed, in case the connector swallowed that error. A failed call
+    /// can leave a partial offset buffered, which must never be flushed.
+    fn check_failed(&self) -> Result<(), ConnectorError> {
+        match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Sends every offset the checker reports complete, then the new frontier.
@@ -702,9 +740,10 @@ impl<'a> ChangeOut<'a> {
         }
     }
 
-    /// Sends the buffered changes, all at `offset`.
+    /// Sends the buffered changes, all at `offset`, as one event.
     async fn flush(&mut self, offset: Offset) {
         self.pending = None;
+        self.buffered_bytes = 0;
         let time = MzOffset::from(offset.0);
         let mut batches = std::mem::take(&mut self.differential);
         for ((output, _key), message) in std::mem::take(&mut self.upserts) {
@@ -713,9 +752,7 @@ impl<'a> ChangeOut<'a> {
                 .or_default()
                 .push((Ok(message), time, Diff::ONE));
         }
-        for (output, updates) in batches {
-            self.events.data(output, updates).await;
-        }
+        self.events.data(batches.into_iter().collect()).await;
     }
 
     /// Sends the changes of the last offset, which the end of the stream completes.
@@ -741,26 +778,40 @@ impl<'a> ChangeOut<'a> {
                 continue;
             }
             let output = state.output;
-            match kind {
-                ChangeKind::Upsert(row) => {
-                    let message = state.converter.upsert(&row)?;
-                    self.upserts.insert((output, message.key.clone()), message);
-                }
-                ChangeKind::Delete(key) => {
-                    let message = state.converter.delete(&key.0)?;
-                    self.upserts.insert((output, message.key.clone()), message);
-                }
+            let (upsert, differential) = match kind {
+                ChangeKind::Upsert(row) => (Some(state.converter.upsert(&row)?), None),
+                ChangeKind::Delete(key) => (Some(state.converter.delete(&key.0)?), None),
                 ChangeKind::Insert(row) => {
                     let message = state.converter.differential(&row)?;
-                    let updates = self.differential.entry(output).or_default();
-                    updates.push((message, time, Diff::ONE));
+                    (None, Some((message, time, Diff::ONE)))
                 }
                 ChangeKind::Retract(row) => {
                     let message = state.converter.differential(&row)?;
-                    let updates = self.differential.entry(output).or_default();
-                    updates.push((message, time, Diff::MINUS_ONE));
+                    (None, Some((message, time, Diff::MINUS_ONE)))
+                }
+            };
+            if let Some(message) = upsert {
+                self.buffered_bytes += message.fuel_size();
+                if let Some(replaced) = self.upserts.insert((output, message.key.clone()), message)
+                {
+                    self.buffered_bytes -= replaced.fuel_size();
                 }
             }
+            if let Some(update) = differential {
+                self.buffered_bytes += update.fuel_size();
+                self.differential.entry(output).or_default().push(update);
+            }
+        }
+        if self.buffered_bytes > self.max_offset_bytes {
+            let name = STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES.name();
+            return Err(ConnectorError::transient(format!(
+                "the changes at offset {} exceed {} bytes, the limit {name} sets",
+                offset.0, self.max_offset_bytes
+            ))
+            .with_hint(format!(
+                "Materialize holds one upstream transaction in memory until it is complete. \
+                 Raise {name} on a replica with the memory to spare, and the source resumes."
+            )));
         }
         Ok(())
     }
@@ -769,6 +820,7 @@ impl<'a> ChangeOut<'a> {
 #[async_trait]
 impl ChangeWriter for ChangeOut<'_> {
     async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError> {
+        self.check_failed()?;
         if let Err(violation) = self.checker.schema(table, &columns) {
             return Err(self.fail(violation));
         }
@@ -785,6 +837,7 @@ impl ChangeWriter for ChangeOut<'_> {
         offset: Offset,
         changes: Vec<Change>,
     ) -> Result<(), ConnectorError> {
+        self.check_failed()?;
         if let Err(violation) = self.checker.changes(offset, &changes) {
             return Err(self.fail(violation));
         }
@@ -799,6 +852,7 @@ impl ChangeWriter for ChangeOut<'_> {
     }
 
     async fn progress(&mut self, frontier: Offset) -> Result<(), ConnectorError> {
+        self.check_failed()?;
         if let Err(violation) = self.checker.progress(frontier) {
             return Err(self.fail(violation));
         }

@@ -31,6 +31,7 @@ use mz_source_sdk::config::Config;
 use mz_source_sdk::{ConnectorError, Offset, SnapshotMode};
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::connections::sdk::{SdkOptions, lookup_connector, resolve_options};
+use mz_storage_types::dyncfgs::STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::{
     MzOffset, SdkSourceConnection, SdkSourceExportDetails, SourceExportDetails, SourceTimestamp,
@@ -253,6 +254,8 @@ impl SourceRender for SdkSourceConnection {
                 let task_events = events.clone();
                 let resolve = resolve_args(config.config.connection_context.clone(), self, tables);
                 let timestamp_interval = config.timestamp_interval;
+                let max_offset_bytes =
+                    STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES.get(config.config.config_set());
                 let now = config.now_fn.clone();
                 let read_only = config.read_only_rx.clone();
                 let _reader = mz_ore::task::spawn(|| format!("sdk_reader:{}", config.id), {
@@ -265,6 +268,7 @@ impl SourceRender for SdkSourceConnection {
                                     source,
                                     tables,
                                     timestamp_interval,
+                                    max_offset_bytes,
                                     now,
                                     probes: probe_tx,
                                     committed: committed_rx,
@@ -302,8 +306,10 @@ impl SourceRender for SdkSourceConnection {
                                 )));
                             };
                             match event {
-                                Event::Data { output, updates } => {
-                                    operator.data(output, updates).await
+                                Event::Data(batches) => {
+                                    for (output, updates) in batches {
+                                        operator.data(output, updates).await;
+                                    }
                                 }
                                 Event::Running => {
                                     let ids = operator.live_ids().map(Some);
@@ -485,17 +491,16 @@ impl Operator<'_> {
     }
 
     /// Emits `error` as the last update of the export at `output` and drops its capabilities.
-    ///
-    /// The time must be one remap binds while the other exports keep running, and at or past the
-    /// export's resume upper, below which the persist sink drops updates as already written.
     async fn seal(&mut self, output: usize, offset: MzOffset, error: DataflowError) {
-        self.exports[output].state = ExportState::Sealed;
+        let export = &mut self.exports[output];
+        let state = std::mem::replace(&mut export.state, ExportState::Sealed);
         if !self.data_caps[output].is_empty() {
-            let time = match self.exports[output].resume_upper.as_option() {
-                Some(upper) => std::cmp::max(offset, *upper),
-                None => offset,
-            };
-            let time = std::cmp::max(time, *self.data_caps[output][0].time());
+            let time = seal_time(
+                state,
+                offset,
+                export.resume_upper.as_option().copied(),
+                *self.data_caps[output][0].time(),
+            );
             self.data_outputs
                 .give(
                     output,
@@ -568,9 +573,68 @@ impl Operator<'_> {
     }
 }
 
+/// The time to emit an export's definite error at, given its state before sealing, the offset the
+/// reader reported the error at, its resume upper, and its capability.
+///
+/// An export still snapshotting seals at its snapshot time, so the error becomes visible with the
+/// partial snapshot, never after it. Any other export seals at a time remap binds while the other
+/// exports keep running, and at or past its resume upper, below which the persist sink drops
+/// updates as already written.
+fn seal_time(
+    state: ExportState,
+    offset: MzOffset,
+    resume_upper: Option<MzOffset>,
+    cap: MzOffset,
+) -> MzOffset {
+    let time = match (state, resume_upper) {
+        (ExportState::Snapshotting { .. }, _) => MzOffset::minimum(),
+        (_, Some(upper)) => std::cmp::max(offset, upper),
+        (_, None) => offset,
+    };
+    std::cmp::max(time, cap)
+}
+
 /// Downgrades `caps` to `time` unless they are empty or already beyond it.
 fn downgrade(caps: &mut CapabilitySet<MzOffset>, time: MzOffset) {
     if !caps.is_empty() && *caps[0].time() < time {
         caps.downgrade([&time]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn seal_time_keeps_partial_snapshots_invisible() {
+        let at = MzOffset::from;
+        let floor = at(100);
+        // A table sealed mid-snapshot gets its error at the snapshot's time, next to the rows it
+        // already emitted, whatever offset the stream had reached.
+        assert_eq!(
+            seal_time(
+                ExportState::Snapshotting { floor },
+                at(500),
+                Some(at(0)),
+                at(0)
+            ),
+            at(0)
+        );
+        // A streaming table seals at the reported offset, but never below its resume upper or
+        // its capability.
+        let streaming = ExportState::Streaming { floor };
+        assert_eq!(
+            seal_time(streaming, at(500), Some(at(200)), at(300)),
+            at(500)
+        );
+        assert_eq!(
+            seal_time(streaming, at(150), Some(at(200)), at(100)),
+            at(200)
+        );
+        assert_eq!(
+            seal_time(streaming, at(150), Some(at(100)), at(300)),
+            at(300)
+        );
+        assert_eq!(seal_time(streaming, at(150), None, at(100)), at(150));
     }
 }

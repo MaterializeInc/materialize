@@ -12,12 +12,15 @@
 # run-local.sh: run the Spanner source tests with native Materialize and
 # testdrive, and the Cloud Spanner emulator in Docker.
 #
-# Start Materialize first, with all features, in another terminal:
+# Start Materialize first, with all features and the connector gate on, in
+# another terminal. The gate must be a startup default, because testdrive
+# resets system variables at the start of every file:
 #
 #   CARGO_TARGET_DIR=~/work/code/materialize/target \
 #   bin/environmentd --optimized --reset \
 #     --postgres=postgres://root@localhost:26257/source_sdk \
-#     -- --all-features --unsafe-mode
+#     -- --all-features --unsafe-mode \
+#     --system-parameter-default=enabled_source_connectors=spanner
 #
 # and build testdrive:
 #

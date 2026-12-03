@@ -16,6 +16,7 @@
 //! both wire forms through [`Wire`], so a row read by a snapshot compares equal
 //! to the same row read from a change stream.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -336,12 +337,26 @@ fn parse_date(s: &str) -> Result<i32, String> {
 
 /// Parses an RFC 3339 timestamp (`Z` or `+00:00`, up to nanoseconds).
 pub(crate) fn parse_timestamp(s: &str) -> Result<Timestamp, String> {
-    let ts = DateTime::parse_from_rfc3339(s).map_err(|e| format!("invalid timestamp {s}: {e}"))?;
+    let ts = DateTime::parse_from_rfc3339(&pad_year(s))
+        .map_err(|e| format!("invalid timestamp {s}: {e}"))?;
     Ok(Timestamp {
         seconds: ts.timestamp(),
         // chrono reports a leap second as a nanosecond count past one second.
         nanos: ts.timestamp_subsec_nanos().min(999_999_999),
     })
+}
+
+/// Zero-pads a leading year of fewer than four digits, which RFC 3339 requires.
+///
+/// NOTE: The emulator writes years before 1000 unpadded in change records
+/// (`1-01-01T00:00:00Z`), while its query results pad them.
+fn pad_year(s: &str) -> Cow<'_, str> {
+    match s.find('-') {
+        Some(n @ 1..4) if s[..n].bytes().all(|b| b.is_ascii_digit()) => {
+            Cow::Owned(format!("{:0>4}{}", &s[..n], &s[n..]))
+        }
+        _ => Cow::Borrowed(s),
+    }
 }
 
 /// Parses the `8-4-4-4-12` hexadecimal form Spanner uses for UUIDs.
@@ -579,6 +594,20 @@ mod tests {
             ),
             ts(1704067200, 123456000)
         );
+        // The emulator's change records leave years before 1000 unpadded.
+        assert_eq!(
+            j(&DataType::TimestampTz, json!("1-01-01T00:00:00Z")),
+            ts(-62135596800, 0)
+        );
+        assert_eq!(
+            j(&DataType::TimestampTz, json!("999-12-31T23:59:59.5Z")),
+            ts(-30610224001, 500000000)
+        );
+        assert_eq!(
+            j(&DataType::Date, json!("1-01-01")),
+            Value::Date(Date { days: -719162 })
+        );
+        assert!(decode(&DataType::TimestampTz, &json!("-01-01T00:00:00Z")).is_err());
         // The emulator writes this sentinel for commit timestamp columns in
         // INSERT records. It is a valid timestamp, so it decodes as one.
         assert_eq!(

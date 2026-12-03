@@ -659,6 +659,10 @@ streams. It would reuse this crate's type system and error model, but not the re
 - An `ExactAt` table's snapshot must be readable at its pinned frontier. For Spanner, the snapshot
   must finish within the database's `version_retention_period` (default 1 hour) after the table is
   created.
+- One upstream offset (for Spanner, one commit timestamp) must fit in memory. The adapter holds an
+  offset's converted changes until the offset is complete, up to `storage_source_sdk_max_offset_bytes`
+  (default 1 GiB). A larger offset stalls the source until the bound is raised. Spanner limits a
+  commit to 100 MB, well below the default.
 
 ### Spanner on the SDK
 
@@ -901,3 +905,10 @@ definite). The kit's own tests show it fails every one, at the check and rule th
 10. **Credentials reuse.** Spanner reuses `CREATE CONNECTION ... TO GCP`, which needs a public
     credentials accessor in `src/storage-types/src/connections/gcp.rs` and does not support
     workload identity. Is a service-account key acceptable for preview?
+11. **`committed()` can outrun a new table's snapshot frontier.** `CREATE TABLE ... FROM SOURCE`
+    pins the table's snapshot frontier at purification, but the running reader keeps acknowledging
+    frontiers of the existing tables until the dataflow restarts with the new one. A connector that
+    releases upstream history on `committed()` (a replication slot, for example) can release what
+    the new table's stream needs, and the restarted reader then fails. Spanner does not implement
+    `committed()`. Options: hold acknowledgements at or below the least pinned frontier of tables
+    pending creation, or re-pin the frontier when the table first renders.

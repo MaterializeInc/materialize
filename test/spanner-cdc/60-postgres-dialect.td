@@ -28,7 +28,11 @@ INSERT INTO stock (item_id, qty) VALUES (1, 10), (2, 0)
 
 > CREATE TABLE items FROM SOURCE spanner_pg_src (REFERENCE "items")
 
-> CREATE TABLE stock FROM SOURCE spanner_pg_src (REFERENCE "public"."stock")
+# References leave out the default schema, which is public in this dialect.
+! CREATE TABLE stock FROM SOURCE spanner_pg_src (REFERENCE "public"."stock")
+contains:reference to public.stock not found in source
+
+> CREATE TABLE stock FROM SOURCE spanner_pg_src (REFERENCE "stock")
 
 > SELECT name, nullable, type FROM mz_columns WHERE id = (SELECT id FROM mz_tables WHERE name = 'items') ORDER BY position
 id false bigint
@@ -42,8 +46,10 @@ raw true bytea
 d true date
 f true "double precision"
 
+# Timestamps round to the microsecond, as in 30-types.td. testdrive prints
+# bytea one escape per byte.
 > SELECT * FROM items
-1 widget 12.5 {a,b} true "2024-01-01 00:00:00.123456 UTC" "{\"k\":[1,null]}" "\\x00ff" 2024-02-29 -0.5
+1 widget 12.5 {a,b} true "2024-01-01 00:00:00.123457 UTC" "{\"k\":[1,null]}" "\\x00\\xff" 2024-02-29 -0.5
 2 <null> <null> <null> <null> <null> <null> <null> <null> <null>
 
 > SELECT * FROM stock
