@@ -43,6 +43,10 @@ time. A newer automatic run still supersedes an older one on the same PR.
   `inputs` (or build mzbuild images) take part in a PR-triggered nightly. A
   command-only step without inputs is trimmed out and will not run, so labeling a
   PR to exercise such a step has no effect.
+* `ci-no-nightly`: don't trigger Nightly, neither the automatic run for changed
+  Nightly test code nor the `ci-nightly` run. Every push reruns the automatic
+  Nightly steps, so this saves the rerun once they passed on an earlier push.
+  The PR stays mergeable, so only set it when Nightly coverage is not needed.
 * `ci-antithesis`: also build the x86_64 images that the `test/antithesis`
   harness runs, instrumented for Antithesis, and push them to its registry.
 * `ci-no-trim`: disable input-based trimming, so the full test pipeline runs.
@@ -57,10 +61,10 @@ not for landing changes. The reduced pipeline is still uploaded before the
 failure, so any steps that do run give feedback.
 
 When labels conflict, `ci-no-build` wins and skips everything, including any
-Nightly trigger. `ci-no-test` leaves the asynchronous Nightly trigger in place,
-so combining it with `ci-nightly` still fires Nightly even though the test steps
-are skipped. `ci-no-trim` applies only to the test pipeline. A `ci-nightly` run
-is always trimmed regardless.
+Nightly trigger. `ci-no-nightly` wins over `ci-nightly`. `ci-no-test` leaves the
+asynchronous Nightly trigger in place, so combining it with `ci-nightly` still
+fires Nightly even though the test steps are skipped. `ci-no-trim` applies only
+to the test pipeline. A `ci-nightly` run is always trimmed regardless.
 
 ## Build agents
 
