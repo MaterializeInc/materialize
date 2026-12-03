@@ -143,11 +143,11 @@ export function objectExplorerReducer(
       } else {
         newExpandedSet.delete(action.key);
       }
-      return buildTreeWithFilters({
+      return {
         ...state,
         expandedNodes: newExpandedSet,
         navigateTo,
-      });
+      };
     }
   }
 }
