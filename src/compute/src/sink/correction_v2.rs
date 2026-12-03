@@ -572,6 +572,47 @@ impl<D: Data> CorrectionV2<D> {
         self.update_metrics();
     }
 
+    /// Drop all updates at times before the given `upper`, without consolidating them.
+    ///
+    /// Chunks that lie wholly before `upper` are dropped without being paged in.
+    pub fn discard_before(&mut self, upper: &Antichain<Timestamp>) {
+        if let Some(mut ready) = self.stage.flush() {
+            self.route(&mut ready);
+        }
+
+        let peeled = self.chain.peel(upper.borrow());
+        if PartialOrder::less_than(&self.boundary, upper) {
+            self.boundary = upper.clone();
+        }
+
+        // Every chain outside the bucket chain holds only times below the boundary, but the
+        // boundary can be beyond `upper`, so each is split rather than dropped whole.
+        let mut candidates: Vec<Chain<D>> = Vec::new();
+        for bucket in peeled {
+            candidates.extend(bucket.into_chains());
+        }
+        candidates.append(&mut self.pending_low);
+        let emitted = std::mem::replace(&mut self.emitted, Chain::new());
+        if !emitted.is_empty() {
+            candidates.push(emitted);
+        }
+
+        for chain in candidates {
+            self.account_chain_dropped(&chain);
+            let Some(&upper_ts) = upper.as_option() else {
+                continue;
+            };
+            let (_discarded, remainder) = chain.split_at_time(upper_ts);
+            if !remainder.is_empty() {
+                self.account_chain_created(&remainder);
+                self.pending_low.push(remainder);
+            }
+        }
+
+        self.restore_chain();
+        self.update_metrics();
+    }
+
     /// Perform a bounded amount of work towards restoring the bucket chain invariant.
     ///
     /// Restoration is allowed to remain incomplete: the bucket chain supports peeling and finding
@@ -2578,6 +2619,58 @@ mod tests {
             .collect();
         let merged = sort_advanced(chains_of(&updates, 13), since_ts, 8);
         assert!(merged.is_empty(), "every insertion meets its retraction");
+    }
+
+    /// The emitted batch, feedback that arrived for it, and pending updates beyond its upper.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // Columnation regions are not Stacked Borrows compliant.
+    fn discard_before_keeps_only_later_updates() {
+        let sink_metrics = sink_metrics();
+        let mut v2 = CorrectionV2::<String>::new(
+            sink_metrics.clone(),
+            sink_metrics.for_worker(0),
+            None,
+            3.0,
+            8 * 1024,
+        );
+
+        let batch_upper = Antichain::from_elem(Timestamp::from(10));
+        v2.insert(
+            &mut (0..10)
+                .map(|t| (format!("a-{t}"), Timestamp::from(t), Diff::ONE))
+                .collect(),
+        );
+        v2.insert(
+            &mut (10..20)
+                .map(|t| (format!("b-{t}"), Timestamp::from(t), Diff::ONE))
+                .collect(),
+        );
+        assert_eq!(v2.updates_before(&batch_upper).count(), 10);
+
+        // Part of the batch's feedback, and a new update beyond its upper.
+        v2.insert_negated(
+            &mut (0..4)
+                .map(|t| (format!("a-{t}"), Timestamp::from(t), Diff::ONE))
+                .collect(),
+        );
+        v2.insert(&mut vec![("c".to_string(), Timestamp::from(12), Diff::ONE)]);
+
+        v2.discard_before(&batch_upper);
+        assert_eq!(v2.updates_before(&batch_upper).count(), 0);
+
+        let mut rest: Vec<_> = v2.updates_before(&Antichain::new()).collect();
+        rest.sort();
+        let mut expected: Vec<_> = (10..20)
+            .map(|t| (format!("b-{t}"), Timestamp::from(t), Diff::ONE))
+            .chain(std::iter::once((
+                "c".to_string(),
+                Timestamp::from(12),
+                Diff::ONE,
+            )))
+            .collect();
+        expected.sort();
+        assert_eq!(rest, expected);
+        assert_eq!(v2.accounting.totals().0, expected.len());
     }
 
     /// A since jump across many distinct buffered timestamps must collapse them onto the since.

@@ -892,6 +892,16 @@ pub const MV_SINK_ADVANCE_PERSIST_FRONTIERS: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+/// Whether the MV sink drops its first batch into a new shard from the correction buffer once
+/// the append succeeds, and skips that batch's persist feedback.
+pub const MV_SINK_ELIDE_FIRST_BATCH_FEEDBACK: Config<bool> = Config::new(
+    "compute_mv_sink_elide_first_batch_feedback",
+    false,
+    "Whether the MV sink drops its first batch into a new shard from the correction buffer \
+     once appended, instead of holding it until the persist feedback cancels it.",
+    ParameterScope::Replica,
+);
+
 /// Adds the full set of all compute `Config`s.
 pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
     configs
@@ -948,6 +958,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&COMPUTE_PROMETHEUS_INTROSPECTION_SCRAPE_INTERVAL)
         .add(&SUBSCRIBE_SNAPSHOT_OPTIMIZATION)
         .add(&MV_SINK_ADVANCE_PERSIST_FRONTIERS)
+        .add(&MV_SINK_ELIDE_FIRST_BATCH_FEEDBACK)
         .add(&ENABLE_COLUMN_PAGED_BATCHER)
         .add(&ENABLE_COLUMNAR_MERGE_BATCHER)
         .add(&ENABLE_COLUMNAR_ACCUMULABLE_DIFF)
