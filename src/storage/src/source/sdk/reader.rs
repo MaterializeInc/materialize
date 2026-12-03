@@ -1,0 +1,812 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The task that runs a connector's reader.
+//!
+//! The task makes every call into connector code, so a blocking or slow connector never stalls a
+//! timely worker. Its writers check each call against the contract with
+//! [`mz_source_sdk::validate`], convert values, and send the operator [`Event`]s through a channel
+//! whose byte bound is the backpressure that writer calls await.
+//!
+//! A stream's changes are buffered until their offset is complete, so the operator never sees a
+//! partial offset. That makes the sent frontier an exact resume point for a new reader, and lets
+//! the writer keep only the last change to each `Upsert` key within an offset, which the upsert
+//! operator could not order because the changes share a time.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mz_ore::now::NowFn;
+use mz_repr::{Diff, Row};
+use mz_source_sdk::catalog::Column;
+use mz_source_sdk::config::Config;
+use mz_source_sdk::types::Row as SdkRow;
+use mz_source_sdk::validate::{self, ChangeChecker, SnapshotChecker};
+use mz_source_sdk::{
+    Change, ChangeKind, ChangeWriter, ConnectorError, ErrorKind, ErrorScope, Offset, OpenRequest,
+    ReaderTable, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader, TableId,
+};
+use mz_storage_types::connections::sdk::catch_connector_panic;
+use mz_storage_types::errors::{DataflowError, SourceError, SourceErrorDetails};
+use mz_storage_types::sources::{MzOffset, SdkSourceExportDetails};
+use timely::progress::Antichain;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+
+use super::SdkError;
+use super::convert::Converter;
+use crate::source::probe::Ticker;
+use crate::source::types::{FuelSize, Probe, SourceMessage};
+
+/// The bytes of data the reader may send ahead of the operator.
+const MAX_IN_FLIGHT_BYTES: usize = 64 << 20;
+
+/// An update to one export.
+pub(super) type Update = (Result<SourceMessage, DataflowError>, MzOffset, Diff);
+
+/// What the reader task tells the operator, in order.
+#[derive(Debug)]
+pub(super) enum Event {
+    /// Updates to the export at `output`, at its snapshot time or at complete offsets.
+    Data { output: usize, updates: Vec<Update> },
+    /// The connector started serving data.
+    Running,
+    /// The snapshot of the export at `output` is complete.
+    SnapshotDone { output: usize },
+    /// A definite error ends the export at `output`, at `offset` or later.
+    Seal {
+        output: usize,
+        offset: MzOffset,
+        error: DataflowError,
+    },
+    /// Every change below this frontier has been sent.
+    Frontier(MzOffset),
+    /// The upstream will never produce another change, and every change has been sent.
+    Ended,
+    /// The reader stopped with an error that only a restart can clear.
+    Failed(SdkError),
+}
+
+/// An event and the share of the byte bound it holds until the operator drops it.
+pub(super) type Envelope = (Event, Option<OwnedSemaphorePermit>);
+
+/// The sending side of the event channel, shared by every writer of the task.
+#[derive(Clone)]
+pub(super) struct Events {
+    tx: mpsc::UnboundedSender<Envelope>,
+    in_flight: Arc<Semaphore>,
+    running: Arc<AtomicBool>,
+    sealed: Arc<Mutex<BTreeSet<usize>>>,
+}
+
+impl Events {
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<Envelope>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let events = Events {
+            tx,
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BYTES)),
+            running: Arc::new(AtomicBool::new(false)),
+            sealed: Arc::new(Mutex::new(BTreeSet::new())),
+        };
+        (events, rx)
+    }
+
+    /// Sends `updates`, waiting while the operator is too far behind.
+    async fn data(&self, output: usize, updates: Vec<Update>) {
+        if updates.is_empty() {
+            return;
+        }
+        let bytes: usize = updates.iter().map(FuelSize::fuel_size).sum();
+        let permits = u32::try_from(bytes.clamp(1, MAX_IN_FLIGHT_BYTES)).expect("bounded");
+        let permit = Arc::clone(&self.in_flight)
+            .acquire_many_owned(permits)
+            .await
+            .expect("the semaphore is never closed");
+        // A closed channel means the operator is gone and the task is about to be aborted.
+        let _ = self
+            .tx
+            .send((Event::Data { output, updates }, Some(permit)));
+    }
+
+    pub fn send(&self, event: Event) {
+        let _ = self.tx.send((event, None));
+    }
+
+    /// Sends [`Event::Running`] the first time it is called.
+    fn running(&self) {
+        if !self.running.swap(true, Ordering::Relaxed) {
+            self.send(Event::Running);
+        }
+    }
+
+    /// Ends the export at `output` with `error` unless it has already ended.
+    fn seal(&self, output: usize, offset: MzOffset, error: &ConnectorError) {
+        let newly_sealed = self.sealed.lock().expect("lock poisoned").insert(output);
+        if newly_sealed {
+            let message = match error.detail() {
+                Some(detail) => format!("{}: {detail}", error.message()),
+                None => error.message().to_string(),
+            };
+            let error = DataflowError::SourceError(Box::new(SourceError {
+                error: SourceErrorDetails::Other(message.into()),
+                hint: error.hint().map(Into::into),
+            }));
+            self.send(Event::Seal {
+                output,
+                offset,
+                error,
+            });
+        }
+    }
+
+    fn is_sealed(&self, output: usize) -> bool {
+        self.sealed.lock().expect("lock poisoned").contains(&output)
+    }
+}
+
+/// A table the reader serves.
+pub(super) struct TablePlan {
+    /// The index of the table's export, which also names it to the connector as a [`TableId`].
+    pub output: usize,
+    pub details: SdkSourceExportDetails,
+    pub options: Config,
+    /// Changes below this offset are already durable or covered by the table's snapshot.
+    pub threshold: Offset,
+    /// The frontier to snapshot the table at, while it needs a snapshot.
+    pub snapshot: Option<Offset>,
+}
+
+impl TablePlan {
+    fn id(&self) -> TableId {
+        TableId(u32::try_from(self.output).expect("fewer than 2^32 exports"))
+    }
+}
+
+/// Everything the reader task needs.
+pub(super) struct ReaderArgs {
+    pub connector: &'static dyn SourceConnector,
+    pub connection: Config,
+    pub source: Config,
+    pub tables: Vec<TablePlan>,
+    pub timestamp_interval: Duration,
+    pub now: NowFn,
+    pub probes: watch::Sender<Option<Probe<MzOffset>>>,
+    /// The frontier every export has durably committed through.
+    pub committed: watch::Receiver<Option<MzOffset>>,
+    pub read_only: watch::Receiver<bool>,
+    pub events: Events,
+}
+
+/// Runs the reader until the upstream ends or an error needs a restart, and reports the outcome
+/// as the last event.
+pub(super) async fn run(args: ReaderArgs) {
+    let events = args.events.clone();
+    match run_sessions(args).await {
+        Ok(()) => events.send(Event::Ended),
+        Err(error) => events.send(Event::Failed(error)),
+    }
+}
+
+/// Opens readers until the stream ends.
+///
+/// A definite error seals the tables it names and opens a new reader for the rest, which resumes
+/// from the sent frontier. If a snapshot was in flight, its rows cannot be withdrawn, so the
+/// error restarts the dataflow instead.
+async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
+    let ReaderArgs {
+        connector,
+        connection,
+        source,
+        mut tables,
+        timestamp_interval,
+        now,
+        probes,
+        mut committed,
+        read_only,
+        events,
+    } = args;
+    for table in &tables {
+        if let Err(error) = Converter::new(table.id(), &table.details) {
+            let error = ConnectorError::definite(error.to_string()).with_hint(
+                error
+                    .hint()
+                    .unwrap_or_else(|| "Recreate the table.".to_string()),
+            );
+            events.seal(table.output, MzOffset::from(table.threshold.0), &error);
+        }
+    }
+
+    // Every change below this frontier has been sent, once a reader has streamed.
+    let mut frontier: Option<Offset> = None;
+    let ticker = || Ticker::new(move || timestamp_interval, now.clone());
+    loop {
+        tables.retain(|table| !events.is_sealed(table.output));
+        let Some(least_threshold) = tables.iter().map(|t| t.threshold).min() else {
+            return probe_upstream(connector, &connection, &source, ticker(), &probes, &events)
+                .await;
+        };
+        let from = frontier.map_or(least_threshold, |f| f.max(least_threshold));
+
+        let session = Session {
+            connector,
+            events: &events,
+        };
+        let outcome = session
+            .run(
+                OpenRequest {
+                    connection: connection.clone(),
+                    source: source.clone(),
+                    tables: tables.iter().map(reader_table).collect(),
+                },
+                &mut tables,
+                from,
+                ticker(),
+                &probes,
+                &mut committed,
+                &read_only,
+            )
+            .await;
+        frontier = Some(outcome.frontier);
+        let error = match outcome.result {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        match error.kind() {
+            ErrorKind::Transient => return Err(SdkError::Transient(error)),
+            ErrorKind::ContractViolation => return Err(SdkError::ContractViolation(error)),
+            ErrorKind::Definite => {}
+        }
+        let sealed: Vec<usize> = match error.scope() {
+            ErrorScope::Source => tables.iter().map(|t| t.output).collect(),
+            ErrorScope::Table(id) => match tables.iter().find(|t| t.id() == id) {
+                Some(table) => vec![table.output],
+                None => {
+                    return Err(SdkError::ContractViolation(
+                        ConnectorError::contract_violation(format!(
+                            "definite error for unknown {id:?}: {error}"
+                        )),
+                    ));
+                }
+            },
+        };
+        let at = MzOffset::from(outcome.frontier.0);
+        for output in sealed {
+            events.seal(output, at, &error);
+        }
+        let interrupted = outcome
+            .started_snapshots
+            .iter()
+            .any(|output| !events.is_sealed(*output));
+        if interrupted {
+            return Err(SdkError::Transient(ConnectorError::transient(format!(
+                "restarting a snapshot interrupted by a definite error: {error}"
+            ))));
+        }
+    }
+}
+
+fn reader_table(table: &TablePlan) -> ReaderTable {
+    let desc = &table.details.table;
+    ReaderTable {
+        id: table.id(),
+        reference: desc.reference.clone(),
+        columns: desc.columns.clone(),
+        shape: desc.shape.clone(),
+        details: desc.details.clone(),
+        options: table.options.clone(),
+    }
+}
+
+/// Probes the upstream through the connector while the source has no tables, so no reader is
+/// open.
+async fn probe_upstream(
+    connector: &'static dyn SourceConnector,
+    connection: &Config,
+    source: &Config,
+    mut ticker: Ticker<impl Fn() -> Duration>,
+    probes: &watch::Sender<Option<Probe<MzOffset>>>,
+    events: &Events,
+) -> Result<(), SdkError> {
+    loop {
+        let probe_ts = ticker.tick().await;
+        let frontier =
+            catch_connector_panic(connector, connector.upstream_frontier(connection, source))
+                .await
+                .map_err(|error| match error.kind() {
+                    ErrorKind::ContractViolation => SdkError::ContractViolation(error),
+                    // With no tables there is nothing a definite error could end.
+                    ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
+                })?;
+        events.running();
+        send_probe(probes, probe_ts, frontier);
+    }
+}
+
+fn send_probe(
+    probes: &watch::Sender<Option<Probe<MzOffset>>>,
+    probe_ts: mz_repr::Timestamp,
+    frontier: Offset,
+) {
+    let _ = probes.send(Some(Probe {
+        probe_ts,
+        upstream_frontier: Antichain::from_elem(MzOffset::from(frontier.0)),
+    }));
+}
+
+/// How one reader ended.
+struct Outcome {
+    /// `Ok` when the stream ended.
+    result: Result<(), ConnectorError>,
+    /// Every change below this frontier has been sent.
+    frontier: Offset,
+    /// The exports whose snapshot started but did not finish.
+    started_snapshots: Vec<usize>,
+}
+
+/// One reader, from `open` until it ends or fails.
+struct Session<'a> {
+    connector: &'static dyn SourceConnector,
+    events: &'a Events,
+}
+
+impl Session<'_> {
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        request: OpenRequest,
+        tables: &mut [TablePlan],
+        from: Offset,
+        ticker: Ticker<impl Fn() -> Duration>,
+        probes: &watch::Sender<Option<Probe<MzOffset>>>,
+        committed: &mut watch::Receiver<Option<MzOffset>>,
+        read_only: &watch::Receiver<bool>,
+    ) -> Outcome {
+        let connector = self.connector;
+        let mode = connector.info().capabilities.snapshot;
+        let reader_tables = request.tables.clone();
+        let failed = |error: ConnectorError| Outcome {
+            result: Err(error),
+            frontier: from,
+            started_snapshots: vec![],
+        };
+        if let Err(violation) = validate::reader_tables(mode, &reader_tables) {
+            return failed(violation.into());
+        }
+        let reader = match catch_connector_panic(connector, connector.open(request)).await {
+            Ok(reader) => reader,
+            Err(error) => return failed(error),
+        };
+
+        let requests: Vec<_> = tables
+            .iter()
+            .filter_map(|t| {
+                t.snapshot.map(|frontier| SnapshotTable {
+                    table: t.id(),
+                    frontier,
+                })
+            })
+            .collect();
+        // NOTE: The distinct-key check holds every key of an `Upsert` snapshot in memory, which
+        // does not scale to production tables. The conformance kit enforces the rule instead.
+        let checker = SnapshotChecker::new(mode, &reader_tables, &requests).skip_key_check();
+        let mut snapshot_out = SnapshotOut::new(checker, tables, self.events);
+        let mut change_out = ChangeOut::new(&reader_tables, from, tables, self.events);
+
+        let result = {
+            let snapshot = snapshot(connector, &*reader, &requests, &mut snapshot_out);
+            let stream = stream(connector, &*reader, from, &mut change_out);
+            tokio::select! {
+                result = futures::future::try_join(snapshot, stream) => result.map(|_| ()),
+                result = probe_reader(connector, &*reader, ticker, probes) => {
+                    result.map(|never| match never {})
+                }
+                result = acknowledge(connector, &*reader, committed, read_only) => {
+                    result.map(|never| match never {})
+                }
+            }
+        };
+
+        let mut started_snapshots = vec![];
+        for table in tables.iter_mut() {
+            match snapshot_out.tables.get(&table.id()) {
+                Some(state) if state.finished => table.snapshot = None,
+                Some(state) if state.started => started_snapshots.push(table.output),
+                _ => {}
+            }
+        }
+        Outcome {
+            result,
+            frontier: change_out.sent,
+            started_snapshots,
+        }
+    }
+}
+
+async fn snapshot(
+    connector: &'static dyn SourceConnector,
+    reader: &dyn SourceReader,
+    requests: &[SnapshotTable],
+    out: &mut SnapshotOut<'_>,
+) -> Result<(), ConnectorError> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let result = catch_connector_panic(connector, reader.snapshot(requests, &mut *out)).await;
+    // A violation the connector swallowed still stalls the source.
+    if let Some(violation) = out.violation.take() {
+        return Err(violation);
+    }
+    result?;
+    out.checker.returned().map_err(ConnectorError::from)
+}
+
+async fn stream(
+    connector: &'static dyn SourceConnector,
+    reader: &dyn SourceReader,
+    from: Offset,
+    out: &mut ChangeOut<'_>,
+) -> Result<(), ConnectorError> {
+    let result = catch_connector_panic(connector, reader.stream(from, &mut *out)).await;
+    if let Some(violation) = out.violation.take() {
+        return Err(violation);
+    }
+    result?;
+    out.end().await;
+    Ok(())
+}
+
+async fn probe_reader(
+    connector: &'static dyn SourceConnector,
+    reader: &dyn SourceReader,
+    mut ticker: Ticker<impl Fn() -> Duration>,
+    probes: &watch::Sender<Option<Probe<MzOffset>>>,
+) -> Result<Infallible, ConnectorError> {
+    loop {
+        let probe_ts = ticker.tick().await;
+        let frontier = catch_connector_panic(connector, reader.upstream_frontier()).await?;
+        send_probe(probes, probe_ts, frontier);
+    }
+}
+
+/// Passes committed frontiers to the reader, except in read-only mode, where an upstream side
+/// effect would move the resume point of the environment that is still live.
+async fn acknowledge(
+    connector: &'static dyn SourceConnector,
+    reader: &dyn SourceReader,
+    committed: &mut watch::Receiver<Option<MzOffset>>,
+    read_only: &watch::Receiver<bool>,
+) -> Result<Infallible, ConnectorError> {
+    let mut acknowledged = None;
+    loop {
+        let frontier = *committed.borrow_and_update();
+        let read_only = *read_only.borrow();
+        if let Some(frontier) = frontier
+            && !read_only
+            && acknowledged < Some(frontier)
+        {
+            match catch_connector_panic(connector, reader.committed(Offset(frontier.offset))).await
+            {
+                Ok(()) => acknowledged = Some(frontier),
+                Err(error) if error.kind() == ErrorKind::ContractViolation => return Err(error),
+                // Acknowledgements are best effort, and the next frontier retries.
+                Err(error) => tracing::warn!(%error, %frontier, "acknowledging failed"),
+            }
+        }
+        if committed.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// The writer of one `snapshot` call.
+struct SnapshotOut<'a> {
+    checker: SnapshotChecker,
+    tables: BTreeMap<TableId, SnapshotState>,
+    events: &'a Events,
+    /// The first contract violation, which fails every later call.
+    violation: Option<ConnectorError>,
+}
+
+struct SnapshotState {
+    output: usize,
+    converter: Converter,
+    started: bool,
+    finished: bool,
+}
+
+impl<'a> SnapshotOut<'a> {
+    fn new(checker: SnapshotChecker, tables: &[TablePlan], events: &'a Events) -> Self {
+        let tables = tables
+            .iter()
+            .filter(|t| t.snapshot.is_some())
+            .map(|t| {
+                let state = SnapshotState {
+                    output: t.output,
+                    converter: Converter::new(t.id(), &t.details).expect("checked at start"),
+                    started: false,
+                    finished: false,
+                };
+                (t.id(), state)
+            })
+            .collect();
+        SnapshotOut {
+            checker,
+            tables,
+            events,
+            violation: None,
+        }
+    }
+
+    fn fail(&mut self, error: impl Into<ConnectorError>) -> ConnectorError {
+        self.violation.get_or_insert_with(|| error.into()).clone()
+    }
+
+    /// The state of a table the checker accepted, which is always a requested one.
+    fn state(&mut self, table: TableId) -> &mut SnapshotState {
+        self.tables
+            .get_mut(&table)
+            .expect("the checker accepts only requested tables")
+    }
+}
+
+#[async_trait]
+impl SnapshotWriter for SnapshotOut<'_> {
+    async fn start(&mut self, table: TableId, frontier: Offset) -> Result<(), ConnectorError> {
+        if let Err(violation) = self.checker.start(table, frontier) {
+            return Err(self.fail(violation));
+        }
+        self.state(table).started = true;
+        self.events.running();
+        Ok(())
+    }
+
+    async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError> {
+        if let Err(violation) = self.checker.schema(table, &columns) {
+            return Err(self.fail(violation));
+        }
+        let events = self.events;
+        let state = self.state(table);
+        if let Err(error) = state.converter.declare(&columns) {
+            events.seal(state.output, MzOffset::from(0), &error);
+        }
+        Ok(())
+    }
+
+    async fn rows(&mut self, table: TableId, rows: Vec<SdkRow>) -> Result<(), ConnectorError> {
+        if let Err(violation) = self.checker.rows(table, &rows) {
+            return Err(self.fail(violation));
+        }
+        let events = self.events;
+        let state = self.state(table);
+        if events.is_sealed(state.output) {
+            return Ok(());
+        }
+        let output = state.output;
+        let converted: Result<Vec<_>, _> = rows
+            .iter()
+            .map(|row| {
+                let message = if state.converter.is_upsert() {
+                    Ok(state.converter.upsert(row)?)
+                } else {
+                    state.converter.differential(row)?
+                };
+                Ok::<_, ConnectorError>((message, MzOffset::from(0), Diff::ONE))
+            })
+            .collect();
+        match converted {
+            Ok(updates) => {
+                events.data(output, updates).await;
+                Ok(())
+            }
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    async fn finish(&mut self, table: TableId) -> Result<(), ConnectorError> {
+        if let Err(violation) = self.checker.finish(table) {
+            return Err(self.fail(violation));
+        }
+        let events = self.events;
+        let state = self.state(table);
+        state.finished = true;
+        if !events.is_sealed(state.output) {
+            events.send(Event::SnapshotDone {
+                output: state.output,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The writer of one `stream` call.
+struct ChangeOut<'a> {
+    checker: ChangeChecker,
+    tables: BTreeMap<TableId, ChangeState>,
+    events: &'a Events,
+    /// The offset of the buffered changes, which is not complete yet.
+    pending: Option<Offset>,
+    /// Buffered `Upsert` changes by export and key. The last change to a key wins.
+    upserts: BTreeMap<(usize, Row), SourceMessage>,
+    /// Buffered `Differential` updates by export.
+    differential: BTreeMap<usize, Vec<Update>>,
+    /// Every change below this frontier has been sent.
+    sent: Offset,
+    /// The first contract violation, which fails every later call.
+    violation: Option<ConnectorError>,
+}
+
+struct ChangeState {
+    output: usize,
+    converter: Converter,
+    threshold: Offset,
+    /// The definite error the last declared schema causes, raised at the table's next change.
+    schema_error: Option<ConnectorError>,
+}
+
+impl<'a> ChangeOut<'a> {
+    fn new(
+        reader_tables: &[ReaderTable],
+        from: Offset,
+        tables: &[TablePlan],
+        events: &'a Events,
+    ) -> Self {
+        let tables = tables
+            .iter()
+            .map(|t| {
+                let state = ChangeState {
+                    output: t.output,
+                    converter: Converter::new(t.id(), &t.details).expect("checked at start"),
+                    threshold: t.threshold,
+                    schema_error: None,
+                };
+                (t.id(), state)
+            })
+            .collect();
+        ChangeOut {
+            checker: ChangeChecker::new(reader_tables, from),
+            tables,
+            events,
+            pending: None,
+            upserts: BTreeMap::new(),
+            differential: BTreeMap::new(),
+            sent: from,
+            violation: None,
+        }
+    }
+
+    fn fail(&mut self, error: impl Into<ConnectorError>) -> ConnectorError {
+        self.violation.get_or_insert_with(|| error.into()).clone()
+    }
+
+    /// Sends every offset the checker reports complete, then the new frontier.
+    async fn advance(&mut self) {
+        let frontier = self.checker.frontier();
+        if let Some(pending) = self.pending
+            && pending < frontier
+        {
+            self.flush(pending).await;
+        }
+        if self.sent < frontier {
+            self.sent = frontier;
+            self.events
+                .send(Event::Frontier(MzOffset::from(frontier.0)));
+        }
+    }
+
+    /// Sends the buffered changes, all at `offset`.
+    async fn flush(&mut self, offset: Offset) {
+        self.pending = None;
+        let time = MzOffset::from(offset.0);
+        let mut batches = std::mem::take(&mut self.differential);
+        for ((output, _key), message) in std::mem::take(&mut self.upserts) {
+            batches
+                .entry(output)
+                .or_default()
+                .push((Ok(message), time, Diff::ONE));
+        }
+        for (output, updates) in batches {
+            self.events.data(output, updates).await;
+        }
+    }
+
+    /// Sends the changes of the last offset, which the end of the stream completes.
+    async fn end(&mut self) {
+        if let Some(pending) = self.pending {
+            self.flush(pending).await;
+        }
+    }
+
+    /// Converts and buffers changes at `offset`.
+    fn buffer(&mut self, offset: Offset, changes: Vec<Change>) -> Result<(), ConnectorError> {
+        let time = MzOffset::from(offset.0);
+        for Change { table, kind } in changes {
+            let state = self
+                .tables
+                .get_mut(&table)
+                .expect("the checker accepts only reader tables");
+            if offset < state.threshold || self.events.is_sealed(state.output) {
+                continue;
+            }
+            if let Some(error) = &state.schema_error {
+                self.events.seal(state.output, time, error);
+                continue;
+            }
+            let output = state.output;
+            match kind {
+                ChangeKind::Upsert(row) => {
+                    let message = state.converter.upsert(&row)?;
+                    self.upserts.insert((output, message.key.clone()), message);
+                }
+                ChangeKind::Delete(key) => {
+                    let message = state.converter.delete(&key.0)?;
+                    self.upserts.insert((output, message.key.clone()), message);
+                }
+                ChangeKind::Insert(row) => {
+                    let message = state.converter.differential(&row)?;
+                    let updates = self.differential.entry(output).or_default();
+                    updates.push((message, time, Diff::ONE));
+                }
+                ChangeKind::Retract(row) => {
+                    let message = state.converter.differential(&row)?;
+                    let updates = self.differential.entry(output).or_default();
+                    updates.push((message, time, Diff::MINUS_ONE));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ChangeWriter for ChangeOut<'_> {
+    async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError> {
+        if let Err(violation) = self.checker.schema(table, &columns) {
+            return Err(self.fail(violation));
+        }
+        let state = self
+            .tables
+            .get_mut(&table)
+            .expect("the checker accepts only reader tables");
+        state.schema_error = state.converter.declare(&columns).err();
+        Ok(())
+    }
+
+    async fn changes(
+        &mut self,
+        offset: Offset,
+        changes: Vec<Change>,
+    ) -> Result<(), ConnectorError> {
+        if let Err(violation) = self.checker.changes(offset, &changes) {
+            return Err(self.fail(violation));
+        }
+        self.events.running();
+        // Changes at a later offset complete the buffered one.
+        self.advance().await;
+        self.pending = Some(offset);
+        match self.buffer(offset, changes) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    async fn progress(&mut self, frontier: Offset) -> Result<(), ConnectorError> {
+        if let Err(violation) = self.checker.progress(frontier) {
+            return Err(self.fail(violation));
+        }
+        self.events.running();
+        self.advance().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

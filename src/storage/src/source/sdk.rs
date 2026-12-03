@@ -1,0 +1,576 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! Sources whose connector is built on `mz-source-sdk`.
+//!
+//! One worker runs the source. Its [`reader`] task makes every call into connector code and sends
+//! events to a timely operator, which owns one capability per export.
+//!
+//! Times are upstream offsets. Snapshots are emitted at offset 0, so an export holds its
+//! capability at 0 until its snapshot finishes. The stream starts at the least resume point of the
+//! exports, and each export drops the changes below its own resume point, or below the frontier
+//! its snapshot was taken at, so no change is applied twice.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use differential_dataflow::AsCollection;
+use futures::StreamExt;
+use itertools::Itertools;
+use mz_ore::error::ErrorExt;
+use mz_ore::future::InTask;
+use mz_repr::{Diff, GlobalId};
+use mz_source_sdk::config::Config;
+use mz_source_sdk::{ConnectorError, Offset, SnapshotMode};
+use mz_storage_types::connections::ConnectionContext;
+use mz_storage_types::connections::sdk::{SdkOptions, lookup_connector, resolve_options};
+use mz_storage_types::errors::DataflowError;
+use mz_storage_types::sources::{
+    MzOffset, SdkSourceConnection, SdkSourceExportDetails, SourceExportDetails, SourceTimestamp,
+};
+use mz_timely_util::builder_async::{OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton};
+use timely::container::CapacityContainerBuilder;
+use timely::dataflow::operators::vec::Map;
+use timely::dataflow::operators::{CapabilitySet, Concat};
+use timely::dataflow::{Scope, StreamVec};
+use timely::progress::{Antichain, Timestamp};
+use tokio::sync::watch;
+
+use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate, StatusNamespace};
+use crate::source::types::{
+    Probe, ResumeUppers, SharedFuel, SignaledFuture, SourceRender, StackedCollection,
+};
+use crate::source::{RawSourceCreationConfig, SourceMessage};
+
+use self::reader::{Event, Events, ReaderArgs, TablePlan};
+
+mod convert;
+mod reader;
+
+/// Why an SDK source stopped.
+#[derive(Debug)]
+enum SdkError {
+    /// Retrying may succeed. The dataflow restarts after a delay.
+    Transient(ConnectorError),
+    /// The connector broke the contract. The dataflow restarts after a delay, which recovers once a
+    /// fixed connector is deployed, without a new snapshot.
+    ContractViolation(ConnectorError),
+    /// This version of Materialize cannot run the source. The dataflow stays down.
+    Unsupported(String),
+}
+
+impl SdkError {
+    fn status(&self, connector: &str) -> HealthStatusUpdate {
+        let describe = |error: &ConnectorError| match error.detail() {
+            Some(detail) => format!("{connector}: {}: {detail}", error.message()),
+            None => format!("{connector}: {}", error.message()),
+        };
+        match self {
+            SdkError::Transient(error) => {
+                HealthStatusUpdate::halting(describe(error), error.hint().map(Into::into))
+            }
+            SdkError::ContractViolation(error) => HealthStatusUpdate::halting(
+                describe(error),
+                Some(
+                    "This is a bug in the connector. The source resumes once a fixed version of \
+                     the connector is deployed."
+                        .into(),
+                ),
+            ),
+            SdkError::Unsupported(message) => {
+                HealthStatusUpdate::suspending(format!("{connector}: {message}"), None)
+            }
+        }
+    }
+}
+
+/// One export of the source, in output index order.
+struct Export {
+    id: GlobalId,
+    resume_upper: Antichain<MzOffset>,
+    state: ExportState,
+}
+
+/// How an export's capability moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportState {
+    /// Carries no data. Follows the stream while any table is live, else the upstream frontier.
+    NoData,
+    /// Holds its capability at 0 until the snapshot finishes, then streams from `floor`.
+    Snapshotting { floor: MzOffset },
+    /// Follows the stream, never below `floor`.
+    Streaming { floor: MzOffset },
+    /// Ended by a definite error, in this run or an earlier one.
+    Sealed,
+}
+
+impl SourceRender for SdkSourceConnection {
+    type Time = MzOffset;
+
+    const STATUS_NAMESPACE: StatusNamespace = StatusNamespace::Sdk;
+
+    fn render<'scope>(
+        self,
+        scope: Scope<'scope, MzOffset>,
+        config: &RawSourceCreationConfig,
+        resume_uppers: impl futures::Stream<Item = ResumeUppers<MzOffset>> + 'static,
+        start_signal: impl std::future::Future<Output = ()> + 'static,
+    ) -> (
+        BTreeMap<
+            GlobalId,
+            StackedCollection<'scope, MzOffset, Result<SourceMessage, DataflowError>>,
+        >,
+        StreamVec<'scope, MzOffset, HealthStatusMessage>,
+        StreamVec<'scope, MzOffset, Probe<MzOffset>>,
+        Vec<PressOnDropButton>,
+    ) {
+        let mut exports = Vec::with_capacity(config.source_exports.len());
+        let mut tables = Vec::new();
+        for (output, (id, export)) in config.source_exports.iter().enumerate() {
+            let resume_upper = Antichain::from_iter(
+                config.source_resume_uppers[id]
+                    .iter()
+                    .map(MzOffset::decode_row),
+            );
+            let details = match &export.details {
+                SourceExportDetails::Sdk(details) => Some(details),
+                SourceExportDetails::None => None,
+                other => panic!("unexpected source export details: {other:?}"),
+            };
+            let state = match (details, resume_upper.as_option()) {
+                (_, None) => ExportState::Sealed,
+                (None, Some(_)) => ExportState::NoData,
+                (Some(details), Some(upper)) => {
+                    let (state, threshold, snapshot) = if *upper == MzOffset::minimum() {
+                        let at = details.snapshot_frontier;
+                        // A table snapshotted at 0 must still commit past 0, or it would look
+                        // like it needs a snapshot again.
+                        let floor = MzOffset::from(at.0.max(1));
+                        (ExportState::Snapshotting { floor }, at, Some(at))
+                    } else {
+                        let floor = *upper;
+                        (ExportState::Streaming { floor }, Offset(upper.offset), None)
+                    };
+                    tables.push(PlannedTable {
+                        output,
+                        details: details.clone(),
+                        threshold,
+                        snapshot,
+                    });
+                    state
+                }
+            };
+            exports.push(Export {
+                id: *id,
+                resume_upper,
+                state,
+            });
+        }
+
+        let mut builder = AsyncOperatorBuilder::new(config.name.clone(), scope.clone());
+        let mut data_outputs = Vec::with_capacity(exports.len());
+        let mut data_streams = Vec::with_capacity(exports.len());
+        for _ in &exports {
+            let (output, stream) = builder.new_output::<CapacityContainerBuilder<Vec<_>>>();
+            data_outputs.push(output);
+            data_streams.push(stream);
+        }
+        let (probe_output, probe_stream) = builder.new_output::<CapacityContainerBuilder<_>>();
+        let (health_output, health_stream) = builder.new_output::<CapacityContainerBuilder<_>>();
+
+        let connector = lookup_connector(&self.connector).ok();
+        let label = match connector {
+            Some(connector) => format!("{} {}", connector.info().name, connector.info().version),
+            None => self.connector.clone(),
+        };
+        let export_ids: Vec<_> = exports.iter().map(|e| e.id).collect();
+        let config = config.clone();
+        let (button, errors) = builder.build_fallible(move |caps| {
+            let busy_signal = Arc::clone(&config.busy_signal);
+            Box::pin(SignaledFuture::new(busy_signal, async move {
+                let export_count = exports.len();
+                let (data_caps, caps) = caps.split_at_mut(export_count);
+                let [probe_cap, health_cap]: &mut [_; 2] = caps.try_into().unwrap();
+
+                let snapshotting = exports
+                    .iter()
+                    .any(|e| matches!(e.state, ExportState::Snapshotting { .. }));
+                let responsible = config.responsible_for(());
+                for statistics in config.statistics.values() {
+                    // Every worker reports every gauge, or the aggregate is unknown.
+                    if !responsible {
+                        statistics.set_offset_known(0);
+                        statistics.set_offset_committed(0);
+                    }
+                    if snapshotting {
+                        statistics.set_snapshot_records_known(0);
+                        statistics.set_snapshot_records_staged(0);
+                    }
+                }
+                if !responsible {
+                    return Ok(());
+                }
+
+                let Some(connector) = connector else {
+                    return Err(SdkError::Transient(ConnectorError::transient(format!(
+                        "this replica has no source connector named {}",
+                        self.connector
+                    ))));
+                };
+                if connector.info().capabilities.snapshot == SnapshotMode::AtCurrent {
+                    return Err(SdkError::Unsupported(
+                        "the connector takes AtCurrent snapshots, which this version of \
+                         Materialize does not support"
+                            .into(),
+                    ));
+                }
+
+                for (export, caps) in exports.iter().zip_eq(data_caps.iter_mut()) {
+                    match export.resume_upper.as_option() {
+                        Some(upper) => {
+                            caps.downgrade([upper]);
+                            if let Some(statistics) = config.statistics.get(&export.id) {
+                                statistics.set_offset_committed(upper.offset);
+                            }
+                        }
+                        None => *caps = CapabilitySet::new(),
+                    }
+                }
+                // Upsert rehydration must finish before new data arrives.
+                start_signal.await;
+
+                let (events, mut event_rx) = Events::channel();
+                let (probe_tx, mut probe_rx) = watch::channel(None);
+                let (committed_tx, committed_rx) = watch::channel(None);
+                let stream_from = tables.iter().map(|t| t.threshold).min();
+                let task_events = events.clone();
+                let resolve = resolve_args(config.config.connection_context.clone(), self, tables);
+                let timestamp_interval = config.timestamp_interval;
+                let now = config.now_fn.clone();
+                let read_only = config.read_only_rx.clone();
+                let _reader = mz_ore::task::spawn(|| format!("sdk_reader:{}", config.id), {
+                    async move {
+                        match resolve.await {
+                            Ok((connection, source, tables)) => {
+                                let args = ReaderArgs {
+                                    connector,
+                                    connection,
+                                    source,
+                                    tables,
+                                    timestamp_interval,
+                                    now,
+                                    probes: probe_tx,
+                                    committed: committed_rx,
+                                    read_only,
+                                    events: task_events,
+                                };
+                                reader::run(args).await
+                            }
+                            Err(error) => {
+                                task_events.send(Event::Failed(SdkError::Transient(error)))
+                            }
+                        }
+                    }
+                })
+                .abort_on_drop();
+                // The channel closes only when the task is gone.
+                drop(events);
+
+                let mut operator = Operator {
+                    exports,
+                    data_caps,
+                    data_outputs: SharedFuel::new(data_outputs),
+                    stream_frontier: MzOffset::from(stream_from.map_or(0, |f| f.0)),
+                    upstream_frontier: None,
+                    staged: BTreeMap::new(),
+                    config: &config,
+                };
+                let mut resume_uppers = std::pin::pin!(resume_uppers.fuse());
+                loop {
+                    tokio::select! {
+                        envelope = event_rx.recv() => {
+                            let Some((event, _permit)) = envelope else {
+                                return Err(SdkError::Transient(ConnectorError::transient(
+                                    "the reader task exited",
+                                )));
+                            };
+                            match event {
+                                Event::Data { output, updates } => {
+                                    operator.data(output, updates).await
+                                }
+                                Event::Running => {
+                                    let ids = operator.live_ids().map(Some);
+                                    for id in ids.chain(std::iter::once(None)) {
+                                        let status = HealthStatusMessage {
+                                            id,
+                                            namespace: StatusNamespace::Sdk,
+                                            update: HealthStatusUpdate::running(),
+                                        };
+                                        health_output.give(&health_cap[0], status);
+                                    }
+                                }
+                                Event::SnapshotDone { output } => operator.snapshot_done(output),
+                                Event::Seal {
+                                    output,
+                                    offset,
+                                    error,
+                                } => operator.seal(output, offset, error).await,
+                                Event::Frontier(frontier) => operator.frontier(frontier),
+                                Event::Ended => {
+                                    for caps in operator.data_caps.iter_mut() {
+                                        *caps = CapabilitySet::new();
+                                    }
+                                    // Closing the upstream frontier closes the remap shard.
+                                    let probe = Probe {
+                                        probe_ts: (config.now_fn)().into(),
+                                        upstream_frontier: Antichain::new(),
+                                    };
+                                    probe_output.give(&probe_cap[0], probe);
+                                    return Ok(());
+                                }
+                                Event::Failed(error) => return Err(error),
+                            }
+                        }
+                        Ok(()) = probe_rx.changed() => {
+                            let probe = probe_rx.borrow_and_update().clone();
+                            if let Some(probe) = probe {
+                                let probe = operator.probe(probe);
+                                probe_output.give(&probe_cap[0], probe);
+                            }
+                        }
+                        Some(uppers) = resume_uppers.next() => {
+                            operator.committed(&uppers);
+                            if let Some(frontier) = uppers.source.and_then(|s| s.into_option()) {
+                                committed_tx.send_if_modified(|committed| {
+                                    let modified = *committed != Some(frontier);
+                                    *committed = Some(frontier);
+                                    modified
+                                });
+                            }
+                        }
+                    }
+                }
+            }))
+        });
+
+        let data_collections = export_ids
+            .iter()
+            .copied()
+            .zip_eq(data_streams)
+            .map(|(id, stream)| (id, stream.as_collection()))
+            .collect();
+        let errors = errors.map(move |error: Rc<SdkError>| HealthStatusMessage {
+            id: None,
+            namespace: StatusNamespace::Sdk,
+            update: error.status(&label),
+        });
+        let health = health_stream.concat(errors);
+        (
+            data_collections,
+            health,
+            probe_stream,
+            vec![button.press_on_drop()],
+        )
+    }
+}
+
+/// A table to read, before its options are resolved.
+struct PlannedTable {
+    output: usize,
+    details: SdkSourceExportDetails,
+    threshold: Offset,
+    snapshot: Option<Offset>,
+}
+
+/// Resolves the connection, source and table options, reading secrets.
+async fn resolve_args(
+    context: ConnectionContext,
+    connection: SdkSourceConnection,
+    tables: Vec<PlannedTable>,
+) -> Result<(Config, Config, Vec<TablePlan>), ConnectorError> {
+    let resolve = |options: SdkOptions| {
+        let secrets_reader = Arc::clone(&context.secrets_reader);
+        async move {
+            resolve_options(&options, &secrets_reader, InTask::No)
+                .await
+                .map_err(|error| {
+                    ConnectorError::transient(format!(
+                        "reading secrets: {}",
+                        error.display_with_causes()
+                    ))
+                })
+        }
+    };
+    let connection_config = resolve(connection.connection.options).await?;
+    let source_config = resolve(connection.options).await?;
+    let mut plans = Vec::with_capacity(tables.len());
+    for table in tables {
+        plans.push(TablePlan {
+            output: table.output,
+            options: resolve(table.details.options.clone()).await?,
+            details: table.details,
+            threshold: table.threshold,
+            snapshot: table.snapshot,
+        });
+    }
+    Ok((connection_config, source_config, plans))
+}
+
+/// The capabilities, outputs and statistics of the operator's responsible worker.
+struct Operator<'a> {
+    exports: Vec<Export>,
+    data_caps: &'a mut [CapabilitySet<MzOffset>],
+    data_outputs: SharedFuel<MzOffset, CapacityContainerBuilder<Vec<reader::Update>>>,
+    /// Every change below this frontier has been emitted.
+    stream_frontier: MzOffset,
+    /// The largest upstream frontier probed so far.
+    upstream_frontier: Option<MzOffset>,
+    /// Snapshot rows emitted per export.
+    staged: BTreeMap<usize, u64>,
+    config: &'a RawSourceCreationConfig,
+}
+
+impl Operator<'_> {
+    /// The exports that have not ended.
+    fn live_ids(&self) -> impl Iterator<Item = GlobalId> + '_ {
+        self.exports
+            .iter()
+            .filter(|e| e.state != ExportState::Sealed)
+            .map(|e| e.id)
+    }
+
+    async fn data(&mut self, output: usize, updates: Vec<reader::Update>) {
+        if self.data_caps[output].is_empty() {
+            return;
+        }
+        let snapshot_rows = updates
+            .iter()
+            .filter(|(_, time, _)| *time == MzOffset::minimum())
+            .count();
+        for update in updates {
+            self.data_outputs
+                .give(output, &self.data_caps[output][0], update)
+                .await;
+        }
+        if snapshot_rows > 0 {
+            let staged = self.staged.entry(output).or_default();
+            *staged += u64::try_from(snapshot_rows).expect("usize fits in u64");
+            if let Some(statistics) = self.config.statistics.get(&self.exports[output].id) {
+                statistics.set_snapshot_records_staged(*staged);
+            }
+        }
+    }
+
+    fn snapshot_done(&mut self, output: usize) {
+        let ExportState::Snapshotting { floor } = self.exports[output].state else {
+            return;
+        };
+        self.exports[output].state = ExportState::Streaming { floor };
+        let staged = self.staged.get(&output).copied().unwrap_or(0);
+        if let Some(statistics) = self.config.statistics.get(&self.exports[output].id) {
+            statistics.set_snapshot_records_known(staged);
+            statistics.set_snapshot_records_staged(staged);
+        }
+        downgrade(
+            &mut self.data_caps[output],
+            std::cmp::max(self.stream_frontier, floor),
+        );
+    }
+
+    /// Emits `error` as the last update of the export at `output` and drops its capabilities.
+    ///
+    /// The time must be one remap binds while the other exports keep running, and at or past the
+    /// export's resume upper, below which the persist sink drops updates as already written.
+    async fn seal(&mut self, output: usize, offset: MzOffset, error: DataflowError) {
+        self.exports[output].state = ExportState::Sealed;
+        if !self.data_caps[output].is_empty() {
+            let time = match self.exports[output].resume_upper.as_option() {
+                Some(upper) => std::cmp::max(offset, *upper),
+                None => offset,
+            };
+            let time = std::cmp::max(time, *self.data_caps[output][0].time());
+            self.data_outputs
+                .give(
+                    output,
+                    &self.data_caps[output][0],
+                    (Err(error), time, Diff::ONE),
+                )
+                .await;
+            self.data_caps[output] = CapabilitySet::new();
+        }
+        self.advance_no_data();
+    }
+
+    fn frontier(&mut self, frontier: MzOffset) {
+        self.stream_frontier = frontier;
+        for (export, caps) in self.exports.iter().zip_eq(self.data_caps.iter_mut()) {
+            if let ExportState::Streaming { floor } = export.state {
+                downgrade(caps, std::cmp::max(frontier, floor));
+            }
+        }
+        self.advance_no_data();
+    }
+
+    /// Records `probe` and returns it with the largest upstream frontier seen.
+    fn probe(&mut self, mut probe: Probe<MzOffset>) -> Probe<MzOffset> {
+        if let Some(frontier) = probe.upstream_frontier.as_option() {
+            let largest = std::cmp::max(*frontier, self.upstream_frontier.unwrap_or(*frontier));
+            self.upstream_frontier = Some(largest);
+            probe.upstream_frontier = Antichain::from_elem(largest);
+            for statistics in self.config.statistics.values() {
+                statistics.set_offset_known(largest.offset);
+            }
+        }
+        self.advance_no_data();
+        probe
+    }
+
+    fn committed(&self, uppers: &ResumeUppers<MzOffset>) {
+        for export in &self.exports {
+            let upper = uppers.exports.get(&export.id).and_then(|u| u.as_option());
+            let statistics = self.config.statistics.get(&export.id);
+            if let (Some(upper), Some(statistics)) = (upper, statistics) {
+                let seed = export.resume_upper.as_option().copied().unwrap_or(*upper);
+                statistics.set_offset_committed(std::cmp::max(*upper, seed).offset);
+            }
+        }
+    }
+
+    /// Moves exports without data to the stream frontier while any table is live, and to the
+    /// upstream frontier otherwise.
+    fn advance_no_data(&mut self) {
+        let live = self.exports.iter().any(|e| {
+            matches!(
+                e.state,
+                ExportState::Snapshotting { .. } | ExportState::Streaming { .. }
+            )
+        });
+        let target = if live {
+            Some(self.stream_frontier)
+        } else {
+            self.upstream_frontier
+        };
+        let Some(target) = target else {
+            return;
+        };
+        for (export, caps) in self.exports.iter().zip_eq(self.data_caps.iter_mut()) {
+            if export.state == ExportState::NoData {
+                downgrade(caps, target);
+            }
+        }
+    }
+}
+
+/// Downgrades `caps` to `time` unless they are empty or already beyond it.
+fn downgrade(caps: &mut CapabilitySet<MzOffset>, time: MzOffset) {
+    if !caps.is_empty() && *caps[0].time() < time {
+        caps.downgrade([&time]);
+    }
+}

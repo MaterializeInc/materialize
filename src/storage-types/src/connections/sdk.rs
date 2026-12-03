@@ -1,0 +1,177 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! Connections to upstreams served by connectors built on `mz-source-sdk`.
+
+use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use mz_ore::future::{InTask, OreFutureExt};
+use mz_repr::{CatalogItemId, GlobalId};
+use mz_secrets::SecretsReader;
+use mz_source_sdk::config::{Config, ConfigValue, Secret};
+use mz_source_sdk::{ConnectorError, SourceConnector};
+use serde::{Deserialize, Serialize};
+
+use crate::AlterCompatible;
+use crate::configuration::StorageConfiguration;
+use crate::connections::SecretsReaderExt;
+use crate::controller::AlterError;
+
+/// The options of one scope of an SDK connector, keyed by option name.
+pub type SdkOptions = BTreeMap<String, SdkOptionValue>;
+
+/// An option value as Materialize stores it. Secrets stay catalog references until
+/// [`resolve_options`] reads them.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum SdkOptionValue {
+    Text(String),
+    Int(i64),
+    Bool(bool),
+    Duration(Duration),
+    Secret(CatalogItemId),
+}
+
+/// A `CREATE CONNECTION ... TO <connector>` connection.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct SdkConnection {
+    /// The connector's registry name.
+    pub connector: String,
+    /// The connection-scope options, already validated against the connector's specs with
+    /// defaults applied.
+    pub options: SdkOptions,
+}
+
+impl SdkConnection {
+    pub(crate) fn validate_by_default(&self) -> bool {
+        true
+    }
+
+    /// Calls the connector's
+    /// [`check_connection`](mz_source_sdk::SourceConnector::check_connection) with the resolved
+    /// options.
+    pub async fn validate(
+        &self,
+        _id: CatalogItemId,
+        storage_configuration: &StorageConfiguration,
+    ) -> Result<(), SdkConnectionValidationError> {
+        let connector = lookup_connector(&self.connector)?;
+        let config = resolve_options(
+            &self.options,
+            &storage_configuration.connection_context.secrets_reader,
+            InTask::No,
+        )
+        .await
+        .map_err(SdkConnectionValidationError::Secrets)?;
+        catch_connector_panic(connector, connector.check_connection(&config))
+            .await
+            .map_err(|error| SdkConnectionValidationError::Connector {
+                connector: self.connector.clone(),
+                error,
+            })
+    }
+}
+
+impl AlterCompatible for SdkConnection {
+    fn alter_compatible(&self, id: GlobalId, other: &Self) -> Result<(), AlterError> {
+        // The planner enforces which options may change, so only the connector is fixed.
+        if self.connector != other.connector {
+            tracing::warn!(?self, ?other, "SdkConnection incompatible at connector");
+            return Err(AlterError { id });
+        }
+        Ok(())
+    }
+}
+
+/// Looks up a connector in the registry by name.
+pub fn lookup_connector(
+    name: &str,
+) -> Result<&'static dyn SourceConnector, SdkConnectionValidationError> {
+    mz_source_connectors::connector(name)
+        .ok_or_else(|| SdkConnectionValidationError::UnknownConnector(name.to_string()))
+}
+
+/// Builds the [`Config`] a connector receives from stored options, reading every secret.
+pub async fn resolve_options(
+    options: &SdkOptions,
+    secrets_reader: &Arc<dyn SecretsReader>,
+    in_task: InTask,
+) -> Result<Config, anyhow::Error> {
+    let mut config = Config::new();
+    for (name, value) in options {
+        let value = match value {
+            SdkOptionValue::Text(text) => ConfigValue::Text(text.clone()),
+            SdkOptionValue::Int(int) => ConfigValue::Int(*int),
+            SdkOptionValue::Bool(b) => ConfigValue::Bool(*b),
+            SdkOptionValue::Duration(duration) => ConfigValue::Duration(*duration),
+            SdkOptionValue::Secret(id) => {
+                let bytes = secrets_reader.read_in_task_if(in_task, *id).await?;
+                ConfigValue::Secret(Secret::new(bytes))
+            }
+        };
+        config.insert(name.clone(), value);
+    }
+    Ok(config)
+}
+
+/// Awaits a connector future, turning a panic into a
+/// [`ContractViolation`](mz_source_sdk::ErrorKind::ContractViolation), because Materialize's panic
+/// handler would otherwise abort the process.
+pub async fn catch_connector_panic<T>(
+    connector: &dyn SourceConnector,
+    future: impl std::future::Future<Output = Result<T, ConnectorError>>,
+) -> Result<T, ConnectorError> {
+    match AssertUnwindSafe(future).ore_catch_unwind().await {
+        Ok(result) => result,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".into());
+            let info = connector.info();
+            Err(ConnectorError::contract_violation(format!(
+                "connector {} {} panicked: {message}",
+                info.name, info.version
+            )))
+        }
+    }
+}
+
+/// An error from [`SdkConnection::validate`].
+#[derive(Debug, thiserror::Error)]
+pub enum SdkConnectionValidationError {
+    #[error("unknown source connector {0}")]
+    UnknownConnector(String),
+    #[error("reading secrets: {0}")]
+    Secrets(anyhow::Error),
+    #[error("{error}")]
+    Connector {
+        connector: String,
+        error: ConnectorError,
+    },
+}
+
+impl SdkConnectionValidationError {
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::Connector { error, .. } => error.detail().map(Into::into),
+            Self::UnknownConnector(_) | Self::Secrets(_) => None,
+        }
+    }
+
+    pub fn hint(&self) -> Option<String> {
+        match self {
+            Self::Connector { error, .. } => error.hint().map(Into::into),
+            Self::UnknownConnector(_) | Self::Secrets(_) => None,
+        }
+    }
+}

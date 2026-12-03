@@ -1,0 +1,403 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! Conversion of one table's connector rows into [`SourceMessage`]s.
+
+use itertools::Itertools;
+use mz_repr::{Datum, Row};
+use mz_source_sdk::catalog::{ChangeShape, Column, TableRef};
+use mz_source_sdk::types::{Row as SdkRow, Value};
+use mz_source_sdk::validate::Projection;
+use mz_source_sdk::{ConnectorError, TableId};
+use mz_storage_types::errors::{DataflowError, DecodeError, DecodeErrorKind};
+use mz_storage_types::sources::SdkSourceExportDetails;
+use mz_storage_types::sources::sdk::type_mapping::{
+    ConvertError, OutputColumn, ProjectionError, TableProjection,
+};
+
+use crate::source::types::SourceMessage;
+
+/// Converts the rows of one table, in the schema the connector last declared, into the messages
+/// the table's envelope expects.
+///
+/// `Upsert` tables produce messages for
+/// [`UpsertStyle::FullRow`](mz_storage_types::sources::envelope::UpsertStyle::FullRow).
+/// `Differential` tables produce the output row as the value, or a row error.
+pub(super) struct Converter {
+    table: TableId,
+    reference: TableRef,
+    projection: TableProjection,
+    /// The upstream columns the table ingests, in output order.
+    ingested: Vec<Column>,
+    declared: Projection,
+    upsert: bool,
+    scratch: Row,
+}
+
+impl Converter {
+    /// A converter for rows in the table's discovered schema.
+    pub fn new(table: TableId, details: &SdkSourceExportDetails) -> Result<Self, ProjectionError> {
+        let projection = details.projection()?;
+        let ingested: Vec<_> = projection
+            .columns
+            .iter()
+            .map(|column| details.table.columns[column.upstream_index].clone())
+            .collect();
+        let declared = Projection::new(table, &ingested, &details.table.columns)
+            .expect("the discovered columns include every ingested column");
+        Ok(Converter {
+            table,
+            reference: details.table.reference.clone(),
+            projection,
+            ingested,
+            declared,
+            upsert: matches!(details.table.shape, ChangeShape::Upsert { .. }),
+            scratch: Row::default(),
+        })
+    }
+
+    pub fn is_upsert(&self) -> bool {
+        self.upsert
+    }
+
+    /// Switches to rows in the `declared` schema. Fails with the table's definite error when an
+    /// ingested column is missing from it or has another type.
+    pub fn declare(&mut self, declared: &[Column]) -> Result<(), ConnectorError> {
+        self.declared = Projection::new(self.table, &self.ingested, declared)?;
+        Ok(())
+    }
+
+    /// The message that replaces the row with `row`'s key by `row`.
+    ///
+    /// A row Materialize cannot represent becomes an error for its key. A key value it cannot
+    /// represent is replaced by the value's debug form, so that a later change to the same
+    /// upstream key still replaces or deletes the error.
+    pub fn upsert(&mut self, row: &SdkRow) -> Result<SourceMessage, ConnectorError> {
+        let row = self.declared.apply(row);
+        let key_indices = self.key_indices();
+        let (key, value) = match self.convert(&row)? {
+            Ok(full) => {
+                let datums = full.unpack();
+                let key = Row::pack(key_indices.iter().map(|&i| datums[i]));
+                let mut value = Row::default();
+                value.packer().push_list(datums);
+                (key, value)
+            }
+            Err(error) => {
+                let (key, key_error) = self.key(key_indices.iter().map(|&i| &row.0[i]))?;
+                let error = key_error.unwrap_or(error);
+                (key, Row::pack_slice(&[Datum::String(&error)]))
+            }
+        };
+        Ok(SourceMessage {
+            key,
+            value,
+            metadata: Row::default(),
+        })
+    }
+
+    /// The message that deletes the row with key `key`, whose values follow the order of the
+    /// table's key.
+    pub fn delete(&mut self, key: &[Value]) -> Result<SourceMessage, ConnectorError> {
+        let (key, _) = self.key(key.iter())?;
+        Ok(SourceMessage {
+            key,
+            value: Row::pack_slice(&[Datum::Null]),
+            metadata: Row::default(),
+        })
+    }
+
+    /// The message that inserts or retracts `row` in a `Differential` table, or the row's error.
+    ///
+    /// The error is a deterministic function of the row, so retracting the row retracts it.
+    pub fn differential(
+        &mut self,
+        row: &SdkRow,
+    ) -> Result<Result<SourceMessage, DataflowError>, ConnectorError> {
+        let row = self.declared.apply(row);
+        Ok(match self.convert(&row)? {
+            Ok(value) => Ok(SourceMessage {
+                key: Row::default(),
+                value,
+                metadata: Row::default(),
+            }),
+            Err(error) => Err(DataflowError::DecodeError(Box::new(DecodeError {
+                kind: DecodeErrorKind::Text(error.into()),
+                raw: vec![],
+            }))),
+        })
+    }
+
+    fn key_indices(&self) -> Vec<usize> {
+        self.projection
+            .key
+            .clone()
+            .expect("upsert tables have a projected key")
+    }
+
+    /// Converts a row in output order, returning a row error for a value Materialize cannot
+    /// represent.
+    fn convert(&mut self, row: &SdkRow) -> Result<Result<Row, String>, ConnectorError> {
+        let mut packer = self.scratch.packer();
+        for (column, value) in self.projection.columns.iter().zip_eq(&row.0) {
+            match column.push_value(&mut packer, value) {
+                Ok(()) => {}
+                Err(ConvertError::Invalid(error)) => {
+                    return Ok(Err(format!("column {}: {error}", column.name)));
+                }
+                Err(ConvertError::TypeMismatch) => {
+                    return Err(mismatch(&self.reference, column, value));
+                }
+            }
+        }
+        Ok(Ok(self.scratch.clone()))
+    }
+
+    /// Converts key values, in key order, into a key row and the first value error.
+    fn key<'a>(
+        &mut self,
+        values: impl Iterator<Item = &'a Value>,
+    ) -> Result<(Row, Option<String>), ConnectorError> {
+        let key_indices = self.key_indices();
+        let mut key = Row::default();
+        let mut packer = key.packer();
+        let mut first_error = None;
+        for (&index, value) in key_indices.iter().zip_eq(values) {
+            let column = &self.projection.columns[index];
+            match column.push_value(&mut self.scratch.packer(), value) {
+                Ok(()) => packer.extend_by_row(&self.scratch),
+                Err(ConvertError::Invalid(error)) => {
+                    packer.push(Datum::String(&format!("{value:?}")));
+                    first_error.get_or_insert_with(|| format!("column {}: {error}", column.name));
+                }
+                Err(ConvertError::TypeMismatch) => {
+                    return Err(mismatch(&self.reference, column, value));
+                }
+            }
+        }
+        Ok((key, first_error))
+    }
+}
+
+/// A value that the writer checks should have rejected, which only a contract violation explains.
+fn mismatch(reference: &TableRef, column: &OutputColumn, value: &Value) -> ConnectorError {
+    ConnectorError::contract_violation(format!(
+        "table {reference}, column {}: {value:?} is not a value of type {:?}",
+        column.name, column.upstream_type
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_source_sdk::Offset;
+    use mz_source_sdk::catalog::{Details, TableDesc};
+    use mz_source_sdk::types::DataType;
+
+    use super::*;
+
+    fn numeric() -> DataType {
+        DataType::Numeric {
+            precision: None,
+            scale: None,
+        }
+    }
+
+    fn column(name: &str, ty: DataType, nullable: bool) -> Column {
+        Column {
+            name: name.into(),
+            ty,
+            nullable,
+        }
+    }
+
+    fn details(shape: ChangeShape, exclude: &[&str]) -> SdkSourceExportDetails {
+        SdkSourceExportDetails {
+            table: TableDesc {
+                reference: TableRef(vec!["t".into()]),
+                columns: vec![
+                    column("id", DataType::Int64, false),
+                    column("n", numeric(), true),
+                    column("s", DataType::Text, true),
+                ],
+                shape,
+                details: Details::default(),
+            },
+            snapshot_frontier: Offset(5),
+            text_columns: vec![],
+            exclude_columns: exclude.iter().map(|c| c.to_string()).collect(),
+            options: Default::default(),
+        }
+    }
+
+    fn sdk_row(values: Vec<Value>) -> SdkRow {
+        SdkRow(values)
+    }
+
+    #[mz_ore::test]
+    fn upsert_messages() {
+        let details = details(ChangeShape::Upsert { key: vec![0] }, &["s"]);
+        let mut converter = Converter::new(TableId(0), &details).unwrap();
+        assert!(converter.is_upsert());
+
+        let message = converter
+            .upsert(&sdk_row(vec![
+                Value::Int64(7),
+                Value::Numeric("1.5".into()),
+                Value::Text("dropped".into()),
+            ]))
+            .unwrap();
+        assert_eq!(message.key, Row::pack_slice(&[Datum::Int64(7)]));
+        let Some(Datum::List(full)) = message.value.iter().next() else {
+            panic!("expected the full row, got {:?}", message.value);
+        };
+        let full: Vec<_> = full.iter().collect();
+        assert_eq!(full.len(), 2, "the excluded column is not ingested");
+        assert_eq!(full[0], Datum::Int64(7));
+        assert_eq!(full[1].unwrap_numeric().0.to_string(), "1.5");
+
+        // A value error is keyed by the row's key.
+        let message = converter
+            .upsert(&sdk_row(vec![
+                Value::Int64(7),
+                Value::Numeric("1e100".into()),
+                Value::Null,
+            ]))
+            .unwrap();
+        assert_eq!(message.key, Row::pack_slice(&[Datum::Int64(7)]));
+        let Some(Datum::String(error)) = message.value.iter().next() else {
+            panic!("expected an error string, got {:?}", message.value);
+        };
+        assert!(error.starts_with("column n: "), "{error}");
+
+        let message = converter.delete(&[Value::Int64(7)]).unwrap();
+        assert_eq!(message.key, Row::pack_slice(&[Datum::Int64(7)]));
+        assert_eq!(message.value, Row::pack_slice(&[Datum::Null]));
+    }
+
+    #[mz_ore::test]
+    fn unrepresentable_keys() {
+        let mut details = details(ChangeShape::Upsert { key: vec![1] }, &[]);
+        details.table.columns[1].nullable = false;
+        let mut converter = Converter::new(TableId(0), &details).unwrap();
+        let bad_key = Value::Numeric("1e100".into());
+        let upsert = converter
+            .upsert(&sdk_row(vec![
+                Value::Int64(1),
+                bad_key.clone(),
+                Value::Null,
+            ]))
+            .unwrap();
+        let delete = converter.delete(&[bad_key]).unwrap();
+        assert_eq!(upsert.key, delete.key, "a delete reaches the errored key");
+        let other = converter
+            .upsert(&sdk_row(vec![
+                Value::Int64(1),
+                Value::Numeric("2e100".into()),
+                Value::Null,
+            ]))
+            .unwrap();
+        assert_ne!(
+            upsert.key, other.key,
+            "distinct upstream keys stay distinct"
+        );
+        assert!(matches!(upsert.value.iter().next(), Some(Datum::String(_))));
+    }
+
+    #[mz_ore::test]
+    fn differential_messages() {
+        let details = details(ChangeShape::Differential { key: None }, &[]);
+        let mut converter = Converter::new(TableId(0), &details).unwrap();
+        assert!(!converter.is_upsert());
+        let ok = converter
+            .differential(&sdk_row(vec![
+                Value::Int64(1),
+                Value::Null,
+                Value::Text("a".into()),
+            ]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ok.value,
+            Row::pack_slice(&[Datum::Int64(1), Datum::Null, Datum::String("a")])
+        );
+        let null_id = sdk_row(vec![Value::Null, Value::Null, Value::Null]);
+        let err = converter.differential(&null_id).unwrap().unwrap_err();
+        assert_eq!(
+            err,
+            converter.differential(&null_id).unwrap().unwrap_err(),
+            "row errors are deterministic, so a retraction cancels them"
+        );
+        assert_eq!(
+            err,
+            DataflowError::DecodeError(Box::new(DecodeError {
+                kind: DecodeErrorKind::Text(
+                    "column id: null value in a non-nullable column".into()
+                ),
+                raw: vec![],
+            }))
+        );
+    }
+
+    #[mz_ore::test]
+    fn schema_changes() {
+        let details = details(ChangeShape::Differential { key: None }, &["s"]);
+        let mut converter = Converter::new(TableId(0), &details).unwrap();
+
+        // Reordered, with an extra column: matched by name.
+        converter
+            .declare(&[
+                column("extra", DataType::Bool, true),
+                column("n", numeric(), true),
+                column("id", DataType::Int64, false),
+            ])
+            .unwrap();
+        let ok = converter
+            .differential(&sdk_row(vec![
+                Value::Bool(true),
+                Value::Null,
+                Value::Int64(3),
+            ]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.value, Row::pack_slice(&[Datum::Int64(3), Datum::Null]));
+
+        // The excluded column may disappear, an ingested one may not.
+        converter
+            .declare(&[
+                column("id", DataType::Int64, false),
+                column("n", numeric(), true),
+            ])
+            .unwrap();
+        let dropped = converter
+            .declare(&[column("id", DataType::Int64, false)])
+            .unwrap_err();
+        assert_eq!(dropped.kind(), mz_source_sdk::ErrorKind::Definite);
+        let retyped = converter
+            .declare(&[
+                column("id", DataType::Int32, false),
+                column("n", numeric(), true),
+            ])
+            .unwrap_err();
+        assert_eq!(retyped.kind(), mz_source_sdk::ErrorKind::Definite);
+    }
+
+    #[mz_ore::test]
+    fn type_mismatch_is_a_violation() {
+        let details = details(ChangeShape::Differential { key: None }, &[]);
+        let mut converter = Converter::new(TableId(0), &details).unwrap();
+        let err = converter
+            .differential(&sdk_row(vec![
+                Value::Text("x".into()),
+                Value::Null,
+                Value::Null,
+            ]))
+            .unwrap_err();
+        assert_eq!(err.kind(), mz_source_sdk::ErrorKind::ContractViolation);
+    }
+}

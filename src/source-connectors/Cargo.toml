@@ -1,0 +1,22 @@
+[package]
+name = "mz-source-connectors"
+description = "The registry of source connectors built on mz-source-sdk."
+version = "0.0.0"
+license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+mz-source-sdk = { path = "../source-sdk" }
+mz-source-spanner = { path = "../source-spanner" }
+
+[dev-dependencies]
+async-trait.workspace = true
+mz-ore = { path = "../ore", default-features = false, features = ["test"] }
+
+[features]
+default = []
