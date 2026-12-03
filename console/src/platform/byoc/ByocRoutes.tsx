@@ -14,11 +14,13 @@ import { BYOC_PATH } from "~/platform/routeHelpers";
 import { SentryRoutes } from "~/sentry";
 
 import { ByocStacksPage } from "./ByocStacksPage";
+import { NewByocStack } from "./NewByocStack";
 
 export const ByocRoutes = () => {
   return (
     <SentryRoutes>
       <Route path="/" element={<ByocStacksPage />} />
+      <Route path="new" element={<NewByocStack />} />
       <Route path="*" element={<Navigate to={BYOC_PATH} replace />} />
     </SentryRoutes>
   );
