@@ -2987,42 +2987,51 @@ impl AggregateFunc {
 
     /// The type of a `lag`/`lead` result, given the `EncodedArgs` part of
     /// `((OriginalRow, EncodedArgs), OrderByExprs...)` and the call's
-    /// `constant_args` (see [`ConstantLagLeadArgs`]). This is the first field of
-    /// the aggregate's output type. The rest is the original row.
-    ///
-    /// The result is `value`, or `default` where the offset reaches past the
-    /// partition's bounds, so its type is the union of theirs. It is made
-    /// nullable, because a NULL `offset`, a NULL `value` at the target row, or a
-    /// NULL `default` yields NULL. (The type is nullable even where none of these
-    /// can be NULL.)
+    /// `constant_args` (see [`ConstantLagLeadArgs`]), computed by
+    /// [`Self::lag_lead_result_type`]. This is the first field of the
+    /// aggregate's output type. The rest is the original row.
     fn lag_lead_output_type_inner_from_encoded_args(
         encoded_args_type: &SqlScalarType,
         constant_args: Option<&ConstantLagLeadArgs>,
     ) -> SqlColumnType {
         match constant_args {
-            Some(ConstantLagLeadArgs { default_type, .. }) => {
-                // The hoisted `default` has only a repr type, which can differ from the value's
-                // only in nullability. Converting it to a SQL type would drop custom type ids and
-                // modifiers, so union at the repr level and copy the nullability onto the value's
-                // SQL type.
-                let mut typ = encoded_args_type.clone().nullable(true);
-                let default_type = ReprColumnType {
+            Some(ConstantLagLeadArgs { default_type, .. }) => Self::lag_lead_result_type(
+                &encoded_args_type.clone().nullable(true),
+                &ReprColumnType {
                     scalar_type: default_type.clone(),
                     nullable: true,
-                };
-                match ReprColumnType::from(&typ).union(&default_type) {
-                    Ok(union) => typ.backport_nullability(&union),
-                    Err(e) => {
-                        soft_panic_or_log!("lag/lead default type differs from the value's: {e}")
-                    }
-                }
-                typ
-            }
+                },
+            ),
             None => {
                 let args = encoded_args_type.unwrap_record_element_column_type();
-                args[0].union(args[2]).nullable(true)
+                Self::lag_lead_result_type(args[0], &ReprColumnType::from(args[2]))
             }
         }
+    }
+
+    /// The type of a `lag`/`lead` result, given the types of its `value` and
+    /// `default` arguments.
+    ///
+    /// `default` is a repr type, because a hoisted default has no SQL type. It
+    /// must be the value's type up to nullability. Otherwise this soft-panics and
+    /// returns the value's type.
+    ///
+    /// The result is `value`, or `default` where the offset reaches past the
+    /// partition's bounds, so it is nullable wherever the default's type is, at
+    /// any nesting depth. It is also nullable at the top level, because a NULL
+    /// `offset`, a NULL `value` at the target row, or a NULL `default` yields
+    /// NULL. (The type is nullable even where none of these can be NULL.)
+    ///
+    /// Otherwise the result keeps the value's SQL type. A SQL union with the
+    /// default's type would drop modifiers that the default's type lacks, such
+    /// as the length of a `char(n)` value, which changes how the values print.
+    pub fn lag_lead_result_type(value: &SqlColumnType, default: &ReprColumnType) -> SqlColumnType {
+        let mut typ = value.clone().nullable(true);
+        match ReprColumnType::from(&typ).union(default) {
+            Ok(union) => typ.backport_nullability(&union),
+            Err(e) => soft_panic_or_log!("lag/lead default type differs from the value's: {e}"),
+        }
+        typ
     }
 
     fn lag_lead_result_column_name(lag_lead_type: &LagLeadType) -> ColumnName {

@@ -776,10 +776,12 @@ impl ValueWindowFunc {
     pub fn output_sql_type(&self, input_type: SqlColumnType) -> SqlColumnType {
         match self {
             ValueWindowFunc::Lag | ValueWindowFunc::Lead => {
-                // The input is a (value, offset, default) record. The result is `value`, or
-                // `default` where the offset reaches past the partition's bounds.
+                // The input is a (value, offset, default) record.
                 let args = input_type.scalar_type.unwrap_record_element_column_type();
-                args[0].sql_union(args[2]).unwrap().nullable(true) // HIR deliberately not using `union`
+                mz_expr::AggregateFunc::lag_lead_result_type(
+                    args[0],
+                    &ReprColumnType::from(args[2]),
+                )
             }
             ValueWindowFunc::FirstValue | ValueWindowFunc::LastValue => {
                 input_type.scalar_type.nullable(true)
