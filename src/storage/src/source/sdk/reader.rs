@@ -759,9 +759,10 @@ struct ChangeOut<'a> {
     events: &'a Events,
     /// The offset of the buffered changes, which is not complete yet.
     pending: Option<Offset>,
-    /// Buffered updates by export. An `Upsert` export holds only the last change to each key.
-    buffered: BTreeMap<usize, Vec<Update>>,
-    /// The position in `buffered` of each buffered `Upsert` change, by export and key.
+    /// Buffered updates by export, in export order. An `Upsert` export holds only the last change
+    /// to each key.
+    buffered: Batches,
+    /// The position in its export's updates of each buffered `Upsert` change, by export and key.
     upsert_positions: HashMap<(usize, Row), usize>,
     /// The size of the buffered changes.
     buffered_bytes: usize,
@@ -805,7 +806,7 @@ impl<'a> ChangeOut<'a> {
             tables,
             events,
             pending: None,
-            buffered: BTreeMap::new(),
+            buffered: Batches::new(),
             upsert_positions: HashMap::new(),
             buffered_bytes: 0,
             max_offset_bytes,
@@ -846,7 +847,7 @@ impl<'a> ChangeOut<'a> {
         self.upsert_positions.clear();
         // Keeps the map's allocation for the next offset, but not one sized by a huge offset.
         self.upsert_positions.shrink_to(MAX_RETAINED_KEYS);
-        std::mem::take(&mut self.buffered).into_iter().collect()
+        std::mem::take(&mut self.buffered)
     }
 
     /// Sends the changes of the last offset, which the end of the stream completes.
@@ -885,7 +886,14 @@ impl<'a> ChangeOut<'a> {
                     (None, Some((message, time, Diff::MINUS_ONE)))
                 }
             };
-            let updates = self.buffered.entry(output).or_default();
+            let index = match self.buffered.binary_search_by_key(&output, |(o, _)| *o) {
+                Ok(index) => index,
+                Err(index) => {
+                    self.buffered.insert(index, (output, vec![]));
+                    index
+                }
+            };
+            let updates = &mut self.buffered[index].1;
             if let Some(message) = upsert {
                 self.buffered_bytes += message.fuel_size();
                 let key = (output, message.key.clone());
