@@ -21,36 +21,36 @@ class PgSslModeDefault(Check):
     def initialize(self) -> Testdrive:
         return Testdrive(dedent("""
                 $ postgres-execute connection=postgres://postgres:postgres@postgres
-                CREATE USER pg_ssl_mode_default_user WITH SUPERUSER PASSWORD 'postgres';
-                CREATE TABLE pg_ssl_mode_default_table (f1 INTEGER);
-                ALTER TABLE pg_ssl_mode_default_table REPLICA IDENTITY FULL;
-                INSERT INTO pg_ssl_mode_default_table VALUES (1);
-                CREATE PUBLICATION pg_ssl_mode_default_pub FOR TABLE pg_ssl_mode_default_table;
+                CREATE USER ssl_mode_default_user WITH SUPERUSER PASSWORD 'postgres';
+                CREATE TABLE ssl_mode_default_table (f1 INTEGER);
+                ALTER TABLE ssl_mode_default_table REPLICA IDENTITY FULL;
+                INSERT INTO ssl_mode_default_table VALUES (1);
+                CREATE PUBLICATION ssl_mode_default_pub FOR TABLE ssl_mode_default_table;
 
-                > CREATE SECRET pg_ssl_mode_default_pass AS 'postgres';
+                > CREATE SECRET ssl_mode_default_pass AS 'postgres';
 
-                >[version<2605400] CREATE CONNECTION pg_ssl_mode_default_conn TO POSTGRES (
+                >[version<2605400] CREATE CONNECTION ssl_mode_default_conn TO POSTGRES (
                   HOST 'postgres',
                   DATABASE postgres,
-                  USER pg_ssl_mode_default_user,
-                  PASSWORD SECRET pg_ssl_mode_default_pass
+                  USER ssl_mode_default_user,
+                  PASSWORD SECRET ssl_mode_default_pass
                   )
 
-                >[version>=2605400] CREATE CONNECTION pg_ssl_mode_default_conn TO POSTGRES (
+                >[version>=2605400] CREATE CONNECTION ssl_mode_default_conn TO POSTGRES (
                   HOST 'postgres',
                   DATABASE postgres,
-                  USER pg_ssl_mode_default_user,
-                  PASSWORD SECRET pg_ssl_mode_default_pass,
+                  USER ssl_mode_default_user,
+                  PASSWORD SECRET ssl_mode_default_pass,
                   SSL MODE 'disable'
                   )
 
-                > CREATE SOURCE pg_ssl_mode_default_source
-                  FROM POSTGRES CONNECTION pg_ssl_mode_default_conn
-                  (PUBLICATION 'pg_ssl_mode_default_pub');
+                > CREATE SOURCE ssl_mode_default_source
+                  FROM POSTGRES CONNECTION ssl_mode_default_conn
+                  (PUBLICATION 'ssl_mode_default_pub');
 
-                > CREATE TABLE pg_ssl_mode_default_tbl
-                  FROM SOURCE pg_ssl_mode_default_source
-                  (REFERENCE pg_ssl_mode_default_table);
+                > CREATE TABLE ssl_mode_default_tbl
+                  FROM SOURCE ssl_mode_default_source
+                  (REFERENCE ssl_mode_default_table);
                 """))
 
     def manipulate(self) -> list[Testdrive]:
@@ -59,23 +59,23 @@ class PgSslModeDefault(Check):
             for s in [
                 """
                 $ postgres-execute connection=postgres://postgres:postgres@postgres
-                INSERT INTO pg_ssl_mode_default_table VALUES (2);
+                INSERT INTO ssl_mode_default_table VALUES (2);
                 """,
                 """
                 $ postgres-execute connection=postgres://postgres:postgres@postgres
-                INSERT INTO pg_ssl_mode_default_table VALUES (3);
+                INSERT INTO ssl_mode_default_table VALUES (3);
                 """,
             ]
         ]
 
     def validate(self) -> Testdrive:
         return Testdrive(dedent("""
-                > SELECT * FROM pg_ssl_mode_default_tbl;
+                > SELECT * FROM ssl_mode_default_tbl;
                 1
                 2
                 3
 
                 >[version>=2605400] SELECT create_sql LIKE '%SSL MODE = ''disable''%'
-                  FROM (SHOW CREATE CONNECTION pg_ssl_mode_default_conn);
+                  FROM (SHOW CREATE CONNECTION ssl_mode_default_conn);
                 true
                 """))
