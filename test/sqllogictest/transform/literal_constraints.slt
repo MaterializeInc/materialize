@@ -1490,3 +1490,213 @@ SELECT u FROM t_uint_cast WHERE u::int2 = 5::int2
 
 query error "3000000000" uint2 out of range
 SELECT u FROM t_uint_cast WHERE u::uint2 = 5::uint2
+
+# A narrow range on an integer or date index key becomes literal lookups, as long as it has at most
+# 256 values and completes the index key.
+
+statement ok
+CREATE TABLE t_range (i int, b bigint, s smallint, d date, f float8, x int)
+
+statement ok
+CREATE INDEX t_range_i ON t_range (i)
+
+statement ok
+CREATE INDEX t_range_b ON t_range (b)
+
+statement ok
+CREATE INDEX t_range_s ON t_range (s)
+
+statement ok
+CREATE INDEX t_range_d ON t_range (d)
+
+statement ok
+CREATE INDEX t_range_f ON t_range (f)
+
+statement ok
+CREATE INDEX t_range_x_i ON t_range (x, i)
+
+statement ok
+INSERT INTO t_range VALUES
+  (NULL, NULL, NULL, NULL, NULL, NULL),
+  (0, -1, -32768, '2024-02-27', 0.5, 0),
+  (1, 1, 1, '2024-02-28', 1, 1),
+  (2, 2, 2, '2024-02-29', 1.5, 2),
+  (10, 10, 10, '2024-03-01', 3, 1),
+  (256, 9223372036854775806, 32766, '2024-03-02', 3.5, 4),
+  (257, 9223372036854775807, 32767, '2024-12-31', 4, 5),
+  (2147483647, 0, 0, '2025-01-01', 5, 6)
+
+# Both ranges have 256 values, and expanding both exceeds the size limit of the DNF conversion, so
+# the plan stays a full scan.
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
+SELECT i FROM t_range WHERE i BETWEEN 1 AND 256 AND b BETWEEN 1 AND 256
+----
+Explained Query (fast path):
+  Project (#0{i})
+    Filter (#0{i} <= 256) AND (#0{i} >= 1) AND (#1{b} <= 256) AND (#1{b} >= 1)
+      ReadIndex on=materialize.public.t_range t_range_i=[*** full scan ***]
+
+Used Indexes:
+  - materialize.public.t_range_i (*** full scan ***)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
+SELECT i FROM t_range WHERE i BETWEEN 1 AND 257
+----
+Explained Query (fast path):
+  Project (#0{i})
+    Filter (#0{i} <= 257) AND (#0{i} >= 1)
+      ReadIndex on=materialize.public.t_range t_range_i=[*** full scan ***]
+
+Used Indexes:
+  - materialize.public.t_range_i (*** full scan ***)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
+SELECT d FROM t_range WHERE d >= '2024-02-28' AND d < '2024-03-02'
+----
+Explained Query (fast path):
+  Project (#0{d})
+    Filter (#0{d} < 2024-03-02) AND (#0{d} >= 2024-02-28)
+      ReadIndex on=materialize.public.t_range t_range_d=[lookup values=[(2024-02-28); (2024-02-29); (2024-03-01)]]
+
+Used Indexes:
+  - materialize.public.t_range_d (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
+SELECT s FROM t_range WHERE s BETWEEN 32760 AND 32770
+----
+Explained Query (fast path):
+  Project (#0{s})
+    Filter (#7 <= 32770) AND (#7 >= 32760)
+      Map (smallint_to_integer(#0{s}))
+        ReadIndex on=materialize.public.t_range t_range_s=[lookup values=[(32760); (32761); (32762); (32763); (32764); (32765); (32766); (32767)]]
+
+Used Indexes:
+  - materialize.public.t_range_s (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
+SELECT i FROM t_range WHERE x = 1 AND i BETWEEN 1 AND 3
+----
+Explained Query (fast path):
+  Project (#1{i})
+    Filter (#1{i} <= 3) AND (#1{i} >= 1)
+      ReadIndex on=materialize.public.t_range t_range_x_i=[lookup values=[(1, 1); (1, 2); (1, 3)]]
+
+Used Indexes:
+  - materialize.public.t_range_x_i (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+# The literals on `i` already serve `t_range_i`, so the range on `d` is not expanded, which could
+# win the index choice with more lookups.
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
+SELECT i FROM t_range WHERE (i = 1 AND f > 0 OR i = 2) AND d BETWEEN '2024-02-27' AND '2024-03-02'
+----
+Explained Query (fast path):
+  Project (#0{i})
+    Filter (#3{d} <= 2024-03-02) AND (#3{d} >= 2024-02-27) AND ((#0{i} = 2) OR ((#0{i} = 1) AND (#4{f} > 0)))
+      ReadIndex on=materialize.public.t_range t_range_i=[lookup values=[(1); (2)]]
+
+Used Indexes:
+  - materialize.public.t_range_i (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+# The range on `x` does not complete the key of `t_range_x_i`, so it stays a full scan without a
+# notice.
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR
+SELECT i FROM t_range WHERE x BETWEEN 1 AND 3
+----
+Explained Query (fast path):
+  Project (#0{i})
+    Filter (#5{x} <= 3) AND (#5{x} >= 1)
+      ReadIndex on=materialize.public.t_range t_range_i=[*** full scan ***]
+
+Used Indexes:
+  - materialize.public.t_range_i (*** full scan ***)
+
+Target cluster: quickstart
+
+EOF
+
+query TT rowsort
+SELECT 'between', i::text FROM t_range WHERE i BETWEEN 1 AND 10
+UNION ALL SELECT 'strict', i::text FROM t_range WHERE i > 1 AND i < 10
+UNION ALL SELECT 'reversed', i::text FROM t_range WHERE 10 >= i AND 1 < i
+UNION ALL SELECT 'single', i::text FROM t_range WHERE i >= 10 AND i <= 10
+UNION ALL SELECT 'empty', i::text FROM t_range WHERE i BETWEEN 10 AND 1
+UNION ALL SELECT 'null', i::text FROM t_range WHERE i BETWEEN NULL AND 10
+UNION ALL SELECT '256', i::text FROM t_range WHERE i BETWEEN 1 AND 256
+UNION ALL SELECT '257', i::text FROM t_range WHERE i BETWEEN 1 AND 257
+UNION ALL SELECT 'two ranges', i::text FROM t_range WHERE i BETWEEN 1 AND 256 AND b BETWEEN 1 AND 256
+UNION ALL SELECT 'int max', i::text FROM t_range WHERE i > 2147483640 AND i <= 2147483647
+UNION ALL SELECT 'bigint max', b::text FROM t_range WHERE b > 9223372036854775805 AND b <= 9223372036854775807
+UNION ALL SELECT 'bigint overflow', b::text FROM t_range WHERE b > 9223372036854775807 AND b <= 9223372036854775807
+UNION ALL SELECT 'smallint', s::text FROM t_range WHERE s BETWEEN 32760 AND 32770
+UNION ALL SELECT 'date', d::text FROM t_range WHERE d >= '2024-02-28' AND d < '2024-03-02'
+UNION ALL SELECT 'float', f::text FROM t_range WHERE f BETWEEN 1 AND 3
+UNION ALL SELECT 'composite', i::text FROM t_range WHERE x = 1 AND i BETWEEN 1 AND 3
+UNION ALL SELECT 'literals and range', i::text FROM t_range WHERE (i = 1 AND f > 0 OR i = 2) AND d BETWEEN '2024-02-27' AND '2024-03-02'
+----
+256  1
+256  10
+256  2
+256  256
+257  1
+257  10
+257  2
+257  256
+257  257
+between  1
+between  10
+between  2
+bigint␠max  9223372036854775806
+bigint␠max  9223372036854775807
+composite  1
+date  2024-02-28
+date  2024-02-29
+date  2024-03-01
+float  1
+float  1.5
+float  3
+int␠max  2147483647
+literals␠and␠range  1
+literals␠and␠range  2
+reversed  10
+reversed  2
+single  10
+smallint  32766
+smallint  32767
+strict  2
+two␠ranges  1
+two␠ranges  10
+two␠ranges  2

@@ -30,7 +30,8 @@ use mz_ore::collections::CollectionExt;
 use mz_ore::iter::IteratorExt;
 use mz_ore::stack::RecursionLimitError;
 use mz_ore::vec::swap_remove_multiple;
-use mz_repr::{Diff, GlobalId, ReprRelationType, Row};
+use mz_repr::adt::date::Date;
+use mz_repr::{Datum, Diff, GlobalId, ReprRelationType, ReprScalarType, Row};
 
 use crate::TransformCtx;
 use crate::canonicalize_mfp::CanonicalizeMfp;
@@ -80,9 +81,14 @@ impl LiteralConstraints {
 
             // Preparation for the literal constraints detection.
             Self::inline_literal_constraints(&mut mfp);
-            Self::list_of_predicates_to_and_of_predicates(&mut mfp);
-            Self::distribute_and_over_or(&mut mfp)?;
-            Self::unary_and(&mut mfp);
+            let expanded_mfp = Self::expand_small_ranges(&mfp);
+            let prepare = |mfp: &mut MapFilterProject| -> Result<bool, RecursionLimitError> {
+                Self::list_of_predicates_to_and_of_predicates(mfp);
+                Self::distribute_and_over_or(mfp)?;
+                Self::unary_and(mfp);
+                Self::remove_impossible_or_args(mfp)
+            };
+            let mut removed_contradicting_or_args = prepare(&mut mfp)?;
 
             /// The above preparation might make the MFP more complicated, so we'll later want to
             /// either undo the preparation transformations or get back to `orig_mfp`.
@@ -108,14 +114,34 @@ impl LiteralConstraints {
                 }
             }
 
-            let removed_contradicting_or_args = Self::remove_impossible_or_args(&mut mfp)?;
-
             // todo: We might want to also call `canonicalize_equivalences`,
             // see near the end of literal_constraints.slt.
 
             let inp_typ = typ.clone();
 
-            let key_val = Self::detect_literal_constraints(&mfp, id, transform_ctx);
+            let notices = transform_ctx.df_meta.optimizer_notices.len();
+            let mut key_val = Self::detect_literal_constraints(&mfp, id, transform_ctx);
+            // Only if no index serves the literal constraints, try again with the small ranges as
+            // literal constraints, and keep them only if an index serves them. Keep only the
+            // notices of the detection whose MFP is used, as the others describe a filter that the
+            // plan does not have.
+            if key_val.is_none()
+                && let Some(mut expanded_mfp) = expanded_mfp
+            {
+                let expanded_notices = transform_ctx.df_meta.optimizer_notices.len();
+                let removed = prepare(&mut expanded_mfp)?;
+                key_val = Self::detect_literal_constraints(&expanded_mfp, id, transform_ctx);
+                if key_val.is_some() {
+                    transform_ctx.df_meta.optimizer_notices.truncate(notices);
+                    mfp = expanded_mfp;
+                    removed_contradicting_or_args = removed;
+                } else {
+                    transform_ctx
+                        .df_meta
+                        .optimizer_notices
+                        .truncate(expanded_notices);
+                }
+            }
 
             match key_val {
                 None => {
@@ -587,6 +613,101 @@ impl LiteralConstraints {
         }
         // Perform the marked inlinings.
         mfp.perform_inlining(should_inline);
+    }
+
+    /// Returns `mfp` with the predicate `e = lo OR .. OR e = hi` added for each integer or date
+    /// expression `e` that the predicates bound to a range `lo..=hi` of at most 256 values, or
+    /// `None` if there is no such range. The bounds imply the disjunction, so the filter keeps its
+    /// meaning, and the bounds stay as the residual filter.
+    fn expand_small_ranges(mfp: &MapFilterProject) -> Option<MapFilterProject> {
+        const MAX_VALUES: i64 = 256;
+        // The tightest inclusive bounds of each expression, as integers (days for dates).
+        let mut bounds = BTreeMap::<MirScalarExpr, (ReprScalarType, i64, i64)>::new();
+        for (_, predicate) in mfp.predicates.iter() {
+            for conjunct in predicate.and_or_args(And.into()) {
+                if let Some((expr, typ, lower, upper)) = Self::integer_bound(&conjunct) {
+                    let entry = bounds.entry(expr).or_insert((typ, i64::MIN, i64::MAX));
+                    entry.1 = entry.1.max(lower);
+                    entry.2 = entry.2.min(upper);
+                }
+            }
+        }
+        let expansions = bounds
+            .into_iter()
+            .filter_map(|(expr, (typ, lower, upper))| {
+                if lower > upper || upper.saturating_sub(lower) >= MAX_VALUES {
+                    return None;
+                }
+                let equalities = (lower..=upper)
+                    .map(|value| {
+                        let datum = match typ {
+                            ReprScalarType::Int16 => i16::try_from(value).ok().map(Datum::Int16),
+                            ReprScalarType::Int32 => i32::try_from(value).ok().map(Datum::Int32),
+                            ReprScalarType::Int64 => Some(Datum::Int64(value)),
+                            ReprScalarType::Date => i32::try_from(value)
+                                .ok()
+                                .and_then(|days| Date::from_pg_epoch(days).ok())
+                                .map(Datum::Date),
+                            _ => None,
+                        }?;
+                        Some(expr.clone().call_binary(
+                            MirScalarExpr::literal_ok(datum, typ.clone()),
+                            mz_expr::func::Eq,
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(MirScalarExpr::call_variadic(Or, equalities))
+            })
+            .collect_vec();
+        if expansions.is_empty() {
+            return None;
+        }
+        let (map, mut predicates, project) = mfp.as_map_filter_project();
+        predicates.extend(expansions);
+        Some(
+            MapFilterProject::new(mfp.input_arity)
+                .map(map)
+                .filter(predicates)
+                .project(project),
+        )
+    }
+
+    /// If `predicate` compares an expression `e` to an integer or date literal with `<`, `<=`, `>`
+    /// or `>=`, returns `e`, the literal's type, and the inclusive bounds that the predicate puts
+    /// on `e`, with `i64::MIN` or `i64::MAX` on the unbounded side.
+    fn integer_bound(
+        predicate: &MirScalarExpr,
+    ) -> Option<(MirScalarExpr, ReprScalarType, i64, i64)> {
+        let MirScalarExpr::CallBinary { func, expr1, expr2 } = predicate else {
+            return None;
+        };
+        let (expr, literal, literal_first) = if expr2.is_literal() {
+            (expr1, expr2, false)
+        } else {
+            (expr2, expr1, true)
+        };
+        let MirScalarExpr::Literal(Ok(row), typ) = &**literal else {
+            return None;
+        };
+        let value = match row.unpack_first() {
+            Datum::Int16(v) => i64::from(v),
+            Datum::Int32(v) => i64::from(v),
+            Datum::Int64(v) => v,
+            Datum::Date(d) => i64::from(d.pg_epoch_days()),
+            _ => return None,
+        };
+        let (lower, upper) = match (func, literal_first) {
+            (BinaryFunc::Lt(_), false) | (BinaryFunc::Gt(_), true) => {
+                (i64::MIN, value.checked_sub(1)?)
+            }
+            (BinaryFunc::Lte(_), false) | (BinaryFunc::Gte(_), true) => (i64::MIN, value),
+            (BinaryFunc::Gt(_), false) | (BinaryFunc::Lt(_), true) => {
+                (value.checked_add(1)?, i64::MAX)
+            }
+            (BinaryFunc::Gte(_), false) | (BinaryFunc::Lte(_), true) => (value, i64::MAX),
+            _ => return None,
+        };
+        Some(((**expr).clone(), typ.scalar_type.clone(), lower, upper))
     }
 
     /// MFPs have a Vec of predicates `[p1, p2, ...]`, which logically represents `p1 AND p2 AND ...`.

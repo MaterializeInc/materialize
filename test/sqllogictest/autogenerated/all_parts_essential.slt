@@ -693,26 +693,52 @@ WHERE o_orderkey BETWEEN 117 AND 165 + 124
 GROUP BY 1
 ----
 Explained Query:
-  Reduce group_by=[#2{c_nationkey}] aggregates=[max(#1{l_suppkey}), max(#0{l_orderkey})] // { arity: 3 }
-    Project (#0{l_orderkey}, #2{l_suppkey}, #28{c_nationkey}) // { arity: 3 }
-      Filter (#0{l_orderkey} <= 280) AND (#0{l_orderkey} <= 289) AND (#0{l_orderkey} >= 62) AND (#0{l_orderkey} >= 117) AND (#10{l_shipdate} > #20{o_orderdate}) // { arity: 33 }
-        Join on=(#0{l_orderkey} = #16{o_orderkey} AND #17{o_custkey} = #25{c_custkey}) type=delta // { arity: 33 }
-          implementation
-            %0:lineitem » %1:orders[#0{o_orderkey}]KAiiiif » %2:customer[#0{c_custkey}]KA
-            %1:orders » %0:lineitem[#0{l_orderkey}]KAiiiif » %2:customer[#0{c_custkey}]KA
-            %2:customer » %1:orders[#1{o_custkey}]KAiiiif » %0:lineitem[#0{l_orderkey}]KAiiiif
-          ArrangeBy keys=[[#0{l_orderkey}]] // { arity: 16 }
-            ReadIndex on=lineitem fk_lineitem_orderkey=[delta join 1st input (full scan)] // { arity: 16 }
-          ArrangeBy keys=[[#0{o_orderkey}], [#1{o_custkey}]] // { arity: 9 }
-            ReadIndex on=orders pk_orders_orderkey=[delta join lookup] fk_orders_custkey=[delta join lookup] // { arity: 9 }
-          ArrangeBy keys=[[#0{c_custkey}]] // { arity: 8 }
-            ReadIndex on=customer pk_customer_custkey=[delta join lookup] // { arity: 8 }
+  With
+    cte l0 =
+      ArrangeBy keys=[[#0]] // { arity: 1 }
+        Constant // { arity: 1 }
+          total_rows (diffs absed): 164
+          first_rows:
+            - (117)
+            - (118)
+            - (119)
+            - (120)
+            - (121)
+            - (122)
+            - (123)
+            - (124)
+            - (125)
+            - (126)
+            - (127)
+            - (128)
+            - (129)
+            - (130)
+            - (131)
+            - (132)
+            - (133)
+            - (134)
+            - (135)
+            - (136)
+  Return // { arity: 3 }
+    Reduce group_by=[#2{c_nationkey}] aggregates=[max(#1{l_suppkey}), max(#0{l_orderkey})] // { arity: 3 }
+      Project (#0{l_orderkey}, #2{l_suppkey}, #30{c_nationkey}) // { arity: 3 }
+        Filter (#0{l_orderkey} <= 280) AND (#0{l_orderkey} <= 289) AND (#0{l_orderkey} >= 62) AND (#0{l_orderkey} >= 117) AND (#10{l_shipdate} > #21{o_orderdate}) // { arity: 35 }
+          Join on=(#0{l_orderkey} = #17{o_orderkey} AND #18{o_custkey} = #27{c_custkey}) type=delta // { arity: 35 }
+            implementation
+              %0:lineitem » %1:orders[#0{o_orderkey}]KAeiiiif » %2:customer[#0{c_custkey}]KA
+              %1:orders » %0:lineitem[#0{l_orderkey}]KAeiiiif » %2:customer[#0{c_custkey}]KA
+              %2:customer » %1:orders[#1{o_custkey}]KAeiiiif » %0:lineitem[#0{l_orderkey}]KAeiiiif
+            ArrangeBy keys=[[#0{l_orderkey}]] // { arity: 17 }
+              ReadIndex on=materialize.public.lineitem fk_lineitem_orderkey=[lookup values=<Get l0>] // { arity: 17 }
+            ArrangeBy keys=[[#0{o_orderkey}], [#1{o_custkey}]] // { arity: 10 }
+              ReadIndex on=materialize.public.orders pk_orders_orderkey=[lookup values=<Get l0>] // { arity: 10 }
+            ArrangeBy keys=[[#0{c_custkey}]] // { arity: 8 }
+              ReadIndex on=customer pk_customer_custkey=[delta join lookup] // { arity: 8 }
 
 Used Indexes:
   - materialize.public.pk_customer_custkey (delta join lookup)
-  - materialize.public.pk_orders_orderkey (delta join lookup)
-  - materialize.public.fk_orders_custkey (delta join lookup)
-  - materialize.public.fk_lineitem_orderkey (delta join 1st input (full scan))
+  - materialize.public.pk_orders_orderkey (lookup)
+  - materialize.public.fk_lineitem_orderkey (lookup)
 
 Target cluster: quickstart
 
