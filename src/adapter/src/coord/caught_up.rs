@@ -1105,7 +1105,7 @@ impl CaughtUpCheck {
                 // investigate why environments are cutting over but then a lot
                 // of compute collections are _not_ in fact hydrated on
                 // clusters.
-                tracing::info!(
+                tracing::debug!(
                     %id,
                     ?readiness,
                     ?write_frontier,
