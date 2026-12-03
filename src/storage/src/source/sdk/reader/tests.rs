@@ -525,6 +525,30 @@ async fn definite_error_mid_flush_sends_no_offset_twice() {
 
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
+async fn replaced_upserts_do_not_count_toward_the_offset_limit() {
+    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    upstream.add_table(upsert_table());
+    let from = upstream.frontier();
+    let mut changes: Vec<_> = (0..100).map(|i| upsert(1, &format!("v{i}"))).collect();
+    changes.push(upsert(2, "b"));
+    let at = upstream.commit(&changes).unwrap();
+    let tables = vec![plan(0, upsert_table(), from, false)];
+    let connector = Box::new(MockConnector::new(upstream.clone()));
+    let mut harness = Harness::start_with(connector, Events::channel(), 1024, tables);
+
+    let events = harness
+        .until(|e| matches!(e, Event::Frontier(f) if f.offset > at.0))
+        .await;
+    let mut expected = vec![
+        (0, upsert_shown(1, "v99"), at.0, 1),
+        (0, upsert_shown(2, "b"), at.0, 1),
+    ];
+    expected.sort();
+    assert_eq!(updates(&events), expected);
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
 async fn oversized_offset_stalls_the_source() {
     let upstream = MockUpstream::new(SnapshotMode::ExactAt);
     upstream.add_table(upsert_table());

@@ -20,6 +20,7 @@
 //! key within an offset, which the upsert operator could not order because the changes share a
 //! time. One offset's buffered changes are bounded by `storage_source_sdk_max_offset_bytes`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use mz_ore::collections::HashMap;
 use mz_ore::now::NowFn;
 use mz_repr::{Diff, Row};
 use mz_source_sdk::catalog::Column;
@@ -52,6 +54,9 @@ use crate::source::types::{FuelSize, Probe, SourceMessage};
 
 /// The bytes of data the reader may send ahead of the operator.
 const MAX_IN_FLIGHT_BYTES: usize = 64 << 20;
+
+/// The most `Upsert` keys a stream writer keeps an index allocation for between offsets.
+const MAX_RETAINED_KEYS: usize = 4096;
 
 /// An update to one export.
 pub(super) type Update = (Result<SourceMessage, DataflowError>, MzOffset, Diff);
@@ -738,10 +743,10 @@ struct ChangeOut<'a> {
     events: &'a Events,
     /// The offset of the buffered changes, which is not complete yet.
     pending: Option<Offset>,
-    /// Buffered `Upsert` changes by export and key. The last change to a key wins.
-    upserts: BTreeMap<(usize, Row), SourceMessage>,
-    /// Buffered `Differential` updates by export.
-    differential: BTreeMap<usize, Vec<Update>>,
+    /// Buffered updates by export. An `Upsert` export holds only the last change to each key.
+    buffered: BTreeMap<usize, Vec<Update>>,
+    /// The position in `buffered` of each buffered `Upsert` change, by export and key.
+    upsert_positions: HashMap<(usize, Row), usize>,
     /// The size of the buffered changes.
     buffered_bytes: usize,
     max_offset_bytes: usize,
@@ -784,8 +789,8 @@ impl<'a> ChangeOut<'a> {
             tables,
             events,
             pending: None,
-            upserts: BTreeMap::new(),
-            differential: BTreeMap::new(),
+            buffered: BTreeMap::new(),
+            upsert_positions: HashMap::new(),
             buffered_bytes: 0,
             max_offset_bytes,
             sent: from,
@@ -812,7 +817,7 @@ impl<'a> ChangeOut<'a> {
         if let Some(pending) = self.pending
             && pending < frontier
         {
-            self.flush(pending).await;
+            self.flush().await;
         }
         if self.sent < frontier {
             self.sent = frontier;
@@ -821,25 +826,21 @@ impl<'a> ChangeOut<'a> {
         }
     }
 
-    /// Sends the buffered changes, all at `offset`, as one event.
-    async fn flush(&mut self, offset: Offset) {
+    /// Sends the buffered changes, all at the pending offset, as one event.
+    async fn flush(&mut self) {
         self.pending = None;
         self.buffered_bytes = 0;
-        let time = MzOffset::from(offset.0);
-        let mut batches = std::mem::take(&mut self.differential);
-        for ((output, _key), message) in std::mem::take(&mut self.upserts) {
-            batches
-                .entry(output)
-                .or_default()
-                .push((Ok(message), time, Diff::ONE));
-        }
+        self.upsert_positions.clear();
+        // Keeps the map's allocation for the next offset, but not one sized by a huge offset.
+        self.upsert_positions.shrink_to(MAX_RETAINED_KEYS);
+        let batches = std::mem::take(&mut self.buffered);
         self.events.data(batches.into_iter().collect()).await;
     }
 
     /// Sends the changes of the last offset, which the end of the stream completes.
     async fn end(&mut self) {
-        if let Some(pending) = self.pending {
-            self.flush(pending).await;
+        if self.pending.is_some() {
+            self.flush().await;
         }
     }
 
@@ -871,16 +872,25 @@ impl<'a> ChangeOut<'a> {
                     (None, Some((message, time, Diff::MINUS_ONE)))
                 }
             };
+            let updates = self.buffered.entry(output).or_default();
             if let Some(message) = upsert {
                 self.buffered_bytes += message.fuel_size();
-                if let Some(replaced) = self.upserts.insert((output, message.key.clone()), message)
-                {
-                    self.buffered_bytes -= replaced.fuel_size();
+                let key = (output, message.key.clone());
+                let update = (Ok(message), time, Diff::ONE);
+                match self.upsert_positions.entry(key) {
+                    Entry::Occupied(position) => {
+                        let replaced = std::mem::replace(&mut updates[*position.get()], update);
+                        self.buffered_bytes -= replaced.0.fuel_size();
+                    }
+                    Entry::Vacant(position) => {
+                        position.insert(updates.len());
+                        updates.push(update);
+                    }
                 }
             }
             if let Some(update) = differential {
                 self.buffered_bytes += update.fuel_size();
-                self.differential.entry(output).or_default().push(update);
+                updates.push(update);
             }
         }
         if self.buffered_bytes > self.max_offset_bytes {
