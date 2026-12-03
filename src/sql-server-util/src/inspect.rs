@@ -998,8 +998,11 @@ pub async fn snapshot_size(
 ) -> Result<usize, SqlServerError> {
     // `index_id` 0 is the heap and 1 is the clustered index. Each holds every row once,
     // and nonclustered indexes would count the rows again.
+    //
+    // NOTE: Without `NOLOCK` the query waits on uncommitted DDL against any table in the
+    // database. An open `TRUNCATE TABLE` of an unrelated table was observed to block it.
     static SNAPSHOT_SIZE_QUERY: &str = "SELECT SUM(p.rows) \
-        FROM sys.partitions p \
+        FROM sys.partitions p WITH (NOLOCK) \
         JOIN sys.tables t ON t.object_id = p.object_id \
         JOIN sys.schemas s ON s.schema_id = t.schema_id \
         WHERE s.name = @P1 AND t.name = @P2 AND p.index_id IN (0, 1);";

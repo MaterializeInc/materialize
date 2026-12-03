@@ -12,6 +12,9 @@
 # uncommitted row in the table. The snapshot's shared table lock still waits for
 # the writer, so the rows are read only after the writer commits.
 #
+# A second transaction holds an uncommitted TRUNCATE of a table outside the
+# source, which locks catalog rows that the size estimate must not wait on.
+#
 
 $ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
 ALTER SYSTEM SET storage_statistics_collection_interval = 1000;
@@ -22,8 +25,10 @@ server=tcp:sql-server,1433;IntegratedSecurity=true;TrustServerCertificate=true;U
 
 $ sql-server-execute name=sql-server
 CREATE TABLE t1 (id int);
+CREATE TABLE t_unrelated (id int);
 EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 't1', @role_name = 'SA', @supports_net_changes = 0;
 INSERT INTO t1 VALUES (1);
+INSERT INTO t_unrelated VALUES (1);
 
 $ sql-server-connect name=writer
 server=tcp:sql-server,1433;IntegratedSecurity=true;TrustServerCertificate=true;User ID=${arg.default-sql-server-user};Password=${arg.default-sql-server-password};Database=test
@@ -31,6 +36,13 @@ server=tcp:sql-server,1433;IntegratedSecurity=true;TrustServerCertificate=true;U
 $ sql-server-execute name=writer
 BEGIN TRANSACTION;
 INSERT INTO t1 VALUES (2);
+
+$ sql-server-connect name=ddl
+server=tcp:sql-server,1433;IntegratedSecurity=true;TrustServerCertificate=true;User ID=${arg.default-sql-server-user};Password=${arg.default-sql-server-password};Database=test
+
+$ sql-server-execute name=ddl
+BEGIN TRANSACTION;
+TRUNCATE TABLE t_unrelated;
 
 > CREATE SECRET IF NOT EXISTS sql_server_pass AS '${arg.default-sql-server-password}'
 
@@ -53,6 +65,9 @@ INSERT INTO t1 VALUES (2);
   JOIN mz_internal.mz_source_statistics u ON t.id = u.id
   WHERE t.name = 't1';
 true
+
+$ sql-server-execute name=ddl
+ROLLBACK TRANSACTION;
 
 $ sql-server-execute name=writer
 COMMIT TRANSACTION;
