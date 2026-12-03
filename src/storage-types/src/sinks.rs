@@ -124,34 +124,6 @@ impl<S: Debug + PartialEq, T: Debug + PartialEq + PartialOrder> AlterCompatible
     }
 }
 
-impl<S: PartialEq, T> StorageSinkDesc<S, T> {
-    /// Whether `self` and `other` define the same sink, ignoring the as-of and whether to
-    /// snapshot, which are chosen anew for each run of the sink's dataflow.
-    pub fn same_definition(&self, other: &Self) -> bool {
-        let StorageSinkDesc {
-            from,
-            from_desc,
-            connection,
-            with_snapshot: _,
-            version,
-            envelope,
-            as_of: _,
-            from_storage_metadata,
-            to_storage_metadata,
-            commit_interval,
-        } = self;
-
-        from == &other.from
-            && from_desc == &other.from_desc
-            && connection == &other.connection
-            && version == &other.version
-            && envelope == &other.envelope
-            && from_storage_metadata == &other.from_storage_metadata
-            && to_storage_metadata == &other.to_storage_metadata
-            && commit_interval == &other.commit_interval
-    }
-}
-
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SinkEnvelope {
     /// Only used for Kafka.
@@ -864,77 +836,5 @@ impl<R: ConnectionResolver> IntoInlineConnection<IcebergSinkConnection, R>
             namespace,
             table,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use crate::connections::Tunnel;
-
-    use super::*;
-
-    #[mz_ore::test]
-    fn same_definition_ignores_only_per_run_fields() {
-        let connection = KafkaSinkConnection {
-            connection_id: CatalogItemId::User(1),
-            connection: KafkaConnection {
-                brokers: vec![],
-                default_tunnel: Tunnel::Direct,
-                progress_topic: None,
-                progress_topic_options: KafkaTopicOptions::default(),
-                options: BTreeMap::new(),
-                tls: None,
-                sasl: None,
-            },
-            format: KafkaSinkFormat {
-                key_format: None,
-                value_format: KafkaSinkFormatType::Json,
-            },
-            relation_key_indices: None,
-            key_desc_and_indices: None,
-            headers_index: None,
-            value_desc: RelationDesc::empty(),
-            partition_by: None,
-            topic: "topic".into(),
-            topic_options: KafkaTopicOptions::default(),
-            compression_type: KafkaSinkCompressionType::None,
-            progress_group_id: KafkaIdStyle::Legacy,
-            transactional_id: KafkaIdStyle::Legacy,
-            topic_metadata_refresh_interval: Duration::ZERO,
-        };
-        let desc = StorageSinkDesc {
-            from: GlobalId::User(1),
-            from_desc: RelationDesc::empty(),
-            connection: StorageSinkConnection::Kafka(connection),
-            with_snapshot: true,
-            version: 0,
-            envelope: SinkEnvelope::Debezium,
-            as_of: Antichain::from_elem(1u64),
-            from_storage_metadata: (),
-            to_storage_metadata: (),
-            commit_interval: None,
-        };
-
-        let restarted = StorageSinkDesc {
-            with_snapshot: false,
-            as_of: Antichain::from_elem(5u64),
-            ..desc.clone()
-        };
-        assert!(
-            desc.same_definition(&restarted),
-            "as-of and snapshot are chosen per run"
-        );
-
-        let altered = StorageSinkDesc {
-            from: GlobalId::User(2),
-            version: 1,
-            ..desc.clone()
-        };
-        assert!(
-            !desc.same_definition(&altered),
-            "an altered sink is a different definition"
-        );
     }
 }
