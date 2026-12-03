@@ -264,6 +264,7 @@ is needed.
 | Commit timestamps collide, so two transactions can share an offset | Merge them into one offset and order changes deterministically |
 | Off-by-one at frontiers | Snapshot at `F - 1` in upstream units, stream from `F` inclusive |
 | Dropped or untracked tables emit nothing in the change stream | Check the upstream catalog in `revalidate` and raise a definite error for the table |
+| A table dropped and recreated with the same columns looks unchanged in the catalog | Record when discovery read the table in its details, and look for a drop after that in the upstream's schema change history (Spanner: `UpdateDatabaseDdl` operations) |
 | Classification by error text (`OUT_OF_RANGE` with "too far in the past") | Pin each case with a test, and verify the text against production |
 | The Spanner client follows `SPANNER_EMULATOR_HOST` whenever it is set | Set endpoint and credentials explicitly |
 | The emulator differs from production (NaN as null, no transaction splits, sentinel commit timestamps) | Record the differences in the crate docs and test them nightly |

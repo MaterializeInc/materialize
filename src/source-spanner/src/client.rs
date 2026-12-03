@@ -10,17 +10,34 @@
 //! Connecting to a Spanner database.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use google_cloud_auth::credentials::{Credentials, anonymous, service_account};
-use google_cloud_spanner::client::{DatabaseClient, Spanner};
+use google_cloud_gax::options::RequestOptionsBuilder;
+use google_cloud_gax::retry_policy::NeverRetry;
+use google_cloud_spanner::client::{DatabaseAdmin, DatabaseClient, Spanner};
 use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::transaction::{BeginTransactionOption, TimestampBound};
-use google_cloud_spanner::value::Value as SpannerValue;
+use google_cloud_spanner::value::{Timestamp, Value as SpannerValue};
 use mz_source_sdk::Offset;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
+use crate::ddl_history::{DdlStatement, Watch};
 use crate::error::Error;
 use crate::types::offset_from_timestamp;
+
+/// The metadata type of the operations that `UpdateDatabaseDdl` starts.
+const DDL_METADATA_TYPE: &str =
+    "type.googleapis.com/google.spanner.admin.database.v1.UpdateDatabaseDdlMetadata";
+
+/// How long one page of the schema change history may take.
+///
+/// Materialize revalidates a reader once before it reads anything, so a slow
+/// history listing delays the reader's start. A failed listing is retried at
+/// the next revalidation instead of in place, since the client's default
+/// retries kept an unreachable endpoint busy for minutes.
+const DDL_HISTORY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where and how to connect.
 #[derive(Clone, Debug)]
@@ -156,6 +173,24 @@ pub struct SpannerClient {
     db: DatabaseClient,
     dialect: Dialect,
     database: Arc<str>,
+    admin: Arc<Admin>,
+    watch: Arc<Watch>,
+}
+
+/// The database admin client, built on first use, since only a reader's
+/// revalidation needs it.
+struct Admin {
+    endpoint: String,
+    credentials: Credentials,
+    client: OnceCell<DatabaseAdmin>,
+}
+
+impl std::fmt::Debug for Admin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admin")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SpannerClient {
@@ -164,15 +199,21 @@ impl SpannerClient {
         // NOTE: Both branches pin the endpoint. Without one, the client
         // connects to the emulator named by SPANNER_EMULATOR_HOST whenever
         // that variable is set in the process environment.
-        let builder = match &config.auth {
-            Auth::ServiceAccountJson(key) => Spanner::builder()
-                .with_endpoint("https://spanner.googleapis.com")
-                .with_credentials(service_account_credentials(key).await?),
-            Auth::Emulator { host } => Spanner::builder()
-                .with_endpoint(format!("http://{host}"))
-                .with_credentials(anonymous::Builder::new().build()),
+        let (endpoint, admin_endpoint, credentials) = match &config.auth {
+            Auth::ServiceAccountJson(key) => {
+                let endpoint = "https://spanner.googleapis.com".to_string();
+                let credentials = service_account_credentials(key).await?;
+                (endpoint.clone(), endpoint, credentials)
+            }
+            Auth::Emulator { host } => (
+                format!("http://{host}"),
+                format!("http://{}", emulator_rest_host(host)),
+                anonymous::Builder::new().build(),
+            ),
         };
-        let spanner = builder
+        let spanner = Spanner::builder()
+            .with_endpoint(endpoint)
+            .with_credentials(credentials.clone())
             .build()
             .await
             .map_err(|e| Error::Config(format!("building the Spanner client: {e}")))?;
@@ -189,6 +230,12 @@ impl SpannerClient {
             db,
             dialect: Dialect::GoogleSql,
             database: database.into(),
+            admin: Arc::new(Admin {
+                endpoint: admin_endpoint,
+                credentials,
+                client: OnceCell::new(),
+            }),
+            watch: Arc::default(),
         };
         // This query is valid in both dialects.
         let rows = client
@@ -237,6 +284,67 @@ impl SpannerClient {
         &self.db
     }
 
+    /// This client, with revalidation checking the tables in `watch` for
+    /// replacement.
+    pub(crate) fn watching(self, watch: Watch) -> SpannerClient {
+        SpannerClient {
+            watch: Arc::new(watch),
+            ..self
+        }
+    }
+
+    pub(crate) fn watch(&self) -> &Watch {
+        &self.watch
+    }
+
+    /// The schema change statements of the `UpdateDatabaseDdl` operations
+    /// Spanner still returns, those that finished within the last 7 days and
+    /// those still running. Statements that have not committed are left out.
+    ///
+    /// Needs the `spanner.databaseOperations.list` permission, which
+    /// `roles/spanner.databaseReader` lacks.
+    pub(crate) async fn ddl_history(&self) -> Result<Vec<DdlStatement>, Error> {
+        let admin = self
+            .admin
+            .client
+            .get_or_try_init(|| async {
+                DatabaseAdmin::builder()
+                    .with_endpoint(self.admin.endpoint.clone())
+                    .with_credentials(self.admin.credentials.clone())
+                    .build()
+                    .await
+                    .map_err(|e| Error::Config(format!("building the database admin client: {e}")))
+            })
+            .await?;
+        let context = || format!("listing the schema changes of {}", self.database);
+        let mut out = Vec::new();
+        let mut page_token = String::new();
+        loop {
+            let page = admin
+                .list_operations()
+                .set_name(format!("{}/operations", self.database))
+                .set_page_token(page_token)
+                .with_attempt_timeout(DDL_HISTORY_TIMEOUT)
+                .with_retry_policy(NeverRetry)
+                .send()
+                .await
+                .map_err(|e| Error::spanner(context(), e))?;
+            for metadata in page.operations.into_iter().filter_map(|op| op.metadata) {
+                if metadata.type_url() != Some(DDL_METADATA_TYPE) {
+                    continue;
+                }
+                let metadata = serde_json::to_value(&metadata)
+                    .and_then(serde_json::from_value::<DdlMetadata>)
+                    .map_err(|e| Error::Protocol(format!("{}: {e}", context())))?;
+                out.extend(metadata.statements());
+            }
+            if page.next_page_token.is_empty() {
+                return Ok(out);
+            }
+            page_token = page.next_page_token;
+        }
+    }
+
     /// Runs a small strong query and collects its rows. Parameters bind to
     /// [`Dialect::param`] placeholders in order.
     pub(crate) async fn catalog_query(
@@ -272,6 +380,46 @@ impl SpannerClient {
         }
         Ok(rows)
     }
+}
+
+/// The fields of `UpdateDatabaseDdlMetadata` that [`SpannerClient::ddl_history`] needs.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DdlMetadata {
+    #[serde(default)]
+    statements: Vec<String>,
+    /// Entry `i` is the commit time of `statements[i]`. Statements that have
+    /// not committed yet have none.
+    #[serde(default)]
+    commit_timestamps: Vec<Timestamp>,
+}
+
+impl DdlMetadata {
+    // `zip` stops at the shorter `commit_timestamps`, leaving out the
+    // statements that have not committed.
+    #[allow(clippy::disallowed_methods)]
+    fn statements(self) -> impl Iterator<Item = DdlStatement> {
+        self.statements
+            .into_iter()
+            .zip(self.commit_timestamps)
+            .map(|(statement, ts)| DdlStatement {
+                statement,
+                committed: offset_from_timestamp(&ts),
+            })
+    }
+}
+
+/// The address of the emulator's REST gateway, which the admin client speaks.
+///
+/// NOTE: This assumes the gateway listens on the gRPC port plus 10, as with
+/// the emulator's defaults 9010 and 9020. If it does not, revalidation cannot
+/// read the schema history and logs a warning.
+fn emulator_rest_host(host: &str) -> String {
+    let rest = host.rsplit_once(':').and_then(|(name, port)| {
+        let port = port.parse::<u16>().ok()?.checked_add(10)?;
+        Some(format!("{name}:{port}"))
+    });
+    rest.unwrap_or_else(|| host.to_string())
 }
 
 /// A row of an `information_schema` query. Column lookups are by lowercase
@@ -460,5 +608,36 @@ mod tests {
         assert_eq!(google(r"a\"), r"`a\\`");
         assert_eq!(google(r"a\`b"), r"`a\\\`b`");
         assert_eq!(Dialect::PostgreSql.quote_ident(r#"a"\"#), r#""a""\""#);
+    }
+
+    #[test] // allow(test-attribute)
+    fn ddl_metadata_keeps_committed_statements() {
+        // As the emulator's REST gateway returns it, with a second statement
+        // that has not committed.
+        let json = serde_json::json!({
+            "@type": DDL_METADATA_TYPE,
+            "database": "projects/p/instances/i/databases/d",
+            "statements": ["DROP TABLE R", "CREATE TABLE R (id INT64) PRIMARY KEY (id)"],
+            "commitTimestamps": ["2026-12-03T17:03:37.621222Z"],
+        });
+        let metadata: DdlMetadata = serde_json::from_value(json).unwrap();
+        let statements: Vec<_> = metadata.statements().collect();
+        assert_eq!(
+            statements,
+            [DdlStatement {
+                statement: "DROP TABLE R".into(),
+                committed: Offset(1_796_317_417_621_222),
+            }]
+        );
+    }
+
+    #[test] // allow(test-attribute)
+    fn emulator_rest_host_is_the_grpc_port_plus_10() {
+        assert_eq!(
+            emulator_rest_host("spanner-emulator:9010"),
+            "spanner-emulator:9020"
+        );
+        assert_eq!(emulator_rest_host("localhost:39510"), "localhost:39520");
+        assert_eq!(emulator_rest_host("localhost"), "localhost");
     }
 }

@@ -16,9 +16,69 @@
 //! the old table's rows. The `UpdateDatabaseDdl` operations Spanner keeps for
 //! 7 days list each statement with its commit timestamp, which shows the drop.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use google_cloud_gax::error::rpc::Code;
 use mz_source_sdk::Offset;
 
 use crate::client::Dialect;
+use crate::error::Error;
+
+/// The tables a reader checks for replacement.
+#[derive(Debug, Default)]
+pub(crate) struct Watch {
+    /// Each table's `[schema, table]` reference, with the offset it was
+    /// discovered at, which is below its snapshot frontier.
+    pub since: BTreeMap<Vec<String>, Offset>,
+    warned: AtomicBool,
+}
+
+impl Watch {
+    pub(crate) fn new(since: BTreeMap<Vec<String>, Offset>) -> Watch {
+        Watch {
+            since,
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// The history in `result`, or `None` if it could not be read.
+    ///
+    /// An unreadable history only disables the check, so the error never
+    /// fails the source. It is logged once per watch, with how to fix it.
+    pub(crate) fn readable(
+        &self,
+        result: Result<Vec<DdlStatement>, Error>,
+    ) -> Option<Vec<DdlStatement>> {
+        let error = match result {
+            Ok(history) => return Some(history),
+            Err(error) => error,
+        };
+        if !self.warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "cannot read the schema change history, so tables dropped and recreated \
+                 upstream go undetected: {error}. {}",
+                unreadable_history_hint(&error)
+            );
+        }
+        None
+    }
+}
+
+/// How to make the schema change history readable after `error`.
+fn unreadable_history_hint(error: &Error) -> &'static str {
+    let code = match error {
+        Error::Spanner { source, .. } => source.status().map(|s| s.code),
+        _ => None,
+    };
+    match code {
+        Some(Code::PermissionDenied) => {
+            "Grant the service account the spanner.databaseOperations.list permission on the \
+             instance, for example through the roles/spanner.viewer role."
+        }
+        _ => "Revalidation retries it.",
+    }
+}
 
 /// A committed schema change statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,6 +362,25 @@ mod tests {
         );
         // `#` starts no comment in PostgreSQL.
         assert_eq!(removed(p, "# DROP TABLE t"), Vec::<String>::new());
+    }
+
+    #[test] // allow(test-attribute)
+    fn permission_denied_disables_the_check_with_a_hint() {
+        let denied = || {
+            let status = google_cloud_gax::error::rpc::Status::default()
+                .set_code(Code::PermissionDenied)
+                .set_message("caller does not have permission");
+            Error::spanner(
+                "listing the schema changes",
+                google_cloud_gax::error::Error::service(status),
+            )
+        };
+        assert!(unreadable_history_hint(&denied()).contains("spanner.databaseOperations.list"));
+        let watch = Watch::new(BTreeMap::new());
+        assert_eq!(watch.readable(Err(denied())), None);
+        assert!(watch.warned.load(Ordering::Relaxed));
+        assert_eq!(watch.readable(Err(denied())), None);
+        assert_eq!(watch.readable(Ok(vec![])), Some(vec![]));
     }
 
     #[test] // allow(test-attribute)

@@ -9,6 +9,7 @@
 
 //! The [`SourceConnector`] and [`SourceReader`] over the engine.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -30,6 +31,7 @@ use tokio::sync::mpsc;
 
 use crate::change_stream::{self, ChangeStreamOptions, ChangeStreamReader, Event};
 use crate::client::{Auth, ConnectionConfig, Dialect, SpannerClient};
+use crate::ddl_history::Watch;
 use crate::error::Error;
 use crate::types::TableSchema;
 
@@ -106,7 +108,10 @@ fn connector_info() -> ConnectorInfo {
                 format!(
                     "A secret containing a Google Cloud service account key in JSON format. The \
                      service account needs read access to the database, for example through the \
-                     `roles/spanner.databaseReader` role. {auth_rule}"
+                     `roles/spanner.databaseReader` role. To detect tables that are dropped and \
+                     recreated upstream, it also needs the `spanner.databaseOperations.list` \
+                     permission on the instance, for example through the `roles/spanner.viewer` \
+                     role. {auth_rule}"
                 ),
             ),
             OptionSpec::new(
@@ -241,11 +246,20 @@ impl SourceConnector for SpannerConnector {
         let ids: Vec<TableId> = tables.iter().map(|t| t.id).collect();
         let mut schemas = Vec::with_capacity(tables.len());
         let mut ingested = Vec::with_capacity(tables.len());
+        let mut discovered_at = BTreeMap::new();
         for table in &tables {
             let schema = table_schema(client.dialect(), table)?;
+            if let Ok(TableDetails {
+                discovered_at: Some(at),
+                ..
+            }) = TableDetails::decode(&table.details)
+            {
+                discovered_at.insert(schema.reference.clone(), Offset(at));
+            }
             ingested.push(ingested_schema(&schema, &table.ingested));
             schemas.push(schema);
         }
+        let client = client.watching(Watch::new(discovered_at));
         let reader = ChangeStreamReader::new(client.clone(), stream, schemas, self.options.clone())
             .map_err(|e| reader_error(e, &ids))?;
         Ok(Box::new(SpannerReader {

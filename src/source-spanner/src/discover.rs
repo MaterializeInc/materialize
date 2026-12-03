@@ -11,7 +11,8 @@
 //!
 //! Change streams report neither dropped tables nor most option changes in
 //! their records, so the reader repeats these checks whenever Materialize
-//! revalidates it (see [`crate::change_stream::ChangeStreamReader::revalidate`]).
+//! revalidates it (see [`crate::change_stream::ChangeStreamReader::revalidate`]),
+//! and also looks for replaced tables (see [`crate::ddl_history`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -21,8 +22,9 @@ use mz_source_sdk::catalog::Column;
 
 use crate::change_stream;
 use crate::client::{Dialect, SpannerClient};
+use crate::ddl_history;
 use crate::error::Error;
-use crate::types::{TableSchema, column_type_from_spanner_type};
+use crate::types::{CommitTs, TableSchema, column_type_from_spanner_type};
 
 /// Schemas that hold system tables, in both dialects.
 const SYSTEM_SCHEMAS: &str =
@@ -481,8 +483,8 @@ impl SpannerClient {
     }
 
     /// Checks what change records do not show: that `stream` still carries
-    /// full new rows, and that every one of `tables` still exists and is
-    /// still tracked by it.
+    /// full new rows, and that every one of `tables` still exists, is still
+    /// tracked by it, and was not replaced.
     ///
     /// Column changes are left to the records, which list each table's
     /// current columns.
@@ -518,6 +520,42 @@ impl SpannerClient {
                         info.track_statement(self.dialect(), schema, name)
                     ),
                 ));
+            }
+        }
+        self.check_replaced(tables).await
+    }
+
+    /// Fails the first of `tables` that was dropped or renamed away after it
+    /// was discovered. The other checks miss that when a table of the same
+    /// name and columns took its place.
+    async fn check_replaced(&self, tables: &[TableSchema]) -> Result<(), Error> {
+        let watch = self.watch();
+        if watch.since.is_empty() {
+            return Ok(());
+        }
+        let Some(history) = watch.readable(self.ddl_history().await) else {
+            return Ok(());
+        };
+        for (i, table) in tables.iter().enumerate() {
+            let Some(&since) = watch.since.get(&table.reference) else {
+                continue;
+            };
+            let (schema, name) = (table.schema_name(), table.table_name());
+            if let Some(change) =
+                ddl_history::replacement(self.dialect(), &history, schema, name, since)
+            {
+                return Err(Error::TableUnavailable {
+                    table: i,
+                    name: table.qualified_name(),
+                    detail: format!(
+                        "was replaced upstream by `{}`, committed at {}",
+                        change.statement,
+                        CommitTs(change.committed)
+                    ),
+                    hint: "Materialize still holds rows of the replaced table. Drop the table \
+                           in Materialize and create it again."
+                        .into(),
+                });
             }
         }
         Ok(())
