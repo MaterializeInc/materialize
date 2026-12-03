@@ -221,6 +221,12 @@ pub enum PlanError {
     UnexpectedDuplicateReference {
         name: UnresolvedItemName,
     },
+    /// An error from a source connector, or about a statement's options for one.
+    SourceConnector {
+        message: String,
+        detail: Option<String>,
+        hint: Option<String>,
+    },
     /// Declaration of a recursive type did not match the inferred type.
     RecursiveTypeMismatch(String, Vec<String>, Vec<String>),
     UnknownFunction {
@@ -356,6 +362,7 @@ impl PlanError {
             Self::PostgresConnectionErr { cause } => Some(cause.to_string_with_causes()),
             Self::InvalidProtobufSchema { cause } => Some(cause.to_string_with_causes()),
             Self::InvalidOptionValue { err, .. } => err.detail(),
+            Self::SourceConnector { detail, .. } => detail.clone(),
             Self::UpsertSinkWithInvalidKey {
                 name,
                 desired_key,
@@ -453,6 +460,7 @@ impl PlanError {
                 None
             }
             Self::InvalidOptionValue { err, .. } => err.hint(),
+            Self::SourceConnector { hint, .. } => hint.clone(),
             Self::UnknownFunction { ..} => Some("No function matches the given name and argument types.  You might need to add explicit type casts.".into()),
             Self::IndistinctFunction {..} => {
                 Some("Could not choose a best candidate function.  You might need to add explicit type casts.".into())
@@ -657,6 +665,7 @@ impl fmt::Display for PlanError {
             Self::Parser(e) => e.fmt(f),
             Self::ParserStatement(e) => e.fmt(f),
             Self::Unstructured(e) => write!(f, "{}", e),
+            Self::SourceConnector { message, .. } => f.write_str(message),
             Self::InvalidId(id) => write!(f, "invalid id {}", id),
             Self::InvalidIdent(err) => write!(f, "invalid identifier, {err}"),
             Self::InvalidObject(i) => write!(f, "{} is not a database object", i.full_name_str()),

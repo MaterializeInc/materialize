@@ -1877,6 +1877,15 @@
       "dyncfg": false
     },
     {
+      "name": "enabled_source_connectors",
+      "typeName": "identifier list",
+      "default": "",
+      "description": "Source connectors from the connector registry that users may create connections and sources with, comma-separated (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "force_source_table_syntax",
       "typeName": "boolean",
       "default": "off",

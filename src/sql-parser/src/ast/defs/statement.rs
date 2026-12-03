@@ -30,10 +30,10 @@ use crate::ast::{
     AstInfo, ColumnDef, ConnectionOption, ConnectionOptionName, CreateConnectionOption,
     CreateConnectionType, CreateSinkConnection, CreateSourceConnection, CreateSourceOption,
     CreateSourceOptionName, DeferredItemName, Expr, Format, FormatSpecifier, IcebergSinkMode,
-    Ident, IntervalValue, KeyConstraint, MaterializedViewOption, Query, SelectItem, SinkEnvelope,
-    SourceEnvelope, SourceIncludeMetadata, SubscribeOutput, TableAlias, TableConstraint,
-    TableWithJoins, UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName,
-    UnresolvedSchemaName, Value,
+    Ident, IntervalValue, KeyConstraint, MaterializedViewOption, Query, SdkOption, SdkOptionName,
+    SelectItem, SinkEnvelope, SourceEnvelope, SourceIncludeMetadata, SubscribeOutput, TableAlias,
+    TableConstraint, TableWithJoins, UnresolvedDatabaseName, UnresolvedItemName,
+    UnresolvedObjectName, UnresolvedSchemaName, Value,
 };
 
 /// A top-level statement (SELECT, INSERT, CREATE, etc.)
@@ -900,7 +900,10 @@ pub struct CreateConnectionStatement<T: AstInfo> {
     pub name: UnresolvedItemName,
     pub connection_type: CreateConnectionType,
     pub if_not_exists: bool,
+    /// The options of a built-in connection type. Empty for [`CreateConnectionType::Sdk`].
     pub values: Vec<ConnectionOption<T>>,
+    /// The options of a [`CreateConnectionType::Sdk`] connection. Empty otherwise.
+    pub sdk_values: Vec<SdkOption<T>>,
     pub with_options: Vec<CreateConnectionOption<T>>,
 }
 
@@ -915,6 +918,7 @@ impl<T: AstInfo> AstDisplay for CreateConnectionStatement<T> {
         self.connection_type.fmt(f);
         f.write_str(" (");
         f.write_node(&display::comma_separated(&self.values));
+        f.write_node(&display::comma_separated(&self.sdk_values));
         f.write_str(")");
 
         if !self.with_options.is_empty() {
@@ -3413,6 +3417,13 @@ pub enum AlterConnectionAction<T: AstInfo> {
     RotateKeys,
     SetOption(ConnectionOption<T>),
     DropOption(ConnectionOptionName),
+    /// Sets an option that is not a built-in option name. The parser does not know the
+    /// connection's type, so an SDK connection's option whose name is also a built-in option
+    /// name, such as `DATABASE`, arrives as [`AlterConnectionAction::SetOption`].
+    SetSdkOption(SdkOption<T>),
+    /// Drops an option that is not a built-in option name. See
+    /// [`AlterConnectionAction::SetSdkOption`].
+    DropSdkOption(SdkOptionName),
 }
 
 impl<T: AstInfo> AstDisplay for AlterConnectionAction<T> {
@@ -3427,6 +3438,16 @@ impl<T: AstInfo> AstDisplay for AlterConnectionAction<T> {
             AlterConnectionAction::DropOption(option) => {
                 f.write_str("DROP (");
                 f.write_node(option);
+                f.write_str(")");
+            }
+            AlterConnectionAction::SetSdkOption(option) => {
+                f.write_str("SET (");
+                f.write_node(option);
+                f.write_str(")");
+            }
+            AlterConnectionAction::DropSdkOption(name) => {
+                f.write_str("DROP (");
+                f.write_node(name);
                 f.write_str(")");
             }
         }

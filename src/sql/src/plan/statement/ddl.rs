@@ -47,6 +47,7 @@ use mz_repr::{
     SqlColumnType, SqlRelationType, SqlScalarType, Timestamp, VersionedRelationDesc,
     preserves_order, strconv,
 };
+use mz_source_sdk::OptionScope;
 use mz_sql_parser::ast::{
     self, AlterClusterAction, AlterClusterStatement, AlterConnectionAction, AlterConnectionOption,
     AlterConnectionOptionName, AlterConnectionStatement, AlterIndexAction, AlterIndexStatement,
@@ -82,11 +83,11 @@ use mz_sql_parser::ast::{
     NetworkPolicyRuleOptionName, OnHydrationOptionValue, PgConfigOption, PgConfigOptionName,
     ProtobufSchema, QualifiedReplica, RefreshAtOptionValue, RefreshEveryOptionValue,
     RefreshOptionValue, ReplicaDefinition, ReplicaOption, ReplicaOptionName, RoleAttribute,
-    SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata, SqlServerConfigOption,
-    SqlServerConfigOptionName, Statement, TableConstraint, TableFromSourceColumns,
-    TableFromSourceOption, TableFromSourceOptionName, TableOption, TableOptionName,
-    UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName, UnresolvedSchemaName, Value,
-    ViewDefinition, WithOptionValue,
+    SdkOption, SdkOptionName, SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata,
+    SqlServerConfigOption, SqlServerConfigOptionName, Statement, TableConstraint,
+    TableFromSourceColumns, TableFromSourceOption, TableFromSourceOptionName, TableOption,
+    TableOptionName, UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName,
+    UnresolvedSchemaName, Value, ViewDefinition, WithOptionValue,
 };
 use mz_sql_parser::ast::{
     AlterQueryPolicyStatement, CreateQueryPolicyStatement, QueryPolicyOption,
@@ -95,6 +96,7 @@ use mz_sql_parser::ast::{
 use mz_sql_parser::ident;
 use mz_sql_parser::parser::StatementParseResult;
 use mz_storage_types::connections::inline::ReferencedConnection;
+use mz_storage_types::connections::sdk::SdkConnection;
 use mz_storage_types::connections::{Connection, KafkaTopicOptions};
 use mz_storage_types::sinks::{
     IcebergSinkConnection, KafkaIdStyle, KafkaSinkConnection, KafkaSinkFormat, KafkaSinkFormatType,
@@ -126,9 +128,9 @@ use mz_storage_types::sources::sql_server::{
 };
 use mz_storage_types::sources::{
     GenericSourceConnection, MySqlSourceExportDetails, PostgresSourceExportDetails,
-    ProtoSourceExportStatementDetails, SourceConnection, SourceDesc, SourceExportDataConfig,
-    SourceExportDetails, SourceExportStatementDetails, SqlServerSourceConnection,
-    SqlServerSourceExtras, Timeline,
+    ProtoSourceExportStatementDetails, SdkSourceConnection, SdkSourceExportDetails,
+    SourceConnection, SourceDesc, SourceExportDataConfig, SourceExportDetails,
+    SourceExportStatementDetails, SqlServerSourceConnection, SqlServerSourceExtras, Timeline,
 };
 use mz_storage_types::wire_format::WireFormat;
 use prost::Message;
@@ -184,6 +186,7 @@ use crate::session::vars::{
 use crate::{names, parse};
 
 mod connection;
+pub(crate) mod sdk;
 
 // TODO: Figure out what the maximum number of columns we can actually support is, and set that.
 //
@@ -966,6 +969,9 @@ pub fn plan_create_source(
                 GenericSourceConnection::Postgres(_)
                 | GenericSourceConnection::MySql(_)
                 | GenericSourceConnection::SqlServer(_) => SourceExportDetails::None,
+                GenericSourceConnection::Sdk(_) => {
+                    bail_internal!("purification rejects progress subsources for SDK sources")
+                }
             };
 
             let data_source = DataSourceDesc::OldSyntaxIngestion {
@@ -1084,6 +1090,47 @@ pub fn plan_generic_source_connection(
                 include_metadata,
             )?)
         }
+        CreateSourceConnection::Sdk {
+            connector,
+            connection,
+            options,
+        } => GenericSourceConnection::Sdk(plan_sdk_source_connection(
+            scx,
+            sdk::Origin::of(scx),
+            connector,
+            connection,
+            options,
+        )?),
+    })
+}
+
+/// Plans the connection of `CREATE SOURCE ... FROM <connector> CONNECTION c (...)`.
+pub(crate) fn plan_sdk_source_connection(
+    scx: &StatementContext<'_>,
+    origin: sdk::Origin,
+    connector: &Ident,
+    connection: &ResolvedItemName,
+    options: &[SdkOption<Aug>],
+) -> Result<SdkSourceConnection<ReferencedConnection>, PlanError> {
+    let connector = sdk::lookup_connector(connector.as_str())?;
+    if origin == sdk::Origin::New {
+        sdk::require_enabled(scx.catalog, connector)?;
+    }
+    let name = &connector.info().name;
+    let connection_item = scx.get_item_by_resolved_name(connection)?;
+    match connection_item.connection()? {
+        Connection::Sdk(connection) if &connection.connector == name => {}
+        _ => sql_bail!(
+            "{} is not a {name} connection",
+            scx.catalog.resolve_full_name(connection_item.name())
+        ),
+    }
+    let options = sdk::plan_options(scx.catalog, connector, OptionScope::Source, origin, options)?;
+    Ok(SdkSourceConnection {
+        connector: name.clone(),
+        connection_id: connection_item.id(),
+        connection: connection_item.id(),
+        options,
     })
 }
 
@@ -1730,6 +1777,9 @@ pub fn plan_create_subsource(
             SourceExportStatementDetails::Kafka {} => {
                 bail_unsupported!("subsources cannot reference Kafka sources")
             }
+            SourceExportStatementDetails::Sdk(_) => {
+                bail_unsupported!("subsources of source connector sources")
+            }
         };
         DataSourceDesc::IngestionExport {
             ingestion_id,
@@ -1896,6 +1946,32 @@ pub fn plan_create_table_from_source(
         SourceExportStatementDetails::LoadGenerator { output } => {
             SourceExportDetails::LoadGenerator(LoadGeneratorSourceExportDetails { output })
         }
+        SourceExportStatementDetails::Sdk(details) => {
+            if stmt.envelope.is_some() || format.is_some() {
+                sql_bail!(
+                    "FORMAT and ENVELOPE are not supported for tables of {} sources",
+                    details.connector
+                );
+            }
+            let connector = sdk::lookup_connector(&details.connector)?;
+            let options = sdk::plan_options(
+                scx.catalog,
+                connector,
+                OptionScope::Table,
+                sdk::Origin::of(scx),
+                &[],
+            )?;
+            SourceExportDetails::Sdk(SdkSourceExportDetails {
+                table: details.table,
+                snapshot_frontier: details.snapshot_frontier,
+                text_columns: text_columns.into_iter().map(|c| c.into_string()).collect(),
+                exclude_columns: exclude_columns
+                    .into_iter()
+                    .map(|c| c.into_string())
+                    .collect(),
+                options,
+            })
+        }
         SourceExportStatementDetails::Kafka {} => {
             if !include_metadata.is_empty()
                 && !matches!(
@@ -1992,16 +2068,42 @@ pub fn plan_create_table_from_source(
         _ => vec![],
     };
 
-    let (mut desc, envelope, encoding) = apply_source_envelope_encoding(
-        scx,
-        &envelope,
-        format,
-        key_desc,
-        value_desc,
-        include_metadata,
-        metadata_columns_desc,
-        source_connection,
-    )?;
+    let (mut desc, envelope, encoding) = match &details {
+        SourceExportDetails::Sdk(details) => {
+            let projection = details
+                .projection()
+                .map_err(|e| PlanError::SourceConnector {
+                    message: e.to_string(),
+                    detail: None,
+                    hint: e.hint(),
+                })?;
+            // The source runtime converts rows with the projection, so it must agree with the
+            // columns stored in the statement.
+            let projected = projection.relation_desc();
+            if !projected.iter().eq(value_desc.iter()) {
+                bail_internal!(
+                    "columns of source table {name} do not match the upstream table: {:?} != {:?}",
+                    value_desc,
+                    projected
+                );
+            }
+            let SourceExportDataConfig { encoding, envelope } = details.data_config(&projection);
+            if encoding.is_some() {
+                bail_internal!("source connector tables have no encoding");
+            }
+            (value_desc, envelope, None)
+        }
+        _ => apply_source_envelope_encoding(
+            scx,
+            &envelope,
+            format,
+            key_desc,
+            value_desc,
+            include_metadata,
+            metadata_columns_desc,
+            source_connection,
+        )?,
+    };
     if let TableFromSourceColumns::Named(col_names) = columns {
         plan_utils::maybe_rename_columns(format!("source table {}", name), &mut desc, col_names)?;
     }
@@ -6013,11 +6115,35 @@ pub fn plan_create_connection(
         name,
         connection_type,
         values,
+        sdk_values,
         if_not_exists,
         with_options,
     } = stmt.clone();
-    let connection_options_extracted = connection::ConnectionOptionExtracted::try_from(values)?;
-    let details = connection_options_extracted.try_into_connection_details(scx, connection_type)?;
+    let details = match connection_type {
+        CreateConnectionType::Sdk(connector) => {
+            let connector = sdk::lookup_connector(connector.as_str())?;
+            let origin = sdk::Origin::of(scx);
+            if origin == sdk::Origin::New {
+                sdk::require_enabled(scx.catalog, connector)?;
+            }
+            let options = sdk::plan_options(
+                scx.catalog,
+                connector,
+                OptionScope::Connection,
+                origin,
+                &sdk_values,
+            )?;
+            ConnectionDetails::Sdk(SdkConnection {
+                connector: connector.info().name.clone(),
+                options,
+            })
+        }
+        connection_type => {
+            let connection_options_extracted =
+                connection::ConnectionOptionExtracted::try_from(values)?;
+            connection_options_extracted.try_into_connection_details(scx, &connection_type)?
+        }
+    };
     let name = scx.allocate_qualified_name(normalize::unresolved_item_name(name)?)?;
 
     let options = CreateConnectionOptionExtracted::try_from(with_options)?;
@@ -7974,6 +8100,10 @@ pub fn plan_alter_connection(
         }
     };
 
+    if let Connection::Sdk(connection) = &connection {
+        return plan_alter_sdk_connection(scx, entry.id(), connection, actions, validate);
+    }
+
     let connection_type = match connection {
         Connection::Aws(_) => CreateConnectionType::Aws,
         Connection::AwsPrivatelink(_) => CreateConnectionType::AwsPrivatelink,
@@ -7986,6 +8116,7 @@ pub fn plan_alter_connection(
         Connection::MySql(_) => CreateConnectionType::MySql,
         Connection::SqlServer(_) => CreateConnectionType::SqlServer,
         Connection::IcebergCatalog(_) => CreateConnectionType::IcebergCatalog,
+        Connection::Sdk(_) => bail_internal!("SDK connections are handled separately above"),
     };
 
     // Collect all options irrespective of action taken on them.
@@ -7994,6 +8125,15 @@ pub fn plan_alter_connection(
         .map(|action: &AlterConnectionAction<Aug>| match action {
             AlterConnectionAction::SetOption(option) => Ok(option.name.clone()),
             AlterConnectionAction::DropOption(name) => Ok(name.clone()),
+            AlterConnectionAction::SetSdkOption(option) => {
+                sql_bail!(
+                    "{connection_type} connections do not support {} values",
+                    option.name
+                )
+            }
+            AlterConnectionAction::DropSdkOption(name) => {
+                sql_bail!("{connection_type} connections do not support {name} values")
+            }
             AlterConnectionAction::RotateKeys => {
                 Err(internal_err!("RotateKeys is handled separately above"))
             }
@@ -8006,7 +8146,7 @@ pub fn plan_alter_connection(
         }
     }
 
-    connection::validate_options_per_connection_type(connection_type, specified_options)?;
+    connection::validate_options_per_connection_type(&connection_type, specified_options)?;
 
     // Partition operations into set and drop.
     let mut set_options_vec: Vec<_> = Vec::new();
@@ -8017,8 +8157,10 @@ pub fn plan_alter_connection(
             AlterConnectionAction::DropOption(name) => {
                 drop_options.insert(name);
             }
-            AlterConnectionAction::RotateKeys => {
-                bail_internal!("RotateKeys is handled separately above")
+            AlterConnectionAction::SetSdkOption(_)
+            | AlterConnectionAction::DropSdkOption(_)
+            | AlterConnectionAction::RotateKeys => {
+                bail_internal!("{action} is rejected or handled above")
             }
         }
     }
@@ -8092,6 +8234,75 @@ pub fn plan_alter_connection(
             validate,
         },
     }))
+}
+
+fn plan_alter_sdk_connection(
+    scx: &StatementContext,
+    id: CatalogItemId,
+    connection: &SdkConnection,
+    actions: Vec<AlterConnectionAction<Aug>>,
+    validate: bool,
+) -> Result<Plan, PlanError> {
+    let connector = sdk::lookup_connector(&connection.connector)?;
+    sdk::require_enabled(scx.catalog, connector)?;
+    let mut options = connection.options.clone();
+    let mut set_options = BTreeMap::new();
+    let mut drop_options = BTreeSet::new();
+    for action in actions {
+        let (name, value) = match action {
+            // The parser reads an option named like a built-in one as built-in.
+            AlterConnectionAction::SetOption(ConnectionOption { name, value }) => {
+                let name = sdk_option_name(&name)?;
+                let value = value.ok_or_else(|| sql_err!("option {name} requires a value"))?;
+                (name, Some(value))
+            }
+            AlterConnectionAction::DropOption(name) => (sdk_option_name(&name)?, None),
+            AlterConnectionAction::SetSdkOption(SdkOption { name, value }) => (name, Some(value)),
+            AlterConnectionAction::DropSdkOption(name) => (name, None),
+            AlterConnectionAction::RotateKeys => {
+                bail_internal!("RotateKeys is handled separately")
+            }
+        };
+        let spec = sdk::spec(connector, OptionScope::Connection, &name)?;
+        if !spec.alterable {
+            sql_bail!("cannot ALTER {} option {name}", connection.connector);
+        }
+        if set_options.contains_key(&name) || drop_options.contains(&name) {
+            sql_bail!("option {name} specified more than once");
+        }
+        match value {
+            Some(value) => {
+                let planned = sdk::plan_value(scx.catalog, spec, sdk::Origin::New, value.clone())?;
+                options.insert(spec.name.clone(), planned);
+                set_options.insert(name, value);
+            }
+            None => {
+                options.remove(&spec.name);
+                drop_options.insert(name);
+            }
+        }
+    }
+    // Checks the altered connection as a whole. The adapter re-plans its rewritten statement,
+    // which skips the connector's own checks because it is no longer a new statement.
+    sdk::finish_options(
+        connector,
+        OptionScope::Connection,
+        sdk::Origin::New,
+        options,
+    )?;
+    Ok(Plan::AlterConnection(AlterConnectionPlan {
+        id,
+        action: crate::plan::AlterConnectionAction::AlterSdkOptions {
+            set_options,
+            drop_options,
+            validate,
+        },
+    }))
+}
+
+fn sdk_option_name(name: &ConnectionOptionName) -> Result<SdkOptionName, PlanError> {
+    SdkOptionName::new(&name.to_ast_string_simple())
+        .ok_or_else(|| internal_err!("built-in option {name} is not a valid SDK option name"))
 }
 
 pub fn describe_alter_sink(

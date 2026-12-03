@@ -168,7 +168,22 @@ impl<T: NameTransformer> NormalizingVisitor<T> {
             | CreateSourceConnection::MySql { connection, .. } => {
                 self.normalize_raw_item_name(connection);
             }
+            CreateSourceConnection::Sdk {
+                connection,
+                options,
+                ..
+            } => {
+                self.normalize_raw_item_name(connection);
+                self.normalize_sdk_options(options);
+            }
             CreateSourceConnection::LoadGenerator { .. } => {}
+        }
+    }
+
+    /// Normalize the secret and connection references in source connector options.
+    pub fn normalize_sdk_options(&self, options: &mut [SdkOption<Raw>]) {
+        for option in options {
+            self.normalize_with_option_value(&mut option.value);
         }
     }
 

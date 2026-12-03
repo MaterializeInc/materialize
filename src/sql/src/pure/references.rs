@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use mz_ore::now::SYSTEM_TIME;
 use mz_repr::RelationDesc;
+use mz_source_sdk::catalog::TableDesc;
 use mz_sql_parser::ast::{ExternalReferences, Ident, IdentError, UnresolvedItemName};
 use mz_sql_server_util::SqlServerError;
 use mz_sql_server_util::desc::SqlServerTableRaw;
@@ -50,6 +51,10 @@ pub(super) enum SourceReferenceClient<'a> {
     LoadGenerator {
         generator: &'a LoadGenerator,
     },
+    /// The tables a source connector discovered.
+    Sdk {
+        tables: Vec<TableDesc>,
+    },
 }
 
 /// Metadata about an available source reference retrieved from the upstream system.
@@ -72,6 +77,7 @@ pub(super) enum ReferenceMetadata {
         namespace: String,
         output: LoadGeneratorOutput,
     },
+    Sdk(TableDesc),
 }
 
 impl ReferenceMetadata {
@@ -82,6 +88,10 @@ impl ReferenceMetadata {
             ReferenceMetadata::SqlServer { table, .. } => Some(table.schema_name.as_ref()),
             ReferenceMetadata::Kafka(_) => None,
             ReferenceMetadata::LoadGenerator { namespace, .. } => Some(namespace),
+            ReferenceMetadata::Sdk(table) => {
+                let path = &table.reference.0;
+                path.len().checked_sub(2).map(|i| path[i].as_str())
+            }
         }
     }
 
@@ -92,6 +102,12 @@ impl ReferenceMetadata {
             ReferenceMetadata::SqlServer { table, .. } => table.name.as_ref(),
             ReferenceMetadata::Kafka(topic) => topic,
             ReferenceMetadata::LoadGenerator { name, .. } => name,
+            ReferenceMetadata::Sdk(table) => table
+                .reference
+                .0
+                .last()
+                .map(|name| name.as_str())
+                .unwrap_or_default(),
         }
     }
 
@@ -139,6 +155,13 @@ impl ReferenceMetadata {
         }
     }
 
+    pub(super) fn sdk_table(&self) -> Option<&TableDesc> {
+        match self {
+            ReferenceMetadata::Sdk(table) => Some(table),
+            _ => None,
+        }
+    }
+
     /// Convert the reference metadata into an `UnresolvedItemName` representing the
     /// external reference, normalized for each source type to be stored as part of
     /// the relevant statement in the catalog.
@@ -177,6 +200,14 @@ impl ReferenceMetadata {
                 };
                 Ok(UnresolvedItemName::from(name))
             }
+            ReferenceMetadata::Sdk(table) => Ok(UnresolvedItemName(
+                table
+                    .reference
+                    .0
+                    .iter()
+                    .map(Ident::new)
+                    .collect::<Result<_, _>>()?,
+            )),
         }
     }
 }
@@ -186,7 +217,17 @@ impl ReferenceMetadata {
 pub(super) struct RetrievedSourceReferences {
     updated_at: u64,
     references: Vec<ReferenceMetadata>,
-    resolver: SourceReferenceResolver,
+    resolver: Resolver,
+}
+
+/// Resolves user-specified names to an index into [`RetrievedSourceReferences::references`].
+#[derive(Clone, Debug)]
+enum Resolver {
+    Catalog(SourceReferenceResolver),
+    /// Matches names against the end of each [`ReferenceMetadata::Sdk`] path, preferring a path
+    /// equal to the name. Paths have one to three parts, so they do not fit the database, schema
+    /// and item levels of a [`SourceReferenceResolver`].
+    SdkPath,
 }
 
 /// The name of the fake database used to fit references into the 3-layer catalog
@@ -308,6 +349,10 @@ impl<'a> SourceReferenceClient<'a> {
             SourceReferenceClient::Kafka { topic } => {
                 vec![ReferenceMetadata::Kafka(topic.to_string())]
             }
+            SourceReferenceClient::Sdk { ref mut tables } => std::mem::take(tables)
+                .into_iter()
+                .map(ReferenceMetadata::Sdk)
+                .collect(),
             SourceReferenceClient::LoadGenerator { generator } => {
                 let mut references = generator
                     .views()
@@ -355,18 +400,22 @@ impl<'a> SourceReferenceClient<'a> {
         // fake name is fine.
         let resolver = match self {
             SourceReferenceClient::Postgres { database, .. } => {
-                SourceReferenceResolver::new(database, &reference_names)
+                Resolver::Catalog(SourceReferenceResolver::new(database, &reference_names)?)
             }
             SourceReferenceClient::SqlServer { database, .. } => {
-                SourceReferenceResolver::new(&database, &reference_names)
+                Resolver::Catalog(SourceReferenceResolver::new(&database, &reference_names)?)
             }
-            SourceReferenceClient::LoadGenerator { .. } => {
-                SourceReferenceResolver::new(LOAD_GENERATOR_DATABASE_NAME, &reference_names)
-            }
+            SourceReferenceClient::LoadGenerator { .. } => Resolver::Catalog(
+                SourceReferenceResolver::new(LOAD_GENERATOR_DATABASE_NAME, &reference_names)?,
+            ),
             SourceReferenceClient::MySql { .. } | SourceReferenceClient::Kafka { .. } => {
-                SourceReferenceResolver::new(DATABASE_FAKE_NAME, &reference_names)
+                Resolver::Catalog(SourceReferenceResolver::new(
+                    DATABASE_FAKE_NAME,
+                    &reference_names,
+                )?)
             }
-        }?;
+            SourceReferenceClient::Sdk { .. } => Resolver::SdkPath,
+        };
 
         Ok(RetrievedSourceReferences {
             updated_at: SYSTEM_TIME(),
@@ -426,6 +475,15 @@ impl RetrievedSourceReferences {
                             .map(|desc| desc.iter_names().map(|n| n.to_string()).collect())
                             .unwrap_or_default(),
                     },
+                    ReferenceMetadata::Sdk(table) => {
+                        let mut path = table.reference.0;
+                        let name = path.pop().unwrap_or_default();
+                        SourceReference {
+                            name,
+                            namespace: (!path.is_empty()).then(|| path.join(".")),
+                            columns: table.columns.into_iter().map(|c| c.name).collect(),
+                        }
+                    }
                 })
                 .collect(),
         }
@@ -480,7 +538,7 @@ impl RetrievedSourceReferences {
                 requested_tables
                     .into_iter()
                     .map(|requested_table| {
-                        let idx = self.resolver.resolve_idx(&requested_table.reference.0)?;
+                        let idx = self.resolve_idx(&requested_table.reference.0)?;
                         Ok((&self.references[idx], requested_table.alias.as_ref()))
                     })
                     .collect::<Result<Vec<_>, PlanError>>()?
@@ -529,11 +587,97 @@ impl RetrievedSourceReferences {
     }
 
     pub(super) fn resolve_name(&self, name: &[Ident]) -> Result<&ReferenceMetadata, PlanError> {
-        let idx = self.resolver.resolve_idx(name)?;
+        let idx = self.resolve_idx(name)?;
         Ok(&self.references[idx])
+    }
+
+    fn resolve_idx(&self, name: &[Ident]) -> Result<usize, ExternalReferenceResolutionError> {
+        match &self.resolver {
+            Resolver::Catalog(resolver) => resolver.resolve_idx(name),
+            Resolver::SdkPath => resolve_sdk_path(&self.references, name),
+        }
     }
 
     pub(super) fn all_references(&self) -> &Vec<ReferenceMetadata> {
         &self.references
+    }
+}
+
+fn resolve_sdk_path(
+    references: &[ReferenceMetadata],
+    name: &[Ident],
+) -> Result<usize, ExternalReferenceResolutionError> {
+    fn path(reference: &ReferenceMetadata) -> Vec<&str> {
+        reference
+            .sdk_table()
+            .map(|table| table.reference.0.iter().map(|part| part.as_str()).collect())
+            .unwrap_or_default()
+    }
+    let name_parts: Vec<&str> = name.iter().map(|part| part.as_str()).collect();
+    let candidates: Vec<usize> = references
+        .iter()
+        .enumerate()
+        .filter(|(_, reference)| path(reference).ends_with(&name_parts))
+        .map(|(idx, _)| idx)
+        .collect();
+    let display = || UnresolvedItemName(name.to_vec()).to_string();
+    match candidates.as_slice() {
+        [] => Err(ExternalReferenceResolutionError::DoesNotExist { name: display() }),
+        [idx] => Ok(*idx),
+        _ => candidates
+            .iter()
+            .copied()
+            .find(|idx| path(&references[*idx]).len() == name_parts.len())
+            .ok_or_else(|| ExternalReferenceResolutionError::Ambiguous { name: display() }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_source_sdk::catalog::{ChangeShape, Details, TableRef};
+
+    use super::*;
+
+    fn table(path: &[&str]) -> ReferenceMetadata {
+        ReferenceMetadata::Sdk(TableDesc {
+            reference: TableRef(path.iter().map(|part| part.to_string()).collect()),
+            columns: vec![],
+            shape: ChangeShape::Differential { key: None },
+            details: Details::default(),
+        })
+    }
+
+    fn resolve(
+        references: &[ReferenceMetadata],
+        name: &[&str],
+    ) -> Result<usize, ExternalReferenceResolutionError> {
+        let name: Vec<Ident> = name.iter().map(|part| Ident::new(*part).unwrap()).collect();
+        resolve_sdk_path(references, &name)
+    }
+
+    #[mz_ore::test]
+    fn sdk_references_resolve_by_path_suffix() {
+        let references = [
+            table(&["Singers"]),
+            table(&["music", "Singers"]),
+            table(&["music", "Albums"]),
+        ];
+        assert_eq!(resolve(&references, &["Singers"]).unwrap(), 0);
+        assert_eq!(resolve(&references, &["music", "Singers"]).unwrap(), 1);
+        assert_eq!(resolve(&references, &["Albums"]).unwrap(), 2);
+        assert!(matches!(
+            resolve(&references, &["Songs"]),
+            Err(ExternalReferenceResolutionError::DoesNotExist { .. })
+        ));
+        assert!(matches!(
+            resolve(&references, &["other", "Albums"]),
+            Err(ExternalReferenceResolutionError::DoesNotExist { .. })
+        ));
+
+        let references = [table(&["a", "T"]), table(&["b", "T"])];
+        assert!(matches!(
+            resolve(&references, &["T"]),
+            Err(ExternalReferenceResolutionError::Ambiguous { .. })
+        ));
     }
 }

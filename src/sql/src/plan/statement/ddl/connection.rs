@@ -113,11 +113,13 @@ pub(crate) const INALTERABLE_OPTIONS: &[ConnectionOptionName] = &[
 pub(crate) const MUTUALLY_EXCLUSIVE_SETS: &[&[ConnectionOptionName]] = &[&[Broker, Brokers]];
 
 pub(super) fn validate_options_per_connection_type(
-    t: CreateConnectionType,
+    t: &CreateConnectionType,
     mut options: BTreeSet<ConnectionOptionName>,
 ) -> Result<(), PlanError> {
     use mz_sql_parser::ast::ConnectionOptionName::*;
     let permitted_options = match t {
+        // The parser puts the options of these connections in `sdk_values`.
+        CreateConnectionType::Sdk(_) => &[],
         CreateConnectionType::Aws => [
             AccessKeyId,
             SecretAccessKey,
@@ -231,7 +233,7 @@ pub(super) fn validate_options_per_connection_type(
 impl ConnectionOptionExtracted {
     pub(super) fn ensure_only_valid_options(
         &self,
-        t: CreateConnectionType,
+        t: &CreateConnectionType,
     ) -> Result<(), PlanError> {
         validate_options_per_connection_type(t, self.seen.clone())
     }
@@ -239,7 +241,7 @@ impl ConnectionOptionExtracted {
     pub fn try_into_connection_details(
         self,
         scx: &StatementContext,
-        connection_type: CreateConnectionType,
+        connection_type: &CreateConnectionType,
     ) -> Result<ConnectionDetails, PlanError> {
         self.ensure_only_valid_options(connection_type)?;
 
@@ -825,6 +827,9 @@ impl ConnectionOptionExtracted {
                 };
 
                 ConnectionDetails::IcebergCatalog(IcebergCatalogConnection { catalog, uri })
+            }
+            CreateConnectionType::Sdk(_) => {
+                bail_internal!("source connector connections are planned from their own options")
             }
         };
 

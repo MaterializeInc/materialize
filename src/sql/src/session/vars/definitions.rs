@@ -702,6 +702,13 @@ pub static DISABLED_METRIC_SINKS: VarDefinition = VarDefinition::new(
     false,
 );
 
+pub static ENABLED_SOURCE_CONNECTORS: VarDefinition = VarDefinition::new(
+    "enabled_source_connectors",
+    value!(Vec<Ident>; Vec::new()),
+    "Source connectors from the connector registry that users may create connections and sources with, comma-separated (Materialize).",
+    false,
+);
+
 pub static ALLOWED_CLUSTER_REPLICA_SIZES: VarDefinition = VarDefinition::new(
     "allowed_cluster_replica_sizes",
     value!(Vec<Ident>; Vec::new()),

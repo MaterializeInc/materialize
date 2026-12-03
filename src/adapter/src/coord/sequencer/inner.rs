@@ -2536,7 +2536,8 @@ impl Coordinator {
             AlterConnectionAction::RotateKeys => {
                 self.sequence_rotate_keys(ctx, id).await;
             }
-            AlterConnectionAction::AlterOptions { .. } => {
+            AlterConnectionAction::AlterOptions { .. }
+            | AlterConnectionAction::AlterSdkOptions { .. } => {
                 let msg = "ALTER CONNECTION options must execute as a catalog command";
                 soft_panic_or_log!("{msg}");
                 ctx.retire(Err(AdapterError::Internal(msg.into())));

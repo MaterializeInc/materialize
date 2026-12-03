@@ -15,7 +15,10 @@ use mz_ore::future::OreFutureExt;
 use mz_repr::CatalogItemId;
 use mz_secrets::SecretsReader;
 use mz_sql::ast::display::AstDisplay;
-use mz_sql::ast::{ConnectionOption, ConnectionOptionName, Statement, Value, WithOptionValue};
+use mz_sql::ast::{
+    ConnectionOption, ConnectionOptionName, CreateConnectionStatement, SdkOption, SdkOptionName,
+    Statement, Value, WithOptionValue,
+};
 use mz_sql::names::Aug;
 use mz_sql::plan::{ConnectionDetails, Params, Plan, PlanError};
 use mz_sql::session::metadata::SessionMetadata;
@@ -367,6 +370,24 @@ impl ConnectionStatement {
                 )?;
                 Some((*id, rebuilt, *validate))
             }
+            Plan::AlterConnection(mz_sql::plan::AlterConnectionPlan {
+                id,
+                action:
+                    mz_sql::plan::AlterConnectionAction::AlterSdkOptions {
+                        set_options,
+                        drop_options,
+                        validate,
+                    },
+            }) => {
+                let rebuilt = rebuild_sdk_connection(
+                    &catalog,
+                    self.session.as_ref(),
+                    *id,
+                    set_options.clone(),
+                    drop_options.clone(),
+                )?;
+                Some((*id, rebuilt, *validate))
+            }
             Plan::AlterNoop(_) => None,
             _ => return Err(AdapterError::Unsupported("non-option connection command")),
         };
@@ -461,6 +482,44 @@ pub(crate) fn rebuild_connection(
     set_options: BTreeMap<ConnectionOptionName, Option<WithOptionValue<Aug>>>,
     drop_options: BTreeSet<ConnectionOptionName>,
 ) -> Result<Connection, AdapterError> {
+    rebuild_connection_with(catalog, session, id, |create_conn_stmt| {
+        create_conn_stmt
+            .values
+            .retain(|o| !set_options.contains_key(&o.name) && !drop_options.contains(&o.name));
+        create_conn_stmt.values.extend(
+            set_options
+                .into_iter()
+                .map(|(name, value)| ConnectionOption { name, value }),
+        );
+    })
+}
+
+/// Like [`rebuild_connection`], for a connection to a source connector.
+pub(crate) fn rebuild_sdk_connection(
+    catalog: &ConnCatalog<'_>,
+    session: &dyn SessionMetadata,
+    id: CatalogItemId,
+    set_options: BTreeMap<SdkOptionName, WithOptionValue<Aug>>,
+    drop_options: BTreeSet<SdkOptionName>,
+) -> Result<Connection, AdapterError> {
+    rebuild_connection_with(catalog, session, id, |create_conn_stmt| {
+        create_conn_stmt
+            .sdk_values
+            .retain(|o| !set_options.contains_key(&o.name) && !drop_options.contains(&o.name));
+        create_conn_stmt.sdk_values.extend(
+            set_options
+                .into_iter()
+                .map(|(name, value)| SdkOption { name, value }),
+        );
+    })
+}
+
+fn rebuild_connection_with(
+    catalog: &ConnCatalog<'_>,
+    session: &dyn SessionMetadata,
+    id: CatalogItemId,
+    edit: impl FnOnce(&mut CreateConnectionStatement<Aug>),
+) -> Result<Connection, AdapterError> {
     let cur_entry = catalog.state().get_entry(&id);
     let cur_conn = cur_entry.connection().expect("known to be connection");
     let create_conn_stmt = match mz_sql::parse::parse(&cur_conn.create_sql)
@@ -478,15 +537,7 @@ pub(crate) fn rebuild_connection(
         mz_sql::names::resolve(&system_catalog, create_conn_stmt)
             .map_err(|e| AdapterError::internal("ALTER CONNECTION", e))?;
 
-    create_conn_stmt
-        .values
-        .retain(|o| !set_options.contains_key(&o.name) && !drop_options.contains(&o.name));
-
-    create_conn_stmt.values.extend(
-        set_options
-            .into_iter()
-            .map(|(name, value)| ConnectionOption { name, value }),
-    );
+    edit(&mut create_conn_stmt);
 
     let mut system_catalog = catalog.for_system_session();
     system_catalog.mark_id_unresolvable_for_replanning(id);

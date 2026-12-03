@@ -30,7 +30,7 @@
 
 use mz_sql_parser::ast::{
     ConnectionOptionName, CreateConnectionType, CreateSourceConnection, Raw, RawItemName,
-    WithOptionValue,
+    SdkOption, WithOptionValue,
 };
 
 /// Extracted infrastructure metadata for an object.
@@ -90,7 +90,7 @@ pub(crate) fn extract(stmt: &crate::project::ast::Statement) -> Option<Infrastru
 }
 
 /// Format a `CreateConnectionType` as a human-readable string.
-fn connection_type_name(ct: &CreateConnectionType) -> &'static str {
+fn connection_type_name(ct: &CreateConnectionType) -> &str {
     match ct {
         CreateConnectionType::Postgres => "Postgres",
         CreateConnectionType::Kafka => "Kafka",
@@ -103,7 +103,24 @@ fn connection_type_name(ct: &CreateConnectionType) -> &'static str {
         CreateConnectionType::GlueSchemaRegistry => "Glue Schema Registry",
         CreateConnectionType::SqlServer => "SQL Server",
         CreateConnectionType::IcebergCatalog => "Iceberg Catalog",
+        CreateConnectionType::Sdk(connector) => connector.as_str(),
     }
+}
+
+/// Convert source connector options into [`Property`] entries.
+fn sdk_options_to_properties(options: &[SdkOption<Raw>]) -> Vec<Property> {
+    options
+        .iter()
+        .map(|opt| {
+            let (display, secret_ref, object_ref) = format_option_value(&opt.value);
+            Property {
+                key: opt.name.to_string(),
+                value: display,
+                secret_ref,
+                object_ref,
+            }
+        })
+        .collect()
 }
 
 /// Format a `WithOptionValue<Raw>` into a display string and optional ref IDs.
@@ -154,7 +171,7 @@ macro_rules! options_to_properties {
 /// Extract structured properties from a CREATE CONNECTION statement.
 fn extract_connection(stmt: &mz_sql_parser::ast::CreateConnectionStatement<Raw>) -> Infrastructure {
     let connector_type = connection_type_name(&stmt.connection_type).to_string();
-    let properties = stmt
+    let mut properties: Vec<Property> = stmt
         .values
         .iter()
         .filter_map(|opt| {
@@ -174,6 +191,7 @@ fn extract_connection(stmt: &mz_sql_parser::ast::CreateConnectionStatement<Raw>)
             })
         })
         .collect();
+    properties.extend(sdk_options_to_properties(&stmt.sdk_values));
     Infrastructure::Connection {
         connector_type,
         properties,
@@ -219,6 +237,15 @@ fn extract_source(stmt: &mz_sql_parser::ast::CreateSourceStatement<Raw>) -> Infr
             format!("Load Generator ({})", generator),
             None,
             options_to_properties!(options),
+        ),
+        CreateSourceConnection::Sdk {
+            connector,
+            connection,
+            options,
+        } => (
+            connector.to_string(),
+            Some(raw_item_name_to_string(connection)),
+            sdk_options_to_properties(options),
         ),
     };
     Infrastructure::Source {

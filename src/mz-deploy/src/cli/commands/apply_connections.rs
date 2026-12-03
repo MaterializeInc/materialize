@@ -25,7 +25,7 @@ use crate::project::ir::object_id::ObjectId;
 use crate::secret_resolver::SecretResolver;
 use mz_sql_parser::ast::{
     AlterConnectionAction, AlterConnectionStatement, ConnectionOption, ConnectionOptionName, Raw,
-    Statement as ParserStatement,
+    SdkOption, SdkOptionName, Statement as ParserStatement,
 };
 use mz_sql_parser::parser::parse_statements;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,14 +85,30 @@ impl Connections {
                 let live_create = parse_create_connection_sql(&sql)?;
                 let (to_set, to_drop) =
                     diff_connection_options(&resolved_stmt.values, &live_create.values);
+                let (sdk_to_set, sdk_to_drop) =
+                    diff_sdk_options(&resolved_stmt.sdk_values, &live_create.sdk_values);
 
-                if to_set.is_empty() && to_drop.is_empty() {
+                if to_set.is_empty()
+                    && to_drop.is_empty()
+                    && sdk_to_set.is_empty()
+                    && sdk_to_drop.is_empty()
+                {
                     ObjectAction::UpToDate
                 } else {
                     let actions: Vec<AlterConnectionAction<Raw>> = to_set
                         .into_iter()
                         .map(AlterConnectionAction::SetOption)
                         .chain(to_drop.into_iter().map(AlterConnectionAction::DropOption))
+                        .chain(
+                            sdk_to_set
+                                .into_iter()
+                                .map(AlterConnectionAction::SetSdkOption),
+                        )
+                        .chain(
+                            sdk_to_drop
+                                .into_iter()
+                                .map(AlterConnectionAction::DropSdkOption),
+                        )
                         .collect();
 
                     let alter_stmt = AlterConnectionStatement::<Raw> {
@@ -323,6 +339,27 @@ fn diff_connection_options(
         }
     }
 
+    (to_set, to_drop)
+}
+
+/// Like [`diff_connection_options`], for the options of a connection to a source connector.
+fn diff_sdk_options(
+    project_opts: &[SdkOption<Raw>],
+    live_opts: &[SdkOption<Raw>],
+) -> (Vec<SdkOption<Raw>>, Vec<SdkOptionName>) {
+    let live_map: BTreeMap<&SdkOptionName, &SdkOption<Raw>> =
+        live_opts.iter().map(|o| (&o.name, o)).collect();
+    let project_names: BTreeSet<&SdkOptionName> = project_opts.iter().map(|o| &o.name).collect();
+    let to_set = project_opts
+        .iter()
+        .filter(|o| live_map.get(&o.name) != Some(o))
+        .cloned()
+        .collect();
+    let to_drop = live_map
+        .keys()
+        .filter(|name| !project_names.contains(*name))
+        .map(|name| (*name).clone())
+        .collect();
     (to_set, to_drop)
 }
 

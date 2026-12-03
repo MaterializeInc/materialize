@@ -111,7 +111,8 @@ impl CatalogState {
                             | ConnectionDetails::Ssh { .. }
                             | ConnectionDetails::Aws(_)
                             | ConnectionDetails::Gcp(_)
-                            | ConnectionDetails::IcebergCatalog(_) => {}
+                            | ConnectionDetails::IcebergCatalog(_)
+                            | ConnectionDetails::Sdk(_) => {}
                         },
                         CatalogItem::Table(_) => {
                             new_tables += 1;
@@ -291,7 +292,8 @@ impl CatalogState {
                 | ConnectionDetails::Ssh { .. }
                 | ConnectionDetails::Aws(_)
                 | ConnectionDetails::Gcp(_)
-                | ConnectionDetails::IcebergCatalog(_) => {}
+                | ConnectionDetails::IcebergCatalog(_)
+                | ConnectionDetails::Sdk(_) => {}
             }
         }
         self.validate_resource_limit(

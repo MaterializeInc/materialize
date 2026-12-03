@@ -53,7 +53,7 @@ use mz_repr::{
 };
 use mz_sql_parser::ast::{
     AlterSourceAddSubsourceOption, ClusterAlterOptionValue, ConnectionOptionName, CreateSinkOption,
-    CreateSinkOptionName, QualifiedReplica, RawDataType, SelectStatement,
+    CreateSinkOptionName, QualifiedReplica, RawDataType, SdkOptionName, SelectStatement,
     TransactionIsolationLevel, TransactionMode, UnresolvedItemName, Value, WithOptionValue,
 };
 use mz_ssh_util::keys::SshKeyPair;
@@ -1305,6 +1305,12 @@ pub enum AlterConnectionAction {
         drop_options: BTreeSet<ConnectionOptionName>,
         validate: bool,
     },
+    /// Alters a connection to a source connector from the connector registry.
+    AlterSdkOptions {
+        set_options: BTreeMap<SdkOptionName, WithOptionValue<Aug>>,
+        drop_options: BTreeSet<SdkOptionName>,
+        validate: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -1782,6 +1788,7 @@ pub enum ConnectionDetails {
     MySql(MySqlConnection<ReferencedConnection>),
     SqlServer(SqlServerConnectionDetails<ReferencedConnection>),
     IcebergCatalog(IcebergCatalogConnection<ReferencedConnection>),
+    Sdk(mz_storage_types::connections::sdk::SdkConnection),
 }
 
 impl ConnectionDetails {
@@ -1814,6 +1821,7 @@ impl ConnectionDetails {
             ConnectionDetails::IcebergCatalog(c) => {
                 mz_storage_types::connections::Connection::IcebergCatalog(c.clone())
             }
+            ConnectionDetails::Sdk(c) => mz_storage_types::connections::Connection::Sdk(c.clone()),
         }
     }
 

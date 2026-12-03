@@ -334,6 +334,7 @@ impl Statement {
             }
             Statement::CreateConnection(mut s) => {
                 visitor.normalize_connection_options(&mut s.values);
+                visitor.normalize_sdk_options(&mut s.sdk_values);
                 Statement::CreateConnection(s)
             }
             Statement::CreateSource(mut s) => {
