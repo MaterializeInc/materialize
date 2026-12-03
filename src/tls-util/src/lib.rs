@@ -9,14 +9,23 @@
 
 //! A tiny utility library for making TLS connectors.
 
+use std::sync::LazyLock;
+
 use mz_ore::secure::{Zeroize, Zeroizing};
 use openssl::pkcs12::Pkcs12;
 use openssl::pkey::PKey;
 use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use openssl::stack::Stack;
 use openssl::x509::X509;
+use openssl::x509::store::X509StoreBuilder;
+use openssl_probe::ProbeResult;
 use postgres_openssl::MakeTlsConnector;
 use tokio_postgres::config::SslMode;
+
+/// The system trust store. Vendored OpenSSL's compiled-in default
+/// (`/usr/local/ssl`) is empty in our images, so `SslConnector::builder`
+/// alone trusts nothing.
+static SYSTEM_ROOTS: LazyLock<ProbeResult> = LazyLock::new(openssl_probe::probe);
 
 macro_rules! bail_generic {
     ($err:expr $(,)?) => {
@@ -61,6 +70,9 @@ pub fn make_tls(config: &tokio_postgres::Config) -> Result<MakeTlsConnector, Tls
 
     // Configure peer verification
     builder.set_verify(verify_mode);
+    // Drop the roots `SslConnector::builder` loaded from OpenSSL's defaults
+    // (and `SSL_CERT_FILE`), so only the roots chosen below are trusted.
+    builder.set_cert_store(X509StoreBuilder::new()?.build());
 
     // Configure certificates
     match (config.get_ssl_cert(), config.get_ssl_key()) {
@@ -76,10 +88,26 @@ pub fn make_tls(config: &tokio_postgres::Config) -> Result<MakeTlsConnector, Tls
         }
         _ => {}
     }
-    if let Some(ssl_root_cert) = config.get_ssl_root_cert() {
-        for cert in X509::stack_from_pem(ssl_root_cert)? {
-            builder.cert_store_mut().add_cert(cert)?;
+    // Like libpq, an explicit root cert replaces the system store rather
+    // than extending it, so pinning a private CA keeps public CAs out. The
+    // system store is only safe with hostname checks: under verify-ca any
+    // publicly issued cert, for any domain, would pass.
+    match config.get_ssl_root_cert() {
+        Some(ssl_root_cert) => {
+            for cert in X509::stack_from_pem(ssl_root_cert)? {
+                builder.cert_store_mut().add_cert(cert)?;
+            }
         }
+        None if verify_hostname => {
+            // A missing or unreadable store leaves verification failing closed.
+            if let Some(file) = &SYSTEM_ROOTS.cert_file {
+                let _ = builder.load_verify_locations(Some(file), None);
+            }
+            for dir in &SYSTEM_ROOTS.cert_dir {
+                let _ = builder.load_verify_locations(None, Some(dir));
+            }
+        }
+        None => {}
     }
 
     let mut tls_connector = MakeTlsConnector::new(builder.build());
@@ -337,6 +365,33 @@ mod tests {
         config.ssl_mode(SslMode::VerifyFull);
 
         assert_server_ok(openssl_connect(&config, "localhost", addr).await).await;
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // uses the network and openssl FFI
+    async fn verify_ca_ignores_default_store() {
+        let ca = TestCa::new();
+        let (server_cert, server_key) = ca.issue("server", Some("localhost"));
+
+        let mut ca_file = tempfile::NamedTempFile::new().unwrap();
+        ca_file.write_all(&ca.cert.to_pem().unwrap()).unwrap();
+        // SAFETY: see `verify_full_trusts_default_store`.
+        unsafe { std::env::set_var("SSL_CERT_FILE", ca_file.path()) };
+
+        let addr = run_tls_server(&server_cert, &server_key, None);
+        let mut config = tokio_postgres::Config::new();
+        config.ssl_mode(SslMode::VerifyCa);
+
+        let mut make = make_tls(&config).unwrap();
+        let connect =
+            MakeTlsConnect::<TcpStream>::make_tls_connect(&mut make, "localhost").unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            TlsConnect::<TcpStream>::connect(connect, tcp)
+                .await
+                .is_err(),
+            "verify-ca without a root cert must not trust the system store"
+        );
     }
 
     #[mz_ore::test(tokio::test)]
