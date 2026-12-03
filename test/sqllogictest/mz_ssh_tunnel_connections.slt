@@ -102,7 +102,7 @@ WHERE c.name = 'sc_off'
 ----
 true
 
-statement error the KEY ALGORITHM option is not supported
+statement error the KEY ALGORITHM option is not available
 CREATE CONNECTION sc_off2 TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ssh-ed25519')
 
 simple conn=mz_system,user=mz_system
