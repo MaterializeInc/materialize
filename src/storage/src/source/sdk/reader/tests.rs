@@ -20,6 +20,8 @@ use tokio::sync::Notify;
 
 use super::*;
 
+mod bench;
+
 fn upsert_table() -> TableDesc {
     TableDesc {
         reference: TableRef(vec!["u".into()]),
