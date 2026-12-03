@@ -135,10 +135,17 @@ impl Events {
                 .map(FuelSize::fuel_size)
                 .sum();
             let permits = u32::try_from(bytes.clamp(1, MAX_IN_FLIGHT_BYTES)).expect("bounded");
-            let permit = Arc::clone(&self.in_flight)
-                .acquire_many_owned(permits)
-                .await
-                .expect("the semaphore is never closed");
+            // Under `tokio_unstable`, the async acquire opens tracing spans, which took about a
+            // third of this function in the reader benchmark at one change per offset. Free
+            // permits are never owed to a waiter, so trying first takes nothing the async acquire
+            // would not.
+            let permit = match Arc::clone(&self.in_flight).try_acquire_many_owned(permits) {
+                Ok(permit) => permit,
+                Err(_) => Arc::clone(&self.in_flight)
+                    .acquire_many_owned(permits)
+                    .await
+                    .expect("the semaphore is never closed"),
+            };
             Some(permit)
         };
         // A closed channel means the operator is gone and the task is about to be aborted.
