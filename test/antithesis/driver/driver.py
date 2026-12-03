@@ -579,7 +579,7 @@ def setup() -> None:
         "CREATE TABLE counter (k int, v bigint)",
         "CREATE TABLE probe (x int)",
         # The first read-only generation can still be reading this index when
-        # the active generation drops the table with CASCADE (PER-163).
+        # the active generation drops the table with CASCADE (PER-165).
         "CREATE TABLE scratch_t0 (id bigint)",
         "INSERT INTO scratch_t0 VALUES (0)",
         "CREATE DEFAULT INDEX IN CLUSTER s ON scratch_t0",

@@ -483,5 +483,7 @@ TEST_RESULT=1
 } &
 pid=$!
 
-wait "$pid"
-TEST_RESULT=$?
+# NOTE: Under `set -e` a failing bare `wait` exits before its status is
+# recorded, so cleanup would report the default 1 and hide retryable exit codes
+# such as 128 from Buildkite's automatic retry rules.
+if wait "$pid"; then TEST_RESULT=0; else TEST_RESULT=$?; fi
