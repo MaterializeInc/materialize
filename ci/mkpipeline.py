@@ -166,10 +166,11 @@ def enable_nightly_for_labeled_pr(
     pipeline: Any, pipeline_name: str, labels: set[str]
 ) -> bool:
     """Activate the test pipeline's Nightly trigger step on a PR carrying the
-    `ci-nightly` label. Returns whether it was activated."""
+    `ci-nightly` label but not `ci-no-nightly`. Returns whether it was
+    activated."""
     if pipeline_name != "test" or not ui.env_is_truthy("BUILDKITE_PULL_REQUEST"):
         return False
-    if "ci-nightly" not in labels:
+    if "ci-nightly" not in labels or "ci-no-nightly" in labels:
         return False
     for step in steps(pipeline):
         if step.get("id") == "nightly":
@@ -424,7 +425,7 @@ so it is executed.""",
         and not os.getenv("CI_TEST_SELECTION")
         and not args.coverage
         and args.sanitizer == Sanitizer.none
-        and not {"ci-no-build", "ci-no-test"} & pr_labels
+        and not {"ci-no-build", "ci-no-test", "ci-no-nightly"} & pr_labels
         # The trigger targets this repository's Nightly pipeline.
         and git.get_github_repo().lower() == git.DEFAULT_GITHUB_REPO.lower()
     ):
@@ -504,6 +505,12 @@ so it is executed.""",
                 "ci-nightly",
                 "Test code changed, also triggering and waiting for Nightly: "
                 + ", ".join(nightly_selection),
+            )
+        elif "ci-no-nightly" in pr_labels and fail_build_reason is None:
+            annotate(
+                "warning",
+                "ci-nightly",
+                "**`ci-no-nightly`** GitHub label: not triggering Nightly",
             )
 
     trim_for_pr_nightly = args.pipeline == "nightly" and ui.env_is_truthy(
