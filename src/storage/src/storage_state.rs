@@ -81,6 +81,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use differential_dataflow::lattice::Lattice;
 use fail::fail_point;
 use mz_ore::now::NowFn;
 use mz_ore::soft_assert_or_log;
@@ -623,7 +624,25 @@ impl<'w> Worker<'w> {
                     },
                 );
             }
-            AsyncStorageWorkerResponse::ExportFrontiersUpdated { id, description } => {
+            AsyncStorageWorkerResponse::ExportUpperFetched { id, upper } => {
+                // NOTE: This renders the definition `exports` holds now. `RunSink` renders a new
+                // definition without waiting for this lookup, so rendering the definition the
+                // restart was requested for would replace a newer one with the one it superseded.
+                let Some(mut description) = self.storage_state.exports.get(&id).cloned() else {
+                    return;
+                };
+                // If the write frontier of the sink is strictly larger than its read hold, it
+                // must have at least written out its snapshot, and we can skip reading it.
+                // Otherwise assume we may have to replay from the beginning.
+                let mut as_of = Antichain::from_iter(
+                    upper
+                        .iter()
+                        .map(|t| t.step_back().unwrap_or_else(Timestamp::minimum)),
+                );
+                as_of.join_assign(&description.as_of);
+                description.with_snapshot = description.with_snapshot
+                    && !PartialOrder::less_than(&description.as_of, &upper);
+                description.as_of = as_of;
                 self.storage_state
                     .internal_cmd_tx
                     .send(InternalStorageCommand::RunSinkDataflow(id, description));

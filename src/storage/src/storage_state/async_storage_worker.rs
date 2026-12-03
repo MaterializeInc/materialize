@@ -82,12 +82,12 @@ pub enum AsyncStorageWorkerResponse<T: Timestamp + Lattice + Codec64> {
         /// have already been durably ingested.
         source_resume_uppers: BTreeMap<GlobalId, Vec<Row>>,
     },
-    /// A `StorageSinkDesc` with recent as-of frontier.
-    ExportFrontiersUpdated {
+    /// A recent upper of a sink's shard.
+    ExportUpperFetched {
         /// ID of the sink.
         id: GlobalId,
-        /// The updated description of the sink.
-        description: StorageSinkDesc<CollectionMetadata, T>,
+        /// The upper of the sink's shard.
+        upper: Antichain<T>,
     },
 
     /// Indicates data flow can be dropped.
@@ -409,7 +409,7 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
                             break;
                         }
                     }
-                    AsyncStorageWorkerCommand::UpdateSinkFrontiers(id, mut description) => {
+                    AsyncStorageWorkerCommand::UpdateSinkFrontiers(id, description) => {
                         let metadata = description.to_storage_metadata.clone();
                         let client = persist_clients
                             .open(metadata.persist_location.clone())
@@ -428,25 +428,9 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
                             )
                             .await
                             .unwrap();
-                        // Choose an as-of frontier for this execution of the sink. If the write
-                        // frontier of the sink is strictly larger than its read hold, it must have
-                        // at least written out its snapshot, and we can skip reading it; otherwise
-                        // assume we may have to replay from the beginning.
-                        let upper = write_handle.fetch_recent_upper().await;
-                        let mut read_hold = Antichain::from_iter(
-                            upper
-                                .iter()
-                                .map(|t| t.step_back().unwrap_or_else(T::minimum)),
-                        );
-                        read_hold.join_assign(&description.as_of);
-                        description.with_snapshot = description.with_snapshot
-                            && !PartialOrder::less_than(&description.as_of, upper);
-                        description.as_of = read_hold;
-                        let res =
-                            response_tx.send(AsyncStorageWorkerResponse::ExportFrontiersUpdated {
-                                id,
-                                description,
-                            });
+                        let upper = write_handle.fetch_recent_upper().await.clone();
+                        let res = response_tx
+                            .send(AsyncStorageWorkerResponse::ExportUpperFetched { id, upper });
 
                         if let Err(_err) = res {
                             // Receiver must have hung up.
