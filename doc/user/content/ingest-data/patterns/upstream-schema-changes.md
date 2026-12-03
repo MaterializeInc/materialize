@@ -307,7 +307,10 @@ replicating and ignores the new column. Migrate whenever convenient.
 
    {{< note >}}
 
-   {{% include-headless "/headless/source-versioning-snapshotting-note" %}}
+   {{% include-headless "/headless/concurrent-snapshotting-note" %}}
+
+   For other source types, the snapshot blocks ingestion for the existing
+   tables of the same source.
 
    {{< /note >}}
 
