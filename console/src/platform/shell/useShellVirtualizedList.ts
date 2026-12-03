@@ -8,15 +8,20 @@
 // by the Apache License, Version 2.0.
 
 import { createContext, RefObject, useContext } from "react";
-import { ListOnItemsRenderedProps, VariableSizeList } from "react-window";
+
+/** What ShellVirtualizedListProvider drives on the rendered list. */
+export type ShellListHandle = {
+  element: HTMLDivElement | null;
+  scrollToLastRow: () => void;
+  resetRowHeights: () => void;
+};
 
 export type ShellVirtualizedListContextData = {
   getSize: (index: number) => number;
   scrollToBottom: () => void;
   isScrolledToBottom: () => boolean;
   setSize: (index: number, newSize: number) => void;
-  variableSizeListRef: RefObject<VariableSizeList>;
-  listOuterRef: RefObject<HTMLDivElement>;
+  listRef: RefObject<ShellListHandle>;
 
   /**
    * If shouldAutoScroll returns false, we don't automatically scroll down when someone runs a command function.
@@ -25,7 +30,7 @@ export type ShellVirtualizedListContextData = {
   shouldAutoScroll: () => boolean;
   setShouldAutoScroll: (val: boolean) => void;
 
-  onItemsRendered: (listRangeInfo: ListOnItemsRenderedProps) => void;
+  onRowsRendered: (visibleRows: { stopIndex: number }) => void;
 };
 
 export const ShellVirtualizedListContext = createContext<
