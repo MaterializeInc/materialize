@@ -331,3 +331,273 @@ fn test_audit_log_only_part_len() {
     fields.remove("kind").expect("kind");
     assert_eq!(audit_log_only_part_len(&trimmed), None);
 }
+
+mod bench {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use mz_audit_log::{
+        EventDetails, EventType, EventV1, FullNameV1, IdFullNameV1, ObjectType, VersionedEvent,
+    };
+    use mz_ore::cast::CastFrom;
+    use mz_ore::collections::{CollectionExt, HashSet};
+    use mz_ore::metrics::MetricsRegistry;
+    use mz_ore::now::SYSTEM_TIME;
+    use mz_persist_client::cli::admin::{
+        CATALOG_FORCE_COMPACTION_FUEL, dangerous_force_compaction_and_break_pushdown,
+    };
+    use mz_persist_client::critical::Opaque;
+    use mz_persist_client::{Diagnostics, PersistClient};
+    use mz_persist_types::codec_impls::UnitSchema;
+    use mz_repr::role_id::RoleId;
+    use mz_repr::{CatalogItemId, Timestamp};
+    use mz_storage_types::StorageDiff;
+    use mz_storage_types::sources::SourceData;
+    use timely::progress::Antichain;
+    use uuid::Uuid;
+
+    use crate::durable::metrics::Metrics;
+    use crate::durable::persist::{
+        CATALOG_CRITICAL_SINCE, CATALOG_SEED, UnopenedPersistCatalogState, as_of,
+        audit_log_only_part_len, shard_id,
+    };
+    use crate::durable::{TestCatalogStateBuilder, persist_desc, test_bootstrap_args};
+
+    /// Writes `ops` DDL operations to a new catalog, then compacts the catalog shard the way a
+    /// writable catalog does at boot.
+    ///
+    /// Each operation creates a view, or drops one that an earlier transaction created, and writes
+    /// the matching audit log event. About one in 50 created views is kept.
+    async fn write_ddl_workload(
+        persist_client: &PersistClient,
+        organization_id: Uuid,
+        ops: u64,
+        ops_per_txn: u64,
+        compact: bool,
+    ) {
+        let mut state = TestCatalogStateBuilder::new(persist_client.clone())
+            .with_organization_id(organization_id)
+            .with_default_deploy_generation()
+            .unwrap_build()
+            .await
+            .open(SYSTEM_TIME().into(), &test_bootstrap_args())
+            .await
+            .expect("open");
+        state.mark_bootstrap_complete().await;
+
+        let mut to_drop: Vec<(CatalogItemId, String)> = Vec::new();
+        let mut written = 0;
+        while written < ops {
+            let _ = state.sync_to_current_updates().await.expect("sync");
+            let mut txn = state.transaction().await.expect("txn");
+            let schema_id = txn
+                .get_schemas()
+                .find(|s| s.name == "public" && s.database_id.is_some())
+                .expect("materialize.public exists")
+                .id;
+            // Views created in this transaction are dropped by a later one, so that the create and
+            // the drop reach persist as separate updates.
+            let mut created = Vec::new();
+            let mut events = Vec::new();
+            for op in written..std::cmp::min(written + ops_per_txn, ops) {
+                let (event_type, id, name) = match to_drop.pop() {
+                    Some((id, name)) if op % 2 == 1 => {
+                        txn.remove_item(id).expect("item exists");
+                        (EventType::Drop, id, name)
+                    }
+                    popped => {
+                        to_drop.extend(popped);
+                        let (id, global_id) =
+                            txn.allocate_user_item_ids(1).expect("alloc").into_element();
+                        let name = format!("model_{id}");
+                        let create_sql = format!(
+                            "CREATE VIEW materialize.public.{name} AS \
+                             SELECT a, b, count(*) FROM materialize.public.source_{op} GROUP BY a, b"
+                        );
+                        txn.insert_user_item(
+                            id,
+                            global_id,
+                            schema_id,
+                            &name,
+                            create_sql,
+                            RoleId::User(1),
+                            Vec::new(),
+                            &HashSet::new(),
+                            BTreeMap::new(),
+                            None,
+                        )
+                        .expect("insert item");
+                        if op % 100 != 0 {
+                            created.push((id, name.clone()));
+                        }
+                        (EventType::Create, id, name)
+                    }
+                };
+                events.push(VersionedEvent::V1(EventV1 {
+                    id: txn.allocate_audit_log_id().expect("alloc"),
+                    event_type,
+                    object_type: ObjectType::View,
+                    details: EventDetails::IdFullNameV1(IdFullNameV1 {
+                        id: id.to_string(),
+                        name: FullNameV1 {
+                            database: "materialize".into(),
+                            schema: "public".into(),
+                            item: name,
+                        },
+                    }),
+                    user: Some("user@example.com".into()),
+                    occurred_at: op,
+                }));
+            }
+            written += u64::cast_from(events.len());
+            txn.insert_audit_log_events(events);
+            to_drop.extend(created);
+            let _ = txn.get_and_commit_op_updates();
+            let commit_ts = txn.upper();
+            txn.commit(commit_ts).await.expect("commit");
+        }
+        Box::new(state).expire().await;
+        if !compact {
+            return;
+        }
+
+        let shard_id = shard_id(organization_id, CATALOG_SEED);
+        let mut write = persist_client
+            .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                shard_id,
+                Arc::new(persist_desc()),
+                Arc::new(UnitSchema::default()),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .expect("writer");
+        // Nothing in a test downgrades the storage controller's hold on the catalog shard. Downgrade
+        // it, and the catalog's own hold, so that compaction consolidates dropped views.
+        let upper = write.fetch_recent_upper().await.clone();
+        let since = Antichain::from_elem(
+            upper
+                .into_option()
+                .expect("open")
+                .checked_sub(1)
+                .expect("written"),
+        );
+        for reader_id in [
+            CATALOG_CRITICAL_SINCE.clone(),
+            PersistClient::CONTROLLER_CRITICAL_SINCE,
+        ] {
+            let mut handle = persist_client
+                .open_critical_since::<SourceData, (), Timestamp, StorageDiff>(
+                    shard_id,
+                    reader_id,
+                    Opaque::encode(&i64::MIN),
+                    Diagnostics::for_tests(),
+                )
+                .await
+                .expect("since handle");
+            let opaque = handle.opaque().clone();
+            handle
+                .compare_and_downgrade_since(&opaque, (&opaque, &since))
+                .await
+                .expect("opaque unchanged");
+        }
+        let fuel = CATALOG_FORCE_COMPACTION_FUEL.handle(persist_client.dyncfgs());
+        dangerous_force_compaction_and_break_pushdown(&write, || fuel.get(), || Duration::ZERO).await;
+    }
+
+    async fn count_parts(persist_client: &PersistClient, organization_id: Uuid) -> [u64; 3] {
+        let shard_id = shard_id(organization_id, CATALOG_SEED);
+        let mut read = persist_client
+            .open_leased_reader::<SourceData, (), Timestamp, StorageDiff>(
+                shard_id,
+                Arc::new(persist_desc()),
+                Arc::new(UnitSchema::default()),
+                Diagnostics::for_tests(),
+                true,
+            )
+            .await
+            .expect("reader");
+        let upper = persist_client
+            .open_writer::<SourceData, (), Timestamp, StorageDiff>(
+                shard_id,
+                Arc::new(persist_desc()),
+                Arc::new(UnitSchema::default()),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .expect("writer")
+            .fetch_recent_upper()
+            .await
+            .clone();
+        let as_of = as_of(&read, upper.into_option().expect("open"));
+        let counts = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        let _cursor = read
+            .snapshot_cursor(Antichain::from_elem(as_of), |stats| {
+                counts[0].fetch_add(1, Ordering::Relaxed);
+                if let Some(stats) = stats {
+                    counts[1].fetch_add(1, Ordering::Relaxed);
+                    if let Ok(stats) = stats.try_decode() {
+                        if audit_log_only_part_len(&stats).is_some() {
+                            counts[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .expect("cursor");
+        counts.map(|c| c.into_inner())
+    }
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+    #[ignore]
+    async fn bench_catalog_init_audit_log() {
+        fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
+            std::env::var(name)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(default)
+        }
+        let ops = env("MZ_AUDIT_BENCH_N", 200_000);
+        let ops_per_txn = env("MZ_AUDIT_BENCH_OPS_PER_TXN", 100);
+        let part_bytes = env("MZ_AUDIT_BENCH_PART_BYTES", 1usize << 20);
+        let max_run_len = env("MZ_AUDIT_BENCH_MAX_RUN_LEN", usize::MAX);
+        let compact = env("MZ_AUDIT_BENCH_COMPACT", true);
+
+        let organization_id = Uuid::new_v4();
+        let persist_client = PersistClient::new_for_tests().await;
+        let mut updates = mz_dyncfg::ConfigUpdates::default();
+        updates.add_dynamic("persist_blob_target_size", mz_dyncfg::ConfigVal::Usize(part_bytes));
+        updates.add_dynamic("persist_batch_max_run_len", mz_dyncfg::ConfigVal::Usize(max_run_len));
+        updates.apply(persist_client.dyncfgs());
+        let start = Instant::now();
+        write_ddl_workload(&persist_client, organization_id, ops, ops_per_txn, compact).await;
+        eprintln!("BENCH wrote {ops} operations in {:?}", start.elapsed());
+
+        let [parts, with_stats, audit_only] = count_parts(&persist_client, organization_id).await;
+        let mut results = Vec::new();
+        for skip in [false, true, false, true] {
+            let start = Instant::now();
+            let unopened = UnopenedPersistCatalogState::new(
+                persist_client.clone(),
+                organization_id,
+                semver::Version::new(0, 0, 0),
+                Some(1),
+                Arc::new(Metrics::new(&MetricsRegistry::new())),
+                skip,
+            )
+            .await
+            .expect("unopened");
+            let elapsed = start.elapsed();
+            let rows = unopened.snapshot.len();
+            let skipped = unopened.update_applier.skipped_audit_log_updates;
+            results.push((skip, elapsed, rows, skipped));
+            Box::new(unopened).expire().await;
+        }
+        eprintln!(
+            "BENCH ops={ops} part_bytes={part_bytes} max_run_len={max_run_len} compact={compact} \
+             parts={parts} with_stats={with_stats} audit_only={audit_only} results={results:?}"
+        );
+    }
+}
