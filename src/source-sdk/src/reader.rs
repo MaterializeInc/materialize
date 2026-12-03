@@ -32,7 +32,9 @@ pub struct TableId(pub u32);
 /// Materialize handles an error from any method except [`committed`](Self::committed) the same
 /// way, by its [`ErrorKind`](crate::ErrorKind) and [`ErrorScope`](crate::ErrorScope). A definite
 /// error takes effect at the frontier the stream has reached, and a new reader resumes the
-/// remaining tables from there.
+/// remaining tables from there. The exception is a transient error from
+/// [`upstream_frontier`](Self::upstream_frontier), which Materialize retries at the next probe,
+/// up to a few times in a row.
 ///
 /// Output must be a deterministic function of the upstream history. Reading the same history
 /// again, after a restart or on another replica, must produce the same changes at the same
