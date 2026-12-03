@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use crate::config::{Config, ConfigValue, Secret};
+use crate::error::ErrorKind;
 use crate::spec::{Capabilities, ConnectorInfo, OptionSpec, OptionType, SnapshotMode};
 use crate::types::{DataType, Value};
 
@@ -24,6 +25,7 @@ fn info(options: Vec<OptionSpec>) -> ConnectorInfo {
         capabilities: Capabilities {
             snapshot: SnapshotMode::ExactAt,
             read_only_safe: true,
+            prefers_single_replica: true,
         },
         connection_options: options,
         source_options: vec![],
@@ -124,13 +126,19 @@ fn config_getters_report_the_option() {
 
     let missing = config.get::<&str>("INSTANCE").unwrap_err();
     assert_eq!(missing.message(), "option INSTANCE is not set");
+    assert_eq!(missing.kind(), ErrorKind::Internal);
     let wrong_type = config.get::<i64>("PROJECT").unwrap_err();
     assert_eq!(
         wrong_type.message(),
         "option PROJECT has type text, expected integer"
     );
+    assert_eq!(wrong_type.kind(), ErrorKind::Internal);
 
     let secret = config.get::<&Secret>("KEY").unwrap();
     assert_eq!(secret.expose_str().unwrap(), "hunter2");
     assert!(!format!("{config:?}").contains("hunter2"));
+
+    let binary = Secret::new(vec![0xff]).expose_str().unwrap_err();
+    assert_eq!(binary.kind(), ErrorKind::Transient);
+    assert!(binary.hint().is_some_and(|h| h.contains("ALTER SECRET")));
 }

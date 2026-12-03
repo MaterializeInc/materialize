@@ -21,12 +21,14 @@
 //!
 //! Connector crates depend on this crate and on external crates only. Everything they exchange
 //! with Materialize is defined here: [`types`] for values, [`catalog`] for discovered tables,
-//! [`config`] for resolved options, and [`error`] for failures. The design, including how
+//! [`config`] for resolved options, [`context`] for the network and background tasks, and
+//! [`error`] for failures. The design, including how
 //! Materialize enforces the contract, is in `doc/developer/design/20261203_source_sdk.md`.
 
 pub mod catalog;
 pub mod config;
 pub mod connector;
+pub mod context;
 pub mod error;
 pub mod offset;
 pub mod reader;
@@ -40,9 +42,11 @@ pub mod validate;
 mod tests;
 
 pub use crate::connector::{OpenRequest, ReaderTable, SourceConnector};
+pub use crate::context::{ConnectorContext, TaskHandle};
 pub use crate::error::{ConnectorError, ErrorKind, ErrorScope};
 pub use crate::offset::Offset;
 pub use crate::reader::{
-    Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, TableId,
+    Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
+    TableId,
 };
 pub use crate::spec::{Capabilities, ConnectorInfo, OptionScope, OptionSpec, SnapshotMode};

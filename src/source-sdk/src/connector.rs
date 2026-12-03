@@ -9,10 +9,13 @@
 
 //! The control plane: the connector entry point.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::catalog::{ChangeShape, Column, Details, Discovery, TableRef};
 use crate::config::Config;
+use crate::context::ConnectorContext;
 use crate::error::ConnectorError;
 use crate::offset::Offset;
 use crate::reader::{SourceReader, TableId};
@@ -20,9 +23,13 @@ use crate::spec::{ConnectorInfo, OptionScope};
 
 /// A source connector, the object Materialize looks up by name in its connector registry.
 ///
-/// All methods except [`open`](Self::open) run in `environmentd` on behalf of a user's DDL
-/// statement, and their errors are reported to that user, so [`ErrorKind`](crate::ErrorKind) and
-/// [`ErrorScope`](crate::ErrorScope) do not matter there. `open` runs in a cluster replica.
+/// [`check_connection`](Self::check_connection) and [`discover`](Self::discover) run in
+/// `environmentd` on behalf of a user's DDL statement, and their errors are reported to that user,
+/// so [`ErrorKind`](crate::ErrorKind) and [`ErrorScope`](crate::ErrorScope) do not matter there.
+/// [`upstream_frontier`](Self::upstream_frontier) runs there too, and also in a cluster replica
+/// while a source has no tables, where every error stalls the source until a retry succeeds.
+/// [`open`](Self::open) runs in a cluster replica, where Materialize handles its errors as
+/// [`SourceReader`] describes.
 #[async_trait]
 pub trait SourceConnector: Send + Sync + 'static {
     /// Describes the connector. Must return the same value for the life of the process.
@@ -39,15 +46,21 @@ pub trait SourceConnector: Send + Sync + 'static {
     }
 
     /// Checks that the upstream is reachable and accepts the connection's credentials.
-    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError>;
+    async fn check_connection(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<(), ConnectorError>;
 
-    /// Lists the upstream tables that a source with these options can ingest.
+    /// Lists the upstream tables that a source with these options can ingest, and explains the
+    /// ones it cannot (see [`Discovery`]).
     ///
     /// Runs when a source or table is created and on `ALTER SOURCE ... REFRESH REFERENCES`. This
     /// is where a connector rejects upstream configuration its reader cannot handle correctly,
     /// with a hint on how to fix it, because a failure here creates nothing.
     async fn discover(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError>;
@@ -60,6 +73,7 @@ pub trait SourceConnector: Send + Sync + 'static {
     /// uses it for real-time recency.
     async fn upstream_frontier(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Offset, ConnectorError>;
@@ -72,6 +86,8 @@ pub trait SourceConnector: Send + Sync + 'static {
 /// [`SourceConnector::open`] call.
 #[derive(Clone, Debug)]
 pub struct OpenRequest {
+    /// For the reader to keep, to connect and to spawn tasks with.
+    pub context: Arc<dyn ConnectorContext>,
     pub connection: Config,
     pub source: Config,
     pub tables: Vec<ReaderTable>,
@@ -85,6 +101,12 @@ pub struct ReaderTable {
     pub reference: TableRef,
     /// The table's initial row schema. See [`ChangeWriter::schema`](crate::ChangeWriter::schema).
     pub columns: Vec<Column>,
+    /// The names of the columns Materialize ingests, in the order of `columns`: all of them
+    /// except those the user excluded with `EXCLUDE COLUMNS`, which never include a key column.
+    ///
+    /// A reader may leave the other columns out of its rows, after declaring the narrower schema.
+    /// Otherwise Materialize ignores their values.
+    pub ingested: Vec<String>,
     pub shape: ChangeShape,
     pub details: Details,
     pub options: Config,

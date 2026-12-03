@@ -21,7 +21,7 @@ use crate::error::ConnectorError;
 /// [`OptionSpec`](crate::OptionSpec)s: every value has its spec's type, defaults are applied,
 /// required options are present, and secrets and connections are resolved. The getters still
 /// return errors instead of panicking, so a mismatch between a connector's spec and its own
-/// getters surfaces as an error that names the option.
+/// getters surfaces as an [internal](crate::ErrorKind::Internal) error that names the option.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     values: BTreeMap<String, ConfigValue>,
@@ -40,7 +40,7 @@ impl Config {
     /// Returns the value of a required option, or of an option with a default.
     pub fn get<'a, T: FromConfigValue<'a>>(&'a self, name: &str) -> Result<T, ConnectorError> {
         self.get_opt(name)?
-            .ok_or_else(|| ConnectorError::definite(format!("option {name} is not set")))
+            .ok_or_else(|| ConnectorError::internal(format!("option {name} is not set")))
     }
 
     /// Returns the value of an option that may be unset.
@@ -52,7 +52,7 @@ impl Config {
             return Ok(None);
         };
         T::from_config_value(value).map(Some).ok_or_else(|| {
-            ConnectorError::definite(format!(
+            ConnectorError::internal(format!(
                 "option {name} has type {}, expected {}",
                 value.type_name(),
                 T::EXPECTED,
@@ -108,10 +108,13 @@ impl Secret {
         &self.0
     }
 
-    /// Returns the secret as text, or a definite error if it is not valid UTF-8.
+    /// Returns the secret as text, or a transient error if it is not valid UTF-8, which the user
+    /// can fix with `ALTER SECRET`.
     pub fn expose_str(&self) -> Result<&str, ConnectorError> {
-        std::str::from_utf8(&self.0)
-            .map_err(|_| ConnectorError::definite("secret is not valid UTF-8"))
+        std::str::from_utf8(&self.0).map_err(|_| {
+            ConnectorError::transient("secret is not valid UTF-8")
+                .with_hint("Store the secret as UTF-8 text with ALTER SECRET.")
+        })
     }
 }
 

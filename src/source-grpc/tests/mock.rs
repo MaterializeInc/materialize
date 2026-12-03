@@ -8,11 +8,12 @@
 // by the Apache License, Version 2.0.
 
 //! The bridge is transparent: the testkit's mock connector, served over gRPC by a small Rust
-//! server, passes the conformance suite through [`CONNECTOR`] as it does in process, and a mock
-//! that breaks the contract is still caught on the Materialize side.
+//! server, passes the conformance suite through [`CONNECTOR`] as it does in process, under both
+//! protocol revisions, and a mock that breaks the contract is still caught on the Materialize side.
 
-use std::pin::pin;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,15 +22,21 @@ use mz_source_grpc::proto::source_connector_server::{
     SourceConnector as Service, SourceConnectorServer,
 };
 use mz_source_grpc::proto::{self, snapshot_response, stream_response};
-use mz_source_sdk::catalog::{ChangeShape, Column, Details, TableDesc, TableRef};
+use mz_source_sdk::catalog::{
+    ChangeShape, Column, Details, Discovery, ExcludedColumn, TableDesc, TableRef, UnavailableTable,
+};
 use mz_source_sdk::config::{Config, ConfigValue};
-use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, TableId};
-use mz_source_sdk::testkit::conformance::{self, Check, Outcome, Report};
+use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd, TableId};
+use mz_source_sdk::spec::{Capabilities, ConnectorInfo};
+use mz_source_sdk::testkit::PermissiveContext;
+use mz_source_sdk::testkit::conformance::{self, Check, Report};
+use mz_source_sdk::testkit::driver::{Driver, DriverOptions, RunError, Until};
 use mz_source_sdk::testkit::mock::{Fault, MockConnector, MockUpstream};
 use mz_source_sdk::types::{DataType, Row};
 use mz_source_sdk::validate::Rule;
 use mz_source_sdk::{
-    Change, ConnectorError, Offset, OpenRequest, SnapshotMode, SourceConnector, SourceReader,
+    Change, ConnectorContext, ConnectorError, ErrorKind, Offset, OpenRequest, ReaderTable,
+    SnapshotMode, SourceConnector, SourceReader, TaskHandle,
 };
 use tokio::sync::mpsc;
 use tonic::codegen::BoxStream;
@@ -42,7 +49,23 @@ const EVENTS: usize = 16;
 
 /// Serves a [`SourceConnector`] over the protocol, as a Rust connector server would. It opens a
 /// reader per call, since every call carries the full reader.
-struct Served(Arc<dyn SourceConnector>);
+struct Served {
+    connector: Arc<dyn SourceConnector>,
+    /// The protocol revision the server speaks.
+    version: u32,
+    /// Ends streams without a reason, as a server that forgets to set one would.
+    reasonless_end: bool,
+}
+
+impl Served {
+    fn new(connector: impl SourceConnector) -> Self {
+        Served {
+            connector: Arc::new(connector),
+            version: 2,
+            reasonless_end: false,
+        }
+    }
+}
 
 fn invalid(error: impl std::fmt::Display) -> Status {
     Status::invalid_argument(error.to_string())
@@ -53,7 +76,7 @@ fn config(config: Option<proto::Config>) -> Result<Config, Status> {
 }
 
 fn reader(reader: Option<proto::Reader>) -> Result<OpenRequest, Status> {
-    reader.unwrap_or_default().try_into().map_err(invalid)
+    proto::open_request(reader.unwrap_or_default(), Arc::new(PermissiveContext)).map_err(invalid)
 }
 
 fn error(error: Result<(), ConnectorError>) -> Option<proto::Error> {
@@ -65,7 +88,7 @@ impl Served {
         &self,
         request: OpenRequest,
     ) -> Result<Box<dyn SourceReader>, ConnectorError> {
-        self.0.open(request).await
+        self.connector.open(request).await
     }
 }
 
@@ -159,17 +182,18 @@ impl ChangeWriter for Events<proto::StreamResponse> {
 }
 
 /// Runs `work`, a reader call writing to `Events` over `tx`, as a stream of events with a
-/// heartbeat, ending with `end` or the call's error.
-fn events<T, W>(
+/// heartbeat, ending with `terminal` of the call's result.
+fn events<T, R, W>(
     heartbeat_millis: u32,
     work: W,
     mut rx: mpsc::Receiver<T>,
     heartbeat: fn() -> T,
-    terminal: fn(Result<(), ConnectorError>) -> T,
+    terminal: impl FnOnce(Result<R, ConnectorError>) -> T + Send + 'static,
 ) -> BoxStream<T>
 where
     T: Send + 'static,
-    W: Future<Output = Result<(), ConnectorError>> + Send + 'static,
+    R: Send + 'static,
+    W: Future<Output = Result<R, ConnectorError>> + Send + 'static,
 {
     let period = Duration::from_millis(heartbeat_millis.max(1).into());
     Box::pin(async_stream::stream! {
@@ -201,14 +225,14 @@ impl Service for Served {
         request: Request<proto::InfoRequest>,
     ) -> Result<Response<proto::InfoResponse>, Status> {
         let request = request.into_inner();
-        let version = if (request.min_version..=request.max_version).contains(&1) {
-            1
+        let version = if (request.min_version..=request.max_version).contains(&self.version) {
+            self.version
         } else {
             0
         };
         Ok(Response::new(proto::InfoResponse {
             version,
-            info: Some(self.0.info().into()),
+            info: Some(self.connector.info().into()),
         }))
     }
 
@@ -217,7 +241,10 @@ impl Service for Served {
         request: Request<proto::CheckConnectionRequest>,
     ) -> Result<Response<proto::CheckConnectionResponse>, Status> {
         let connection = config(request.into_inner().connection)?;
-        let result = self.0.check_connection(&connection).await;
+        let result = self
+            .connector
+            .check_connection(&PermissiveContext, &connection)
+            .await;
         Ok(Response::new(proto::CheckConnectionResponse {
             error: error(result),
         }))
@@ -229,22 +256,17 @@ impl Service for Served {
     ) -> Result<Response<proto::DiscoverResponse>, Status> {
         let request = request.into_inner();
         let (connection, source) = (config(request.connection)?, config(request.source)?);
-        Ok(Response::new(
-            match self.0.discover(&connection, &source).await {
-                Ok(discovery) => proto::DiscoverResponse {
-                    error: None,
-                    tables: discovery
-                        .tables
-                        .iter()
-                        .map(proto::TableDesc::from)
-                        .collect(),
-                },
-                Err(e) => proto::DiscoverResponse {
-                    error: Some((&e).into()),
-                    tables: vec![],
-                },
+        let discovery = self
+            .connector
+            .discover(&PermissiveContext, &connection, &source)
+            .await;
+        Ok(Response::new(match discovery {
+            Ok(discovery) => proto::DiscoverResponse::from(&discovery),
+            Err(e) => proto::DiscoverResponse {
+                error: Some((&e).into()),
+                ..Default::default()
             },
-        ))
+        }))
     }
 
     async fn upstream_frontier(
@@ -253,7 +275,10 @@ impl Service for Served {
     ) -> Result<Response<proto::UpstreamFrontierResponse>, Status> {
         let request = request.into_inner();
         let (connection, source) = (config(request.connection)?, config(request.source)?);
-        let result = self.0.upstream_frontier(&connection, &source).await;
+        let result = self
+            .connector
+            .upstream_frontier(&PermissiveContext, &connection, &source)
+            .await;
         Ok(Response::new(proto::UpstreamFrontierResponse {
             frontier: result.as_ref().map_or(0, |f| f.0),
             error: error(result.map(|_| ())),
@@ -286,6 +311,23 @@ impl Service for Served {
         }))
     }
 
+    async fn revalidate(
+        &self,
+        request: Request<proto::RevalidateRequest>,
+    ) -> Result<Response<proto::RevalidateResponse>, Status> {
+        if self.version < 2 {
+            return Err(Status::unimplemented("revision 1 has no Revalidate"));
+        }
+        let request = reader(request.into_inner().reader)?;
+        let result = match self.open_reader(request).await {
+            Ok(reader) => reader.revalidate().await,
+            Err(e) => Err(e),
+        };
+        Ok(Response::new(proto::RevalidateResponse {
+            error: error(result),
+        }))
+    }
+
     type SnapshotStream = BoxStream<proto::SnapshotResponse>;
 
     async fn snapshot(
@@ -295,7 +337,7 @@ impl Service for Served {
         let request = request.into_inner();
         let open = reader(request.reader)?;
         let tables: Vec<SnapshotTable> = request.tables.into_iter().map(Into::into).collect();
-        let connector = Arc::clone(&self.0);
+        let connector = Arc::clone(&self.connector);
         let (tx, rx) = mpsc::channel(EVENTS);
         let work = async move {
             let reader = connector.open(open).await?;
@@ -324,7 +366,12 @@ impl Service for Served {
         let request = request.into_inner();
         let open = reader(request.reader)?;
         let from = Offset(request.from_frontier);
-        let connector = Arc::clone(&self.0);
+        let connector = Arc::clone(&self.connector);
+        let reason = if self.reasonless_end {
+            proto::StreamEndReason::Unspecified
+        } else {
+            proto::StreamEndReason::UpstreamClosed
+        };
         let (tx, rx) = mpsc::channel(EVENTS);
         let work = async move {
             let reader = connector.open(open).await?;
@@ -335,9 +382,14 @@ impl Service for Served {
             work,
             rx,
             || stream_event(stream_response::Event::Heartbeat(proto::Heartbeat {})),
-            |result| {
+            move |result| {
                 stream_event(match result {
-                    Ok(()) => stream_response::Event::End(proto::StreamEnd {}),
+                    Ok(StreamEnd::UpstreamClosed) => {
+                        stream_response::Event::End(proto::StreamEnd {
+                            reason: reason.into(),
+                        })
+                    }
+                    Ok(end) => panic!("unknown stream end {end:?}"),
                     Err(e) => stream_response::Event::Error((&e).into()),
                 })
             },
@@ -436,24 +488,35 @@ fn tables() -> Vec<TableDesc> {
     ]
 }
 
-/// Runs the conformance suite through the bridge against a mock served on a local port.
-async fn check(upstream: MockUpstream, fault: Option<Fault>) -> Report {
-    let mut mock = MockConnector::new(upstream.clone());
-    if let Some(fault) = fault {
-        mock = mock.with_fault(fault);
-    }
+/// Serves `served` on a local port and returns the bridge's connection options for it.
+fn serve(served: Served) -> (Config, impl Future<Output = ()>) {
     let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("valid address")).expect("bind");
     let addr = incoming.local_addr().expect("bound");
     let server = Server::builder()
-        .add_service(SourceConnectorServer::new(Served(Arc::new(mock))))
+        .add_service(SourceConnectorServer::new(served))
         .serve_with_incoming(incoming);
     let mut connection = Config::new();
     connection.insert("URL", ConfigValue::Text(format!("http://{addr}")));
     connection.insert("INSECURE", ConfigValue::Bool(true));
+    let server = async move { panic!("the server stopped: {:?}", server.await) };
+    (connection, server)
+}
+
+/// Runs the conformance suite through the bridge against a mock served on a local port.
+async fn check(upstream: MockUpstream, fault: Option<Fault>, version: u32) -> Report {
+    let mut mock = MockConnector::new(upstream.clone());
+    if let Some(fault) = fault {
+        mock = mock.with_fault(fault);
+    }
+    let served = Served {
+        version,
+        ..Served::new(mock)
+    };
+    let (connection, server) = serve(served);
     let (source, mut upstream) = (Config::new(), upstream);
     let suite = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream);
     tokio::select! {
-        result = server => panic!("the server stopped: {result:?}"),
+        () = server => unreachable!(),
         report = suite => report,
     }
 }
@@ -468,14 +531,10 @@ fn mock_upstream() -> MockUpstream {
 
 #[tokio::test] // allow(test-attribute)
 async fn mock_passes_through_the_bridge() {
-    let report = check(mock_upstream(), None).await;
-    println!("{report}");
-    for check in &report.checks {
-        assert!(
-            matches!(check.outcome, Outcome::Passed),
-            "{} did not pass:\n{report}",
-            check.check.name()
-        );
+    for version in [1, 2] {
+        let report = check(mock_upstream(), None, version).await;
+        println!("revision {version}: {report}");
+        report.assert_passed_requiring(&Check::ALL);
     }
 }
 
@@ -525,5 +584,216 @@ async fn check_fault(fault: Fault) -> Report {
     let all = tables();
     upstream.add_table(all[0].clone());
     upstream.add_table(all[2].clone());
-    check(upstream, Some(fault)).await
+    check(upstream, Some(fault), 2).await
+}
+
+/// A connector over an upstream that has already closed, with one empty table.
+#[derive(Debug)]
+struct Closed;
+
+fn closed_table() -> TableDesc {
+    table(
+        "t",
+        vec![column("id", DataType::Int64, false)],
+        ChangeShape::Differential { key: None },
+    )
+}
+
+#[async_trait]
+impl SourceConnector for Closed {
+    fn info(&self) -> &ConnectorInfo {
+        static INFO: LazyLock<ConnectorInfo> = LazyLock::new(|| ConnectorInfo {
+            name: "closed".into(),
+            version: "1".into(),
+            description: "An upstream that closed.".into(),
+            capabilities: Capabilities {
+                snapshot: SnapshotMode::ExactAt,
+                read_only_safe: true,
+                prefers_single_replica: false,
+            },
+            connection_options: vec![],
+            source_options: vec![],
+            table_options: vec![],
+        });
+        &INFO
+    }
+
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        Ok(Discovery {
+            tables: vec![closed_table()],
+            excluded_columns: vec![ExcludedColumn {
+                table: closed_table().reference,
+                column: "blob".into(),
+                reason: "its type cannot be read".into(),
+            }],
+            unavailable: vec![UnavailableTable {
+                reference: TableRef(vec!["public".into(), "hidden".into()]),
+                reason: "it is not replicated".into(),
+                hint: Some("Replicate it.".into()),
+            }],
+        })
+    }
+
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        Ok(Offset(1))
+    }
+
+    async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        Ok(Box::new(Closed))
+    }
+}
+
+#[async_trait]
+impl SourceReader for Closed {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Ok(Offset(1))
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        for table in tables {
+            out.start(table.table, table.frontier).await?;
+            out.finish(table.table).await?;
+        }
+        Ok(())
+    }
+
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
+        out.progress(from).await?;
+        Ok(StreamEnd::UpstreamClosed)
+    }
+}
+
+/// Runs a reader of [`Closed`] through the bridge until the stream ends.
+async fn run_closed(served: Served) -> Result<bool, RunError> {
+    let (connection, server) = serve(served);
+    let run = async {
+        let mut driver = Driver::new(
+            &CONNECTOR,
+            connection,
+            Config::new(),
+            DriverOptions::default(),
+        );
+        let desc = closed_table();
+        let table = ReaderTable {
+            id: TableId(0),
+            reference: desc.reference,
+            ingested: vec!["id".into()],
+            columns: desc.columns,
+            shape: desc.shape,
+            details: desc.details,
+            options: Config::new(),
+        };
+        driver.add_table(table, Offset(1)).expect("valid table");
+        driver
+            .run(Until::Frontier(Offset(100)))
+            .await
+            .map(|report| report.closed)
+    };
+    tokio::select! {
+        () = server => unreachable!(),
+        closed = run => closed,
+    }
+}
+
+#[tokio::test] // allow(test-attribute)
+async fn stream_ends_need_a_reason_from_revision_2() {
+    assert!(run_closed(Served::new(Closed)).await.expect("closed"));
+    let revision_1 = Served {
+        version: 1,
+        reasonless_end: true,
+        ..Served::new(Closed)
+    };
+    assert!(run_closed(revision_1).await.expect("closed"));
+    let reasonless = Served {
+        reasonless_end: true,
+        ..Served::new(Closed)
+    };
+    match run_closed(reasonless).await {
+        Err(RunError::Internal(error)) => {
+            assert!(error.message().contains("without a reason"), "{error}")
+        }
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+}
+
+#[tokio::test] // allow(test-attribute)
+async fn discovery_explains_absences_through_the_bridge() {
+    let (connection, server) = serve(Served::new(Closed));
+    let source = Config::new();
+    let discover = CONNECTOR.discover(&PermissiveContext, &connection, &source);
+    let discovery = tokio::select! {
+        () = server => unreachable!(),
+        discovery = discover => discovery.expect("discovered"),
+    };
+    let expected = Closed
+        .discover(&PermissiveContext, &Config::new(), &Config::new())
+        .await
+        .expect("discovered");
+    assert_eq!(discovery, expected);
+}
+
+/// A network policy that records what it was asked and allows nothing.
+#[derive(Debug, Default)]
+struct DenyAll(Mutex<Vec<(String, u16)>>);
+
+#[async_trait]
+impl ConnectorContext for DenyAll {
+    async fn check_address(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, ConnectorError> {
+        self.0.lock().expect("lock").push((host.into(), port));
+        Err(ConnectorError::transient(format!("{host} is not allowed")))
+    }
+
+    fn spawn(&self, name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle {
+        PermissiveContext.spawn(name, task)
+    }
+}
+
+#[tokio::test] // allow(test-attribute)
+async fn the_network_policy_vets_the_url_before_connecting() {
+    let policy = DenyAll::default();
+    for (url, host, port) in [
+        ("https://10.0.0.5", "10.0.0.5", 443),
+        ("https://[fd00::1]:8443", "fd00::1", 8443),
+    ] {
+        let mut connection = Config::new();
+        connection.insert("URL", ConfigValue::Text(url.into()));
+        let error = CONNECTOR
+            .check_connection(&policy, &connection)
+            .await
+            .expect_err("denied");
+        assert_eq!(error.message(), format!("{host} is not allowed"));
+        assert_eq!(error.kind(), ErrorKind::Transient);
+        let asked = policy.0.lock().expect("lock").pop();
+        assert_eq!(asked, Some((host.to_string(), port)));
+    }
 }

@@ -35,12 +35,15 @@ use async_trait::async_trait;
 use crate::catalog::{ChangeShape, Column};
 use crate::config::Config;
 use crate::connector::{OpenRequest, ReaderTable, SourceConnector};
+use crate::context::ConnectorContext;
 use crate::error::{ConnectorError, ErrorKind, ErrorScope};
 use crate::offset::Offset;
 use crate::reader::{
-    Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, TableId,
+    Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
+    TableId,
 };
 use crate::spec::SnapshotMode;
+use crate::testkit::PermissiveContext;
 use crate::testkit::faults::FaultPlan;
 use crate::types::Row;
 use crate::validate::{self, ChangeChecker, Projection, Rule, SnapshotChecker, Values, Violation};
@@ -55,6 +58,9 @@ pub struct DriverOptions {
     pub max_retries: usize,
     /// Wraps the readers the driver opens to inject transient errors.
     pub transient_faults: Option<FaultPlan>,
+    /// How often the driver calls [`SourceReader::revalidate`] while a reader runs, besides once
+    /// before streaming.
+    pub revalidate_interval: Duration,
 }
 
 impl Default for DriverOptions {
@@ -63,11 +69,15 @@ impl Default for DriverOptions {
             timeout: Duration::from_secs(30),
             max_retries: 10,
             transient_faults: None,
+            revalidate_interval: Duration::from_secs(1),
         }
     }
 }
 
 /// When a [`Driver::run`] stops and drops its reader.
+///
+/// A stopping run blocks the reader's next writer call, the way backpressure would, so a
+/// connector needs no end bound of its own for bounded runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Until {
     /// Once the source frontier reaches this frontier.
@@ -90,7 +100,7 @@ pub struct RunReport {
     pub sessions: usize,
     /// Transient errors the run retried.
     pub transient_errors: Vec<ConnectorError>,
-    /// Whether `stream` returned `Ok(())`, which closes the source.
+    /// Whether `stream` returned [`StreamEnd::UpstreamClosed`], which closes the source.
     pub closed: bool,
 }
 
@@ -101,6 +111,8 @@ pub enum RunError {
     ContractViolation(Violation),
     /// The connector reported a definite error, which the driver recorded on the affected tables.
     Definite(ConnectorError),
+    /// The connector reported an internal error. Materialize would stall the source.
+    Internal(ConnectorError),
     /// The run did not reach its target in time.
     Timeout {
         frontier: Offset,
@@ -115,6 +127,7 @@ impl fmt::Display for RunError {
         match self {
             RunError::ContractViolation(violation) => write!(f, "{violation}"),
             RunError::Definite(error) => write!(f, "definite error: {error}"),
+            RunError::Internal(error) => write!(f, "internal error: {error}"),
             RunError::Timeout { frontier, target } => match target {
                 Some(target) => write!(
                     f,
@@ -154,8 +167,11 @@ pub enum Event {
 }
 
 /// Drives one connector over a set of tables, as one source.
+///
+/// Readers receive a [`PermissiveContext`].
 pub struct Driver<'a> {
     connector: &'a dyn SourceConnector,
+    context: Arc<dyn ConnectorContext>,
     connection: Config,
     source: Config,
     options: DriverOptions,
@@ -182,6 +198,7 @@ impl<'a> Driver<'a> {
         };
         Driver {
             connector,
+            context: Arc::new(PermissiveContext),
             connection,
             source,
             options,
@@ -284,7 +301,7 @@ impl<'a> Driver<'a> {
         if frontier > table.frontier {
             return None;
         }
-        let mut contents = Contents::new(&table.desc.shape);
+        let mut contents = Contents::new(&table.shape);
         for effect in table.log.range(..frontier).map(|(_, e)| e) {
             // Negative counts failed the commit that logged them, so none are logged.
             let _ = contents.apply(effect);
@@ -326,9 +343,14 @@ impl<'a> Driver<'a> {
                 }
                 SessionEnd::Error(error) => {
                     core.trace.push(Event::Error(error.clone()));
-                    if error.kind() == ErrorKind::Definite {
-                        core.record_definite(&error);
-                        return Err(RunError::Definite(error));
+                    match error.kind() {
+                        ErrorKind::Definite => {
+                            core.record_definite(&error);
+                            return Err(RunError::Definite(error));
+                        }
+                        ErrorKind::Internal => return Err(RunError::Internal(error)),
+                        // `failed` turned contract violations into `SessionEnd::Violation`.
+                        ErrorKind::Transient | ErrorKind::ContractViolation => {}
                     }
                     report.transient_errors.push(error);
                     if report.transient_errors.len() > self.options.max_retries {
@@ -366,6 +388,7 @@ impl<'a> Driver<'a> {
                 .min()
                 .expect("live is not empty");
             let request = OpenRequest {
+                context: Arc::clone(&self.context),
                 connection: self.connection.clone(),
                 source: self.source.clone(),
                 tables: live.iter().map(|t| t.desc.clone()).collect(),
@@ -375,16 +398,19 @@ impl<'a> Driver<'a> {
 
         let reader = match self.connector.open(request.clone()).await {
             Ok(reader) => reader,
-            Err(error) => return SessionEnd::Error(error),
+            Err(error) => return failed(&self.core, error),
         };
         let reader = match &mut self.options.transient_faults {
             Some(plan) => plan.wrap(reader),
             None => reader,
         };
+        if let Err(error) = reader.revalidate().await {
+            return failed(&self.core, error);
+        }
         if *until == Until::UpstreamFrontier {
             match reader.upstream_frontier().await {
                 Ok(frontier) => *until = Until::Frontier(frontier),
-                Err(error) => return SessionEnd::Error(error),
+                Err(error) => return failed(&self.core, error),
             }
         }
 
@@ -416,7 +442,8 @@ impl<'a> Driver<'a> {
             snapshot_sink.returned()
         };
         let stream = reader.stream(from, &mut change_sink);
-        drive(&self.core, reader, snapshot, stream).await
+        let interval = self.options.revalidate_interval;
+        drive(&self.core, reader, interval, snapshot, stream).await
     }
 }
 
@@ -428,21 +455,24 @@ enum SessionEnd {
     Error(ConnectorError),
 }
 
-/// Polls `snapshot` and `stream` concurrently, and calls `committed` as the frontier advances,
-/// until the session stops, closes or fails.
+/// Polls `snapshot` and `stream` concurrently, calls `committed` as the frontier advances and
+/// `revalidate` every `interval`, until the session stops, closes or fails.
 async fn drive<'r>(
     core: &Mutex<Core>,
     reader: &'r dyn SourceReader,
+    interval: Duration,
     snapshot: impl Future<Output = Result<(), ConnectorError>>,
-    stream: impl Future<Output = Result<(), ConnectorError>>,
+    stream: impl Future<Output = Result<StreamEnd, ConnectorError>>,
 ) -> SessionEnd {
-    type Committed<'r> = Pin<Box<dyn Future<Output = Result<(), ConnectorError>> + Send + 'r>>;
+    type Call<'r> = Pin<Box<dyn Future<Output = Result<(), ConnectorError>> + Send + 'r>>;
     let mut snapshot = pin!(snapshot);
     let mut stream = pin!(stream);
     let mut snapshot_done = false;
     let mut stream_done = false;
-    let mut committed: Option<Committed<'r>> = None;
+    let mut committed: Option<Call<'r>> = None;
     let mut acknowledged = Offset(0);
+    let mut timer = pin!(tokio::time::sleep(interval));
+    let mut revalidating: Option<Call<'r>> = None;
     poll_fn(|cx| {
         if !snapshot_done && let Poll::Ready(result) = snapshot.as_mut().poll(cx) {
             snapshot_done = true;
@@ -452,8 +482,28 @@ async fn drive<'r>(
         }
         if !stream_done && let Poll::Ready(result) = stream.as_mut().poll(cx) {
             stream_done = true;
+            match result {
+                Ok(StreamEnd::UpstreamClosed) => {}
+                Err(error) => return Poll::Ready(failed(core, error)),
+            }
+        }
+        if let Some(future) = revalidating.as_mut()
+            && let Poll::Ready(result) = future.as_mut().poll(cx)
+        {
+            revalidating = None;
             if let Err(error) = result {
                 return Poll::Ready(failed(core, error));
+            }
+        }
+        if revalidating.is_none() && timer.as_mut().poll(cx).is_ready() {
+            timer.as_mut().reset(tokio::time::Instant::now() + interval);
+            // Registers the waker for the next tick.
+            let _ = timer.as_mut().poll(cx);
+            let mut future = reader.revalidate();
+            match future.as_mut().poll(cx) {
+                Poll::Ready(Err(error)) => return Poll::Ready(failed(core, error)),
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => revalidating = Some(future),
             }
         }
         if let Some(future) = committed.as_mut()
@@ -679,6 +729,8 @@ impl Core {
 /// One table: its committed state, plus what the current reader has sent but not committed.
 struct TableState {
     desc: ReaderTable,
+    /// `desc.shape` over the ingested columns, the columns of the table's contents.
+    shape: ChangeShape,
     snapshot_frontier: Offset,
     frontier: Offset,
     log: BTreeMap<Offset, Effect>,
@@ -698,8 +750,24 @@ struct SnapshotProgress {
 
 impl TableState {
     fn new(desc: ReaderTable, snapshot_frontier: Offset) -> Self {
+        let position = |index: &usize| {
+            let name = &desc.columns[*index].name;
+            desc.ingested
+                .iter()
+                .position(|n| n == name)
+                .expect("validate::reader_tables checks that key columns are ingested")
+        };
+        let shape = match &desc.shape {
+            ChangeShape::Upsert { key } => ChangeShape::Upsert {
+                key: key.iter().map(position).collect(),
+            },
+            ChangeShape::Differential { key } => ChangeShape::Differential {
+                key: key.as_ref().map(|key| key.iter().map(position).collect()),
+            },
+        };
         TableState {
-            contents: Contents::new(&desc.shape),
+            contents: Contents::new(&shape),
+            shape,
             desc,
             snapshot_frontier,
             frontier: Offset(0),
@@ -739,7 +807,7 @@ impl TableState {
         }
         batches.extend(ready);
         for (offset, changes) in batches {
-            let effect = Effect::of(&self.desc.shape, changes);
+            let effect = Effect::of(&self.shape, changes);
             if let Err(row) = self.contents.apply(&effect) {
                 return Err(Violation::new(
                     Rule::NegativeCount,
@@ -900,7 +968,13 @@ impl Schemas {
             projections: BTreeMap::new(),
         };
         for table in tables {
-            schemas.ingested.insert(table.id, table.columns.clone());
+            let ingested = table
+                .columns
+                .iter()
+                .filter(|c| table.ingested.contains(&c.name))
+                .cloned()
+                .collect();
+            schemas.ingested.insert(table.id, ingested);
             schemas.declare(table.id, &table.columns);
         }
         schemas

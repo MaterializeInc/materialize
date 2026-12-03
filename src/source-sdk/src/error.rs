@@ -32,6 +32,14 @@ pub enum ErrorKind {
     /// reader's current frontier and stops ingesting them. It must therefore be deterministic: the
     /// same upstream history must produce the same definite errors.
     Definite,
+    /// A bug in the connector, such as an option its spec does not declare or a state its code
+    /// assumed impossible.
+    ///
+    /// Materialize stalls the source and keeps retrying, as for a
+    /// [`ContractViolation`](Self::ContractViolation). A [`Definite`](Self::Definite) error would
+    /// make the bug a permanent part of the data, while a fixed release resumes a stalled source
+    /// with its data intact. Materialize also reports a panic in connector code this way.
+    Internal,
     /// The connector broke this crate's contract. Raised only by Materialize's writers, and a
     /// connector must return it unchanged.
     ///
@@ -41,8 +49,7 @@ pub enum ErrorKind {
     ContractViolation,
 }
 
-/// Which tables a definite error applies to. Transient errors and contract violations always
-/// affect the whole reader.
+/// Which tables a definite error applies to. Errors of every other kind affect the whole reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorScope {
     /// Every table of the source.
@@ -82,6 +89,11 @@ impl ConnectorError {
     /// A definite error scoped to the whole source. See [`ErrorKind::Definite`].
     pub fn definite(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Definite, message)
+    }
+
+    /// An internal error. See [`ErrorKind::Internal`].
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Internal, message)
     }
 
     /// A contract violation. See [`ErrorKind::ContractViolation`].

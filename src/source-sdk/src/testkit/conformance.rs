@@ -10,7 +10,8 @@
 //! The standard conformance checks, run against any connector in one call.
 //!
 //! [`run_all`] discovers the connector's tables, writes a seeded random workload through an
-//! [`Upstream`], and reads the ground truth after every transaction. It pins the tables' snapshot
+//! [`Upstream`], and reads the ground truth after every transaction, checking it against the
+//! workload's own model of the tables. It pins the tables' snapshot
 //! frontier between the initial transactions and the rest, so both the snapshot and the stream
 //! carry data. It then drives the connector with fresh [`Driver`]s and compares what they
 //! committed with the ground truth and with each other.
@@ -29,15 +30,15 @@ use crate::config::Config;
 use crate::connector::{ReaderTable, SourceConnector};
 use crate::error::ErrorScope;
 use crate::offset::Offset;
-use crate::reader::TableId;
-use crate::testkit::Upstream;
+use crate::reader::{ChangeKind, TableId};
 use crate::testkit::driver::{
     Contents, Driver, DriverOptions, Effect, Event, RunError, RunReport, Until,
 };
 use crate::testkit::faults::FaultPlan;
 use crate::testkit::rng::Rng;
-use crate::testkit::workload::Workload;
-use crate::types::Row;
+use crate::testkit::workload::{self, Workload};
+use crate::testkit::{Mutation, PermissiveContext, Upstream};
+use crate::types::{Key, Row, Value};
 use crate::validate::{self, Rule, Values};
 
 mod changes;
@@ -84,7 +85,8 @@ impl Default for Options {
 pub enum Check {
     /// The connector info and the discovered tables are well formed.
     Discovery,
-    /// The upstream accepted the workload and the connector reported an upstream frontier.
+    /// The upstream accepted the workload, reads back what it wrote, and the connector reported
+    /// an upstream frontier.
     Workload,
     /// Each table's snapshot equals the ground truth at its snapshot frontier.
     Snapshot,
@@ -118,6 +120,24 @@ pub enum Check {
 }
 
 impl Check {
+    /// Every check, in the order the suite runs them.
+    pub const ALL: [Check; 14] = [
+        Check::Discovery,
+        Check::Workload,
+        Check::Snapshot,
+        Check::SnapshotAndStream,
+        Check::UpstreamFrontier,
+        Check::Atomicity,
+        Check::Determinism,
+        Check::Resume,
+        Check::TransientErrors,
+        Check::UpstreamFaults,
+        Check::Ties,
+        Check::AddColumn,
+        Check::DropColumn,
+        Check::DropTable,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Check::Discovery => "discovery",
@@ -191,10 +211,25 @@ impl Report {
     /// Whether no check failed. Checks that need an optional [`Upstream`] method the upstream does
     /// not support are skipped, and do not count against this.
     pub fn passed(&self) -> bool {
-        !self
-            .checks
+        self.failed().is_empty()
+    }
+
+    /// The checks that failed.
+    pub fn failed(&self) -> Vec<Check> {
+        self.with_outcome(|o| matches!(o, Outcome::Failed(_)))
+    }
+
+    /// The checks that did not run.
+    pub fn skipped(&self) -> Vec<Check> {
+        self.with_outcome(|o| matches!(o, Outcome::Skipped(_)))
+    }
+
+    fn with_outcome(&self, matches: fn(&Outcome) -> bool) -> Vec<Check> {
+        self.checks
             .iter()
-            .any(|c| matches!(c.outcome, Outcome::Failed(_)))
+            .filter(|c| matches(&c.outcome))
+            .map(|c| c.check)
+            .collect()
     }
 
     pub fn outcome(&self, check: Check) -> Option<&Outcome> {
@@ -216,6 +251,23 @@ impl Report {
         assert!(self.passed(), "{self}");
     }
 
+    /// Panics with the report if a check failed, or if a check in `required` was skipped, so that
+    /// a test notices when an optional [`Upstream`] method it relies on stops working.
+    pub fn assert_passed_requiring(&self, required: &[Check]) {
+        self.assert_passed();
+        let skipped: Vec<&str> = self
+            .skipped()
+            .into_iter()
+            .filter(|c| required.contains(c))
+            .map(Check::name)
+            .collect();
+        assert!(
+            skipped.is_empty(),
+            "required checks skipped: {}\n{self}",
+            skipped.join(", ")
+        );
+    }
+
     fn push(&mut self, check: Check, outcome: Outcome, note: Option<String>) {
         self.checks.push(CheckReport {
             check,
@@ -227,28 +279,11 @@ impl Report {
     /// Skips every check that has not run yet.
     fn skip_rest(&mut self, reason: &str) {
         let done: BTreeSet<Check> = self.checks.iter().map(|c| c.check).collect();
-        for later in ALL.into_iter().filter(|c| !done.contains(c)) {
+        for later in Check::ALL.into_iter().filter(|c| !done.contains(c)) {
             self.push(later, Outcome::Skipped(reason.into()), None);
         }
     }
 }
-
-const ALL: [Check; 14] = [
-    Check::Discovery,
-    Check::Workload,
-    Check::Snapshot,
-    Check::SnapshotAndStream,
-    Check::UpstreamFrontier,
-    Check::Atomicity,
-    Check::Determinism,
-    Check::Resume,
-    Check::TransientErrors,
-    Check::UpstreamFaults,
-    Check::Ties,
-    Check::AddColumn,
-    Check::DropColumn,
-    Check::DropTable,
-];
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -350,7 +385,7 @@ async fn discover(
     info.validate()
         .map_err(|e| Failure::new(format!("invalid connector info: {e}")))?;
     let discovery = connector
-        .discover(connection, source)
+        .discover(&PermissiveContext, connection, source)
         .await
         .map_err(|e| Failure::new(format!("discover failed: {e}")))?;
     validate::discovery(info.capabilities.snapshot, &discovery).map_err(|v| Failure {
@@ -371,6 +406,7 @@ async fn discover(
         .map(|(i, t)| ReaderTable {
             id: TableId(u32::try_from(i).expect("fewer than 2^32 tables")),
             reference: t.reference,
+            ingested: t.columns.iter().map(|c| c.name.clone()).collect(),
             columns: t.columns,
             shape: t.shape,
             details: t.details,
@@ -432,7 +468,7 @@ async fn run_workload(
         truth = transact(upstream, &workload, &descs, &mut rng, truth).await?;
     }
     let pin = connector
-        .upstream_frontier(connection, source)
+        .upstream_frontier(&PermissiveContext, connection, source)
         .await
         .map_err(|e| Failure::new(format!("upstream_frontier failed: {e}")))?;
     let mut states = vec![truth.clone()];
@@ -443,7 +479,8 @@ async fn run_workload(
     Ok(History { pin, states })
 }
 
-/// Applies one random transaction to tables whose contents are `truth`, and reads them back.
+/// Applies one random transaction to tables whose contents are `truth`, and reads them back,
+/// checking the read against what the transaction wrote.
 async fn transact(
     upstream: &mut dyn Upstream,
     workload: &Workload,
@@ -467,7 +504,106 @@ async fn transact(
         .apply(&txn)
         .await
         .map_err(|e| Failure::new(format!("the upstream rejected {txn:?}: {e}")))?;
-    read_all(upstream, descs).await
+    let read = read_all(upstream, descs).await?;
+    check_read_back(descs, truth, &txn, &read)?;
+    Ok(read)
+}
+
+/// Checks that `read` holds the contents `truth` had after `txn`, so that
+/// [`Upstream::read_table`] cannot hide a value the upstream stores wrongly. Numerics and JSON
+/// compare by value, since upstreams may normalize their text.
+fn check_read_back(
+    descs: &[TableDesc],
+    truth: Vec<Vec<Values>>,
+    txn: &[Mutation],
+    read: &[Vec<Values>],
+) -> Result<(), Failure> {
+    let row = |values: &[Value]| values.iter().map(normalize).collect::<Vec<_>>();
+    let rows = |tables: &[Vec<Values>]| -> Vec<Vec<Values>> {
+        tables
+            .iter()
+            .map(|rows| {
+                let mut rows: Vec<Values> = rows.iter().map(|r| Values(row(&r.0))).collect();
+                rows.sort();
+                rows
+            })
+            .collect()
+    };
+    let txn: Vec<Mutation> = txn
+        .iter()
+        .map(|mutation| Mutation {
+            table: mutation.table.clone(),
+            kind: match &mutation.kind {
+                ChangeKind::Upsert(r) => ChangeKind::Upsert(Row(row(&r.0))),
+                ChangeKind::Delete(k) => ChangeKind::Delete(Key(row(&k.0))),
+                ChangeKind::Insert(r) => ChangeKind::Insert(Row(row(&r.0))),
+                ChangeKind::Retract(r) => ChangeKind::Retract(Row(row(&r.0))),
+            },
+        })
+        .collect();
+    let expected = workload::applied(descs, rows(&truth), &txn);
+    let read = rows(read);
+    for (i, desc) in descs.iter().enumerate() {
+        let (wrote, got) = (&expected[i], &read[i]);
+        if wrote == got {
+            continue;
+        }
+        let column_values = |rows: &[Values], j: usize| {
+            let mut values: Vec<Values> =
+                rows.iter().map(|r| Values(vec![r.0[j].clone()])).collect();
+            values.sort();
+            values
+        };
+        let column = (0..desc.columns.len())
+            .find(|&j| column_values(wrote, j) != column_values(got, j))
+            .map_or(String::new(), |j| {
+                format!(" in column {}", desc.columns[j].name)
+            });
+        let diff = diff_rows(wrote, got).unwrap_or_default();
+        return Err(Failure {
+            table: Some(desc.reference.clone()),
+            ..Failure::new(format!(
+                "table {}: reading back what the workload wrote differs{column}: {diff}",
+                desc.reference
+            ))
+        });
+    }
+    Ok(())
+}
+
+/// Rewrites the numerics and JSON the workload writes into one form per value.
+fn normalize(value: &Value) -> Value {
+    match value {
+        Value::Numeric(text) => Value::Numeric(normalize_numeric(text)),
+        Value::Jsonb(text) => Value::Jsonb(text.chars().filter(|c| !c.is_whitespace()).collect()),
+        Value::Array(values) => Value::Array(values.iter().map(normalize).collect()),
+        value => value.clone(),
+    }
+}
+
+/// Drops leading and trailing zeros and a negative sign on zero from plain decimal text, which is
+/// all the workload writes.
+fn normalize_numeric(text: &str) -> String {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
+    };
+    if !digits.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return text.to_string();
+    }
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let whole = whole.trim_start_matches('0');
+    let fraction = fraction.trim_end_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let mut normalized = whole.to_string();
+    if !fraction.is_empty() {
+        normalized.push('.');
+        normalized.push_str(fraction);
+    }
+    if negative && normalized != "0" {
+        normalized.insert(0, '-');
+    }
+    normalized
 }
 
 struct Suite<'a> {
@@ -538,6 +674,7 @@ impl<'a> Suite<'a> {
                 },
                 ..Failure::new(error.to_string())
             },
+            RunError::Internal(_) => Failure::new(error.to_string()),
             RunError::Timeout { frontier, .. } => Failure {
                 offset: Some(*frontier),
                 ..Failure::new(error.to_string())

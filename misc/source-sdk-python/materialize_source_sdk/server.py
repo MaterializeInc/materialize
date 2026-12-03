@@ -23,13 +23,13 @@ import grpc
 
 from materialize_source_sdk._proto import source_pb2 as pb
 from materialize_source_sdk._proto import source_pb2_grpc as pb_grpc
-from materialize_source_sdk.connector import Connector, Reader
+from materialize_source_sdk.connector import Connector, Reader, StreamEnd
 from materialize_source_sdk.convert import (
     config_from_proto,
+    discovery_to_proto,
     error_to_proto,
     info_to_proto,
     reader_from_proto,
-    table_desc_to_proto,
 )
 from materialize_source_sdk.errors import ConnectorError, ContractViolation
 from materialize_source_sdk.testing import Upstream, UpstreamServicer
@@ -40,8 +40,10 @@ from materialize_source_sdk.writers import (
     SnapshotWriter,
 )
 
-VERSION = 1
-"""The protocol version this server speaks."""
+VERSIONS = (1, 2)
+"""The protocol revisions this server speaks. It serves every call the same
+way under both, since a revision 1 peer ignores revision 2 fields and never
+calls revision 2 methods."""
 
 VERSION_HEADER = "materialize-protocol-version"
 
@@ -60,15 +62,17 @@ def _error(e: BaseException) -> pb.Error:
         case ConnectorError():
             return error_to_proto(e)
         case ContractViolation():
-            # The protocol has no way to claim a violation. Materialize
-            # retries, and the reader fails here again until it is fixed.
             return error_to_proto(
-                ConnectorError.transient(f"connector broke the contract: {e}")
+                ConnectorError.internal(f"connector broke the contract: {e}")
+            )
+        case OSError():
+            return error_to_proto(
+                ConnectorError.transient(f"connector raised {type(e).__name__}: {e}")
             )
         case _:
             logger.error("connector raised an unexpected exception", exc_info=e)
             return error_to_proto(
-                ConnectorError.transient(
+                ConnectorError.internal(
                     f"connector raised {type(e).__name__}: {e}",
                     hint="This is a bug in the connector.",
                 )
@@ -99,11 +103,11 @@ class _Guard:
                 await context.abort(
                     grpc.StatusCode.UNAUTHENTICATED, "missing or wrong token"
                 )
-        if versioned and metadata.get(VERSION_HEADER) != str(VERSION):
+        if versioned and metadata.get(VERSION_HEADER) not in map(str, VERSIONS):
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
-                f"this server speaks protocol version {VERSION} only; "
-                "negotiate with Info first",
+                f"this server speaks protocol versions {VERSIONS} only, "
+                "so negotiate with Info first",
             )
 
 
@@ -116,9 +120,11 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
 
     async def Info(self, request, context):
         await self._guard.check(context, versioned=False)
-        supported = request.min_version <= VERSION <= request.max_version
+        supported = [
+            v for v in VERSIONS if request.min_version <= v <= request.max_version
+        ]
         return pb.InfoResponse(
-            version=VERSION if supported else 0,
+            version=max(supported, default=0),
             info=info_to_proto(self._connector.info()),
         )
 
@@ -132,10 +138,12 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
         await self._guard.check(context)
         connection = config_from_proto(request.connection)
         source = config_from_proto(request.source)
-        tables, error = await _run(lambda: self._connector.discover(connection, source))
-        return pb.DiscoverResponse(
-            error=error, tables=[table_desc_to_proto(t) for t in tables or ()]
+        discovery, error = await _run(
+            lambda: self._connector.discover(connection, source)
         )
+        if discovery is None:
+            return pb.DiscoverResponse(error=error)
+        return discovery_to_proto(discovery)
 
     async def UpstreamFrontier(self, request, context):
         await self._guard.check(context)
@@ -173,6 +181,14 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
             )
         )
         return pb.CommittedResponse(error=error)
+
+    async def Revalidate(self, request, context):
+        await self._guard.check(context)
+        open_request = await self._open_request(request.reader, context)
+        _, error = await _run(
+            lambda: self._with_reader(open_request, lambda r: r.revalidate())
+        )
+        return pb.RevalidateResponse(error=error)
 
     async def Snapshot(self, request, context):
         await self._guard.check(context)
@@ -215,17 +231,23 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
             writer = ChangeWriter(tables, request.from_frontier, emit)
 
             async def work() -> None:
-                await self._with_reader(
+                end = await self._with_reader(
                     open_request, lambda r: r.stream(request.from_frontier, writer)
                 )
+                if end is not StreamEnd.UPSTREAM_CLOSED:
+                    raise ConnectorError.internal(
+                        f"Reader.stream returned {end!r}, which is not a StreamEnd",
+                        hint="A stream that is caught up must wait for new changes.",
+                    )
 
             return writer, work
 
+        closed = pb.StreamEnd(reason=pb.STREAM_END_REASON_UPSTREAM_CLOSED)
         async for event in self._events(
             make,
             request.heartbeat_millis,
             heartbeat=lambda: pb.StreamResponse(heartbeat=pb.Heartbeat()),
-            end=lambda: pb.StreamResponse(end=pb.StreamEnd()),
+            end=lambda: pb.StreamResponse(end=closed),
             error=lambda e: pb.StreamResponse(error=e),
         ):
             yield event

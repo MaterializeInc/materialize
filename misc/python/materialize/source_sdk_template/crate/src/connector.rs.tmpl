@@ -17,11 +17,11 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use mz_source_sdk::catalog::Discovery;
 use mz_source_sdk::config::Config;
-use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter};
+use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd};
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{
-    Capabilities, ConnectorError, ConnectorInfo, Offset, OpenRequest, OptionScope, OptionSpec,
-    SnapshotMode, SourceConnector, SourceReader,
+    Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, Offset, OpenRequest,
+    OptionScope, OptionSpec, SnapshotMode, SourceConnector, SourceReader,
 };
 
 const HOST: &str = "HOST";
@@ -44,6 +44,9 @@ fn connector_info() -> ConnectorInfo {
             snapshot: SnapshotMode::ExactAt,
             // TODO: false if `open` or `committed` changes upstream state.
             read_only_safe: true,
+            // TODO: false only if readers of one source on several replicas at once cost the
+            // upstream nothing extra, for example no extra replication slot or change stream.
+            prefers_single_replica: true,
         },
         // Stored statements are re-planned against these specs at every boot, so add options
         // only as optional or with a default, and never remove or retype one.
@@ -76,41 +79,49 @@ impl SourceConnector for {{camel}}Connector {
         Ok(())
     }
 
-    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError> {
+    async fn check_connection(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<(), ConnectorError> {
         // Contract: reach the upstream and authenticate. The error goes to the user's statement,
-        // so give it a hint.
+        // so give it a hint. Connect only to addresses `cx.check_address` returns.
         let _host: &str = connection.get(HOST)?;
+        let _ = cx;
         Err(not_implemented("SourceConnector::check_connection"))
     }
 
     async fn discover(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError> {
         // Contract: every table the reader can ingest correctly, with its columns, a change shape
         // (`Upsert` on the upstream key where there is one) and versioned `Details`. Reject
-        // upstream settings the reader cannot handle, with a hint, and leave out columns it
-        // cannot read.
-        let _ = (connection, source);
+        // upstream settings the reader cannot handle, with a hint. List the columns and tables
+        // left out in `excluded_columns` and `unavailable`, with the reason.
+        let _ = (cx, connection, source);
         Err(not_implemented("SourceConnector::discover"))
     }
 
     async fn upstream_frontier(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Offset, ConnectorError> {
         // Contract: a frontier `U` such that every change with offset `< U` has committed
         // upstream. Materialize pins it as the snapshot frontier of each new table. Read it from
         // the upstream's clock, never the local one.
-        let _ = (connection, source);
+        let _ = (cx, connection, source);
         Err(not_implemented("SourceConnector::upstream_frontier"))
     }
 
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
         // Contract: a fresh reader for `request.tables`, built on every restart and after every
-        // error. If output order depends on the order of `request.tables`, sort them by id.
+        // error. Output must not depend on the order of `request.tables`. Read only the columns
+        // in each table's `ingested`. Start background work with `request.context.spawn`.
         // TODO: connect, and keep what the reader needs from `request`.
         let _ = request;
         Ok(Box::new({{camel}}Reader))
@@ -129,6 +140,12 @@ impl SourceReader for {{camel}}Reader {
         Err(not_implemented("SourceReader::upstream_frontier"))
     }
 
+    async fn revalidate(&self) -> Result<(), ConnectorError> {
+        // Contract: a definite error scoped to each table the upstream dropped, as the stream
+        // would report it. Called before every snapshot and stream, then on a timer.
+        Err(not_implemented("SourceReader::revalidate"))
+    }
+
     async fn snapshot(
         &self,
         tables: &[SnapshotTable],
@@ -141,10 +158,14 @@ impl SourceReader for {{camel}}Reader {
         Err(not_implemented("SourceReader::snapshot"))
     }
 
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
         // Contract: every change with offset `>= from`, one upstream transaction per offset,
         // offsets never decreasing and never below the last progress, and `progress` even while
-        // the upstream is idle. Return only errors: `Ok(())` closes the source for good.
+        // the upstream is idle. Return `Ok` only when the upstream is gone for good.
         let _ = (from, out);
         Err(not_implemented("SourceReader::stream"))
     }

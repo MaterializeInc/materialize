@@ -9,7 +9,9 @@
 
 //! Each contract rule fires on the call that breaks it, and checkers stay failed afterwards.
 
-use mz_source_sdk::catalog::{ChangeShape, Column, Details, Discovery, TableDesc, TableRef};
+use mz_source_sdk::catalog::{
+    ChangeShape, Column, Details, Discovery, ExcludedColumn, TableDesc, TableRef, UnavailableTable,
+};
 use mz_source_sdk::config::Config;
 use mz_source_sdk::types::{DataType, Key, Row, Time, Value};
 use mz_source_sdk::validate::{self, ChangeChecker, Projection, Rule, SnapshotChecker, Violation};
@@ -36,6 +38,7 @@ fn tables() -> Vec<ReaderTable> {
         ReaderTable {
             id: TableId(0),
             reference: TableRef(vec!["users".into()]),
+            ingested: vec!["id".into(), "name".into()],
             columns: columns.clone(),
             shape: ChangeShape::Upsert { key: vec![0] },
             details: Details::default(),
@@ -44,6 +47,7 @@ fn tables() -> Vec<ReaderTable> {
         ReaderTable {
             id: TableId(1),
             reference: TableRef(vec!["events".into()]),
+            ingested: vec!["id".into(), "name".into()],
             columns,
             shape: ChangeShape::Differential { key: None },
             details: Details::default(),
@@ -89,7 +93,10 @@ fn snapshot(mode: SnapshotMode) -> SnapshotChecker {
 }
 
 fn discovery(tables: Vec<TableDesc>) -> Discovery {
-    Discovery { tables }
+    Discovery {
+        tables,
+        ..Default::default()
+    }
 }
 
 fn desc(reference: Vec<&str>, columns: Vec<Column>, shape: ChangeShape) -> TableDesc {
@@ -175,6 +182,93 @@ fn discovery_rules() {
         )),
         Rule::DuplicateTable
     );
+}
+
+#[test] // allow(test-attribute)
+fn discovery_explains_absences() {
+    let ok = desc(
+        vec!["s", "t"],
+        vec![column("id", DataType::Int64, false)],
+        ChangeShape::Differential { key: None },
+    );
+    let excluded = |table: Vec<&str>, column: &str| ExcludedColumn {
+        table: TableRef(table.into_iter().map(String::from).collect()),
+        column: column.into(),
+        reason: "generated".into(),
+    };
+    let unavailable = |reference: Vec<&str>| UnavailableTable {
+        reference: TableRef(reference.into_iter().map(String::from).collect()),
+        reason: "not in the change feed".into(),
+        hint: None,
+    };
+    let check = |excluded_columns, unavailable| {
+        validate::discovery(
+            SnapshotMode::ExactAt,
+            &Discovery {
+                tables: vec![ok.clone()],
+                excluded_columns,
+                unavailable,
+            },
+        )
+        .map_err(|violation| violation.rule)
+    };
+    assert_eq!(
+        check(
+            vec![excluded(vec!["s", "t"], "g")],
+            vec![unavailable(vec!["s", "u"])]
+        ),
+        Ok(())
+    );
+    let cases = [
+        (
+            vec![excluded(vec!["s", "u"], "g")],
+            vec![],
+            Rule::UnknownTable,
+        ),
+        (
+            vec![excluded(vec!["s", "t"], "id")],
+            vec![],
+            Rule::DuplicateColumn,
+        ),
+        (
+            vec![excluded(vec!["s", "t"], "")],
+            vec![],
+            Rule::InvalidName,
+        ),
+        (
+            vec![],
+            vec![unavailable(vec!["s", "t"])],
+            Rule::DuplicateTable,
+        ),
+        (
+            vec![],
+            vec![unavailable(vec!["s", "u"]), unavailable(vec!["s", "u"])],
+            Rule::DuplicateTable,
+        ),
+        (vec![], vec![unavailable(vec![])], Rule::InvalidTableRef),
+    ];
+    for (excluded_columns, unavailable, expected) in cases {
+        assert_eq!(check(excluded_columns, unavailable), Err(expected));
+    }
+}
+
+#[test] // allow(test-attribute)
+fn ingested_columns_are_an_ordered_subset_with_the_key() {
+    let check = |ingested: &[&str]| {
+        let mut tables = tables();
+        tables[0].ingested = ingested.iter().map(|c| c.to_string()).collect();
+        validate::reader_tables(SnapshotMode::ExactAt, &tables).map_err(|v| v.rule)
+    };
+    assert_eq!(check(&["id", "name"]), Ok(()));
+    assert_eq!(check(&["id"]), Ok(()));
+    for bad in [
+        &["name", "id"][..],
+        &["id", "id"],
+        &["id", "other"],
+        &["name"],
+    ] {
+        assert_eq!(check(bad), Err(Rule::InvalidIngested), "{bad:?}");
+    }
 }
 
 #[test] // allow(test-attribute)

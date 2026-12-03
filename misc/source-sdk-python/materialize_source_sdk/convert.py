@@ -31,6 +31,7 @@ from materialize_source_sdk.types import (
     Date,
     Details,
     Differential,
+    Discovery,
     GcpConnection,
     Interval,
     Kind,
@@ -176,6 +177,24 @@ def table_ref_from_proto(msg: pb.TableRef) -> TableRef:
     return tuple(msg.parts)
 
 
+def discovery_to_proto(discovery: Discovery) -> pb.DiscoverResponse:
+    return pb.DiscoverResponse(
+        tables=[table_desc_to_proto(t) for t in discovery.tables],
+        excluded_columns=[
+            pb.ExcludedColumn(
+                table=pb.TableRef(parts=c.table), column=c.column, reason=c.reason
+            )
+            for c in discovery.excluded_columns
+        ],
+        unavailable=[
+            pb.UnavailableTable(
+                reference=pb.TableRef(parts=t.reference), reason=t.reason, hint=t.hint
+            )
+            for t in discovery.unavailable
+        ],
+    )
+
+
 def config_value_to_proto(value: ConfigValue) -> pb.ConfigValue:
     match value:
         case bool():
@@ -250,6 +269,7 @@ def info_to_proto(info: ConnectorInfo) -> pb.ConnectorInfo:
             else pb.SNAPSHOT_MODE_AT_CURRENT
         ),
         read_only_safe=info.read_only_safe,
+        prefers_single_replica=info.prefers_single_replica,
         connection_options=options(info.connection_options),
         source_options=options(info.source_options),
         table_options=options(info.table_options),
@@ -262,6 +282,7 @@ def reader_from_proto(msg: pb.Reader) -> OpenRequest:
             id=t.id,
             reference=table_ref_from_proto(t.reference),
             columns=tuple(column_from_proto(c) for c in t.columns),
+            ingested=tuple(t.ingested),
             shape=shape_from_proto(t.shape),
             details=Details(t.details.version, t.details.bytes),
             options=config_from_proto(t.options),
@@ -276,11 +297,11 @@ def reader_from_proto(msg: pb.Reader) -> OpenRequest:
 
 
 def error_to_proto(error: ConnectorError) -> pb.Error:
-    kind = (
-        pb.ERROR_KIND_DEFINITE
-        if error.kind == ErrorKind.DEFINITE
-        else pb.ERROR_KIND_TRANSIENT
-    )
+    kind = {
+        ErrorKind.TRANSIENT: pb.ERROR_KIND_TRANSIENT,
+        ErrorKind.DEFINITE: pb.ERROR_KIND_DEFINITE,
+        ErrorKind.INTERNAL: pb.ERROR_KIND_INTERNAL,
+    }[error.kind]
     return pb.Error(
         kind=kind,
         table=error.table,

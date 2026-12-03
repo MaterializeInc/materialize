@@ -16,10 +16,42 @@ use serde::{Deserialize, Serialize};
 use crate::types::DataType;
 
 /// The result of [`SourceConnector::discover`](crate::SourceConnector::discover).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Besides the tables a source can ingest, it lists what the connector leaves out and why, so
+/// that Materialize can explain the absence to a user who names a missing table or column.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovery {
     /// Every upstream table the source can ingest.
     pub tables: Vec<TableDesc>,
+    /// Upstream columns of `tables` that their descriptions leave out.
+    #[serde(default)]
+    pub excluded_columns: Vec<ExcludedColumn>,
+    /// Upstream tables the source cannot ingest.
+    #[serde(default)]
+    pub unavailable: Vec<UnavailableTable>,
+}
+
+/// An upstream column that a [`TableDesc`] leaves out, for example because its type cannot be
+/// read even as text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedColumn {
+    /// The table, which must be in [`Discovery::tables`].
+    pub table: TableRef,
+    pub column: String,
+    /// Why the column is left out, shown to users.
+    pub reason: String,
+}
+
+/// An upstream table the source cannot ingest, for example one the connector's change feed does
+/// not cover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableTable {
+    /// Distinct from every reference in [`Discovery::tables`].
+    pub reference: TableRef,
+    /// Why the table cannot be ingested, shown to users.
+    pub reason: String,
+    /// How to make the table available, if the user can.
+    pub hint: Option<String>,
 }
 
 /// One upstream table.

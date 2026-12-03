@@ -23,7 +23,7 @@ use {{crate_ident}}::CONNECTOR;
 /// The upstream the suite writes its workload to and reads its ground truth from.
 struct {{camel}}Upstream;
 
-#[async_trait]
+#[async_trait(?Send)]
 impl Upstream for {{camel}}Upstream {
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
         // Contract: apply `txn` as one upstream transaction.
@@ -33,8 +33,8 @@ impl Upstream for {{camel}}Upstream {
 
     async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String> {
         // Contract: the table's current rows, in the order of `table.columns`, read without the
-        // connector's code. The suite takes them as ground truth, so a decoding bug shared with
-        // the connector would pass unnoticed.
+        // connector's code. The suite checks them against the rows it wrote, so a decoding bug
+        // shared with the connector still fails.
         let _ = table;
         Err("{{camel}}Upstream::read_table is not implemented".into())
     }
@@ -49,5 +49,7 @@ async fn conformance_suite() {
     let mut upstream = {{camel}}Upstream;
     let report = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream).await;
     println!("{report}");
+    // TODO: once `Upstream` implements the optional methods, require the checks they enable, so
+    // that a check skipped by mistake fails: `report.assert_passed_requiring(&Check::ALL)`.
     report.assert_passed();
 }

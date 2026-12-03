@@ -20,7 +20,8 @@ syntax = "proto3";
 // Within `v1`, additive revisions are negotiated: Materialize calls `Info` with the range of
 // revisions it supports, the server answers with the one it will speak, and Materialize sends that
 // revision in the `materialize-protocol-version` request header of every later call. This file is
-// revision 1.
+// revision 2. Elements marked "Revision 2" are new in it: a revision 1 peer ignores their fields
+// and never calls their RPCs.
 //
 // Authentication. When the Materialize connection sets `TOKEN`, every call carries
 // `authorization: Bearer <token>`. Servers that require a token must reject calls without it with
@@ -28,19 +29,19 @@ syntax = "proto3";
 //
 // Errors. A connector error travels in-band: in the `error` field of a unary response, or as the
 // final event of a stream, after which the server ends the call with status `OK`. A remote can
-// declare only transient and definite errors. Contract violations are Materialize's to detect: it
-// validates every event against the contract, and on a violation it cancels the call, stalls the
-// source, and reports the violation in the source's status. Any non-OK status, and any stream that
-// ends without a terminal event, is a transport failure, which Materialize treats as a transient
-// error: it drops the reader, backs off, and opens a new one.
+// declare transient, definite and internal errors. Contract violations are Materialize's to
+// detect: it validates every event against the contract, and on a violation it cancels the call,
+// stalls the source, and reports the violation in the source's status. Any non-OK status, and any
+// stream that ends without a terminal event, is a transport failure, which Materialize treats as a
+// transient error: it drops the reader, backs off, and opens a new one.
 //
 // Statelessness. Every data-plane request carries the full `Reader`, so a server needs no session
 // state, and any replica of a server can answer any call. `Open` exists so that a server can reject
 // a reader early, the way `SourceConnector::open` can.
 //
-// Concurrency and cancellation. Materialize runs `Snapshot`, `Stream`, `ReaderFrontier` and
-// `Committed` of one reader concurrently, and cancels calls to stop work. A server must stop the
-// work of a cancelled call promptly.
+// Concurrency and cancellation. Materialize runs `Snapshot`, `Stream`, `ReaderFrontier`,
+// `Revalidate` and `Committed` of one reader concurrently, and cancels calls to stop work. A server
+// must stop the work of a cancelled call promptly.
 //
 // Flow control. `Snapshot` and `Stream` are subject to HTTP/2 flow control. Materialize reads the
 // next event only after it has ingested the previous one, so a server that produces events faster
@@ -74,11 +75,14 @@ service SourceConnector {
   rpc Open(OpenRequest) returns (OpenResponse);
   // `SourceReader::upstream_frontier`, polled on a timer while the reader runs.
   rpc ReaderFrontier(ReaderFrontierRequest) returns (ReaderFrontierResponse);
+  // `SourceReader::revalidate`, called after `Open` and then on a timer while the reader runs.
+  // Revision 2.
+  rpc Revalidate(RevalidateRequest) returns (RevalidateResponse);
   // `SourceReader::snapshot`. Each event is one `SnapshotWriter` call, and `end` is the method
   // returning `Ok`.
   rpc Snapshot(SnapshotRequest) returns (stream SnapshotResponse);
   // `SourceReader::stream`. Each event is one `ChangeWriter` call, and `end` is the method
-  // returning `Ok`, which closes the source for good.
+  // returning a `StreamEnd`.
   rpc Stream(StreamRequest) returns (stream StreamResponse);
   // `SourceReader::committed`.
   rpc Committed(CommittedRequest) returns (CommittedResponse);
@@ -107,6 +111,8 @@ message ConnectorInfo {
   repeated OptionSpec connection_options = 6;
   repeated OptionSpec source_options = 7;
   repeated OptionSpec table_options = 8;
+  // Revision 2. Under revision 1, Materialize assumes true.
+  bool prefers_single_replica = 9;
 }
 
 enum SnapshotMode {
@@ -179,6 +185,24 @@ message DiscoverResponse {
   // When set, the call failed and the other fields are unset.
   Error error = 1;
   repeated TableDesc tables = 2;
+  // Revision 2.
+  repeated ExcludedColumn excluded_columns = 3;
+  // Revision 2.
+  repeated UnavailableTable unavailable = 4;
+}
+
+// `ExcludedColumn`. Revision 2.
+message ExcludedColumn {
+  TableRef table = 1;
+  string column = 2;
+  string reason = 3;
+}
+
+// `UnavailableTable`. Revision 2.
+message UnavailableTable {
+  TableRef reference = 1;
+  string reason = 2;
+  optional string hint = 3;
 }
 
 message UpstreamFrontierRequest {
@@ -215,6 +239,16 @@ message ReaderFrontierResponse {
   // When set, the call failed and the other fields are unset.
   Error error = 1;
   uint64 frontier = 2;
+}
+
+// Revision 2.
+message RevalidateRequest {
+  Reader reader = 1;
+}
+
+// Revision 2.
+message RevalidateResponse {
+  Error error = 1;
 }
 
 message SnapshotRequest {
@@ -273,7 +307,7 @@ message StreamResponse {
     Changes changes = 2;
     Progress progress = 3;
     Heartbeat heartbeat = 4;
-    // Terminal: the upstream will never produce another change.
+    // Terminal: the stream ended for `end.reason`.
     StreamEnd end = 5;
     // Terminal: the stream failed.
     Error error = 6;
@@ -289,7 +323,19 @@ message Progress {
   uint64 frontier = 1;
 }
 
-message StreamEnd {}
+// `StreamEnd`. Under revision 1 it has no reason and means that the upstream closed. Under
+// revision 2, Materialize treats an unspecified or unknown reason as an internal error, so that a
+// server cannot close a source by accident.
+message StreamEnd {
+  // Revision 2.
+  StreamEndReason reason = 1;
+}
+
+enum StreamEndReason {
+  STREAM_END_REASON_UNSPECIFIED = 0;
+  // The upstream will never produce another change, which closes the source for good.
+  STREAM_END_REASON_UPSTREAM_CLOSED = 1;
+}
 
 message Heartbeat {}
 
@@ -324,6 +370,8 @@ enum ErrorKind {
   ERROR_KIND_UNSPECIFIED = 0;
   ERROR_KIND_TRANSIENT = 1;
   ERROR_KIND_DEFINITE = 2;
+  // Revision 2. A revision 1 Materialize treats it as transient.
+  ERROR_KIND_INTERNAL = 3;
 }
 
 message TableRef {
@@ -410,6 +458,8 @@ message ReaderTable {
   ChangeShape shape = 4;
   Details details = 5;
   Config options = 6;
+  // `ReaderTable::ingested`. Revision 2.
+  repeated string ingested = 7;
 }
 
 message Change {

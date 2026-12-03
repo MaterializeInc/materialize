@@ -43,10 +43,14 @@ pub enum Rule {
     /// A table reference part or column name is empty, contains a NUL character, or is longer than
     /// [`MAX_NAME_LENGTH`] bytes. Materialize could not write it as a SQL identifier.
     InvalidName,
-    /// Two tables share a reference or a [`TableId`].
+    /// Two tables share a reference or a [`TableId`], or an unavailable table shares a reference
+    /// with another table.
     DuplicateTable,
-    /// Two columns of one table share a name.
+    /// Two columns of one table share a name, or a column is both discovered and excluded.
     DuplicateColumn,
+    /// A reader table's ingested columns are not an in-order subset of its columns, or leave out a
+    /// key column.
+    InvalidIngested,
     /// A column type is an array of arrays.
     InvalidType,
     /// A key index is out of range or repeated.
@@ -54,8 +58,8 @@ pub enum Rule {
     /// An `Upsert` table under [`SnapshotMode::AtCurrent`], whose rewind needs full-row
     /// retractions.
     UpsertAtCurrent,
-    /// A call names a table the reader does not serve, or a snapshot call names a table that was not
-    /// requested.
+    /// A call names a table the reader does not serve, a snapshot call names a table that was not
+    /// requested, or an excluded column names a table discovery does not list.
     UnknownTable,
     /// A row's length differs from the declared schema's.
     RowArity,
@@ -149,29 +153,69 @@ impl From<Violation> for ConnectorError {
 /// Checks the result of [`SourceConnector::discover`](crate::SourceConnector::discover) for a
 /// connector with snapshot mode `mode`.
 pub fn discovery(mode: SnapshotMode, discovery: &Discovery) -> Result<(), Violation> {
+    let violation = |(rule, detail)| Violation::new(rule, None, None, detail);
     let mut references = BTreeSet::new();
+    let duplicate = |reference: &TableRef| {
+        Violation::new(
+            Rule::DuplicateTable,
+            None,
+            None,
+            format!("table reference {reference} appears twice"),
+        )
+    };
     for desc in &discovery.tables {
-        check_table(mode, &desc.reference, &desc.columns, &desc.shape)
-            .map_err(|(rule, detail)| Violation::new(rule, None, None, detail))?;
+        check_table(mode, &desc.reference, &desc.columns, &desc.shape).map_err(violation)?;
         if !references.insert(&desc.reference) {
+            return Err(duplicate(&desc.reference));
+        }
+    }
+    for excluded in &discovery.excluded_columns {
+        let Some(desc) = discovery
+            .tables
+            .iter()
+            .find(|desc| desc.reference == excluded.table)
+        else {
             return Err(Violation::new(
-                Rule::DuplicateTable,
+                Rule::UnknownTable,
                 None,
                 None,
-                format!("table reference {} appears twice", desc.reference),
+                format!(
+                    "excluded column {} names undiscovered table {}",
+                    excluded.column, excluded.table
+                ),
             ));
+        };
+        check_name("column name", &excluded.column).map_err(violation)?;
+        if desc.columns.iter().any(|c| c.name == excluded.column) {
+            return Err(Violation::new(
+                Rule::DuplicateColumn,
+                None,
+                None,
+                format!(
+                    "{}: column {} is both discovered and excluded",
+                    excluded.table, excluded.column
+                ),
+            ));
+        }
+    }
+    for unavailable in &discovery.unavailable {
+        check_reference(&unavailable.reference).map_err(violation)?;
+        if !references.insert(&unavailable.reference) {
+            return Err(duplicate(&unavailable.reference));
         }
     }
     Ok(())
 }
 
 /// Checks the tables of an [`OpenRequest`](crate::OpenRequest) with the same rules as
-/// [`discovery`], plus distinct [`TableId`]s.
+/// [`discovery`], plus distinct [`TableId`]s and well-formed
+/// [`ingested`](ReaderTable::ingested) columns.
 pub fn reader_tables(mode: SnapshotMode, tables: &[ReaderTable]) -> Result<(), Violation> {
     let mut ids = BTreeSet::new();
     for table in tables {
         let at = Some((table.id, &table.reference));
         check_table(mode, &table.reference, &table.columns, &table.shape)
+            .and_then(|()| check_ingested(table))
             .map_err(|(rule, detail)| Violation::new(rule, at, None, detail))?;
         if !ids.insert(table.id) {
             return Err(Violation::new(
@@ -193,15 +237,7 @@ fn check_table(
     columns: &[Column],
     shape: &ChangeShape,
 ) -> Result<(), Failure> {
-    if !(1..=3).contains(&reference.0.len()) {
-        return Err((
-            Rule::InvalidTableRef,
-            format!("reference {reference:?} must have one to three parts"),
-        ));
-    }
-    for part in &reference.0 {
-        check_name("table reference part", part)?;
-    }
+    check_reference(reference)?;
     check_columns(columns).map_err(|(rule, detail)| (rule, format!("{reference}: {detail}")))?;
     let key = match shape {
         ChangeShape::Upsert { key } => Some(key),
@@ -221,6 +257,49 @@ fn check_table(
             Rule::UpsertAtCurrent,
             format!("{reference}: AtCurrent snapshots need Differential tables"),
         ));
+    }
+    Ok(())
+}
+
+fn check_reference(reference: &TableRef) -> Result<(), Failure> {
+    if !(1..=3).contains(&reference.0.len()) {
+        return Err((
+            Rule::InvalidTableRef,
+            format!("reference {reference:?} must have one to three parts"),
+        ));
+    }
+    for part in &reference.0 {
+        check_name("table reference part", part)?;
+    }
+    Ok(())
+}
+
+fn check_ingested(table: &ReaderTable) -> Result<(), Failure> {
+    let mut columns = table.columns.iter();
+    for name in &table.ingested {
+        // Consuming `columns` up to the match also rejects repeats and out-of-order names.
+        if !columns.any(|c| c.name == *name) {
+            return Err((
+                Rule::InvalidIngested,
+                format!(
+                    "{}: ingested column {name} is not a column, or is out of order",
+                    table.reference
+                ),
+            ));
+        }
+    }
+    let key = match &table.shape {
+        ChangeShape::Upsert { key } => Some(key),
+        ChangeShape::Differential { key } => key.as_ref(),
+    };
+    for &index in key.into_iter().flatten() {
+        let name = &table.columns[index].name;
+        if !table.ingested.contains(name) {
+            return Err((
+                Rule::InvalidIngested,
+                format!("{}: key column {name} is not ingested", table.reference),
+            ));
+        }
     }
     Ok(())
 }
@@ -823,6 +902,7 @@ mod tests {
                 SnapshotMode::ExactAt,
                 &Discovery {
                     tables: vec![table],
+                    ..Default::default()
                 },
             )
             .map_err(|violation| violation.rule)
@@ -843,6 +923,7 @@ mod tests {
             id: TableId(0),
             reference: TableRef(vec!["t".into()]),
             columns: vec![],
+            ingested: vec![],
             shape: ChangeShape::Differential { key: None },
             details: Details::default(),
             options: Config::new(),

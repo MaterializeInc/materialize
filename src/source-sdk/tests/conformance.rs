@@ -11,14 +11,14 @@
 //! inject, with the check and rule that fault breaks.
 
 use async_trait::async_trait;
-use mz_source_sdk::SnapshotMode;
 use mz_source_sdk::catalog::{ChangeShape, Column, Details, TableDesc, TableRef};
 use mz_source_sdk::config::Config;
 use mz_source_sdk::testkit::conformance::{self, Check, Options, Outcome, Report};
 use mz_source_sdk::testkit::mock::{Fault, MockConnector, MockUpstream};
 use mz_source_sdk::testkit::{Mutation, Upstream, UpstreamError};
-use mz_source_sdk::types::{DataType, Row};
+use mz_source_sdk::types::{DataType, Row, Timestamp, Value};
 use mz_source_sdk::validate::Rule;
+use mz_source_sdk::{ChangeKind, SnapshotMode};
 
 fn column(name: &str, ty: DataType, nullable: bool) -> Column {
     Column {
@@ -123,7 +123,7 @@ impl Without {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl Upstream for Without {
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
         self.0.apply(txn).await
@@ -230,7 +230,7 @@ fn note(report: &Report, check: Check) -> String {
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn exact_at_mock_passes() {
     let report = check(all_tables(SnapshotMode::ExactAt), None).await;
-    assert_all_passed(&report);
+    report.assert_passed_requiring(&Check::ALL);
     assert!(!note(&report, Check::Resume).starts_with("0 "), "{report}");
     assert!(
         !note(&report, Check::TransientErrors).starts_with("0 "),
@@ -258,18 +258,28 @@ async fn ties_share_one_offset() {
 async fn unsupported_upstream_methods_skip_their_checks() {
     let report = check_without(all_tables(SnapshotMode::ExactAt), None, OPTIONAL).await;
     report.assert_passed();
-    for check in [
+    let skipped = vec![
         Check::UpstreamFaults,
         Check::Ties,
         Check::AddColumn,
         Check::DropColumn,
         Check::DropTable,
-    ] {
+    ];
+    assert_eq!(report.skipped(), skipped);
+    report.assert_passed_requiring(&[Check::Resume]);
+    for check in skipped {
         let Some(Outcome::Skipped(reason)) = report.outcome(check) else {
             panic!("{} was not skipped:\n{report}", check.name());
         };
         assert!(reason.starts_with("upstream does not support"), "{report}");
     }
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+#[should_panic(expected = "required checks skipped: ties")]
+async fn required_checks_must_not_be_skipped() {
+    let report = check_without(all_tables(SnapshotMode::ExactAt), None, &["apply_tied"]).await;
+    report.assert_passed_requiring(&[Check::Ties]);
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
@@ -486,4 +496,58 @@ async fn catches_transient_faults_reported_as_definite() {
     let failure = failed(&report, Check::UpstreamFaults);
     assert!(failure.message.contains("definite"), "{report}");
     assert!(passed(&report, Check::DropTable), "{report}");
+}
+
+/// A mock upstream that stores timestamps without their fractional seconds, so that its own reads
+/// and the connector agree on the wrong value.
+struct Truncating(MockUpstream);
+
+#[async_trait(?Send)]
+impl Upstream for Truncating {
+    async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
+        let truncate = |row: &Row| {
+            Row(row
+                .0
+                .iter()
+                .map(|value| match value {
+                    Value::TimestampTz(ts) => Value::TimestampTz(Timestamp { nanos: 0, ..*ts }),
+                    value => value.clone(),
+                })
+                .collect())
+        };
+        let txn: Vec<Mutation> = txn
+            .iter()
+            .map(|mutation| Mutation {
+                table: mutation.table.clone(),
+                kind: match &mutation.kind {
+                    ChangeKind::Upsert(row) => ChangeKind::Upsert(truncate(row)),
+                    ChangeKind::Insert(row) => ChangeKind::Insert(truncate(row)),
+                    ChangeKind::Retract(row) => ChangeKind::Retract(truncate(row)),
+                    ChangeKind::Delete(key) => ChangeKind::Delete(key.clone()),
+                },
+            })
+            .collect();
+        self.0.apply(&txn).await
+    }
+
+    async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String> {
+        self.0.read_table(table).await
+    }
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn catches_values_the_upstream_reads_back_wrongly() {
+    let upstream = upstream(SnapshotMode::ExactAt, vec![users()]);
+    let connector = MockConnector::new(upstream.clone());
+    let report = conformance::run(
+        &connector,
+        &Config::new(),
+        &Config::new(),
+        &mut Truncating(upstream),
+        &Options::default(),
+    )
+    .await;
+    let failure = failed(&report, Check::Workload);
+    assert!(failure.message.contains("in column seen"), "{report}");
+    assert_eq!(failure.table, Some(users().reference), "{report}");
 }

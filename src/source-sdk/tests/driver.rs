@@ -10,6 +10,7 @@
 //! The reference driver models the adapter: snapshot frontiers, resumption, rewinds, retries,
 //! schema projection, and the rules only it can check.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -23,9 +24,9 @@ use mz_source_sdk::testkit::{Mutation, Upstream};
 use mz_source_sdk::types::{DataType, Row, Value};
 use mz_source_sdk::validate::Rule;
 use mz_source_sdk::{
-    Change, ChangeKind, ChangeWriter, ConnectorError, ErrorKind, ErrorScope, Offset, OpenRequest,
-    ReaderTable, SnapshotMode, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader,
-    TableId,
+    Change, ChangeKind, ChangeWriter, ConnectorContext, ConnectorError, ErrorKind, ErrorScope,
+    Offset, OpenRequest, ReaderTable, SnapshotMode, SnapshotTable, SnapshotWriter, SourceConnector,
+    SourceReader, StreamEnd, TableId,
 };
 
 fn int(name: &str) -> Column {
@@ -57,6 +58,7 @@ fn reader_table(id: u32, desc: &TableDesc) -> ReaderTable {
     ReaderTable {
         id: TableId(id),
         reference: desc.reference.clone(),
+        ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
         columns: desc.columns.clone(),
         shape: desc.shape.clone(),
         details: desc.details.clone(),
@@ -108,6 +110,8 @@ enum Step {
     Changes(u64, Vec<(u32, ChangeKind)>),
     Progress(u64),
     Fail(ConnectorError),
+    /// Ends the stream with [`StreamEnd::UpstreamClosed`].
+    Close,
 }
 
 /// A connector whose readers replay fixed scripts, then wait forever.
@@ -117,6 +121,10 @@ struct Scripted {
     snapshot: Vec<Step>,
     stream: Vec<Step>,
     committed: Arc<Mutex<Vec<Offset>>>,
+    /// Calls to `revalidate` across readers.
+    revalidations: Arc<AtomicUsize>,
+    /// Fails the `revalidate` call with this index across readers, counting from 0.
+    revalidate_fails: Option<(usize, ConnectorError)>,
 }
 
 impl Scripted {
@@ -129,6 +137,7 @@ impl Scripted {
                 capabilities: Capabilities {
                     snapshot: SnapshotMode::ExactAt,
                     read_only_safe: true,
+                    prefers_single_replica: true,
                 },
                 connection_options: vec![],
                 source_options: vec![],
@@ -138,6 +147,8 @@ impl Scripted {
             snapshot,
             stream,
             committed: Arc::new(Mutex::new(vec![])),
+            revalidations: Arc::new(AtomicUsize::new(0)),
+            revalidate_fails: None,
         }
     }
 }
@@ -148,17 +159,32 @@ impl SourceConnector for Scripted {
         &self.info
     }
 
-    async fn check_connection(&self, _: &Config) -> Result<(), ConnectorError> {
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
         Ok(())
     }
 
-    async fn discover(&self, _: &Config, _: &Config) -> Result<Discovery, ConnectorError> {
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
         Ok(Discovery {
             tables: self.tables.clone(),
+            ..Default::default()
         })
     }
 
-    async fn upstream_frontier(&self, _: &Config, _: &Config) -> Result<Offset, ConnectorError> {
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
         Ok(Offset(10))
     }
 
@@ -167,6 +193,8 @@ impl SourceConnector for Scripted {
             snapshot: self.snapshot.clone(),
             stream: self.stream.clone(),
             committed: Arc::clone(&self.committed),
+            revalidations: Arc::clone(&self.revalidations),
+            revalidate_fails: self.revalidate_fails.clone(),
         }))
     }
 }
@@ -175,12 +203,22 @@ struct ScriptedReader {
     snapshot: Vec<Step>,
     stream: Vec<Step>,
     committed: Arc<Mutex<Vec<Offset>>>,
+    revalidations: Arc<AtomicUsize>,
+    revalidate_fails: Option<(usize, ConnectorError)>,
 }
 
 #[async_trait]
 impl SourceReader for ScriptedReader {
     async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
         Ok(Offset(10))
+    }
+
+    async fn revalidate(&self) -> Result<(), ConnectorError> {
+        let call = self.revalidations.fetch_add(1, Ordering::SeqCst);
+        match &self.revalidate_fails {
+            Some((fails, error)) if *fails == call => Err(error.clone()),
+            _ => Ok(()),
+        }
     }
 
     async fn snapshot(
@@ -201,7 +239,11 @@ impl SourceReader for ScriptedReader {
         Ok(())
     }
 
-    async fn stream(&self, _: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+    async fn stream(
+        &self,
+        _: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
         for step in self.stream.clone() {
             match step {
                 Step::Schema(t, columns) => out.schema(TableId(t), columns).await?,
@@ -217,6 +259,7 @@ impl SourceReader for ScriptedReader {
                 }
                 Step::Progress(f) => out.progress(Offset(f)).await?,
                 Step::Fail(error) => return Err(error),
+                Step::Close => return Ok(StreamEnd::UpstreamClosed),
                 step => panic!("{step:?} is not a stream step"),
             }
         }
@@ -625,4 +668,129 @@ async fn table_added_later_snapshots_while_others_resume() {
         driver.contents(TableId(1)),
         upstream.contents_at(&b.reference, now)
     );
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn closed_streams_end_the_run() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![
+            Step::Changes(20, vec![(0, ChangeKind::Upsert(row(1, "a")))]),
+            Step::Progress(30),
+            Step::Close,
+        ],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    let report = driver.run(Until::Frontier(Offset(100))).await.unwrap();
+    assert!(report.closed);
+    assert_eq!(driver.contents(TableId(0)), vec![row(1, "a")]);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn internal_errors_stop_the_run() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![Step::Fail(ConnectorError::internal("unexpected record"))],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    match driver.run(Until::Frontier(Offset(30))).await {
+        Err(RunError::Internal(error)) => assert_eq!(error.message(), "unexpected record"),
+        other => panic!("expected an internal error, got {other:?}"),
+    }
+    assert!(driver.error(TableId(0)).is_none());
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn revalidation_runs_before_the_stream() {
+    let tables = vec![upsert_table("a"), upsert_table("b")];
+    let mut connector = Scripted::new(
+        tables.clone(),
+        vec![],
+        vec![
+            Step::Changes(20, vec![(0, ChangeKind::Upsert(row(1, "a")))]),
+            Step::Progress(30),
+        ],
+    );
+    connector.revalidate_fails = Some((
+        0,
+        ConnectorError::definite("table b was dropped").for_table(TableId(1)),
+    ));
+    let mut driver = driver(&connector, &tables, Offset(10));
+    match driver.run(Until::Frontier(Offset(30))).await {
+        Err(RunError::Definite(error)) => assert_eq!(error.message(), "table b was dropped"),
+        other => panic!("expected a definite error, got {other:?}"),
+    }
+    assert!(driver.error(TableId(1)).is_some());
+    assert!(driver.error(TableId(0)).is_none());
+    assert!(
+        !driver
+            .trace()
+            .iter()
+            .any(|e| matches!(e, Event::Open { .. })),
+        "the session began before revalidation"
+    );
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn revalidation_repeats_while_the_reader_runs() {
+    let tables = vec![upsert_table("a"), upsert_table("b")];
+    let mut connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(2),
+        vec![
+            Step::Changes(20, vec![(1, ChangeKind::Upsert(row(1, "b")))]),
+            Step::Progress(30),
+        ],
+    );
+    connector.revalidate_fails = Some((
+        3,
+        ConnectorError::definite("table b was dropped").for_table(TableId(1)),
+    ));
+    let mut driver = driver(&connector, &tables, Offset(10));
+    assert!(matches!(
+        driver.run(Until::Frontier(Offset(100))).await,
+        Err(RunError::Definite(_))
+    ));
+    assert_eq!(connector.revalidations.load(Ordering::SeqCst), 4);
+    assert_eq!(driver.contents(TableId(1)), vec![row(1, "b")]);
+    assert!(driver.error(TableId(1)).is_some());
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn readers_may_leave_out_excluded_columns() {
+    let table = desc(
+        "t",
+        vec![int("id"), text("name"), text("blob")],
+        ChangeShape::Upsert { key: vec![0] },
+    );
+    let narrow = vec![int("id"), text("name")];
+    let connector = Scripted::new(
+        vec![table.clone()],
+        vec![
+            Step::Start(0, 10),
+            Step::Schema(0, narrow.clone()),
+            Step::Rows(0, vec![row(5, "s")]),
+            Step::Finish(0),
+        ],
+        vec![
+            Step::Schema(0, narrow),
+            Step::Changes(20, vec![(0, ChangeKind::Upsert(row(1, "a")))]),
+            Step::Progress(30),
+        ],
+    );
+    let mut driver = Driver::new(
+        &connector,
+        Config::new(),
+        Config::new(),
+        DriverOptions::default(),
+    );
+    let mut reader_table = reader_table(0, &table);
+    reader_table.ingested = vec!["id".into(), "name".into()];
+    driver.add_table(reader_table, Offset(10)).unwrap();
+    driver.run(Until::Frontier(Offset(30))).await.unwrap();
+    assert_eq!(driver.contents(TableId(0)), vec![row(1, "a"), row(5, "s")]);
 }

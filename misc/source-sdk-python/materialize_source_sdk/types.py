@@ -216,6 +216,34 @@ class TableDesc:
     details: Details = Details()
 
 
+@dataclass(frozen=True)
+class ExcludedColumn:
+    """A column of a discovered table that discovery left out, and why."""
+
+    table: TableRef
+    column: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class UnavailableTable:
+    """An upstream table a source cannot ingest, and why. Materialize shows
+    `reason` and `hint` to a user who asks for the table."""
+
+    reference: TableRef
+    reason: str
+    hint: str | None = None
+
+
+@dataclass(frozen=True)
+class Discovery:
+    """What `Connector.discover` found."""
+
+    tables: tuple[TableDesc, ...]
+    excluded_columns: tuple[ExcludedColumn, ...] = ()
+    unavailable: tuple[UnavailableTable, ...] = ()
+
+
 class Secret:
     """The contents of a Materialize secret, which never prints."""
 
@@ -254,6 +282,9 @@ class ReaderTable:
     id: int
     reference: TableRef
     columns: tuple[Column, ...]
+    ingested: tuple[str, ...]
+    """The names of the columns Materialize ingests, in `columns` order. A
+    reader may leave out the others once it declares a schema without them."""
     shape: ChangeShape
     details: Details
     options: Config = field(default_factory=dict)
@@ -337,6 +368,7 @@ class ConnectorInfo:
     description: str = ""
     snapshot_mode: SnapshotMode = SnapshotMode.EXACT_AT
     read_only_safe: bool = True
+    prefers_single_replica: bool = True
     connection_options: tuple[OptionSpec, ...] = ()
     source_options: tuple[OptionSpec, ...] = ()
     table_options: tuple[OptionSpec, ...] = ()

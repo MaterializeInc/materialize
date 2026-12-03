@@ -8749,6 +8749,7 @@ version = "0.0.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "hyper-util",
  "mz-source-sdk",
  "prost",
  "prost-build",

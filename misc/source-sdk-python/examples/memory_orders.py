@@ -47,10 +47,12 @@ from materialize_source_sdk import (
     ConnectorError,
     ConnectorInfo,
     Differential,
+    Discovery,
     OpenRequest,
     Reader,
     SnapshotTable,
     SnapshotWriter,
+    StreamEnd,
     TableDesc,
     TableRef,
     Upsert,
@@ -415,6 +417,13 @@ class MemoryReader(Reader):
         self.store.read()
         return self.store.frontier()
 
+    async def revalidate(self) -> None:
+        self.store.read()
+        current = self.store.frontier()
+        for reference, (i, _) in self.tables.items():
+            if self.store.schema_at(self.store.table(reference), current).dropped:
+                raise self.dropped(i)
+
     async def snapshot(
         self, tables: Sequence[SnapshotTable], out: SnapshotWriter
     ) -> None:
@@ -441,7 +450,7 @@ class MemoryReader(Reader):
         for table, _ in pending:
             await out.finish(table)
 
-    async def stream(self, from_frontier: int, out: ChangeWriter) -> None:
+    async def stream(self, from_frontier: int, out: ChangeWriter) -> StreamEnd:
         declared = {i: columns for i, columns in self.tables.values()}
         cursor = from_frontier
         while True:
@@ -508,14 +517,14 @@ class MemoryConnector(Connector):
     async def check_connection(self, connection: Config) -> None:
         pass
 
-    async def discover(self, connection: Config, source: Config) -> list[TableDesc]:
+    async def discover(self, connection: Config, source: Config) -> Discovery:
         current = self.store.frontier()
         tables = []
         for table in self.store.tables:
             schema = self.store.schema_at(table, current)
             if not schema.dropped:
                 tables.append(schema.desc(table))
-        return tables
+        return Discovery(tuple(tables))
 
     async def upstream_frontier(self, connection: Config, source: Config) -> int:
         return self.store.frontier()

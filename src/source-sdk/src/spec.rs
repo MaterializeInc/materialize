@@ -97,6 +97,10 @@ pub struct Capabilities {
     /// mode during a zero-downtime upgrade. A connector whose `open` or `committed` changes
     /// upstream state, for example by creating a replication slot, must set this to false.
     pub read_only_safe: bool,
+    /// Whether Materialize should run the source on one replica of a multi-replica cluster, for
+    /// example because concurrent readers would compete for an upstream resource. Otherwise every
+    /// replica runs a reader.
+    pub prefers_single_replica: bool,
 }
 
 /// How a connector takes snapshots. [`SourceReader::snapshot`](crate::SourceReader::snapshot)

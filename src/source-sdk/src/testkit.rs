@@ -16,14 +16,21 @@
 //! - [`conformance`] runs the standard checks against any connector in one call.
 //! - [`mock`] is an in-memory connector with fault knobs, the kit's own regression subject.
 //! - [`faults`] injects transient errors into readers.
+//! - [`PermissiveContext`] is the [`ConnectorContext`] the kit passes to connectors.
 //!
 //! The kit needs a Tokio runtime with time enabled, for timeouts.
 
 use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 
 use crate::catalog::{Column, TableDesc, TableRef};
+use crate::context::{ConnectorContext, TaskHandle};
+use crate::error::ConnectorError;
 use crate::reader::ChangeKind;
 use crate::types::Row;
 
@@ -38,14 +45,17 @@ mod workload;
 ///
 /// Only [`apply`](Self::apply) and [`read_table`](Self::read_table) are required. The other methods
 /// default to [`UpstreamError::Unsupported`], and the conformance checks that need them report
-/// themselves skipped.
-#[async_trait]
-pub trait Upstream: Send {
+/// themselves skipped. The kit awaits the methods inline, so their futures need not be `Send`.
+#[async_trait(?Send)]
+pub trait Upstream {
     /// Applies `txn` as one upstream transaction.
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String>;
 
     /// Reads the current contents of `table`, independently of the connector, as rows of the
     /// columns `table.columns` names, in that order.
+    ///
+    /// The conformance suite checks what it reads against the mutations it applied, so a value
+    /// that both this method and the connector decode wrongly still fails the suite.
     async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String>;
 
     /// Applies each of `txns` as its own upstream transaction, in order, such that the connector
@@ -116,4 +126,53 @@ impl fmt::Display for UpstreamError {
 pub struct Mutation {
     pub table: TableDesc,
     pub kind: ChangeKind,
+}
+
+/// A [`ConnectorContext`] that allows every address and spawns tasks on the current Tokio
+/// runtime.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PermissiveContext;
+
+#[async_trait]
+impl ConnectorContext for PermissiveContext {
+    async fn check_address(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, ConnectorError> {
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| ConnectorError::transient(format!("resolving {host}: {e}")))?
+            .collect();
+        if addresses.is_empty() {
+            return Err(ConnectorError::transient(format!(
+                "{host} resolves to no address"
+            )));
+        }
+        Ok(addresses)
+    }
+
+    fn spawn(&self, _name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle {
+        // The kit depends on no Materialize crate, so `mz_ore::task` is out of reach.
+        #[allow(clippy::disallowed_methods)]
+        let handle = tokio::spawn(task);
+        TaskHandle::new(AbortOnDrop(handle))
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Future for AbortOnDrop {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // A panicked task completes the handle too, as `TaskHandle` documents.
+        Pin::new(&mut self.0).poll(cx).map(|_| ())
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

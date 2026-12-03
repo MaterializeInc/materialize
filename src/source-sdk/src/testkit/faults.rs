@@ -23,9 +23,12 @@ use async_trait::async_trait;
 use crate::catalog::{Column, Discovery};
 use crate::config::Config;
 use crate::connector::{OpenRequest, SourceConnector};
+use crate::context::ConnectorContext;
 use crate::error::ConnectorError;
 use crate::offset::Offset;
-use crate::reader::{Change, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, TableId};
+use crate::reader::{
+    Change, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd, TableId,
+};
 use crate::spec::{ConnectorInfo, OptionScope};
 use crate::testkit::rng::Rng;
 use crate::types::Row;
@@ -89,24 +92,30 @@ impl<C: SourceConnector> SourceConnector for TransientFaults<C> {
         self.inner.validate_config(scope, config)
     }
 
-    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError> {
-        self.inner.check_connection(connection).await
+    async fn check_connection(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<(), ConnectorError> {
+        self.inner.check_connection(cx, connection).await
     }
 
     async fn discover(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError> {
-        self.inner.discover(connection, source).await
+        self.inner.discover(cx, connection, source).await
     }
 
     async fn upstream_frontier(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Offset, ConnectorError> {
-        self.inner.upstream_frontier(connection, source).await
+        self.inner.upstream_frontier(cx, connection, source).await
     }
 
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
@@ -143,10 +152,10 @@ impl Budget {
         }
     }
 
-    async fn race(
+    async fn race<T>(
         &self,
-        future: impl Future<Output = Result<(), ConnectorError>>,
-    ) -> Result<(), ConnectorError> {
+        future: impl Future<Output = Result<T, ConnectorError>>,
+    ) -> Result<T, ConnectorError> {
         let mut future = pin!(future);
         poll_fn(|cx| {
             if let Poll::Ready(result) = future.as_mut().poll(cx) {
@@ -172,6 +181,10 @@ impl SourceReader for FaultyReader {
         self.inner.upstream_frontier().await
     }
 
+    async fn revalidate(&self) -> Result<(), ConnectorError> {
+        self.inner.revalidate().await
+    }
+
     async fn snapshot(
         &self,
         tables: &[SnapshotTable],
@@ -186,7 +199,11 @@ impl SourceReader for FaultyReader {
             .await
     }
 
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
         let mut out = FaultyChangeWriter {
             inner: out,
             budget: &self.budget,

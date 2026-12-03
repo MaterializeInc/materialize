@@ -23,10 +23,16 @@ pub struct TableId(pub u32);
 
 /// Reads one source's upstream in a cluster replica.
 ///
-/// Materialize calls [`snapshot`](Self::snapshot) and [`stream`](Self::stream) concurrently and
-/// polls [`upstream_frontier`](Self::upstream_frontier) on a timer while they run. It cancels work
-/// by dropping the returned futures, and after any error it drops the reader and opens a new one,
-/// so a reader must not start work that outlives its futures.
+/// Materialize calls [`snapshot`](Self::snapshot) and [`stream`](Self::stream) concurrently, and
+/// polls [`upstream_frontier`](Self::upstream_frontier) and [`revalidate`](Self::revalidate) on
+/// timers while they run. It cancels work by dropping the returned futures, and after any error it
+/// drops the reader and opens a new one, so a reader must not start work that outlives its futures
+/// or itself (see [`ConnectorContext::spawn`](crate::ConnectorContext::spawn)).
+///
+/// Materialize handles an error from any method except [`committed`](Self::committed) the same
+/// way, by its [`ErrorKind`](crate::ErrorKind) and [`ErrorScope`](crate::ErrorScope). A definite
+/// error takes effect at the frontier the stream has reached, and a new reader resumes the
+/// remaining tables from there.
 ///
 /// Output must be a deterministic function of the upstream history. Reading the same history
 /// again, after a restart or on another replica, must produce the same changes at the same
@@ -40,6 +46,19 @@ pub trait SourceReader: Send + Sync {
     /// stream never reaches stalls the source. The value may go backwards between calls.
     /// Materialize uses the largest it has seen.
     async fn upstream_frontier(&self) -> Result<Offset, ConnectorError>;
+
+    /// Checks that the upstream still matches what the reader's tables were created from, for
+    /// example that no table was dropped or replaced.
+    ///
+    /// Materialize calls it once after [`open`](crate::SourceConnector::open), before
+    /// [`snapshot`](Self::snapshot) and [`stream`](Self::stream), and then on a timer while the
+    /// reader runs, so a connector needs no polling loop of its own. It reports a table dropped
+    /// upstream as a definite error scoped to that table, so that only that table stops. A table
+    /// dropped before the reader opened must fail the first call. One dropped later must fail a
+    /// later call, unless the stream reports it first.
+    async fn revalidate(&self) -> Result<(), ConnectorError> {
+        Ok(())
+    }
 
     /// Writes a snapshot of each table in `tables` to `out`.
     ///
@@ -56,18 +75,24 @@ pub trait SourceReader: Send + Sync {
     ) -> Result<(), ConnectorError>;
 
     /// Writes every change with offset `>= from` for all of the reader's tables to `out`, with
-    /// progress statements, until the future is dropped or fails.
+    /// progress statements, until the future is dropped or fails, or the upstream closes.
     ///
-    /// Returning `Ok(())` states that the upstream will never produce another change, which
-    /// closes the source.
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError>;
+    /// A stream that is caught up waits for new changes. It returns only to report
+    /// [`StreamEnd::UpstreamClosed`].
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError>;
 
     /// Informs the reader that Materialize has durably committed every change with offset
     /// `< frontier` for all of the reader's tables, so the upstream may release them.
     ///
     /// Frontiers never decrease, but calls may be skipped, and Materialize never calls this in
     /// read-only mode. Correctness must not depend on it: a new reader resumes from the frontier
-    /// passed to `stream`, not from the last one acknowledged here.
+    /// passed to `stream`, not from the last one acknowledged here. Materialize logs errors and
+    /// retries with the next frontier, except that a contract violation or an internal error
+    /// stalls the source.
     ///
     /// NOTE: The frontier covers only this reader's tables. A table being added to the source has
     /// a snapshot frontier pinned at `CREATE TABLE`, which can be below `frontier`, and the next
@@ -79,6 +104,14 @@ pub trait SourceReader: Send + Sync {
         let _ = frontier;
         Ok(())
     }
+}
+
+/// Why [`SourceReader::stream`] returned without an error.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// The upstream will never produce another change, which closes the source.
+    UpstreamClosed,
 }
 
 /// A table to snapshot and the frontier Materialize requests for it.
@@ -121,9 +154,14 @@ pub trait SnapshotWriter: Send {
 /// `changes` are valid change offsets (see [`Offset`]), never decrease, and are never below the
 /// last progress frontier.
 ///
-/// When several changes to the same key of an `Upsert` table share an offset, the one sent last
-/// wins. A connector must send such changes in a deterministic order, for example sorted by
-/// upstream transaction id.
+/// The order of changes within an offset is the connector's choice, but it must be deterministic
+/// and must not depend on the order of [`OpenRequest::tables`](crate::OpenRequest::tables). It
+/// matters when several changes to the same key of an `Upsert` table share an offset, because the
+/// one sent last wins. Sorting by upstream transaction id is one deterministic order.
+///
+/// Materialize holds the changes of an offset in memory until the offset is complete. An offset
+/// larger than the `storage_source_sdk_max_offset_bytes` system parameter stalls the source until
+/// the parameter is raised.
 ///
 /// Materialize checks each call against this contract and fails it with
 /// [`ErrorKind::ContractViolation`](crate::ErrorKind::ContractViolation). The connector must then

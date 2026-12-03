@@ -189,6 +189,34 @@ impl Workload {
     }
 }
 
+/// The sorted contents of `descs` after `txn`, given their contents `truth`.
+pub(crate) fn applied(
+    descs: &[TableDesc],
+    truth: Vec<Vec<Values>>,
+    txn: &[Mutation],
+) -> Vec<Vec<Values>> {
+    let mut tables: Vec<Vec<Row>> = truth
+        .into_iter()
+        .map(|rows| rows.into_iter().map(|v| Row(v.0)).collect())
+        .collect();
+    for mutation in txn {
+        if let Some(i) = descs
+            .iter()
+            .position(|d| d.reference == mutation.table.reference)
+        {
+            apply(&descs[i], &mut tables[i], &mutation.kind);
+        }
+    }
+    tables
+        .into_iter()
+        .map(|rows| {
+            let mut rows: Vec<Values> = rows.into_iter().map(|r| Values(r.0)).collect();
+            rows.sort();
+            rows
+        })
+        .collect()
+}
+
 fn key_columns(shape: &ChangeShape) -> Vec<usize> {
     match shape {
         ChangeShape::Upsert { key } => key.clone(),

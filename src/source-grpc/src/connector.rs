@@ -17,18 +17,24 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::LazyLock;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hyper_util::rt::TokioIo;
 use mz_source_sdk::catalog::Discovery;
 use mz_source_sdk::config::{Config, ConfigValue, Secret};
-use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, TableId};
+use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd, TableId};
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{
-    Capabilities, ConnectorError, ConnectorInfo, ErrorScope, Offset, OpenRequest, OptionScope,
-    OptionSpec, SnapshotMode, SourceConnector, SourceReader,
+    Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, ErrorScope, Offset, OpenRequest,
+    OptionScope, OptionSpec, SnapshotMode, SourceConnector, SourceReader,
 };
+use tokio::net::TcpStream;
+use tonic::codegen::Service;
 use tonic::metadata::{AsciiMetadataValue, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
 use tonic::{Code, Request, Response, Status, Streaming};
@@ -78,12 +84,13 @@ fn connector_info() -> ConnectorInfo {
             // The bridge cannot know whether a server's readers change the upstream, so
             // Materialize must not run them in read-only mode.
             read_only_safe: false,
+            // Nor whether its readers may run on several replicas at once.
+            prefers_single_replica: true,
         },
         connection_options: vec![
-            // NOTE: Materialize connects to this URL from `environmentd` and from cluster
-            // replicas, so a user-chosen address could reach internal services. Connector crates
-            // cannot apply Materialize's network policy, so the connector stays unsafe-only until
-            // the SDK passes connectors a policy hook that vets addresses.
+            // NOTE: `Remote::connect` checks the URL's addresses against Materialize's network
+            // policy. The option is still unsafe-only, which keeps the bridge out of production
+            // until it is offered there deliberately.
             OptionSpec::new(
                 URL,
                 OptionType::Text,
@@ -140,8 +147,12 @@ impl SourceConnector for GrpcConnector {
         }
     }
 
-    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError> {
-        let remote = Remote::connect(connection)?.negotiate().await?.0;
+    async fn check_connection(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<(), ConnectorError> {
+        let remote = Remote::connect(cx, connection).await?.negotiate().await?.0;
         let request = proto::CheckConnectionRequest {
             connection: Some(remote_connection()),
         };
@@ -155,29 +166,31 @@ impl SourceConnector for GrpcConnector {
 
     async fn discover(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError> {
-        let remote = Remote::connect(connection)?.negotiate().await?.0;
+        let remote = Remote::connect(cx, connection).await?.negotiate().await?.0;
         let request = proto::DiscoverRequest {
             connection: Some(remote_connection()),
             source: Some(remote_source(source)?),
         };
-        let response = remote
+        let mut response = remote
             .unary("Discover", request, |mut c, r| async move {
                 c.discover(r).await
             })
             .await?;
-        remote_result(response.error)?;
-        proto::discovery(response.tables).map_err(|e| remote.malformed("Discover", e))
+        remote_result(response.error.take())?;
+        proto::discovery(response).map_err(|e| remote.malformed("Discover", e))
     }
 
     async fn upstream_frontier(
         &self,
+        cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Offset, ConnectorError> {
-        let remote = Remote::connect(connection)?.negotiate().await?.0;
+        let remote = Remote::connect(cx, connection).await?.negotiate().await?.0;
         let request = proto::UpstreamFrontierRequest {
             connection: Some(remote_connection()),
             source: Some(remote_source(source)?),
@@ -194,7 +207,9 @@ impl SourceConnector for GrpcConnector {
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
         // An operator can fix the options of an existing connection, for example by altering a
         // secret, so these errors are transient here.
-        let remote = Remote::connect(&request.connection).map_err(retryable)?;
+        let remote = Remote::connect(&*request.context, &request.connection)
+            .await
+            .map_err(retryable)?;
         let (remote, _) = remote.negotiate().await?;
         let reader = proto::Reader {
             connection: Some(remote_connection()),
@@ -299,15 +314,25 @@ struct Remote {
 }
 
 impl Remote {
-    /// A client on a new channel, which connects on first use.
+    /// A client on a new channel to the URL's addresses that the network policy allows, which
+    /// connects on first use.
     ///
     /// NOTE: Channels are not cached across calls. A channel runs a worker task on the runtime
     /// that created it, so a cached one would fail once that runtime shuts down. A reader also
     /// needs a connection of its own, see `CONNECTION_WINDOW`.
-    fn connect(connection: &Config) -> Result<Remote, ConnectorError> {
+    async fn connect(
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<Remote, ConnectorError> {
         let url: &str = connection.get(URL)?;
         let insecure: Option<bool> = connection.get_opt(INSECURE)?;
         let uri = parse_url(url, insecure.unwrap_or(false))?;
+        let host = uri.host().expect("parse_url checks for a host");
+        // `Uri::host` keeps the brackets of an IPv6 literal.
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let tls = uri.scheme_str() == Some("https");
+        let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+        let addresses = cx.check_address(host, port).await?;
         let authorization = match connection.get_opt::<&Secret>(TOKEN)? {
             Some(token) => {
                 let token = token.expose_str()?;
@@ -318,7 +343,6 @@ impl Remote {
             }
             None => None,
         };
-        let tls = uri.scheme_str() == Some("https");
         let mut endpoint = Endpoint::from(uri)
             .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
@@ -333,7 +357,8 @@ impl Remote {
                     ConnectorError::definite(format!("cannot configure TLS for {url}: {e}"))
                 })?;
         }
-        let client = SourceConnectorClient::new(endpoint.connect_lazy())
+        let channel = endpoint.connect_with_connector_lazy(Vetted(addresses.into()));
+        let client = SourceConnectorClient::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         Ok(Remote {
@@ -495,6 +520,30 @@ impl Remote {
     }
 }
 
+/// Connects to the addresses the network policy allowed, whatever the URL's host resolves to by
+/// then. TLS still verifies the server's certificate against the URL's host.
+#[derive(Clone, Debug)]
+struct Vetted(Arc<[SocketAddr]>);
+
+impl Service<Uri> for Vetted {
+    type Response = TokioIo<TcpStream>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        let addresses = Arc::clone(&self.0);
+        Box::pin(async move {
+            let stream = TcpStream::connect(&addresses[..]).await?;
+            stream.set_nodelay(true)?;
+            Ok(TokioIo::new(stream))
+        })
+    }
+}
+
 /// A reader whose every call carries the full [`proto::Reader`], so the server keeps no state.
 #[derive(Debug)]
 struct GrpcReader {
@@ -582,7 +631,30 @@ impl SourceReader for GrpcReader {
         }
     }
 
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+    async fn revalidate(&self) -> Result<(), ConnectorError> {
+        if self.remote.version < 2 {
+            return Ok(());
+        }
+        let request = proto::RevalidateRequest {
+            reader: Some(self.reader.clone()),
+        };
+        let response = self
+            .remote
+            .unary("Revalidate", request, |mut c, r| async move {
+                c.revalidate(r).await
+            })
+            .await?;
+        match response.error {
+            Some(error) => Err(self.remote_error(error)),
+            None => Ok(()),
+        }
+    }
+
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
         use stream_response::Event;
         const WHAT: &str = "Stream";
         let request = proto::StreamRequest {
@@ -608,7 +680,18 @@ impl SourceReader for GrpcReader {
                 }
                 Event::Progress(progress) => out.progress(Offset(progress.frontier)).await?,
                 Event::Heartbeat(_) => {}
-                Event::End(_) => return Ok(()),
+                Event::End(_) if remote.version < 2 => return Ok(StreamEnd::UpstreamClosed),
+                Event::End(end) => {
+                    return match proto::StreamEndReason::try_from(end.reason) {
+                        Ok(proto::StreamEndReason::UpstreamClosed) => Ok(StreamEnd::UpstreamClosed),
+                        Ok(proto::StreamEndReason::Unspecified) | Err(_) => {
+                            Err(ConnectorError::internal(format!(
+                                "the connector server at {} ended a stream without a reason",
+                                remote.url
+                            )))
+                        }
+                    };
+                }
                 Event::Error(error) => return Err(self.remote_error(error)),
             }
         }
@@ -717,6 +800,10 @@ mod tests {
             ..error(proto::ErrorKind::Definite, None)
         });
         assert_eq!(unknown.kind(), ErrorKind::Transient);
+        let internal = ConnectorError::from(error(proto::ErrorKind::Internal, None));
+        assert_eq!(internal.kind(), ErrorKind::Internal);
+        let internal = proto::Error::from(&ConnectorError::internal("bug"));
+        assert_eq!(internal.kind(), proto::ErrorKind::Internal);
         let violation = proto::Error::from(&ConnectorError::contract_violation("bad"));
         assert_eq!(violation.kind(), proto::ErrorKind::Transient);
     }

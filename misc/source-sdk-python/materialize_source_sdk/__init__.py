@@ -19,7 +19,7 @@ blocks heartbeats, and Materialize then fails the call as stalled, so run
 blocking upstream clients with `asyncio.to_thread`.
 """
 
-from materialize_source_sdk.connector import Connector, Reader
+from materialize_source_sdk.connector import Connector, Reader, StreamEnd
 from materialize_source_sdk.errors import ConnectorError, ContractViolation, ErrorKind
 from materialize_source_sdk.server import serve, serve_async
 from materialize_source_sdk.types import (
@@ -49,6 +49,8 @@ from materialize_source_sdk.types import (
     Date,
     Details,
     Differential,
+    Discovery,
+    ExcludedColumn,
     GcpConnection,
     Interval,
     OpenRequest,
@@ -63,6 +65,7 @@ from materialize_source_sdk.types import (
     TableRef,
     Time,
     Timestamp,
+    UnavailableTable,
     Upsert,
     array,
     numeric,
@@ -101,7 +104,9 @@ __all__ = [
     "Date",
     "Details",
     "Differential",
+    "Discovery",
     "ErrorKind",
+    "ExcludedColumn",
     "GcpConnection",
     "Interval",
     "OpenRequest",
@@ -114,10 +119,12 @@ __all__ = [
     "SnapshotMode",
     "SnapshotTable",
     "SnapshotWriter",
+    "StreamEnd",
     "TableDesc",
     "TableRef",
     "Time",
     "Timestamp",
+    "UnavailableTable",
     "Upsert",
     "array",
     "numeric",

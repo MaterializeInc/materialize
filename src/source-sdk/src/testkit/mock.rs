@@ -13,7 +13,9 @@
 //! offset, 10 past the previous one, so frontiers and offsets never coincide by accident. It
 //! supports every optional [`Upstream`] method. [`MockConnector`] supports both change shapes and
 //! both snapshot modes, declares a table's new schema before its first row in that schema, and
-//! reports a dropped table as a definite error for that table. With a [`Fault`] set, it breaks one
+//! reports a dropped table as a definite error for that table, from
+//! [`revalidate`](SourceReader::revalidate) or when its stream reaches the drop. With a [`Fault`]
+//! set, it breaks one
 //! rule, which is how the kit proves that its checks catch that kind of bug.
 
 use std::collections::BTreeMap;
@@ -26,10 +28,12 @@ use tokio::sync::watch;
 use crate::catalog::{ChangeShape, Column, Discovery, TableDesc, TableRef};
 use crate::config::Config;
 use crate::connector::{OpenRequest, SourceConnector};
+use crate::context::ConnectorContext;
 use crate::error::ConnectorError;
 use crate::offset::Offset;
 use crate::reader::{
-    Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, TableId,
+    Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
+    TableId,
 };
 use crate::spec::{Capabilities, ConnectorInfo, SnapshotMode};
 use crate::testkit::driver::{Contents, Effect};
@@ -417,7 +421,7 @@ impl MockUpstream {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl Upstream for MockUpstream {
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
         self.commit(txn).map(|_| ())
@@ -548,6 +552,7 @@ impl MockConnector {
                 capabilities: Capabilities {
                     snapshot: mode,
                     read_only_safe: true,
+                    prefers_single_replica: true,
                 },
                 connection_options: vec![],
                 source_options: vec![],
@@ -572,12 +577,17 @@ impl SourceConnector for MockConnector {
         &self.info
     }
 
-    async fn check_connection(&self, _connection: &Config) -> Result<(), ConnectorError> {
+    async fn check_connection(
+        &self,
+        _cx: &dyn ConnectorContext,
+        _connection: &Config,
+    ) -> Result<(), ConnectorError> {
         Ok(())
     }
 
     async fn discover(
         &self,
+        _cx: &dyn ConnectorContext,
         _connection: &Config,
         _source: &Config,
     ) -> Result<Discovery, ConnectorError> {
@@ -591,11 +601,15 @@ impl SourceConnector for MockConnector {
                 (!schema.dropped).then(|| schema.desc(table))
             })
             .collect();
-        Ok(Discovery { tables })
+        Ok(Discovery {
+            tables,
+            ..Default::default()
+        })
     }
 
     async fn upstream_frontier(
         &self,
+        _cx: &dyn ConnectorContext,
         _connection: &Config,
         _source: &Config,
     ) -> Result<Offset, ConnectorError> {
@@ -751,6 +765,21 @@ impl SourceReader for MockReader {
         Ok(self.upstream.frontier())
     }
 
+    async fn revalidate(&self) -> Result<(), ConnectorError> {
+        self.read()?;
+        let state = self.upstream.lock();
+        let current = state.frontier();
+        for (reference, (id, _)) in &self.tables {
+            let dropped = state
+                .table(reference)
+                .map_or(true, |table| state.schema_at(table, current).dropped);
+            if dropped {
+                return Err(self.dropped(*id));
+            }
+        }
+        Ok(())
+    }
+
     async fn snapshot(
         &self,
         tables: &[SnapshotTable],
@@ -806,7 +835,11 @@ impl SourceReader for MockReader {
         Ok(())
     }
 
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
         let mut skip_first = self.fault == Some(Fault::ResumeGap) && self.resuming(from);
         let mut declared: BTreeMap<TableId, Vec<Column>> = self.tables.values().cloned().collect();
         let mut cursor = from;

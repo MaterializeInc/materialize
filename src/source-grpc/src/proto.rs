@@ -14,11 +14,13 @@
 //! the contract is for Materialize's writers to check, as for any connector.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time;
 
 use mz_source_sdk::catalog::{
     ChangeShape as SdkChangeShape, Column as SdkColumn, Details as SdkDetails, Discovery,
-    TableDesc as SdkTableDesc, TableRef as SdkTableRef,
+    ExcludedColumn as SdkExcludedColumn, TableDesc as SdkTableDesc, TableRef as SdkTableRef,
+    UnavailableTable as SdkUnavailableTable,
 };
 use mz_source_sdk::config::{
     Config as SdkConfig, ConfigValue as SdkConfigValue, GcpConnection as SdkGcpConnection,
@@ -30,8 +32,8 @@ use mz_source_sdk::types::{
     Timestamp as SdkTimestamp, Value as SdkValue,
 };
 use mz_source_sdk::{
-    Capabilities, Change as SdkChange, ChangeKind, ConnectorError, ConnectorInfo as SdkInfo,
-    ErrorKind as SdkErrorKind, ErrorScope, OpenRequest as SdkOpenRequest,
+    Capabilities, Change as SdkChange, ChangeKind, ConnectorContext, ConnectorError,
+    ConnectorInfo as SdkInfo, ErrorKind as SdkErrorKind, ErrorScope, OpenRequest as SdkOpenRequest,
     OptionSpec as SdkOptionSpec, ReaderTable as SdkReaderTable, SnapshotMode as SdkSnapshotMode,
     SnapshotTable as SdkSnapshotTable, TableId,
 };
@@ -49,7 +51,7 @@ pub use generated::*;
 
 /// The protocol revisions of package `v1` this crate speaks, inclusive.
 pub const MIN_VERSION: u32 = 1;
-pub const MAX_VERSION: u32 = 1;
+pub const MAX_VERSION: u32 = 2;
 
 /// The request header that carries the negotiated revision.
 pub const VERSION_HEADER: &str = "materialize-protocol-version";
@@ -172,6 +174,7 @@ impl From<&SdkInfo> for ConnectorInfo {
             }
             .into(),
             read_only_safe: info.capabilities.read_only_safe,
+            prefers_single_replica: info.capabilities.prefers_single_replica,
             connection_options: options(&info.connection_options),
             source_options: options(&info.source_options),
             table_options: options(&info.table_options),
@@ -199,6 +202,7 @@ impl TryFrom<ConnectorInfo> for SdkInfo {
             capabilities: Capabilities {
                 snapshot,
                 read_only_safe: info.read_only_safe,
+                prefers_single_replica: info.prefers_single_replica,
             },
             connection_options: decode_all(info.connection_options)?,
             source_options: decode_all(info.source_options)?,
@@ -446,10 +450,61 @@ impl TryFrom<TableDesc> for SdkTableDesc {
     }
 }
 
-/// Decodes the tables of a [`DiscoverResponse`].
-pub fn discovery(tables: Vec<TableDesc>) -> Result<Discovery, DecodeError> {
+impl From<&Discovery> for DiscoverResponse {
+    fn from(discovery: &Discovery) -> Self {
+        DiscoverResponse {
+            error: None,
+            tables: discovery.tables.iter().map(TableDesc::from).collect(),
+            excluded_columns: discovery
+                .excluded_columns
+                .iter()
+                .map(|excluded| ExcludedColumn {
+                    table: Some((&excluded.table).into()),
+                    column: excluded.column.clone(),
+                    reason: excluded.reason.clone(),
+                })
+                .collect(),
+            unavailable: discovery
+                .unavailable
+                .iter()
+                .map(|unavailable| UnavailableTable {
+                    reference: Some((&unavailable.reference).into()),
+                    reason: unavailable.reason.clone(),
+                    hint: unavailable.hint.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Decodes a successful [`DiscoverResponse`].
+pub fn discovery(response: DiscoverResponse) -> Result<Discovery, DecodeError> {
+    let reference =
+        |reference: Option<TableRef>| required(reference, "table reference").map(SdkTableRef::from);
     Ok(Discovery {
-        tables: decode_all(tables)?,
+        tables: decode_all(response.tables)?,
+        excluded_columns: response
+            .excluded_columns
+            .into_iter()
+            .map(|excluded| {
+                Ok(SdkExcludedColumn {
+                    table: reference(excluded.table)?,
+                    column: excluded.column,
+                    reason: excluded.reason,
+                })
+            })
+            .collect::<Result<_, DecodeError>>()?,
+        unavailable: response
+            .unavailable
+            .into_iter()
+            .map(|unavailable| {
+                Ok(SdkUnavailableTable {
+                    reference: reference(unavailable.reference)?,
+                    reason: unavailable.reason,
+                    hint: unavailable.hint,
+                })
+            })
+            .collect::<Result<_, DecodeError>>()?,
     })
 }
 
@@ -462,6 +517,7 @@ impl From<&SdkReaderTable> for ReaderTable {
             shape: Some((&table.shape).into()),
             details: Some((&table.details).into()),
             options: Some((&table.options).into()),
+            ingested: table.ingested.clone(),
         }
     }
 }
@@ -478,6 +534,7 @@ impl TryFrom<ReaderTable> for SdkReaderTable {
         Ok(SdkReaderTable {
             id: TableId(table.id),
             reference: desc.reference,
+            ingested: table.ingested,
             columns: desc.columns,
             shape: desc.shape,
             details: desc.details,
@@ -496,15 +553,17 @@ impl From<&SdkOpenRequest> for Reader {
     }
 }
 
-impl TryFrom<Reader> for SdkOpenRequest {
-    type Error = DecodeError;
-    fn try_from(reader: Reader) -> Result<Self, DecodeError> {
-        Ok(SdkOpenRequest {
-            connection: reader.connection.unwrap_or_default().try_into()?,
-            source: reader.source.unwrap_or_default().try_into()?,
-            tables: decode_all(reader.tables)?,
-        })
-    }
+/// Decodes a [`Reader`] into the request that opens it, with the server's `context`.
+pub fn open_request(
+    reader: Reader,
+    context: Arc<dyn ConnectorContext>,
+) -> Result<SdkOpenRequest, DecodeError> {
+    Ok(SdkOpenRequest {
+        context,
+        connection: reader.connection.unwrap_or_default().try_into()?,
+        source: reader.source.unwrap_or_default().try_into()?,
+        tables: decode_all(reader.tables)?,
+    })
 }
 
 impl From<&SdkSnapshotTable> for SnapshotTable {
@@ -691,6 +750,7 @@ impl From<&ConnectorError> for Error {
     fn from(error: &ConnectorError) -> Self {
         let kind = match error.kind() {
             SdkErrorKind::Definite => ErrorKind::Definite,
+            SdkErrorKind::Internal => ErrorKind::Internal,
             SdkErrorKind::Transient | SdkErrorKind::ContractViolation => ErrorKind::Transient,
         };
         Error {
@@ -712,6 +772,7 @@ impl From<Error> for ConnectorError {
     fn from(error: Error) -> Self {
         let mut out = match ErrorKind::try_from(error.kind) {
             Ok(ErrorKind::Definite) => ConnectorError::definite(error.message),
+            Ok(ErrorKind::Internal) => ConnectorError::internal(error.message),
             Ok(ErrorKind::Transient | ErrorKind::Unspecified) | Err(_) => {
                 ConnectorError::transient(error.message)
             }
