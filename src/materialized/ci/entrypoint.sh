@@ -94,7 +94,11 @@ if ! is_truthy "${MZ_NO_BUILTIN_CONSOLE:-0}"; then
 fi
 
 if [[ ! -f /mzdata/environment-id ]]; then
-  echo "docker-container-$(cat /proc/sys/kernel/random/uuid)-0" > /mzdata/environment-id
+  # Write environment ID atomatically and durably
+  echo "docker-container-$(cat /proc/sys/kernel/random/uuid)-0" > /mzdata/environment-id.tmp
+  sync /mzdata/environment-id.tmp
+  mv /mzdata/environment-id.tmp /mzdata/environment-id
+  sync /mzdata
 fi
 
 # We pass default arguments as environment variables, and only if those
