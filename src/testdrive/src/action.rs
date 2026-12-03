@@ -85,6 +85,7 @@ mod set;
 mod skip_end;
 mod skip_if;
 mod sleep;
+mod spanner;
 mod sql;
 mod sql_server;
 mod version_check;
@@ -208,6 +209,13 @@ pub struct Config {
     pub fivetran_destination_url: String,
     /// Directory that is accessible to the Fivetran Destination.
     pub fivetran_destination_files_path: String,
+
+    // === Spanner options. ===
+    /// The gRPC address of the Spanner emulator, as `host:port`.
+    pub spanner_emulator_host: String,
+    /// The address of the Spanner emulator's REST gateway, which serves the
+    /// instance and database admin APIs, as `host:port`.
+    pub spanner_emulator_rest_host: String,
 }
 
 pub struct MaterializeState {
@@ -314,6 +322,7 @@ pub struct State {
     mysql_clients: BTreeMap<String, mysql_async::Conn>,
     postgres_clients: BTreeMap<String, tokio_postgres::Client>,
     sql_server_clients: BTreeMap<String, mz_sql_server_util::Client>,
+    spanner_databases: BTreeMap<String, spanner::SpannerDatabase>,
     /// Tasks spawned by `postgres-execute background=true`. Joined at the end
     /// of the file so their failures fail the test.
     background_tasks: Vec<BackgroundTask>,
@@ -458,6 +467,10 @@ impl State {
         self.cmd_vars.insert(
             "testdrive.fivetran-destination-files-path".into(),
             self.fivetran_destination_files_path.clone(),
+        );
+        self.cmd_vars.insert(
+            "testdrive.spanner-emulator-host".into(),
+            self.config.spanner_emulator_host.clone(),
         );
 
         for (key, value) in env::vars() {
@@ -1050,6 +1063,9 @@ impl Run for PosCommand {
                     "schema-registry-wait" => schema_registry::run_wait(builtin, state).await,
                     "skip-if" => skip_if::run_skip_if(builtin, state).await,
                     "skip-end" => skip_end::run_skip_end(),
+                    "spanner-connect" => spanner::run_connect(builtin, state).await,
+                    "spanner-ddl" => spanner::run_ddl(builtin, state).await,
+                    "spanner-execute" => spanner::run_execute(builtin, state).await,
                     "sql-server-connect" => sql_server::run_connect(builtin, state).await,
                     "sql-server-execute" => sql_server::run_execute(builtin, state).await,
                     "sql-server-set-from-sql" => sql_server::run_set_from_sql(builtin, state).await,
@@ -1326,6 +1342,7 @@ pub async fn create_state(
         mysql_clients: BTreeMap::new(),
         postgres_clients: BTreeMap::new(),
         sql_server_clients: BTreeMap::new(),
+        spanner_databases: BTreeMap::new(),
         background_tasks: Vec::new(),
 
         // === Fivetran state. ===
