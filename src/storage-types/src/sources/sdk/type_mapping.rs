@@ -218,6 +218,7 @@ impl OutputColumn {
     /// Pushes `value`, a value of [`Self::upstream_type`], as a datum of [`Self::column_type`].
     ///
     /// On error the packer may hold a partial datum, so the caller must discard the row.
+    #[inline]
     pub fn push_value(&self, packer: &mut RowPacker, value: &Value) -> Result<(), ConvertError> {
         if let Value::Null = value {
             if !self.column_type.nullable {

@@ -876,6 +876,7 @@ impl Projection {
 
     /// The value of ingested column `index` in a row in the declared schema, which
     /// [`Projection::apply`] would copy. The row must have passed a checker.
+    #[inline]
     pub fn value<'a>(&self, row: &'a Row, index: usize) -> &'a Value {
         &row.0[self.positions[index]]
     }
