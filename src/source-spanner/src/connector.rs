@@ -111,7 +111,9 @@ fn connector_info() -> ConnectorInfo {
                      `roles/spanner.databaseReader` role. To detect tables that are dropped and \
                      recreated upstream, it also needs the `spanner.databaseOperations.list` \
                      permission on the instance, for example through the `roles/spanner.viewer` \
-                     role. {auth_rule}"
+                     role. Create the secret with `decode('<base64 of the key file>', 'base64')`: \
+                     the key as a string literal fails with \"could not evaluate secret value\". \
+                     {auth_rule}"
                 ),
             ),
             OptionSpec::new(
