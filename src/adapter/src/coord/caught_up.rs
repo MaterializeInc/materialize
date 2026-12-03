@@ -377,7 +377,7 @@ impl StabilityGate {
             let observation = observe_stability(&replica_health, now, stability_period_ms);
             if let Some(reason) = observation.blocked_by {
                 all_ready = false;
-                tracing::info!(
+                tracing::debug!(
                     %cluster_id,
                     ?reason,
                     replicas = ?health,
