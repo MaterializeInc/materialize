@@ -608,7 +608,7 @@ def workflow_fenced_writer(c: Composition) -> None:
             "mz-frontier": current["summary"]["mz-frontier"],
             "mz-sink-version": "999",
         },
-        error_pattern=r"another writer|Fenced off",
+        error_pattern=r"another writer with version",
     )
 
 
@@ -746,11 +746,12 @@ def _assert_forged_snapshot_suspends(
             raise AssertionError(f"sink not stalled: status={status!r} error={error!r}")
         time.sleep(1)
 
-    # A restart reads the same forged snapshot, so the sink must not restart.
+    # A restarted sink suspends from its startup check, without the commit context.
     logs = c.invoke("logs", "materialized", capture=True)
     assert re.search(
-        rf"suspending \S+ because of: .*({error_pattern})", logs.stdout
-    ), "sink dataflow was not suspended"
+        rf"suspending \S+ because of: .*failed to commit batch.*({error_pattern})",
+        logs.stdout,
+    ), "commit operator did not suspend the sink dataflow"
 
 
 def workflow_prefix_writer(c: Composition) -> None:
