@@ -1490,3 +1490,70 @@ SELECT u FROM t_uint_cast WHERE u::int2 = 5::int2
 
 query error "3000000000" uint2 out of range
 SELECT u FROM t_uint_cast WHERE u::uint2 = 5::uint2
+
+# Numeric and float literals compared with an integer key use the index if they are integral, and
+# cannot match otherwise. See `MirScalarExpr::exact_integer_cast_preimage`.
+
+statement ok
+CREATE TABLE t_int_lit (s int2, i int4, b int8)
+
+statement ok
+INSERT INTO t_int_lit VALUES (0, 0, 0), (5, 5, 5), (-5, -5, -5), (32767, 2147483647, 9007199254740993), (NULL, NULL, NULL)
+
+statement ok
+CREATE INDEX t_int_lit_i ON t_int_lit (i)
+
+statement ok
+CREATE INDEX t_int_lit_s_b ON t_int_lit (s, b)
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT i FROM t_int_lit WHERE i IN (5.0, -5.000, 5.5, 2147483648.0) OR i = 2147483647::float8 OR i = '-0'::float8
+----
+Explained Query (fast path):
+  Project (#0{i})
+    ReadIndex on=materialize.public.t_int_lit t_int_lit_i=[lookup values=[(0); (5); (-5); (2147483647)]]
+
+Used Indexes:
+  - materialize.public.t_int_lit_i (lookup)
+
+Target cluster: quickstart
+
+EOF
+
+query I rowsort
+SELECT i FROM t_int_lit WHERE i IN (5.0, -5.000, 5.5, 2147483648.0) OR i = 2147483647::float8 OR i = '-0'::float8
+----
+-5
+0
+5
+2147483647
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT i FROM t_int_lit WHERE i IN (5.4, -4.6, 2147483647.4, 1e20, 'NaN'::numeric) OR i = 'NaN'::float8 OR i = 'Infinity'::float8 OR (i = 5.0 AND i = 6)
+----
+Explained Query (fast path):
+  Constant <empty>
+
+Target cluster: quickstart
+
+EOF
+
+query II rowsort
+SELECT s, b FROM t_int_lit WHERE s = 32767::float4 AND b = 9007199254740993.0
+----
+32767  9007199254740993
+
+# Several bigints share one double, so this must not become a lookup of 9007199254740992.
+query II rowsort
+SELECT s, b FROM t_int_lit WHERE s = 32767::float4 AND b = 9007199254740992::float8
+----
+32767  9007199254740993
+
+# Errors of the cast's input must not disappear with an impossible or contradicting equality.
+query error division by zero
+SELECT s FROM t_int_lit WHERE (10 / s)::numeric = 1.5
+
+query error division by zero
+SELECT s FROM t_int_lit WHERE ((10 / s)::numeric = 1.0 AND 10 / s = 2) OR s = 5
