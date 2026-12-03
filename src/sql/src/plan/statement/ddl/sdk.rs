@@ -166,16 +166,7 @@ pub(crate) fn plan_value(
     origin: Origin,
     value: WithOptionValue<Aug>,
 ) -> Result<SdkOptionValue, PlanError> {
-    if spec.unsafe_only && origin == Origin::New && !catalog.system_vars().allow_unsafe() {
-        return Err(PlanError::SourceConnector {
-            message: format!("option {} is only available in unsafe mode", spec.name),
-            detail: Some(
-                "The option is meant only for internal development and testing of Materialize."
-                    .into(),
-            ),
-            hint: None,
-        });
-    }
+    check_unsafe_only(spec, origin, catalog.system_vars().allow_unsafe())?;
     let planned = match spec.ty {
         OptionType::Text => String::try_from_value(value).map(SdkOptionValue::Text),
         OptionType::Int => i64::try_from_value(value).map(SdkOptionValue::Int),
@@ -193,6 +184,25 @@ pub(crate) fn plan_value(
         option_name: spec.name.clone(),
         err: Box::new(err),
     })
+}
+
+/// Rejects an unsafe-only option in a new statement outside unsafe mode.
+fn check_unsafe_only(
+    spec: &OptionSpec,
+    origin: Origin,
+    allow_unsafe: bool,
+) -> Result<(), PlanError> {
+    if spec.unsafe_only && origin == Origin::New && !allow_unsafe {
+        return Err(PlanError::SourceConnector {
+            message: format!("option {} is only available in unsafe mode", spec.name),
+            detail: Some(
+                "The option is meant only for internal development and testing of Materialize."
+                    .into(),
+            ),
+            hint: None,
+        });
+    }
+    Ok(())
 }
 
 /// Checks `options` against `connector`'s specs for `scope` and returns them with defaults
@@ -430,6 +440,32 @@ mod tests {
             options.clone(),
         );
         assert_eq!(finished.unwrap(), options);
+    }
+
+    /// These options reach arbitrary hosts or turn off TLS, and the `grpc` connector cannot be
+    /// created without its `URL`.
+    #[mz_ore::test]
+    fn endpoint_options_need_unsafe_mode_in_new_statements() {
+        let grpc = lookup_connector("grpc").unwrap();
+        for (connector, name) in [
+            (spanner(), "EMULATOR HOST"),
+            (grpc, "URL"),
+            (grpc, "INSECURE"),
+        ] {
+            let name = SdkOptionName::new(name).unwrap();
+            let spec = spec(connector, OptionScope::Connection, &name).unwrap();
+            let error = check_unsafe_only(spec, Origin::New, false).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("option {name} is only available in unsafe mode")
+            );
+            check_unsafe_only(spec, Origin::New, true).unwrap();
+            // Re-planning at boot must not break an object created in unsafe mode.
+            check_unsafe_only(spec, Origin::Stored, false).unwrap();
+        }
+        let name = SdkOptionName::new("CREDENTIALS").unwrap();
+        let credentials = spec(spanner(), OptionScope::Connection, &name).unwrap();
+        check_unsafe_only(credentials, Origin::New, false).unwrap();
     }
 
     #[mz_ore::test]
