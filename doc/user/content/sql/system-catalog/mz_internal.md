@@ -835,8 +835,6 @@ The view is defined as the transitive closure of [`mz_object_dependencies`](#mz_
 
 ## `mz_notices`
 
-{{< public-preview />}}
-
 The `mz_notices` view contains a list of currently active notices emitted by the
 system. The view can be accessed by Materialize _superusers_.
 
@@ -862,8 +860,6 @@ system. The view can be accessed by Materialize _superusers_.
 <!-- RELATION_SPEC_UNDOCUMENTED mz_internal.mz_optimizer_notices -->
 
 ## `mz_notices_redacted`
-
-{{< public-preview />}}
 
 The `mz_notices_redacted` view contains a redacted list of currently active
 optimizer notices emitted by the system. The view can be accessed by Materialize
