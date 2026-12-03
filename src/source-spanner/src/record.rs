@@ -133,9 +133,23 @@ impl RowParser {
     }
 
     fn parse_json(&mut self, text: &str) -> Result<Vec<Record>, Error> {
+        if let Ok(records) = serde_json::from_str(text) {
+            return self.json_records(records);
+        }
+        // The typed pass rejects invalid JSON, repeated fields and list fields
+        // that hold neither an array nor an object. A tree takes the last of
+        // repeated fields and lets `normalize` empty the lists.
+        let mut tree: JsonValue = serde_json::from_str(text).map_err(invalid_record)?;
+        normalize(&mut tree);
+        let text = tree.to_string();
+        let records = serde_json::from_str(&text).map_err(invalid_record)?;
+        self.json_records(records)
+    }
+
+    fn json_records(&mut self, records: List<JsonChangeRecord>) -> Result<Vec<Record>, Error> {
         let mut out = Vec::new();
-        for record in json_items::<JsonChangeRecord>(Some(text))? {
-            for d in json_items::<JsonDataRecord>(record.data_change_record.map(RawValue::get))? {
+        for record in records {
+            for d in record.data_change_record.into_iter().flatten() {
                 let raw = RawData {
                     commit_timestamp: d.commit_timestamp.0,
                     server_transaction_id: d.server_transaction_id.0,
@@ -149,15 +163,13 @@ impl RowParser {
                 };
                 out.push(Record::Data(self.data_record(raw)?));
             }
-            for h in json_items::<JsonHeartbeat>(record.heartbeat_record.map(RawValue::get))? {
+            for h in record.heartbeat_record.into_iter().flatten() {
                 out.push(Record::Heartbeat(timestamp(h.timestamp.0, "timestamp")?));
             }
-            let children = record.child_partitions_record.map(RawValue::get);
-            for c in json_items::<JsonChildPartitions>(children)? {
+            for c in record.child_partitions_record.into_iter().flatten() {
                 let start = timestamp(c.start_timestamp.0, "start_timestamp")?;
                 let mut tokens = Vec::new();
-                let partitions = c.child_partitions.map(RawValue::get);
-                for child in json_items::<JsonChildPartition>(partitions)? {
+                for child in c.child_partitions.into_iter().flatten() {
                     tokens.push(Arc::from(string(child.token.0, "token")?));
                 }
                 out.push(Record::ChildPartitions { start, tokens });
@@ -313,14 +325,14 @@ struct RawData<'a> {
     table_name: Option<Cow<'a, str>>,
     value_capture_type: Option<Cow<'a, str>>,
     mod_type: Option<Cow<'a, str>>,
-    column_types: Lists<'a>,
-    mods: Lists<'a>,
+    column_types: Lists<'a, JsonColumn<'a>>,
+    mods: Lists<'a, JsonMod<'a>>,
 }
 
 /// A list field of a data change record, not yet read.
-enum Lists<'a> {
+enum Lists<'a, T> {
     Proto(Option<&'a SpannerValue>, Option<ProtoField>, ProtoLayout),
-    Json(Option<&'a RawValue>),
+    Json(Option<List<T>>),
 }
 
 /// One entry of a record's `column_types`.
@@ -338,9 +350,9 @@ struct RawMod<'a> {
     new_values: Option<JsonText<'a>>,
 }
 
-impl<'a> Lists<'a> {
-    fn columns(&self) -> Result<Vec<RawColumn<'a>>, Error> {
-        match *self {
+impl<'a> Lists<'a, JsonColumn<'a>> {
+    fn columns(self) -> Result<Vec<RawColumn<'a>>, Error> {
+        match self {
             Lists::Proto(value, field, p) => Ok(proto_items(value, field)
                 .map(|c| RawColumn {
                     name: proto_str(c, p.column[0]),
@@ -349,8 +361,9 @@ impl<'a> Lists<'a> {
                     is_key: proto_field(c, p.column[3]).and_then(|k| k.as_bool()) == Some(true),
                 })
                 .collect()),
-            Lists::Json(raw) => json_items::<JsonColumn>(raw.map(RawValue::get))?
+            Lists::Json(list) => list
                 .into_iter()
+                .flatten()
                 .map(|c| {
                     Ok(RawColumn {
                         name: c.name.0,
@@ -362,17 +375,20 @@ impl<'a> Lists<'a> {
                 .collect(),
         }
     }
+}
 
-    fn mods(&self) -> Result<Vec<RawMod<'a>>, Error> {
-        match *self {
+impl<'a> Lists<'a, JsonMod<'a>> {
+    fn mods(self) -> Result<Vec<RawMod<'a>>, Error> {
+        match self {
             Lists::Proto(value, field, p) => Ok(proto_items(value, field)
                 .map(|m| RawMod {
                     keys: proto_json(m, p.mods[0]),
                     new_values: proto_json(m, p.mods[1]),
                 })
                 .collect()),
-            Lists::Json(raw) => json_items::<JsonMod>(raw.map(RawValue::get))?
+            Lists::Json(list) => list
                 .into_iter()
+                .flatten()
                 .map(|m| {
                     Ok(RawMod {
                         keys: m.keys.map(JsonText::from_raw).transpose()?,
@@ -809,27 +825,80 @@ fn proto_json(v: &SpannerValue, field: Option<ProtoField>) -> Option<JsonText<'_
     })
 }
 
-/// The items of JSON text: the elements of an array, or an object itself.
-/// Other values have none, and elements that are not objects read as
-/// objects without fields.
-fn json_items<'a, T: Deserialize<'a> + Default>(text: Option<&'a str>) -> Result<Vec<T>, Error> {
-    let Some(text) = text else {
-        return Ok(Vec::new());
-    };
-    match text.trim_start().as_bytes().first() {
-        Some(b'[') => {
-            let items: Vec<Item<T>> = serde_json::from_str(text).map_err(invalid_record)?;
-            Ok(items.into_iter().map(|item| item.0).collect())
+/// A list field: the elements of an array, or an object itself. Elements
+/// that are not objects read as objects without fields. Other values fail
+/// the parse, because under `serde_json`'s `arbitrary_precision`,
+/// `deserialize_any` visits a number as a map.
+struct List<T>(Vec<T>);
+
+impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for List<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_struct("List", &[], ListVisitor(PhantomData))
+    }
+}
+
+impl<T> IntoIterator for List<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+struct ListVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de> + Default> Visitor<'de> for ListVisitor<T> {
+    type Value = List<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an array or an object")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(Item(item)) = seq.next_element()? {
+            items.push(item);
         }
-        Some(b'{') => Ok(vec![serde_json::from_str(text).map_err(invalid_record)?]),
-        _ => {
-            serde_json::from_str::<IgnoredAny>(text).map_err(invalid_record)?;
-            Ok(Vec::new())
+        Ok(List(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map)).map(|item| List(vec![item]))
+    }
+}
+
+/// Empties the list fields of a change record tree that hold neither an
+/// array nor an object, which [`List`] rejects and which have no items.
+fn normalize(records: &mut JsonValue) {
+    for record in list_items(Some(records)) {
+        for d in list_items(record.get_mut("data_change_record")) {
+            list_items(d.get_mut("column_types"));
+            list_items(d.get_mut("mods"));
+        }
+        list_items(record.get_mut("heartbeat_record"));
+        for c in list_items(record.get_mut("child_partitions_record")) {
+            list_items(c.get_mut("child_partitions"));
         }
     }
 }
 
-/// An array element of [`json_items`].
+/// Empties `list` if it is neither an array nor an object, and returns its
+/// items.
+fn list_items(list: Option<&mut JsonValue>) -> &mut [JsonValue] {
+    let Some(list) = list else {
+        return &mut [];
+    };
+    if !list.is_array() && !list.is_object() {
+        *list = JsonValue::Array(Vec::new());
+    }
+    match list {
+        JsonValue::Array(items) => items,
+        object => std::slice::from_mut(object),
+    }
+}
+
+/// An array element of a [`List`].
 struct Item<T>(T);
 
 impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Item<T> {
@@ -900,11 +969,11 @@ fn json_u64(raw: Option<&RawValue>) -> Option<u64> {
 #[derive(Default, Deserialize)]
 struct JsonChangeRecord<'a> {
     #[serde(borrow)]
-    data_change_record: Option<&'a RawValue>,
+    data_change_record: Option<List<JsonDataRecord<'a>>>,
     #[serde(borrow)]
-    heartbeat_record: Option<&'a RawValue>,
+    heartbeat_record: Option<List<JsonHeartbeat<'a>>>,
     #[serde(borrow)]
-    child_partitions_record: Option<&'a RawValue>,
+    child_partitions_record: Option<List<JsonChildPartitions<'a>>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -924,9 +993,9 @@ struct JsonDataRecord<'a> {
     #[serde(default, borrow)]
     mod_type: JsonString<'a>,
     #[serde(borrow)]
-    column_types: Option<&'a RawValue>,
+    column_types: Option<List<JsonColumn<'a>>>,
     #[serde(borrow)]
-    mods: Option<&'a RawValue>,
+    mods: Option<List<JsonMod<'a>>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -960,7 +1029,7 @@ struct JsonChildPartitions<'a> {
     #[serde(default, borrow)]
     start_timestamp: JsonString<'a>,
     #[serde(borrow)]
-    child_partitions: Option<&'a RawValue>,
+    child_partitions: Option<List<JsonChildPartition<'a>>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1278,6 +1347,32 @@ mod tests {
             assert_eq!(*start, parse_offset("2026-12-03T05:41:15Z").unwrap());
             assert_eq!(tokens, &[Arc::from("a"), Arc::from("b")]);
         }
+    }
+
+    #[test] // allow(test-attribute)
+    fn postgres_records_read_as_a_json_tree_would() {
+        const TS: &str = "2026-12-03T05:41:14Z";
+        let ts = parse_offset(TS).unwrap();
+        let mut parser = parser(Dialect::PostgreSql);
+        let mut parse = |text: String| parser.parse(&[SpannerValue::from(text)], None);
+        let repeated = format!(r#"{{"timestamp": "x", "timestamp": "{TS}"}}"#);
+        let got = parse(format!(r#"{{"heartbeat_record": {repeated}}}"#)).unwrap();
+        let [Record::Heartbeat(t)] = &got[..] else {
+            panic!("not a heartbeat: {got:?}");
+        };
+        assert_eq!(*t, ts, "a repeated field keeps its last value");
+        for list in ["5", "1.5", "\"x\"", "true", "null"] {
+            assert!(parse(list.into()).unwrap().is_empty(), "{list}");
+            let got = parse(format!(r#"{{"heartbeat_record": {list}}}"#));
+            assert!(got.unwrap().is_empty(), "{list}");
+            let children = format!(r#"{{"start_timestamp": "{TS}", "child_partitions": {list}}}"#);
+            let got = parse(format!(r#"{{"child_partitions_record": {children}}}"#)).unwrap();
+            let [Record::ChildPartitions { start, tokens }] = &got[..] else {
+                panic!("not child partitions: {got:?}");
+            };
+            assert_eq!((*start, tokens.len()), (ts, 0), "a list holding {list}");
+        }
+        assert!(parse(r#"{"heartbeat_record": {"#.into()).is_err());
     }
 
     #[test] // allow(test-attribute)
