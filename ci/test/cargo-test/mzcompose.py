@@ -37,6 +37,7 @@ from materialize.mzcompose.services.minio import Minio
 from materialize.mzcompose.services.mysql import MySql
 from materialize.mzcompose.services.postgres import Postgres
 from materialize.mzcompose.services.schema_registry import SchemaRegistry
+from materialize.mzcompose.services.spanner_emulator import SpannerEmulator
 from materialize.rustc_flags import Sanitizer
 from materialize.util import PropagatingThread
 from materialize.xcompile import Arch, target
@@ -70,6 +71,7 @@ SERVICES = [
         ports=["40111:10000"],
         allow_host_ports=True,
     ),
+    SpannerEmulator(),
     MzComposeService(
         "clusterd", {"mzbuild": "clusterd"}
     ),  # Only to download the binary
@@ -119,6 +121,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         c.metadata_store(),
         "minio",
         "azurite",
+        "spanner-emulator",
     )
     # Heads up: this intentionally runs on the host rather than in a Docker
     # image. See database-issues#3739.
@@ -149,6 +152,8 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         MZ_S3_UPLOADER_TEST_S3_BUCKET="mz-test-1d-lifecycle-delete",
         MZ_PERSIST_EXTERNAL_STORAGE_TEST_AZURE_CONTAINER="mz-test-azure",
         MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL=metadata_backend_url,
+        SPANNER_EMULATOR_HOST=f"localhost:{c.port('spanner-emulator', 9010)}",
+        SPANNER_EMULATOR_REST_HOST=f"localhost:{c.port('spanner-emulator', 9020)}",
     )
     if persist_gcs_bucket:
         env["MZ_PERSIST_EXTERNAL_STORAGE_TEST_GCS_BUCKET"] = persist_gcs_bucket

@@ -253,4 +253,4 @@ is needed.
 | `Value` has no total order and `Offset` has no `next` or `prev` | Add small local helpers until the SDK has them |
 | Connectors coalesced each offset themselves | Not needed: per `ChangeWriter`, the last change per key at an offset wins. Order deterministically |
 | `read_table` reused the connector's decoding, so shared bugs passed | Read with separate code. The kit now compares `read_table` with the applied mutations |
-| Env-gated tests skip silently. As of 2026-12-03 no CI job sets `SPANNER_EMULATOR_HOST`, so the Spanner suite never runs in CI | Start the upstream in `ci/test/cargo-test/mzcompose.py` |
+| Env-gated tests skip silently, so a suite CI never runs looks green | Start the upstream in `ci/test/cargo-test/mzcompose.py`, export its address, and fail instead of skipping when `CI` is set, as the Spanner suite does |
