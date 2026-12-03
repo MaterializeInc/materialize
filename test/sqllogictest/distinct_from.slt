@@ -173,3 +173,77 @@ false
 
 statement ok
 DROP TABLE idf_bug
+
+# `IS NOT DISTINCT FROM` between join inputs plans as an equi-join, whose keys
+# match NULL with NULL.
+
+statement ok
+CREATE TABLE indf_l (id int, k int, x int)
+
+statement ok
+CREATE TABLE indf_r (id int, k bigint, x int)
+
+statement ok
+INSERT INTO indf_l VALUES (1, 1, 1), (2, 2, NULL), (3, NULL, 3), (4, NULL, NULL), (5, 5, 5)
+
+statement ok
+INSERT INTO indf_r VALUES (1, 1, 1), (2, 2, 2), (3, NULL, 3), (4, NULL, NULL), (5, 3, NULL)
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT l.id, r.id FROM indf_l l JOIN indf_r r ON l.k IS NOT DISTINCT FROM r.k AND l.x IS NOT DISTINCT FROM r.x
+----
+Explained Query:
+  Project (#0{id}, #3{id})
+    Join on=(#2{x} = #5{x} AND #4{k} = integer_to_bigint(#1{k})) type=differential
+      ArrangeBy keys=[[integer_to_bigint(#1{k}), #2{x}]]
+        ReadStorage materialize.public.indf_l
+      ArrangeBy keys=[[#1{k}, #2{x}]]
+        ReadStorage materialize.public.indf_r
+
+Source materialize.public.indf_l
+Source materialize.public.indf_r
+
+Target cluster: quickstart
+
+EOF
+
+query II rowsort
+SELECT l.id, r.id FROM indf_l l JOIN indf_r r ON l.k IS NOT DISTINCT FROM r.k
+----
+1  1
+2  2
+3  3
+3  4
+4  3
+4  4
+
+query II rowsort
+SELECT l.id, r.id FROM indf_l l LEFT JOIN indf_r r ON l.k IS NOT DISTINCT FROM r.k AND l.x IS NOT DISTINCT FROM r.x
+----
+1  1
+2  NULL
+3  3
+4  4
+5  NULL
+
+# A runtime constant must not become a join key, because it can be NULL. Here
+# `current_schema()` is NULL.
+
+statement ok
+SET search_path = nonexistent
+
+query II rowsort
+SELECT l.id, r.id FROM public.indf_l l, public.indf_r r WHERE l.k::text IS NOT DISTINCT FROM current_schema() AND r.id = 1
+----
+3  1
+4  1
+
+query II rowsort
+SELECT l.id, r.id FROM public.indf_l l, public.indf_r r WHERE (l.k::text = current_schema() OR (l.k IS NULL AND current_schema() IS NULL)) AND r.id = 1
+----
+3  1
+4  1
+
+statement ok
+RESET search_path
