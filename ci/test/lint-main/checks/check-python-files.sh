@@ -23,9 +23,10 @@ if [[ ! "${MZDEV_NO_PYTHON:-}" ]]; then
     ruff_files_list=$(mktemp)
     trap 'rm -f "$python_files_list" "$dbt_files_list" "$ruff_files_list"' EXIT
     # dbt-materialize keeps compatibility with older Python versions and has
-    # its own check below.
+    # its own check below. The Python Source SDK imports grpc and generated
+    # protobuf modules that are not in the repo venv.
     git_files '*.py' \
-        | grep -v -e '^misc/dbt-materialize/' \
+        | grep -v -e '^misc/dbt-materialize/' -e '^misc/source-sdk-python/' \
         > "$python_files_list"
     git_files 'misc/dbt-materialize/*.py' > "$dbt_files_list"
 
