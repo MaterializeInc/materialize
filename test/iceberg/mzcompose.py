@@ -296,6 +296,31 @@ def workflow_restart_nested_column(c: Composition) -> None:
     )
 
 
+def workflow_restart_after_alter_sink(c: Composition) -> None:
+    """A sink restart that is still looking up its as-of when an ALTER SINK
+    arrives must not bring back the definition the ALTER replaced. Here the
+    replaced definition does not match the table's schema, so bringing it back
+    suspends the sink for good."""
+    with c.override(
+        Materialized(
+            depends_on=["minio"],
+            sanity_restart=False,
+            # The second rendering of the sink fails, and the restart that
+            # follows spends 10s looking up its as-of.
+            environment_extra=[
+                "FAILPOINTS=iceberg_sink_creation_error=1*off->1*return->off;sink_frontier_lookup_delay=return(10000)"
+            ],
+        )
+    ):
+        key = _setup(c)
+
+        c.run_testdrive_files(
+            f"--var=s3-access-key={key}",
+            "--var=aws-endpoint=minio:9000",
+            "restart-after-alter-sink.td",
+        )
+
+
 def workflow_alter_table_add_column(c: Composition) -> None:
     """A sink pointed at an Iceberg table whose schema is narrower than the
     sink's input relation must not panic the storage worker. The writer builds
