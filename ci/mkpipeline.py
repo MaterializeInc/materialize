@@ -361,6 +361,13 @@ so it is executed.""",
 
     pipeline = yaml.safe_load(raw)
 
+    if args.pipeline == "deploy" and not os.environ["BUILDKITE_TAG"]:
+        # Only releases are scanned. A skipped step needs no agent and still
+        # satisfies deploy-docker's depends_on.
+        for step in steps(pipeline):
+            if step.get("id") == "deploy-malware-scan":
+                step["skip"] = True
+
     lto = (
         pipeline.get("env", {}).get("CI_LTO", 0) == 1
         or bool(os.environ["BUILDKITE_TAG"])
