@@ -9,22 +9,29 @@
 
 //! Connections to upstreams served by connectors built on `mz-source-sdk`.
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use mz_ore::error::ErrorExt;
 use mz_ore::future::{InTask, OreFutureExt};
 use mz_repr::{CatalogItemId, GlobalId};
 use mz_secrets::SecretsReader;
 use mz_source_sdk::config::{Config, ConfigValue, Secret};
-use mz_source_sdk::{ConnectorError, SourceConnector};
+use mz_source_sdk::{ConnectorContext, ConnectorError, SourceConnector, TaskHandle};
 use serde::{Deserialize, Serialize};
 
 use crate::AlterCompatible;
 use crate::configuration::StorageConfiguration;
 use crate::connections::SecretsReaderExt;
 use crate::controller::AlterError;
+use crate::dyncfgs::ENFORCE_EXTERNAL_ADDRESSES;
 
 /// The options of one scope of an SDK connector, keyed by option name.
 pub type SdkOptions = BTreeMap<String, SdkOptionValue>;
@@ -71,7 +78,8 @@ impl SdkConnection {
         )
         .await
         .map_err(SdkConnectionValidationError::Secrets)?;
-        catch_connector_panic(connector, connector.check_connection(&config))
+        let cx = SdkContext::new(storage_configuration);
+        catch_connector_panic(connector, connector.check_connection(&cx, &config))
             .await
             .map_err(|error| SdkConnectionValidationError::Connector {
                 connector: self.connector.clone(),
@@ -122,27 +130,78 @@ pub async fn resolve_options(
     Ok(config)
 }
 
-/// Awaits a connector future, turning a panic into a
-/// [`ContractViolation`](mz_source_sdk::ErrorKind::ContractViolation), because Materialize's panic
-/// handler would otherwise abort the process.
+/// Awaits a connector future, turning a panic into an
+/// [`Internal`](mz_source_sdk::ErrorKind::Internal) error, because Materialize's panic handler
+/// would otherwise abort the process.
 pub async fn catch_connector_panic<T>(
     connector: &dyn SourceConnector,
-    future: impl std::future::Future<Output = Result<T, ConnectorError>>,
+    future: impl Future<Output = Result<T, ConnectorError>>,
 ) -> Result<T, ConnectorError> {
     match AssertUnwindSafe(future).ore_catch_unwind().await {
         Ok(result) => result,
         Err(panic) => {
-            let message = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "non-string panic payload".into());
             let info = connector.info();
-            Err(ConnectorError::contract_violation(format!(
-                "connector {} {} panicked: {message}",
-                info.name, info.version
+            Err(ConnectorError::internal(format!(
+                "connector {} {} panicked: {}",
+                info.name,
+                info.version,
+                panic_message(&*panic)
             )))
         }
+    }
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".into())
+}
+
+/// The [`ConnectorContext`] Materialize gives connectors.
+#[derive(Debug)]
+pub struct SdkContext {
+    enforce_external_addresses: bool,
+}
+
+impl SdkContext {
+    pub fn new(storage_configuration: &StorageConfiguration) -> Self {
+        SdkContext {
+            enforce_external_addresses: ENFORCE_EXTERNAL_ADDRESSES
+                .get(storage_configuration.config_set()),
+        }
+    }
+}
+
+#[async_trait]
+impl ConnectorContext for SdkContext {
+    async fn check_address(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, ConnectorError> {
+        let ips = mz_ore::netio::resolve_address(host, self.enforce_external_addresses)
+            .await
+            .map_err(|e| {
+                ConnectorError::transient(format!("resolving {host}: {}", e.display_with_causes()))
+            })?;
+        Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
+    }
+
+    fn spawn(&self, name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle {
+        let label = format!("sdk_connector:{name}");
+        let name = name.to_string();
+        let task = async move {
+            // Materialize's panic handler would otherwise abort the process.
+            if let Err(panic) = AssertUnwindSafe(task).ore_catch_unwind().await {
+                tracing::warn!(task = %name, "connector task panicked: {}", panic_message(&*panic));
+            }
+        };
+        TaskHandle::new(mz_ore::task::spawn(|| label, task).abort_on_drop())
     }
 }
 

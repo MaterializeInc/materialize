@@ -79,11 +79,11 @@ INSERT INTO NewValues (id, v) VALUES (2, 'two')
 1 uno
 2 two
 
-# A table the stream does not watch is not offered.
+# A table the stream does not watch is not offered, and the error says why.
 > CREATE SOURCE src_singers FROM SPANNER CONNECTION spanner_conn (CHANGE STREAM = 'cs_singers')
 
 ! CREATE TABLE albums FROM SOURCE src_singers (REFERENCE "Albums")
-contains:not found in source
+contains:upstream table Albums cannot be ingested: change stream cs_singers does not track it
 
 ! CREATE TABLE nope FROM SOURCE src_singers (REFERENCE "NoSuchTable")
 contains:NoSuchTable

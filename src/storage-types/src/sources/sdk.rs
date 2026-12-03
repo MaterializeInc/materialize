@@ -25,7 +25,7 @@ use crate::connections::inline::{
     ReferencedConnection,
 };
 use crate::connections::sdk::{
-    SdkOptions, catch_connector_panic, lookup_connector, resolve_options,
+    SdkContext, SdkOptions, catch_connector_panic, lookup_connector, resolve_options,
 };
 use crate::controller::AlterError;
 use crate::sources::envelope::{KeyEnvelope, NoneEnvelope, UpsertEnvelope, UpsertStyle};
@@ -110,8 +110,8 @@ impl<C: ConnectionAccess> SourceConnection for SdkSourceConnection<C> {
     }
 
     fn prefers_single_replica(&self) -> bool {
-        // v1 runs one reader per source.
-        true
+        mz_source_connectors::connector(&self.connector)
+            .is_none_or(|connector| connector.info().capabilities.prefers_single_replica)
     }
 }
 
@@ -160,9 +160,12 @@ impl SdkSourceConnection<InlinedConnection> {
         let connection =
             resolve_options(&self.connection.options, secrets_reader, InTask::Yes).await?;
         let source = resolve_options(&self.options, secrets_reader, InTask::Yes).await?;
-        let frontier =
-            catch_connector_panic(connector, connector.upstream_frontier(&connection, &source))
-                .await?;
+        let cx = SdkContext::new(storage_configuration);
+        let frontier = catch_connector_panic(
+            connector,
+            connector.upstream_frontier(&cx, &connection, &source),
+        )
+        .await?;
         Ok(Antichain::from_elem(MzOffset::from(frontier.0)))
     }
 }

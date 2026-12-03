@@ -96,6 +96,9 @@ pub struct SpannerClient {
 impl SpannerClient {
     /// Connects and detects the database dialect.
     pub async fn connect(config: &ConnectionConfig) -> Result<SpannerClient, Error> {
+        // NOTE: Both branches pin the endpoint. Without one, the client
+        // connects to the emulator named by SPANNER_EMULATOR_HOST whenever
+        // that variable is set in the process environment.
         let builder = match &config.auth {
             Auth::ServiceAccountJson(key) => {
                 let key: serde_json::Value = serde_json::from_str(key)
@@ -103,9 +106,6 @@ impl SpannerClient {
                 let credentials = service_account::Builder::new(key)
                     .build()
                     .map_err(|e| Error::Config(format!("invalid service account key: {e}")))?;
-                // NOTE: without an explicit endpoint, the client connects to
-                // the emulator named by SPANNER_EMULATOR_HOST whenever that
-                // variable is set in the process environment.
                 Spanner::builder()
                     .with_endpoint("https://spanner.googleapis.com")
                     .with_credentials(credentials)

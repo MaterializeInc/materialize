@@ -12,8 +12,8 @@
 use mz_ore::now::SYSTEM_TIME;
 use mz_repr::Datum;
 use mz_source_sdk::catalog::{ChangeShape, Details, Discovery, TableDesc, TableRef};
-use mz_source_sdk::testkit::Mutation;
 use mz_source_sdk::testkit::mock::{Fault, MockConnector, MockUpstream};
+use mz_source_sdk::testkit::{Mutation, PermissiveContext, Upstream};
 use mz_source_sdk::types::{DataType, Key, Value};
 use mz_source_sdk::{ConnectorInfo, SnapshotMode};
 use tokio::sync::Notify;
@@ -133,11 +133,13 @@ impl Harness {
         let (read_only_tx, read_only) = watch::channel(false);
         let args = ReaderArgs {
             connector,
+            context: Arc::new(PermissiveContext),
             connection: Config::new(),
             source: Config::new(),
             tables,
             timestamp_interval: Duration::from_millis(10),
             max_offset_bytes,
+            revalidate_interval: Duration::from_millis(10),
             now: SYSTEM_TIME.clone(),
             probes: probes_tx,
             committed,
@@ -305,7 +307,7 @@ async fn contract_violations_stall() {
             unreachable!("`until` stops at the failure");
         };
         assert!(
-            matches!(error, SdkError::ContractViolation(_)),
+            matches!(error, SdkError::Bug(_)),
             "{fault:?} is a contract violation, got {error:?}"
         );
         assert!(
@@ -313,6 +315,38 @@ async fn contract_violations_stall() {
             "{fault:?} writes no definite error"
         );
     }
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn revalidation_seals_only_the_dropped_table() {
+    let mut upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    upstream.add_table(upsert_table());
+    upstream.add_table(differential_table());
+    upstream.commit(&[upsert(1, "a"), insert(5)]).unwrap();
+    upstream
+        .drop_table(&differential_table().reference)
+        .await
+        .unwrap();
+    // Resuming past the drop, the stream never sees it.
+    let from = upstream.frontier();
+    let tables = vec![
+        plan(0, upsert_table(), from, false),
+        plan(1, differential_table(), from, false),
+    ];
+    let mut harness = Harness::start(&upstream, None, tables);
+
+    let events = harness.until(|e| matches!(e, Event::Seal { .. })).await;
+    assert!(
+        matches!(events.last(), Some(Event::Seal { output: 1, offset, .. }) if offset.offset == from.0),
+        "the dropped table is sealed where the reader opened, got {:?}",
+        events.last()
+    );
+    let at = upstream.commit(&[upsert(2, "b")]).unwrap();
+    let events = harness
+        .until(|e| matches!(e, Event::Frontier(f) if f.offset > at.0))
+        .await;
+    assert_eq!(updates(&events), vec![(0, upsert_shown(2, "b"), at.0, 1)]);
 }
 
 #[mz_ore::test(tokio::test)]
@@ -356,15 +390,29 @@ impl SourceConnector for FlushInterrupted {
         self.mock.info()
     }
 
-    async fn check_connection(&self, _: &Config) -> Result<(), ConnectorError> {
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
         Ok(())
     }
 
-    async fn discover(&self, _: &Config, _: &Config) -> Result<Discovery, ConnectorError> {
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
         Err(ConnectorError::transient("not used"))
     }
 
-    async fn upstream_frontier(&self, _: &Config, _: &Config) -> Result<Offset, ConnectorError> {
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
         Ok(Offset(AT.0 + 1))
     }
 
@@ -396,7 +444,11 @@ impl SourceReader for FlushInterruptedReader {
         Err(ConnectorError::definite("the upstream table was dropped").for_table(tables[0].table))
     }
 
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
         if from <= AT {
             let changes = vec![
                 Change {

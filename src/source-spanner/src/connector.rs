@@ -13,20 +13,23 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use google_cloud_gax::error::rpc::Code;
-use mz_source_sdk::catalog::{ChangeShape, Details, Discovery, TableDesc, TableRef};
+use mz_source_sdk::catalog::{
+    ChangeShape, Details, Discovery, ExcludedColumn, TableDesc, TableRef, UnavailableTable,
+};
 use mz_source_sdk::config::{Config, Secret};
-use mz_source_sdk::reader::{Change, ChangeWriter, SnapshotTable, SnapshotWriter, TableId};
+use mz_source_sdk::reader::{
+    Change, ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd, TableId,
+};
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{
-    Capabilities, ConnectorError, ConnectorInfo, Offset, OpenRequest, OptionScope, OptionSpec,
-    ReaderTable, SnapshotMode, SourceConnector, SourceReader,
+    Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, ErrorKind, Offset, OpenRequest,
+    OptionScope, OptionSpec, ReaderTable, SnapshotMode, SourceConnector, SourceReader,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::change_stream::{self, ChangeStreamOptions, ChangeStreamReader, Event};
 use crate::client::{Auth, ConnectionConfig, Dialect, SpannerClient};
-use crate::discover::DiscoveredTable;
 use crate::error::Error;
 use crate::types::TableSchema;
 
@@ -58,7 +61,7 @@ pub struct SpannerConnector {
 
 impl SpannerConnector {
     /// A connector whose readers use `options` instead of the production
-    /// heartbeat and revalidation cadence, for tests.
+    /// heartbeat, for tests.
     pub fn with_options(options: ChangeStreamOptions) -> SpannerConnector {
         SpannerConnector { options }
     }
@@ -73,6 +76,9 @@ fn connector_info() -> ConnectorInfo {
         capabilities: Capabilities {
             snapshot: SnapshotMode::ExactAt,
             read_only_safe: true,
+            // Every replica would run its own snapshot reads and change
+            // stream queries, multiplying upstream load and cost.
+            prefers_single_replica: true,
         },
         connection_options: vec![
             OptionSpec::new(
@@ -161,26 +167,51 @@ impl SourceConnector for SpannerConnector {
         }
     }
 
-    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError> {
+    // NOTE: The connector reaches only the fixed Cloud Spanner endpoint or the
+    // unsafe-only emulator, so it does not ask the context's network policy.
+    async fn check_connection(
+        &self,
+        _cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<(), ConnectorError> {
         connect(connection).await.map(|_| ())
     }
 
     async fn discover(
         &self,
+        _cx: &dyn ConnectorContext,
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError> {
         let client = connect(connection).await?;
         let stream: &str = source.get(CHANGE_STREAM)?;
-        let tables = client.discover_tables(stream).await.map_err(ddl_error)?;
+        let discovered = client.discover_tables(stream).await.map_err(ddl_error)?;
         let dialect = client.dialect();
-        Ok(Discovery {
-            tables: tables.into_iter().map(|t| table_desc(dialect, t)).collect(),
-        })
+        let mut discovery = Discovery::default();
+        for table in discovered.tables {
+            let desc = table_desc(dialect, table.schema);
+            discovery
+                .excluded_columns
+                .extend(table.excluded_columns.into_iter().map(|c| ExcludedColumn {
+                    table: desc.reference.clone(),
+                    column: c.name,
+                    reason: c.reason,
+                }));
+            discovery.tables.push(desc);
+        }
+        for table in discovered.unavailable {
+            discovery.unavailable.push(UnavailableTable {
+                reference: table_ref(&table.reference[0], &table.reference[1]),
+                reason: table.reason,
+                hint: table.hint,
+            });
+        }
+        Ok(discovery)
     }
 
     async fn upstream_frontier(
         &self,
+        _cx: &dyn ConnectorContext,
         connection: &Config,
         _source: &Config,
     ) -> Result<Offset, ConnectorError> {
@@ -190,29 +221,38 @@ impl SourceConnector for SpannerConnector {
     }
 
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
-        // Options are typed and present per the specs, but a secret's
-        // contents can still be invalid, which an operator can fix.
-        let config = connection_config(&request.connection).map_err(retryable)?;
-        let stream: &str = request.source.get(CHANGE_STREAM).map_err(retryable)?;
+        let config = connection_config(&request.connection).map_err(|err| {
+            // Planning validated the options, so only a bug makes them
+            // invalid here.
+            match err.kind() {
+                ErrorKind::Definite => as_internal(err),
+                _ => err,
+            }
+        })?;
+        let stream: &str = request.source.get(CHANGE_STREAM)?;
         let client = SpannerClient::connect(&config)
             .await
             .map_err(|e| reader_error(e, &[]))?;
 
         let mut tables = request.tables;
-        // Sorting by id makes the order of changes within an offset, which
-        // follows the table index, the same for every reader.
+        // The order of changes within an offset follows the table index, and
+        // must not depend on the order of `request.tables`.
         tables.sort_by_key(|t| t.id);
         let ids: Vec<TableId> = tables.iter().map(|t| t.id).collect();
-        let schemas = tables
-            .into_iter()
-            .map(|t| table_schema(client.dialect(), t))
-            .collect::<Result<_, _>>()?;
+        let mut schemas = Vec::with_capacity(tables.len());
+        let mut ingested = Vec::with_capacity(tables.len());
+        for table in &tables {
+            let schema = table_schema(client.dialect(), table)?;
+            ingested.push(ingested_schema(&schema, &table.ingested));
+            schemas.push(schema);
+        }
         let reader = ChangeStreamReader::new(client.clone(), stream, schemas, self.options.clone())
             .map_err(|e| reader_error(e, &ids))?;
         Ok(Box::new(SpannerReader {
             client,
             reader,
             ids,
+            ingested,
         }))
     }
 }
@@ -223,8 +263,9 @@ struct TableDetails {
     /// The dialect at discovery. A different one at open means the database
     /// was recreated.
     dialect: Dialect,
-    /// `""` in GoogleSQL and `"public"` in PostgreSQL for the default schema,
-    /// which the table's [`TableRef`] leaves out.
+    /// `""` for the default schema of a GoogleSQL database, which the
+    /// table's [`TableRef`] leaves out. PostgreSQL dialect databases name it
+    /// `"public"`.
     schema: String,
     table: String,
 }
@@ -245,27 +286,33 @@ impl TableDetails {
     }
 }
 
-fn table_desc(dialect: Dialect, table: DiscoveredTable) -> TableDesc {
-    let schema = table.schema;
+/// The reference of table `table` in schema `schema`. PostgreSQL dialect
+/// tables keep `public`, so that a reference to `public.t` resolves as it
+/// would in PostgreSQL.
+fn table_ref(schema: &str, table: &str) -> TableRef {
+    match schema {
+        "" => TableRef(vec![table.to_string()]),
+        _ => TableRef(vec![schema.to_string(), table.to_string()]),
+    }
+}
+
+fn table_desc(dialect: Dialect, schema: TableSchema) -> TableDesc {
     let (schema_name, table_name) = (schema.schema_name(), schema.table_name());
-    let reference = match schema_name {
-        "" | "public" => vec![table_name.to_string()],
-        _ => vec![schema_name.to_string(), table_name.to_string()],
-    };
+    let reference = table_ref(schema_name, table_name);
     let details = TableDetails {
         dialect,
         schema: schema_name.to_string(),
         table: table_name.to_string(),
     };
     TableDesc {
-        reference: TableRef(reference),
+        reference,
         details: details.encode(),
         columns: schema.columns,
         shape: ChangeShape::Upsert { key: schema.key },
     }
 }
 
-fn table_schema(dialect: Dialect, table: ReaderTable) -> Result<TableSchema, ConnectorError> {
+fn table_schema(dialect: Dialect, table: &ReaderTable) -> Result<TableSchema, ConnectorError> {
     let details = TableDetails::decode(&table.details).map_err(|e| {
         // A newer connector version wrote these details. Upgrading again
         // recovers, so this must not become a definite error.
@@ -282,17 +329,35 @@ fn table_schema(dialect: Dialect, table: ReaderTable) -> Result<TableSchema, Con
         .for_table(table.id)
         .with_hint("The database was recreated. Recreate the table in Materialize."));
     }
-    let ChangeShape::Upsert { key } = table.shape else {
-        return Err(ConnectorError::transient(format!(
+    let ChangeShape::Upsert { key } = &table.shape else {
+        return Err(ConnectorError::internal(format!(
             "table {} has shape {:?}, but Spanner tables are always upserts",
             table.reference, table.shape
         )));
     };
     Ok(TableSchema {
         reference: vec![details.schema, details.table],
-        columns: table.columns,
-        key,
+        columns: table.columns.clone(),
+        key: key.clone(),
     })
+}
+
+/// `schema` restricted to the columns in `ingested` and the key, which
+/// Materialize always ingests.
+fn ingested_schema(schema: &TableSchema, ingested: &[String]) -> TableSchema {
+    let kept: Vec<usize> = (0..schema.columns.len())
+        .filter(|i| schema.key.contains(i) || ingested.contains(&schema.columns[*i].name))
+        .collect();
+    let key = schema
+        .key
+        .iter()
+        .map(|k| kept.iter().position(|i| i == k).expect("the key is kept"))
+        .collect();
+    TableSchema {
+        reference: schema.reference.clone(),
+        columns: kept.iter().map(|&i| schema.columns[i].clone()).collect(),
+        key,
+    }
 }
 
 fn auth_error(both: bool) -> ConnectorError {
@@ -331,9 +396,9 @@ async fn connect(connection: &Config) -> Result<SpannerClient, ConnectorError> {
     SpannerClient::connect(&config).await.map_err(ddl_error)
 }
 
-/// Makes an error transient, keeping its message, detail and hint.
-fn retryable(err: ConnectorError) -> ConnectorError {
-    let mut out = ConnectorError::transient(err.message());
+/// Makes an error internal, keeping its message, detail and hint.
+fn as_internal(err: ConnectorError) -> ConnectorError {
+    let mut out = ConnectorError::internal(err.message());
     if let Some(detail) = err.detail() {
         out = out.with_detail(detail);
     }
@@ -382,9 +447,9 @@ fn ddl_error(err: Error) -> ConnectorError {
 /// Converts an error of a running reader. `ids` maps the engine's table
 /// indices to table ids.
 ///
-/// Only conditions that retrying cannot change are definite. Everything
-/// else is transient, including errors that point at a bug in this
-/// connector, so that a release can recover without recreating anything.
+/// Only conditions that retrying cannot change are definite. Errors that
+/// point at a bug in this connector are internal, so that a release can
+/// recover without recreating anything.
 fn reader_error(err: Error, ids: &[TableId]) -> ConnectorError {
     let message = err.to_string();
     let out =
@@ -413,9 +478,10 @@ fn reader_error(err: Error, ids: &[TableId]) -> ConnectorError {
                     None => out,
                 }
             }
-            Error::Decode { .. } | Error::Protocol(_) | Error::Config(_) => {
-                ConnectorError::transient(message)
-            }
+            Error::Decode { .. } | Error::Protocol(_) => ConnectorError::internal(message),
+            // For example a service account key that is not valid, which
+            // ALTER SECRET fixes.
+            Error::Config(_) => ConnectorError::transient(message),
         };
     out.with_cause(err)
 }
@@ -426,6 +492,9 @@ struct SpannerReader {
     reader: ChangeStreamReader,
     /// Sorted. Position `i` is table `i` of `reader`.
     ids: Vec<TableId>,
+    /// Position `i` is table `i` of `reader`, restricted to the columns
+    /// Materialize ingests, which are all that snapshots read.
+    ingested: Vec<TableSchema>,
 }
 
 /// Why reading a table's snapshot failed.
@@ -447,11 +516,11 @@ impl From<ConnectorError> for SnapshotFailure {
 }
 
 impl SpannerReader {
-    fn table(&self, id: TableId) -> Result<&TableSchema, ConnectorError> {
-        let idx = self.ids.binary_search(&id).map_err(|_| {
-            ConnectorError::transient(format!("table {id:?} is not one of the reader's tables"))
-        })?;
-        Ok(&self.reader.tables()[idx])
+    /// The index of table `id` in `reader`.
+    fn table(&self, id: TableId) -> Result<usize, ConnectorError> {
+        self.ids.binary_search(&id).map_err(|_| {
+            ConnectorError::internal(format!("table {id:?} is not one of the reader's tables"))
+        })
     }
 
     /// Writes the rows of `table` as of `at`.
@@ -546,14 +615,25 @@ impl SourceReader for SpannerReader {
         Ok(Offset(now.0 + 1))
     }
 
+    async fn revalidate(&self) -> Result<(), ConnectorError> {
+        self.reader
+            .revalidate()
+            .await
+            .map_err(|e| reader_error(e, &self.ids))
+    }
+
     async fn snapshot(
         &self,
         tables: &[SnapshotTable],
         out: &mut dyn SnapshotWriter,
     ) -> Result<(), ConnectorError> {
         for request in tables {
-            let table = self.table(request.table)?;
+            let idx = self.table(request.table)?;
+            let table = &self.ingested[idx];
             out.start(request.table, request.frontier).await?;
+            if table.columns.len() < self.reader.tables()[idx].columns.len() {
+                out.schema(request.table, table.columns.clone()).await?;
+            }
             // The snapshot at frontier F holds every commit before F, which is
             // what a read at F - 1µs sees.
             if let Some(at) = request.frontier.0.checked_sub(1) {
@@ -570,7 +650,11 @@ impl SourceReader for SpannerReader {
         Ok(())
     }
 
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
         let (tx, mut rx) = mpsc::channel(EVENT_BUFFER);
         let read = async {
             self.reader
@@ -601,8 +685,8 @@ impl SourceReader for SpannerReader {
         };
         futures::future::try_join(read, write).await?;
         // An unbounded `run` returns `Ok` only once `rx` is dropped, which
-        // `write` does only on error.
-        Err(ConnectorError::transient(
+        // `write` does only on error. A change stream never closes.
+        Err(ConnectorError::internal(
             "the change stream reader stopped unexpectedly",
         ))
     }
@@ -710,13 +794,10 @@ mod tests {
             ty: DataType::Int64,
             nullable: false,
         };
-        let discovered = |schema: &str| DiscoveredTable {
-            schema: TableSchema {
-                reference: vec![schema.into(), "Singers".into()],
-                columns: vec![column("a"), column("id")],
-                key: vec![1],
-            },
-            excluded_columns: vec![],
+        let discovered = |schema: &str| TableSchema {
+            reference: vec![schema.into(), "Singers".into()],
+            columns: vec![column("a"), column("id")],
+            key: vec![1],
         };
         let desc = table_desc(Dialect::GoogleSql, discovered(""));
         assert_eq!(desc.reference, TableRef(vec!["Singers".into()]));
@@ -728,21 +809,22 @@ mod tests {
         );
         assert_eq!(
             table_desc(Dialect::PostgreSql, discovered("public")).reference,
-            TableRef(vec!["Singers".into()])
+            TableRef(vec!["public".into(), "Singers".into()])
         );
 
         let reader_table = |desc: TableDesc| ReaderTable {
             id: TableId(7),
             reference: desc.reference,
+            ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
             columns: desc.columns,
             shape: desc.shape,
             details: desc.details,
             options: Config::new(),
         };
-        let schema = table_schema(Dialect::PostgreSql, reader_table(named.clone())).unwrap();
-        assert_eq!(schema, discovered("music").schema);
+        let schema = table_schema(Dialect::PostgreSql, &reader_table(named.clone())).unwrap();
+        assert_eq!(schema, discovered("music"));
 
-        let err = table_schema(Dialect::GoogleSql, reader_table(named.clone())).unwrap_err();
+        let err = table_schema(Dialect::GoogleSql, &reader_table(named.clone())).unwrap_err();
         assert_eq!(
             err.scope(),
             mz_source_sdk::ErrorScope::Table(TableId(7)),
@@ -750,8 +832,26 @@ mod tests {
         );
         let mut future = named;
         future.details.version = 2;
-        let err = table_schema(Dialect::PostgreSql, reader_table(future)).unwrap_err();
+        let err = table_schema(Dialect::PostgreSql, &reader_table(future)).unwrap_err();
         assert_eq!(err.kind(), mz_source_sdk::ErrorKind::Transient);
+    }
+
+    #[test] // allow(test-attribute)
+    fn snapshots_read_only_ingested_columns_and_the_key() {
+        let column = |name: &str| Column {
+            name: name.into(),
+            ty: DataType::Int64,
+            nullable: true,
+        };
+        let schema = TableSchema {
+            reference: vec!["".into(), "t".into()],
+            columns: vec![column("a"), column("b"), column("id"), column("c")],
+            key: vec![2],
+        };
+        let ingested = ingested_schema(&schema, &["a".into(), "c".into()]);
+        let names: Vec<_> = ingested.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "id", "c"]);
+        assert_eq!(ingested.key, vec![1]);
     }
 
     #[test] // allow(test-attribute)
@@ -777,14 +877,15 @@ mod tests {
 
         for bug in [
             Error::Protocol("x".into()),
-            Error::Config("x".into()),
             Error::Decode {
                 table: "t".into(),
                 column: "c".into(),
                 detail: "x".into(),
             },
         ] {
-            assert_eq!(reader_error(bug, &ids).kind(), ErrorKind::Transient);
+            assert_eq!(reader_error(bug, &ids).kind(), ErrorKind::Internal);
         }
+        let config = reader_error(Error::Config("x".into()), &ids);
+        assert_eq!(config.kind(), ErrorKind::Transient);
     }
 }

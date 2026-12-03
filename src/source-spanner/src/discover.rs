@@ -10,8 +10,8 @@
 //! Schema discovery and change stream validation, from `information_schema`.
 //!
 //! Change streams report neither dropped tables nor most option changes in
-//! their records, so the reader repeats these checks periodically (see
-//! [`crate::change_stream::ChangeStreamOptions`]).
+//! their records, so the reader repeats these checks whenever Materialize
+//! revalidates it (see [`crate::change_stream::ChangeStreamReader::revalidate`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -38,8 +38,23 @@ pub struct DiscoveredTable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExcludedColumn {
     pub name: String,
-    pub spanner_type: String,
     pub reason: String,
+}
+
+/// A user table that cannot be ingested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnavailableTable {
+    /// `[schema, table]`, as in [`TableSchema::reference`].
+    pub reference: Vec<String>,
+    pub reason: String,
+    pub hint: Option<String>,
+}
+
+/// The user tables of a database, split by whether they can be ingested.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Discovered {
+    pub tables: Vec<DiscoveredTable>,
+    pub unavailable: Vec<UnavailableTable>,
 }
 
 /// A validated change stream.
@@ -109,11 +124,16 @@ impl ChangeStreamInfo {
 
 impl SpannerClient {
     /// Lists user tables with their ingestible columns and primary keys.
+    pub async fn list_tables(&self) -> Result<Vec<DiscoveredTable>, Error> {
+        Ok(self.catalog_tables().await?.tables)
+    }
+
+    /// Lists user tables with their ingestible columns and primary keys.
     ///
     /// Generated columns that are not part of the key are excluded, because
     /// change streams do not carry them. Tables whose key has an unsupported
-    /// type are skipped.
-    pub async fn list_tables(&self) -> Result<Vec<DiscoveredTable>, Error> {
+    /// type are unavailable.
+    async fn catalog_tables(&self) -> Result<Discovered, Error> {
         let tables = self.table_names().await?;
         let columns = self
             .catalog_query(
@@ -151,7 +171,7 @@ impl SpannerClient {
                 .push((k.i64(3), k.str(2).to_string()));
         }
 
-        let mut out = Vec::new();
+        let mut out = Discovered::default();
         for id in tables {
             let mut cols = columns_by_table.remove(&id).unwrap_or_default();
             cols.sort_by_key(|c| c.i64(3));
@@ -173,9 +193,9 @@ impl SpannerClient {
                 let spanner_type = c.str(5).to_string();
                 let is_key = key_names.contains(&name);
                 let reason = match column_type_from_spanner_type(&spanner_type) {
-                    None => Some("unsupported type"),
+                    None => Some(format!("its type {spanner_type} is not supported")),
                     Some(_) if c.str(6) == "ALWAYS" && !is_key => {
-                        Some("generated columns are not in change streams")
+                        Some("change streams do not carry generated columns".into())
                     }
                     Some(ty) => {
                         table.schema.columns.push(Column {
@@ -188,17 +208,22 @@ impl SpannerClient {
                 };
                 if let Some(reason) = reason {
                     if is_key {
-                        unsupported_key = Some(spanner_type.clone());
+                        unsupported_key = Some((c.str(2).to_string(), spanner_type));
                     }
                     table.excluded_columns.push(ExcludedColumn {
                         name: c.str(2).to_string(),
-                        spanner_type,
-                        reason: reason.to_string(),
+                        reason,
                     });
                 }
             }
-            if let Some(ty) = unsupported_key {
-                tracing::warn!(table = ?id, key_type = %ty, "skipping table with unsupported key type");
+            if let Some((column, ty)) = unsupported_key {
+                out.unavailable.push(UnavailableTable {
+                    reference: vec![id.0.clone(), id.1.clone()],
+                    reason: format!(
+                        "its primary key column {column} has type {ty}, which is not supported"
+                    ),
+                    hint: None,
+                });
                 continue;
             }
             for k in &key_names {
@@ -212,7 +237,7 @@ impl SpannerClient {
                     })?;
                 table.schema.key.push(idx);
             }
-            out.push(table);
+            out.tables.push(table);
         }
         Ok(out)
     }
@@ -237,22 +262,35 @@ impl SpannerClient {
     }
 
     /// Validates that `stream` exists and carries full new rows, and lists
-    /// the tables it tracks, restricted to their tracked columns.
+    /// the tables it tracks, restricted to their tracked columns. Tables it
+    /// does not track are unavailable.
     ///
     /// The discovered columns of a table are exactly those its change records
     /// list, which is what lets the reader treat a record with other columns
     /// as a schema change.
-    pub async fn discover_tables(&self, stream: &str) -> Result<Vec<DiscoveredTable>, Error> {
+    pub async fn discover_tables(&self, stream: &str) -> Result<Discovered, Error> {
         let info = self.change_stream(stream).await?;
         // A zero-width read checks read permissions and the record format,
         // neither of which the catalog shows.
         let now = self.current_timestamp().await?;
         change_stream::probe(self, stream, now).await?;
 
-        let mut out = Vec::new();
-        for mut table in self.list_tables().await? {
+        let catalog = self.catalog_tables().await?;
+        let mut out = Discovered {
+            tables: Vec::new(),
+            unavailable: catalog.unavailable,
+        };
+        for mut table in catalog.tables {
             let (schema, name) = (table.schema.schema_name(), table.schema.table_name());
             if !info.tracks_table(schema, name) {
+                out.unavailable.push(UnavailableTable {
+                    reference: table.schema.reference.clone(),
+                    reason: format!("change stream {stream} does not track it"),
+                    hint: Some(format!(
+                        "Run {}, then create the table again.",
+                        info.track_statement(self.dialect(), schema, name)
+                    )),
+                });
                 continue;
             }
             let mut kept = TableSchema {
@@ -267,8 +305,7 @@ impl SpannerClient {
                 } else {
                     table.excluded_columns.push(ExcludedColumn {
                         name: column.name.clone(),
-                        spanner_type: format!("{:?}", column.ty),
-                        reason: format!("not tracked by change stream {stream}"),
+                        reason: format!("change stream {stream} does not track it"),
                     });
                 }
             }
@@ -282,7 +319,7 @@ impl SpannerClient {
                 kept.key.push(idx);
             }
             table.schema = kept;
-            out.push(table);
+            out.tables.push(table);
         }
         Ok(out)
     }

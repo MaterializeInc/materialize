@@ -30,8 +30,12 @@ use mz_repr::{Diff, GlobalId};
 use mz_source_sdk::config::Config;
 use mz_source_sdk::{ConnectorError, Offset, SnapshotMode};
 use mz_storage_types::connections::ConnectionContext;
-use mz_storage_types::connections::sdk::{SdkOptions, lookup_connector, resolve_options};
-use mz_storage_types::dyncfgs::STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES;
+use mz_storage_types::connections::sdk::{
+    SdkContext, SdkOptions, lookup_connector, resolve_options,
+};
+use mz_storage_types::dyncfgs::{
+    STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES, STORAGE_SOURCE_SDK_REVALIDATE_INTERVAL,
+};
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::{
     MzOffset, SdkSourceConnection, SdkSourceExportDetails, SourceExportDetails, SourceTimestamp,
@@ -60,9 +64,9 @@ mod reader;
 enum SdkError {
     /// Retrying may succeed. The dataflow restarts after a delay.
     Transient(ConnectorError),
-    /// The connector broke the contract. The dataflow restarts after a delay, which recovers once a
-    /// fixed connector is deployed, without a new snapshot.
-    ContractViolation(ConnectorError),
+    /// The connector broke the contract or reported an internal error. The dataflow restarts
+    /// after a delay, which recovers once a fixed connector is deployed, without a new snapshot.
+    Bug(ConnectorError),
     /// This version of Materialize cannot run the source. The dataflow stays down.
     Unsupported(String),
 }
@@ -77,7 +81,7 @@ impl SdkError {
             SdkError::Transient(error) => {
                 HealthStatusUpdate::halting(describe(error), error.hint().map(Into::into))
             }
-            SdkError::ContractViolation(error) => HealthStatusUpdate::halting(
+            SdkError::Bug(error) => HealthStatusUpdate::halting(
                 describe(error),
                 Some(
                     "This is a bug in the connector. The source resumes once a fixed version of \
@@ -256,6 +260,9 @@ impl SourceRender for SdkSourceConnection {
                 let timestamp_interval = config.timestamp_interval;
                 let max_offset_bytes =
                     STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES.get(config.config.config_set());
+                let revalidate_interval =
+                    STORAGE_SOURCE_SDK_REVALIDATE_INTERVAL.get(config.config.config_set());
+                let context = Arc::new(SdkContext::new(&config.config));
                 let now = config.now_fn.clone();
                 let read_only = config.read_only_rx.clone();
                 let _reader = mz_ore::task::spawn(|| format!("sdk_reader:{}", config.id), {
@@ -264,11 +271,13 @@ impl SourceRender for SdkSourceConnection {
                             Ok((connection, source, tables)) => {
                                 let args = ReaderArgs {
                                     connector,
+                                    context,
                                     connection,
                                     source,
                                     tables,
                                     timestamp_interval,
                                     max_offset_bytes,
+                                    revalidate_interval,
                                     now,
                                     probes: probe_tx,
                                     committed: committed_rx,

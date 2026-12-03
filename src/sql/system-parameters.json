@@ -4241,6 +4241,15 @@
       "dyncfg": true
     },
     {
+      "name": "storage_source_sdk_revalidate_interval",
+      "typeName": "duration",
+      "default": "1 min",
+      "description": "How often a Source SDK source revalidates its upstream tables.",
+      "scope": "replica",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "storage_statistics_collection_interval",
       "typeName": "duration",
       "default": "10 s",

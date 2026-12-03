@@ -15,7 +15,7 @@ use std::time::Duration;
 use itertools::Itertools;
 use mz_ore::future::InTask;
 use mz_repr::RelationDesc;
-use mz_source_sdk::catalog::{Discovery, TableDesc};
+use mz_source_sdk::catalog::{Discovery, ExcludedColumn, TableDesc, UnavailableTable};
 use mz_source_sdk::config::Config;
 use mz_source_sdk::{ConnectorError, Offset, SourceConnector};
 use mz_sql_parser::ast::display::AstDisplay;
@@ -24,7 +24,7 @@ use mz_sql_parser::ast::{
     UnresolvedItemName, WithOptionValue,
 };
 use mz_storage_types::configuration::StorageConfiguration;
-use mz_storage_types::connections::sdk::{catch_connector_panic, resolve_options};
+use mz_storage_types::connections::sdk::{SdkContext, catch_connector_panic, resolve_options};
 use mz_storage_types::sources::sdk::type_mapping::{ProjectionError, TableProjection};
 use mz_storage_types::sources::{
     ExternalReferenceResolutionError, SdkSourceConnection, SdkSourceExportStatementDetails,
@@ -44,6 +44,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// A source connector with the resolved options of one source.
 pub(super) struct Upstream {
     connector: &'static dyn SourceConnector,
+    cx: SdkContext,
     connection: Config,
     source: Config,
 }
@@ -67,6 +68,7 @@ impl Upstream {
         };
         Ok(Upstream {
             connector,
+            cx: SdkContext::new(storage_configuration),
             connection: resolve(&source.connection.options).await?,
             source: resolve(&source.options).await?,
         })
@@ -79,7 +81,7 @@ impl Upstream {
     pub(super) async fn check_connection(&self) -> Result<(), PlanError> {
         self.call(
             "check_connection",
-            self.connector.check_connection(&self.connection),
+            self.connector.check_connection(&self.cx, &self.connection),
         )
         .await
     }
@@ -89,7 +91,8 @@ impl Upstream {
         let discovery = self
             .call(
                 "discover",
-                self.connector.discover(&self.connection, &self.source),
+                self.connector
+                    .discover(&self.cx, &self.connection, &self.source),
             )
             .await?;
         let mode = self.connector.info().capabilities.snapshot;
@@ -102,7 +105,7 @@ impl Upstream {
         self.call(
             "upstream_frontier",
             self.connector
-                .upstream_frontier(&self.connection, &self.source),
+                .upstream_frontier(&self.cx, &self.connection, &self.source),
         )
         .await
     }
@@ -128,11 +131,13 @@ impl Upstream {
     }
 }
 
-/// Adds a hint to a reference that names no table but matches one when case is ignored, which
-/// happens when an upstream name with capitals is written without quotes.
-pub(super) fn with_reference_case_hint(
+/// Explains a reference that names no table: with the connector's reason if it names a table the
+/// source cannot ingest, or with a hint if it matches a table when case is ignored, which happens
+/// when an upstream name with capitals is written without quotes.
+pub(super) fn explain_missing_reference(
     error: PlanError,
     references: &[ReferenceMetadata],
+    unavailable: &[UnavailableTable],
     requested: Option<&ExternalReferences>,
 ) -> PlanError {
     let PlanError::SubsourceResolutionError(ExternalReferenceResolutionError::DoesNotExist {
@@ -148,6 +153,23 @@ pub(super) fn with_reference_case_hint(
         return error;
     };
     let requested = &export.reference.0;
+    let named = |path: &[String]| {
+        path.len() >= requested.len()
+            && path[path.len() - requested.len()..]
+                .iter()
+                .zip_eq(requested)
+                .all(|(part, requested)| part == requested.as_str())
+    };
+    if let Some(table) = unavailable.iter().find(|t| named(&t.reference.0)) {
+        return PlanError::SourceConnector {
+            message: format!(
+                "upstream table {} cannot be ingested: {}",
+                table.reference, table.reason
+            ),
+            detail: None,
+            hint: table.hint.clone(),
+        };
+    }
     let suggestion = references.iter().find_map(|reference| {
         let path = &reference.sdk_table()?.reference.0;
         let suffix = path.get(path.len().checked_sub(requested.len())?..)?;
@@ -173,10 +195,12 @@ pub(super) fn with_reference_case_hint(
 }
 
 /// Purifies the export of one upstream table into a `CREATE TABLE ... FROM SOURCE` statement.
+/// `excluded` explains the columns discovery left out of `table`.
 pub(super) fn purified_export(
     connector: &dyn SourceConnector,
     external_reference: UnresolvedItemName,
     table: TableDesc,
+    excluded: &[ExcludedColumn],
     snapshot_frontier: Offset,
     text_columns: Vec<String>,
     exclude_columns: Vec<String>,
@@ -192,7 +216,7 @@ pub(super) fn purified_export(
         upstream_ident(name)?;
     }
     // Reports unknown or unsupported columns before the statement is planned.
-    projection(&table, &text_columns, &exclude_columns)?;
+    projection(&table, excluded, &text_columns, &exclude_columns)?;
     Ok(PurifiedSourceExport {
         external_reference,
         details: PurifiedExportDetails::Sdk {
@@ -219,26 +243,34 @@ fn upstream_ident(name: &str) -> Result<Ident, PlanError> {
 
 fn projection(
     table: &TableDesc,
+    excluded: &[ExcludedColumn],
     text_columns: &[String],
     exclude_columns: &[String],
 ) -> Result<TableProjection, PlanError> {
     TableProjection::new(table, text_columns, exclude_columns).map_err(|e| {
-        let hint = match &e {
-            ProjectionError::UnknownColumn(name) => table
-                .columns
-                .iter()
-                .find(|column| column.name.eq_ignore_ascii_case(name))
-                .map(|column| {
-                    format!(
-                        "Column names are case-sensitive. Did you mean {}?",
-                        Ident::new_unchecked(column.name.as_str()).to_ast_string_simple()
-                    )
-                }),
-            _ => None,
+        let (detail, hint) = match &e {
+            ProjectionError::UnknownColumn(name) => {
+                let reason = excluded
+                    .iter()
+                    .find(|column| column.table == table.reference && &column.column == name)
+                    .map(|column| format!("Column {name} is not ingested: {}.", column.reason));
+                let hint = table
+                    .columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(name))
+                    .map(|column| {
+                        format!(
+                            "Column names are case-sensitive. Did you mean {}?",
+                            Ident::new_unchecked(column.name.as_str()).to_ast_string_simple()
+                        )
+                    });
+                (reason, hint)
+            }
+            _ => (None, None),
         };
         PlanError::SourceConnector {
             message: format!("table {}: {e}", table.reference),
-            detail: None,
+            detail,
             hint: hint.or_else(|| e.hint()),
         }
     })
@@ -268,7 +300,8 @@ pub(super) fn generate_source_export_statement_values(
     else {
         bail_internal!("purified export details must be SDK");
     };
-    let projection = projection(&table, &text_columns, &exclude_columns)?;
+    // `purified_export` already explained any unknown column.
+    let projection = projection(&table, &[], &text_columns, &exclude_columns)?;
     let (columns, constraints) = table_defs(scx, &projection.relation_desc())?;
 
     text_columns.sort();
@@ -365,15 +398,33 @@ mod tests {
                 name: "singers".into(),
             })
         };
-        let error =
-            with_reference_case_hint(not_found(), &references, requested("singers").as_ref());
+        let explain = |name: &str, unavailable: &[UnavailableTable]| {
+            explain_missing_reference(
+                not_found(),
+                &references,
+                unavailable,
+                requested(name).as_ref(),
+            )
+        };
+        let error = explain("singers", &[]);
         assert_eq!(
             error.hint().as_deref(),
             Some("Upstream names are case-sensitive. Did you mean REFERENCE \"Singers\"?")
         );
-        let error =
-            with_reference_case_hint(not_found(), &references, requested("albums").as_ref());
+        let error = explain("albums", &[]);
         assert_eq!(error.hint(), None);
+
+        let untracked = UnavailableTable {
+            reference: TableRef(vec!["music".into(), "albums".into()]),
+            reason: "change stream cs does not track it".into(),
+            hint: Some("Track it.".into()),
+        };
+        let error = explain("albums", std::slice::from_ref(&untracked));
+        assert_eq!(
+            error.to_string(),
+            "upstream table music.albums cannot be ingested: change stream cs does not track it"
+        );
+        assert_eq!(error.hint().as_deref(), Some("Track it."));
     }
 
     #[mz_ore::test]

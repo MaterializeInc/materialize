@@ -165,21 +165,34 @@ section explains the decisions.
 pub trait SourceConnector: Send + Sync + 'static {
     fn info(&self) -> &ConnectorInfo;
     fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> { Ok(()) }
-    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError>;
-    async fn discover(&self, connection: &Config, source: &Config) -> Result<Discovery, ConnectorError>;
-    async fn upstream_frontier(&self, connection: &Config, source: &Config) -> Result<Offset, ConnectorError>;
+    async fn check_connection(&self, cx: &dyn ConnectorContext, connection: &Config) -> Result<(), ConnectorError>;
+    async fn discover(&self, cx: &dyn ConnectorContext, connection: &Config, source: &Config) -> Result<Discovery, ConnectorError>;
+    async fn upstream_frontier(&self, cx: &dyn ConnectorContext, connection: &Config, source: &Config) -> Result<Offset, ConnectorError>;
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError>;
+}
+
+#[async_trait]
+pub trait ConnectorContext: Debug + Send + Sync {
+    async fn check_address(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ConnectorError>;
+    fn spawn(&self, name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle;
 }
 ```
 
-- `info` returns name, version, capabilities (`SnapshotMode`, `read_only_safe`) and option specs
-  for the connection, source and table scopes.
+- `info` returns name, version, capabilities (`SnapshotMode`, `read_only_safe`,
+  `prefers_single_replica`) and option specs for the connection, source and table scopes.
 - `validate_config` checks cross-option rules the specs cannot express. It runs during planning, so
   it does no I/O, and Materialize skips it when re-planning stored statements at boot, so a
   connector can tighten it without breaking existing objects.
 - `discover` returns every ingestible table: a `TableRef` path, columns (name, `DataType`,
   nullable), a `ChangeShape`, and opaque versioned `Details`. It is where a connector rejects
-  upstream configuration it cannot ingest correctly, with a hint.
+  upstream configuration it cannot ingest correctly, with a hint. It also explains what it leaves
+  out: `excluded_columns` with a reason, and `unavailable` tables with a reason and a hint, which
+  `CREATE TABLE ... FROM SOURCE` shows when the user names one.
+- The **context** is how Materialize lends a connector what it cannot import. `check_address`
+  resolves a host and applies the deployment's network policy (`ENFORCE_EXTERNAL_ADDRESSES` in
+  Materialize, permissive in the testkit), returning the addresses to connect to, so a DNS change
+  between check and connect cannot bypass it. `spawn` runs a background task that aborts when its
+  handle is dropped. `OpenRequest` carries the same context for the reader.
 - `upstream_frontier` serves two callers: purification pins it as each new table's snapshot
   frontier, and real-time recency uses it in place of the per-source arm in
   `src/storage-controller/src/rtr.rs:44-115`.
@@ -190,10 +203,14 @@ pub trait SourceConnector: Send + Sync + 'static {
 #[async_trait]
 pub trait SourceReader: Send + Sync {
     async fn upstream_frontier(&self) -> Result<Offset, ConnectorError>;
+    async fn revalidate(&self) -> Result<(), ConnectorError> { Ok(()) }
     async fn snapshot(&self, tables: &[SnapshotTable], out: &mut dyn SnapshotWriter) -> Result<(), ConnectorError>;
-    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError>;
+    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<StreamEnd, ConnectorError>;
     async fn committed(&self, frontier: Offset) -> Result<(), ConnectorError> { Ok(()) }
 }
+
+#[non_exhaustive]
+pub enum StreamEnd { UpstreamClosed }
 
 #[async_trait]
 pub trait SnapshotWriter: Send {
@@ -224,8 +241,18 @@ Why this shape:
   table never stalls the running tables (this matches the per-export frontiers design). Materialize
   cancels by dropping futures and opens a fresh reader after any error. Connectors cannot call
   `tokio::spawn` (`clippy.toml` disallows it outside `mz_ore::task`, and connectors cannot depend
-  on `mz-ore`), so concurrency inside a connector is structured by construction, for example with
-  `FuturesUnordered`, and dropping a future really stops the work.
+  on `mz-ore`). Concurrency inside a connector is either structured, for example with
+  `FuturesUnordered`, or a `ConnectorContext::spawn` task whose handle the reader owns. Either way,
+  dropping the reader really stops the work.
+- **Closing is explicit.** `stream` returns `StreamEnd::UpstreamClosed` to close the source for
+  good. Every other end is an error, so a connector cannot close a source by returning early.
+- **`revalidate` replaces polling loops.** Some upstream changes never appear in the feed: a
+  dropped or untracked table, changed feed options. Materialize calls `revalidate` once after
+  `open`, before reading, and then every `storage_source_sdk_revalidate_interval` (default 60 s).
+  A definite error scoped to a table seals only that table. Calling it after `open` is what makes
+  a drop that happened while no reader ran surface before the stream passes it.
+- **Ingested columns.** `ReaderTable::ingested` names the columns Materialize keeps after `EXCLUDE
+  COLUMNS`, in column order and always with the key, so a connector can skip reading the rest.
 - **One reader per source.** The reader covers all tables in `OpenRequest::tables`. The stream
   covers all of them from one `from`. Materialize drops changes a table does not need.
 - **`committed` is optional.** It tells a connector what Materialize has made durable, for upstreams
@@ -356,7 +383,7 @@ module maps them:
 | `Numeric { precision, scale }` | decimal text | `numeric` with `max_scale = scale`. More than 39 digits is a row error |
 | `Text`, `Bytes` | `String`, `Vec<u8>` | `text`, `bytea` |
 | `Date`, `Time` | days since epoch, nanos since midnight | `date`, `time` |
-| `Timestamp`, `TimestampTz` | seconds + nanos | `timestamp`, `timestamptz`, nanos rounded to the nearest microsecond |
+| `Timestamp`, `TimestampTz` | seconds + nanos | `timestamp`, `timestamptz`, nanos truncated to the microsecond, toward negative infinity |
 | `Interval` | months, days, micros | `interval` |
 | `Uuid`, `Jsonb` | 16 bytes, JSON text | `uuid`, `jsonb` |
 | `Array(T)` | `Vec<Value>` | `T[]` (one dimension, nullable elements) |
@@ -390,7 +417,8 @@ v1.
 #### Error model
 
 `ConnectorError { kind, scope, message, detail, hint, cause }`, with `kind` one of `Transient`,
-`Definite` or `ContractViolation`, and `scope` either `Source` or `Table(id)`.
+`Definite`, `Internal` or `ContractViolation`, and `scope` either `Source` or `Table(id)`. The
+message says what is wrong, and the hint says what to do.
 
 | Category | Raised by | Materialize does | User sees |
 |---|---|---|---|
@@ -398,8 +426,13 @@ v1.
 | Definite, table | connector, or adapter for schema incompatibility | write the error into the table's error collection at a bound offset at or past its resume upper, then stop ingesting it while still advancing its frontier, as PG's per-export seal does (`src/storage/src/source/postgres/replication.rs:829-862`) | the table errors on read |
 | Definite, source | connector | the same for every table, then close the reader | every table errors |
 | Row error | adapter (value conversion) | keyed or diffed error, retractable | that row errors until it changes |
-| Contract violation | adapter writers, or a connector panic | halt with backoff, write nothing durable | `stalled`, naming the connector and version |
+| Internal error or contract violation | connector (`Internal`, a bug it detected), adapter writers, or a connector panic | halt with backoff, write nothing durable | `stalled`, naming a connector bug |
 | Control-plane error | connector | return to the DDL statement | SQL error with detail and hint |
+
+Errors from `open`, `revalidate` and the reader's `upstream_frontier` are handled like stream
+errors. Errors from `committed` are logged and the next frontier retries, except internal errors
+and contract violations, which halt. With no tables, the connector's `upstream_frontier` is the
+probe, and any error other than a bug is transient, since there is nothing to seal.
 
 Transient errors never enter the data. Every `Err` in a source data collection is definite and
 permanent (`src/storage/src/source/source_reader_pipeline.rs:357-391`), so classification is the
@@ -418,7 +451,27 @@ source's resume point until upstream retention runs out, so it is left as an ope
 Connector panics would abort clusterd, because Materialize's panic handler aborts the process
 (`src/ore/src/panic.rs`). The adapter polls connector futures under
 `mz_ore::future::FutureExt::ore_catch_unwind` (`src/ore/src/future.rs:91-96`) and treats a panic as
-a contract violation.
+an internal error.
+
+#### v1.1 changes and why
+
+Building the conformance kit, the adapter, the control plane and the Spanner connector on v1
+found these footguns. v1.1 changes the contract once, for all of them, before anything is
+persisted in production.
+
+| Change | Why |
+|---|---|
+| `stream` returns `StreamEnd` | Wrapping an engine channel made `Ok(())` the natural return when the channel closed, which closed the source for good (friction W1) |
+| `ErrorKind::Internal` | Decode failures and protocol surprises had to be reported as transient, which hid connector bugs behind retries (W2) |
+| `revalidate`, called by the adapter | Each connector wrote its own drift-polling loop, and the kit's `drop_table` check passed only because a restarted reader checked its tables (W3, kit round 2 item 20) |
+| `ReaderTable::ingested`, `Discovery::excluded_columns` and `unavailable` | Readers fetched excluded columns, and `CREATE TABLE` on an untracked table said only "not found" (W4, round 2 item 15) |
+| `prefers_single_replica` | Every SDK source ran on one replica, whether or not extra readers were costly (W6) |
+| `ConnectorContext` | Connectors could not apply Materialize's network policy, so the gRPC bridge's `URL` bypassed it, and they could not spawn tasks (control-plane review major 2, friction 10) |
+| Documented: errors outside `snapshot` and `stream`, order within an offset, the offset memory bound | Behavior the adapter already had, but the docs did not state (storage friction 13, 14, 16, W9) |
+| Testkit: `Upstream` is not `Send`, `read_table` is checked against the workload, `assert_passed_requiring` | Upstream clients with non-`Send` futures needed a thread per call, a shared decoding bug passed both sides, and skipped checks passed silently (W11, W12) |
+| Timestamps truncate | Rounding turned Spanner's maximum timestamp into year 10000 and could cross second, day and year boundaries |
+
+The gRPC protocol takes these as revision 2, which a revision 1 peer still negotiates.
 
 ### What the adapter owns
 
@@ -450,8 +503,9 @@ Connector authors never see any of this. It is written once in `mz-storage`.
   `snapshot_records_staged` counted, every gauge set on every worker, generic metrics labeled by
   connector name.
 - **Side effects.** `committed()` from `ResumeUppers::source`, never in read-only mode.
-  `supports_read_only` from `read_only_safe`. `prefers_single_replica` is true for every SDK source
-  in v1.
+  `supports_read_only` from `read_only_safe`, and `prefers_single_replica` from the capability.
+- **Revalidation.** `revalidate` after `open` and on the `storage_source_sdk_revalidate_interval`
+  timer.
 
 ### One-time control-plane plumbing
 
@@ -548,6 +602,7 @@ service SourceConnector {
   rpc UpstreamFrontier(UpstreamFrontierRequest) returns (UpstreamFrontierResponse);
   rpc Open(OpenRequest) returns (OpenResponse);
   rpc ReaderFrontier(ReaderFrontierRequest) returns (ReaderFrontierResponse);
+  rpc Revalidate(RevalidateRequest) returns (RevalidateResponse); // revision 2
   rpc Snapshot(SnapshotRequest) returns (stream SnapshotResponse);
   rpc Stream(StreamRequest) returns (stream StreamResponse);
   rpc Committed(CommittedRequest) returns (CommittedResponse);
@@ -560,14 +615,16 @@ service ConformanceUpstream { ... }
 The protocol makes these choices:
 
 - **Errors are data.** Unary responses carry an optional `Error`, and streams end with an `end` or
-  `error` event. `ErrorKind` has only `TRANSIENT` and `DEFINITE`, so a remote cannot claim a
-  contract violation. Any non-OK status, missed deadline, or stream that ends without a terminal
-  event is transient.
+  `error` event. `ErrorKind` has `TRANSIENT`, `DEFINITE` and, from revision 2, `INTERNAL`, so a
+  remote cannot claim a contract violation. Any non-OK status, missed deadline, or stream that ends
+  without a terminal event is transient. From revision 2, an `end` event carries a reason, and one
+  without a known reason is internal.
 - **Servers are stateless.** There are no reader handles. Every reader call carries the full
   `Reader`, which is Materialize's `OpenRequest`, so a restarted or load-balanced server needs no
   session. `Open` lets a server reject a reader early.
 - **Versions are negotiated.** `Info` takes the client's version range and returns the chosen
-  version, or 0. Later calls carry it in a `materialize-protocol-version` header.
+  version, or 0. Later calls carry it in a `materialize-protocol-version` header. Revision 2 adds
+  only fields, enum values and the `Revalidate` RPC.
 - **Violations cancel the call.** Materialize checks every event with the same `validate` checkers
   as in process. On a violation the bridge stops reading and drops the stream, which cancels it on
   the server. A message the bridge cannot decode is a violation too.
@@ -583,8 +640,9 @@ false` on the remote's behalf.
 Guard rails in the prototype:
 
 1. **Unsafe mode only.** Materialize connects to `URL` from `environmentd` and from replicas, so a
-   user-chosen address could reach internal services. Connector crates cannot apply Materialize's
-   network policy, so `URL` is unsafe-only and the connector cannot be used outside unsafe mode.
+   user-chosen address could reach internal services. The bridge resolves the URL's host through
+   `ConnectorContext::check_address` and connects only to the vetted addresses, but `URL` stays
+   unsafe-only until the rest of the list below is done.
 2. **Authentication.** `TOKEN` names a secret that the bridge sends as a bearer token on every
    call. The Python server compares it in constant time.
 3. **TLS.** `https://` URLs use TLS with the system roots. Plaintext needs the unsafe-only
@@ -597,9 +655,8 @@ Guard rails in the prototype:
 
 Before this ships outside unsafe mode:
 
-- **Network policy.** The SDK needs a context object from Materialize that resolves and vets
-  addresses, so the bridge connects only where the deployment allows. SSH tunnels and PrivateLink
-  need the same hook.
+- **Network policy for tunnels.** `ConnectorContext` vets direct connections. SSH tunnels and
+  PrivateLink need the same hook.
 - **Placement.** Either the customer hosts the server, and owns its availability and reachability,
   or Materialize hosts it in a sandbox, which needs isolation, resource limits, egress policy, and
   an image supply chain. The tiers above may map to these.
@@ -639,7 +696,8 @@ streams. It would reuse this crate's type system and error model, but not the re
 4. **Gating and tiers.** As above.
 5. **Resource limits.** The bounded channel caps bytes in flight per reader. Batch sizes are
    bounded. The per-offset upsert buffer is exported as a metric, with a high-water log line, and
-   its bound is the largest upstream transaction. One reader per source and one replica in v1.
+   its bound is the largest upstream transaction. One reader per source, on one replica unless the
+   connector clears `prefers_single_replica`.
 6. **Panic isolation.** `ore_catch_unwind` around connector futures.
 
 ### Limitations of v1
@@ -673,7 +731,7 @@ The engine (client, exact-timestamp snapshot, change-stream partitions and front
 |---|---|
 | Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `GCP CONNECTION` (connection, GCP), `EMULATOR HOST` (text, unsafe only), `DATABASE ROLE` (text, for fine-grained access control). `validate_config`: exactly one of `GCP CONNECTION` and `EMULATOR HOST` |
 | Source options | `CHANGE STREAM` (required text), `HEARTBEAT INTERVAL` (duration, default 1s) |
-| Capabilities | `ExactAt`, `read_only_safe = true` |
+| Capabilities | `ExactAt`, `read_only_safe = true`, `prefers_single_replica = true` (each replica would repeat snapshot reads and change stream queries) |
 | Offset | commit timestamp in microseconds since the Unix epoch. Never 0. Fits `u64` |
 | Atomic unit | one transaction, or several transactions with the same commit timestamp |
 | `upstream_frontier` | strong `SELECT CURRENT_TIMESTAMP()` plus 1µs. Server time only: the emulator VM clock ran about 70 ms behind the host |
@@ -687,17 +745,19 @@ The engine (client, exact-timestamp snapshot, change-stream partitions and front
 Type mapping: `BOOL` to `Bool`, `INT64` to `Int64`, `FLOAT32`/`FLOAT64` to `Float32`/`Float64`,
 GoogleSQL `NUMERIC` to `Numeric { 38, 9 }`, PG-dialect `numeric` to unbounded `Numeric`, `STRING`
 to `Text`, `BYTES` to `Bytes` (base64 in the stream), `DATE` to `Date`, `TIMESTAMP` to `TimestampTz`
-(nanoseconds preserved, rounded by the adapter), `JSON`/`jsonb` to `Jsonb`, `UUID` to `Uuid`,
+(nanoseconds preserved, truncated by the adapter), `JSON`/`jsonb` to `Jsonb`, `UUID` to `Uuid`,
 `ARRAY<T>` to `Array(T)`, `PROTO` and `ENUM` to `Unsupported`. Spanner has no `INTERVAL` column type.
 
 Discovery reads `information_schema.change_streams`, `_options`, `_tables` and `_columns`, and
 rejects with a hint: a capture type other than `NEW_ROW` or `NEW_ROW_AND_OLD_VALUES`, any
 `exclude_*` option set, `allow_txn_exclusion = true` (writers could hide transactions), and
 `partition_mode = MUTABLE_KEY_RANGE` (a different record protocol). It returns only tables the stream
-tracks, and only tracked columns that are not generated and not `TOKENLIST`. Generated columns are
-absent from the stream, so including them would make every row miss an ingested column. The reader
-re-checks the same views periodically and raises a definite error when a table leaves the stream or
-the options change, because those changes are silent in the stream itself.
+tracks, and only tracked columns that are not generated and not `TOKENLIST`, and reports the rest as
+unavailable tables and excluded columns with reasons. Generated columns are absent from the stream,
+so including them would make every row miss an ingested column. In a PostgreSQL-dialect database,
+tables in the default schema are `public.<table>`, and a reference may leave out `public`. The
+reader's `revalidate` re-checks the same views and raises a definite error when a table leaves the
+stream or the options change, because those changes are silent in the stream itself.
 
 Spanner-specific definite errors: resume point past change-stream retention (`OUT_OF_RANGE`, source
 scope), stream dropped (`NOT_FOUND`, source scope), table untracked (table scope), and version GC
@@ -734,8 +794,8 @@ impl<'a> Driver<'a> {
 }
 
 /// Per-connector hooks to drive the upstream, implemented next to each connector's tests.
-#[async_trait]
-pub trait Upstream: Send {
+#[async_trait(?Send)]
+pub trait Upstream {
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String>;
     /// The oracle: the table's current contents, read independently of the connector.
     async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String>;
@@ -773,6 +833,10 @@ fails naming the table, offset and broken rule where it can, or is skipped with 
 | `drop_column` | Dropping an ingested column is a definite error for that table only. |
 | `drop_table` | Dropping a table is a definite error for that table only. |
 
+After every transaction, the suite compares `read_table` with the mutations it applied, so a value
+that both the connector and `read_table` decode wrongly fails. `Report::assert_passed_requiring` names checks
+that must run, so an upstream hook that goes missing fails the test instead of skipping.
+
 The last five need the optional `Upstream` methods. All but `upstream_faults` continue the first
 reader, the way a running source sees these changes. Not covered by the suite: retyped columns,
 dropping the upstream object a source reads as a whole, and extreme values, which connector tests
@@ -808,8 +872,8 @@ definite). The kit's own tests show it fails every one, at the check and rule th
 | ADD COLUMN on a tracked table | ignored | yes |
 | DROP COLUMN that is ingested | definite, table | yes |
 | Column type change | transparent if the `DataType` is unchanged, else definite | yes |
-| Table removed from the stream, `DROP FOR ALL` | silent in the stream, caught by polling, definite | yes |
-| Stream options changed | caught by polling, definite if unsupported | yes |
+| Table removed from the stream, `DROP FOR ALL` | silent in the stream, caught by `revalidate`, definite | yes |
+| Stream options changed | caught by `revalidate`, definite if unsupported | yes |
 | `DROP CHANGE STREAM` | `NOT_FOUND`, definite, source | yes |
 | Resume past retention | `OUT_OF_RANGE`, definite, source | partly |
 | Version GC during snapshot | definite, table, with hint | no (not enforced) |

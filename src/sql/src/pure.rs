@@ -2186,18 +2186,21 @@ async fn execute_table_from_source_preparation(
         }
         GenericSourceConnection::Sdk(source) => {
             let upstream = sdk::Upstream::new(&source, storage_configuration).await?;
-            let discovery = upstream.discover().await?;
-            retrieved_source_references = SourceReferenceClient::Sdk {
-                tables: discovery.tables,
-            }
-            .get_source_references()
-            .await?;
+            let mz_source_sdk::catalog::Discovery {
+                tables,
+                excluded_columns,
+                unavailable,
+            } = upstream.discover().await?;
+            retrieved_source_references = SourceReferenceClient::Sdk { tables }
+                .get_source_references()
+                .await?;
             let export = retrieved_source_references
                 .requested_source_exports(requested_references.as_ref(), &unresolved_source_name)
                 .map_err(|error| {
-                    sdk::with_reference_case_hint(
+                    sdk::explain_missing_reference(
                         error,
                         retrieved_source_references.all_references(),
+                        &unavailable,
                         requested_references.as_ref(),
                     )
                 })?
@@ -2221,6 +2224,7 @@ async fn execute_table_from_source_preparation(
                 upstream.connector(),
                 export.external_reference,
                 table,
+                &excluded_columns,
                 snapshot_frontier,
                 column_names(qualified_text_columns),
                 column_names(qualified_exclude_columns),

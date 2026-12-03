@@ -92,17 +92,17 @@ arr_d date[]
 4 "a \"quoted\" word" ü x 9999-12-31
 
 # Spanner timestamps have nanoseconds, Materialize keeps microseconds and
-# rounds to the nearest one, as the SDK's `Timestamp` documents and PostgreSQL
-# does. So Spanner's maximum timestamp becomes the first instant of year 10000.
+# truncates, as the SDK's `Timestamp` documents, so Spanner's maximum timestamp
+# stays in year 9999.
 > SELECT id % 100, ts FROM types
-1 "2024-01-01 00:00:00.123457 UTC"
-1 "2024-01-01 00:00:00.123457 UTC"
+1 "2024-01-01 00:00:00.123456 UTC"
+1 "2024-01-01 00:00:00.123456 UTC"
 2 <null>
 2 <null>
 3 "0001-01-01 00:00:00 UTC"
 3 "0001-01-01 00:00:00 UTC"
-4 "+10000-01-01 00:00:00 UTC"
-4 "+10000-01-01 00:00:00 UTC"
+4 "9999-12-31 23:59:59.999999 UTC"
+4 "9999-12-31 23:59:59.999999 UTC"
 
 # JSON null is a value, unlike SQL NULL.
 > SELECT id % 100, j, j IS NULL, u FROM types
@@ -136,7 +136,7 @@ DELETE FROM Types WHERE id = 103
 > SELECT id, b, i, s, ts, j, arr_i, arr_s::text FROM types WHERE id > 100
 101 <null> 7 héllo <null> "{\"k\":\"v\"}" {7,8} {a,b}
 102 true <null> "was null" <null> <null> <null> "{x,\"y z\"}"
-104 true 0 "a \"quoted\" word" "+10000-01-01 00:00:00 UTC" "\"just a string\"" {-1} "{\"\"}"
+104 true 0 "a \"quoted\" word" "9999-12-31 23:59:59.999999 UTC" "\"just a string\"" {-1} "{\"\"}"
 
 # An array of numerics is numeric[], since array types take no type modifiers.
 # Rows 1 and 2 are in the snapshot, row 3 comes through the change stream.

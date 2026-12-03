@@ -571,7 +571,7 @@ mod tests {
             j(&DataType::Date, json!("0001-01-01")),
             Value::Date(Date { days: -719162 })
         );
-        // Nanoseconds pass through. Materialize rounds them.
+        // Nanoseconds pass through. Materialize truncates them.
         assert_eq!(
             j(
                 &DataType::TimestampTz,

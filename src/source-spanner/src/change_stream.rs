@@ -62,7 +62,6 @@ use mz_source_sdk::reader::ChangeKind;
 use mz_source_sdk::types::{Key, Row, Value};
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, Interval};
 
 use crate::client::{Dialect, SpannerClient};
 use crate::error::Error;
@@ -78,16 +77,11 @@ pub struct ChangeStreamOptions {
     /// stale [`Event::Progress`] gets when nothing is written. Spanner
     /// accepts 100ms to 300s.
     pub heartbeat: Duration,
-    /// How often to recheck the change stream options and table schemas,
-    /// which change records do not report, after checking them once when
-    /// reading starts. `None` disables the checks.
-    pub revalidate_interval: Option<Duration>,
 }
 
 impl ChangeStreamOptions {
     pub const DEFAULT: ChangeStreamOptions = ChangeStreamOptions {
         heartbeat: Duration::from_secs(1),
-        revalidate_interval: Some(Duration::from_secs(60)),
     };
 }
 
@@ -123,7 +117,6 @@ pub enum Event {
 pub struct ChangeStreamReader {
     client: SpannerClient,
     ctx: Arc<Context>,
-    options: ChangeStreamOptions,
 }
 
 /// What partition queries need to decode records.
@@ -169,7 +162,6 @@ impl ChangeStreamReader {
         Ok(ChangeStreamReader {
             client,
             ctx: Arc::new(ctx),
-            options,
         })
     }
 
@@ -184,6 +176,9 @@ impl ChangeStreamReader {
     /// `end` more than about ten minutes in the future. Without `end`, runs
     /// until `events` is closed. Dropping the future cancels every partition
     /// query. After an error, call again from the last reported progress.
+    ///
+    /// Dropped and untracked tables leave no trace in the stream, so only
+    /// [`ChangeStreamReader::revalidate`] reports them.
     pub async fn run(
         &self,
         start: Offset,
@@ -202,28 +197,12 @@ impl ChangeStreamReader {
         let mut reported = start;
         let mut declared: Vec<Vec<Column>> =
             self.ctx.tables.iter().map(|t| t.columns.clone()).collect();
-        let mut revalidate = self
-            .options
-            .revalidate_interval
-            .map(|i| tokio::time::interval_at(Instant::now() + i, i));
-        // Dropped and untracked tables leave no trace in the stream, so a
-        // reader started after such a change reports it before reading.
-        if revalidate.is_some() {
-            self.revalidate().await?;
-        }
 
         live.insert(None, start);
         partitions.push(self.partition_stream(None, start, end));
 
         loop {
-            let msg = tokio::select! {
-                msg = partitions.next() => msg,
-                () = tick(&mut revalidate) => {
-                    self.revalidate().await?;
-                    continue;
-                }
-            };
-            match msg {
+            match partitions.next().await {
                 Some(Msg::Records(token, records)) => {
                     for record in records {
                         match record {
@@ -332,7 +311,11 @@ impl ChangeStreamReader {
         )
     }
 
-    async fn revalidate(&self) -> Result<(), Error> {
+    /// Checks what change records do not show: that the stream still
+    /// carries full new rows, and that every table still exists and is
+    /// tracked. A transient failure of the check is logged and ignored,
+    /// since the stream itself is unaffected.
+    pub async fn revalidate(&self) -> Result<(), Error> {
         let result = self
             .client
             .revalidate(&self.ctx.stream, &self.ctx.tables)
@@ -344,15 +327,6 @@ impl ChangeStreamReader {
             }
             other => other,
         }
-    }
-}
-
-async fn tick(interval: &mut Option<Interval>) {
-    match interval {
-        Some(interval) => {
-            interval.tick().await;
-        }
-        None => std::future::pending().await,
     }
 }
 

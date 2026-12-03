@@ -114,6 +114,9 @@ pub struct Date {
 }
 
 /// Nanoseconds since midnight, below 86,400,000,000,000.
+///
+/// Materialize stores microseconds and truncates `nanos` to them, so connectors pass the
+/// upstream's precision through unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Time {
     pub nanos: u64,
@@ -123,8 +126,9 @@ pub struct Time {
 /// [`TimestampTz`](Value::TimestampTz) and in no particular time zone for
 /// [`Timestamp`](Value::Timestamp).
 ///
-/// Materialize stores microseconds and rounds `nanos` to the nearest one, so connectors pass the
-/// upstream's precision through unchanged.
+/// Materialize stores microseconds and truncates toward negative infinity to them, so connectors
+/// pass the upstream's precision through unchanged. Truncating keeps every value in its second,
+/// day and year.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp {
     pub seconds: i64,

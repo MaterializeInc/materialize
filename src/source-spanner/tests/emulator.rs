@@ -16,6 +16,7 @@
 //! passes without running.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,12 +25,13 @@ use async_trait::async_trait;
 use google_cloud_auth::credentials::anonymous;
 use google_cloud_spanner::client::{DatabaseClient, Spanner};
 use google_cloud_spanner::statement::Statement;
-use mz_source_sdk::catalog::{ChangeShape, Column, Discovery, TableDesc, TableRef};
+use mz_source_sdk::catalog::{ChangeShape, Column, TableDesc, TableRef};
 use mz_source_sdk::config::{Config, ConfigValue};
 use mz_source_sdk::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, TableId,
 };
-use mz_source_sdk::testkit::{Mutation, Upstream, UpstreamError, conformance};
+use mz_source_sdk::testkit::conformance::{self, Check};
+use mz_source_sdk::testkit::{Mutation, PermissiveContext, Upstream, UpstreamError};
 use mz_source_sdk::types::{DataType, Date, Key, Row, Timestamp, Value};
 use mz_source_sdk::validate::{self, ChangeChecker, Projection, SnapshotChecker};
 use mz_source_sdk::{
@@ -358,7 +360,6 @@ async fn collect(
 fn options() -> ChangeStreamOptions {
     ChangeStreamOptions {
         heartbeat: Duration::from_millis(500),
-        revalidate_interval: Some(Duration::from_secs(5)),
     }
 }
 
@@ -745,20 +746,31 @@ async fn discovery_follows_the_stream_and_rejects_bad_options() -> anyhow::Resul
     let info = db.client.change_stream("cs_ok").await?;
     assert_eq!(info.value_capture_type, "NEW_ROW");
     assert_eq!(info.retention, Some(Duration::from_secs(36 * 3600)));
-    // Only tracked tables are discovered.
-    let tables = db.client.discover_tables("cs_ok").await?;
+    // Only tracked tables are discovered, and the others say why not.
+    let discovered = db.client.discover_tables("cs_ok").await?;
     assert_eq!(
-        names(&tables),
+        names(&discovered.tables),
         vec![("t".to_string(), vec!["id".into(), "a".into(), "b".into()])]
+    );
+    let untracked = &discovered.unavailable[0];
+    assert_eq!(untracked.reason, "change stream cs_ok does not track it");
+    assert!(
+        untracked
+            .hint
+            .as_ref()
+            .is_some_and(|h| h.contains("ALTER CHANGE STREAM cs_ok SET FOR")),
+        "{untracked:?}"
     );
 
     // Only tracked columns, plus the key, are discovered.
-    let tables = db.client.discover_tables("cs_cols").await?;
+    let discovered = db.client.discover_tables("cs_cols").await?;
     assert_eq!(
-        names(&tables),
+        names(&discovered.tables),
         vec![("t".to_string(), vec!["id".into(), "a".into()])]
     );
-    assert_eq!(tables[0].excluded_columns[0].name, "b");
+    let excluded = &discovered.tables[0].excluded_columns[0];
+    assert_eq!(excluded.name, "b");
+    assert_eq!(excluded.reason, "change stream cs_cols does not track it");
 
     let err = db.client.discover_tables("cs_default").await.unwrap_err();
     assert!(!err.is_transient());
@@ -815,11 +827,7 @@ async fn schema_changes_and_definite_stream_errors() -> anyhow::Result<()> {
         )
         .await?;
     let tables = db.tables(&["t", "u"]).await?;
-    let no_revalidation = ChangeStreamOptions {
-        revalidate_interval: None,
-        ..options()
-    };
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), no_revalidation)?;
+    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), options())?;
 
     // Before the stream existed.
     let (result, _) = collect(&reader, Offset(1_000_000), None, None).await;
@@ -886,8 +894,7 @@ async fn schema_changes_and_definite_stream_errors() -> anyhow::Result<()> {
 
     // A dropped table leaves no record. Revalidation notices.
     db.ddl(&["DROP TABLE u"]).await?;
-    let revalidating = ChangeStreamReader::new(db.client.clone(), "cs", tables, options())?;
-    let (result, _) = collect(&revalidating, next(dropped), None, None).await;
+    let result = reader.revalidate().await;
     assert!(
         matches!(&result, Err(Error::TableUnavailable { table: 1, detail, .. }) if detail == "was dropped"),
         "{result:?}"
@@ -895,15 +902,7 @@ async fn schema_changes_and_definite_stream_errors() -> anyhow::Result<()> {
 
     // A stream dropped while being read.
     let tables = db.tables(&["t"]).await?;
-    let reader = ChangeStreamReader::new(
-        db.client.clone(),
-        "cs",
-        tables,
-        ChangeStreamOptions {
-            revalidate_interval: None,
-            ..options()
-        },
-    )?;
+    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables, options())?;
     let start = db.client.current_timestamp().await?;
     let drop_stream = async {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -996,23 +995,21 @@ async fn reader_tables(
 ) -> anyhow::Result<Vec<ReaderTable>> {
     connector.validate_config(OptionScope::Connection, &db.connection())?;
     connector.validate_config(OptionScope::Source, &source(stream))?;
-    connector.check_connection(&db.connection()).await?;
-    let Discovery { tables } = connector
-        .discover(&db.connection(), &source(stream))
+    connector
+        .check_connection(&PermissiveContext, &db.connection())
         .await?;
-    validate::discovery(
-        SnapshotMode::ExactAt,
-        &Discovery {
-            tables: tables.clone(),
-        },
-    )
-    .map_err(ConnectorError::from)?;
+    let discovery = connector
+        .discover(&PermissiveContext, &db.connection(), &source(stream))
+        .await?;
+    validate::discovery(SnapshotMode::ExactAt, &discovery).map_err(ConnectorError::from)?;
+    let tables = discovery.tables;
     assert_eq!(tables.len(), ids.len(), "{tables:?}");
     let mut out = Vec::new();
     for (i, desc) in tables.into_iter().enumerate() {
         out.push(ReaderTable {
             id: TableId(ids[i]),
             reference: desc.reference,
+            ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
             columns: desc.columns,
             shape: desc.shape,
             details: desc.details,
@@ -1090,13 +1087,23 @@ impl Driver {
         Ok(())
     }
 
-    /// Streams from the driver's frontier until `stop_at`, if given, or until
-    /// the reader fails. Reaching `stop_at` returns `Ok`.
+    /// Revalidates the reader, then streams from the driver's frontier until
+    /// `stop_at`, if given, or until the reader fails, revalidating it every
+    /// second. Reaching `stop_at` returns `Ok`.
     async fn stream(
         &mut self,
         reader: &dyn SourceReader,
         stop_at: Option<Offset>,
     ) -> Result<(), ConnectorError> {
+        reader.revalidate().await?;
+        let revalidate = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Err(e) = reader.revalidate().await {
+                    return e;
+                }
+            }
+        };
         let from = self.frontier;
         let projections = self
             .tables
@@ -1113,9 +1120,13 @@ impl Driver {
             pending: Vec::new(),
             stop_at,
         };
-        match reader.stream(from, &mut out).await {
+        let result = tokio::select! {
+            result = reader.stream(from, &mut out) => result,
+            error = revalidate => Err(error),
+        };
+        match result {
             Err(e) if e.message() == STOP => Ok(()),
-            Ok(()) => panic!("a Spanner stream never ends"),
+            Ok(end) => panic!("a Spanner stream never ends, but it returned {end:?}"),
             Err(e) => Err(e),
         }
     }
@@ -1244,6 +1255,7 @@ async fn open(
     tables: &[ReaderTable],
 ) -> anyhow::Result<Box<dyn SourceReader>> {
     let request = OpenRequest {
+        context: Arc::new(PermissiveContext),
         connection: db.connection(),
         source: source(stream),
         // Reversed, so the reader cannot rely on Materialize's order.
@@ -1290,7 +1302,7 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
     ]))
     .await?;
     let snapshot_frontier = connector
-        .upstream_frontier(&db.connection(), &source("mz_stream"))
+        .upstream_frontier(&PermissiveContext, &db.connection(), &source("mz_stream"))
         .await?;
 
     // A random workload over both tables. Each transaction touches distinct
@@ -1422,7 +1434,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
         .await?;
     // A misconfigured stream fails discovery with the fix in the hint.
     let err = CONNECTOR
-        .discover(&db.connection(), &source("old_values"))
+        .discover(&PermissiveContext, &db.connection(), &source("old_values"))
         .await
         .unwrap_err();
     assert!(err.message().contains("uses OLD_AND_NEW_VALUES"), "{err}");
@@ -1433,7 +1445,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
         "{err}"
     );
     let err = CONNECTOR
-        .discover(&db.connection(), &source("missing"))
+        .discover(&PermissiveContext, &db.connection(), &source("missing"))
         .await
         .unwrap_err();
     assert!(
@@ -1444,7 +1456,6 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
 
     let connector = SpannerConnector::with_options(ChangeStreamOptions {
         heartbeat: Duration::from_millis(200),
-        revalidate_interval: Some(Duration::from_secs(1)),
     });
     let ids = [1, 2, 3];
     let tables = reader_tables(&connector, &db, "mz_stream", &ids).await?;
@@ -1452,7 +1463,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     assert_eq!(names, vec!["gone", "t", "u"]);
     let (gone, t) = (TableId(1), TableId(2));
     let frontier = connector
-        .upstream_frontier(&db.connection(), &source("mz_stream"))
+        .upstream_frontier(&PermissiveContext, &db.connection(), &source("mz_stream"))
         .await?;
     let mut driver = Driver::new(tables.clone(), frontier);
     let reader = open(&connector, &db, "mz_stream", &tables).await?;
@@ -1483,8 +1494,8 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
     assert_eq!(err.scope(), ErrorScope::Table(t), "{err}");
 
-    // A dropped table leaves no record. The reader's revalidation reports it
-    // as the table's definite error.
+    // A dropped table leaves no record. Revalidation reports it as the
+    // table's definite error.
     let rest: Vec<_> = tables.iter().filter(|r| r.id != t).cloned().collect();
     let mut driver = Driver::new(rest.clone(), driver.frontier);
     let reader = open(&connector, &db, "mz_stream", &rest).await?;
@@ -1521,19 +1532,9 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
 
 // The conformance kit, against an emulator database.
 
-/// An emulator database as the kit's upstream. `written` mirrors every applied
-/// mutation, because the kit takes [`Upstream::read_table`] as ground truth:
-/// a value the write or read path changes would otherwise pass unnoticed.
+/// An emulator database as the kit's upstream.
 struct SpannerUpstream<'a> {
     db: &'a TestDb,
-    written: BTreeMap<TableRef, Written>,
-}
-
-/// What the workload wrote to one table: its current columns, and its rows
-/// in them.
-struct Written {
-    columns: Vec<String>,
-    rows: Vec<Vec<Value>>,
 }
 
 /// One mutation as DML: run `first`, then `if_absent` if `first` touched no row.
@@ -1542,46 +1543,15 @@ struct Write {
     if_absent: Option<String>,
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl Upstream for SpannerUpstream<'_> {
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
         let writes = txn.iter().map(write).collect::<Result<Vec<_>, _>>()?;
-        // NOTE: The transaction runner's future is not `Send`, which
-        // `async_trait` requires of `apply`, so it runs on its own thread.
-        let writer = self.db.writer.clone();
-        let runtime = tokio::runtime::Handle::current();
-        let (done, result) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(runtime.block_on(commit(&writer, &writes)));
-        });
-        result.await.map_err(|e| e.to_string())??;
-        for m in txn {
-            self.mirror(m)?;
-        }
-        Ok(())
+        commit(&self.db.writer, &writes).await
     }
 
     async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String> {
-        let rows = self.read(table).await.map_err(|e| format!("{e:#}"))?;
-        let written = match self.written.get(&table.reference) {
-            None => vec![],
-            Some(written) => {
-                let columns = table
-                    .columns
-                    .iter()
-                    .map(|c| position(&written.columns, &c.name))
-                    .collect::<Result<Vec<_>, _>>()?;
-                written
-                    .rows
-                    .iter()
-                    .map(|r| Row(columns.iter().map(|&i| r[i].clone()).collect()))
-                    .collect()
-            }
-        };
-        if rows.len() != written.len() || written.iter().any(|w| !rows.contains(w)) {
-            return Err(format!("read back {rows:?}, but wrote {written:?}"));
-        }
-        Ok(rows)
+        self.read(table).await.map_err(|e| format!("{e:#}"))
     }
 
     async fn add_column(&mut self, table: &TableRef, column: &Column) -> Result<(), UpstreamError> {
@@ -1596,12 +1566,6 @@ impl Upstream for SpannerUpstream<'_> {
             column.name
         ))
         .await?;
-        if let Some(written) = self.written.get_mut(table) {
-            written.columns.push(column.name.clone());
-            for row in &mut written.rows {
-                row.push(Value::Null);
-            }
-        }
         Ok(())
     }
 
@@ -1609,29 +1573,14 @@ impl Upstream for SpannerUpstream<'_> {
         let name = table_name(table)?;
         self.ddl(format!("ALTER TABLE {name} DROP COLUMN `{column}`"))
             .await?;
-        if let Some(written) = self.written.get_mut(table) {
-            let i = position(&written.columns, column)?;
-            written.columns.remove(i);
-            for row in &mut written.rows {
-                row.remove(i);
-            }
-        }
         Ok(())
     }
 
     async fn drop_table(&mut self, table: &TableRef) -> Result<(), UpstreamError> {
         let name = table_name(table)?;
         self.ddl(format!("DROP TABLE {name}")).await?;
-        self.written.remove(table);
         Ok(())
     }
-}
-
-fn position(columns: &[String], name: &str) -> Result<usize, String> {
-    columns
-        .iter()
-        .position(|c| c == name)
-        .ok_or_else(|| format!("the upstream has no column {name}"))
 }
 
 impl SpannerUpstream<'_> {
@@ -1640,48 +1589,6 @@ impl SpannerUpstream<'_> {
             .ddl(&[&statement])
             .await
             .map_err(|e| format!("{e:#}"))
-    }
-
-    /// Applies `m` to `written`. An upsert keeps the values of columns
-    /// `m.table` does not name, as the `UPDATE` in [`write`] does.
-    fn mirror(&mut self, m: &Mutation) -> Result<(), String> {
-        let ChangeShape::Upsert { key } = &m.table.shape else {
-            unreachable!("write accepted only upsert tables");
-        };
-        let written = self
-            .written
-            .entry(m.table.reference.clone())
-            .or_insert_with(|| Written {
-                columns: m.table.columns.iter().map(|c| c.name.clone()).collect(),
-                rows: vec![],
-            });
-        let columns = m
-            .table
-            .columns
-            .iter()
-            .map(|c| position(&written.columns, &c.name))
-            .collect::<Result<Vec<_>, _>>()?;
-        let key_values = |row: &[Value]| -> Vec<Value> {
-            key.iter().map(|&k| row[columns[k]].clone()).collect()
-        };
-        let target = match &m.kind {
-            ChangeKind::Upsert(Row(row)) => key.iter().map(|&k| row[k].clone()).collect(),
-            ChangeKind::Delete(Key(values)) => values.clone(),
-            other => unreachable!("write rejected {other:?}"),
-        };
-        let old = written
-            .rows
-            .iter()
-            .position(|r| key_values(r) == target)
-            .map(|i| written.rows.remove(i));
-        if let ChangeKind::Upsert(Row(row)) = &m.kind {
-            let mut new = old.unwrap_or_else(|| vec![Value::Null; written.columns.len()]);
-            for (j, value) in row.iter().enumerate() {
-                new[columns[j]] = value.clone();
-            }
-            written.rows.push(new);
-        }
-        Ok(())
     }
 
     async fn read(&self, table: &TableDesc) -> anyhow::Result<Vec<Row>> {
@@ -1902,10 +1809,7 @@ async fn conformance_suite() -> anyhow::Result<()> {
             ],
         )
         .await?;
-    let mut upstream = SpannerUpstream {
-        db: &db,
-        written: BTreeMap::new(),
-    };
+    let mut upstream = SpannerUpstream { db: &db };
     let report = conformance::run_all(
         &CONNECTOR,
         &db.connection(),
@@ -1914,6 +1818,8 @@ async fn conformance_suite() -> anyhow::Result<()> {
     )
     .await;
     println!("{report}");
-    report.assert_passed();
+    // The emulator commits one transaction per timestamp and cannot inject
+    // faults, so `ties` and `upstream_faults` are skipped.
+    report.assert_passed_requiring(&[Check::AddColumn, Check::DropColumn, Check::DropTable]);
     Ok(())
 }

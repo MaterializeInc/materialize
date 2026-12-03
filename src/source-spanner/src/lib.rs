@@ -52,7 +52,9 @@ mod types;
 pub use crate::change_stream::{ChangeStreamOptions, ChangeStreamReader, Event};
 pub use crate::client::{Auth, ConnectionConfig, Dialect, SpannerClient};
 pub use crate::connector::{CONNECTOR, SpannerConnector};
-pub use crate::discover::{ChangeStreamInfo, DiscoveredTable, ExcludedColumn};
+pub use crate::discover::{
+    ChangeStreamInfo, Discovered, DiscoveredTable, ExcludedColumn, UnavailableTable,
+};
 pub use crate::error::Error;
 pub use crate::snapshot::{SnapshotPartition, SnapshotRows};
 pub use crate::types::TableSchema;

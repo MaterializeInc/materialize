@@ -96,8 +96,8 @@ mod tests {
     use mz_source_sdk::config::Config;
     use mz_source_sdk::spec::OptionType;
     use mz_source_sdk::{
-        Capabilities, ConnectorError, ConnectorInfo, Offset, OpenRequest, OptionSpec, SnapshotMode,
-        SourceReader,
+        Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, Offset, OpenRequest,
+        OptionSpec, SnapshotMode, SourceReader,
     };
 
     use super::*;
@@ -109,14 +109,24 @@ mod tests {
         fn info(&self) -> &ConnectorInfo {
             &self.0
         }
-        async fn check_connection(&self, _: &Config) -> Result<(), ConnectorError> {
+        async fn check_connection(
+            &self,
+            _: &dyn ConnectorContext,
+            _: &Config,
+        ) -> Result<(), ConnectorError> {
             Ok(())
         }
-        async fn discover(&self, _: &Config, _: &Config) -> Result<Discovery, ConnectorError> {
-            Ok(Discovery { tables: vec![] })
+        async fn discover(
+            &self,
+            _: &dyn ConnectorContext,
+            _: &Config,
+            _: &Config,
+        ) -> Result<Discovery, ConnectorError> {
+            Ok(Discovery::default())
         }
         async fn upstream_frontier(
             &self,
+            _: &dyn ConnectorContext,
             _: &Config,
             _: &Config,
         ) -> Result<Offset, ConnectorError> {
@@ -135,6 +145,7 @@ mod tests {
             capabilities: Capabilities {
                 snapshot: SnapshotMode::ExactAt,
                 read_only_safe: true,
+                prefers_single_replica: true,
             },
             connection_options: vec![],
             source_options,

@@ -26,13 +26,10 @@ INSERT INTO stock (item_id, qty) VALUES (1, 10), (2, 0)
 
 > CREATE SOURCE spanner_pg_src FROM SPANNER CONNECTION spanner_pg (CHANGE STREAM = 'mz_stream')
 
+# References name the public schema, which may be left out.
 > CREATE TABLE items FROM SOURCE spanner_pg_src (REFERENCE "items")
 
-# References leave out the default schema, which is public in this dialect.
-! CREATE TABLE stock FROM SOURCE spanner_pg_src (REFERENCE "public"."stock")
-contains:reference to public.stock not found in source
-
-> CREATE TABLE stock FROM SOURCE spanner_pg_src (REFERENCE "stock")
+> CREATE TABLE stock FROM SOURCE spanner_pg_src (REFERENCE "public"."stock")
 
 > SELECT name, nullable, type FROM mz_columns WHERE id = (SELECT id FROM mz_tables WHERE name = 'items') ORDER BY position
 id false bigint
@@ -46,7 +43,8 @@ raw true bytea
 d true date
 f true "double precision"
 
-# Timestamps round to the microsecond, as in 30-types.td. testdrive prints
+# The dialect rounds the timestamptz literal to the microsecond on input, as
+# PostgreSQL does, so Materialize's truncation keeps .123457. testdrive prints
 # bytea one escape per byte.
 > SELECT * FROM items
 1 widget 12.5 {a,b} true "2024-01-01 00:00:00.123457 UTC" "{\"k\":[1,null]}" "\\x00\\xff" 2024-02-29 -0.5

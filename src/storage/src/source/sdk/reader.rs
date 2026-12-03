@@ -34,8 +34,9 @@ use mz_source_sdk::config::Config;
 use mz_source_sdk::types::Row as SdkRow;
 use mz_source_sdk::validate::{self, ChangeChecker, SnapshotChecker};
 use mz_source_sdk::{
-    Change, ChangeKind, ChangeWriter, ConnectorError, ErrorKind, ErrorScope, Offset, OpenRequest,
-    ReaderTable, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader, TableId,
+    Change, ChangeKind, ChangeWriter, ConnectorContext, ConnectorError, ErrorKind, ErrorScope,
+    Offset, OpenRequest, ReaderTable, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader,
+    StreamEnd, TableId,
 };
 use mz_storage_types::connections::sdk::catch_connector_panic;
 use mz_storage_types::dyncfgs::STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES;
@@ -185,12 +186,15 @@ impl TablePlan {
 /// Everything the reader task needs.
 pub(super) struct ReaderArgs {
     pub connector: &'static dyn SourceConnector,
+    pub context: Arc<dyn ConnectorContext>,
     pub connection: Config,
     pub source: Config,
     pub tables: Vec<TablePlan>,
     pub timestamp_interval: Duration,
     /// The most bytes of converted changes one offset may buffer.
     pub max_offset_bytes: usize,
+    /// How often an open reader revalidates, after once before it reads.
+    pub revalidate_interval: Duration,
     pub now: NowFn,
     pub probes: watch::Sender<Option<Probe<MzOffset>>>,
     /// The frontier every export has durably committed through.
@@ -217,11 +221,13 @@ pub(super) async fn run(args: ReaderArgs) {
 async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
     let ReaderArgs {
         connector,
+        context,
         connection,
         source,
         mut tables,
         timestamp_interval,
         max_offset_bytes,
+        revalidate_interval,
         now,
         probes,
         mut committed,
@@ -245,8 +251,16 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
     loop {
         tables.retain(|table| !events.is_sealed(table.output));
         let Some(least_threshold) = tables.iter().map(|t| t.threshold).min() else {
-            return probe_upstream(connector, &connection, &source, ticker(), &probes, &events)
-                .await;
+            return probe_upstream(
+                connector,
+                &*context,
+                &connection,
+                &source,
+                ticker(),
+                &probes,
+                &events,
+            )
+            .await;
         };
         let from = frontier.map_or(least_threshold, |f| f.max(least_threshold));
 
@@ -254,10 +268,12 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
             connector,
             events: &events,
             max_offset_bytes,
+            revalidate_interval,
         };
         let outcome = session
             .run(
                 OpenRequest {
+                    context: Arc::clone(&context),
                     connection: connection.clone(),
                     source: source.clone(),
                     tables: tables.iter().map(reader_table).collect(),
@@ -277,7 +293,9 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
         };
         match error.kind() {
             ErrorKind::Transient => return Err(SdkError::Transient(error)),
-            ErrorKind::ContractViolation => return Err(SdkError::ContractViolation(error)),
+            ErrorKind::Internal | ErrorKind::ContractViolation => {
+                return Err(SdkError::Bug(error));
+            }
             ErrorKind::Definite => {}
         }
         let sealed: Vec<usize> = match error.scope() {
@@ -285,11 +303,9 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
             ErrorScope::Table(id) => match tables.iter().find(|t| t.id() == id) {
                 Some(table) => vec![table.output],
                 None => {
-                    return Err(SdkError::ContractViolation(
-                        ConnectorError::contract_violation(format!(
-                            "definite error for unknown {id:?}: {error}"
-                        )),
-                    ));
+                    return Err(SdkError::Bug(ConnectorError::contract_violation(format!(
+                        "definite error for unknown {id:?}: {error}"
+                    ))));
                 }
             },
         };
@@ -311,9 +327,16 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
 
 fn reader_table(table: &TablePlan) -> ReaderTable {
     let desc = &table.details.table;
+    let excluded = &table.details.exclude_columns;
     ReaderTable {
         id: table.id(),
         reference: desc.reference.clone(),
+        ingested: desc
+            .columns
+            .iter()
+            .filter(|c| !excluded.contains(&c.name))
+            .map(|c| c.name.clone())
+            .collect(),
         columns: desc.columns.clone(),
         shape: desc.shape.clone(),
         details: desc.details.clone(),
@@ -325,6 +348,7 @@ fn reader_table(table: &TablePlan) -> ReaderTable {
 /// open.
 async fn probe_upstream(
     connector: &'static dyn SourceConnector,
+    context: &dyn ConnectorContext,
     connection: &Config,
     source: &Config,
     mut ticker: Ticker<impl Fn() -> Duration>,
@@ -333,14 +357,16 @@ async fn probe_upstream(
 ) -> Result<(), SdkError> {
     loop {
         let probe_ts = ticker.tick().await;
-        let frontier =
-            catch_connector_panic(connector, connector.upstream_frontier(connection, source))
-                .await
-                .map_err(|error| match error.kind() {
-                    ErrorKind::ContractViolation => SdkError::ContractViolation(error),
-                    // With no tables there is nothing a definite error could end.
-                    ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
-                })?;
+        let frontier = catch_connector_panic(
+            connector,
+            connector.upstream_frontier(context, connection, source),
+        )
+        .await
+        .map_err(|error| match error.kind() {
+            ErrorKind::Internal | ErrorKind::ContractViolation => SdkError::Bug(error),
+            // With no tables there is nothing a definite error could end.
+            ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
+        })?;
         events.running();
         send_probe(probes, probe_ts, frontier);
     }
@@ -372,6 +398,7 @@ struct Session<'a> {
     connector: &'static dyn SourceConnector,
     events: &'a Events,
     max_offset_bytes: usize,
+    revalidate_interval: Duration,
 }
 
 impl Session<'_> {
@@ -401,6 +428,11 @@ impl Session<'_> {
             Ok(reader) => reader,
             Err(error) => return failed(error),
         };
+        // An upstream change made while no reader was open, such as a dropped table, must fail
+        // this reader before it reads, or the stream could pass the change unnoticed.
+        if let Err(error) = catch_connector_panic(connector, reader.revalidate()).await {
+            return failed(error);
+        }
 
         let requests: Vec<_> = tables
             .iter()
@@ -432,6 +464,9 @@ impl Session<'_> {
                     result.map(|never| match never {})
                 }
                 result = acknowledge(connector, &*reader, committed, read_only) => {
+                    result.map(|never| match never {})
+                }
+                result = revalidate(connector, &*reader, self.revalidate_interval) => {
                     result.map(|never| match never {})
                 }
             }
@@ -482,9 +517,29 @@ async fn stream(
     if let Some(error) = out.error.take() {
         return Err(error);
     }
-    result?;
+    match result? {
+        StreamEnd::UpstreamClosed => {}
+        end => {
+            return Err(ConnectorError::internal(format!(
+                "the stream ended with {end:?}, which this version of Materialize does not know"
+            )));
+        }
+    }
     out.end().await;
     Ok(())
+}
+
+/// Revalidates the reader every `interval`. A definite error takes effect at the frontier the
+/// stream has reached by then.
+async fn revalidate(
+    connector: &'static dyn SourceConnector,
+    reader: &dyn SourceReader,
+    interval: Duration,
+) -> Result<Infallible, ConnectorError> {
+    loop {
+        tokio::time::sleep(interval).await;
+        catch_connector_panic(connector, reader.revalidate()).await?;
+    }
 }
 
 async fn probe_reader(
@@ -519,7 +574,14 @@ async fn acknowledge(
             match catch_connector_panic(connector, reader.committed(Offset(frontier.offset))).await
             {
                 Ok(()) => acknowledged = Some(frontier),
-                Err(error) if error.kind() == ErrorKind::ContractViolation => return Err(error),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Internal | ErrorKind::ContractViolation
+                    ) =>
+                {
+                    return Err(error);
+                }
                 // Acknowledgements are best effort, and the next frontier retries.
                 Err(error) => tracing::warn!(%error, %frontier, "acknowledging failed"),
             }

@@ -78,14 +78,12 @@ paths and crate names (`sql_server` gives `src/source-sql-server`).
 Write the harness first. Every later step is then test-driven.
 
 - `apply` writes one upstream transaction. `read_table` is the suite's ground truth, so it must
-  not reuse the connector's decoding. Keep a mirror of applied mutations and compare, as
-  `SpannerUpstream` does in `src/source-spanner/tests/emulator.rs`.
+  not reuse the connector's decoding. The kit compares it with the mutations it applied.
 - Implement the optional hooks (`apply_tied`, `add_column`, `drop_column`, `drop_table`,
-  `fail_reads`). Without one, its check is skipped, and a skipped check does not fail
-  `Report::assert_passed`.
+  `fail_reads`). Without one, its check is skipped. Name the checks your upstream supports in
+  `Report::assert_passed_requiring`, so a skip among them fails the test.
 - Read the upstream's address from an environment variable with a local default. Fail when it is
   unreachable, rather than skip, so CI cannot pass without running the suite.
-- `Upstream` futures must be `Send`.
 
 ### 4. Options
 
@@ -101,9 +99,17 @@ Write the harness first. Every later step is then test-driven.
 
 ### 5. Control plane
 
-- `discover` returns only tables and columns the reader can ingest. Reject upstream settings the
-  reader cannot handle here, with a hint, because a failing `discover` creates nothing. Leave out
-  columns the change feed never carries (Spanner: generated and `TOKENLIST` columns).
+- `discover` returns only tables and columns the reader can ingest, and explains the rest:
+  `Discovery::unavailable` lists tables it cannot ingest with a reason and a hint, and
+  `Discovery::excluded_columns` lists columns it leaves out with a reason (Spanner: generated and
+  `TOKENLIST` columns). `CREATE TABLE ... FROM SOURCE` shows them to the user.
+- Reject upstream settings the reader cannot handle in `discover`, with a hint, because a failing
+  `discover` creates nothing.
+- Every method gets a `ConnectorContext`. Resolve each host the user supplies with
+  `check_address` and connect to the addresses it returns, so Materialize's network policy
+  applies. Run background work with `spawn`.
+- Set `Capabilities::prefers_single_replica` when every replica of a cluster reading the upstream
+  would cost too much.
 - Prefer `ChangeShape::Upsert { key }`. Use `Differential` only with full before images: every
   retraction must match an earlier insert, or the table goes negative.
 - `Details` carries a version. Keep decoding every version ever written.
@@ -118,10 +124,16 @@ Write the harness first. Every later step is then test-driven.
 - `Offset(0)` is reserved for snapshot data.
 - One upstream transaction per offset. If positions collide, merge everything at one position into
   one offset and send it in a deterministic order: the last change per key wins.
+- Materialize holds an offset's changes in memory until the offset is complete, up to
+  `storage_source_sdk_max_offset_bytes`.
 - Send `progress` while the upstream is idle, from heartbeats or a timer, or the source stalls.
-- `stream` returns only errors. `Ok(())` closes the source for good.
-- No `tokio::spawn`: `clippy.toml` bans it and `mz_ore::task` is out of reach. Merge streams with
-  `FuturesUnordered` or `SelectAll`, so dropping the future cancels all work.
+- `stream` returns `Ok(StreamEnd::UpstreamClosed)` only when the upstream can never change again,
+  which closes the source for good. Every other end is an error.
+- `ReaderTable::ingested` names the columns Materialize keeps, in column order and with the key.
+  Read only those where the upstream allows it, and declare them with `schema` first.
+- No `tokio::spawn` (`clippy.toml` bans it). Use `ConnectorContext::spawn` and keep the handle in
+  the reader, or merge streams with `FuturesUnordered` or `SelectAll`, so dropping the reader
+  cancels all work.
 - Output must be a deterministic function of upstream history. Sort `request.tables` by id if
   output order depends on it.
 
@@ -131,14 +143,19 @@ Write the harness first. Every later step is then test-driven.
 |---|---|---|
 | Network failure, timeout, revoked credentials | `transient` | source |
 | Secret or option that `ALTER` can fix, `Details` version from a newer release | `transient` | source |
-| Decode failure or protocol surprise (a connector bug) | `transient` (no "internal" kind yet) | source |
+| Decode failure or protocol surprise (a connector bug) | `internal` | source |
 | Dropped table or ingested column, table removed from the feed | `definite` | `.for_table(id)` |
 | Resume point past retention, dropped feed, unsupported setting appeared | `definite` | source |
 | A writer call failed with `ContractViolation` | return it unchanged | |
 
 - A definite error is permanent data, so it must follow deterministically from upstream history.
-- `Config::get` errors are definite. In `open`, map them to transient.
-- Give every error a hint that says how to fix it.
+- An `internal` error or a contract violation stalls the source with a status that names a
+  connector bug, and Materialize retries after a delay.
+- Errors from `open`, `revalidate` and `upstream_frontier` count like stream errors. Errors from
+  `committed` are only logged, except internal errors and contract violations.
+- `Config::get` errors are definite. In `open`, map them to `internal`: planning validated the
+  options, so a failure there is a bug.
+- The message says what is wrong, and the hint says what to do, such as the statement to run.
 
 ### 9. Schema changes
 
@@ -146,8 +163,9 @@ Write the harness first. Every later step is then test-driven.
   columns and turns a missing or retyped ingested column into a definite table error. Do not write
   that projection yourself.
 - Declare `nullable: true` for columns whose nullability the feed does not carry.
-- Changes the feed does not show (a table dropped or untracked, feed options changed) need polling
-  of the upstream catalog inside `stream`. Spanner does it every `revalidate_interval`.
+- Check for changes the feed does not show (a table dropped or untracked, feed options changed)
+  in `SourceReader::revalidate`. Materialize calls it after `open`, before reading, and then every
+  `storage_source_sdk_revalidate_interval`. Scope a dropped table's error to that table.
 
 ### 10. End-to-end tests
 
@@ -185,8 +203,9 @@ Write the harness first. Every later step is then test-driven.
 | `bin/lint-cargo --lint source-connectors` | `bin/lint` (`check-cargo.sh`) | A connector or the SDK depending on a workspace crate other than `mz-source-sdk` (any section, including target-specific). `testkit` outside `[dev-dependencies]`. Dev features beyond `testkit`. No test calling `conformance::run_all` or `run`. A registered connector without a crate |
 | `bin/new-source` | scaffolding | Invalid, reserved and taken names |
 | `ConnectorInfo::validate`, `mz_source_connectors::validate` | `cargo test -p mz-source-connectors` | Invalid names, duplicate or reserved options, a required option with a default, a default of the wrong type, duplicate or keyword connector names |
-| `mz_source_sdk::validate` | the adapter at runtime, and the kit | Offset 0, decreasing offsets or progress, changes below progress, unknown tables, change kinds the shape does not accept, row and key arity and types, nulls in non-nullable columns, snapshot order and frontier, duplicate snapshot keys |
-| Conformance kit | `cargo test -p mz-source-<name>` | Wrong snapshots, gaps, duplicates, torn transactions, nondeterminism, broken resume and retry, tie order, schema-change and dropped-table handling |
+| `mz_source_sdk::validate` | the adapter at runtime, and the kit | Offset 0, decreasing offsets or progress, changes below progress, unknown tables, change kinds the shape does not accept, row and key arity and types, nulls in non-nullable columns, snapshot order and frontier, duplicate snapshot keys, ingested columns out of order or without the key |
+| Conformance kit | `cargo test -p mz-source-<name>` | Wrong snapshots, gaps, duplicates, torn transactions, nondeterminism, broken resume and retry, tie order, schema-change and dropped-table handling, a `read_table` that disagrees with the applied mutations, required checks that were skipped |
+| `ConnectorContext::check_address` | connecting | Addresses that `ENFORCE_EXTERNAL_ADDRESSES` forbids |
 | `clippy.toml` | clippy | `tokio::spawn` and its variants |
 | `check-rust-test-attributes.sh` | `bin/lint` | `#[tokio::test]` without `// allow(test-attribute)` |
 | `check-mzcompose-files.sh` | `bin/lint` | A composition that no CI pipeline runs |
@@ -202,16 +221,20 @@ is needed.
 - [ ] `bin/lint-cargo --lint source-connectors` passes. New external dependencies follow the
       `mz-dependencies` skill, and `Cargo.lock` gains packages but changes no versions.
 - [ ] No option was removed or retyped. Secrets use `Secret`, test endpoints are `unsafe_only`.
-- [ ] `discover` rejects unsupported upstream settings with hints and leaves out unreadable columns.
+- [ ] `discover` rejects unsupported upstream settings with hints, and explains every table and
+      column it leaves out.
+- [ ] Every host the user supplies goes through `check_address`. Background work runs through
+      `spawn`. `prefers_single_replica` is set if extra readers cost too much.
 - [ ] Frontier arithmetic happens only at the connector's edge. No change at `Offset(0)`.
 - [ ] One upstream transaction per offset, in a deterministic order.
-- [ ] `stream` returns `Ok` only if the upstream can never change again.
+- [ ] `stream` returns `Ok(StreamEnd::UpstreamClosed)` only if the upstream can never change
+      again.
 - [ ] Every error is classified per the table above, with a hint, and definite errors are
       deterministic.
-- [ ] Changes the feed does not show are polled.
+- [ ] `revalidate` reports changes the feed does not show, scoped to the table.
 - [ ] No endpoint or credential is read from the environment.
-- [ ] Every conformance check passes, each skip has a written reason, and `read_table` does not use
-      the connector's code.
+- [ ] Every conformance check passes, `assert_passed_requiring` names every check the upstream
+      supports, each skip has a written reason, and `read_table` does not use the connector's code.
 - [ ] CI runs the conformance suite and the composition. Emulator gaps have a nightly run against
       the real service.
 - [ ] User docs exist. `enabled_source_connectors` stays empty by default.
@@ -220,16 +243,14 @@ is needed.
 
 | Pitfall | Do instead |
 |---|---|
-| Wrapping an engine channel makes `Ok(())` the natural return of `stream` when the channel closes, which closes the source | Return a transient error from that branch |
 | Commit timestamps collide, so two transactions can share an offset | Merge them into one offset and order changes deterministically |
 | Off-by-one at frontiers | Snapshot at `F - 1` in upstream units, stream from `F` inclusive |
-| Dropped or untracked tables emit nothing in the change stream | Poll the upstream catalog and raise a definite error |
+| Dropped or untracked tables emit nothing in the change stream | Check the upstream catalog in `revalidate` and raise a definite error for the table |
 | Classification by error text (`OUT_OF_RANGE` with "too far in the past") | Pin each case with a test, and verify the text against production |
 | The Spanner client follows `SPANNER_EMULATOR_HOST` whenever it is set | Set endpoint and credentials explicitly |
 | The emulator differs from production (NaN as null, no transaction splits, sentinel commit timestamps) | Record the differences in the crate docs and test them nightly |
 | `ConnectorInfo` owns `String`s and `Vec`s | Build it once in a `LazyLock`, as the scaffold does |
 | `Value` has no total order and `Offset` has no `next` or `prev` | Add small local helpers until the SDK has them |
 | Connectors coalesced each offset themselves | Not needed: per `ChangeWriter`, the last change per key at an offset wins. Order deterministically |
-| The upstream's transaction runner future is not `Send` | Run it on its own thread with a oneshot, as `SpannerUpstream::apply` does |
-| `read_table` reused the connector's decoding, so shared bugs passed | Mirror applied mutations and compare |
+| `read_table` reused the connector's decoding, so shared bugs passed | Read with separate code. The kit now compares `read_table` with the applied mutations |
 | Env-gated tests skip silently. As of 2026-12-03 no CI job sets `SPANNER_EMULATOR_HOST`, so the Spanner suite never runs in CI | Start the upstream in `ci/test/cargo-test/mzcompose.py` |

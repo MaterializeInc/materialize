@@ -384,26 +384,27 @@ fn convert_date(date: sdk::Date) -> Result<Date, ConvertError> {
 
 const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;
 
-/// Rounds to the nearest microsecond, as Materialize stores times.
-///
-/// NOTE: A time within half a microsecond of midnight would round to 24:00:00, which `time`
-/// cannot hold, so it is clamped to the last microsecond of the day.
+/// Truncates to the microsecond, as Materialize stores times, for the reason
+/// [`convert_timestamp`] gives.
 fn convert_time(time: sdk::Time) -> Result<NaiveTime, ConvertError> {
     if time.nanos >= NANOS_PER_DAY {
         return Err(ConvertError::TypeMismatch);
     }
-    let micros = ((time.nanos + 500) / 1000).min(NANOS_PER_DAY / 1000 - 1);
+    let micros = time.nanos / 1000;
     let secs = u32::try_from(micros / 1_000_000).expect("below 86400");
     let nanos = u32::try_from(micros % 1_000_000 * 1000).expect("below one second");
     Ok(NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos).expect("valid time of day"))
 }
 
-/// Rounds to the nearest microsecond, as Materialize stores timestamps.
+/// Truncates toward negative infinity to the microsecond, as Materialize stores timestamps.
+/// Rounding would carry the last nanoseconds of a second into the next one, and could move a
+/// value across a day or year boundary, for example past 9999-12-31 into year 10000.
 fn convert_timestamp(ts: sdk::Timestamp) -> Result<DateTime<chrono::Utc>, ConvertError> {
     if ts.nanos >= 1_000_000_000 {
         return Err(ConvertError::TypeMismatch);
     }
-    let micros = i64::from((ts.nanos + 500) / 1000);
+    // `nanos` is not negative, so dividing it floors the whole value.
+    let micros = i64::from(ts.nanos / 1000);
     ts.seconds
         .checked_mul(1_000_000)
         .and_then(|m| m.checked_add(micros))
@@ -619,22 +620,33 @@ mod tests {
             Err(ConvertError::Invalid(_))
         ));
 
-        // Nanoseconds round to the nearest microsecond, carrying into the next second.
-        let ts = SdkTimestamp {
-            seconds: 1,
-            nanos: 999_999_500,
+        // Nanoseconds truncate toward negative infinity, so no value crosses into the next
+        // second, or past the last timestamp of year 9999.
+        let micros = |seconds, nanos| {
+            let ts = SdkTimestamp { seconds, nanos };
+            let row = convert(
+                &output(DataType::TimestampTz, true, false),
+                Value::TimestampTz(ts),
+            )
+            .unwrap();
+            row.unpack_first().unwrap_timestamptz().timestamp_micros()
         };
-        let row = convert(
-            &output(DataType::TimestampTz, true, false),
-            Value::TimestampTz(ts),
+        assert_eq!(micros(1, 999_999_999), 1_999_999);
+        assert_eq!(micros(-1, 999_999_999), -1);
+        assert_eq!(
+            micros(253_402_300_799, 999_999_999),
+            253_402_300_799_999_999
+        );
+        let time = convert(
+            &output(DataType::Time, true, false),
+            Value::Time(mz_source_sdk::types::Time {
+                nanos: NANOS_PER_DAY - 1,
+            }),
         )
         .unwrap();
-        assert_eq!(row.unpack_first().unwrap_timestamptz().timestamp(), 2);
         assert_eq!(
-            row.unpack_first()
-                .unwrap_timestamptz()
-                .timestamp_subsec_micros(),
-            0
+            time.unpack_first().unwrap_time().to_string(),
+            "23:59:59.999999"
         );
         let bad = SdkTimestamp {
             seconds: 1,
