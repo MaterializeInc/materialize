@@ -30,6 +30,9 @@ COMPLETE 0
 statement error unknown source connector nonexistent
 CREATE CONNECTION c TO NONEXISTENT (HOST = 'h')
 
+statement error unknown source connector Spanner
+CREATE CONNECTION c TO "Spanner" (HOST = 'h')
+
 # --- CREATE CONNECTION --------------------------------------------------------
 
 statement ok
@@ -89,6 +92,10 @@ CREATE CONNECTION c TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd') W
 
 statement error cannot ALTER spanner option DATABASE
 ALTER CONNECTION spanner_conn SET (DATABASE = 'other') WITH (VALIDATE = false)
+
+# The built-in option grammar also admits bare names, which stored SDK options cannot hold.
+statement error invalid DATABASE option value: expected a literal or SECRET <name>
+ALTER CONNECTION spanner_conn SET (DATABASE = other) WITH (VALIDATE = false)
 
 statement error cannot ALTER spanner option EMULATOR HOST
 ALTER CONNECTION spanner_conn SET (EMULATOR HOST = 'localhost:9020') WITH (VALIDATE = false)

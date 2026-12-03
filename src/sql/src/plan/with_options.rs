@@ -133,6 +133,12 @@ impl From<Secret> for CatalogItemId {
     }
 }
 
+impl From<CatalogItemId> for Secret {
+    fn from(id: CatalogItemId) -> Self {
+        Secret(id)
+    }
+}
+
 impl TryFromValue<WithOptionValue<Aug>> for Secret {
     fn try_from_value(v: WithOptionValue<Aug>) -> Result<Self, PlanError> {
         match StringOrSecret::try_from_value(v)? {

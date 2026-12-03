@@ -18,24 +18,45 @@ use std::time::Duration;
 
 use itertools::Itertools;
 use mz_ore::error::ErrorExt;
+use mz_repr::SqlScalarType;
+use mz_repr::adt::interval::Interval;
 use mz_source_sdk::config::{Config, ConfigValue, Secret};
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{ConnectorError, OptionScope, OptionSpec, SourceConnector};
-use mz_sql_parser::ast::{SdkOption, SdkOptionName, WithOptionValue};
+use mz_sql_parser::ast::{SdkOption, SdkOptionName, Value, WithOptionValue};
 use mz_storage_types::connections::sdk::{SdkOptionValue, SdkOptions};
 
 use crate::catalog::SessionCatalog;
 use crate::names::Aug;
 use crate::plan::with_options::{self, TryFromValue};
-use crate::plan::{PlanError, StatementContext};
+use crate::plan::{PlanError, StatementContext, literal};
 use crate::session::vars::{ENABLED_SOURCE_CONNECTORS, Var};
 
 /// Returns the registered connector named `name`.
 pub(crate) fn lookup_connector(name: &str) -> Result<&'static dyn SourceConnector, PlanError> {
-    mz_source_connectors::connector(name).ok_or_else(|| PlanError::SourceConnector {
-        message: format!("unknown source connector {name}"),
-        detail: None,
-        hint: None,
+    mz_source_connectors::connector(name).ok_or_else(|| {
+        let connectors = mz_source_connectors::connectors();
+        let hint = match connectors
+            .iter()
+            .find(|connector| connector.info().name.eq_ignore_ascii_case(name))
+        {
+            Some(connector) => format!(
+                "Connector names are lowercase: {}. Write the name without quotes.",
+                connector.info().name
+            ),
+            None => format!(
+                "Source connectors: {}.",
+                connectors
+                    .iter()
+                    .map(|connector| connector.info().name.as_str())
+                    .join(", ")
+            ),
+        };
+        PlanError::SourceConnector {
+            message: format!("unknown source connector {name}"),
+            detail: None,
+            hint: Some(hint),
+        }
     })
 }
 
@@ -282,6 +303,48 @@ fn validation_config(options: &SdkOptions) -> Config {
     config
 }
 
+/// Writes `value` in the option grammar of `CREATE CONNECTION ... TO <connector>`, so that a
+/// statement storing it re-parses and re-plans to `value`.
+pub(crate) fn unplan_value(
+    catalog: &dyn SessionCatalog,
+    value: &SdkOptionValue,
+) -> Result<WithOptionValue<Aug>, PlanError> {
+    match value {
+        SdkOptionValue::Secret(id) => with_options::Secret::from(*id)
+            .try_into_value(catalog)
+            .ok_or_else(|| internal_err!("secret {id} cannot be written as an option value")),
+        value => Ok(WithOptionValue::Value(unplan_literal(value)?)),
+    }
+}
+
+fn unplan_literal(value: &SdkOptionValue) -> Result<Value, PlanError> {
+    Ok(match value {
+        SdkOptionValue::Text(text) => Value::String(text.clone()),
+        SdkOptionValue::Int(int) => Value::Number(int.to_string()),
+        SdkOptionValue::Bool(b) => Value::Boolean(*b),
+        SdkOptionValue::Duration(duration) => {
+            // `plan_value` admits only durations that fit an interval.
+            let interval = Interval::from_duration(duration)
+                .map_err(|_| internal_err!("duration {duration:?} does not fit an interval"))?;
+            Value::Interval(literal::unplan_interval(&interval))
+        }
+        SdkOptionValue::Secret(_) => return Err(internal_err!("a secret is not a literal")),
+    })
+}
+
+/// The type that a column of a source connector table declares in its `CREATE TABLE` statement.
+///
+/// Array types take no type modifiers in SQL (`scalar_type_from_catalog` rejects them), so an
+/// array of scaled numerics is declared as an array of unconstrained numerics.
+pub fn declared_type(ty: &SqlScalarType) -> SqlScalarType {
+    match ty {
+        SqlScalarType::Array(element) if matches!(**element, SqlScalarType::Numeric { .. }) => {
+            SqlScalarType::Array(Box::new(SqlScalarType::Numeric { max_scale: None }))
+        }
+        ty => ty.clone(),
+    }
+}
+
 /// Converts an error a connector returned into the error shown to the user.
 pub(crate) fn connector_error(connector: &dyn SourceConnector, error: ConnectorError) -> PlanError {
     let detail = error
@@ -297,7 +360,11 @@ pub(crate) fn connector_error(connector: &dyn SourceConnector, error: ConnectorE
 
 #[cfg(test)]
 mod tests {
+    use mz_ore::collections::CollectionExt;
     use mz_repr::CatalogItemId;
+    use mz_repr::adt::numeric::NumericMaxScale;
+    use mz_sql_parser::ast::Statement;
+    use mz_sql_parser::ast::display::AstDisplay;
 
     use super::*;
 
@@ -397,5 +464,81 @@ mod tests {
             "spanner sources do not support option REGION"
         );
         assert_eq!(err.hint().as_deref(), Some("Valid options: CHANGE STREAM."));
+    }
+
+    #[mz_ore::test]
+    fn unknown_connectors_hint_at_the_registered_ones() {
+        let hint = |name| {
+            lookup_connector(name)
+                .map(|_| ())
+                .unwrap_err()
+                .hint()
+                .unwrap()
+        };
+        assert!(hint("Spanner").starts_with("Connector names are lowercase: spanner."));
+        assert!(hint("kafak").contains("spanner"));
+    }
+
+    #[mz_ore::test]
+    fn upstream_names_fit_sql_identifiers() {
+        assert_eq!(
+            mz_source_sdk::validate::MAX_NAME_LENGTH,
+            mz_sql_parser::ast::Ident::MAX_LENGTH
+        );
+    }
+
+    #[mz_ore::test]
+    fn arrays_of_scaled_numerics_are_declared_unconstrained() {
+        let numeric = SqlScalarType::Numeric {
+            max_scale: Some(NumericMaxScale::try_from(9_i64).unwrap()),
+        };
+        assert_eq!(declared_type(&numeric), numeric);
+        assert_eq!(
+            declared_type(&SqlScalarType::Array(Box::new(numeric))),
+            SqlScalarType::Array(Box::new(SqlScalarType::Numeric { max_scale: None }))
+        );
+    }
+
+    /// A value `ALTER CONNECTION` stores must survive printing and parsing `create_sql`.
+    #[mz_ore::test]
+    fn unplanned_literals_reparse_to_the_same_value() {
+        let cases = [
+            SdkOptionValue::Text("it's".into()),
+            SdkOptionValue::Int(-5),
+            SdkOptionValue::Int(i64::MAX),
+            SdkOptionValue::Bool(false),
+            SdkOptionValue::Duration(Duration::from_millis(90_500)),
+        ];
+        for value in cases {
+            let literal = unplan_literal(&value).unwrap();
+            let sql = format!(
+                "CREATE CONNECTION c TO x (SOME OPTION = {})",
+                literal.to_ast_string_stable()
+            );
+            let statement = mz_sql_parser::parser::parse_statements(&sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .into_element()
+                .ast;
+            let Statement::CreateConnection(statement) = statement else {
+                panic!("{sql} is not CREATE CONNECTION");
+            };
+            let WithOptionValue::Value(parsed) = statement.sdk_values.into_element().value else {
+                panic!("{sql} has no literal");
+            };
+            let replanned = match &value {
+                SdkOptionValue::Text(_) => {
+                    SdkOptionValue::Text(String::try_from_value(parsed).unwrap())
+                }
+                SdkOptionValue::Int(_) => SdkOptionValue::Int(i64::try_from_value(parsed).unwrap()),
+                SdkOptionValue::Bool(_) => {
+                    SdkOptionValue::Bool(bool::try_from_value(parsed).unwrap())
+                }
+                SdkOptionValue::Duration(_) => {
+                    SdkOptionValue::Duration(Duration::try_from_value(parsed).unwrap())
+                }
+                SdkOptionValue::Secret(_) => unreachable!(),
+            };
+            assert_eq!(replanned, value, "{sql}");
+        }
     }
 }

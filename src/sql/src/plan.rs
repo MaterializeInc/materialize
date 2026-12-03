@@ -121,6 +121,7 @@ pub use query::{
 };
 pub use scope::Scope;
 pub use side_effecting_func::SideEffectingFunc;
+pub use statement::ddl::sdk::declared_type as source_connector_declared_type;
 pub use statement::ddl::{
     AlterSourceAddSubsourceOptionExtracted, METRIC_SINK_CURATED_PREFIX_MARKER,
     MySqlConfigOptionExtracted, PgConfigOptionExtracted, PlannedAlterRoleOption,

@@ -2193,7 +2193,14 @@ async fn execute_table_from_source_preparation(
             .get_source_references()
             .await?;
             let export = retrieved_source_references
-                .requested_source_exports(requested_references.as_ref(), &unresolved_source_name)?
+                .requested_source_exports(requested_references.as_ref(), &unresolved_source_name)
+                .map_err(|error| {
+                    sdk::with_reference_case_hint(
+                        error,
+                        retrieved_source_references.all_references(),
+                        requested_references.as_ref(),
+                    )
+                })?
                 .into_element();
             let table = export
                 .meta

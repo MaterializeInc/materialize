@@ -18,6 +18,10 @@ mz-source-spanner = { path = "../source-spanner" }
 [dev-dependencies]
 async-trait.workspace = true
 mz-ore = { path = "../ore", default-features = false, features = ["test"] }
+# Only for `tests/golden.rs`. `mz-storage-types` depends on this crate, which Cargo allows for
+# dev-dependencies.
+mz-storage-types = { path = "../storage-types" }
+serde_json.workspace = true
 
 [features]
 default = []

@@ -3063,6 +3063,64 @@ mod tests {
         .await;
     }
 
+    /// Every column type a source connector table can have survives the column definitions that
+    /// purification writes into `CREATE TABLE ... FROM SOURCE`, which planning reads back.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn test_source_connector_column_types_plan() {
+        use mz_source_sdk::types::DataType;
+        use mz_sql::names::ResolvedDataType;
+        use mz_storage_types::sources::sdk::type_mapping::scalar_type;
+
+        Catalog::with_debug(|catalog| async move {
+            let conn_catalog = catalog.for_system_session();
+            let scx = StatementContext::new(None, &conn_catalog);
+            let elements = [
+                DataType::Bool,
+                DataType::Int16,
+                DataType::Int32,
+                DataType::Int64,
+                DataType::Float32,
+                DataType::Float64,
+                DataType::Numeric {
+                    precision: None,
+                    scale: None,
+                },
+                DataType::Numeric {
+                    precision: Some(38),
+                    scale: Some(9),
+                },
+                DataType::Text,
+                DataType::Bytes,
+                DataType::Date,
+                DataType::Time,
+                DataType::Timestamp,
+                DataType::TimestampTz,
+                DataType::Interval,
+                DataType::Uuid,
+                DataType::Jsonb,
+            ];
+            let arrays = elements
+                .iter()
+                .map(|element| DataType::Array(Box::new(element.clone())));
+            for ty in elements.iter().cloned().chain(arrays) {
+                let mapped = scalar_type(&ty).expect("supported type");
+                let declared = mz_sql::plan::source_connector_declared_type(&mapped);
+                let resolved = scx
+                    .resolve_type(mz_pgrepr::Type::from(&declared))
+                    .expect("resolvable type");
+                let ResolvedDataType::Named { id, modifiers, .. } = resolved else {
+                    panic!("{ty:?} resolved to {resolved:?}");
+                };
+                let planned = mz_sql::plan::scalar_type_from_catalog(&conn_catalog, id, &modifiers)
+                    .expect("plannable type");
+                assert_eq!(planned, declared, "{ty:?}");
+            }
+            catalog.expire().await;
+        })
+        .await;
+    }
+
     /// Resolving a statement and resolving its normalized `create_sql` must
     /// yield the same `ResolvedIds`.
     ///

@@ -40,6 +40,9 @@ pub(crate) use order::Values;
 pub enum Rule {
     /// A table reference does not have one to three parts.
     InvalidTableRef,
+    /// A table reference part or column name is empty, contains a NUL character, or is longer than
+    /// [`MAX_NAME_LENGTH`] bytes. Materialize could not write it as a SQL identifier.
+    InvalidName,
     /// Two tables share a reference or a [`TableId`].
     DuplicateTable,
     /// Two columns of one table share a name.
@@ -90,6 +93,10 @@ pub enum Rule {
     /// that no writer raised. Only the reference driver checks it.
     UnraisedViolation,
 }
+
+/// The longest table reference part or column name, in bytes: the length limit of a Materialize
+/// SQL identifier.
+pub const MAX_NAME_LENGTH: usize = 255;
 
 /// A broken contract rule, with the table and offset it was observed at.
 ///
@@ -192,6 +199,9 @@ fn check_table(
             format!("reference {reference:?} must have one to three parts"),
         ));
     }
+    for part in &reference.0 {
+        check_name("table reference part", part)?;
+    }
     check_columns(columns).map_err(|(rule, detail)| (rule, format!("{reference}: {detail}")))?;
     let key = match shape {
         ChangeShape::Upsert { key } => Some(key),
@@ -218,6 +228,7 @@ fn check_table(
 fn check_columns(columns: &[Column]) -> Result<(), Failure> {
     let mut names = BTreeSet::new();
     for column in columns {
+        check_name("column name", &column.name)?;
         if !names.insert(column.name.as_str()) {
             return Err((
                 Rule::DuplicateColumn,
@@ -234,6 +245,19 @@ fn check_columns(columns: &[Column]) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+fn check_name(what: &str, name: &str) -> Result<(), Failure> {
+    let problem = if name.is_empty() {
+        "is empty".to_string()
+    } else if name.contains('\0') {
+        "contains a NUL character".to_string()
+    } else if name.len() > MAX_NAME_LENGTH {
+        format!("is longer than {MAX_NAME_LENGTH} bytes")
+    } else {
+        return Ok(());
+    };
+    Err((Rule::InvalidName, format!("{what} {name:?} {problem}")))
 }
 
 fn check_value(column: &Column, value: &Value) -> Result<(), Failure> {
@@ -769,5 +793,67 @@ impl Projection {
     /// checker, which guarantees its arity.
     pub fn apply(&self, row: &Row) -> Row {
         Row(self.positions.iter().map(|&p| row.0[p].clone()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::catalog::{Details, TableDesc};
+    use crate::config::Config;
+
+    use super::*;
+
+    fn table(reference: &str, column: &str) -> TableDesc {
+        TableDesc {
+            reference: TableRef(vec!["s".into(), reference.into()]),
+            columns: vec![Column {
+                name: column.into(),
+                ty: DataType::Int64,
+                nullable: true,
+            }],
+            shape: ChangeShape::Differential { key: None },
+            details: Details::default(),
+        }
+    }
+
+    #[test] // allow(test-attribute)
+    fn names_must_be_writable_as_identifiers() {
+        let check = |table: TableDesc| {
+            discovery(
+                SnapshotMode::ExactAt,
+                &Discovery {
+                    tables: vec![table],
+                },
+            )
+            .map_err(|violation| violation.rule)
+        };
+        let longest = "x".repeat(MAX_NAME_LENGTH);
+        let too_long = "x".repeat(MAX_NAME_LENGTH + 1);
+        assert_eq!(check(table("t", "c")), Ok(()));
+        assert_eq!(check(table(&longest, &longest)), Ok(()));
+        for bad in ["", "a\0b", too_long.as_str()] {
+            assert_eq!(check(table(bad, "c")), Err(Rule::InvalidName), "{bad:?}");
+            assert_eq!(check(table("t", bad)), Err(Rule::InvalidName), "{bad:?}");
+        }
+    }
+
+    #[test] // allow(test-attribute)
+    fn declared_schemas_follow_the_name_rule() {
+        let reader_table = ReaderTable {
+            id: TableId(0),
+            reference: TableRef(vec!["t".into()]),
+            columns: vec![],
+            shape: ChangeShape::Differential { key: None },
+            details: Details::default(),
+            options: Config::new(),
+        };
+        let mut checker = ChangeChecker::new(&[reader_table], Offset(1));
+        let column = Column {
+            name: "a\0b".into(),
+            ty: DataType::Int64,
+            nullable: true,
+        };
+        let violation = checker.schema(TableId(0), &[column]).unwrap_err();
+        assert_eq!(violation.rule, Rule::InvalidName);
     }
 }

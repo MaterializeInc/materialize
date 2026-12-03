@@ -9,27 +9,37 @@
 
 //! Purification for sources whose connector is from the `mz-source-connectors` registry.
 
+use std::future::Future;
+use std::time::Duration;
+
+use itertools::Itertools;
 use mz_ore::future::InTask;
 use mz_repr::RelationDesc;
 use mz_source_sdk::catalog::{Discovery, TableDesc};
 use mz_source_sdk::config::Config;
-use mz_source_sdk::{Offset, SourceConnector};
+use mz_source_sdk::{ConnectorError, Offset, SourceConnector};
+use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, Ident, TableConstraint, UnresolvedItemName,
-    WithOptionValue,
+    ColumnDef, ColumnOption, ColumnOptionDef, ExternalReferences, Ident, TableConstraint,
+    UnresolvedItemName, WithOptionValue,
 };
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::sdk::{catch_connector_panic, resolve_options};
-use mz_storage_types::sources::sdk::type_mapping::TableProjection;
+use mz_storage_types::sources::sdk::type_mapping::{ProjectionError, TableProjection};
 use mz_storage_types::sources::{
-    SdkSourceConnection, SdkSourceExportStatementDetails, SourceExportStatementDetails,
+    ExternalReferenceResolutionError, SdkSourceConnection, SdkSourceExportStatementDetails,
+    SourceExportStatementDetails,
 };
 
 use crate::names::Aug;
-use crate::plan::statement::ddl::sdk::{connector_error, lookup_connector};
+use crate::plan::statement::ddl::sdk::{connector_error, declared_type, lookup_connector};
 use crate::plan::{PlanError, StatementContext};
 
+use super::references::ReferenceMetadata;
 use super::{PurifiedExportDetails, PurifiedSourceExport};
+
+/// How long purification waits for one call to a connector.
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A source connector with the resolved options of one source.
 pub(super) struct Upstream {
@@ -67,22 +77,21 @@ impl Upstream {
     }
 
     pub(super) async fn check_connection(&self) -> Result<(), PlanError> {
-        catch_connector_panic(
-            self.connector,
+        self.call(
+            "check_connection",
             self.connector.check_connection(&self.connection),
         )
         .await
-        .map_err(|e| connector_error(self.connector, e))
     }
 
     /// Lists the source's tables, rejecting a discovery that breaks the connector contract.
     pub(super) async fn discover(&self) -> Result<Discovery, PlanError> {
-        let discovery = catch_connector_panic(
-            self.connector,
-            self.connector.discover(&self.connection, &self.source),
-        )
-        .await
-        .map_err(|e| connector_error(self.connector, e))?;
+        let discovery = self
+            .call(
+                "discover",
+                self.connector.discover(&self.connection, &self.source),
+            )
+            .await?;
         let mode = self.connector.info().capabilities.snapshot;
         mz_source_sdk::validate::discovery(mode, &discovery)
             .map_err(|violation| connector_error(self.connector, violation.into()))?;
@@ -90,13 +99,76 @@ impl Upstream {
     }
 
     pub(super) async fn upstream_frontier(&self) -> Result<Offset, PlanError> {
-        catch_connector_panic(
-            self.connector,
+        self.call(
+            "upstream_frontier",
             self.connector
                 .upstream_frontier(&self.connection, &self.source),
         )
         .await
-        .map_err(|e| connector_error(self.connector, e))
+    }
+
+    async fn call<T>(
+        &self,
+        method: &str,
+        future: impl Future<Output = Result<T, ConnectorError>>,
+    ) -> Result<T, PlanError> {
+        let result =
+            tokio::time::timeout(CALL_TIMEOUT, catch_connector_panic(self.connector, future))
+                .await
+                .map_err(|_| PlanError::SourceConnector {
+                    message: format!(
+                        "{}: {method} did not finish within {} seconds",
+                        self.connector.info().name,
+                        CALL_TIMEOUT.as_secs()
+                    ),
+                    detail: None,
+                    hint: Some("Check that Materialize can reach the upstream.".into()),
+                })?;
+        result.map_err(|e| connector_error(self.connector, e))
+    }
+}
+
+/// Adds a hint to a reference that names no table but matches one when case is ignored, which
+/// happens when an upstream name with capitals is written without quotes.
+pub(super) fn with_reference_case_hint(
+    error: PlanError,
+    references: &[ReferenceMetadata],
+    requested: Option<&ExternalReferences>,
+) -> PlanError {
+    let PlanError::SubsourceResolutionError(ExternalReferenceResolutionError::DoesNotExist {
+        ..
+    }) = &error
+    else {
+        return error;
+    };
+    let Some(ExternalReferences::SubsetTables(exports)) = requested else {
+        return error;
+    };
+    let [export] = exports.as_slice() else {
+        return error;
+    };
+    let requested = &export.reference.0;
+    let suggestion = references.iter().find_map(|reference| {
+        let path = &reference.sdk_table()?.reference.0;
+        let suffix = path.get(path.len().checked_sub(requested.len())?..)?;
+        suffix
+            .iter()
+            .zip_eq(requested)
+            .all(|(part, requested)| part.eq_ignore_ascii_case(requested.as_str()))
+            .then(|| {
+                UnresolvedItemName(suffix.iter().map(Ident::new_unchecked).collect())
+                    .to_ast_string_simple()
+            })
+    });
+    match suggestion {
+        Some(suggestion) => PlanError::SourceConnector {
+            message: error.to_string(),
+            detail: None,
+            hint: Some(format!(
+                "Upstream names are case-sensitive. Did you mean REFERENCE {suggestion}?"
+            )),
+        },
+        None => error,
     }
 }
 
@@ -109,6 +181,16 @@ pub(super) fn purified_export(
     text_columns: Vec<String>,
     exclude_columns: Vec<String>,
 ) -> Result<PurifiedSourceExport, PlanError> {
+    // `create_sql` must re-parse, so every upstream name has to be a valid identifier.
+    // `validate::discovery` checks this for connectors, and this guards the statement itself.
+    for name in table
+        .reference
+        .0
+        .iter()
+        .chain(table.columns.iter().map(|c| &c.name))
+    {
+        upstream_ident(name)?;
+    }
     // Reports unknown or unsupported columns before the statement is planned.
     projection(&table, &text_columns, &exclude_columns)?;
     Ok(PurifiedSourceExport {
@@ -123,16 +205,41 @@ pub(super) fn purified_export(
     })
 }
 
+/// Converts a name the upstream reported into an identifier that `create_sql` can store.
+fn upstream_ident(name: &str) -> Result<Ident, PlanError> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(PlanError::SourceConnector {
+            message: format!("upstream name {name:?} cannot be a SQL identifier"),
+            detail: None,
+            hint: None,
+        });
+    }
+    Ok(Ident::new(name)?)
+}
+
 fn projection(
     table: &TableDesc,
     text_columns: &[String],
     exclude_columns: &[String],
 ) -> Result<TableProjection, PlanError> {
     TableProjection::new(table, text_columns, exclude_columns).map_err(|e| {
+        let hint = match &e {
+            ProjectionError::UnknownColumn(name) => table
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+                .map(|column| {
+                    format!(
+                        "Column names are case-sensitive. Did you mean {}?",
+                        Ident::new_unchecked(column.name.as_str()).to_ast_string_simple()
+                    )
+                }),
+            _ => None,
+        };
         PlanError::SourceConnector {
             message: format!("table {}: {e}", table.reference),
             detail: None,
-            hint: e.hint(),
+            hint: hint.or_else(|| e.hint()),
         }
     })
 }
@@ -194,7 +301,9 @@ fn table_defs(
 ) -> Result<(Vec<ColumnDef<Aug>>, Vec<TableConstraint<Aug>>), PlanError> {
     let mut columns = vec![];
     for (name, column_type) in desc.iter() {
-        let data_type = scx.resolve_type(mz_pgrepr::Type::from(&column_type.scalar_type))?;
+        let data_type = scx.resolve_type(mz_pgrepr::Type::from(&declared_type(
+            &column_type.scalar_type,
+        )))?;
         let options = if column_type.nullable {
             vec![]
         } else {
@@ -204,7 +313,7 @@ fn table_defs(
             }]
         };
         columns.push(ColumnDef {
-            name: Ident::new(name.as_str())?,
+            name: upstream_ident(name.as_str())?,
             data_type,
             collation: None,
             options,
@@ -222,4 +331,56 @@ fn table_defs(
         })
         .collect();
     Ok((columns, constraints))
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_source_sdk::catalog::{ChangeShape, Details, TableRef};
+    use mz_sql_parser::ast::ExternalReferenceExport;
+
+    use super::*;
+
+    fn table(path: &[&str]) -> ReferenceMetadata {
+        ReferenceMetadata::Sdk(TableDesc {
+            reference: TableRef(path.iter().map(|part| part.to_string()).collect()),
+            columns: vec![],
+            shape: ChangeShape::Differential { key: None },
+            details: Details::default(),
+        })
+    }
+
+    #[mz_ore::test]
+    fn unquoted_references_hint_at_the_quoted_name() {
+        let references = [table(&["music", "Singers"])];
+        let requested = |name: &str| {
+            Some(ExternalReferences::SubsetTables(vec![
+                ExternalReferenceExport {
+                    reference: UnresolvedItemName::unqualified(Ident::new(name).unwrap()),
+                    alias: None,
+                },
+            ]))
+        };
+        let not_found = || {
+            PlanError::from(ExternalReferenceResolutionError::DoesNotExist {
+                name: "singers".into(),
+            })
+        };
+        let error =
+            with_reference_case_hint(not_found(), &references, requested("singers").as_ref());
+        assert_eq!(
+            error.hint().as_deref(),
+            Some("Upstream names are case-sensitive. Did you mean REFERENCE \"Singers\"?")
+        );
+        let error =
+            with_reference_case_hint(not_found(), &references, requested("albums").as_ref());
+        assert_eq!(error.hint(), None);
+    }
+
+    #[mz_ore::test]
+    fn upstream_names_that_sql_cannot_write_are_rejected() {
+        assert!(upstream_ident("Singers").is_ok());
+        for name in ["", "a\0b", ".", &"x".repeat(256)] {
+            assert!(upstream_ident(name).is_err(), "{name:?}");
+        }
+    }
 }

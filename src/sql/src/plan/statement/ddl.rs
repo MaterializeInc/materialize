@@ -2080,7 +2080,15 @@ pub fn plan_create_table_from_source(
             // The source runtime converts rows with the projection, so it must agree with the
             // columns stored in the statement.
             let projected = projection.relation_desc();
-            if !projected.iter().eq(value_desc.iter()) {
+            let matches = projected.arity() == value_desc.arity()
+                && projected.iter().zip_eq(value_desc.iter()).all(
+                    |((projected_name, projected_type), (name, typ))| {
+                        projected_name == name
+                            && projected_type.nullable == typ.nullable
+                            && sdk::declared_type(&projected_type.scalar_type) == typ.scalar_type
+                    },
+                );
+            if !matches {
                 bail_internal!(
                     "columns of source table {name} do not match the upstream table: {:?} != {:?}",
                     value_desc,
@@ -8250,10 +8258,17 @@ fn plan_alter_sdk_connection(
     let mut drop_options = BTreeSet::new();
     for action in actions {
         let (name, value) = match action {
-            // The parser reads an option named like a built-in one as built-in.
+            // The parser reads an option named like a built-in one with the built-in grammar,
+            // which also admits forms that `CREATE CONNECTION ... TO <connector>` rejects.
             AlterConnectionAction::SetOption(ConnectionOption { name, value }) => {
                 let name = sdk_option_name(&name)?;
                 let value = value.ok_or_else(|| sql_err!("option {name} requires a value"))?;
+                if !in_sdk_option_grammar(&value) {
+                    return Err(PlanError::InvalidOptionValue {
+                        option_name: name.to_string(),
+                        err: Box::new(sql_err!("expected a literal or SECRET <name>")),
+                    });
+                }
                 (name, Some(value))
             }
             AlterConnectionAction::DropOption(name) => (sdk_option_name(&name)?, None),
@@ -8272,9 +8287,10 @@ fn plan_alter_sdk_connection(
         }
         match value {
             Some(value) => {
-                let planned = sdk::plan_value(scx.catalog, spec, sdk::Origin::New, value.clone())?;
+                let planned = sdk::plan_value(scx.catalog, spec, sdk::Origin::New, value)?;
+                // The adapter writes this value into the stored statement, which must re-parse.
+                set_options.insert(name, sdk::unplan_value(scx.catalog, &planned)?);
                 options.insert(spec.name.clone(), planned);
-                set_options.insert(name, value);
             }
             None => {
                 options.remove(&spec.name);
@@ -8298,6 +8314,15 @@ fn plan_alter_sdk_connection(
             validate,
         },
     }))
+}
+
+/// Whether the option grammar of `CREATE CONNECTION ... TO <connector>` can write `value`.
+fn in_sdk_option_grammar(value: &WithOptionValue<Aug>) -> bool {
+    match value {
+        WithOptionValue::Value(_) | WithOptionValue::Secret(_) => true,
+        WithOptionValue::Sequence(values) => values.iter().all(in_sdk_option_grammar),
+        _ => false,
+    }
 }
 
 fn sdk_option_name(name: &ConnectionOptionName) -> Result<SdkOptionName, PlanError> {

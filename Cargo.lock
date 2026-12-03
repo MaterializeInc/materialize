@@ -6436,6 +6436,7 @@ dependencies = [
  "mz-rocksdb-types",
  "mz-secrets",
  "mz-segment",
+ "mz-source-sdk",
  "mz-sql",
  "mz-sql-parser",
  "mz-sql-server-util",
@@ -8738,6 +8739,8 @@ dependencies = [
  "mz-source-grpc",
  "mz-source-sdk",
  "mz-source-spanner",
+ "mz-storage-types",
+ "serde_json",
 ]
 
 [[package]]
