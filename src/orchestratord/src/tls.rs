@@ -89,7 +89,7 @@ pub fn create_certificate(
             let size = mz_cert_spec
                 .private_key_size
                 .or(default_spec.private_key_size)
-                .unwrap_or_else(|| size_hint.unwrap_or(256));
+                .unwrap_or_else(|| size_hint.unwrap_or(384));
             if ![256, 384, 521].contains(&size) {
                 bail!("ECDSA key size must be one of 256, 384, or 521 bits");
             }
