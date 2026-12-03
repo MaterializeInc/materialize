@@ -87,7 +87,7 @@ class ExplainOptionType(click.ParamType):
         re.IGNORECASE,
     )
 
-    def convert(self, value, param, ctx):  # type: ignore
+    def convert(self, value, param, ctx):
         m = ExplainOptionType.pattern.match(value)
         try:
             if m is None:
@@ -406,7 +406,7 @@ class ArrangementSizesFile:
 
 
 def resource_path(name: str) -> Path:
-    # NOTE: we have to do this cast because pyright is not comfortable with the
+    # NOTE: we have to do this cast because ty is not comfortable with the
     # Traversable protocol.
     return cast(Path, resources.files(__name__)) / name
 

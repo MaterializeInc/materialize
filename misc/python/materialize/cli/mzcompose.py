@@ -32,7 +32,7 @@ import shlex
 import subprocess
 import sys
 import webbrowser
-from collections.abc import Sequence
+from collections.abc import Iterable
 from pathlib import Path
 from typing import IO, Any
 
@@ -394,11 +394,11 @@ class CompletionCommand(Command):
                 # shtab's bash script never moves past a positional with
                 # nargs="?", so `option` would never complete after it.
                 action = parser.add_argument("workflow")
-                action.complete = _COMPLETE_WORKFLOW  # type: ignore
+                action.complete = _COMPLETE_WORKFLOW
                 action = parser.add_argument(
                     "option", nargs=shell_completion.REST_NARGS
                 )
-                action.complete = _COMPLETE_WORKFLOW_OPTION  # type: ignore
+                action.complete = _COMPLETE_WORKFLOW_OPTION
             elif isinstance(command, DockerComposeCommand):
                 # Other arguments follow the one service of `exec` and `port`.
                 action = parser.add_argument(
@@ -409,7 +409,7 @@ class CompletionCommand(Command):
                         else shell_completion.REST_NARGS
                     ),
                 )
-                action.complete = _COMPLETE_SERVICE  # type: ignore
+                action.complete = _COMPLETE_SERVICE
         workflow_options = (
             MZ_ROOT / "misc/python/materialize/mzcompose/workflow_options.py"
         )
@@ -1190,7 +1190,7 @@ UpCommand = DockerComposeCommand(
 class ArgumentParser(argparse.ArgumentParser):
     def parse_known_args(
         self,
-        args: Sequence[str] | None = None,
+        args: Iterable[str] | None = None,
         namespace: argparse.Namespace | None = None,
     ) -> tuple[argparse.Namespace, list[str]]:
         namespace, unknown_args = super().parse_known_args(args, namespace)
@@ -1202,7 +1202,7 @@ class ArgumentParser(argparse.ArgumentParser):
 class ArgumentSubparser(argparse.ArgumentParser):
     def parse_known_args(
         self,
-        args: Sequence[str] | None = None,
+        args: Iterable[str] | None = None,
         namespace: argparse.Namespace | None = None,
     ) -> tuple[argparse.Namespace, list[str]]:
         new_namespace, unknown_args = super().parse_known_args(args, namespace)

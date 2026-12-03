@@ -638,6 +638,8 @@ truststore==0.10.5 ; sys_platform != 'emscripten'
     #   httpx2
 twine==7.0.0
     # via -r requirements.in
+ty==1.0.0
+    # via -r requirements.in
 types-markdown==3.11.3.20261122
     # via -r requirements.in
 types-prettytable==3.4.2.6

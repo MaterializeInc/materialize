@@ -177,7 +177,7 @@ def test_upgrade_from_version(
                 )
             )
 
-    # We need this to be a new variable binding otherwise `pyright` complains of
+    # We need this to be a new variable binding otherwise ty complains of
     # a type mismatch
     prior_strings = sorted(str(p) for p in priors + prior_patch_versions)
 

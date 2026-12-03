@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -520,7 +520,7 @@ def recreate_kind_cluster() -> None:
 def port_forward_environmentd(
     port: int = 6875,
     namespace: str = "materialize-environment",
-) -> Iterator[int]:
+) -> Generator[int]:
     """
     Context manager that sets up port forwarding to environmentd.
 
@@ -6709,7 +6709,7 @@ def _create_hydra_client(tls: HydraTls | None) -> None:
 @contextmanager
 def _port_forward(
     target: str, port: int, namespace: str, local_port: int | None = None
-) -> Iterator[int]:
+) -> Generator[int]:
     """Generic kubectl port-forward context manager."""
     local_port = local_port if local_port is not None else port
     process = subprocess.Popen(

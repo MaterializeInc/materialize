@@ -226,7 +226,7 @@ def get_latest_version(
 
 
 def get_tags_of_current_commit(include_tags: YesNoOnce = YesNoOnce.ONCE) -> list[str]:
-    if include_tags:
+    if include_tags != YesNoOnce.NO:
         fetch(get_remote(), include_tags=include_tags, only_tags=True)
 
     result = spawn.capture(["git", "tag", "--points-at", "HEAD"])

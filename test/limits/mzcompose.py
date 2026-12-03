@@ -21,6 +21,7 @@ import traceback
 import uuid
 from io import StringIO
 from textwrap import dedent
+from typing import Any
 from urllib.parse import quote
 
 from materialize import MZ_ROOT, buildkite
@@ -1973,7 +1974,7 @@ TENANT_ID = str(uuid.uuid4())
 ADMIN_USER = "u1@example.com"
 ADMIN_ROLE = "MaterializePlatformAdmin"
 OTHER_ROLE = "MaterializePlatform"
-USERS = {
+USERS: dict[str, dict[str, Any]] = {
     ADMIN_USER: {
         "email": ADMIN_USER,
         "password": str(uuid.uuid4()),

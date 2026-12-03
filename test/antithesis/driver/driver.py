@@ -19,13 +19,13 @@ import traceback
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 import psycopg
-from antithesis.assertions import always, reachable, unreachable  # pyright: ignore
-from antithesis.lifecycle import setup_complete  # pyright: ignore
-from antithesis.random import AntithesisRandom  # pyright: ignore
+from antithesis.assertions import always, reachable, unreachable
+from antithesis.lifecycle import setup_complete
+from antithesis.random import AntithesisRandom
 from persist_audit import audit, sample
 
 KUBERNETES = "KUBERNETES_SERVICE_HOST" in os.environ
@@ -459,7 +459,12 @@ def roll(w: Worker) -> None:
             delete_pod(app, "while promoting", 0)
 
 
-Rule = Callable[[Worker], None]
+class Rule(Protocol):
+    __name__: str
+
+    def __call__(self, w: Worker, /) -> None: ...
+
+
 DATA: dict[Rule, int] = {
     write: 8,
     read: 3,
@@ -494,6 +499,12 @@ def work(n: int, weights: dict[Rule, int]) -> None:
             }
             unreachable("the driver raises no unexpected exception", d)
         time.sleep(rnd.random() / 10)
+
+
+class Check(Protocol):
+    __name__: str
+
+    def __call__(self) -> Any: ...
 
 
 def retry(what: str, step: Callable[[], Any]) -> Any:
@@ -687,13 +698,13 @@ def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
             shards.extend(sample(mz, backends[0], rnd, True))
         return audit(mz, *backends, shards, rnd, lambda: False, deadline)
 
-    def start(checks: list[Callable[[], Any]]) -> Callable[[], list[dict[str, str]]]:
+    def start(checks: list[Check]) -> Callable[[], list[dict[str, str]]]:
         """Runs each check until it neither raises nor returns a problem, side
         by side, as a timeline seldom lives for minutes once faults stop.
         Returns a function that waits for the checks' problems."""
         problems: dict[str, dict[str, str]] = {}
 
-        def recovers(check: Callable[[], Any]) -> None:
+        def recovers(check: Check) -> None:
             while True:
                 try:
                     problem = check()
@@ -735,7 +746,7 @@ def recover(workers: list[threading.Thread], backends: tuple[str, str]) -> None:
         always(not k, "the Kafka sink read back equals its view after faults stop", k)
         always(not r, "every replica is online after faults stop", r)
 
-    data = [tables, pg_source, kafka, replicas]
+    data: list[Check] = [tables, pg_source, kafka, replicas]
     wait_data, wait_applied = start([*data, persist]), start([applied])
     # A rollout in progress takes minutes, so the others are asserted first.
     *results, shards_problem = wait_data()

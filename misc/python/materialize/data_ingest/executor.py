@@ -13,15 +13,15 @@ import time
 from textwrap import dedent
 from typing import Any
 
-import confluent_kafka  # type: ignore
+import confluent_kafka
 import psycopg
 import pymysql
 import pymysql.cursors
-from confluent_kafka import KafkaError  # type: ignore
+from confluent_kafka import KafkaError
 from confluent_kafka.admin import AdminClient  # type: ignore
-from confluent_kafka.schema_registry import Schema, SchemaRegistryClient  # type: ignore
-from confluent_kafka.schema_registry.avro import AvroSerializer  # type: ignore
-from confluent_kafka.serialization import (  # type: ignore
+from confluent_kafka.schema_registry import Schema, SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroSerializer
+from confluent_kafka.serialization import (
     MessageField,
     SerializationContext,
 )
@@ -254,7 +254,7 @@ class KafkaExecutor(Executor):
         a = AdminClient(kafka_conf)
         fs = a.create_topics(
             [
-                confluent_kafka.admin.NewTopic(  # type: ignore
+                confluent_kafka.admin.NewTopic(
                     self.topic, num_partitions=1, replication_factor=1
                 )
             ]

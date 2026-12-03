@@ -15,7 +15,7 @@ from email.parser import Parser
 from pathlib import Path
 from typing import Literal
 
-import distutils.core  # pyright: ignore
+import distutils.core  # ty: ignore[import-not-found]
 import requests
 
 from materialize import spawn

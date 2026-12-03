@@ -29,7 +29,7 @@ import json
 import pathlib
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -248,7 +248,7 @@ class CatalogServerCost:
         )
 
     @contextmanager
-    def phase(self, name: str, **extra: Any) -> Iterator[dict[str, Any]]:
+    def phase(self, name: str, **extra: Any) -> Generator[dict[str, Any]]:
         """Measure the enclosed block. `extra`, which the block may update, is
         stored with the phase."""
         start = self._snapshot()

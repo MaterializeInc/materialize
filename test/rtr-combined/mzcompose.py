@@ -62,7 +62,7 @@ def workflow_default(c: Composition) -> None:
                 UNION ALL SELECT count(*) FROM input_kafka)""",
                 "SELECT sum FROM sum",
             ]
-            thread_name = threading.current_thread().getName()
+            thread_name = threading.current_thread().name
             while running:
                 for query in queries:
                     start_time = time.time()

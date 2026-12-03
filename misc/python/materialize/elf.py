@@ -16,7 +16,7 @@ from typing import BinaryIO
 # If we start using pyelftools from more places, it might be useful to
 # have a stub file. A sketch of one can be found here:
 # https://github.com/MaterializeInc/materialize/pull/19960#discussion_r1231516060
-from elftools.elf.elffile import ELFFile, NoteSection  # type: ignore
+from elftools.elf.elffile import ELFFile, NoteSection
 
 from materialize.ui import UIError
 
