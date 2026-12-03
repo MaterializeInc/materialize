@@ -306,9 +306,12 @@ impl SourceRender for SdkSourceConnection {
                                 )));
                             };
                             match event {
-                                Event::Data(batches) => {
+                                Event::Data { batches, frontier } => {
                                     for (output, updates) in batches {
                                         operator.data(output, updates).await;
+                                    }
+                                    if let Some(frontier) = frontier {
+                                        operator.frontier(frontier);
                                     }
                                 }
                                 Event::Running => {
@@ -328,7 +331,6 @@ impl SourceRender for SdkSourceConnection {
                                     offset,
                                     error,
                                 } => operator.seal(output, offset, error).await,
-                                Event::Frontier(frontier) => operator.frontier(frontier),
                                 Event::Ended => {
                                     for caps in operator.data_caps.iter_mut() {
                                         *caps = CapabilitySet::new();

@@ -67,9 +67,13 @@ pub(super) type Batches = Vec<(usize, Vec<Update>)>;
 /// What the reader task tells the operator, in order.
 #[derive(Debug)]
 pub(super) enum Event {
-    /// Updates at their export's snapshot time or at complete offsets. A stream offset's updates
-    /// to every export arrive in one event.
-    Data(Batches),
+    /// Updates at their export's snapshot time or at complete offsets, then, if `frontier` is set,
+    /// the news that every change below it has been sent. A stream offset's updates to every
+    /// export arrive in one event, with the frontier that completes them.
+    Data {
+        batches: Batches,
+        frontier: Option<MzOffset>,
+    },
     /// The connector started serving data.
     Running,
     /// The snapshot of the export at `output` is complete.
@@ -80,8 +84,6 @@ pub(super) enum Event {
         offset: MzOffset,
         error: DataflowError,
     },
-    /// Every change below this frontier has been sent.
-    Frontier(MzOffset),
     /// The upstream will never produce another change, and every change has been sent.
     Ended,
     /// The reader stopped with an error that only a restart can clear.
@@ -112,26 +114,31 @@ impl Events {
         (events, rx)
     }
 
-    /// Sends `batches` as one event, waiting while the operator is too far behind.
+    /// Sends `batches` and `frontier` as one event, waiting while the operator is too far behind.
     ///
     /// Cancelling the returned future sends nothing, so a stream offset is never split.
-    async fn data(&self, mut batches: Batches) {
+    async fn data(&self, mut batches: Batches, frontier: Option<MzOffset>) {
         batches.retain(|(_, updates)| !updates.is_empty());
-        if batches.is_empty() {
-            return;
-        }
-        let bytes: usize = batches
-            .iter()
-            .flat_map(|(_, updates)| updates)
-            .map(FuelSize::fuel_size)
-            .sum();
-        let permits = u32::try_from(bytes.clamp(1, MAX_IN_FLIGHT_BYTES)).expect("bounded");
-        let permit = Arc::clone(&self.in_flight)
-            .acquire_many_owned(permits)
-            .await
-            .expect("the semaphore is never closed");
+        let permit = if batches.is_empty() {
+            if frontier.is_none() {
+                return;
+            }
+            None
+        } else {
+            let bytes: usize = batches
+                .iter()
+                .flat_map(|(_, updates)| updates)
+                .map(FuelSize::fuel_size)
+                .sum();
+            let permits = u32::try_from(bytes.clamp(1, MAX_IN_FLIGHT_BYTES)).expect("bounded");
+            let permit = Arc::clone(&self.in_flight)
+                .acquire_many_owned(permits)
+                .await
+                .expect("the semaphore is never closed");
+            Some(permit)
+        };
         // A closed channel means the operator is gone and the task is about to be aborted.
-        let _ = self.tx.send((Event::Data(batches), Some(permit)));
+        let _ = self.tx.send((Event::Data { batches, frontier }, permit));
     }
 
     pub fn send(&self, event: Event) {
@@ -713,7 +720,7 @@ impl SnapshotWriter for SnapshotOut<'_> {
             .collect();
         match converted {
             Ok(updates) => {
-                events.data(vec![(output, updates)]).await;
+                events.data(vec![(output, updates)], None).await;
                 Ok(())
             }
             Err(error) => Err(self.fail(error)),
@@ -811,36 +818,33 @@ impl<'a> ChangeOut<'a> {
         }
     }
 
-    /// Sends every offset the checker reports complete, then the new frontier.
+    /// Sends every offset the checker reports complete and the new frontier, as one event.
     async fn advance(&mut self) {
         let frontier = self.checker.frontier();
-        if let Some(pending) = self.pending
-            && pending < frontier
-        {
-            self.flush().await;
-        }
-        if self.sent < frontier {
-            self.sent = frontier;
-            self.events
-                .send(Event::Frontier(MzOffset::from(frontier.0)));
-        }
+        let batches = match self.pending {
+            Some(pending) if pending < frontier => self.take_pending(),
+            _ => vec![],
+        };
+        let advanced = (self.sent < frontier).then(|| MzOffset::from(frontier.0));
+        self.events.data(batches, advanced).await;
+        self.sent = std::cmp::max(self.sent, frontier);
     }
 
-    /// Sends the buffered changes, all at the pending offset, as one event.
-    async fn flush(&mut self) {
+    /// Takes the buffered changes, all at the pending offset.
+    fn take_pending(&mut self) -> Batches {
         self.pending = None;
         self.buffered_bytes = 0;
         self.upsert_positions.clear();
         // Keeps the map's allocation for the next offset, but not one sized by a huge offset.
         self.upsert_positions.shrink_to(MAX_RETAINED_KEYS);
-        let batches = std::mem::take(&mut self.buffered);
-        self.events.data(batches.into_iter().collect()).await;
+        std::mem::take(&mut self.buffered).into_iter().collect()
     }
 
     /// Sends the changes of the last offset, which the end of the stream completes.
     async fn end(&mut self) {
         if self.pending.is_some() {
-            self.flush().await;
+            let batches = self.take_pending();
+            self.events.data(batches, None).await;
         }
     }
 

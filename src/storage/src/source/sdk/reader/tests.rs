@@ -189,7 +189,7 @@ impl Harness {
 fn updates(events: &[Event]) -> Vec<(usize, String, u64, i64)> {
     let mut updates = vec![];
     for event in events {
-        let Event::Data(batches) = event else {
+        let Event::Data { batches, .. } = event else {
             continue;
         };
         for (output, data) in batches {
@@ -233,7 +233,7 @@ async fn snapshot_then_stream() {
         .unwrap();
 
     let events = harness
-        .until(|e| matches!(e, Event::Frontier(f) if f.offset > at.0))
+        .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > at.0))
         .await;
     assert!(events.iter().any(|e| matches!(e, Event::Running)));
     for output in [0, 1] {
@@ -269,7 +269,7 @@ async fn resume_skips_durable_changes() {
     let mut harness = Harness::start(&upstream, None, tables);
 
     let events = harness
-        .until(|e| matches!(e, Event::Frontier(f) if f.offset > second.0))
+        .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > second.0))
         .await;
     assert!(
         !events
@@ -346,7 +346,7 @@ async fn revalidation_seals_only_the_dropped_table() {
     );
     let at = upstream.commit(&[upsert(2, "b")]).unwrap();
     let events = harness
-        .until(|e| matches!(e, Event::Frontier(f) if f.offset > at.0))
+        .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > at.0))
         .await;
     assert_eq!(updates(&events), vec![(0, upsert_shown(2, "b"), at.0, 1)]);
 }
@@ -498,7 +498,7 @@ async fn definite_error_mid_flush_sends_no_offset_twice() {
     drop(held);
     events.extend(
         harness
-            .until(|e| matches!(e, Event::Frontier(f) if f.offset > AT.0))
+            .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > AT.0))
             .await,
     );
 
@@ -537,7 +537,7 @@ async fn replaced_upserts_do_not_count_toward_the_offset_limit() {
     let mut harness = Harness::start_with(connector, Events::channel(), 1024, tables);
 
     let events = harness
-        .until(|e| matches!(e, Event::Frontier(f) if f.offset > at.0))
+        .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > at.0))
         .await;
     let mut expected = vec![
         (0, upsert_shown(1, "v99"), at.0, 1),

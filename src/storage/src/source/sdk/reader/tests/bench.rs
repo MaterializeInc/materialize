@@ -314,7 +314,7 @@ fn report(config: &str, part: &str, ns: &[f64]) {
 fn drain(rx: &mut mpsc::UnboundedReceiver<Envelope>) -> usize {
     let mut updates = 0;
     while let Ok((event, _permit)) = rx.try_recv() {
-        if let Event::Data(batches) = event {
+        if let Event::Data { batches, .. } = event {
             updates += batches.iter().map(|(_, u)| u.len()).sum::<usize>();
         }
     }
@@ -633,7 +633,7 @@ async fn bench_reader_task() {
                 loop {
                     let (event, _permit) = harness.events.recv().await.expect("an event");
                     match event {
-                        Event::Data(batches) => {
+                        Event::Data { batches, .. } => {
                             updates += batches.iter().map(|(_, u)| u.len()).sum::<usize>();
                         }
                         Event::SnapshotDone { .. } | Event::Ended => break,
