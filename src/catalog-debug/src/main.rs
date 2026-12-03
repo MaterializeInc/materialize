@@ -222,6 +222,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         BUILD_INFO.semver_version(),
         args.deploy_generation,
         metrics,
+        false,
     )
     .await?;
 

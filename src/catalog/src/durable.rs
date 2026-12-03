@@ -441,6 +441,7 @@ pub struct TestCatalogStateBuilder {
     version: semver::Version,
     deploy_generation: Option<u64>,
     metrics: Arc<Metrics>,
+    skip_audit_log_parts: bool,
 }
 
 impl TestCatalogStateBuilder {
@@ -451,6 +452,7 @@ impl TestCatalogStateBuilder {
             version: semver::Version::new(0, 0, 0),
             deploy_generation: None,
             metrics: Arc::new(Metrics::new(&MetricsRegistry::new())),
+            skip_audit_log_parts: false,
         }
     }
 
@@ -478,6 +480,11 @@ impl TestCatalogStateBuilder {
         self
     }
 
+    pub fn with_skip_audit_log_parts(mut self, skip_audit_log_parts: bool) -> Self {
+        self.skip_audit_log_parts = skip_audit_log_parts;
+        self
+    }
+
     pub async fn build(self) -> Result<Box<dyn OpenableDurableCatalogState>, DurableCatalogError> {
         persist_backed_catalog_state(
             self.persist_client,
@@ -485,6 +492,7 @@ impl TestCatalogStateBuilder {
             self.version,
             self.deploy_generation,
             self.metrics,
+            self.skip_audit_log_parts,
         )
         .await
     }
@@ -501,12 +509,17 @@ impl TestCatalogStateBuilder {
 /// Creates an openable durable catalog state implemented using persist.
 ///
 /// `deploy_generation` MUST be `Some` to initialize a new catalog.
+///
+/// With `skip_audit_log_parts`, persist parts whose stats show that they hold only audit log
+/// entries are not fetched. If any were skipped, the debug and consolidated-trace methods return an
+/// error, because they need every audit log entry.
 pub async fn persist_backed_catalog_state(
     persist_client: PersistClient,
     organization_id: Uuid,
     version: semver::Version,
     deploy_generation: Option<u64>,
     metrics: Arc<Metrics>,
+    skip_audit_log_parts: bool,
 ) -> Result<Box<dyn OpenableDurableCatalogState>, DurableCatalogError> {
     let state = UnopenedPersistCatalogState::new(
         persist_client,
@@ -514,6 +527,7 @@ pub async fn persist_backed_catalog_state(
         version,
         deploy_generation,
         metrics,
+        skip_audit_log_parts,
     )
     .await?;
     Ok(Box::new(state))
