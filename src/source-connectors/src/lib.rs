@@ -53,10 +53,21 @@ const RESERVED_CONNECTOR_NAMES: &[&str] = &[
 /// Option names that Materialize itself interprets in SDK source statements.
 const RESERVED_OPTION_NAMES: &[&str] = &["DETAILS", "TEXT COLUMNS", "EXCLUDE COLUMNS"];
 
+/// Words in an option name that mark it as naming a network endpoint.
+///
+/// NOTE: Materialize cannot check that a connector passes an endpoint option through
+/// `ConnectorContext::check_address`, so a connector that skipped it would let SQL users reach
+/// internal addresses, such as a cloud metadata service. Until an option type lets Materialize
+/// vet endpoints itself, [`validate`] keeps such options unsafe-only.
+const ENDPOINT_WORDS: &[&str] = &[
+    "ADDRESS", "BROKER", "BROKERS", "ENDPOINT", "HOST", "HOSTS", "PORT", "SERVER", "SERVERS",
+    "URI", "URL",
+];
+
 /// Checks the rules every registered connector must follow, beyond
 /// [`ConnectorInfo::validate`](mz_source_sdk::ConnectorInfo::validate): unique names, no name that
-/// collides with an existing SQL type keyword, and no option that shadows one Materialize
-/// interprets.
+/// collides with an existing SQL type keyword, no option that shadows one Materialize interprets,
+/// and no endpoint option outside unsafe mode.
 pub fn validate(connectors: &[&dyn SourceConnector]) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for connector in connectors {
@@ -80,6 +91,17 @@ pub fn validate(connectors: &[&dyn SourceConnector]) -> Result<(), String> {
                 if RESERVED_OPTION_NAMES.contains(&spec.name.as_str()) {
                     return Err(format!(
                         "connector {} declares reserved {scope:?} option {}",
+                        info.name, spec.name
+                    ));
+                }
+                let names_endpoint = spec
+                    .name
+                    .split(' ')
+                    .any(|word| ENDPOINT_WORDS.contains(&word));
+                if names_endpoint && !spec.unsafe_only {
+                    return Err(format!(
+                        "connector {} option {} names a network endpoint, so it must be \
+                         unsafe-only until Materialize vets endpoint options",
                         info.name, spec.name
                     ));
                 }
@@ -188,9 +210,27 @@ mod tests {
                 .contains("reserved Source option")
         );
 
+        for name in ["HOST", "EMULATOR HOST", "URL", "BOOTSTRAP SERVERS", "PORT"] {
+            let endpoint = fake("delta", vec![OptionSpec::new(name, OptionType::Text, "")]);
+            assert!(
+                validate(&[&endpoint])
+                    .unwrap_err()
+                    .contains("names a network endpoint"),
+                "{name}"
+            );
+            let test_only = fake(
+                "delta",
+                vec![OptionSpec::new(name, OptionType::Text, "").unsafe_only()],
+            );
+            validate(&[&test_only]).expect("unsafe-only endpoint options are valid");
+        }
+
         let ok = fake(
             "gamma",
-            vec![OptionSpec::new("TOPIC", OptionType::Text, "")],
+            vec![
+                OptionSpec::new("TOPIC", OptionType::Text, ""),
+                OptionSpec::new("GHOST TABLES", OptionType::Bool, ""),
+            ],
         );
         validate(&[&a, &ok]).expect("valid");
     }
