@@ -361,14 +361,14 @@ pub fn plan_create_table(
                         nullable = false;
                     }
                 }
-                ColumnOption::Versioned { action, version } => {
+                ColumnOption::Versioned { version, .. } => {
                     let version = normalize::relation_version(*version);
                     versioned = true;
 
                     let name = normalize::column_name(c.name.clone());
                     let typ = ty.clone().nullable(nullable);
 
-                    changes.insert(version, (action.clone(), name, typ));
+                    changes.insert(version, (name, typ));
                 }
                 other => {
                     bail_unsupported!(format!("CREATE TABLE with column constraint: {}", other))
@@ -475,16 +475,7 @@ pub fn plan_create_table(
         });
     }
 
-    let desc = RelationDesc::new(typ, names);
-    let mut desc = VersionedRelationDesc::new(desc);
-    for (version, (_action, name, typ)) in changes.into_iter() {
-        let new_version = desc.add_column(name, typ);
-        if version != new_version {
-            return Err(PlanError::InvalidTable {
-                name: full_name.item,
-            });
-        }
-    }
+    let desc = versioned_table_desc(RelationDesc::new(typ, names), changes, &full_name.item)?;
 
     let create_sql = normalize::create_statement(scx, Statement::CreateTable(stmt.clone()))?;
 
@@ -517,6 +508,30 @@ pub fn plan_create_table(
         table,
         if_not_exists: *if_not_exists,
     }))
+}
+
+fn versioned_table_desc(
+    base: RelationDesc,
+    changes: BTreeMap<RelationVersion, (ColumnName, SqlColumnType)>,
+    table_name: &str,
+) -> Result<VersionedRelationDesc, PlanError> {
+    // At a repeated version only the last addition contributes a column to the table.
+    if !changes.is_empty() {
+        let added_names = changes.values().map(|(name, _)| name);
+        if let Some(dup) = base.iter_names().chain(added_names).duplicates().next() {
+            sql_bail!("column {} specified more than once", dup.quoted());
+        }
+    }
+
+    let mut desc = VersionedRelationDesc::new(base);
+    for (version, (name, typ)) in changes {
+        if desc.add_column(name, typ) != version {
+            return Err(PlanError::InvalidTable {
+                name: table_name.to_owned(),
+            });
+        }
+    }
+    Ok(desc)
 }
 
 pub fn describe_create_table_from_source(
@@ -8827,10 +8842,35 @@ fn ensure_cluster_is_not_managed(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use mz_repr::{RelationDesc, RelationVersion, SqlScalarType};
+
     use super::{
         METRIC_SINK_CURATED_PREFIX_MARKER, METRIC_SINK_PREFIX_MARKER,
-        validate_user_metric_sink_prefix,
+        validate_user_metric_sink_prefix, versioned_table_desc,
     };
+
+    #[mz_ore::test]
+    fn duplicate_names_in_table_history() {
+        let typ = SqlScalarType::Int32.nullable(true);
+        let base = RelationDesc::builder()
+            .with_column("a", typ.clone())
+            .finish();
+        let addition = |name: &str| (name.into(), typ.clone());
+        let error = |changes| {
+            versioned_table_desc(base.clone(), changes, "t")
+                .unwrap_err()
+                .to_string()
+        };
+        let first = RelationVersion::root().bump();
+
+        let changes = BTreeMap::from([(first, addition("a"))]);
+        assert_eq!(error(changes), "column \"a\" specified more than once");
+
+        let changes = BTreeMap::from([(first, addition("b")), (first.bump(), addition("b"))]);
+        assert_eq!(error(changes), "column \"b\" specified more than once");
+    }
 
     #[mz_ore::test]
     fn user_metric_sink_prefix_cannot_reach_the_curated_prefix() {
