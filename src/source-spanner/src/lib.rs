@@ -46,6 +46,7 @@ mod bench;
 mod change_stream;
 mod client;
 mod connector;
+mod ddl_history;
 mod discover;
 mod error;
 mod record;
