@@ -1,0 +1,872 @@
+# Source SDK
+
+- Associated:
+  - Spanner source request: [CS-399](https://linear.app/materializeinc/issue/CS-399).
+  - Negative-accumulation bugs on native sources (Linear project "Negative accumulations",
+    for example [SS-386](https://linear.app/materializeinc/issue/SS-386),
+    [SS-391](https://linear.app/materializeinc/issue/SS-391),
+    [SS-401](https://linear.app/materializeinc/issue/SS-401)).
+  - Related design: [Per-export frontiers for source snapshots](20260729_per_export_snapshot_frontiers.md),
+    [Reclocking](20210714_reclocking.md),
+    [UPSERT ordered by timestamp](20230411_envelope_upsert_order_by_timestamp.md).
+  - Contract crate: `src/source-sdk` (`mz-source-sdk`).
+
+## The Problem
+
+The FY27 strategy is to keep the current connectors and make them robust, and to build every new
+source through an SDK: a short list of native-grade sources built by us on public APIs, and the
+long tail through the same APIs by others. The next new source, Google Cloud Spanner, must go
+through the SDK. Today there is no SDK. A source is a set of edits across the whole system.
+
+**What a native source costs today.** The SQL Server source (the most recent, 65 commits from
+2025-02 to 2025-09) touched:
+
+| Where | Files | Lines |
+|---|---|---|
+| Shared files edited outside its own code (enum arms, match sites, registries) | 95 | ~4,400 |
+| Of those, in lexer, parser, `mz-sql`, `mz-catalog`, `mz-adapter` | 22 | 2,310 |
+| Of those, test, CI and Python framework files | 51 | 2,142 |
+| New SQL Server-only files inside shared crates (`mz-sql`, `mz-storage-types`, testdrive) | 7 | ~1,200 |
+| All Rust outside its own crate (shared edits plus those new files), across 14 crates | 50 | ~3,430 |
+| New test files | 82 | 7,270 |
+
+MySQL shows the same shape (208 shared files in its bring-up window, an upper bound). The cost is
+mostly mechanical: every source adds an arm to about a dozen closed enums (`CreateConnectionType`,
+`ConnectionOptionName`, `CreateSourceConnection`, `ConnectionDetails`, `Connection`,
+`GenericSourceConnection`, `SourceExportDetails`, `SourceExportStatementDetails`,
+`SourceReferenceClient`, `ReferenceMetadata`, `PurifiedExportDetails`, `PreparedSourceConnection`,
+`StatusNamespace`) and to their match sites, plus a keyword, a builtin catalog view, an OID, a
+feature flag, a stored-AST migration, and hooks in nine test frameworks.
+
+**The runtime is duplicated too.** The three OLTP sources each re-implement the same plumbing
+around `SourceRender` (`src/storage/src/source/types.rs:98-141`): per-export setup, the
+"needs snapshot" test on `resume_upper == [minimum]`, rewinds and capability holds, health
+initialization and halting, statistics zeroing on every worker, the probe ticker,
+`offset_committed`, definite-error placement, and leader election. There are 16 such duplicated
+patterns, and each copy is a place to get correctness wrong. At least 14 open or recent
+negative-accumulation bugs on native sources come from upstream edge cases (DDL, backup
+restore, partition switches, minimal row images, type decoding).
+
+**Why now.** Spanner is a partitioned change stream with watermarks, a shape no native source
+covers. Building it natively would repeat the census above and add a fourth copy of the runtime.
+Building it on an SDK pays the generic cost once and makes the next connector cheap.
+
+## Success Criteria
+
+1. **Zero-touch connectors.** After the one-time plumbing lands, adding a connector changes no file
+   in `src/sql-lexer`, `src/sql-parser`, `src/sql`, `src/catalog`, `src/catalog-decode`,
+   `src/adapter`, `src/storage-types`, `src/storage`, `src/storage-client` or
+   `src/storage-controller`. Its footprint outside its own crate is one registry line, workspace
+   `Cargo.toml`/`Cargo.lock`, an mzcompose service and test directory, a CI step, and user docs.
+   Baseline: 22 files in the first five of those crates and 95 shared files for SQL Server.
+   Measured with `git diff --stat` over the Spanner PR series.
+2. **Enforced boundary.** `mz-source-sdk` depends on no workspace crate, and every connector crate
+   depends on no workspace crate except `mz-source-sdk`. A CI lint fails otherwise.
+3. **Conformance.** Spanner passes the conformance kit, and the kit fails each deliberately broken
+   connector in its mutation suite (at least one per contract rule).
+4. **Exactly-once on the emulator.** Under emulator partition churn and repeated clusterd restarts,
+   every Spanner table in Materialize equals a snapshot read at the source frontier, with no
+   duplicates, gaps or negative multiplicities.
+5. **No regression against native guarantees.** Upstream transactions land atomically. A table
+   whose snapshot is durable is never re-snapshotted. Adding a table does not stall the others.
+6. **Overhead.** Per-row adapter and conversion cost is measured against the native load generator
+   with a synthetic connector. The target number is an open question.
+7. **The contract is not Spanner-shaped.** A written mapping shows MySQL fits the contract through
+   `AtCurrent` snapshots, without contract changes.
+
+## Out of Scope
+
+- Porting existing native sources to the SDK.
+- Implementing the out-of-process transport (designed here, built later).
+- The push ingest API (mentioned, not designed).
+- Parallel readers and partitioned offsets (v2, sketched).
+- SSH tunnels and PrivateLink for SDK connectors.
+- Third-party connector code in Materialize Cloud.
+- Automatic schema evolution (picking up new upstream columns).
+- Console forms generated from option specs.
+
+## Solution Proposal
+
+### Summary
+
+A new crate, `mz-source-sdk`, defines the contract: an object-safe control-plane trait
+(`SourceConnector`, runs in environmentd), a data-plane trait (`SourceReader`, runs in clusterd),
+push-style writers through which a reader reports snapshots, changes and progress, and a small
+type system of its own. Connector crates depend on it and on external crates only.
+
+Materialize implements the other side once: an adapter in `mz-storage` that implements
+`SourceRender` for one new `GenericSourceConnection::Sdk` variant, and one-time generic plumbing in
+the parser, planner, purification, catalog and storage types. A tiny `mz-source-connectors` crate
+lists the connectors. Materialize owns all durable state: connectors receive a resume frontier,
+emit changes tagged with upstream offsets plus progress, and Materialize commits offsets
+atomically with the data through the existing remap and reclock machinery.
+
+```
+  environmentd                                     clusterd (one worker per source, v1)
+ +-------------------------------------+          +------------------------------------------+
+ | parser: TO <name>, FROM <name> (...) |          | SdkSourceConnection: SourceRender (once) |
+ | planner, purification (once)         |          |   adapter: capabilities, probes, health, |
+ |   validate options against specs     |          |   stats, snapshot protocol, contract     |
+ |   SourceConnector::discover          |          |   checks, schema projection, retries     |
+ |   SourceConnector::upstream_frontier |          |     | SourceReader (connector code)      |
+ | catalog: DETAILS = generic + opaque  |          |     v                                    |
+ +------------------^------------------+          +------------------^-----------------------+
+                    |                                                |
+                    +------------ mz-source-connectors --------------+
+                                 [spanner, ...]
+```
+
+One contract, two transports. v1 runs first-party connectors in process. v2 maps the same contract
+onto a versioned gRPC protocol for out-of-process connectors.
+
+### Source classification
+
+What an SDK must express follows from how upstreams differ. Nine axes matter:
+
+| Axis | Values |
+|---|---|
+| Capture mechanism | log CDC, change-stream API, query/poll, push/webhook, message bus, ack queue, object store, versioned table, SaaS REST |
+| Ordering and offsets | global total order, static partitions, partitions with split/merge lineage, opaque cursor, ack-only, none |
+| Change shape | before+after images, key + new image, key + partial patch, append-only, full refresh |
+| Snapshot | consistent at a chosen offset, consistent at its own offset, non-consistent, none |
+| Transaction boundaries | explicit, partial (ids spread over partitions), none |
+| Upstream delivery | exactly once, at least once with duplicates, lossy past retention |
+| Retention | bounded log, slot-held, indefinite |
+| Schema evolution | DDL in the log, DDL out of band (must poll), per-record schema, schemaless |
+| Network | private database, public cloud API, public SaaS API, push endpoint |
+
+Real systems cluster into seven shapes. The table shows what v1 covers.
+
+| Shape | Members | Needs from the SDK | v1 |
+|---|---|---|---|
+| S1 Ordered log CDC | Postgres, MySQL, SQL Server, Oracle, Db2 | total-order offset, consistent snapshot, transactions | Contract fits. `ExactAt` members (Oracle flashback) work in v1. `AtCurrent` members (PG/MySQL style) need the rewind, designed here, built in v2 |
+| S2 Partitioned change stream with watermarks | **Spanner**, CockroachDB, TiDB, DynamoDB Streams, Scylla, sharded MongoDB | merge partitions into a frontier, timestamp-consistent snapshot | Yes when the upstream has a global commit order (Spanner, CockroachDB resolved timestamps, TiDB). DynamoDB Streams has no global order and needs partitioned offsets (v2) |
+| S3 Replayable partitioned log | Kafka, Kinesis, Event Hubs, Pulsar | per-partition offsets | v2 (partitioned offsets) |
+| S4 Ack queue | Pub/Sub, SQS, RabbitMQ | commit before ack, dedupe window | v2 (needs cursor state, uses `committed`) |
+| S5 Versioned table | Iceberg, Delta, Snowflake streams | offset = table version, snapshot per version | Yes (`ExactAt`, `Differential`) |
+| S6 Cursor-polled API | Salesforce, HubSpot, Stripe | opaque cursor, rate limits, full refresh | v2 (opaque cursors) |
+| S7 Push | webhooks, client SDK ingest | client-held offset tokens | separate push API |
+
+S2 generalizes S1 (one partition) and S3 (no watermarks), which is why Spanner is a good first
+customer. v1 deliberately implements the subset with a global total order, because a single global
+frontier is enough for exactly-once in Spanner (verified on the emulator under partition churn:
+0 duplicates, 0 gaps, replayed state equal to a snapshot read at the frontier).
+
+### The contract
+
+The crate is `src/source-sdk`. Its only dependencies are `async-trait` (already a workspace
+dependency) and `serde`. Everything below is in the crate with caller-contract doc comments. This
+section explains the decisions.
+
+#### Control plane
+
+```rust
+#[async_trait]
+pub trait SourceConnector: Send + Sync + 'static {
+    fn info(&self) -> &ConnectorInfo;
+    fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> { Ok(()) }
+    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError>;
+    async fn discover(&self, connection: &Config, source: &Config) -> Result<Discovery, ConnectorError>;
+    async fn upstream_frontier(&self, connection: &Config, source: &Config) -> Result<Offset, ConnectorError>;
+    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError>;
+}
+```
+
+- `info` returns name, version, capabilities (`SnapshotMode`, `read_only_safe`) and option specs
+  for the connection, source and table scopes.
+- `validate_config` checks cross-option rules the specs cannot express. It runs during planning, so
+  it does no I/O, and Materialize skips it when re-planning stored statements at boot, so a
+  connector can tighten it without breaking existing objects.
+- `discover` returns every ingestible table: a `TableRef` path, columns (name, `DataType`,
+  nullable), a `ChangeShape`, and opaque versioned `Details`. It is where a connector rejects
+  upstream configuration it cannot ingest correctly, with a hint.
+- `upstream_frontier` serves two callers: purification pins it as each new table's snapshot
+  frontier, and real-time recency uses it in place of the per-source arm in
+  `src/storage-controller/src/rtr.rs:44-115`.
+
+#### Data plane
+
+```rust
+#[async_trait]
+pub trait SourceReader: Send + Sync {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError>;
+    async fn snapshot(&self, tables: &[SnapshotTable], out: &mut dyn SnapshotWriter) -> Result<(), ConnectorError>;
+    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError>;
+    async fn committed(&self, frontier: Offset) -> Result<(), ConnectorError> { Ok(()) }
+}
+
+#[async_trait]
+pub trait SnapshotWriter: Send {
+    async fn start(&mut self, table: TableId, frontier: Offset) -> Result<(), ConnectorError>;
+    async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError>;
+    async fn rows(&mut self, table: TableId, rows: Vec<Row>) -> Result<(), ConnectorError>;
+    async fn finish(&mut self, table: TableId) -> Result<(), ConnectorError>;
+}
+
+#[async_trait]
+pub trait ChangeWriter: Send {
+    async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError>;
+    async fn changes(&mut self, offset: Offset, changes: Vec<Change>) -> Result<(), ConnectorError>;
+    async fn progress(&mut self, frontier: Offset) -> Result<(), ConnectorError>;
+}
+
+pub struct Change { pub table: TableId, pub kind: ChangeKind }
+pub enum ChangeKind { Upsert(Row), Delete(Key), Insert(Row), Retract(Row) }
+```
+
+Why this shape:
+
+- **Push-style writers, not returned streams.** Materialize validates every call and fails the
+  offending one immediately, so a connector learns at the call site that its output was rejected.
+  Writer calls are async, so awaiting one is backpressure. Calls carry batches (`rows`, `changes`)
+  because `async_trait` boxes one future per call.
+- **Concurrency and cancellation.** `snapshot` and `stream` run concurrently on `&self`, so adding a
+  table never stalls the running tables (this matches the per-export frontiers design). Materialize
+  cancels by dropping futures and opens a fresh reader after any error. Connectors cannot call
+  `tokio::spawn` (`clippy.toml` disallows it outside `mz_ore::task`, and connectors cannot depend
+  on `mz-ore`), so concurrency inside a connector is structured by construction, for example with
+  `FuturesUnordered`, and dropping a future really stops the work.
+- **One reader per source.** The reader covers all tables in `OpenRequest::tables`. The stream
+  covers all of them from one `from`. Materialize drops changes a table does not need.
+- **`committed` is optional.** It tells a connector what Materialize has made durable, for upstreams
+  that must release resources (a replication slot, an ack queue). It is never called in read-only
+  mode and never relied on for correctness. Spanner ignores it.
+- **Engine fit.** An engine that yields `(commit_ts, Vec<(table, Upsert(row) | Delete(key))>)`
+  transactions and `Progress(F)` maps one transaction to one `changes(commit_ts, ...)` call and
+  each progress to `progress(F)`.
+
+#### Offsets and frontiers
+
+`Offset(u64)` is a totally ordered upstream position, and all changes that share an offset form one
+atomic unit. It maps 1:1 to `MzOffset` as the source's `FromTime`, which already satisfies every
+bound on the generic render path: `SourceTimestamp`, `TotalOrder`, `FuelSize`, and a real
+`UpsertSourceTime` with `Order = u64` (`src/storage-types/src/sources.rs:264-276, 428`,
+`src/storage/src/upsert.rs:268-273`). The progress relation is a single `UInt64` column, as for the
+load generator (`src/storage-types/src/sources/load_generator.rs:50-54`), so users see raw
+upstream offsets (Spanner commit microseconds) there.
+
+Everything else in the contract is a **frontier**, always exclusive: a snapshot at `F` holds the
+changes `< F`, `stream(from)` delivers changes `>= from`, `progress(P)` promises no future change
+`< P`, and `upstream_frontier() = U` says every change `< U` has committed upstream and the stream
+will eventually report progress `>= U`. A resume upper is a frontier, so the adapter never adds or
+subtracts one. Only the connector converts at its edge (Spanner reads a snapshot at `F - 1µs`).
+
+`Offset(0)` is reserved because Materialize places snapshot data at `MzOffset(0)`, and "needs
+snapshot" is inferred from `resume_upper == [0]`. The resume upper is the minimum while the source's
+upper has not passed its as-of (`src/storage/src/storage_state/async_storage_worker.rs:178-179`), and
+each source tests for it (`src/storage/src/source/postgres/snapshot.rs:403`,
+`src/storage/src/source/sql_server/replication.rs:128`).
+
+Changes arrive with non-decreasing offsets, never below the last progress. A change at offset `H`
+therefore also closes every offset `< H`, which lets the adapter advance capabilities on data and
+restart a failed stream from `max(last progress, open offset)` with no duplicates.
+
+**v2 extension points.** Partitioned offsets add a `(partition, u64)` offset plus split/merge
+lineage. The adapter would map partitions to dense ids so they fit `Partitioned<P, MzOffset>`
+(`src/timely-util/src/order.rs:61`), since connector partition tokens are not `Copy + Extrema`.
+Opaque cursors (S4, S6) attach a cursor blob to progress statements and need a durable side store
+next to the remap shard. Both are additive: `Offset(u64)` connectors do not change.
+
+#### Snapshots
+
+Materialize pins each table's snapshot frontier `I` when the table is created (`upstream_frontier`
+at purification) and stores it in the table's generic details. Pinning is what makes the output at
+`MzOffset(0)` the same on every restart and replica, which is the same reason native sources pin
+`initial_lsn` (`src/sql/src/pure/sql_server.rs:222-235`). Without it, a restart before the snapshot
+is durable would snapshot at a later point and show one table's future next to another table's
+present.
+
+`SnapshotMode` is a capability:
+
+- **`ExactAt` (v1).** The connector reads table `t` exactly at `I_t`. The adapter emits the rows at
+  offset 0, holds `t`'s capability at 0 until `finish(t)`, starts the stream at
+  `min over tables(resume upper, or I_t when snapshotting)`, and drops `t`'s changes below `I_t`.
+  No rewind. Spanner, CockroachDB (`AS OF SYSTEM TIME`), Oracle (flashback) and versioned tables
+  fit.
+- **`AtCurrent` (designed, v2).** The connector reads `t` at some `S_t >= I_t` and reports it in
+  `start(t, S_t)`, before any rows, so the adapter can stage changes concurrently. The adapter
+  emits `t`'s changes in `[I_t, S_t)` at their offsets and negated at offset 0, passes changes
+  `>= S_t` through, and holds `t` at 0 until both `finish(t)` and progress past `S_t`. Output at 0
+  is `snapshot(S_t) - changes[I_t, S_t) = state(I_t)`. This is the native rewind
+  (`src/storage/src/source/postgres/replication.rs:620-635, 736-756`) moved into the adapter. The
+  concurrent-replication switch and the `oltp_source` ceiling (`src/storage/src/render.rs:286-295`)
+  apply to it too.
+
+The signature is identical in both modes, so implementing `AtCurrent` changes only the adapter.
+One rule falls out: **the rewind needs full-row retractions, so an `AtCurrent` connector's tables
+must be `Differential`**. An `Upsert` table's input is a sequence of commands, not diffs. Replaying
+changes in `[I, S)` over a snapshot taken at `S` would persist wrong intermediate states for keys
+changed after each binding. The adapter rejects the combination at discovery.
+
+#### Change shapes
+
+Declared per table at discovery.
+
+- **`Upsert { key }`.** Key plus full new row, key-only delete. Materialize's upsert state derives
+  retractions, so updates or deletes of unseen keys are harmless. This is the preferred shape:
+  connector-supplied retractions are where native sources go negative.
+- **`Differential { key }`.** Full-row inserts and retractions, for upstreams with full before
+  images. The optional key is declared to the optimizer, unchecked.
+
+**Ties.** The upsert operator picks the winner per key by `FromTime`, and an equal `FromTime` gives
+a nondeterministic winner (`src/storage/src/upsert.rs:722-737`). Spanner can produce equal commit
+timestamps for different transactions. The contract says the change sent last wins, and the
+connector must send changes in a deterministic order (Spanner sorts by transaction id and record
+sequence). The adapter implements it by buffering each offset of an `Upsert` table until the offset
+closes and keeping the last change per key. The buffer holds at most the largest single offset's
+changes, which the upsert operator also holds until its input frontier passes the offset.
+`Differential` changes need no buffer: equal-time inserts and retractions consolidate.
+
+**Mapping onto the upsert envelope.** The `Default` upsert style prepends the key columns to the
+value (`src/storage/src/render/sources.rs:600-606`), which would reorder an upstream table whose key
+is not its leading columns. The Debezium style already keeps the key for identity only and uses the
+full row as the value (`src/storage/src/render/sources.rs:591`). SDK tables use that behavior,
+either through that style or a small `FullRow` style, so Materialize column order matches upstream.
+
+#### Options
+
+A connector declares `OptionSpec { name, ty, required, default, alterable, unsafe_only,
+description }` per scope. Types are `Text`, `Int`, `Bool`, `Duration`, `Secret` (only `SECRET name`
+accepted) and `Connection(kind)` (only `CONNECTION name`, so the dependency is recorded). The
+generic SQL is:
+
+```sql
+CREATE CONNECTION c TO spanner (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', GCP CONNECTION = CONNECTION g);
+CREATE SOURCE s FROM spanner CONNECTION c (CHANGE STREAM = 'cs');
+CREATE TABLE t FROM SOURCE s (REFERENCE "orders");
+```
+
+The generic planner validates names, types and required options against the spec, applies
+defaults, and enforces `alterable` and `unsafe_only`. Redaction does not need the spec: the parser
+cannot see specs, so redacted display hides every literal in a generic option list, and secrets and
+connections print only catalog names. Documentation for each connector's options is generated from
+the spec. Values reach the connector as a `Config` of resolved, typed values, with secrets wrapped
+in `Secret` (redacting `Debug`, no `Display`). Spec evolution follows from boot-time re-planning:
+options can be added only as optional or with a default, and never removed or retyped.
+
+#### Type system
+
+The SDK owns `DataType` and `Value` so connectors never see `SqlScalarType` or `Datum`. One adapter
+module maps them:
+
+| `DataType` | `Value` | Materialize type |
+|---|---|---|
+| `Bool`, `Int16`, `Int32`, `Int64` | native | `boolean`, `int2`, `int4`, `int8` |
+| `Float32`, `Float64` | native, NaN and infinities allowed | `float4`, `float8` |
+| `Numeric { precision, scale }` | decimal text | `numeric` with `max_scale = scale`. More than 39 digits is a row error |
+| `Text`, `Bytes` | `String`, `Vec<u8>` | `text`, `bytea` |
+| `Date`, `Time` | days since epoch, nanos since midnight | `date`, `time` |
+| `Timestamp`, `TimestampTz` | seconds + nanos | `timestamp`, `timestamptz`, nanos rounded to the nearest microsecond |
+| `Interval` | months, days, micros | `interval` |
+| `Uuid`, `Jsonb` | 16 bytes, JSON text | `uuid`, `jsonb` |
+| `Array(T)` | `Vec<Value>` | `T[]` (one dimension, nullable elements) |
+| `Unsupported { upstream_type }` | `Text` | only through `TEXT COLUMNS`, else purification rejects it |
+
+A value Materialize cannot represent (numeric overflow, out-of-range timestamp, invalid JSON) is a
+**row error**, not a table error. For `Upsert` tables it becomes a keyed value error that a later
+valid change to the key retracts (`src/storage/src/render/sources.rs:617-646`). For `Differential`
+tables the error carries the row's diff, so retracting the row retracts the error.
+
+#### Schema policy
+
+The table schema is frozen at creation: the discovered columns, the ingested subset after
+`EXCLUDE COLUMNS`, `TEXT COLUMNS`, and the key. Rows are positional against the table's current
+row schema, which starts as the discovered columns. When the upstream changes, the connector calls
+`schema(table, columns)` before sending rows in the new shape. The adapter maps declared columns to
+ingested columns by name, once per declaration:
+
+| Upstream change | Result |
+|---|---|
+| New column | ignored |
+| Excluded column changes or disappears | ignored |
+| Ingested column disappears | definite error for the table, at the offset of the first row in the new shape |
+| Ingested column changes `DataType` | definite error for the table |
+| `NOT NULL` column receives a null | row error |
+
+This replaces per-connector projection code, and it matches the native policy that incompatible
+upstream changes error the affected table. Picking up new columns means recreating the table in
+v1.
+
+#### Error model
+
+`ConnectorError { kind, scope, message, detail, hint, cause }`, with `kind` one of `Transient`,
+`Definite` or `ContractViolation`, and `scope` either `Source` or `Table(id)`.
+
+| Category | Raised by | Materialize does | User sees |
+|---|---|---|---|
+| Transient | connector | report stalled, drop the reader, back off, reopen, resume the stream from the emitted frontier. During a snapshot, restart the ingestion, because rows already emitted at offset 0 cannot be withdrawn | `stalled` status with message and hint |
+| Definite, table | connector, or adapter for schema incompatibility | write the error into the table's error collection at a bound offset at or past its resume upper, then stop ingesting it while still advancing its frontier, as PG's per-export seal does (`src/storage/src/source/postgres/replication.rs:829-862`) | the table errors on read |
+| Definite, source | connector | the same for every table, then close the reader | every table errors |
+| Row error | adapter (value conversion) | keyed or diffed error, retractable | that row errors until it changes |
+| Contract violation | adapter writers, or a connector panic | halt with backoff, write nothing durable | `stalled`, naming the connector and version |
+| Control-plane error | connector | return to the DDL statement | SQL error with detail and hint |
+
+Transient errors never enter the data. Every `Err` in a source data collection is definite and
+permanent (`src/storage/src/source/source_reader_pipeline.rs:357-391`), so classification is the
+connector's most important correctness duty after determinism.
+
+**Pushback on "contract violations are definite errors".** I propose violations halt the source
+instead. A definite error must be a deterministic function of upstream input, identical on every
+replica and after every restart. A violation is a function of connector code: during a rolling
+upgrade, two replicas running different connector versions would disagree, and after a fix the
+error would remain baked into the data, forcing users to recreate tables. Halting writes nothing
+durable, and a connector release recovers without a re-snapshot. The cost is that a deterministic
+violation stalls the whole source rather than one table. A per-table stall (hold the table's
+capability and report it stalled) is possible with per-export capabilities, but it pins the
+source's resume point until upstream retention runs out, so it is left as an open question.
+
+Connector panics would abort clusterd, because Materialize's panic handler aborts the process
+(`src/ore/src/panic.rs`). The adapter polls connector futures under
+`mz_ore::future::FutureExt::ore_catch_unwind` (`src/ore/src/future.rs:91-96`) and treats a panic as
+a contract violation.
+
+### What the adapter owns
+
+Connector authors never see any of this. It is written once in `mz-storage`.
+
+- **Operators.** One `SourceRender` impl for `SdkSourceConnection` with `type Time = MzOffset`.
+  Operators built with `build_fallible`, futures wrapped in `SignaledFuture` for the busy signal,
+  output through `SharedFuel`. Per-export outputs and capabilities. `SourceExportDetails::None`
+  skipped.
+- **Isolation.** The reader runs on its own task (`mz_ore::task`), bridged to the timely operator by
+  a bounded channel. A blocking or slow connector cannot stall the worker thread, and the channel's
+  byte bound is the backpressure that writer calls await.
+- **Resumption.** Decode resume uppers. "Needs snapshot" from `resume_upper == [0]`. Choose the
+  stream start as the minimum over tables. Drop changes below each table's own threshold.
+- **Snapshot protocol.** Emit at offset 0, hold capabilities, `ExactAt` now, `AtCurrent` rewinds
+  later. Await `start_signal` after downgrading to the resume upper so upsert rehydration finishes
+  first (`src/storage/src/source/kafka.rs:432`).
+- **Progress.** A probe ticker on `timestamp_interval` from `upstream_frontier()`, independent of
+  data, keeping the maximum seen. With no tables, probes alone advance the source and `stream` is
+  not called.
+- **Contract checks.** The writer state machines in the next section.
+- **Value pipeline.** Schema projection, type conversion, row errors, `TEXT COLUMNS` rendering with
+  Materialize's own text output, per-offset upsert deduplication, building `SourceMessage`s.
+- **Errors and health.** Classification as in the table above, one `StatusNamespace::Sdk` with the
+  connector name in messages, `Running` only after the first successful snapshot start or
+  progress, definite-error placement at bound offsets.
+- **Statistics.** `offset_known` from probes, `offset_committed` from `ResumeUppers::exports`
+  (resolving the `TODO(maz)` at `src/storage/src/source/types.rs:71-74` for SDK sources),
+  `snapshot_records_staged` counted, every gauge set on every worker, generic metrics labeled by
+  connector name.
+- **Side effects.** `committed()` from `ResumeUppers::source`, never in read-only mode.
+  `supports_read_only` from `read_only_safe`. `prefers_single_replica` is true for every SDK source
+  in v1.
+
+### One-time control-plane plumbing
+
+Each closed enum gets one `Sdk` arm whose body delegates to the registry, instead of one arm per
+source.
+
+- **Parser.** `CREATE CONNECTION c TO <ident> (...)` and `CREATE SOURCE ... FROM <ident> CONNECTION c
+  (...)` fall back to an identifier where `expect_one_of_keywords` is used today
+  (`src/sql-parser/src/parser.rs:2674, 3758`). Generic options: the name is the maximal run of words
+  before `=`, `,` or `)`, and `=` is mandatory with a value, which removes the ambiguity of
+  multi-word names with bare-word values. `CONNECTION <name>` becomes `WithOptionValue::Item` so name
+  resolution records the dependency (`src/sql/src/names.rs:2087-2099`). `ALTER CONNECTION` falls back
+  to generic names. No new keywords per connector. The registry rejects connector names that collide
+  with existing type keywords (`AWS`, `GCP`, `KAFKA`, `CONFLUENT`, `POSTGRES`, `SSH`, `SQL`, `MYSQL`,
+  `ICEBERG`, `LOAD`, `WEBHOOK`). The `Sdk` display form must round-trip, since `create_sql` is
+  re-parsed at every boot.
+- **Storage types.** `Connection::Sdk { connector, options }` holding secrets as `CatalogItemId`s
+  and connections through a new `ConnectionAccess` associated type, `GenericSourceConnection::Sdk`,
+  `SourceExportDetails::Sdk`, and one `oneof` arm `sdk = 6` in `ProtoSourceExportStatementDetails`
+  carrying `connector`, the `TableDesc`, the pinned frontier, and text/exclude columns. Materialize
+  versions this envelope. The connector versions its own `Details` bytes, so connector upgrades never
+  need adapter migrations like `ast_rewrite_sql_server_constraints`
+  (`src/adapter/src/catalog/migrate.rs:865-942`). `AlterCompatible` compares the generic envelope.
+- **Planner and purification.** `ConnectionDetails::Sdk`, spec validation in place of the static
+  allow-lists (`src/sql/src/plan/statement/ddl/connection.rs:115-230`), and one arm each in create
+  source, add table, refresh references, table-from-source, progress desc and `SHOW CREATE`.
+  Column definitions and constraints come from one generic function over `(name, DataType,
+  nullable, key)`, lifted from `generate_source_export_statement_values`
+  (`src/sql/src/pure/sql_server.rs:401-532`). SDK sources support only `CREATE TABLE ... FROM
+  SOURCE`, so the old-syntax migration needs no arm.
+- **Catalog.** `mz_sources.type` and `mz_connections.type` are the connector name
+  (`src/catalog-decode/src/create_sql.rs:312-320`). One generic builtin view of SDK table
+  references replaces per-source views, so connectors add no builtins or OIDs.
+- **Dependencies.** `mz-sql` and `mz-storage-types` depend on `mz-source-sdk` only. The registry
+  reaches the planner through the catalog the adapter already passes in, and reaches the storage
+  worker at startup. Only the binaries depend on `mz-source-connectors`, so editing a connector
+  never recompiles `mz-sql`.
+
+### Registry
+
+```rust
+// src/source-connectors/src/lib.rs
+pub fn all_connectors() -> Vec<&'static dyn SourceConnector> {
+    vec![&mz_source_spanner::CONNECTOR]
+}
+```
+
+An explicit static list in the `mz_dyncfgs::all_dyncfgs` style. `inventory` or `ctor` would risk a
+connector being linked into one binary but not the other (`src/dyncfgs/src/lib.rs:20-26`), and
+environmentd plans what clusterd renders. Both binaries build a name-indexed registry at startup
+and run `ConnectorInfo::validate` plus Materialize-level checks: unique names, no keyword
+collisions, no reserved option names (`DETAILS`, `TEXT COLUMNS`, `EXCLUDE COLUMNS`), no `AtCurrent`
+connector with `Upsert` tables. A unit test runs the same checks in CI. A connector cannot be
+removed while catalog objects use it, because boot re-plans them. It is kept as a stub that plans
+but refuses to open.
+
+### Feature gating and tiers
+
+One dyncfg, `enabled_source_connectors`, a comma-separated list of connector names, checked at the
+two sites SQL Server's flag used: connection planning and purification. It is bypassed when
+re-planning stored items at boot, as `enable_for_item_parsing` does today. A single list needs no
+per-connector flag registration in mzcompose or parallel-workload, which would otherwise be one
+more per-connector touch point. **The production default (empty, meaning off) is a product
+decision to confirm.**
+
+Tiers matter once others write connectors. v1 has one tier, Materialize-built. v2 adds Certified
+(passes the kit, reviewed, named maintainer) and Custom (customer or field owned, sandboxed,
+guarantee shown as declared, not certified), with an archive policy for unmaintained connectors.
+The tier lives in the registry entry, not in connector code.
+
+### Transports
+
+**v1, in process.** Registry entries are `&'static dyn SourceConnector`. The adapter calls the
+reader on its own task as described above.
+
+**v2, out of process.** A versioned gRPC protocol that maps the traits mechanically: each async
+method is a unary RPC, and each writer is a server-streamed event. In Materialize, an
+`OutOfProcessConnector` implements `SourceConnector` by calling the RPCs, so the adapter does not
+change. HTTP/2 flow control on the streams is the backpressure. A violation detected by Materialize
+cancels the stream with `FAILED_PRECONDITION` and closes the reader. A crashed connector process is
+a transient error. Events batch rows and changes to amortize per-message cost.
+
+```proto
+syntax = "proto3";
+package mz_source_sdk.v1;
+
+service SourceConnector {
+  // First call. Picks a protocol version both sides support and returns ConnectorInfo.
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc ValidateConfig(ValidateConfigRequest) returns (Empty);
+  rpc CheckConnection(CheckConnectionRequest) returns (Empty);
+  rpc Discover(DiscoverRequest) returns (Discovery);
+  rpc UpstreamFrontier(UpstreamFrontierRequest) returns (Frontier);
+
+  rpc Open(OpenRequest) returns (ReaderHandle);
+  rpc ReaderFrontier(ReaderHandle) returns (Frontier);
+  rpc Snapshot(SnapshotRequest) returns (stream SnapshotEvent);
+  rpc Stream(StreamRequest) returns (stream StreamEvent);
+  rpc Committed(CommittedRequest) returns (Empty);
+  rpc Close(ReaderHandle) returns (Empty);
+}
+
+message HandshakeRequest { uint32 min_version = 1; uint32 max_version = 2; }
+message HandshakeResponse { uint32 version = 1; ConnectorInfo info = 2; }
+
+message SnapshotRequest { ReaderHandle reader = 1; repeated SnapshotTable tables = 2; }
+message StreamRequest { ReaderHandle reader = 1; uint64 from = 2; }
+
+message SnapshotEvent {
+  oneof event {
+    TableStart start = 1;   // table, frontier
+    Schema schema = 2;      // table, repeated Column
+    Rows rows = 3;          // table, repeated Row
+    uint32 finish = 4;      // table
+  }
+}
+
+message StreamEvent {
+  oneof event {
+    Schema schema = 1;
+    Changes changes = 2;    // offset, repeated Change
+    uint64 progress = 3;
+  }
+}
+
+message Change {
+  uint32 table = 1;
+  oneof kind { Row upsert = 2; Row delete_key = 3; Row insert = 4; Row retract = 5; }
+}
+
+message Row { repeated Value values = 1; }
+
+message Value {
+  oneof kind {
+    google.protobuf.NullValue null = 1;
+    bool bool = 2;  int32 int16 = 3;  int32 int32 = 4;  int64 int64 = 5;
+    float float32 = 6;  double float64 = 7;  string numeric = 8;  string text = 9;
+    bytes bytes = 10;  int32 date = 11;  uint64 time = 12;
+    Timestamp timestamp = 13;  Timestamp timestamp_tz = 14;  Interval interval = 15;
+    bytes uuid = 16;  string jsonb = 17;  ValueList array = 18;
+  }
+}
+
+// Returned as a status detail on failed RPCs and streams.
+message ConnectorError {
+  enum Kind { TRANSIENT = 0; DEFINITE = 1; }
+  Kind kind = 1;
+  optional uint32 table = 2;
+  string message = 3;
+  optional string detail = 4;
+  optional string hint = 5;
+}
+```
+
+Secrets travel in `OpenRequest` and the `Config` messages, so the channel must be a local Unix
+socket or mutually authenticated TLS. Runtime placement (sidecar in the clusterd pod, or a separate
+service) is an open question. Customer-run agents for private networks reuse the same protocol.
+
+**Push ingest API (future).** A separate, cheaper public API: clients push rows into a named channel
+with a client-held offset token, and Materialize stores the token atomically with the data so a
+restarted client resumes exactly once, in the style of Snowpipe Streaming and BigQuery committed
+streams. It would reuse this crate's type system and error model, but not the reader contract.
+
+### Guard rails
+
+1. **Crate boundary lint.** A `bin/lint` check over `cargo metadata`: `mz-source-sdk` has no
+   workspace dependencies and only allowlisted external ones, and every package under
+   `src/source-*` other than the registry has no workspace dependency except `mz-source-sdk`. The
+   existing `clippy.toml` bans on `tokio::spawn` then force structured concurrency in connectors.
+2. **Runtime contract enforcement.** One `ContractChecker` state machine in `mz-source-sdk`, used by
+   both the adapter and the conformance kit, so the rules have one implementation. It checks:
+   offset 0 or decreasing offsets, changes below the last progress, decreasing progress, unknown or
+   unrequested tables, change kinds that do not match the table's shape, row arity and
+   `DataType::admits` against the current row schema, key arity and types, duplicate column names
+   in a schema declaration, snapshot protocol order (start, rows, finish), `ExactAt` snapshots at a
+   different frontier, `AtCurrent` snapshots below the requested frontier, and `snapshot` returning
+   with tables unfinished.
+3. **Conformance kit.** Below. Passing it gates a connector's registry entry.
+4. **Gating and tiers.** As above.
+5. **Resource limits.** The bounded channel caps bytes in flight per reader. Batch sizes are
+   bounded. The per-offset upsert buffer is exported as a metric, with a high-water log line, and
+   its bound is the largest upstream transaction. One reader per source and one replica in v1.
+6. **Panic isolation.** `ore_catch_unwind` around connector futures.
+
+### Limitations of v1
+
+- One reader per source on one worker. Spanner's `PartitionQuery` splits run on that worker only.
+- `ExactAt` only. `AtCurrent` is designed and the contract will not change, but the adapter rejects
+  it.
+- Total-order offsets only. No partitioned offsets or opaque cursors.
+- First-party, in-process connectors only.
+- Public endpoints only: no SSH tunnels or PrivateLink.
+- Schemas are frozen at table creation. New upstream columns need the table to be recreated.
+- `CREATE TABLE ... FROM SOURCE` only. No subsource syntax and no `INCLUDE` metadata columns.
+- A transient error during a snapshot restarts the ingestion, and the snapshot restarts with it.
+- A deterministic contract violation stalls the whole source.
+- No snapshot size estimate, so `snapshot_records_known` stays 0.
+- Connectors cannot export their own metrics.
+- An `ExactAt` table's snapshot must be readable at its pinned frontier. For Spanner, the snapshot
+  must finish within the database's `version_retention_period` (default 1 hour) after the table is
+  created.
+
+### Spanner on the SDK
+
+The engine (client, exact-timestamp snapshot, change-stream partitions and frontier) lives in
+`src/source-spanner` and is wrapped in these traits.
+
+| Contract | Spanner |
+|---|---|
+| Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `GCP CONNECTION` (connection, GCP), `EMULATOR HOST` (text, unsafe only), `DATABASE ROLE` (text, for fine-grained access control). `validate_config`: exactly one of `GCP CONNECTION` and `EMULATOR HOST` |
+| Source options | `CHANGE STREAM` (required text), `HEARTBEAT INTERVAL` (duration, default 1s) |
+| Capabilities | `ExactAt`, `read_only_safe = true` |
+| Offset | commit timestamp in microseconds since the Unix epoch. Never 0. Fits `u64` |
+| Atomic unit | one transaction, or several transactions with the same commit timestamp |
+| `upstream_frontier` | strong `SELECT CURRENT_TIMESTAMP()` plus 1µs. Server time only: the emulator VM clock ran about 70 ms behind the host |
+| `snapshot(t, F)` | `BatchReadOnlyTransaction` at `read_timestamp = F - 1µs`, `PartitionQuery` per table, `start(t, F)`, rows, `finish(t)` |
+| `stream(from)` | `READ_<cs>(start_timestamp => from, partition_token => NULL)`. The start is inclusive, which matches frontier semantics |
+| Frontier | per partition `F_p`: data at `C` gives `max(F_p, C)`, heartbeat `H` gives `max(F_p, H + 1µs)`, child record at `S` gives `max(F_p, S)` and registers children at `S`. Global `G = min` over live and registered partitions. Release transactions with `commit_ts < G` sorted by `(commit_ts, server_transaction_id, record_sequence)`, then `progress(G)` |
+| Shape | `value_capture_type = NEW_ROW`, `Upsert { key = primary key }`. INSERT and UPDATE become `Upsert(keys + new_values)`, DELETE becomes `Delete(keys)` |
+| Schema | each record's `column_types`. When it differs from the last declared schema for the table, `schema()` |
+| Restart | any non-resumable partition error is transient. A new reader resumes from the adapter's frontier with a NULL token, with no dedupe state |
+
+Type mapping: `BOOL` to `Bool`, `INT64` to `Int64`, `FLOAT32`/`FLOAT64` to `Float32`/`Float64`,
+GoogleSQL `NUMERIC` to `Numeric { 38, 9 }`, PG-dialect `numeric` to unbounded `Numeric`, `STRING`
+to `Text`, `BYTES` to `Bytes` (base64 in the stream), `DATE` to `Date`, `TIMESTAMP` to `TimestampTz`
+(nanoseconds preserved, rounded by the adapter), `JSON`/`jsonb` to `Jsonb`, `UUID` to `Uuid`,
+`ARRAY<T>` to `Array(T)`, `PROTO` and `ENUM` to `Unsupported`. Spanner has no `INTERVAL` column type.
+
+Discovery reads `information_schema.change_streams`, `_options`, `_tables` and `_columns`, and
+rejects with a hint: a capture type other than `NEW_ROW` or `NEW_ROW_AND_OLD_VALUES`, any
+`exclude_*` option set, `allow_txn_exclusion = true` (writers could hide transactions), and
+`partition_mode = MUTABLE_KEY_RANGE` (a different record protocol). It returns only tables the stream
+tracks, and only tracked columns that are not generated and not `TOKENLIST`. Generated columns are
+absent from the stream, so including them would make every row miss an ingested column. The reader
+re-checks the same views periodically and raises a definite error when a table leaves the stream or
+the options change, because those changes are silent in the stream itself.
+
+Spanner-specific definite errors: resume point past change-stream retention (`OUT_OF_RANGE`, source
+scope), stream dropped (`NOT_FOUND`, source scope), table untracked (table scope), and version GC
+during a snapshot (table scope, hint: raise `version_retention_period`, then recreate the table).
+
+## Testing strategy
+
+**Unit tests** in `mz-source-sdk` cover spec validation, `DataType::admits` and the config getters.
+
+### Conformance kit
+
+`mz_source_sdk::testkit`, a module in the SDK crate, so connector crates can use it without
+crossing the boundary. It runs without timely or persist.
+
+```rust
+/// A model of Materialize's side of the contract. Implements SnapshotWriter and ChangeWriter
+/// with the shared ContractChecker, and accumulates each table as Materialize would: last
+/// row per key for Upsert, a multiset for Differential, plus the frontier.
+pub struct ReferenceDriver { /* ... */ }
+impl ReferenceDriver {
+    pub fn new(info: &ConnectorInfo, tables: Vec<ReaderTable>) -> Self;
+    pub fn snapshot_writer(&mut self) -> impl SnapshotWriter + '_;
+    pub fn change_writer(&mut self) -> impl ChangeWriter + '_;
+    pub fn contents(&self, table: TableId) -> Vec<Row>;  // consolidated, errors on negatives
+    pub fn frontier(&self) -> Offset;
+}
+
+/// Per-connector hooks to drive the upstream, implemented next to each connector.
+#[async_trait]
+pub trait Upstream: Send {
+    async fn create_table(&mut self, spec: &TableSpec) -> Result<TableRef, String>;
+    /// Applies one upstream transaction and returns a frontier just past it.
+    async fn apply(&mut self, txn: Vec<Mutation>) -> Result<Offset, String>;
+    async fn add_column(&mut self, table: &TableRef, column: &Column) -> Result<(), String>;
+    async fn drop_column(&mut self, table: &TableRef, column: &str) -> Result<(), String>;
+    async fn drop_table(&mut self, table: &TableRef) -> Result<(), String>;
+    /// The oracle: the table's contents at a frontier, read independently of the connector.
+    async fn read_at(&mut self, table: &TableRef, frontier: Offset) -> Result<Vec<Row>, String>;
+}
+
+pub async fn run(connector: &dyn SourceConnector, upstream: &mut dyn Upstream, config: KitConfig) -> Report;
+```
+
+Scenarios, each checked against `read_at` at the driver's frontier:
+
+- Snapshot of tables with every supported type, including nulls and extreme values.
+- Streaming inserts, updates and deletes, multi-table transactions (atomic at one offset), deletes
+  of absent keys.
+- Restart at random points: drop the reader mid-snapshot and mid-stream, reopen from the driver's
+  frontier, compare. Repeated reads from the same frontier must produce identical output (a replay
+  hash, after Feldera's determinism check).
+- Concurrent `snapshot` and `stream` for a table added to a running reader.
+- Idle upstream: progress keeps advancing and reaches each `upstream_frontier` value.
+- Schema changes: add column (ignored), drop ingested column (definite, table scope), retype.
+- Dropped table and dropped upstream object produce definite errors with the right scope.
+- Error classification: injected network faults are transient, never definite.
+- Ties: equal offsets with repeated keys follow the last-sent rule.
+
+The kit also ships `testkit::memory`, an in-memory connector over an in-memory upstream. It is the
+template for new connectors, the subject of the adapter's own tests in `mz-storage` (real timely,
+in-memory persist), and the base of a **mutation suite**: variants that each break one rule
+(regressing offsets, transient error as definite, nondeterministic tie order, missing progress
+when idle, wrong frontier in `start`). The kit must fail every one.
+
+### End to end
+
+- **`test/spanner-cdc`** (mzcompose) against `gcr.io/cloud-spanner-emulator/emulator`, which ships a
+  native arm64 image and supports change streams, exact-timestamp reads and `PartitionQuery`.
+  Testdrive files cover connection validation, snapshot, streaming, types, schema changes, untracked
+  tables and statistics. Upstream DML runs from a Python helper in the composition rather than a new
+  testdrive action. A Python workflow runs a random multi-table workload through emulator partition
+  churn (splits, merges and moves about every 20 s) while killing clusterd, then compares every table
+  to a snapshot read at the source frontier. This is success criterion 4.
+- **Real Cloud Spanner, nightly**, with credentials from the environment as `test/gcp` does, for
+  what the emulator cannot show.
+- Platform checks, 0dt and parallel-workload hooks come later through one connector-parameterized
+  driver, not per-connector code in each framework.
+
+### Production edge cases
+
+| Case | Expected | Emulator |
+|---|---|---|
+| ADD COLUMN on a tracked table | ignored | yes |
+| DROP COLUMN that is ingested | definite, table | yes |
+| Column type change | transparent if the `DataType` is unchanged, else definite | yes |
+| Table removed from the stream, `DROP FOR ALL` | silent in the stream, caught by polling, definite | yes |
+| Stream options changed | caught by polling, definite if unsupported | yes |
+| `DROP CHANGE STREAM` | `NOT_FOUND`, definite, source | yes |
+| Resume past retention | `OUT_OF_RANGE`, definite, source | partly |
+| Version GC during snapshot | definite, table, with hint | no (not enforced) |
+| Large transaction across partitions | atomic at its commit timestamp, record counts asserted | no (never splits) |
+| Commit timestamp ties, including disjoint columns of one row | one offset, last-sent wins | no |
+| NaN and infinities in FLOAT32/64 | round-trip | no (emulator emits null) |
+| NULL array elements | round-trip | no (emulator crashes or emits `"NULL"`) |
+| Commit-timestamp columns | real value | no (sentinel on INSERT) |
+| TTL deletes | DELETE records, require `exclude_ttl_deletes = false` | no |
+| `allow_txn_exclusion = true` | rejected at discovery | yes |
+| `MUTABLE_KEY_RANGE` | rejected at discovery | yes |
+| Generated and `TOKENLIST` columns | excluded at discovery | yes |
+| NULL in key columns (Spanner allows it) | one row per key, null as a value | yes |
+| PG-dialect numeric beyond 39 digits | row error | yes |
+| Permission errors (IAM, fine-grained access) | caught by discovery dry runs | no |
+| Revoked credentials while running | transient, stalled | no |
+| Values over 1 MiB | chunk merging in the client | yes |
+| Many partitions | bounded concurrent partition queries | partly |
+
+## Rollout
+
+1. This PR: `mz-source-sdk` and this document.
+2. Conformance kit, `testkit::memory`, and the shared `ContractChecker`.
+3. Adapter in `mz-storage`, tested against the memory connector.
+4. One-time control-plane plumbing and `mz-source-connectors`, gated by
+   `enabled_source_connectors` (empty by default, pending the product decision).
+5. Spanner wrapper over the engine, emulator suite on the PR pipeline (arm64 works), nightly Cloud
+   Spanner run.
+6. Internal use, then private preview through LaunchDarkly, then GA.
+7. v2: `AtCurrent`, parallel readers and partitioned offsets, out-of-process transport, push API.
+
+## Minimal Viable Prototype
+
+- The Spanner ingestion algorithm (frontier, snapshot at T, resume from a NULL token) was validated
+  against the emulator before this design: 257 released transactions under partition churn and a
+  stop and resume, 0 duplicates, 0 gaps, final state equal to a snapshot read at the frontier.
+- The official `google-cloud-spanner` Rust client was exercised against the emulator for change
+  stream queries, exact-timestamp reads and `PartitionQuery`, with no new versions of its locked
+  dependencies.
+- `mz-source-sdk` compiles with the contract in this document. The next prototype is
+  `testkit::memory` driven through the `ReferenceDriver`.
+
+## Alternatives
+
+- **Keep building native sources.** Repeats the census for every connector and adds another copy
+  of the runtime. Contradicts the strategy.
+- **Debezium-in-Java bridge.** Embed the Debezium engine, as RisingWave does, to reach Oracle, Db2
+  and others in one step. It is at-least-once, so Materialize would own dedupe. It brings a JVM into
+  clusterd, and Debezium's Spanner connector has no snapshot. It remains a candidate v2
+  out-of-process connector, not a foundation.
+- **Out-of-process first.** Crash isolation and any language, at an IPC and serialization cost, plus
+  deployment work (sidecar or service, secrets delivery, networking). The first connectors are ours
+  and need native performance. Defining the contract in process with the protocol as its mechanical
+  image gets the same contract without paying that cost now.
+- **Row-based contract.** Connectors produce `mz_repr::Row` and `SqlScalarType` directly. It avoids
+  one conversion but couples every connector to internal crates, breaks the boundary, and has no
+  out-of-process form. A borrowed or columnar fast path can be added inside the SDK type system if
+  conversion shows up in profiles.
+- **Partitioned offsets first.** Needed for parallel readers, but Spanner partition tokens are
+  dynamic strings with lineage that do not fit `Partitioned<P, T>`, `UpsertSourceTime` is real only
+  for `KafkaTimestamp` (`src/storage/src/upsert.rs:246-294`), and commit timestamps already give
+  Spanner a total order.
+- **Connector implements `SourceRender` directly.** Maximal power, but it hands timely,
+  capabilities, reclocking and health to each connector, which is the duplication this design
+  removes.
+- **Returning a `Stream` of events.** Natural backpressure, but the adapter cannot reject a single
+  call, and snapshot-plus-stream concurrency becomes two streams with a protocol hidden in the
+  event order. Writers make each step explicit.
+- **Extend the load generator `Generator` trait.** The right shape (events plus a generic driver)
+  but synchronous, without errors, snapshots, upstream frontier or connections.
+- **Per-connector feature flags.** Standard, but each adds registration in several test frameworks.
+  One list dyncfg avoids that.
+- **Inline cross-option rules in the spec language.** A spec DSL for "exactly one of" grows without
+  bound. A small offline `validate_config` hook is simpler.
+
+## Open questions
+
+1. **Contract violations: halt or definite?** This doc proposes halting (see the pushback above).
+   Decide, and decide whether a per-table stall is worth pinning the resume point.
+2. **Production default of `enabled_source_connectors`.** Product decision.
+3. **Spanner snapshot frontier aging out.** With the 1 hour default `version_retention_period`, a
+   slow or restarted snapshot fails. `AtCurrent` cannot help, since Spanner tables are `Upsert`.
+   Is it safe for the adapter to re-pin a table whose snapshot has never committed anything? It
+   depends on whether two replicas can ever write the same export concurrently with different pins.
+4. **Adapter overhead target.** Rows per second for a synthetic connector relative to the native
+   load generator.
+5. **`Array` mapping.** `T[]` (PostgreSQL arrays, chosen here) or Materialize `list`.
+6. **Upsert dedupe memory.** Is "the largest upstream transaction" an acceptable bound, or should
+   the buffer spill?
+7. **Registry injection into `mz-sql`.** Through `SessionCatalog` or through the statement context.
+8. **Out-of-process runtime placement.** Sidecar in the clusterd pod or a separate service.
+9. **Discovery cost.** Should `discover` accept a reference filter for upstreams with many tables?
+10. **Credentials reuse.** Spanner reuses `CREATE CONNECTION ... TO GCP`, which needs a public
+    credentials accessor in `src/storage-types/src/connections/gcp.rs` and does not support
+    workload identity. Is a service-account key acceptable for preview?

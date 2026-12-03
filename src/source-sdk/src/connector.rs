@@ -1,0 +1,91 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The control plane: the connector entry point.
+
+use async_trait::async_trait;
+
+use crate::catalog::{ChangeShape, Column, Details, Discovery, TableRef};
+use crate::config::Config;
+use crate::error::ConnectorError;
+use crate::offset::Offset;
+use crate::reader::{SourceReader, TableId};
+use crate::spec::{ConnectorInfo, OptionScope};
+
+/// A source connector, the object Materialize looks up by name in its connector registry.
+///
+/// All methods except [`open`](Self::open) run in `environmentd` on behalf of a user's DDL
+/// statement, and their errors are reported to that user, so [`ErrorKind`](crate::ErrorKind) and
+/// [`ErrorScope`](crate::ErrorScope) do not matter there. `open` runs in a cluster replica.
+#[async_trait]
+pub trait SourceConnector: Send + Sync + 'static {
+    /// Describes the connector. Must return the same value for the life of the process.
+    fn info(&self) -> &ConnectorInfo;
+
+    /// Checks rules across options that [`OptionSpec`](crate::OptionSpec)s cannot express, such as
+    /// "set exactly one of A and B".
+    ///
+    /// Runs while planning, so it must not do I/O. Materialize does not call it when re-planning
+    /// stored statements at boot, so tightening it never breaks existing objects.
+    fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> {
+        let _ = (scope, config);
+        Ok(())
+    }
+
+    /// Checks that the upstream is reachable and accepts the connection's credentials.
+    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError>;
+
+    /// Lists the upstream tables that a source with these options can ingest.
+    ///
+    /// Runs when a source or table is created and on `ALTER SOURCE ... REFRESH REFERENCES`. This
+    /// is where a connector rejects upstream configuration its reader cannot handle correctly,
+    /// with a hint on how to fix it, because a failure here creates nothing.
+    async fn discover(
+        &self,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Discovery, ConnectorError>;
+
+    /// Returns the upstream frontier, as
+    /// [`SourceReader::upstream_frontier`](crate::SourceReader::upstream_frontier) defines it,
+    /// without opening a reader.
+    ///
+    /// Materialize records the result as the snapshot frontier of each table it creates, and
+    /// uses it for real-time recency.
+    async fn upstream_frontier(
+        &self,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Offset, ConnectorError>;
+
+    /// Opens a reader for `request.tables`.
+    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError>;
+}
+
+/// Everything a reader needs, rebuilt by Materialize from its catalog for every
+/// [`SourceConnector::open`] call.
+#[derive(Clone, Debug)]
+pub struct OpenRequest {
+    pub connection: Config,
+    pub source: Config,
+    pub tables: Vec<ReaderTable>,
+}
+
+/// A table a reader serves, as discovered when the table was created.
+#[derive(Clone, Debug)]
+pub struct ReaderTable {
+    /// Names the table in writer calls.
+    pub id: TableId,
+    pub reference: TableRef,
+    /// The table's initial row schema. See [`ChangeWriter::schema`](crate::ChangeWriter::schema).
+    pub columns: Vec<Column>,
+    pub shape: ChangeShape,
+    pub details: Details,
+    pub options: Config,
+}
