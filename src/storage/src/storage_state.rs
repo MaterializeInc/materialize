@@ -628,9 +628,10 @@ impl<'w> Worker<'w> {
                 let Some(mut description) = self.storage_state.exports.get(&id).cloned() else {
                     return;
                 };
-                // If the write frontier of the sink is strictly larger than its read hold, it
-                // must have at least written out its snapshot, and we can skip reading it.
-                // Otherwise assume we may have to replay from the beginning.
+                // Choose an as-of frontier for this execution of the sink. If the write frontier
+                // of the sink is strictly larger than its read hold, it must have at least written
+                // out its snapshot, and we can skip reading it; otherwise assume we may have to
+                // replay from the beginning.
                 let mut as_of = Antichain::from_iter(
                     upper
                         .iter()
