@@ -35,32 +35,167 @@ use timely::progress::Timestamp;
 use timely::progress::frontier::{Antichain, AntichainRef};
 use timely::{Accountable, PartialOrder};
 
-/// A 64-bit summary of a value that sorts no later than the value does.
+/// A value whose order is the lexicographic order of a sequence of 64-bit words.
 ///
-/// Implementations must guarantee that `a.sort_prefix() < b.sort_prefix()` implies `a < b`.
-/// Equal prefixes say nothing about the order of their values, so the default constant
-/// prefix is always correct.
-pub trait SortPrefix: Ord {
-    /// Whether prefixes tell values apart. [`ColumnationChunker`] sorts by prefix only when
-    /// they do.
-    const INFORMATIVE: bool = false;
+/// An implementation that sets [`Self::SORTS_BY_WORDS`] must guarantee two things. Comparing
+/// two values gives the same result as comparing their word sequences. Two values whose first
+/// `k` words agree either both have exactly `k` words or both have more, which holds when an
+/// earlier word determines the number of words.
+pub trait SortWords: Ord {
+    /// Whether the value provides its words. [`ColumnationChunker`] sorts by comparison when
+    /// it does not.
+    const SORTS_BY_WORDS: bool = false;
 
-    /// The prefix of this value.
-    fn sort_prefix(&self) -> u64 {
+    /// The number of words.
+    fn sort_words(&self) -> usize {
         0
+    }
+
+    /// The word at `index`, which is less than [`Self::sort_words`].
+    fn sort_word(&self, _index: usize) -> u64 {
+        0
+    }
+
+    /// The number of words from `from` onward on which `self` and `other` agree, given that
+    /// they agree on the `from` words before.
+    #[inline]
+    fn sort_words_shared(&self, other: &Self, from: usize) -> usize {
+        (from..self.sort_words())
+            .take_while(|index| self.sort_word(*index) == other.sort_word(*index))
+            .count()
     }
 }
 
-impl SortPrefix for () {}
-impl SortPrefix for usize {}
+impl SortWords for () {
+    const SORTS_BY_WORDS: bool = true;
+}
 
-impl<A: SortPrefix, B: Ord> SortPrefix for (A, B) {
-    const INFORMATIVE: bool = A::INFORMATIVE;
+impl SortWords for usize {}
+impl SortWords for String {}
+impl<T: Ord> SortWords for Vec<T> {}
+
+impl<A: SortWords, B: SortWords> SortWords for (A, B) {
+    const SORTS_BY_WORDS: bool = A::SORTS_BY_WORDS && B::SORTS_BY_WORDS;
 
     #[inline]
-    fn sort_prefix(&self) -> u64 {
-        self.0.sort_prefix()
+    fn sort_words(&self) -> usize {
+        self.0.sort_words() + self.1.sort_words()
     }
+
+    #[inline]
+    fn sort_word(&self, index: usize) -> u64 {
+        let split = self.0.sort_words();
+        if index < split {
+            self.0.sort_word(index)
+        } else {
+            self.1.sort_word(index - split)
+        }
+    }
+
+    #[inline]
+    fn sort_words_shared(&self, other: &Self, from: usize) -> usize {
+        let split = self.0.sort_words();
+        if from >= split {
+            return self.1.sort_words_shared(&other.1, from - split);
+        }
+        let shared = self.0.sort_words_shared(&other.0, from);
+        if from + shared < split {
+            shared
+        } else {
+            shared + self.1.sort_words_shared(&other.1, 0)
+        }
+    }
+}
+
+/// Sorts the positions of `updates` by `(data, time)` into `order`, and returns the number of
+/// distinct `(data, time)`.
+///
+/// The first field of each entry of `order` is left as 1 where the update starts a new
+/// `(data, time)` and as 0 elsewhere. `runs` is scratch space.
+fn sort_by_words<D: SortWords, T: Ord, R>(
+    updates: &[(D, T, R)],
+    order: &mut Vec<(u64, u32)>,
+    runs: &mut Vec<(usize, usize, usize)>,
+) -> usize {
+    order.clear();
+    order.extend((0..updates.len()).map(|index| {
+        let index = u32::try_from(index).expect("pending holds two chunks at most");
+        (0, index)
+    }));
+    let data = |entry: &(u64, u32)| &updates[usize::cast_from(entry.1)].0;
+    let time = |entry: &(u64, u32)| &updates[usize::cast_from(entry.1)].1;
+
+    // A most-significant-digit radix sort whose digits are words. A run is a range of
+    // `order` whose data agree on their first `depth` words. Sorting a run by its next word
+    // splits it into runs that agree on one word more, and a run of one update is done.
+    //
+    // Runs are sorted by comparing `(word, index)` pairs. Distributing them by the bytes of
+    // the word was slower in `mz-repr`'s `chunker` benchmark on six of nine cases, by up to
+    // 30%, and faster on none by more than 8%, at the two chunks a run holds at most.
+    let mut groups = 0;
+    runs.clear();
+    runs.push((0, order.len(), 0));
+    while let Some((start, end, depth)) = runs.pop() {
+        let run = &mut order[start..end];
+        if run.len() < 2 {
+            for entry in run.iter_mut() {
+                entry.0 = 1;
+                groups += 1;
+            }
+            continue;
+        }
+        // A run that agrees on two words in a row may agree on many more. Counting them
+        // reads the data once, where finding out word by word reads them once per word.
+        let mut depth = depth;
+        let mut agreed = 0;
+        let differ = loop {
+            if depth == data(&run[0]).sort_words() {
+                break 0;
+            }
+            let first = data(&run[0]).sort_word(depth);
+            let mut differ = 0;
+            for entry in run.iter_mut() {
+                entry.0 = data(entry).sort_word(depth);
+                differ |= entry.0 ^ first;
+            }
+            if differ != 0 {
+                break differ;
+            }
+            depth += 1;
+            agreed += 1;
+            if agreed == 2 {
+                let first = data(&run[0]);
+                let shared = run[1..]
+                    .iter()
+                    .map(|e| first.sort_words_shared(data(e), depth));
+                depth += shared.min().expect("two updates at least");
+            }
+        };
+        if differ == 0 {
+            // The data of a run that is out of words are equal, which leaves the times.
+            run.sort_unstable_by(|a, b| time(a).cmp(time(b)));
+            run[0].0 = 1;
+            groups += 1;
+            for i in 1..run.len() {
+                let starts = time(&run[i - 1]) != time(&run[i]);
+                run[i].0 = u64::from(starts);
+                groups += usize::from(starts);
+            }
+            continue;
+        }
+        run.sort_unstable();
+        let mut lower = 0;
+        while lower < run.len() {
+            let word = run[lower].0;
+            let mut upper = lower + 1;
+            while upper < run.len() && run[upper].0 == word {
+                upper += 1;
+            }
+            runs.push((start + lower, start + upper, depth + 1));
+            lower = upper;
+        }
+    }
+    groups
 }
 
 // ---------------------------------------------------------------------------
@@ -470,15 +605,17 @@ where
 /// into `ColumnationStack` chunks. This avoids the cost of sorting through
 /// columnation indirection.
 ///
-/// Data with an informative [`SortPrefix`] is sorted as `(prefix, index)` pairs and copied
-/// out in that order, which compares integers and leaves the updates where they are.
+/// Data that [sorts by words](SortWords) is sorted as `(word, index)` pairs and copied out
+/// in that order, which compares integers and leaves the updates where they are.
 pub struct ColumnationChunker<T: Columnation> {
     pending: Vec<T>,
     ready: VecDeque<ColumnationStack<T>>,
     empty: Option<ColumnationStack<T>>,
-    /// Scratch for the prefix sort: the positions of `pending` in sorted order.
+    /// Scratch for the word sort: the positions of `pending` in sorted order.
     order: Vec<(u64, u32)>,
-    /// Scratch for the prefix sort: which positions of `pending` outlive a call.
+    /// Scratch for the word sort: the runs of `order` yet to be sorted.
+    runs: Vec<(usize, usize, usize)>,
+    /// Scratch for the word sort: which positions of `pending` outlive a call.
     keep: Vec<bool>,
 }
 
@@ -489,6 +626,7 @@ impl<T: Columnation> Default for ColumnationChunker<T> {
             ready: VecDeque::default(),
             empty: None,
             order: Vec::default(),
+            runs: Vec::default(),
             keep: Vec::default(),
         }
     }
@@ -496,7 +634,7 @@ impl<T: Columnation> Default for ColumnationChunker<T> {
 
 impl<D, T, R> ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + SortPrefix,
+    D: Columnation + SortWords,
     T: Columnation + Ord,
     R: Columnation + Semigroup + Clone,
 {
@@ -514,8 +652,8 @@ where
     }
 
     fn form_chunk(&mut self) {
-        if D::INFORMATIVE {
-            self.form_chunks_by_prefix(false);
+        if D::SORTS_BY_WORDS {
+            self.form_chunks_by_words(false);
             return;
         }
         consolidate_updates(&mut self.pending);
@@ -530,46 +668,14 @@ where
         }
     }
 
-    /// Sorts and consolidates `pending` through its prefixes and moves whole chunks to `ready`.
+    /// Sorts and consolidates `pending` by its words and moves whole chunks to `ready`.
     ///
     /// Like [`Self::form_chunk`], it holds back up to one chunk of updates to consolidate
     /// with what arrives next, unless `all` is set.
-    fn form_chunks_by_prefix(&mut self, all: bool) {
+    fn form_chunks_by_words(&mut self, all: bool) {
         let pending = &mut self.pending;
         let order = &mut self.order;
-        order.clear();
-        order.extend(pending.iter().enumerate().map(|(index, (data, _, _))| {
-            let index = u32::try_from(index).expect("pending holds two chunks at most");
-            (data.sort_prefix(), index)
-        }));
-        order.sort_unstable();
-
-        // Equal prefixes leave the order open, so each run of them is sorted by the full
-        // comparison. A prefix has then done its work, and its slot is reused to record
-        // whether the update starts a new `(data, time)` group.
-        let update = |entry: &(u64, u32)| &pending[usize::cast_from(entry.1)];
-        let mut groups = 0;
-        let mut start = 0;
-        while start < order.len() {
-            let mut end = start + 1;
-            while end < order.len() && order[end].0 == order[start].0 {
-                end += 1;
-            }
-            let run = &mut order[start..end];
-            run.sort_unstable_by(|a, b| {
-                let (a, b) = (update(a), update(b));
-                (&a.0, &a.1).cmp(&(&b.0, &b.1))
-            });
-            run[0].0 = 1;
-            groups += 1;
-            for i in 1..run.len() {
-                let (prev, next) = (update(&run[i - 1]), update(&run[i]));
-                let starts = (&prev.0, &prev.1) != (&next.0, &next.1);
-                run[i].0 = u64::from(starts);
-                groups += usize::from(starts);
-            }
-            start = end;
-        }
+        let groups = sort_by_words(pending, order, &mut self.runs);
 
         let capacity = Self::chunk_capacity();
         let emit = if all {
@@ -637,7 +743,7 @@ where
 
 impl<'a, D, T, R> PushInto<&'a mut Vec<(D, T, R)>> for ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + SortPrefix + Clone,
+    D: Columnation + SortWords + Clone,
     T: Columnation + Ord + Clone,
     R: Columnation + Semigroup + Clone,
 {
@@ -660,7 +766,7 @@ where
 
 impl<D, T, R> ContainerBuilder for ColumnationChunker<(D, T, R)>
 where
-    D: Columnation + SortPrefix + Clone + 'static,
+    D: Columnation + SortWords + Clone + 'static,
     T: Columnation + Ord + Clone + 'static,
     R: Columnation + Semigroup + Clone + 'static,
 {
@@ -676,8 +782,8 @@ where
     }
 
     fn finish(&mut self) -> Option<&mut Self::Container> {
-        if D::INFORMATIVE {
-            self.form_chunks_by_prefix(true);
+        if D::SORTS_BY_WORDS {
+            self.form_chunks_by_words(true);
         } else {
             consolidate_updates(&mut self.pending);
         }
@@ -965,7 +1071,7 @@ mod tests {
     use differential_dataflow::trace::implementations::merge_batcher::Merger;
     use timely::container::{ContainerBuilder, PushInto};
 
-    use super::{ColInternalMerger, ColumnationChunker, ColumnationStack, SortPrefix};
+    use super::{ColInternalMerger, ColumnationChunker, ColumnationStack, SortWords};
 
     type Update = (u64, u64, i64);
 
@@ -1007,7 +1113,7 @@ mod tests {
         );
     }
 
-    /// A key whose prefix drops its low bits, so that distinct keys share prefixes.
+    /// A key of two words, so that distinct keys share a first word.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct Coarse(u64);
 
@@ -1015,17 +1121,21 @@ mod tests {
         type InnerRegion = CopyRegion<Self>;
     }
 
-    impl SortPrefix for Coarse {
-        const INFORMATIVE: bool = true;
+    impl SortWords for Coarse {
+        const SORTS_BY_WORDS: bool = true;
 
-        fn sort_prefix(&self) -> u64 {
-            self.0 >> 3
+        fn sort_words(&self) -> usize {
+            2
+        }
+
+        fn sort_word(&self, index: usize) -> u64 {
+            [self.0 >> 3, self.0 & 7][index]
         }
     }
 
     /// Feeds pseudo-random updates over `keys` keys through a chunker, checks each chunk it
     /// produces, and returns the number of chunks produced before `finish`.
-    fn check_prefix_chunker(keys: u64) -> usize {
+    fn check_word_chunker(keys: u64) -> usize {
         let mut chunker = ColumnationChunker::<(Coarse, u64, i64)>::default();
         let mut expected = Vec::new();
         let mut chunks = Vec::new();
@@ -1072,13 +1182,13 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn prefix_chunker_consolidates() {
-        assert!(check_prefix_chunker(1 << 20) > 0);
+    fn word_chunker_consolidates() {
+        assert!(check_word_chunker(1 << 20) > 0);
     }
 
     #[mz_ore::test]
-    fn prefix_chunker_holds_back_partial_chunks() {
+    fn word_chunker_holds_back_partial_chunks() {
         // Sixty `(data, time)` groups never fill a chunk, so nothing ships before `finish`.
-        assert_eq!(check_prefix_chunker(20), 0);
+        assert_eq!(check_word_chunker(20), 0);
     }
 }

@@ -54,7 +54,7 @@ use std::fmt;
 #[columnar(derive(Eq, PartialEq, Ord, PartialOrd))]
 pub struct DataflowErrorSer(Vec<u8>);
 
-impl mz_timely_util::columnation::SortPrefix for DataflowErrorSer {}
+impl mz_timely_util::columnation::SortWords for DataflowErrorSer {}
 
 impl DataflowErrorSer {
     /// Decode the serialized bytes back into a [`DataflowError`].
