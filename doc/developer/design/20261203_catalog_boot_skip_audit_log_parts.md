@@ -5,9 +5,12 @@
 ## The Problem
 
 Every `environmentd` boot reads the whole catalog shard and decodes every row.
-Audit-log entries are 97.7% to 99.7% of those rows in the environments we
-measured, and the boot throws them away. The in-memory catalog does not need
-them, because `mz_audit_events` is served from `mz_internal.mz_catalog_raw`.
+In each of the 21 production environments outside the canary set that hold at
+least 100,000 audit-log entries, those entries are 96.4% to 99.6% of the rows
+(`mz_catalog_collection_entries`, read 2026-12-03). The boot throws them away
+(`UnopenedPersistCatalogState::open_inner`). The in-memory catalog does not
+need them, because `mz_audit_events` is served from
+`mz_internal.mz_catalog_raw`.
 
 This cost sits on the critical path of a 0dt cutover. After promotion, the new
 generation halts and reboots as the leader (`halt!` in
@@ -55,6 +58,10 @@ the `mz_catalog_snapshot_latency_seconds` histogram.
   Alternatives.
 * Other leader-boot steps, such as storage collections init (14.3s in env A)
   and loading items into the in-memory catalog (17.9s in env A).
+* A production check of the skip, left as a follow-up. Soft assertions are off
+  in production, so a wrong skip there would go unnoticed. A follow-up can
+  compare a sample of boots against a full snapshot, as
+  `persist_stats_audit_percent` does for filter pushdown.
 
 ## Solution Proposal
 
@@ -106,12 +113,31 @@ non-audit-log rows.
 
 ### Why most parts qualify
 
-Persist sorts each run by the encoded JSON text, and the JSON stores object
-keys in sorted order, so every audit-log row starts with `{"key":{"event":`.
-`AuditLogKey` is the only one of the 27 catalog key types with an `event` field
-(`src/catalog-protos/src/objects.rs`, catalog version 96). The audit-log rows
-of a run are therefore contiguous. We measured this but have not proven it from
-persist's sort order.
+Every sorted run compares a catalog row as its JSON text, byte by byte:
+
+* Persist writes sorted runs only in `RunOrder::Structured`, which
+  `BatchBuilderConfig::new` hardcodes and compaction always uses
+  (`src/persist-client/src/batch.rs`, `src/persist-client/src/internal/compact.rs`).
+* The catalog shard has one jsonb column, and the structured encoding stores
+  jsonb as the compact text of `serde_json::to_writer`
+  (`src/repr/src/row/encode.rs`). jsonb sorts map keys when it packs a value
+  (`src/repr/src/adt/jsonb.rs`), so every row with a key starts `{"key":`.
+* `ArrayOrd` compares strings with plain `Ord`, without a length prefix or tag
+  (`src/persist-types/src/arrow.rs`).
+* Every audit-log row starts `{"key":{"event":`. `AuditLogKey` is the only one
+  of the 27 catalog key types with an `event` field, and the two kinds without a
+  key, `FenceToken` and `TxnWalShard`, start differently
+  (`src/catalog-protos/src/objects.rs`, catalog version 96).
+
+Strings that share a prefix are adjacent in byte order, so the audit-log rows
+of a sorted run are contiguous, and compaction cuts the run into parts in
+order. Only the two parts at the edges of the range mix in other kinds.
+
+Two kinds of run do not follow this order, and their parts are fetched when
+mixed. A catalog write produces unordered single-part runs, because
+`persist_batch_max_runs` is 1. Runs written before the structured order compare
+protobuf bytes, which start with a length. Compaction rewrites both into the
+structured order.
 
 Only the two parts at the edges of that range, and small recent batches that
 hold one transaction each, mix in other kinds. Every part in between is
@@ -126,10 +152,12 @@ snapshot fetches them whole. With a run length of 4 the skip saves nothing
 
 Production serves `persist_batch_max_run_len = 1000000000` and
 `persist_batch_max_runs = 1` from LaunchDarkly (read 2026-12-02), so production
-catalog runs are never nested. mzcompose randomizes the run length among 2, 3,
-4 and 16 and `persist_blob_target_size` from 4 KiB to 128 MiB
-(`misc/python/materialize/mzcompose/__init__.py`), so CI exercises both the
-skip and the nested-run fallback.
+catalog runs are never nested. mzcompose defaults to a run length of 4 and
+16 MiB parts, randomized among 2, 3, 4 and 16 and from 4 KiB to 128 MiB
+(`misc/python/materialize/mzcompose/__init__.py`). Test catalogs are small, so
+their audit-log rows share a part with other rows or sit in nested runs, and
+end-to-end CI runs rarely skip a part. The unit test and the pre-release check
+(see Testing) cover the skip.
 
 ### Off switch
 
@@ -188,13 +216,20 @@ each preflight DDL check and the takeover get the same saving.
 
 * `test_audit_log_only_part_len`: the classifier accepts an audit-log-only part
   and rejects mixed, non-audit-log, error and trimmed stats.
-* `test_catalog_init_skips_audit_log_parts`: on a shard with small parts, init
-  skips parts, and the opened catalog and the audit-log metric match an init
-  without the skip. A catalog that skipped parts refuses `trace_consolidated`.
-  After `catalog-debug` deletes audit-log entries whose insertions sit in
-  skipped parts, init still succeeds and the catalog still matches.
+* `test_catalog_init_skips_audit_log_parts`: on a shard with small parts and
+  inline writes off, init skips parts. Opened read-only, as a savepoint and
+  writable, the catalog and the audit-log metric match an init without the
+  skip. A catalog that skipped parts refuses `trace_consolidated`. After
+  `catalog-debug` deletes audit-log entries, so that one retraction sits in a
+  skippable part, init still skips parts and the catalog still matches.
 * Each boot logs `catalog init: snapshot complete in ..., skipped N audit log
-  updates`, which the staging check reads.
+  updates`.
+* Release gate: before the release ships, a Cloud Admin runs
+  `catalog-debug upgrade-check --skip-audit-log-parts` with
+  `MZ_SOFT_ASSERTIONS=1` against the largest production catalogs. Catalog init
+  then compares the skipped snapshot with a full one and fails on any
+  difference. The benchmark uses synthetic data, so it cannot show that real
+  parts carry stats or that real audit-log rows sort together.
 
 ## Alternatives
 
@@ -223,8 +258,6 @@ each preflight DDL check and the takeover get the same saving.
 
 ## Open questions
 
-* Verify the projected saving on a staging copy of a large catalog before the
-  release ships.
 * The audit-log metric adds each skipped part's row count, because part stats
   carry no diffs. It is exact only while every skipped row is an insertion at
   or before the snapshot's as-of. A skipped part breaks this when it holds
