@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::Column;
 
 use crate::change_stream;
@@ -55,6 +56,9 @@ pub struct UnavailableTable {
 pub struct Discovered {
     pub tables: Vec<DiscoveredTable>,
     pub unavailable: Vec<UnavailableTable>,
+    /// From [`SpannerClient::discover_tables`]: an offset at or after its
+    /// schema reads, which a snapshot frontier read later is above.
+    pub at: Option<Offset>,
 }
 
 /// A validated change stream.
@@ -279,6 +283,7 @@ impl SpannerClient {
         let mut out = Discovered {
             tables: Vec::new(),
             unavailable: catalog.unavailable,
+            at: Some(self.current_timestamp().await?),
         };
         for mut table in catalog.tables {
             let (schema, name) = (table.schema.schema_name(), table.schema.table_name());

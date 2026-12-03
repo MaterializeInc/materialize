@@ -189,7 +189,7 @@ impl SourceConnector for SpannerConnector {
         let dialect = client.dialect();
         let mut discovery = Discovery::default();
         for table in discovered.tables {
-            let desc = table_desc(dialect, table.schema);
+            let desc = table_desc(dialect, table.schema, discovered.at);
             discovery
                 .excluded_columns
                 .extend(table.excluded_columns.into_iter().map(|c| ExcludedColumn {
@@ -268,6 +268,13 @@ struct TableDetails {
     /// `"public"`.
     schema: String,
     table: String,
+    /// [`Discovered::at`](crate::Discovered::at). Planning pins the snapshot
+    /// frontier after discovery (`src/sql/src/pure.rs`), so a drop of the
+    /// table committed after this offset replaced the table Materialize
+    /// ingests. Details written before this field existed lack it, and their
+    /// tables are not checked for replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discovered_at: Option<u64>,
 }
 
 impl TableDetails {
@@ -296,13 +303,14 @@ fn table_ref(schema: &str, table: &str) -> TableRef {
     }
 }
 
-fn table_desc(dialect: Dialect, schema: TableSchema) -> TableDesc {
+fn table_desc(dialect: Dialect, schema: TableSchema, discovered_at: Option<Offset>) -> TableDesc {
     let (schema_name, table_name) = (schema.schema_name(), schema.table_name());
     let reference = table_ref(schema_name, table_name);
     let details = TableDetails {
         dialect,
         schema: schema_name.to_string(),
         table: table_name.to_string(),
+        discovered_at: discovered_at.map(|at| at.0),
     };
     TableDesc {
         reference,
@@ -799,16 +807,24 @@ mod tests {
             columns: vec![column("a"), column("id")],
             key: vec![1],
         };
-        let desc = table_desc(Dialect::GoogleSql, discovered(""));
+        let desc = table_desc(Dialect::GoogleSql, discovered(""), Some(Offset(5)));
         assert_eq!(desc.reference, TableRef(vec!["Singers".into()]));
+        let details = TableDetails::decode(&desc.details).unwrap();
+        assert_eq!(details.discovered_at, Some(5));
+        // Details written before `discovered_at` existed still decode.
+        let legacy = Details {
+            version: 1,
+            bytes: br#"{"dialect":"GOOGLE_STANDARD_SQL","schema":"","table":"Singers"}"#.to_vec(),
+        };
+        assert_eq!(TableDetails::decode(&legacy).unwrap().discovered_at, None);
         assert_eq!(desc.shape, ChangeShape::Upsert { key: vec![1] });
-        let named = table_desc(Dialect::PostgreSql, discovered("music"));
+        let named = table_desc(Dialect::PostgreSql, discovered("music"), None);
         assert_eq!(
             named.reference,
             TableRef(vec!["music".into(), "Singers".into()])
         );
         assert_eq!(
-            table_desc(Dialect::PostgreSql, discovered("public")).reference,
+            table_desc(Dialect::PostgreSql, discovered("public"), None).reference,
             TableRef(vec!["public".into(), "Singers".into()])
         );
 
