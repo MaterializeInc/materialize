@@ -13,6 +13,17 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 serde.workspace = true
+tokio = { workspace = true, optional = true }
 
 [features]
 default = []
+# The conformance kit for connector tests. Production builds leave it off.
+testkit = ["dep:tokio"]
+
+[[test]]
+name = "conformance"
+required-features = ["testkit"]
+
+[[test]]
+name = "driver"
+required-features = ["testkit"]

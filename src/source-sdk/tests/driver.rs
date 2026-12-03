@@ -1,0 +1,628 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The reference driver models the adapter: snapshot frontiers, resumption, rewinds, retries,
+//! schema projection, and the rules only it can check.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use mz_source_sdk::catalog::{ChangeShape, Column, Details, Discovery, TableDesc, TableRef};
+use mz_source_sdk::config::Config;
+use mz_source_sdk::spec::{Capabilities, ConnectorInfo};
+use mz_source_sdk::testkit::driver::{Driver, DriverOptions, Event, RunError, Until};
+use mz_source_sdk::testkit::faults::{FaultPlan, TransientFaults};
+use mz_source_sdk::testkit::mock::{MockConnector, MockUpstream};
+use mz_source_sdk::testkit::{Mutation, Upstream};
+use mz_source_sdk::types::{DataType, Row, Value};
+use mz_source_sdk::validate::Rule;
+use mz_source_sdk::{
+    Change, ChangeKind, ChangeWriter, ConnectorError, ErrorKind, ErrorScope, Offset, OpenRequest,
+    ReaderTable, SnapshotMode, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader,
+    TableId,
+};
+
+fn int(name: &str) -> Column {
+    Column {
+        name: name.into(),
+        ty: DataType::Int64,
+        nullable: false,
+    }
+}
+
+fn text(name: &str) -> Column {
+    Column {
+        name: name.into(),
+        ty: DataType::Text,
+        nullable: true,
+    }
+}
+
+fn desc(name: &str, columns: Vec<Column>, shape: ChangeShape) -> TableDesc {
+    TableDesc {
+        reference: TableRef(vec![name.into()]),
+        columns,
+        shape,
+        details: Details::default(),
+    }
+}
+
+fn reader_table(id: u32, desc: &TableDesc) -> ReaderTable {
+    ReaderTable {
+        id: TableId(id),
+        reference: desc.reference.clone(),
+        columns: desc.columns.clone(),
+        shape: desc.shape.clone(),
+        details: desc.details.clone(),
+        options: Config::new(),
+    }
+}
+
+fn upsert_table(name: &str) -> TableDesc {
+    desc(
+        name,
+        vec![int("id"), text("name")],
+        ChangeShape::Upsert { key: vec![0] },
+    )
+}
+
+fn differential_table(name: &str) -> TableDesc {
+    desc(
+        name,
+        vec![int("id"), text("name")],
+        ChangeShape::Differential { key: None },
+    )
+}
+
+fn row(id: i64, name: &str) -> Row {
+    Row(vec![Value::Int64(id), Value::Text(name.into())])
+}
+
+fn driver<'a>(connector: &'a dyn SourceConnector, tables: &[TableDesc], pin: Offset) -> Driver<'a> {
+    let mut driver = Driver::new(
+        connector,
+        Config::new(),
+        Config::new(),
+        DriverOptions::default(),
+    );
+    for (i, table) in tables.iter().enumerate() {
+        let id = u32::try_from(i).unwrap();
+        driver.add_table(reader_table(id, table), pin).unwrap();
+    }
+    driver
+}
+
+/// One call a [`Scripted`] reader makes.
+#[derive(Clone, Debug)]
+enum Step {
+    Start(u32, u64),
+    Rows(u32, Vec<Row>),
+    Finish(u32),
+    Schema(u32, Vec<Column>),
+    Changes(u64, Vec<(u32, ChangeKind)>),
+    Progress(u64),
+    Fail(ConnectorError),
+}
+
+/// A connector whose readers replay fixed scripts, then wait forever.
+struct Scripted {
+    info: ConnectorInfo,
+    tables: Vec<TableDesc>,
+    snapshot: Vec<Step>,
+    stream: Vec<Step>,
+    committed: Arc<Mutex<Vec<Offset>>>,
+}
+
+impl Scripted {
+    fn new(tables: Vec<TableDesc>, snapshot: Vec<Step>, stream: Vec<Step>) -> Self {
+        Scripted {
+            info: ConnectorInfo {
+                name: "scripted".into(),
+                version: "1".into(),
+                description: "replays a script".into(),
+                capabilities: Capabilities {
+                    snapshot: SnapshotMode::ExactAt,
+                    read_only_safe: true,
+                },
+                connection_options: vec![],
+                source_options: vec![],
+                table_options: vec![],
+            },
+            tables,
+            snapshot,
+            stream,
+            committed: Arc::new(Mutex::new(vec![])),
+        }
+    }
+}
+
+#[async_trait]
+impl SourceConnector for Scripted {
+    fn info(&self) -> &ConnectorInfo {
+        &self.info
+    }
+
+    async fn check_connection(&self, _: &Config) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(&self, _: &Config, _: &Config) -> Result<Discovery, ConnectorError> {
+        Ok(Discovery {
+            tables: self.tables.clone(),
+        })
+    }
+
+    async fn upstream_frontier(&self, _: &Config, _: &Config) -> Result<Offset, ConnectorError> {
+        Ok(Offset(10))
+    }
+
+    async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        Ok(Box::new(ScriptedReader {
+            snapshot: self.snapshot.clone(),
+            stream: self.stream.clone(),
+            committed: Arc::clone(&self.committed),
+        }))
+    }
+}
+
+struct ScriptedReader {
+    snapshot: Vec<Step>,
+    stream: Vec<Step>,
+    committed: Arc<Mutex<Vec<Offset>>>,
+}
+
+#[async_trait]
+impl SourceReader for ScriptedReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Ok(Offset(10))
+    }
+
+    async fn snapshot(
+        &self,
+        _: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        for step in self.snapshot.clone() {
+            match step {
+                Step::Start(t, f) => out.start(TableId(t), Offset(f)).await?,
+                Step::Rows(t, rows) => out.rows(TableId(t), rows).await?,
+                Step::Finish(t) => out.finish(TableId(t)).await?,
+                Step::Schema(t, columns) => out.schema(TableId(t), columns).await?,
+                Step::Fail(error) => return Err(error),
+                step => panic!("{step:?} is not a snapshot step"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn stream(&self, _: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+        for step in self.stream.clone() {
+            match step {
+                Step::Schema(t, columns) => out.schema(TableId(t), columns).await?,
+                Step::Changes(offset, changes) => {
+                    let changes = changes
+                        .into_iter()
+                        .map(|(t, kind)| Change {
+                            table: TableId(t),
+                            kind,
+                        })
+                        .collect();
+                    out.changes(Offset(offset), changes).await?
+                }
+                Step::Progress(f) => out.progress(Offset(f)).await?,
+                Step::Fail(error) => return Err(error),
+                step => panic!("{step:?} is not a stream step"),
+            }
+        }
+        std::future::pending().await
+    }
+
+    async fn committed(&self, frontier: Offset) -> Result<(), ConnectorError> {
+        self.committed.lock().unwrap().push(frontier);
+        Ok(())
+    }
+}
+
+/// Snapshot steps for empty tables `0..n` at frontier 10.
+fn empty_snapshot(n: u32) -> Vec<Step> {
+    let mut steps: Vec<Step> = (0..n).map(|t| Step::Start(t, 10)).collect();
+    steps.extend((0..n).map(Step::Finish));
+    steps
+}
+
+fn violation(result: Result<impl std::fmt::Debug, RunError>) -> mz_source_sdk::validate::Violation {
+    match result {
+        Err(RunError::ContractViolation(violation)) => violation,
+        other => panic!("expected a contract violation, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn projects_declared_columns_by_name() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        vec![
+            Step::Start(0, 10),
+            Step::Rows(0, vec![row(5, "s")]),
+            Step::Finish(0),
+        ],
+        vec![
+            Step::Schema(
+                0,
+                vec![
+                    text("name"),
+                    Column {
+                        name: "extra".into(),
+                        ty: DataType::Bool,
+                        nullable: false,
+                    },
+                    int("id"),
+                ],
+            ),
+            Step::Changes(
+                20,
+                vec![(
+                    0,
+                    ChangeKind::Upsert(Row(vec![
+                        Value::Text("a".into()),
+                        Value::Bool(true),
+                        Value::Int64(1),
+                    ])),
+                )],
+            ),
+            Step::Progress(30),
+        ],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    driver.run(Until::Frontier(Offset(30))).await.unwrap();
+    assert_eq!(driver.contents(TableId(0)), vec![row(1, "a"), row(5, "s")]);
+    assert_eq!(
+        driver.contents_at(TableId(0), Offset(20)),
+        Some(vec![row(5, "s")])
+    );
+    assert_eq!(driver.contents_at(TableId(0), Offset(31)), None);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn dropped_ingested_column_is_a_definite_table_error() {
+    let tables = vec![upsert_table("a"), upsert_table("b")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(2),
+        vec![
+            Step::Schema(0, vec![int("id")]),
+            Step::Changes(
+                20,
+                vec![
+                    (0, ChangeKind::Upsert(Row(vec![Value::Int64(1)]))),
+                    (1, ChangeKind::Upsert(row(2, "b"))),
+                ],
+            ),
+            Step::Progress(30),
+        ],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    driver.run(Until::Frontier(Offset(30))).await.unwrap();
+    let error = driver.error(TableId(0)).expect("table a errored");
+    assert_eq!(error.kind(), ErrorKind::Definite);
+    assert_eq!(error.scope(), ErrorScope::Table(TableId(0)));
+    assert!(driver.error(TableId(1)).is_none());
+    assert_eq!(driver.contents(TableId(1)), vec![row(2, "b")]);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn negative_counts_are_violations() {
+    let tables = vec![differential_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![
+            Step::Changes(20, vec![(0, ChangeKind::Retract(row(1, "a")))]),
+            Step::Progress(30),
+        ],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    let violation = violation(driver.run(Until::Frontier(Offset(30))).await);
+    assert_eq!(violation.rule, Rule::NegativeCount);
+    assert_eq!(violation.offset, Some(Offset(20)));
+    assert_eq!(violation.table, Some(TableId(0)));
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn retraction_before_insertion_within_an_offset_consolidates() {
+    let tables = vec![differential_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![
+            Step::Changes(20, vec![(0, ChangeKind::Retract(row(1, "a")))]),
+            Step::Changes(20, vec![(0, ChangeKind::Insert(row(1, "a")))]),
+            Step::Changes(20, vec![(0, ChangeKind::Insert(row(2, "b")))]),
+            Step::Progress(30),
+        ],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    driver.run(Until::Frontier(Offset(30))).await.unwrap();
+    assert_eq!(driver.contents(TableId(0)), vec![row(2, "b")]);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn connectors_cannot_raise_violations() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![Step::Fail(ConnectorError::contract_violation("made up"))],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    let violation = violation(driver.run(Until::Frontier(Offset(30))).await);
+    assert_eq!(violation.rule, Rule::UnraisedViolation);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn snapshot_must_finish_every_table() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(tables.clone(), vec![Step::Start(0, 10)], vec![]);
+    let mut driver = driver(&connector, &tables, Offset(10));
+    let violation = violation(driver.run(Until::Frontier(Offset(30))).await);
+    assert_eq!(violation.rule, Rule::SnapshotUnfinished);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn definite_errors_stop_the_table() {
+    let tables = vec![upsert_table("a"), upsert_table("b")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(2),
+        vec![Step::Fail(
+            ConnectorError::definite("table dropped").for_table(TableId(1)),
+        )],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    match driver.run(Until::Frontier(Offset(30))).await {
+        Err(RunError::Definite(error)) => assert_eq!(error.message(), "table dropped"),
+        other => panic!("expected a definite error, got {other:?}"),
+    }
+    assert!(driver.error(TableId(0)).is_none());
+    assert!(driver.error(TableId(1)).is_some());
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn transient_errors_retry_up_to_the_limit() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![Step::Fail(ConnectorError::transient("network"))],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    match driver.run(Until::Frontier(Offset(30))).await {
+        Err(RunError::RetriesExhausted(errors)) => {
+            assert_eq!(errors.len(), DriverOptions::default().max_retries + 1)
+        }
+        other => panic!("expected exhausted retries, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn committed_frontiers_never_decrease() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![
+            Step::Changes(20, vec![(0, ChangeKind::Upsert(row(1, "a")))]),
+            Step::Progress(25),
+            Step::Progress(30),
+        ],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    driver.run(Until::Frontier(Offset(30))).await.unwrap();
+    let committed = connector.committed.lock().unwrap().clone();
+    assert!(!committed.is_empty());
+    assert!(committed.is_sorted(), "{committed:?}");
+    assert!(*committed.last().unwrap() <= driver.frontier());
+}
+
+async fn seeded_mock(mode: SnapshotMode, table: TableDesc, rows: i64) -> MockUpstream {
+    let mut upstream = MockUpstream::new(mode);
+    upstream.add_table(table.clone());
+    for id in 0..rows {
+        let kind = match table.shape {
+            ChangeShape::Upsert { .. } => ChangeKind::Upsert(row(id, "x")),
+            ChangeShape::Differential { .. } => ChangeKind::Insert(row(id, "x")),
+        };
+        let txn = [Mutation {
+            table: table.clone(),
+            kind,
+        }];
+        upstream.apply(&txn).await.unwrap();
+    }
+    upstream
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn restarts_mid_snapshot_by_snapshotting_again() {
+    let table = upsert_table("t");
+    let upstream = seeded_mock(SnapshotMode::ExactAt, table.clone(), 7).await;
+    let connector = MockConnector::new(upstream.clone());
+    let pin = upstream.frontier();
+    let mut driver = driver(&connector, std::slice::from_ref(&table), pin);
+
+    driver.run(Until::WriterCalls(2)).await.unwrap();
+    assert_eq!(driver.table_frontier(TableId(0)), Offset(0));
+
+    driver.run(Until::UpstreamFrontier).await.unwrap();
+    assert_eq!(
+        driver.contents(TableId(0)),
+        upstream.contents_at(&table.reference, pin)
+    );
+    let snapshots: Vec<_> = driver
+        .trace()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Open { snapshot, .. } => Some(snapshot.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots, vec![1, 1]);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn resumes_from_the_committed_frontier() {
+    let table = upsert_table("t");
+    let mut upstream = seeded_mock(SnapshotMode::ExactAt, table.clone(), 2).await;
+    let connector = MockConnector::new(upstream.clone());
+    let pin = upstream.frontier();
+    for id in 10..13 {
+        let txn = [Mutation {
+            table: table.clone(),
+            kind: ChangeKind::Upsert(row(id, "y")),
+        }];
+        upstream.apply(&txn).await.unwrap();
+    }
+    let mut driver = driver(&connector, std::slice::from_ref(&table), pin);
+
+    let middle = Offset(pin.0 + 15);
+    driver.run(Until::Frontier(middle)).await.unwrap();
+    let stopped = driver.frontier();
+    assert!(stopped >= middle);
+
+    driver.run(Until::UpstreamFrontier).await.unwrap();
+    let froms: Vec<_> = driver
+        .trace()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Open { from, snapshot } => Some((from, snapshot.is_empty())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(froms, vec![(pin, false), (stopped, true)]);
+    assert_eq!(
+        driver.contents(TableId(0)),
+        upstream.contents_at(&table.reference, upstream.frontier())
+    );
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn at_current_rewinds_to_the_pinned_frontier() {
+    let table = differential_table("t");
+    let mut upstream = seeded_mock(SnapshotMode::AtCurrent, table.clone(), 3).await;
+    let connector = MockConnector::new(upstream.clone());
+    let pin = upstream.frontier();
+    let txn = [
+        Mutation {
+            table: table.clone(),
+            kind: ChangeKind::Retract(row(0, "x")),
+        },
+        Mutation {
+            table: table.clone(),
+            kind: ChangeKind::Insert(row(9, "z")),
+        },
+    ];
+    upstream.apply(&txn).await.unwrap();
+    let mut driver = driver(&connector, std::slice::from_ref(&table), pin);
+
+    driver.run(Until::UpstreamFrontier).await.unwrap();
+    let started = driver.trace().into_iter().find_map(|e| match e {
+        Event::Start(_, frontier) => Some(frontier),
+        _ => None,
+    });
+    assert!(started > Some(pin), "the snapshot should be past the pin");
+    assert_eq!(
+        driver.contents_at(TableId(0), pin),
+        Some(upstream.contents_at(&table.reference, pin))
+    );
+    assert_eq!(
+        driver.contents(TableId(0)),
+        upstream.contents_at(&table.reference, upstream.frontier())
+    );
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn transient_fault_wrapper_is_retried_to_the_same_result() {
+    let table = upsert_table("t");
+    let upstream = seeded_mock(SnapshotMode::ExactAt, table.clone(), 9).await;
+    let pin = upstream.frontier();
+    let connector = TransientFaults::new(
+        MockConnector::new(upstream.clone()),
+        FaultPlan::new(7, 2, 3),
+    );
+    let mut driver = driver(&connector, std::slice::from_ref(&table), pin);
+    let report = driver.run(Until::UpstreamFrontier).await.unwrap();
+    assert_eq!(report.transient_errors.len(), 2);
+    assert_eq!(report.sessions, 3);
+    assert_eq!(
+        driver.contents(TableId(0)),
+        upstream.contents_at(&table.reference, pin)
+    );
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn table_added_later_snapshots_while_others_resume() {
+    let (a, b) = (upsert_table("a"), differential_table("b"));
+    let mut upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    upstream.add_table(a.clone());
+    upstream.add_table(b.clone());
+    let write = |id: i64| {
+        vec![
+            Mutation {
+                table: a.clone(),
+                kind: ChangeKind::Upsert(row(id % 3, "a")),
+            },
+            Mutation {
+                table: b.clone(),
+                kind: ChangeKind::Insert(row(id, "b")),
+            },
+        ]
+    };
+    upstream.apply(&write(0)).await.unwrap();
+    let connector = MockConnector::new(upstream.clone());
+    let mut driver = driver(&connector, std::slice::from_ref(&a), upstream.frontier());
+    for id in 1..4 {
+        upstream.apply(&write(id)).await.unwrap();
+    }
+    driver.run(Until::UpstreamFrontier).await.unwrap();
+    let resumed = driver.frontier();
+
+    for id in 4..6 {
+        upstream.apply(&write(id)).await.unwrap();
+    }
+    let pin_b = upstream.frontier();
+    driver.add_table(reader_table(1, &b), pin_b).unwrap();
+    assert_eq!(driver.frontier(), Offset(0), "b has not snapshotted");
+    for id in 6..9 {
+        upstream.apply(&write(id)).await.unwrap();
+    }
+    driver.run(Until::UpstreamFrontier).await.unwrap();
+
+    let last_open = driver.trace().into_iter().rev().find_map(|e| match e {
+        Event::Open { from, snapshot } => Some((from, snapshot)),
+        _ => None,
+    });
+    let expected_snapshot = vec![SnapshotTable {
+        table: TableId(1),
+        frontier: pin_b,
+    }];
+    assert_eq!(last_open, Some((resumed, expected_snapshot)));
+    assert_eq!(
+        driver.contents_at(TableId(1), pin_b),
+        Some(upstream.contents_at(&b.reference, pin_b))
+    );
+    let now = upstream.frontier();
+    assert_eq!(
+        driver.contents(TableId(0)),
+        upstream.contents_at(&a.reference, now)
+    );
+    assert_eq!(
+        driver.contents(TableId(1)),
+        upstream.contents_at(&b.reference, now)
+    );
+}

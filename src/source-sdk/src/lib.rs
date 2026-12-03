@@ -31,8 +31,10 @@ pub mod error;
 pub mod offset;
 pub mod reader;
 pub mod spec;
+#[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod types;
+pub mod validate;
 
 #[cfg(test)]
 mod tests;
