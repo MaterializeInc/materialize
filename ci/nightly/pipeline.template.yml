@@ -200,6 +200,8 @@ steps:
   - id: malware-scan
     label: ":mag: ClamAV scan of customer images"
     command: bin/ci-builder run stable bin/pyactivate -m ci.deploy.malware_scan
+    # Any change can alter a scanned image, so PR-triggered Nightly keeps this.
+    inputs: ["*"]
     depends_on: [build-x86_64, build-aarch64]
     env:
       CI_MALWARE_SCAN: "1"
