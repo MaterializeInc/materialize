@@ -335,7 +335,6 @@ fn test_audit_log_only_part_len() {
 mod bench {
     use std::collections::BTreeMap;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use mz_audit_log::{
@@ -349,7 +348,8 @@ mod bench {
         CATALOG_FORCE_COMPACTION_FUEL, dangerous_force_compaction_and_break_pushdown,
     };
     use mz_persist_client::critical::Opaque;
-    use mz_persist_client::{Diagnostics, PersistClient};
+    use mz_persist_client::cache::PersistClientCache;
+    use mz_persist_client::{Diagnostics, PersistClient, PersistLocation};
     use mz_persist_types::codec_impls::UnitSchema;
     use mz_repr::role_id::RoleId;
     use mz_repr::{CatalogItemId, Timestamp};
@@ -376,6 +376,8 @@ mod bench {
         ops: u64,
         ops_per_txn: u64,
         compact: bool,
+        keep_every: u64,
+        name_pad: usize,
     ) {
         let mut state = TestCatalogStateBuilder::new(persist_client.clone())
             .with_organization_id(organization_id)
@@ -411,7 +413,7 @@ mod bench {
                         to_drop.extend(popped);
                         let (id, global_id) =
                             txn.allocate_user_item_ids(1).expect("alloc").into_element();
-                        let name = format!("model_{id}");
+                        let name = format!("model_{id}_{}", "x".repeat(name_pad));
                         let create_sql = format!(
                             "CREATE VIEW materialize.public.{name} AS \
                              SELECT a, b, count(*) FROM materialize.public.source_{op} GROUP BY a, b"
@@ -429,7 +431,7 @@ mod bench {
                             None,
                         )
                         .expect("insert item");
-                        if op % 100 != 0 {
+                        if op % keep_every != 0 {
                             created.push((id, name.clone()));
                         }
                         (EventType::Create, id, name)
@@ -506,9 +508,10 @@ mod bench {
         dangerous_force_compaction_and_break_pushdown(&write, || fuel.get(), || Duration::ZERO).await;
     }
 
-    async fn count_parts(persist_client: &PersistClient, organization_id: Uuid) -> [u64; 3] {
+    /// Returns parts, parts with stats, audit-log-only parts, and encoded bytes.
+    async fn count_parts(persist_client: &PersistClient, organization_id: Uuid) -> [u64; 4] {
         let shard_id = shard_id(organization_id, CATALOG_SEED);
-        let mut read = persist_client
+        let read = persist_client
             .open_leased_reader::<SourceData, (), Timestamp, StorageDiff>(
                 shard_id,
                 Arc::new(persist_desc()),
@@ -531,23 +534,25 @@ mod bench {
             .await
             .clone();
         let as_of = as_of(&read, upper.into_option().expect("open"));
-        let counts = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-        let _cursor = read
-            .snapshot_cursor(Antichain::from_elem(as_of), |stats| {
-                counts[0].fetch_add(1, Ordering::Relaxed);
-                if let Some(stats) = stats {
-                    counts[1].fetch_add(1, Ordering::Relaxed);
-                    if let Ok(stats) = stats.try_decode() {
-                        if audit_log_only_part_len(&stats).is_some() {
-                            counts[2].fetch_add(1, Ordering::Relaxed);
-                        }
+        let parts = read
+            .snapshot_parts_stats(Antichain::from_elem(as_of))
+            .await
+            .expect("parts stats")
+            .parts;
+        let mut counts = [0u64; 4];
+        for part in parts {
+            counts[0] += 1;
+            counts[3] += u64::cast_from(part.encoded_size_bytes);
+            if let Some(stats) = part.stats {
+                counts[1] += 1;
+                if let Ok(stats) = stats.try_decode() {
+                    if audit_log_only_part_len(&stats).is_some() {
+                        counts[2] += 1;
                     }
                 }
-                false
-            })
-            .await
-            .expect("cursor");
-        counts.map(|c| c.into_inner())
+            }
+        }
+        counts
     }
 
     #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
@@ -564,18 +569,42 @@ mod bench {
         let part_bytes = env("MZ_AUDIT_BENCH_PART_BYTES", 1usize << 20);
         let max_run_len = env("MZ_AUDIT_BENCH_MAX_RUN_LEN", usize::MAX);
         let compact = env("MZ_AUDIT_BENCH_COMPACT", true);
+        let keep_every = env("MZ_AUDIT_BENCH_KEEP_EVERY", 100);
+        let name_pad = env("MZ_AUDIT_BENCH_NAME_PAD", 0);
 
         let organization_id = Uuid::new_v4();
-        let persist_client = PersistClient::new_for_tests().await;
+        let persist_client = match (
+            std::env::var("MZ_AUDIT_BENCH_BLOB_URI"),
+            std::env::var("MZ_AUDIT_BENCH_CONSENSUS_URI"),
+        ) {
+            (Ok(blob_uri), Ok(consensus_uri)) => PersistClientCache::new_no_metrics()
+                .open(PersistLocation {
+                    blob_uri: blob_uri.parse().expect("blob uri"),
+                    consensus_uri: consensus_uri.parse().expect("consensus uri"),
+                })
+                .await
+                .expect("persist location"),
+            _ => PersistClient::new_for_tests().await,
+        };
         let mut updates = mz_dyncfg::ConfigUpdates::default();
         updates.add_dynamic("persist_blob_target_size", mz_dyncfg::ConfigVal::Usize(part_bytes));
         updates.add_dynamic("persist_batch_max_run_len", mz_dyncfg::ConfigVal::Usize(max_run_len));
         updates.apply(persist_client.dyncfgs());
         let start = Instant::now();
-        write_ddl_workload(&persist_client, organization_id, ops, ops_per_txn, compact).await;
+        write_ddl_workload(
+            &persist_client,
+            organization_id,
+            ops,
+            ops_per_txn,
+            compact,
+            keep_every,
+            name_pad,
+        )
+        .await;
         eprintln!("BENCH wrote {ops} operations in {:?}", start.elapsed());
 
-        let [parts, with_stats, audit_only] = count_parts(&persist_client, organization_id).await;
+        let [parts, with_stats, audit_only, bytes] =
+            count_parts(&persist_client, organization_id).await;
         let mut results = Vec::new();
         for skip in [false, true, false, true] {
             let start = Instant::now();
@@ -597,7 +626,9 @@ mod bench {
         }
         eprintln!(
             "BENCH ops={ops} part_bytes={part_bytes} max_run_len={max_run_len} compact={compact} \
-             parts={parts} with_stats={with_stats} audit_only={audit_only} results={results:?}"
+             keep_every={keep_every} name_pad={name_pad} parts={parts} with_stats={with_stats} \
+             audit_only={audit_only} bytes={bytes} bytes_per_row={} results={results:?}",
+            bytes / u64::cast_from(results[0].2.max(1)),
         );
     }
 }
