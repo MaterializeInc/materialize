@@ -498,6 +498,17 @@ async fn catches_transient_faults_reported_as_definite() {
     assert!(passed(&report, Check::DropTable), "{report}");
 }
 
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn catches_a_stream_that_closes_a_live_upstream() {
+    let report = check(
+        all_tables(SnapshotMode::ExactAt),
+        Some(Fault::CloseWhenCaughtUp),
+    )
+    .await;
+    let failure = failed(&report, Check::SnapshotAndStream);
+    assert!(failure.message.contains("UpstreamClosed"), "{report}");
+}
+
 /// A mock upstream that stores timestamps without their fractional seconds, so that its own reads
 /// and the connector agree on the wrong value.
 struct Truncating(MockUpstream);

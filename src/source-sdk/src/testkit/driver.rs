@@ -530,11 +530,13 @@ async fn drive<'r>(
                 Poll::Pending => committed = Some(future),
             }
         }
-        if stopping {
-            return Poll::Ready(SessionEnd::Stopped);
-        }
+        // A stream that closes right after the progress that stopped the run still closes the
+        // source, so the closure takes precedence.
         if stream_done && snapshot_done {
             return Poll::Ready(SessionEnd::Closed);
+        }
+        if stopping {
+            return Poll::Ready(SessionEnd::Stopped);
         }
         Poll::Pending
     })

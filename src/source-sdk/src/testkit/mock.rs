@@ -528,6 +528,8 @@ pub enum Fault {
     SourceScopedDrop,
     /// Reports injected read failures as definite errors.
     TransientAsDefinite,
+    /// Returns [`StreamEnd::UpstreamClosed`] once the stream has caught up with the upstream.
+    CloseWhenCaughtUp,
 }
 
 /// A connector over a [`MockUpstream`].
@@ -914,6 +916,9 @@ impl SourceReader for MockReader {
             }
             if self.fault != Some(Fault::StallProgress) {
                 out.progress(frontier).await?;
+            }
+            if self.fault == Some(Fault::CloseWhenCaughtUp) {
+                return Ok(StreamEnd::UpstreamClosed);
             }
             cursor = frontier;
             if commits.changed().await.is_err() {

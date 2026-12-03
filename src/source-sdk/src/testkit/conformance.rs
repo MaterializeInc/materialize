@@ -683,9 +683,18 @@ impl<'a> Suite<'a> {
         }
     }
 
+    /// Runs `driver` until `until`, failing a run whose stream closed the source.
+    async fn run(&self, driver: &mut Driver<'_>, until: Until) -> Result<RunReport, Failure> {
+        let run = driver.run(until).await.map_err(|e| self.run_failure(&e))?;
+        match closed_failure(&run) {
+            Some(failure) => Err(failure),
+            None => Ok(run),
+        }
+    }
+
     async fn check(&self, report: &mut Report, upstream: &mut dyn Upstream) {
         let mut baseline = self.driver(None);
-        let result = baseline.run(Until::UpstreamFrontier).await;
+        let result = self.run(&mut baseline, Until::UpstreamFrontier).await;
         report.push(
             Check::Snapshot,
             self.check_snapshot(&baseline, &result),
@@ -697,8 +706,7 @@ impl<'a> Suite<'a> {
                 ..
             }) => *upper,
             Ok(_) => unreachable!("an UpstreamFrontier run resolves its target"),
-            Err(error) => {
-                let failure = self.run_failure(error);
+            Err(failure) => {
                 for check in [
                     Check::SnapshotAndStream,
                     Check::UpstreamFrontier,
@@ -724,9 +732,9 @@ impl<'a> Suite<'a> {
         );
 
         let mut second = self.driver(None);
-        let outcome = match second.run(Until::Frontier(upper)).await {
+        let outcome = match self.run(&mut second, Until::Frontier(upper)).await {
             Ok(_) => self.compare(&baseline, &second, upper, "a second reader"),
-            Err(error) => Outcome::Failed(self.run_failure(&error).context("a second reader")),
+            Err(failure) => Outcome::Failed(failure.context("a second reader")),
         };
         report.push(Check::Determinism, outcome, None);
 
@@ -745,7 +753,7 @@ impl<'a> Suite<'a> {
         );
 
         let mut faulty = self.driver(Some(FaultPlan::new(self.options.seed, 3, 8)));
-        let (outcome, note) = match faulty.run(Until::Frontier(upper)).await {
+        let (outcome, note) = match self.run(&mut faulty, Until::Frontier(upper)).await {
             Ok(run) => (
                 self.compare(&baseline, &faulty, upper, "with injected faults"),
                 Some(format!(
@@ -753,8 +761,8 @@ impl<'a> Suite<'a> {
                     run.transient_errors.len()
                 )),
             ),
-            Err(error) => (
-                Outcome::Failed(self.run_failure(&error).context("with injected faults")),
+            Err(failure) => (
+                Outcome::Failed(failure.context("with injected faults")),
                 None,
             ),
         };
@@ -763,12 +771,12 @@ impl<'a> Suite<'a> {
         self.check_changes(report, upstream, baseline, upper).await;
     }
 
-    fn check_snapshot(&self, driver: &Driver<'_>, result: &Result<RunReport, RunError>) -> Outcome {
+    fn check_snapshot(&self, driver: &Driver<'_>, result: &Result<RunReport, Failure>) -> Outcome {
         let pin = self.history.pin;
         for (i, table) in self.tables.iter().enumerate() {
             let Some(contents) = driver.state_at(table.id, pin) else {
                 return Outcome::Failed(match result {
-                    Err(error) => self.run_failure(error),
+                    Err(failure) => failure.clone(),
                     Ok(_) => Failure {
                         table: Some(table.reference.clone()),
                         ..Failure::new(format!(
@@ -921,8 +929,8 @@ impl<'a> Suite<'a> {
             RestartPoint::Calls(calls) => Until::WriterCalls(calls),
         };
         for until in [until, Until::Frontier(upper)] {
-            if let Err(error) = driver.run(until).await {
-                return Outcome::Failed(self.run_failure(&error).context(&context));
+            if let Err(failure) = self.run(&mut driver, until).await {
+                return Outcome::Failed(failure.context(&context));
             }
         }
         self.compare(baseline, &driver, upper, &context)
@@ -963,6 +971,23 @@ impl<'a> Suite<'a> {
         }
         first.map_or(Outcome::Passed, Outcome::Failed)
     }
+}
+
+/// The failure of a run whose stream returned [`StreamEnd::UpstreamClosed`]. The upstream keeps
+/// accepting the suite's writes, so it has not closed, and Materialize would have closed the
+/// source for good.
+///
+/// [`StreamEnd::UpstreamClosed`]: crate::StreamEnd::UpstreamClosed
+fn closed_failure(run: &RunReport) -> Option<Failure> {
+    run.closed.then(|| Failure {
+        offset: Some(run.frontier),
+        ..Failure::new(format!(
+            "stream returned Ok(StreamEnd::UpstreamClosed) at frontier {}, which closes the source \
+             for good, but the upstream still accepts writes. Return Ok only when the upstream can \
+             never change again, and an error for every other end",
+            run.frontier
+        ))
+    })
 }
 
 /// Up to `n` items of `items`, evenly spaced and including both ends.

@@ -21,8 +21,8 @@ use crate::catalog::{ChangeShape, Column, TableDesc, TableRef};
 use crate::error::ErrorScope;
 use crate::offset::Offset;
 use crate::testkit::conformance::{
-    Check, Failure, Outcome, Report, RestartPoint, Suite, desc, diff_rows, read_all, sample,
-    transact,
+    Check, Failure, Outcome, Report, RestartPoint, Suite, closed_failure, desc, diff_rows,
+    read_all, sample, transact,
 };
 use crate::testkit::driver::{Driver, RunError, Until};
 use crate::testkit::rng::Rng;
@@ -200,6 +200,7 @@ impl Live<'_, '_> {
         // errors for tables the reader does not have.
         for _ in 0..=self.descs.len() {
             match self.baseline.run(Until::UpstreamFrontier).await {
+                Ok(run) if run.closed => return Err(closed_failure(&run).expect("closed")),
                 Ok(run) => {
                     self.upper = run.target.unwrap_or_else(|| self.baseline.frontier());
                     return Ok(());
@@ -318,6 +319,10 @@ impl Live<'_, '_> {
                 Outcome::Failed(self.suite.run_failure(&error).context(context)),
                 None,
             ),
+            Ok(run) if run.closed => (
+                Outcome::Failed(closed_failure(&run).expect("closed").context(context)),
+                None,
+            ),
             Ok(run) => (
                 self.suite
                     .compare(&self.baseline, &driver, self.upper, context),
@@ -351,11 +356,15 @@ impl Live<'_, '_> {
         }
         let mut second = self.suite.driver(None);
         let context = "a second reader";
-        let outcome = match second.run(Until::Frontier(self.upper)).await {
+        let outcome = match self
+            .suite
+            .run(&mut second, Until::Frontier(self.upper))
+            .await
+        {
             Ok(_) => self
                 .suite
                 .compare(&self.baseline, &second, self.upper, context),
-            Err(error) => Outcome::Failed(self.suite.run_failure(&error).context(context)),
+            Err(failure) => Outcome::Failed(failure.context(context)),
         };
         let offsets: BTreeSet<Offset> = self
             .live()
