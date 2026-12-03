@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::sync::Arc;
 use std::thread::Thread;
+use std::time::Duration;
 
 use differential_dataflow::lattice::Lattice;
 use mz_persist_client::Diagnostics;
@@ -92,6 +93,17 @@ pub enum AsyncStorageWorkerResponse<T: Timestamp + Lattice + Codec64> {
 
     /// Indicates data flow can be dropped.
     DropDataflow(GlobalId),
+}
+
+/// Test-only delay of a sink's as-of lookup. Configuring the failpoint as
+/// `sink_frontier_lookup_delay=return(<millis>)` holds each lookup for that long.
+async fn sink_frontier_lookup_failpoint_delay() {
+    let millis = fail::eval("sink_frontier_lookup_delay", |payload| {
+        payload.and_then(|millis| millis.parse::<u64>().ok())
+    });
+    if let Some(millis) = millis.flatten() {
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+    }
 }
 
 async fn reclock_resume_uppers<C, IntoTime>(
@@ -410,6 +422,8 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
                         }
                     }
                     AsyncStorageWorkerCommand::UpdateSinkFrontiers(id, description) => {
+                        sink_frontier_lookup_failpoint_delay().await;
+
                         let metadata = description.to_storage_metadata.clone();
                         let client = persist_clients
                             .open(metadata.persist_location.clone())
