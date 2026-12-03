@@ -191,10 +191,39 @@ def enable_nightly_for_labeled_pr(
     return False
 
 
-def nightly_steps_with_changed_tests() -> list[str]:
-    """The Nightly steps whose own test code this PR changes: their composition
-    directory, their `inputs` under `test/` or `misc/`, or specific Python
-    modules their composition imports."""
+def steps_test_code(
+    repo: mzbuild.Repository, template_steps: dict[str, Any]
+) -> dict[str, set[str]]:
+    """The test code of each step: its composition directory, its `inputs`
+    under `test/` or `misc/`, and the Python modules its composition imports.
+    The imports are left out when `misc/python` is unchanged."""
+    compositions = {
+        step_id: {
+            str(repo.compositions[config["composition"]])
+            for plugin in step.get("plugins", [])
+            for name, config in plugin.items()
+            if name == "./ci/plugins/mzcompose"
+        }
+        for step_id, step in template_steps.items()
+    }
+    test_code = {
+        step_id: compositions[step_id]
+        | {i for i in step.get("inputs", []) if i.startswith(("test/", "misc/"))}
+        for step_id, step in template_steps.items()
+    }
+    paths = set().union(*compositions.values())
+    if paths and have_paths_changed(["misc/python"]):
+        imported = get_imported_files(paths)
+        for step_id, step_paths in compositions.items():
+            for path in step_paths:
+                test_code[step_id].update(imported[path])
+    return test_code
+
+
+def nightly_steps_with_changed_tests() -> dict[str, str]:
+    """The Nightly steps whose own test code this PR changes, counting only
+    files that no step of the test pipeline tests as well. Maps their ids to
+    their labels, in template order."""
     template = "ci/nightly/pipeline.template.yml"
     repo = mzbuild.Repository(Path("."))
     with open(template) as f:
@@ -211,33 +240,18 @@ def nightly_steps_with_changed_tests() -> list[str]:
                 for plugin in step.get("plugins", [])
             )
         }
-    compositions = {
-        step_id: {
-            str(repo.compositions[config["composition"]])
-            for plugin in step.get("plugins", [])
-            for name, config in plugin.items()
-            if name == "./ci/plugins/mzcompose"
+    with open("ci/test/pipeline.template.yml") as f:
+        test_steps = {
+            step["id"]: step
+            for step in steps(yaml.safe_load(f))
+            if "id" in step and not {"branches", "skip"} & step.keys()
         }
-        for step_id, step in candidates.items()
-    }
-    test_inputs = {
-        step_id: compositions[step_id]
-        | {i for i in step.get("inputs", []) if i.startswith(("test/", "misc/"))}
-        for step_id, step in candidates.items()
-    }
-    paths = set().union(*compositions.values())
-    if paths and have_paths_changed(["misc/python"]):
-        imported = get_imported_files(paths)
-        # Every composition imports the mzcompose framework, so a change there
-        # would select all of Nightly. The test pipeline exercises it too.
-        shared = set.intersection(*(set(files) for files in imported.values()))
-        for step_id, step_paths in compositions.items():
-            for path in step_paths:
-                test_inputs[step_id].update(set(imported[path]) - shared)
+    # This also covers the mzcompose framework, which every composition imports.
+    tested = changed_paths(set().union(*steps_test_code(repo, test_steps).values()))
     selected = {
         step_id
-        for step_id, inputs in test_inputs.items()
-        if inputs and have_paths_changed(inputs)
+        for step_id, test_code in steps_test_code(repo, candidates).items()
+        if test_code and changed_paths(test_code) - tested
     }
     if have_paths_changed([template]):
         remote = git.get_remote()
@@ -254,7 +268,11 @@ def nightly_steps_with_changed_tests() -> list[str]:
             for step_id, step in candidates.items()
             if old_steps.get(step_id) != step
         )
-    return sorted(selected)
+    return {
+        step_id: step.get("label", step_id)
+        for step_id, step in candidates.items()
+        if step_id in selected
+    }
 
 
 def enable_nightly_for_changed_tests(
@@ -423,7 +441,7 @@ so it is executed.""",
     pr_labels = get_pull_request_labels() if args.pipeline == "test" else set()
 
     labeled_nightly = enable_nightly_for_labeled_pr(pipeline, args.pipeline, pr_labels)
-    nightly_selection: list[str] = []
+    nightly_selection: dict[str, str] = {}
     if (
         args.pipeline == "test"
         and ui.env_is_truthy("BUILDKITE_PULL_REQUEST")
@@ -440,7 +458,7 @@ so it is executed.""",
     if nightly_selection:
         enable_nightly_for_changed_tests(
             pipeline,
-            nightly_selection,
+            list(nightly_selection),
             args.priority + pipeline.get("priority", 0),
             lto,
         )
@@ -510,8 +528,12 @@ so it is executed.""",
             annotate(
                 "info",
                 "ci-nightly",
-                "Test code changed, also triggering and waiting for Nightly: "
-                + ", ".join(nightly_selection),
+                f"<details><summary>Also running {len(nightly_selection)} Nightly"
+                f" step{'' if len(nightly_selection) == 1 else 's'} and waiting for"
+                " them, since this PR changes test code that only Nightly runs"
+                "</summary>\n\n"
+                + "".join(f"* {label}\n" for label in nightly_selection.values())
+                + "\n</details>",
             )
         elif "ci-no-nightly" in pr_labels and fail_build_reason is None:
             annotate(
@@ -1566,16 +1588,21 @@ def _changed_files_from_main() -> set[str]:
         )
 
 
-def have_paths_changed(globs: Iterable[str]) -> bool:
-    """Reports whether the specified globs have diverged from origin/main."""
+def changed_paths(globs: Iterable[str]) -> set[str]:
+    """The files matching the specified globs that diverged from origin/main.
+
+    NOTE: An empty `globs` matches every file."""
     global _github_changed_files
     if _github_changed_files is None:
         _github_changed_files = _changed_files_from_main()
 
-    for file in spawn.capture(["git", "ls-files", *globs]).splitlines():
-        if file in _github_changed_files:
-            return True
-    return False
+    files = spawn.capture(["git", "ls-files", *globs]).splitlines()
+    return _github_changed_files.intersection(files)
+
+
+def have_paths_changed(globs: Iterable[str]) -> bool:
+    """Reports whether the specified globs have diverged from origin/main."""
+    return bool(changed_paths(globs))
 
 
 def trim_ci_glue_exempt_steps(pipeline: Any) -> None:
