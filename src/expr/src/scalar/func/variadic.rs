@@ -39,10 +39,10 @@ use mz_repr::{
 use serde::{Deserialize, Serialize};
 
 use crate::func::{
-    CaseLiteral, array_create_scalar, build_regex, check_build_fits_budget,
-    check_datums_fit_budget, date_bin, max_string_func_result_bytes, parse_timezone,
-    regexp_match_static, regexp_replace_parse_flags, regexp_split_to_array_re, stringify_datum,
-    timezone_time,
+    CaseLiteral, array_create_scalar, cached_regex, check_build_fits_budget,
+    check_datums_fit_budget, date_bin, max_string_func_result_bytes, parse_regex_flags,
+    parse_timezone, regexp_match_static, regexp_replace_parse_flags, regexp_split_to_array_re,
+    stringify_datum, timezone_time,
 };
 use crate::{Eval, EvalError, MirScalarExpr};
 use mz_repr::adt::date::Date;
@@ -1310,7 +1310,7 @@ fn regexp_match<'a>(
     temp_storage: &'a RowArena,
 ) -> Result<Option<Array<'a>>, EvalError> {
     let flags = flags.unwrap_or("");
-    let needle = build_regex(needle, flags)?;
+    let needle = cached_regex(needle, parse_regex_flags(flags)?)?;
     regexp_match_static(haystack, temp_storage, &needle)
 }
 
@@ -1324,7 +1324,7 @@ fn regexp_split_to_array<'a>(
     temp_storage: &'a RowArena,
 ) -> Result<Array<'a>, EvalError> {
     let flags = flags.unwrap_or("");
-    let regexp = build_regex(regexp_str, flags)?;
+    let regexp = cached_regex(regexp_str, parse_regex_flags(flags)?)?;
     regexp_split_to_array_re(text, &regexp, temp_storage)
 }
 
@@ -1338,7 +1338,7 @@ fn regexp_replace<'a>(
 ) -> Result<Cow<'a, str>, EvalError> {
     let flags = flags_opt.0.unwrap_or("");
     let (limit, flags) = regexp_replace_parse_flags(flags);
-    let regexp = build_regex(pattern, &flags)?;
+    let regexp = cached_regex(pattern, parse_regex_flags(&flags)?)?;
 
     // The result is the unreplaced parts of `source` plus one replacement per match. A `$ref` in the
     // replacement expands to captured text, which is at most the match, and matches are disjoint, so

@@ -12,9 +12,11 @@
 // which can be found in the LICENSE file at the root of this repository.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::convert::{TryFrom, TryInto};
 use std::str::FromStr;
+use std::thread::LocalKey;
 use std::{iter, str};
 
 use ::encoding::DecoderTrap;
@@ -2629,18 +2631,18 @@ fn is_like_match_case_sensitive(haystack: &str, pattern: &str) -> Result<bool, E
 
 #[sqlfunc(is_infix_op = true, sqlname = "ilike")]
 fn is_like_match_case_insensitive(haystack: &str, pattern: &str) -> Result<bool, EvalError> {
-    like_pattern::compile(pattern, true).map(|needle| needle.is_match(haystack))
+    cached_ilike_matcher(pattern).map(|needle| needle.is_match(haystack))
 }
 
 #[sqlfunc(is_infix_op = true, sqlname = "~")]
 fn is_regexp_match_case_sensitive(haystack: &str, needle: &str) -> Result<bool, EvalError> {
-    let regex = build_regex(needle, "")?;
+    let regex = cached_regex(needle, false)?;
     Ok(regex.is_match(haystack))
 }
 
 #[sqlfunc(is_infix_op = true, sqlname = "~*")]
 fn is_regexp_match_case_insensitive(haystack: &str, needle: &str) -> Result<bool, EvalError> {
-    let regex = build_regex(needle, "i")?;
+    let regex = cached_regex(needle, true)?;
     Ok(regex.is_match(haystack))
 }
 
@@ -2703,6 +2705,11 @@ pub(crate) fn regexp_replace_parse_flags(flags: &str) -> (usize, Cow<'_, str>) {
 }
 
 pub fn build_regex(needle: &str, flags: &str) -> Result<Regex, EvalError> {
+    Ok(Regex::new(needle, parse_regex_flags(flags)?)?)
+}
+
+/// Returns whether the regex `flags` ask for case-insensitive matching.
+pub(crate) fn parse_regex_flags(flags: &str) -> Result<bool, EvalError> {
     let mut case_insensitive = false;
     // Note: Postgres accepts it when both flags are present, taking the last one. We do the same.
     for f in flags.chars() {
@@ -2716,7 +2723,112 @@ pub fn build_regex(needle: &str, flags: &str) -> Result<Regex, EvalError> {
             _ => return Err(EvalError::InvalidRegexFlag(f)),
         }
     }
-    Ok(Regex::new(needle, case_insensitive)?)
+    Ok(case_insensitive)
+}
+
+/// The number of compiled patterns of each kind a thread keeps.
+const PATTERN_CACHE_SIZE: usize = 8;
+
+/// The size limit, in bytes, that cached patterns are compiled with. An entry stays allocated after
+/// the query that used it ends.
+///
+/// NOTE: the limit applies to each of a regex's NFAs only. The regex crate builds one-pass and
+/// literal matchers beside them under limits of its own, so an entry can take a few MiB.
+const MAX_CACHED_PATTERN_SIZE: usize = 256 << 10;
+
+/// The longest pattern the cache keeps, which bounds the memory of its keys.
+const MAX_CACHED_PATTERN_LEN: usize = 1024;
+
+/// A recently used pattern and, once it repeats, what it compiled to within
+/// `MAX_CACHED_PATTERN_SIZE`, if it did.
+struct CachedPattern<T> {
+    pattern: String,
+    case_insensitive: bool,
+    compiled: Option<Option<T>>,
+}
+
+thread_local! {
+    // NOTE: callers get clones. A clone shares the compiled program but starts with empty search
+    // buffers, which it frees when dropped. Searching with the cached pattern itself would keep
+    // buffers that grow with the haystack, like the backtracker's stack, after the query ends.
+    static ILIKE_MATCHERS: RefCell<Vec<CachedPattern<like_pattern::Matcher>>> =
+        const { RefCell::new(Vec::new()) };
+    static REGEXES: RefCell<Vec<CachedPattern<Regex>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Returns a clone of `pattern` as `compile_bounded` compiles it, once it repeats among the
+/// `PATTERN_CACHE_SIZE` most recently used patterns. Before that, where that is `None`, or where the
+/// pattern is longer than `MAX_CACHED_PATTERN_LEN`, returns what `compile` returns, uncached.
+///
+/// `compile_bounded` must build what `compile` builds, or `None`. Errors come from `compile`.
+fn get_or_compile<T: Clone>(
+    cache: &'static LocalKey<RefCell<Vec<CachedPattern<T>>>>,
+    pattern: &str,
+    case_insensitive: bool,
+    compile_bounded: impl FnOnce() -> Option<T>,
+    compile: impl FnOnce() -> Result<T, EvalError>,
+) -> Result<T, EvalError> {
+    let cached = if pattern.len() > MAX_CACHED_PATTERN_LEN {
+        None
+    } else {
+        cache.with_borrow_mut(|cache| {
+            let hit = cache
+                .iter()
+                .position(|e| e.case_insensitive == case_insensitive && e.pattern == pattern);
+            match hit {
+                // Compiled for the cache only when the pattern repeats, so that a scan through
+                // more patterns than the cache holds compiles each once per row, as without it.
+                Some(i) => {
+                    cache[..=i].rotate_right(1);
+                    cache[0]
+                        .compiled
+                        .get_or_insert_with(compile_bounded)
+                        .clone()
+                }
+                None => {
+                    cache.truncate(PATTERN_CACHE_SIZE - 1);
+                    cache.insert(
+                        0,
+                        CachedPattern {
+                            pattern: pattern.to_owned(),
+                            case_insensitive,
+                            compiled: None,
+                        },
+                    );
+                    None
+                }
+            }
+        })
+    };
+    match cached {
+        Some(compiled) => Ok(compiled),
+        None => compile(),
+    }
+}
+
+/// Like [`like_pattern::compile`] for ILIKE, but reuses a matcher this thread compiled recently.
+///
+/// An ILIKE pattern always compiles to a regex. LIKE is not cached, because most LIKE patterns
+/// compile to a string matcher, which costs about as much to build as a cache miss.
+fn cached_ilike_matcher(pattern: &str) -> Result<like_pattern::Matcher, EvalError> {
+    get_or_compile(
+        &ILIKE_MATCHERS,
+        pattern,
+        true,
+        || like_pattern::compile_with_size_limit(pattern, true, MAX_CACHED_PATTERN_SIZE).ok(),
+        || like_pattern::compile(pattern, true),
+    )
+}
+
+/// Like [`Regex::new`], but reuses a regex this thread compiled recently.
+pub(crate) fn cached_regex(needle: &str, case_insensitive: bool) -> Result<Regex, EvalError> {
+    get_or_compile(
+        &REGEXES,
+        needle,
+        case_insensitive,
+        || Regex::new_with_size_limit(needle, case_insensitive, MAX_CACHED_PATTERN_SIZE).ok(),
+        || Regex::new(needle, case_insensitive).map_err(EvalError::from),
+    )
 }
 
 #[sqlfunc(sqlname = "repeat")]
@@ -3380,6 +3492,65 @@ mod test {
         assert_eq!(array_upper(arr, 0).unwrap(), None);
         assert_eq!(array_lower(arr, 2).unwrap(), None);
         assert_eq!(array_upper(arr, 2).unwrap(), None);
+    }
+
+    #[mz_ore::test]
+    fn pattern_cache_keeps_recent_small_patterns() {
+        // The key of the `i`th most recently used regex, and, once it repeated, whether it compiled
+        // within the limit.
+        let entry = |i: usize| {
+            REGEXES.with_borrow(|c| {
+                let e = &c[i];
+                let compiled = e.compiled.as_ref().map(Option::is_some);
+                (e.pattern.clone(), e.case_insensitive, compiled)
+            })
+        };
+        let regex = |pattern: &str, ci| cached_regex(pattern, ci).unwrap();
+        regex("a", false);
+        assert_eq!(entry(0), ("a".to_string(), false, None));
+        regex("a", false);
+        regex("a", true);
+        regex("a", true);
+        assert_eq!(entry(0), ("a".to_string(), true, Some(true)));
+        assert_eq!(entry(1), ("a".to_string(), false, Some(true)));
+
+        // Fill the cache and use `a` again, so that the next miss evicts the case-insensitive `a`.
+        for i in 2..PATTERN_CACHE_SIZE {
+            regex(&i.to_string(), false);
+        }
+        regex("a", false);
+        regex("b", false);
+        assert_eq!(entry(1), ("a".to_string(), false, Some(true)));
+        REGEXES.with_borrow(|c| {
+            assert_eq!(c.len(), PATTERN_CACHE_SIZE);
+            assert!(!c.iter().any(|e| e.case_insensitive), "evicted");
+        });
+
+        // Short, but over `MAX_CACHED_PATTERN_SIZE`: a Unicode `\w` compiles to tens of KiB.
+        let wide = r"^\w{1,64}$";
+        for _ in 0..2 {
+            assert!(regex(wide, false).is_match("abc"));
+        }
+        assert_eq!(entry(0), (wide.to_string(), false, Some(false)));
+        let email = r"(\w+)@(\w+)\.com";
+        for _ in 0..2 {
+            regex(email, false);
+        }
+        assert_eq!(entry(0), (email.to_string(), false, Some(true)));
+        for _ in 0..2 {
+            assert!(cached_regex("(", false).is_err());
+        }
+        let long = "a".repeat(MAX_CACHED_PATTERN_LEN + 1);
+        regex(&long, false);
+        assert_ne!(entry(0).0, long);
+
+        for _ in 0..2 {
+            cached_ilike_matcher("a_c").unwrap();
+        }
+        ILIKE_MATCHERS.with_borrow(|c| {
+            assert_eq!(c[0].pattern, "a_c");
+            assert!(matches!(c[0].compiled, Some(Some(_))));
+        });
     }
 
     #[mz_ore::test]

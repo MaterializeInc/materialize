@@ -27,7 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 ///
 /// Note: This number is mentioned in our user-facing docs at the "String operators" in the function
 /// reference.
-const MAX_REGEX_SIZE_AFTER_COMPILATION: usize = 10 * 1024 * 1024;
+pub const MAX_REGEX_SIZE_AFTER_COMPILATION: usize = 10 * 1024 * 1024;
 
 /// We also need a separate limit for the size of regexes before compilation. Even though the
 /// `Regex` crate promises that using its `size_limit` option (which we set to the other limit,
@@ -183,6 +183,30 @@ impl Regex {
         case_insensitive: bool,
         dot_matches_new_line: bool,
     ) -> Result<Regex, RegexCompilationError> {
+        Self::build(
+            pattern,
+            case_insensitive,
+            dot_matches_new_line,
+            MAX_REGEX_SIZE_AFTER_COMPILATION,
+        )
+    }
+
+    /// Like [`Regex::new`], but fails with [`regex::Error::CompiledTooBig`] unless each NFA the
+    /// regex compiles to takes at most about `size_limit` bytes.
+    pub fn new_with_size_limit(
+        pattern: &str,
+        case_insensitive: bool,
+        size_limit: usize,
+    ) -> Result<Regex, RegexCompilationError> {
+        Self::build(pattern, case_insensitive, true, size_limit)
+    }
+
+    fn build(
+        pattern: &str,
+        case_insensitive: bool,
+        dot_matches_new_line: bool,
+        size_limit: usize,
+    ) -> Result<Regex, RegexCompilationError> {
         if pattern.len() > MAX_REGEX_SIZE_BEFORE_COMPILATION {
             return Err(RegexCompilationError::PatternTooLarge {
                 pattern_size: pattern.len(),
@@ -196,7 +220,7 @@ impl Regex {
         let mut regex_builder = RegexBuilder::new(pattern);
         regex_builder.case_insensitive(case_insensitive);
         regex_builder.dot_matches_new_line(dot_matches_new_line);
-        regex_builder.size_limit(MAX_REGEX_SIZE_AFTER_COMPILATION);
+        regex_builder.size_limit(size_limit);
         Ok(Regex {
             case_insensitive,
             dot_matches_new_line,

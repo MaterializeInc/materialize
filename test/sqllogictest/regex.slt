@@ -883,5 +883,75 @@ SELECT repeat('a', 5000) ~* repeat('[a-z]', 1500);
 ----
 true
 
+# A pattern that is not a literal is compiled once per thread and reused for later rows. Its text
+# under another operator, case sensitivity or escape character must compile anew.
+statement ok
+CREATE TABLE pattern_cache (s text, like_pat text, regex_pat text);
+
+statement ok
+INSERT INTO pattern_cache VALUES
+  ('abc', 'a_c', 'a(.)c'),
+  ('ABC', 'a_c', 'a(.)c'),
+  ('a_c', 'a#_c', 'A(..)C'),
+  ('a#xc', 'a#_c', 'A(..)C'),
+  ('A#XC', 'a#_c', 'A(..)C'),
+  ('xyz', NULL, NULL);
+
+query TBBB rowsort
+SELECT s, s LIKE like_pat, s ILIKE like_pat, s ILIKE like_pat ESCAPE '#' FROM pattern_cache;
+----
+A#XC  false  true  false
+ABC  false  true  true
+a#xc  true  true  false
+a_c  false  false  true
+abc  true  true  true
+xyz  NULL  NULL  NULL
+
+query TBBTT rowsort
+SELECT s, s ~ regex_pat, s ~* regex_pat, regexp_match(s, regex_pat), regexp_match(s, regex_pat, 'i')
+FROM pattern_cache;
+----
+A#XC  true  true  {#X}  {#X}
+ABC  false  true  NULL  {B}
+a#xc  false  true  NULL  {#x}
+a_c  false  false  NULL  NULL
+abc  true  true  {b}  {b}
+xyz  NULL  NULL  NULL  NULL
+
+query TT rowsort
+SELECT s, regexp_matches(s, regex_pat, 'i') FROM pattern_cache;
+----
+A#XC  {#X}
+ABC  {B}
+a#xc  {#x}
+abc  {b}
+
+query TBB rowsort
+SELECT s, s ILIKE ANY (ARRAY['a_c', 'x%']), s ~ ANY (ARRAY['^a', 'X']) FROM pattern_cache;
+----
+A#XC  false  true
+ABC  true  false
+a#xc  false  true
+a_c  true  true
+abc  true  true
+xyz  true  false
+
+statement ok
+INSERT INTO pattern_cache VALUES ('a\', 'a\', '(');
+
+query error unterminated escape sequence in LIKE
+SELECT s LIKE like_pat FROM pattern_cache;
+
+query T rowsort
+SELECT s FROM pattern_cache WHERE s ILIKE like_pat ESCAPE '#';
+----
+ABC
+a\
+a_c
+abc
+
+query error invalid regular expression: regex parse error
+SELECT s ~* regex_pat FROM pattern_cache;
+
 statement ok
 DROP CLUSTER multiprocess;

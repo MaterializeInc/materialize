@@ -47,7 +47,7 @@ use crate::explain::{HumanizedExpr, HumanizerMode};
 use crate::relation::{
     ColumnOrder, WindowFrame, WindowFrameBound, WindowFrameUnits, compare_columns,
 };
-use crate::scalar::func::{add_timestamp_months, jsonb_stringify};
+use crate::scalar::func::{add_timestamp_months, cached_regex, jsonb_stringify};
 
 // TODO(jamii) be careful about overflow in sum/avg
 // see https://timely.zulipchat.com/#narrow/stream/186635-engineering/topic/additional.20work/near/163507435
@@ -3073,16 +3073,12 @@ fn regexp_matches<'a>(
     let a = exprs[0].unwrap_str();
     let r = exprs[1].unwrap_str();
 
-    let (regex, opts) = if exprs.len() == 3 {
-        let flag = exprs[2].unwrap_str();
-        let opts = AnalyzedRegexOpts::from_str(flag)?;
-        (AnalyzedRegex::new(r, opts)?, opts)
+    let opts = if exprs.len() == 3 {
+        AnalyzedRegexOpts::from_str(exprs[2].unwrap_str())?
     } else {
-        let opts = AnalyzedRegexOpts::default();
-        (AnalyzedRegex::new(r, opts)?, opts)
+        AnalyzedRegexOpts::default()
     };
-
-    let regex = regex.inner().clone();
+    let regex = cached_regex(r, opts.case_insensitive)?;
 
     let iter = regex.captures_iter(a).map(move |captures| {
         let matches = captures

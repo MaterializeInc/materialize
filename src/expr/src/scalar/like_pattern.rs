@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 use derivative::Derivative;
 use mz_ore::fmt::FormatBuffer;
-use mz_repr::adt::regex::{Regex, RegexCompilationError};
+use mz_repr::adt::regex::{MAX_REGEX_SIZE_AFTER_COMPILATION, Regex, RegexCompilationError};
 use serde::{Deserialize, Serialize};
 
 use crate::scalar::EvalError;
@@ -137,6 +137,15 @@ mod matcher {
 
 /// Builds a Matcher that matches a SQL LIKE pattern.
 pub fn compile(pattern: &str, case_insensitive: bool) -> Result<Matcher, EvalError> {
+    compile_with_size_limit(pattern, case_insensitive, MAX_REGEX_SIZE_AFTER_COMPILATION)
+}
+
+/// Like [`compile`], but builds any regex with [`Regex::new_with_size_limit`].
+pub fn compile_with_size_limit(
+    pattern: &str,
+    case_insensitive: bool,
+    size_limit: usize,
+) -> Result<Matcher, EvalError> {
     // We would like to have a consistent, documented limit to the size of
     // supported LIKE patterns. The real limiting factor is the number of states
     // that can be handled by the Regex library. In testing, I was able to
@@ -173,7 +182,7 @@ pub fn compile(pattern: &str, case_insensitive: bool) -> Result<Matcher, EvalErr
         case_insensitive || subpatterns.len() > MAX_SUBPATTERNS || backtracking_manys > 1;
     let matcher_impl = match use_regex {
         false => MatcherImpl::String(subpatterns),
-        true => MatcherImpl::Regex(build_regex(&subpatterns, case_insensitive)?),
+        true => MatcherImpl::Regex(build_regex(&subpatterns, case_insensitive, size_limit)?),
     };
     Ok(Matcher {
         pattern: pattern.into(),
@@ -360,13 +369,17 @@ fn build_subpatterns(pattern: &str) -> Result<Vec<Subpattern>, EvalError> {
 }
 
 /// Builds a regular expression that matches some parsed Subpatterns.
-fn build_regex(subpatterns: &[Subpattern], case_insensitive: bool) -> Result<Regex, EvalError> {
+fn build_regex(
+    subpatterns: &[Subpattern],
+    case_insensitive: bool,
+    size_limit: usize,
+) -> Result<Regex, EvalError> {
     let mut r = String::from("^");
     for sp in subpatterns {
         sp.write_regex_to(&mut r);
     }
     r.push('$');
-    match Regex::new(&r, case_insensitive) {
+    match Regex::new_with_size_limit(&r, case_insensitive, size_limit) {
         Ok(regex) => Ok(regex),
         Err(RegexCompilationError::PatternTooLarge { .. }) => Err(EvalError::LikePatternTooLong),
         Err(RegexCompilationError::TooManyCharacterClasses { .. }) => {
