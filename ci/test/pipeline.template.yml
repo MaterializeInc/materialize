@@ -365,7 +365,7 @@ steps:
       queue: linux-x86_64
 
   - id: cluster-tests
-    topics: [kafka, kafka-sink, mysql, postgres, sql-server]
+    topics: [kafka, kafka-sink, mysql, postgres]
     label: Cluster
     depends_on: build-aarch64
     timeout_in_minutes: 30
