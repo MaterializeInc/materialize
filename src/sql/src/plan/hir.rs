@@ -4119,7 +4119,7 @@ impl HirScalarExpr {
     /// - a column reference
     /// - a parameter
     /// - a window function call
-    fn simplify_to_literal(self) -> Option<Row> {
+    pub(crate) fn simplify_to_literal(self) -> Option<Row> {
         let mut expr = self
             .lower_uncorrelated(crate::plan::lowering::Config::default())
             .ok()?;
