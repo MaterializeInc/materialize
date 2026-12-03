@@ -55,6 +55,7 @@ use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::model;
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement;
+use google_cloud_spanner::types::{self, Type};
 use google_cloud_spanner::value::Value as SpannerValue;
 use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::Column;
@@ -456,20 +457,24 @@ fn read_statement(
     end: Option<Offset>,
     heartbeat_millis: i64,
 ) -> Result<Statement, Error> {
-    let mut params: Vec<SpannerValue> = vec![offset_to_timestamp(start)?.into()];
-    let mut next_param = |value: SpannerValue| {
-        params.push(value);
+    // NOTE: Every parameter is sent with its type. Cloud Spanner cannot infer the
+    // types of the change stream function's arguments and rejects untyped ones
+    // with "Failed parameter substitution". The emulator infers them.
+    let mut params: Vec<(SpannerValue, Type)> =
+        vec![(offset_to_timestamp(start)?.into(), types::timestamp())];
+    let mut next_param = |value: SpannerValue, ty: Type| {
+        params.push((value, ty));
         dialect.param(params.len())
     };
     let end = match end {
-        Some(end) => next_param(offset_to_timestamp(end)?.into()),
+        Some(end) => next_param(offset_to_timestamp(end)?.into(), types::timestamp()),
         None => match dialect {
             Dialect::GoogleSql => "NULL".into(),
             Dialect::PostgreSql => "NULL::timestamptz".into(),
         },
     };
     let token = match token {
-        Some(token) => next_param(token.to_string().into()),
+        Some(token) => next_param(token.to_string().into(), types::string()),
         None => match dialect {
             Dialect::GoogleSql => "NULL".into(),
             Dialect::PostgreSql => "NULL::text".into(),
@@ -489,8 +494,8 @@ fn read_statement(
         ),
     };
     let mut builder = Statement::builder(sql);
-    for (i, value) in params.into_iter().enumerate() {
-        builder = builder.add_param(format!("p{}", i + 1), value);
+    for (i, (value, ty)) in params.into_iter().enumerate() {
+        builder = builder.add_typed_param(format!("p{}", i + 1), value, ty);
     }
     Ok(builder.build())
 }
@@ -811,6 +816,23 @@ mod tests {
             kinds(pending.release(Offset(11)).unwrap()),
             vec![(Offset(10), vec![upsert(1, "from b"), delete(2)])]
         );
+    }
+
+    #[test] // allow(test-attribute)
+    fn read_statement_types_every_parameter() {
+        for dialect in [Dialect::GoogleSql, Dialect::PostgreSql] {
+            let stmt = read_statement(dialect, "s", Some("tok"), Offset(1), Some(Offset(2)), 1000)
+                .unwrap();
+            // The client exposes the declared types only through Debug.
+            let debug = format!("{stmt:?}");
+            let declared = &debug[debug.find("param_types: ").unwrap()..];
+            for (param, code) in [("p1", "Timestamp"), ("p2", "Timestamp"), ("p3", "String")] {
+                assert!(
+                    declared.contains(&format!("\"{param}\": Type(Type {{ code: {code},")),
+                    "{param} is not declared as {code}: {debug}"
+                );
+            }
+        }
     }
 
     #[test] // allow(test-attribute)
