@@ -31,6 +31,7 @@ pub mod connector;
 pub mod context;
 pub mod error;
 pub mod offset;
+pub mod order;
 pub mod reader;
 pub mod spec;
 #[cfg(feature = "testkit")]
