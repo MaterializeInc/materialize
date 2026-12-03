@@ -13,7 +13,11 @@
 //! gateway, used to create instances and databases, is
 //! `SPANNER_EMULATOR_REST_HOST`, by default the gRPC port plus 10 (9010 and
 //! 9020 in the emulator image). Without `SPANNER_EMULATOR_HOST` every test
-//! passes without running.
+//! passes without running, except in CI, where it fails: the `cargo-test`
+//! composition (`ci/test/cargo-test/mzcompose.py`) starts the emulator.
+
+// Miri does not support the network calls these tests make.
+#![cfg(not(miri))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -66,6 +70,11 @@ struct Emulator {
 
 fn emulator() -> Option<Emulator> {
     let Ok(grpc) = std::env::var("SPANNER_EMULATOR_HOST") else {
+        let ci = std::env::var("CI").is_ok_and(|v| !["", "0", "false"].contains(&v.as_str()));
+        assert!(
+            !ci,
+            "SPANNER_EMULATOR_HOST is not set, but CI must run the emulator tests"
+        );
         eprintln!("SPANNER_EMULATOR_HOST is not set; skipping the emulator test");
         return None;
     };
