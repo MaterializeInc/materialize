@@ -17,7 +17,7 @@ use itertools::Itertools;
 use mz_expr::WindowFrame;
 use mz_expr::func::variadic::RecordCreate;
 use mz_expr::visit::{Visit, VisitChildren};
-use mz_expr::{ColumnOrder, UnaryFunc, VariadicFunc};
+use mz_expr::{ColumnOrder, UnaryFunc, UnmaterializableFunc, VariadicFunc};
 use mz_ore::stack::{RecursionLimitError, maybe_grow};
 use mz_repr::{ColumnName, SqlColumnType, SqlRelationType, SqlScalarType};
 
@@ -205,7 +205,7 @@ pub fn try_simplify_quantified_comparisons(
                     let mut outers = outers.to_vec();
                     outers.insert(0, input.typ(&outers, &NO_PARAMS));
                     for pred in predicates {
-                        walk_scalar(pred, &outers, true, simplify_join_on)?;
+                        walk_predicate(pred, &outers, simplify_join_on)?;
                     }
                 }
                 HirRelationExpr::CallTable { exprs, .. } => {
@@ -230,7 +230,7 @@ pub fn try_simplify_quantified_comparisons(
                         let mut join_columns = outers[0].column_types.clone();
                         join_columns.extend(right_type.column_types);
                         outers[0] = SqlRelationType::new(join_columns);
-                        walk_scalar(on, &outers, true, simplify_join_on)?;
+                        walk_predicate(on, &outers, simplify_join_on)?;
                     }
                 }
                 expr => {
@@ -242,6 +242,30 @@ pub fn try_simplify_quantified_comparisons(
             }
             Ok(())
         })
+    }
+
+    /// Walks a `Filter` predicate or join `ON` condition, which keeps a row iff it is `TRUE`.
+    fn walk_predicate(
+        pred: &mut HirScalarExpr,
+        outers: &[SqlRelationType],
+        simplify_join_on: bool,
+    ) -> Result<(), RecursionLimitError> {
+        // Replacing a `NULL` operand of `AND` or `OR` by `FALSE` never changes whether the result
+        // is `TRUE`, so their operands are predicates as well. This does not hold for `NOT`.
+        // NOTE: `NULL AND <error>` is an error but `FALSE AND <error>` is `FALSE`, so under `AND`
+        // the rewrite can drop a row instead of reporting its error.
+        let mut operands = vec![pred];
+        while let Some(operand) = operands.pop() {
+            match operand {
+                HirScalarExpr::CallVariadic {
+                    func: VariadicFunc::And(_) | VariadicFunc::Or(_),
+                    exprs,
+                    name: _,
+                } => operands.extend(exprs.iter_mut()),
+                operand => walk_scalar(operand, outers, true, simplify_join_on)?,
+            }
+        }
+        Ok(())
     }
 
     fn walk_scalar(
@@ -480,6 +504,9 @@ fn resolve_local_columns(expr: &HirScalarExpr, env: &[HirScalarExpr]) -> Option<
     let mut unliftable = false;
     expr.visit_post(&mut |e| {
         let liftable = match e {
+            // Inside the subquery an `mz_now()` comparison is a temporal filter.
+            // Lifted under `IS TRUE`, maintained dataflows reject it.
+            HirScalarExpr::CallUnmaterializable(UnmaterializableFunc::MzNow, _) => false,
             // Row-local: the value depends only on the row, so it is the same in
             // the subquery's frame and the outer frame.
             HirScalarExpr::Column(..)

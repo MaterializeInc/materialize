@@ -702,7 +702,6 @@ Explained Query:
       Project () // { arity: 0 }
         ReadStorage materialize.public.y // { arity: 1 }
 
-Source materialize.public.x
 Source materialize.public.y
 
 Target cluster: quickstart
@@ -763,6 +762,128 @@ Return
 Target cluster: quickstart
 
 EOF
+
+# Quantified comparisons under AND and OR in a filter or join condition also
+# become EXISTS, so `IN (subquery)` under OR is a semijoin, not a cross join
+# with the subquery.
+statement ok
+CREATE TABLE qa (id int, k int, x int)
+
+statement ok
+CREATE TABLE qb (k int, y int)
+
+statement ok
+INSERT INTO qa VALUES (1, 1, 1), (2, 2, NULL), (3, NULL, 0), (4, NULL, NULL), (5, 5, 0), (6, 3, 0), (7, 4, NULL), (8, 9, 0)
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT id FROM qa WHERE x = 1 OR k IN (SELECT k FROM qb)
+----
+Explained Query:
+  With
+    cte l0 =
+      Distinct project=[#0{k}]
+        Project (#1{k})
+          ReadStorage materialize.public.qa
+    cte l1 =
+      Project (#0{k})
+        Join on=(#0{k} = #1{k}) type=differential
+          ArrangeBy keys=[[#0{k}]]
+            Get l0
+          ArrangeBy keys=[[#0{k}]]
+            Distinct project=[#0{k}]
+              Project (#0{k})
+                Filter (#0{k}) IS NOT NULL
+                  ReadStorage materialize.public.qb
+  Return
+    Project (#0{id})
+      Filter (#4 OR (#2{x} = 1))
+        Join on=(#1{k} = #3{k}) type=differential
+          ArrangeBy keys=[[#1{k}]]
+            ReadStorage materialize.public.qa
+          ArrangeBy keys=[[#0{k}]]
+            Union
+              Map (true)
+                Get l1
+              Map (false)
+                Union
+                  Negate
+                    Get l1
+                  Get l0
+
+Source materialize.public.qa
+Source materialize.public.qb
+  filter=((#0{k}) IS NOT NULL)
+
+Target cluster: quickstart
+
+EOF
+
+statement ok
+CREATE VIEW qab AS
+  SELECT 'in_or' AS q, id FROM qa WHERE x = 1 OR k IN (SELECT k FROM qb)
+  UNION ALL SELECT 'and_in_or', id FROM qa WHERE x = 1 OR (id > 4 AND k IN (SELECT k FROM qb))
+  UNION ALL SELECT 'not_in_or', id FROM qa WHERE x = 1 OR NOT (k IN (SELECT k FROM qb))
+  UNION ALL SELECT 'notin_or', id FROM qa WHERE x = 1 OR k NOT IN (SELECT k FROM qb)
+  UNION ALL SELECT 'correlated', id FROM qa WHERE x = 1 OR k IN (SELECT qb.k FROM qb WHERE qb.y > qa.id)
+  UNION ALL SELECT 'correlated_not_in', id FROM qa WHERE x = 1 OR k NOT IN (SELECT qb.k FROM qb WHERE qb.y > qa.id)
+  UNION ALL SELECT 'join_on', a.id FROM qa a JOIN qa c ON a.id = c.id + 1 AND (c.x = 1 OR a.k IN (SELECT k FROM qb))
+
+query TT
+SELECT q, array_agg(id ORDER BY id)::text FROM qab GROUP BY q ORDER BY q
+----
+and_in_or  {1}
+correlated  {1}
+correlated_not_in  {1,2,3,4,5,6,7,8}
+in_or  {1}
+join_on  {2}
+not_in_or  {1,2,3,4,5,6,7,8}
+notin_or  {1,2,3,4,5,6,7,8}
+
+statement ok
+INSERT INTO qb VALUES (2, 10), (3, 5), (4, NULL)
+
+query TT
+SELECT q, array_agg(id ORDER BY id)::text FROM qab GROUP BY q ORDER BY q
+----
+and_in_or  {1,6,7}
+correlated  {1,2}
+correlated_not_in  {1,5,6,7,8}
+in_or  {1,2,6,7}
+join_on  {2,6,7}
+not_in_or  {1,5,8}
+notin_or  {1,5,8}
+
+statement ok
+INSERT INTO qb VALUES (NULL, 6)
+
+query TT
+SELECT q, array_agg(id ORDER BY id)::text FROM qab GROUP BY q ORDER BY q
+----
+and_in_or  {1,6,7}
+correlated  {1,2}
+correlated_not_in  {1,6,7,8}
+in_or  {1,2,6,7}
+join_on  {2,6,7}
+not_in_or  {1}
+notin_or  {1}
+
+# A FROM-less subquery that compares `mz_now()` stays a subquery, so its
+# temporal filter remains valid in a materialized view.
+statement ok
+CREATE TABLE qt (k int, keep bool, ts mz_timestamp)
+
+statement ok
+INSERT INTO qt VALUES (1, false, '3000-01-01'), (1, false, '1990-01-01'), (2, true, '1990-01-01'), (2, false, '3000-01-01')
+
+statement ok
+CREATE MATERIALIZED VIEW qt_mv AS SELECT k FROM qt WHERE keep OR k IN (SELECT 1 WHERE mz_now() <= ts)
+
+query I rowsort
+SELECT k FROM qt_mv
+----
+1
+2
 
 # FROM-less correlated existence subqueries collapse to a plain Filter, closing
 # database-issues#2613 (semijoin) and database-issues#2969 (antijoin). Gated by

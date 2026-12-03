@@ -7123,25 +7123,6 @@ Explained Query:
             Project: #0
               →Read l10
     cte l12 =
-      →Differential Join %1[#0] » %0:l11[#0]
-        →Arrange (#0)
-          →Stream l11
-        →Distinct GroupAggregate
-          →Fused with Child Map/Filter/Project
-            Project: #0
-            Filter: (#2{right_col0_4} = oid_to_text(#0{oid}))
-              →Table Function unnest_array(({16661: {"16661"}, 16662: {"16662"}, 16663: {"16663"}, 16664: {"16664"}, 16944: {"16944"}, 16984: {"16984"}, 17076: {"17076"}, 20000: {"20000"}} -> oid_to_text(#1)))
-                →Differential Cross Join %0[×] » %1:l4[×]
-                  after %1:
-                    Project: #0, #2
-                    Map: error_if_null(#1, "role \"materialize\" does not exist")
-                  →Arrange (empty key)
-                    →Distinct GroupAggregate
-                      →Fused with Child Map/Filter/Project
-                        Project: #0
-                          →Read l11
-                  →Arranged l4
-    cte l13 =
       →Differential Join %1:mz_schemas[#0{id}] » %0[#0{schema_id}]
         →Arrange (#0{schema_id})
           →Union
@@ -7166,10 +7147,10 @@ Explained Query:
             Project: #1, #0, #3
               →Arranged mz_catalog.mz_schemas
                 Key: (#2{database_id})
-    cte l14 =
+    cte l13 =
       →Arranged mz_catalog.mz_roles
-    cte l15 =
-      →Differential Join %1:l14[#0{id}] » %0[mz_aclitem_grantor(#2{privileges})]
+    cte l14 =
+      →Differential Join %1:l13[#0{id}] » %0[mz_aclitem_grantor(#2{privileges})]
         →Arrange (mz_aclitem_grantor(#2{privileges}))
           →Fused with Child Map/Filter/Project
             Project: #0, #3, #5, #6
@@ -7181,26 +7162,26 @@ Explained Query:
                     Project: #0..=#4
                     Filter: (null OR (#2{database_id}) IS NULL)
                     Map: null
-                      →Read l13
-                  →Differential Join %1[#0{id}] » %0:l13[#2{database_id}]
+                      →Read l12
+                  →Differential Join %1[#0{id}] » %0:l12[#2{database_id}]
                     →Arrange (#2{database_id})
                       →Fused with Child Map/Filter/Project
                         Filter: (#2{database_id}) IS NOT NULL
-                          →Read l13
+                          →Read l12
                     →Arrange (#0{id})
                       →Differential Join %1[#0] » %0:mz_databases[#2{name}]
                         →Arranged mz_catalog.mz_databases
                         →Arrange (#0)
                           →Constant (1 row)
-        →Arranged l14
-    cte l16 =
+        →Arranged l13
+    cte l15 =
       →Arrange (mz_aclitem_grantee(#2{privileges}))
-        →Stream l15
+        →Stream l14
+    cte l16 =
+      →Differential Join %1:l13[#0{id}] » %0:l15[mz_aclitem_grantee(#2{privileges})]
+        →Arranged l15
+        →Arranged l13
     cte l17 =
-      →Differential Join %1:l14[#0{id}] » %0:l16[mz_aclitem_grantee(#2{privileges})]
-        →Arranged l16
-        →Arranged l14
-    cte l18 =
       →Fused with Child Map/Filter/Project
         Project: #1..=#4, #6, #7
         Map: case when ("p" = mz_aclitem_grantee(#0{privileges})) then "PUBLIC" else #5{name} end
@@ -7211,44 +7192,44 @@ Explained Query:
                 Map: null
                   →Consolidating Union
                     →Negate Diffs
-                      →Differential Join %1[#0] » %0:l16[mz_aclitem_grantee(#2{privileges})]
-                        →Arranged l16
+                      →Differential Join %1[#0] » %0:l15[mz_aclitem_grantee(#2{privileges})]
+                        →Arranged l15
                         →Distinct GroupAggregate
                           →Fused with Child Map/Filter/Project
                             Project: #5
-                              →Read l17
+                              →Read l16
                     →Fused with Child Map/Filter/Project
                       Project: #2, #3, #1, #0, #4
-                        →Read l15
+                        →Read l14
               →Fused with Child Map/Filter/Project
                 Project: #2, #3, #1, #0, #4, #6
-                  →Read l17
-    cte l19 =
-      →Differential Cross Join %0:l18[×] » %1:l8[×]
+                  →Read l16
+    cte l18 =
+      →Differential Cross Join %0:l17[×] » %1:l8[×]
         →Arrange (empty key)
           →Fused with Child Map/Filter/Project
             Filter: ((#5{grantee}) IS NULL OR (false = (#5{grantee} = "PUBLIC")))
-              →Read l18
+              →Read l17
         →Arranged l8
-    cte l20 =
+    cte l19 =
       →Fused with Child Map/Filter/Project
         Filter: (false = (#5{grantee}) IS NULL)
-          →Read l19
-    cte l21 =
+          →Read l18
+    cte l20 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #5
-            →Read l20
-    cte l22 =
+            →Read l19
+    cte l21 =
       →Arrange (#1{name})
         →Stream l7
-    cte l23 =
-      →Differential Join %0:l21[#0] » %1:l22[#1{name}]
+    cte l22 =
+      →Differential Join %0:l20[#0] » %1:l21[#1{name}]
+        →Arranged l20
         →Arranged l21
-        →Arranged l22
-    cte l24 =
+    cte l23 =
       →Union
-        →Stream l23
+        →Stream l22
         →Fused with Child Map/Filter/Project
           Project: #0, #2
             →Table Function guard_subquery_size(#1)
@@ -7256,15 +7237,15 @@ Explained Query:
                 Simple aggregates: count(*)
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Read l23
-    cte l25 =
+                    →Read l22
+    cte l24 =
       →Union
         →Fused with Child Map/Filter/Project
           Project: #3, #5, #0..=#2, #4, #6, #7
           Filter: (#5{grantee}) IS NULL
           Map: "NO", null
-            →Read l19
-        →Differential Join %0:l20[#5] » %1[#0]
+            →Read l18
+        →Differential Join %0:l19[#5] » %1[#0]
           after %1:
             Project: #1..=#5, #0, #7
             Map: error_if_null(#6, (("role \"" || #0{grantee}) || "\" does not exist"))
@@ -7272,10 +7253,10 @@ Explained Query:
             Project: #3, #5, #0..=#2, #4, #7, #6
             Map: "NO"
           →Arrange (#5)
-            →Stream l20
+            →Stream l19
           →Arrange (#0)
             →Union
-              →Stream l24
+              →Stream l23
               →Map/Filter/Project
                 Project: #0, #1
                 Map: null
@@ -7285,43 +7266,43 @@ Explained Query:
                         →Distinct GroupAggregate
                           →Fused with Child Map/Filter/Project
                             Project: #0
-                              →Read l24
+                              →Read l23
                     →Unarranged Raw Stream
-                      →Arranged l21
-    cte l26 =
-      →Differential Cross Join %1:l9[×] » %0:l25[×]
+                      →Arranged l20
+    cte l25 =
+      →Differential Cross Join %1:l9[×] » %0:l24[×]
         →Arrange (empty key)
           →Fused with Child Map/Filter/Project
             Project: #0..=#6
             Filter: (false = (#7) IS NULL)
-              →Read l25
+              →Read l24
         →Arranged l9
-    cte l27 =
+    cte l26 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #1
-            →Read l26
-    cte l28 =
-      →Differential Cross Join %0:l27[×] » %1:l3[×]
+            →Read l25
+    cte l27 =
+      →Differential Cross Join %0:l26[×] » %1:l3[×]
         →Arrange (empty key)
-          →Arranged l27
+          →Arranged l26
         →Arranged l3
-    cte l29 =
+    cte l28 =
       →Fused with Child Map/Filter/Project
         Filter: (false = (#0{grantee}) IS NULL)
-          →Read l28
-    cte l30 =
+          →Read l27
+    cte l29 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Read l29
+            →Read l28
+    cte l30 =
+      →Differential Join %0:l29[#0] » %1:l21[#1{name}]
+        →Arranged l29
+        →Arranged l21
     cte l31 =
-      →Differential Join %0:l30[#0] » %1:l22[#1{name}]
-        →Arranged l30
-        →Arranged l22
-    cte l32 =
       →Union
-        →Stream l31
+        →Stream l30
         →Fused with Child Map/Filter/Project
           Project: #0, #2
             →Table Function guard_subquery_size(#1)
@@ -7329,8 +7310,8 @@ Explained Query:
                 Simple aggregates: count(*)
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Read l31
-    cte l33 =
+                    →Read l30
+    cte l32 =
       →Accumulable GroupAggregate
         Simple aggregates: all((#1{right_col0_2} != #2))
         Key:
@@ -7340,16 +7321,16 @@ Explained Query:
             Project: #0..=#2
             Filter: (#0{grantee}) IS NULL
             Map: null
-              →Read l28
-          →Differential Join %0:l29[#0] » %1[#0]
+              →Read l27
+          →Differential Join %0:l28[#0] » %1[#0]
             after %1:
               Project: #0, #1, #3
               Map: error_if_null(#2, (("role \"" || #0{grantee}) || "\" does not exist"))
             →Arrange (#0)
-              →Stream l29
+              →Stream l28
             →Arrange (#0)
               →Union
-                →Stream l32
+                →Stream l31
                 →Map/Filter/Project
                   Project: #0, #1
                   Map: null
@@ -7359,13 +7340,13 @@ Explained Query:
                           →Distinct GroupAggregate
                             →Fused with Child Map/Filter/Project
                               Project: #0
-                                →Read l32
+                                →Read l31
                       →Unarranged Raw Stream
-                        →Arranged l30
-    cte l34 =
+                        →Arranged l29
+    cte l33 =
       →Union
         →Unarranged Raw Stream
-          →Arranged l33
+          →Arranged l32
         →Map/Filter/Project
           Project: #0, #1
           Map: true
@@ -7373,17 +7354,17 @@ Explained Query:
               →Negate Diffs
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Arranged l33
+                    →Arranged l32
                       Key: (#0)
               →Unarranged Raw Stream
-                →Arranged l27
-    cte l35 =
-      →Differential Join %1[#0] » %0:l26[#1]
+                →Arranged l26
+    cte l34 =
+      →Differential Join %1[#0] » %0:l25[#1]
         →Arrange (#1)
-          →Stream l26
+          →Stream l25
         →Arrange (#0)
           →Union
-            →Stream l34
+            →Stream l33
             →Map/Filter/Project
               Project: #0, #1
               Map: null
@@ -7391,47 +7372,47 @@ Explained Query:
                   →Negate Diffs
                     →Fused with Child Map/Filter/Project
                       Project: #0
-                        →Read l34
+                        →Read l33
                   →Unarranged Raw Stream
-                    →Arranged l27
-    cte l36 =
+                    →Arranged l26
+    cte l35 =
       →Fused with Child Map/Filter/Project
         Project: #0..=#6
         Filter: ((#9) IS NULL OR (#9 = false))
         Map: (#7 OR #8)
-          →Read l35
-    cte l37 =
+          →Read l34
+    cte l36 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #1
-            →Read l36
-    cte l38 =
+            →Read l35
+    cte l37 =
       →Fused with Child Map/Filter/Project
         Project: #0, #2
           →Table Function unnest_array(({16661: {"16661"}, 16662: {"16662"}, 16663: {"16663"}, 16664: {"16664"}, 16944: {"16944"}, 16984: {"16984"}, 17076: {"17076"}, 20000: {"20000"}} -> oid_to_text(#1)))
-            →Differential Cross Join %0:l37[×] » %1:l4[×]
+            →Differential Cross Join %0:l36[×] » %1:l4[×]
               after %1:
                 Project: #0, #2
                 Map: error_if_null(#1, "role \"materialize\" does not exist")
               →Arrange (empty key)
-                →Arranged l37
+                →Arranged l36
               →Arranged l4
-    cte l39 =
+    cte l38 =
       →Fused with Child Map/Filter/Project
         Filter: (false = (#0{grantee}) IS NULL)
-          →Read l38
-    cte l40 =
+          →Read l37
+    cte l39 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Read l39
+            →Read l38
+    cte l40 =
+      →Differential Join %0:l39[#0] » %1:l21[#1{name}]
+        →Arranged l39
+        →Arranged l21
     cte l41 =
-      →Differential Join %0:l40[#0] » %1:l22[#1{name}]
-        →Arranged l40
-        →Arranged l22
-    cte l42 =
       →Union
-        →Stream l41
+        →Stream l40
         →Fused with Child Map/Filter/Project
           Project: #0, #2
             →Table Function guard_subquery_size(#1)
@@ -7439,8 +7420,8 @@ Explained Query:
                 Simple aggregates: count(*)
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Read l41
-    cte l43 =
+                    →Read l40
+    cte l42 =
       →Accumulable GroupAggregate
         Simple aggregates: any((#1{right_col0_4} = oid_to_text(#2)))
         Key:
@@ -7450,16 +7431,16 @@ Explained Query:
             Project: #0..=#2
             Filter: (#0{grantee}) IS NULL
             Map: null
-              →Read l38
-          →Differential Join %0:l39[#0] » %1[#0]
+              →Read l37
+          →Differential Join %0:l38[#0] » %1[#0]
             after %1:
               Project: #0, #1, #3
               Map: error_if_null(#2, (("role \"" || #0{grantee}) || "\" does not exist"))
             →Arrange (#0)
-              →Stream l39
+              →Stream l38
             →Arrange (#0)
               →Union
-                →Stream l42
+                →Stream l41
                 →Map/Filter/Project
                   Project: #0, #1
                   Map: null
@@ -7469,13 +7450,13 @@ Explained Query:
                           →Distinct GroupAggregate
                             →Fused with Child Map/Filter/Project
                               Project: #0
-                                →Read l42
+                                →Read l41
                       →Unarranged Raw Stream
-                        →Arranged l40
-    cte l44 =
+                        →Arranged l39
+    cte l43 =
       →Union
         →Unarranged Raw Stream
-          →Arranged l43
+          →Arranged l42
         →Map/Filter/Project
           Project: #0, #1
           Map: false
@@ -7483,11 +7464,11 @@ Explained Query:
               →Negate Diffs
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Arranged l43
+                    →Arranged l42
                       Key: (#0)
               →Unarranged Raw Stream
-                →Arranged l37
-    cte l45 =
+                →Arranged l36
+    cte l44 =
       →Differential Cross Join %0[×] » %1:l8[×]
         →Arrange (empty key)
           →Union
@@ -7495,18 +7476,18 @@ Explained Query:
               Project: #0..=#6, #8
               Filter: (#7) IS NULL
               Map: null
-                →Read l25
+                →Read l24
             →Fused with Child Map/Filter/Project
               Project: #0..=#6, #9
               Filter: (#7 OR #8)
               Map: false
-                →Read l35
-            →Differential Join %1[#0] » %0:l36[#1]
+                →Read l34
+            →Differential Join %1[#0] » %0:l35[#1]
               →Arrange (#1)
-                →Stream l36
+                →Stream l35
               →Arrange (#0)
                 →Union
-                  →Stream l44
+                  →Stream l43
                   →Map/Filter/Project
                     Project: #0, #1
                     Map: null
@@ -7514,68 +7495,68 @@ Explained Query:
                         →Negate Diffs
                           →Fused with Child Map/Filter/Project
                             Project: #0
-                              →Read l44
+                              →Read l43
                         →Unarranged Raw Stream
-                          →Arranged l37
+                          →Arranged l36
         →Arranged l8
-    cte l46 =
+    cte l45 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Read l45
-    cte l47 =
-      →Differential Join %0:l46[#0] » %1:mz_roles[#0{name}]
-        →Arranged l46
+            →Read l44
+    cte l46 =
+      →Differential Join %0:l45[#0] » %1:mz_roles[#0{name}]
+        →Arranged l45
         →Arrange (#0{name})
           →Fused with Child Map/Filter/Project
             Project: #2
               →Arranged mz_catalog.mz_roles
                 Key: (#0{id})
-    cte l48 =
+    cte l47 =
       →Union
-        →Stream l47
+        →Stream l46
         →Fused with Child Map/Filter/Project
           Project: #0
             →Table Function guard_subquery_size(#1)
               →Accumulable GroupAggregate
                 Simple aggregates: count(*)
-                →Stream l47
-    cte l49 =
-      →One-Shot Delta Cross Join [%0:l45 » %2:l9[×] » %1[#0]]
+                →Stream l46
+    cte l48 =
+      →One-Shot Delta Cross Join [%0:l44 » %2:l9[×] » %1[#0]]
         →Unarranged Raw Stream
-          →Stream l45
+          →Stream l44
         →Arrange (#0)
           →Consolidating Union
-            →Stream l48
+            →Stream l47
             →Negate Diffs
               →Unarranged Raw Stream
                 →Distinct GroupAggregate
-                  →Stream l48
+                  →Stream l47
             →Unarranged Raw Stream
-              →Arranged l46
+              →Arranged l45
         →Arranged l9
+    cte l49 =
+      →Distinct GroupAggregate
+        →Fused with Child Map/Filter/Project
+          Project: #0
+            →Read l48
     cte l50 =
-      →Distinct GroupAggregate
-        →Fused with Child Map/Filter/Project
-          Project: #0
-            →Read l49
-    cte l51 =
-      →Differential Cross Join %0:l50[×] » %1:l3[×]
+      →Differential Cross Join %0:l49[×] » %1:l3[×]
         →Arrange (empty key)
-          →Arranged l50
+          →Arranged l49
         →Arranged l3
-    cte l52 =
+    cte l51 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Read l51
+            →Read l50
+    cte l52 =
+      →Differential Join %0:l51[#0] » %1:l21[#1{name}]
+        →Arranged l51
+        →Arranged l21
     cte l53 =
-      →Differential Join %0:l52[#0] » %1:l22[#1{name}]
-        →Arranged l52
-        →Arranged l22
-    cte l54 =
       →Union
-        →Stream l53
+        →Stream l52
         →Fused with Child Map/Filter/Project
           Project: #0, #2
             →Table Function guard_subquery_size(#1)
@@ -7583,18 +7564,18 @@ Explained Query:
                 Simple aggregates: count(*)
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Read l53
-    cte l55 =
+                    →Read l52
+    cte l54 =
       →Accumulable GroupAggregate
         Simple aggregates: all((#1{right_col0_2} != error_if_null(#2, (("role \"" || #0{grantor}) || "\" does not exist"))))
         Key:
           Project: #0
-        →Differential Join %0:l51[#0] » %1[#0]
+        →Differential Join %0:l50[#0] » %1[#0]
           →Arrange (#0)
-            →Stream l51
+            →Stream l50
           →Arrange (#0)
             →Union
-              →Stream l54
+              →Stream l53
               →Map/Filter/Project
                 Project: #0, #1
                 Map: null
@@ -7604,13 +7585,13 @@ Explained Query:
                         →Distinct GroupAggregate
                           →Fused with Child Map/Filter/Project
                             Project: #0
-                              →Read l54
+                              →Read l53
                     →Unarranged Raw Stream
-                      →Arranged l52
-    cte l56 =
+                      →Arranged l51
+    cte l55 =
       →Union
         →Unarranged Raw Stream
-          →Arranged l55
+          →Arranged l54
         →Map/Filter/Project
           Project: #0, #1
           Map: true
@@ -7618,17 +7599,17 @@ Explained Query:
               →Negate Diffs
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Arranged l55
+                    →Arranged l54
                       Key: (#0)
               →Unarranged Raw Stream
-                →Arranged l50
-    cte l57 =
-      →Differential Join %1[#0] » %0:l49[#0]
+                →Arranged l49
+    cte l56 =
+      →Differential Join %1[#0] » %0:l48[#0]
         →Arrange (#0)
-          →Stream l49
+          →Stream l48
         →Arrange (#0)
           →Union
-            →Stream l56
+            →Stream l55
             →Map/Filter/Project
               Project: #0, #1
               Map: null
@@ -7636,43 +7617,43 @@ Explained Query:
                   →Negate Diffs
                     →Fused with Child Map/Filter/Project
                       Project: #0
-                        →Read l56
+                        →Read l55
                   →Unarranged Raw Stream
-                    →Arranged l50
-    cte l58 =
+                    →Arranged l49
+    cte l57 =
       →Fused with Child Map/Filter/Project
         Project: #0..=#7
         Filter: ((#10) IS NULL OR (#10 = false))
         Map: (#8 OR #9)
-          →Read l57
-    cte l59 =
+          →Read l56
+    cte l58 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Read l58
-    cte l60 =
+            →Read l57
+    cte l59 =
       →Fused with Child Map/Filter/Project
         Project: #0, #2
           →Table Function unnest_array(({16661: {"16661"}, 16662: {"16662"}, 16663: {"16663"}, 16664: {"16664"}, 16944: {"16944"}, 16984: {"16984"}, 17076: {"17076"}, 20000: {"20000"}} -> oid_to_text(#1)))
-            →Differential Cross Join %0:l59[×] » %1:l4[×]
+            →Differential Cross Join %0:l58[×] » %1:l4[×]
               after %1:
                 Project: #0, #2
                 Map: error_if_null(#1, "role \"materialize\" does not exist")
               →Arrange (empty key)
-                →Arranged l59
+                →Arranged l58
               →Arranged l4
-    cte l61 =
+    cte l60 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Read l60
+            →Read l59
+    cte l61 =
+      →Differential Join %0:l60[#0] » %1:l21[#1{name}]
+        →Arranged l60
+        →Arranged l21
     cte l62 =
-      →Differential Join %0:l61[#0] » %1:l22[#1{name}]
-        →Arranged l61
-        →Arranged l22
-    cte l63 =
       →Union
-        →Stream l62
+        →Stream l61
         →Fused with Child Map/Filter/Project
           Project: #0, #2
             →Table Function guard_subquery_size(#1)
@@ -7680,18 +7661,18 @@ Explained Query:
                 Simple aggregates: count(*)
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Read l62
-    cte l64 =
+                    →Read l61
+    cte l63 =
       →Accumulable GroupAggregate
         Simple aggregates: any((#1{right_col0_4} = oid_to_text(error_if_null(#2, (("role \"" || #0{grantor}) || "\" does not exist")))))
         Key:
           Project: #0
-        →Differential Join %0:l60[#0] » %1[#0]
+        →Differential Join %0:l59[#0] » %1[#0]
           →Arrange (#0)
-            →Stream l60
+            →Stream l59
           →Arrange (#0)
             →Union
-              →Stream l63
+              →Stream l62
               →Map/Filter/Project
                 Project: #0, #1
                 Map: null
@@ -7701,13 +7682,13 @@ Explained Query:
                         →Distinct GroupAggregate
                           →Fused with Child Map/Filter/Project
                             Project: #0
-                              →Read l63
+                              →Read l62
                     →Unarranged Raw Stream
-                      →Arranged l61
-    cte l65 =
+                      →Arranged l60
+    cte l64 =
       →Union
         →Unarranged Raw Stream
-          →Arranged l64
+          →Arranged l63
         →Map/Filter/Project
           Project: #0, #1
           Map: false
@@ -7715,11 +7696,11 @@ Explained Query:
               →Negate Diffs
                 →Fused with Child Map/Filter/Project
                   Project: #0
-                    →Arranged l64
+                    →Arranged l63
                       Key: (#0)
               →Unarranged Raw Stream
-                →Arranged l59
-    cte l66 =
+                →Arranged l58
+    cte l65 =
       →Map/Filter/Project
         Project: #0..=#7
         Map: case when (#5{privilege_type} = "SELECT") then "YES" else "NO" end
@@ -7728,20 +7709,20 @@ Explained Query:
               Project: #3, #5, #0..=#2, #4, #6
               Filter: (#5{grantee} = "PUBLIC")
               Map: "NO"
-                →Read l18
+                →Read l17
             →Fused with Child Map/Filter/Project
               Project: #0..=#6
               Filter: #7 AND (#8 OR #9)
-                →Read l57
-            →Differential Join %1[#0] » %0:l58[#0]
+                →Read l56
+            →Differential Join %1[#0] » %0:l57[#0]
               after %0:
                 Project: #0, #2..=#7
                 Filter: (#8 OR #1)
               →Arrange (#0)
-                →Stream l58
+                →Stream l57
               →Arrange (#0)
                 →Union
-                  →Stream l65
+                  →Stream l64
                   →Map/Filter/Project
                     Project: #0, #1
                     Map: null
@@ -7749,23 +7730,42 @@ Explained Query:
                         →Negate Diffs
                           →Fused with Child Map/Filter/Project
                             Project: #0
-                              →Read l65
+                              →Read l64
                         →Unarranged Raw Stream
-                          →Arranged l59
-    cte l67 =
+                          →Arranged l58
+    cte l66 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #0
-            →Read l66
+            →Read l65
+    cte l67 =
+      →Distinct GroupAggregate
+        →Differential Join %1[#0] » %0:l11[#0]
+          →Arrange (#0)
+            →Stream l11
+          →Distinct GroupAggregate
+            →Fused with Child Map/Filter/Project
+              Project: #0
+              Filter: (#2{right_col0_4} = oid_to_text(#0{oid}))
+                →Table Function unnest_array(({16661: {"16661"}, 16662: {"16662"}, 16663: {"16663"}, 16664: {"16664"}, 16944: {"16944"}, 16984: {"16984"}, 17076: {"17076"}, 20000: {"20000"}} -> oid_to_text(#1)))
+                  →Differential Cross Join %0[×] » %1:l4[×]
+                    after %1:
+                      Project: #0, #2
+                      Map: error_if_null(#1, "role \"materialize\" does not exist")
+                    →Arrange (empty key)
+                      →Distinct GroupAggregate
+                        →Fused with Child Map/Filter/Project
+                          Project: #0
+                            →Read l11
+                    →Arranged l4
     cte l68 =
-      →Differential Join %0:l67[#0] » %1[#0]
+      →Differential Join %0:l66[#0] » %1:l67[#0]
+        →Arranged l66
         →Arranged l67
-        →Distinct GroupAggregate
-          →Stream l12
     cte l69 =
-      →Differential Join %0:l66[#0] » %1[#0]
+      →Differential Join %0:l65[#0] » %1[#0]
         →Arrange (#0)
-          →Stream l66
+          →Stream l65
         →Arrange (#0)
           →Union
             →Fused with Child Map/Filter/Project
@@ -7779,55 +7779,35 @@ Explained Query:
                   →Negate Diffs
                     →Stream l68
                   →Unarranged Raw Stream
-                    →Arranged l67
+                    →Arranged l66
     cte l70 =
       →Distinct GroupAggregate
         →Fused with Child Map/Filter/Project
           Project: #1
             →Read l69
     cte l71 =
-      →Accumulable GroupAggregate
-        Simple aggregates: any((#0{grantee} = #1{right_col0_2}))
-        Key:
-          Project: #0
-        →Differential Cross Join %0:l70[×] » %1:l12[×]
-          →Arrange (empty key)
-            →Arranged l70
-          →Arrange (empty key)
-            →Stream l12
-    cte l72 =
-      →Union
-        →Unarranged Raw Stream
-          →Arranged l71
-        →Map/Filter/Project
-          Project: #0, #1
-          Map: false
-            →Consolidating Union
-              →Negate Diffs
-                →Fused with Child Map/Filter/Project
-                  Project: #0
-                    →Arranged l71
-                      Key: (#0)
-              →Unarranged Raw Stream
-                →Arranged l70
+      →Differential Join %0:l70[#0] » %1:l67[#0]
+        →Arranged l70
+        →Arranged l67
   →Return
-    →Differential Join %1[#0] » %0:l69[#1]
-      after %0:
-        Project: #2, #0, #3..=#8
-        Filter: (#9 OR #1)
+    →Differential Join %0:l69[#1] » %1[#0]
+      after %1:
+        Project: #1, #0, #2..=#7
+        Filter: (#8 OR #9)
       →Arrange (#1)
         →Stream l69
       →Arrange (#0)
         →Union
-          →Stream l72
+          →Fused with Child Map/Filter/Project
+            Project: #0, #1
+            Map: true
+              →Read l71
           →Map/Filter/Project
             Project: #0, #1
-            Map: null
+            Map: false
               →Consolidating Union
                 →Negate Diffs
-                  →Fused with Child Map/Filter/Project
-                    Project: #0
-                      →Read l72
+                  →Stream l71
                 →Unarranged Raw Stream
                   →Arranged l70
 
