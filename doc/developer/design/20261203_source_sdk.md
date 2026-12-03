@@ -451,7 +451,9 @@ source's resume point until upstream retention runs out, so it is left as an ope
 Connector panics would abort clusterd, because Materialize's panic handler aborts the process
 (`src/ore/src/panic.rs`). The adapter polls connector futures under
 `mz_ore::future::FutureExt::ore_catch_unwind` (`src/ore/src/future.rs:91-96`) and treats a panic as
-an internal error.
+an internal error, and `ConnectorContext::spawn` catches panics in the tasks it starts
+(`src/storage-types/tests/sdk_connector_isolation.rs`). Tasks that a connector's client libraries
+spawn with `tokio::spawn` run outside both, so a panic in one still aborts the process.
 
 #### v1.1 changes and why
 
