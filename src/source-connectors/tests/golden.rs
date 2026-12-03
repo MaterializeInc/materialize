@@ -71,6 +71,11 @@ fn conclude(path: &Path, golden: Option<&Value>, current: &Value, problems: Vec<
     }
     if rewrite() {
         write(path, current);
+    } else if golden.is_none() {
+        panic!(
+            "{} does not exist yet. Rerun with REWRITE=1 to create it, and commit it.",
+            path.display()
+        );
     } else {
         panic!(
             "{} is out of date. The change is compatible: rerun with REWRITE=1 to bless it.",
