@@ -2284,8 +2284,8 @@ NULL NULL
 # `lag`/`lead` take three arguments. Constant `offset` and `default` arguments
 # are hoisted into the aggregate function (printed inside its brackets), so
 # they are not packed into every row the window `Reduce` arranges. A NULL
-# `offset`, a container `default`, or a non-constant `offset` or `default`
-# keeps all three arguments in a per-row record.
+# `offset`, or a non-constant `offset` or `default`, keeps all three arguments
+# in a per-row record.
 
 statement ok
 CREATE TABLE t_enc(x int, y int);
@@ -2522,7 +2522,7 @@ CREATE TABLE t_rec(a int NOT NULL, j jsonb);
 statement ok
 INSERT INTO t_rec VALUES (1, '{"k": 1}'), (3, '[]');
 
-# A container default (a record, or a jsonb object) stays per row, see `ConstantLagLeadArgs::new`.
+# Container defaults are hoisted too, here a record and a jsonb object.
 query T multiline
 EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
 SELECT lag(ROW(a, a), 1, ROW(NULL::int, 5)) OVER (ORDER BY a), lag(j, 1, '{}') OVER (ORDER BY a) FROM t_rec
@@ -2531,7 +2531,7 @@ Explained Query:
   Project (#4, #3)
     Map (record_get[0](#1), record_get[0](#2), record_get[1](#2))
       FlatMap unnest_list(#0{fused_value_window_func})
-        Reduce aggregates=[fused_value_window_func[lag[order_by=[#0{a} asc nulls_last]], lag[order_by=[#0{a} asc nulls_last]] order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(row(#1{j}, 1, {}), row(row(#0{a}, #0{a}), 1, [null, 5]))), #0{a}))]
+        Reduce aggregates=[fused_value_window_func[lag[offset=1, default={}, order_by=[#0{a} asc nulls_last]], lag[offset=1, default=[null, 5], order_by=[#0{a} asc nulls_last]] order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(#1{j}, row(#0{a}, #0{a}))), #0{a}))]
           ReadStorage materialize.public.t_rec
 
 Source materialize.public.t_rec
@@ -2540,8 +2540,9 @@ Target cluster: quickstart
 
 EOF
 
-# The record default over a unique input, where `on_unique` turns the call into a scalar expression around the
-# default. The default's first field is NULL, and the value's type declares that field NOT NULL.
+# The record default over a unique input, where `on_unique` turns the call into a scalar expression around a literal
+# of the default. The default's first field is NULL, and the value's type declares that field NOT NULL, so the literal
+# needs the default's own type.
 query IT
 SELECT a, (lag(ROW(a, a), 1, ROW(NULL::int, 5)) OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT DISTINCT a FROM t_rec) ORDER BY a
 ----
@@ -2578,7 +2579,14 @@ SELECT a, (lag(j, 1, '1') OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT a
 1  1
 3  1
 
-# An array default stays per row, a range default is hoisted.
+# Records nested in a list and in an array, and a jsonb object, through the `on_unique` of fused calls.
+query ITTT
+SELECT a, (lag(LIST[ROW(a)], 1, LIST[ROW(NULL::int)]) OVER (PARTITION BY a ORDER BY a))::text, (lag(ARRAY[ROW(a)], 1, ARRAY[ROW(NULL::int)]) OVER (PARTITION BY a ORDER BY a))::text, (lag(j, 1, '{"k": null}') OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT a, min(j::text)::jsonb AS j FROM t_rec GROUP BY a) ORDER BY a
+----
+1  {()}  {()}  {"k":null}
+3  {()}  {()}  {"k":null}
+
+# Array and range defaults are hoisted.
 query T multiline
 EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
 SELECT lag(ARRAY[a], 1, ARRAY[0]) OVER (ORDER BY a), lag(int4range(a, a + 1), 1, '[0,1)') OVER (ORDER BY a) FROM t_rec
@@ -2587,7 +2595,7 @@ Explained Query:
   Project (#4, #3)
     Map (record_get[0](#1), record_get[0](#2), record_get[1](#2))
       FlatMap unnest_list(#0{fused_value_window_func})
-        Reduce aggregates=[fused_value_window_func[lag[offset=1, default=[0,1), order_by=[#0{a} asc nulls_last]], lag[order_by=[#0{a} asc nulls_last]] order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(int4range(#0{a}, (#0{a} + 1), "[)"), row(array[#0{a}], 1, {0}))), #0{a}))]
+        Reduce aggregates=[fused_value_window_func[lag[offset=1, default=[0,1), order_by=[#0{a} asc nulls_last]], lag[offset=1, default={0}, order_by=[#0{a} asc nulls_last]] order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(int4range(#0{a}, (#0{a} + 1), "[)"), array[#0{a}])), #0{a}))]
           ReadStorage materialize.public.t_rec
 
 Source materialize.public.t_rec

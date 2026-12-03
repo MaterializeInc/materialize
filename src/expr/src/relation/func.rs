@@ -29,8 +29,8 @@ use mz_repr::adt::numeric::{self, Numeric, NumericMaxScale};
 use mz_repr::adt::regex::{Regex as ReprRegex, RegexCompilationError};
 use mz_repr::adt::timestamp::{CheckedTimestamp, TimestampLike};
 use mz_repr::{
-    ColumnName, Datum, Diff, ReprColumnType, ReprRelationType, Row, RowArena, RowPacker, SharedRow,
-    SqlColumnType, SqlRelationType, SqlScalarType, StableRow, datum_size,
+    ColumnName, Datum, Diff, ReprColumnType, ReprRelationType, ReprScalarType, Row, RowArena,
+    RowPacker, SharedRow, SqlColumnType, SqlRelationType, SqlScalarType, StableRow, datum_size,
 };
 use num::{CheckedAdd, Integer, Signed, ToPrimitive};
 use ordered_float::OrderedFloat;
@@ -785,14 +785,16 @@ fn lag_lead_arg_unwrapper<'a>(
     temp_storage: &'a RowArena,
     constant_args: &Option<ConstantLagLeadArgs>,
 ) -> impl Fn(Datum<'a>) -> (Datum<'a>, Datum<'a>, Datum<'a>) {
-    let constants = constant_args
-        .as_ref()
-        .map(|ConstantLagLeadArgs { offset, default }| {
+    let constants = constant_args.as_ref().map(
+        |ConstantLagLeadArgs {
+             offset, default, ..
+         }| {
             (
                 Datum::Int32(*offset),
                 temp_storage.make_datum(|packer| packer.push(default.unpack_first())),
             )
-        });
+        },
+    );
     move |encoded_args| match constants {
         Some((offset, default)) => (encoded_args, offset, default),
         None => {
@@ -1967,56 +1969,27 @@ pub struct ConstantLagLeadArgs {
     pub(crate) offset: i32,
     /// The `default` argument, as a single-datum row.
     pub(crate) default: StableRow,
+    /// The type of `default`. A literal of `default` needs this type: the `value`
+    /// argument's type can declare a record field NOT NULL where `default` holds a
+    /// NULL, and a literal of that type fails typechecking.
+    pub(crate) default_type: ReprScalarType,
 }
 
 impl ConstantLagLeadArgs {
-    /// Returns the hoisted form of a constant `offset` and `default`, or `None`
-    /// if they must stay in the per-row record.
+    /// Returns the hoisted form of a constant `offset` and a constant `default` of
+    /// type `default_type`, or `None` if they must stay in the per-row record.
     ///
     /// A NULL `offset`, which makes every result NULL, stays per row, because it
-    /// is too rare to be worth an optional field. A container `default` (a
-    /// record, list, array or map) stays per row, because a hoisted `default` is
-    /// typed as the `value` argument's type (for example in
-    /// `AggregateExpr::on_unique`), and a container can hold a NULL where that
-    /// type declares a record field non-nullable.
-    pub fn new(offset: Datum, default: Datum) -> Option<Self> {
+    /// is too rare to be worth an optional field.
+    pub fn new(offset: Datum, default: Datum, default_type: ReprScalarType) -> Option<Self> {
         let Datum::Int32(offset) = offset else {
             return None;
         };
-        // No wildcard arm, so that a new container variant of `Datum` has to be classified here.
-        match default {
-            Datum::List(_) | Datum::Array(_) | Datum::Map(_) => None,
-            Datum::False
-            | Datum::True
-            | Datum::Int16(_)
-            | Datum::Int32(_)
-            | Datum::Int64(_)
-            | Datum::UInt8(_)
-            | Datum::UInt16(_)
-            | Datum::UInt32(_)
-            | Datum::UInt64(_)
-            | Datum::Float32(_)
-            | Datum::Float64(_)
-            | Datum::Date(_)
-            | Datum::Time(_)
-            | Datum::Timestamp(_)
-            | Datum::TimestampTz(_)
-            | Datum::Interval(_)
-            | Datum::Bytes(_)
-            | Datum::String(_)
-            | Datum::Numeric(_)
-            | Datum::JsonNull
-            | Datum::Uuid(_)
-            | Datum::MzTimestamp(_)
-            | Datum::Range(_)
-            | Datum::MzAclItem(_)
-            | Datum::AclItem(_)
-            | Datum::Dummy
-            | Datum::Null => Some(ConstantLagLeadArgs {
-                offset,
-                default: StableRow(Row::pack([default])),
-            }),
-        }
+        Some(ConstantLagLeadArgs {
+            offset,
+            default: StableRow(Row::pack([default])),
+            default_type,
+        })
     }
 }
 
@@ -3021,6 +2994,9 @@ impl AggregateFunc {
     /// `offset`, a NULL `value` at the target row, or a NULL `default` past the
     /// partition's bounds yields NULL. (The type is nullable even where none of
     /// these can be NULL.)
+    ///
+    /// TODO(SQL-974): Also account for the `default`'s type, which can declare a
+    /// record field nullable that the `value`'s type declares NOT NULL.
     fn lag_lead_output_type_inner_from_encoded_args(
         encoded_args_type: &SqlScalarType,
         constant_args: Option<&ConstantLagLeadArgs>,
@@ -3514,7 +3490,10 @@ where
                 let order_by = order_by.iter().map(|col| self.child(col));
                 f.write_str(name)?;
                 f.write_str("[")?;
-                if let Some(ConstantLagLeadArgs { offset, default }) = constant_args {
+                if let Some(ConstantLagLeadArgs {
+                    offset, default, ..
+                }) = constant_args
+                {
                     f.write_str("offset=")?;
                     self.mode.humanize_datum(Datum::Int32(*offset), f)?;
                     f.write_str(", default=")?;

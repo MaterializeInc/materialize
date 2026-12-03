@@ -1407,8 +1407,12 @@ impl HirScalarExpr {
                 let mut default = default.clone();
                 default.reduce(column_types);
                 let hoisted = match (offset.as_literal(), default.as_literal()) {
-                    (Some(Ok(offset)), Some(Ok(default))) => {
-                        mz_expr::ConstantLagLeadArgs::new(offset, default)
+                    (Some(Ok(offset)), Some(Ok(default_datum))) => {
+                        mz_expr::ConstantLagLeadArgs::new(
+                            offset,
+                            default_datum,
+                            default.typ(column_types).scalar_type,
+                        )
                     }
                     _ => None,
                 };

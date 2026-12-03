@@ -2082,6 +2082,9 @@
       "default": {
         "TYPENAME": "StableRow"
       },
+      "default_type": {
+        "TYPENAME": "ReprScalarType"
+      },
       "offset": "I32"
     }
   },
