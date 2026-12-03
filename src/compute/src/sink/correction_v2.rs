@@ -1918,21 +1918,37 @@ impl<D: Data> Chunk<D> {
 
 /// Builder that mints fixed-size [`Chunk`]s from a stream of updates.
 ///
-/// Updates accumulate in one body, which is minted into a chunk as soon as it reports itself at
-/// capacity, so every chunk is a single, predictably sized body. Minting a spilled body leaves
-/// the typed allocation in place, so a builder that mints many chunks grows one allocation once.
+/// Updates accumulate in one body, which is minted into a chunk once the next update might not
+/// fit in [`CHUNK_BYTES`], so every chunk is a single, predictably sized body. Minting a spilled
+/// body leaves the typed allocation in place, so a builder that mints many chunks grows one
+/// allocation once.
 struct ChunkBuilder<D: Data> {
     /// The updates pushed since the last mint.
     current: ColumnBody<(D, Timestamp, Diff)>,
+    /// The serialized length of `current`, as of the last push.
+    len: usize,
+    /// The most a single push has grown a body's serialized length.
+    max_step: usize,
     /// The generational depth minted chunks carry.
     depth: u8,
 }
+
+/// The serialized size chunks are filled to.
+///
+/// A chunk takes a slot in the buffer pool's 2 MiB size class, whose slots are backed by one huge
+/// page each, so a chunk costs 2 MiB of RAM whatever its payload. Without spill the body is a
+/// heap allocation in the allocator's 2 MiB size class. Shipping at 90% of this, the threshold
+/// the columnar batcher uses, left about 10% of a spilled correction buffer's resident memory
+/// unused on staging.
+const CHUNK_BYTES: usize = 2 << 20;
 
 impl<D: Data> ChunkBuilder<D> {
     /// A builder whose chunks are minted at the given generational depth.
     fn at_depth(depth: u8) -> Self {
         Self {
             current: Default::default(),
+            len: 0,
+            max_step: 0,
             depth,
         }
     }
@@ -1950,10 +1966,18 @@ impl<D: Data> ChunkBuilder<D> {
         ColumnBody<(D, Timestamp, Diff)>: PushInto<T>,
     {
         PushInto::push_into(&mut self.current, item);
-        // The ship test walks the body's slice lengths, so it costs per push, not per byte.
-        self.current
-            .at_capacity()
-            .then(|| Chunk::mint(&mut self.current, self.depth))
+        // Measuring the length walks the body's slice lengths, so it costs per push, not per
+        // byte. An update wider than any before it can still carry a chunk past `CHUNK_BYTES`,
+        // into the next size class.
+        let len = self.current.length_in_bytes();
+        self.max_step = self.max_step.max(len - self.len);
+        self.len = len;
+        if len + self.max_step > CHUNK_BYTES {
+            self.len = 0;
+            Some(Chunk::mint(&mut self.current, self.depth))
+        } else {
+            None
+        }
     }
 
     /// Mint the updates pushed since the last mint, if any.
@@ -2209,6 +2233,34 @@ mod tests {
             expected += 1;
         }
         assert_eq!(expected, count);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow: filling a chunk needs tens of thousands of updates
+    fn chunks_fill_to_the_size_class() {
+        let mut builder = ChunkBuilder::<String>::at_depth(0);
+        let mut chunks = Vec::new();
+        for t in 0..300_000_u64 {
+            // Widths vary between pushes, as row widths do.
+            let d = "x".repeat(usize::try_from(t % 64).expect("fits"));
+            chunks.extend(builder.push(&(d, Timestamp::new(t), Diff::ONE)));
+        }
+        assert!(
+            chunks.len() > 2,
+            "expected several chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            let bytes = chunk.body_words * std::mem::size_of::<u64>();
+            assert!(
+                bytes <= CHUNK_BYTES,
+                "chunk of {bytes} bytes overflows the size class"
+            );
+            assert!(
+                bytes > CHUNK_BYTES - CHUNK_BYTES / 100,
+                "chunk of {bytes} bytes leaves more than 1% of the size class unused",
+            );
+        }
     }
 
     impl DataBytes for String {
