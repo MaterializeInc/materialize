@@ -20,20 +20,20 @@ import re
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from textwrap import dedent
 from typing import Any
 
 import aiohttp
-import confluent_kafka  # type: ignore
+import confluent_kafka
 import psycopg
 import pymysql
-from confluent_kafka import KafkaError  # type: ignore
-from confluent_kafka.schema_registry import SchemaRegistryClient  # type: ignore
-from confluent_kafka.schema_registry.avro import AvroSerializer  # type: ignore
-from confluent_kafka.serialization import (  # type: ignore
+from confluent_kafka import KafkaError
+from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroSerializer
+from confluent_kafka.serialization import (
     MessageField,
     SerializationContext,
 )
@@ -56,7 +56,7 @@ _reference_connections = threading.local()
 
 
 @contextmanager
-def reuse_reference_connections() -> Iterator[None]:
+def reuse_reference_connections() -> Generator[None]:
     """Reuse reference connections in this thread and close them on exit."""
     previous = getattr(_reference_connections, "scope", None)
     with ExitStack() as stack:
@@ -74,7 +74,7 @@ def _connection_open(conn: Any) -> bool:
 @contextmanager
 def _reference_connection(
     key: tuple[str, int, str], connect: Callable[[], Any]
-) -> Iterator[Any]:
+) -> Generator[Any]:
     with ExitStack() as temporary:
         stack, connections = getattr(_reference_connections, "scope", None) or (
             temporary,

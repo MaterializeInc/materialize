@@ -44,18 +44,50 @@ _shtab_mzcompose_web_option_strings=(-h --help)
 _shtab_mzcompose_completion_option_strings=(-h --help)
 _shtab_mzcompose_option_strings=(-h --help --mz-quiet --find --preserve-ports --project-name --host-network --sanity-restart-mz --ignore-docker-version --dev --release --optimized --coverage --sanitizer --arch --image-registry --image-prefix)
 
-
+_shtab_mzcompose_build_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_config_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_cp_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_create_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_down_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_events_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_exec_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_images_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_kill_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_logs_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_pause_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_port_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_ps_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_pull_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_push_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_restart_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_rm_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_run_pos_0_COMPGEN=_mzcompose_workflows
+_shtab_mzcompose_run_pos_1_COMPGEN=_mzcompose_workflow_options
+_shtab_mzcompose_scale_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_start_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_stop_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_sql_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_top_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_unpause_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_up_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose_web_pos_0_COMPGEN=_mzcompose_services
+_shtab_mzcompose___find_COMPGEN=_mzcompose_compositions
 
 _shtab_mzcompose_completion_pos_0_choices=(bash zsh tcsh fish powershell)
 _shtab_mzcompose_pos_0_choices=(build config cp create describe ls list description down events exec gen-shortcuts help images kill list-compositions list-workflows logs pause port ps pull push restart rm run scale start stop sql top unpause up web completion)
 _shtab_mzcompose___sanitizer_choices=(address hwaddress cfi thread leak undefined none)
+_shtab_mzcompose___arch_choices=(x86_64 aarch64)
 
+_shtab_mzcompose_build_pos_0_nargs=...
 _shtab_mzcompose_build__h_nargs=0
 _shtab_mzcompose_build___help_nargs=0
+_shtab_mzcompose_config_pos_0_nargs=...
 _shtab_mzcompose_config__h_nargs=0
 _shtab_mzcompose_config___help_nargs=0
+_shtab_mzcompose_cp_pos_0_nargs=...
 _shtab_mzcompose_cp__h_nargs=0
 _shtab_mzcompose_cp___help_nargs=0
+_shtab_mzcompose_create_pos_0_nargs=...
 _shtab_mzcompose_create__h_nargs=0
 _shtab_mzcompose_create___help_nargs=0
 _shtab_mzcompose_describe__h_nargs=0
@@ -66,51 +98,69 @@ _shtab_mzcompose_list__h_nargs=0
 _shtab_mzcompose_list___help_nargs=0
 _shtab_mzcompose_description__h_nargs=0
 _shtab_mzcompose_description___help_nargs=0
+_shtab_mzcompose_down_pos_0_nargs=...
 _shtab_mzcompose_down__h_nargs=0
 _shtab_mzcompose_down___help_nargs=0
+_shtab_mzcompose_events_pos_0_nargs=...
 _shtab_mzcompose_events__h_nargs=0
 _shtab_mzcompose_events___help_nargs=0
 _shtab_mzcompose_exec__h_nargs=0
 _shtab_mzcompose_exec___help_nargs=0
 _shtab_mzcompose_gen_shortcuts__h_nargs=0
 _shtab_mzcompose_gen_shortcuts___help_nargs=0
+_shtab_mzcompose_images_pos_0_nargs=...
 _shtab_mzcompose_images__h_nargs=0
 _shtab_mzcompose_images___help_nargs=0
+_shtab_mzcompose_kill_pos_0_nargs=...
 _shtab_mzcompose_kill__h_nargs=0
 _shtab_mzcompose_kill___help_nargs=0
 _shtab_mzcompose_list_compositions__h_nargs=0
 _shtab_mzcompose_list_compositions___help_nargs=0
 _shtab_mzcompose_list_workflows__h_nargs=0
 _shtab_mzcompose_list_workflows___help_nargs=0
+_shtab_mzcompose_logs_pos_0_nargs=...
 _shtab_mzcompose_logs__h_nargs=0
 _shtab_mzcompose_logs___help_nargs=0
+_shtab_mzcompose_pause_pos_0_nargs=...
 _shtab_mzcompose_pause__h_nargs=0
 _shtab_mzcompose_pause___help_nargs=0
 _shtab_mzcompose_port__h_nargs=0
 _shtab_mzcompose_port___help_nargs=0
+_shtab_mzcompose_ps_pos_0_nargs=...
 _shtab_mzcompose_ps__h_nargs=0
 _shtab_mzcompose_ps___help_nargs=0
+_shtab_mzcompose_pull_pos_0_nargs=...
 _shtab_mzcompose_pull__h_nargs=0
 _shtab_mzcompose_pull___help_nargs=0
+_shtab_mzcompose_push_pos_0_nargs=...
 _shtab_mzcompose_push__h_nargs=0
 _shtab_mzcompose_push___help_nargs=0
+_shtab_mzcompose_restart_pos_0_nargs=...
 _shtab_mzcompose_restart__h_nargs=0
 _shtab_mzcompose_restart___help_nargs=0
+_shtab_mzcompose_rm_pos_0_nargs=...
 _shtab_mzcompose_rm__h_nargs=0
 _shtab_mzcompose_rm___help_nargs=0
+_shtab_mzcompose_run_pos_1_nargs=...
+_shtab_mzcompose_scale_pos_0_nargs=...
 _shtab_mzcompose_scale__h_nargs=0
 _shtab_mzcompose_scale___help_nargs=0
+_shtab_mzcompose_start_pos_0_nargs=...
 _shtab_mzcompose_start__h_nargs=0
 _shtab_mzcompose_start___help_nargs=0
+_shtab_mzcompose_stop_pos_0_nargs=...
 _shtab_mzcompose_stop__h_nargs=0
 _shtab_mzcompose_stop___help_nargs=0
 _shtab_mzcompose_sql__h_nargs=0
 _shtab_mzcompose_sql___help_nargs=0
 _shtab_mzcompose_sql___mz_system_nargs=0
+_shtab_mzcompose_top_pos_0_nargs=...
 _shtab_mzcompose_top__h_nargs=0
 _shtab_mzcompose_top___help_nargs=0
+_shtab_mzcompose_unpause_pos_0_nargs=...
 _shtab_mzcompose_unpause__h_nargs=0
 _shtab_mzcompose_unpause___help_nargs=0
+_shtab_mzcompose_up_pos_0_nargs=...
 _shtab_mzcompose_up__h_nargs=0
 _shtab_mzcompose_up___help_nargs=0
 _shtab_mzcompose_web__h_nargs=0
@@ -130,6 +180,136 @@ _shtab_mzcompose___release_nargs=0
 _shtab_mzcompose___optimized_nargs=0
 _shtab_mzcompose___coverage_nargs=0
 
+
+# Custom Preamble
+
+_mzcompose_candidates() {
+  local kind=$1 find= project= workflow= file=mzcompose.py
+  shift
+  while [ $# -gt 0 ]; do
+    # bash splits `--find=X` into the words `--find`, `=` and `X`.
+    case $1 in
+      --find) [ "${2-}" = = ] && shift; find=${2-} ;;
+      --project-name) [ "${2-}" = = ] && shift; project=${2-} ;;
+      run) [ -z "$workflow" ] && workflow=${2-} ;;
+    esac
+    shift
+  done
+  [ -n "$find" ] && file=$top/$(git -C "$top" ls-files --cached --others --exclude-standard -- "*/$find/mzcompose.py")
+  case $kind in
+    compositions)
+      git -C "$top" ls-files --cached --others --exclude-standard -- '*/mzcompose.py' ':(exclude)misc/python' |
+        sed -e 's|/mzcompose\.py$||' -e 's|.*/||' ;;
+    workflows)
+      sed -n 's/^def workflow_\([A-Za-z0-9_]*\).*/\1/p' "$file" | tr _ - ;;
+    options)
+      python3 -I -c '# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+"""Prints the options that workflow $2 of the mzcompose.py file $1 adds.
+
+Shell completion runs this on a keypress, so it reads the source instead of
+importing it: importing a composition took up to 1.8 s, and some workflows run
+commands before they parse their arguments. It finds the `add_argument` calls
+in the workflow and in the functions of the same file that it calls.
+
+The completion script embeds this file, because running the copy in the
+checkout being completed would execute that checkout'"'"'s code on Tab.
+"""
+
+import ast
+import sys
+
+
+def main() -> None:
+    path, workflow = sys.argv[1:]
+    with open(path) as f:
+        functions = {
+            node.name: node
+            for node in ast.parse(f.read()).body
+            if isinstance(node, ast.FunctionDef)
+        }
+    todo = [f"workflow_{workflow.replace('"'"'-'"'"', '"'"'_'"'"')}"]
+    seen: set[str] = set()
+    while todo:
+        name = todo.pop()
+        if name in seen or name not in functions:
+            continue
+        seen.add(name)
+        for node in ast.walk(functions[name]):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                todo.append(node.func.id)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument"
+            ):
+                negatable = any(
+                    k.arg == "action"
+                    and ast.unparse(k.value).endswith("BooleanOptionalAction")
+                    for k in node.keywords
+                )
+                for arg in node.args:
+                    option = arg.value if isinstance(arg, ast.Constant) else None
+                    if isinstance(option, str) and option.startswith("-"):
+                        print(option)
+                        if negatable and option.startswith("--"):
+                            print(f"--no-{option[2:]}")
+
+
+if __name__ == "__main__":
+    main()
+' "$file" "$workflow" ;;
+    services)
+      docker ps --all --filter "label=com.docker.compose.project=${project:-${find:-${PWD##*/}}}" \
+        --format '{{.Label "com.docker.compose.service"}}' | sort -u ;;
+  esac
+}
+
+
+_mzcompose_services() {
+  local cur=$1 candidate
+  set -- "${COMP_WORDS[@]}"
+  while IFS= read -r candidate; do
+    [[ $candidate == "$cur"* ]] && printf '%q\n' "$candidate"
+  done < <({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates services "$@"; } 2>/dev/null)
+}
+
+
+_mzcompose_workflows() {
+  local cur=$1 candidate
+  set -- "${COMP_WORDS[@]}"
+  while IFS= read -r candidate; do
+    [[ $candidate == "$cur"* ]] && printf '%q\n' "$candidate"
+  done < <({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates workflows "$@"; } 2>/dev/null)
+}
+
+
+_mzcompose_workflow_options() {
+  local cur=$1 candidate
+  set -- "${COMP_WORDS[@]}"
+  while IFS= read -r candidate; do
+    [[ $candidate == "$cur"* ]] && printf '%q\n' "$candidate"
+  done < <({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates options "$@"; } 2>/dev/null)
+}
+
+
+_mzcompose_compositions() {
+  local cur=$1 candidate
+  set -- "${COMP_WORDS[@]}"
+  while IFS= read -r candidate; do
+    [[ $candidate == "$cur"* ]] && printf '%q\n' "$candidate"
+  done < <({ top=$(git -C "$(dirname "$(command -v "$1")")" rev-parse --show-toplevel); _mzcompose_candidates compositions "$@"; } 2>/dev/null)
+}
+
+# End Custom Preamble
 
 # $1=COMP_WORDS[1]
 _shtab_compgen_files() {
@@ -216,7 +396,7 @@ _shtab_mzcompose() {
     local this_word="${COMP_WORDS[$word_index]}"
 
     if [[ $pos_only = 1 || " $this_word " != " -- " ]]; then
-      if [[ -n $sub_parsers && " ${sub_parsers[@]} " == *" $this_word "* ]]; then
+      if [[ $current_action_is_positional = true && -n $sub_parsers && " ${sub_parsers[@]} " == *" $this_word "* ]]; then
         # valid subcommand: add it to the prefix & reset the current action
         prefix="${prefix}_$(_shtab_replace_nonword $this_word)"
         _set_parser_defaults
@@ -253,6 +433,9 @@ _shtab_mzcompose() {
     # optional argument started: use option strings
     while IFS= read -r line; do COMPREPLY+=("$line"); done < <(
       compgen -W "${current_option_strings[*]}" -- "$completing_word")
+    [[ $current_action_nargs == *... && -n $current_action_compgen ]] &&
+      while IFS= read -r line; do COMPREPLY+=("$line"); done < <(
+        "$current_action_compgen" "$completing_word")
   elif [[ "$previous_word" =~ ^[0-9\&]*[\<\>]\>?$ ]]; then
     # handle redirection operators
     compopt -o filenames 2>/dev/null || : # bash>=4

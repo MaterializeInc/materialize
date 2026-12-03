@@ -129,7 +129,9 @@ const plugins = [
   react(),
   babel({
     plugins: ["@emotion"],
-    presets: ["jotai/babel/preset"],
+    // The preset only labels atoms created by jotai imports, so name the
+    // `loadable` helper from `~/jotai`.
+    presets: [["jotai-babel/preset", { customAtomNames: ["loadable"] }]],
   }),
 ];
 

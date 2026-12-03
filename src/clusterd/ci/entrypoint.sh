@@ -33,9 +33,12 @@ fi
 
 # In Kubernetes, /tmp is an emptyDir private to this container that outlives
 # its restarts. Remove SSH private keys left behind by a process killed
-# mid-connect. The pattern matches ssh-util's `tempfile` key directories.
+# mid-connect, and the CA bundle that every start with
+# `--additional-trust-bundle` writes and keeps. The patterns match the
+# `tempfile` names in ssh-util and tls-util.
 if [ "${KUBERNETES_SERVICE_HOST:-}" ]; then
     rm -rf /tmp/ssh-tunnel-key??????
+    rm -f /tmp/mz-trust-bundle-??????.pem
 fi
 
 # Falsy values match is_truthy in src/materialized/ci/entrypoint.sh.

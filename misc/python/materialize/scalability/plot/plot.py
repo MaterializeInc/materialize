@@ -171,7 +171,7 @@ def plot_duration_by_endpoints_for_workload(
 
             durations.append(df_details_of_concurrency.get_wallclock_values())
 
-            legend.append(concurrency)
+            legend.append(str(concurrency))
 
         _plot_distribution(plot, data=durations, labels=legend, plot_type=plot_type)
 

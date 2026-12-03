@@ -35,13 +35,14 @@ spec:
       {{- if .Values.operator.args.enableUserNamespaces }}
       hostUsers: false
       {{- end }}
-      # On SIGTERM the operator releases its leadership lease, then keeps
-      # serving the conversion webhook for a few seconds while Kubernetes
-      # removes it from the webhook service's endpoints, then drains the
-      # in-flight conversion requests. Those steps run in sequence and are
-      # individually bounded in the binary, adding up to 15 seconds. This is
-      # set explicitly, rather than left to the Kubernetes default, so that the
-      # budget the binary assumes cannot drift away from what it is given.
+      # On SIGTERM the operator finishes its in-flight reconciliations and
+      # releases its leadership lease, then keeps serving the conversion
+      # webhook for a few seconds while Kubernetes removes it from the webhook
+      # service's endpoints, then drains the in-flight conversion requests.
+      # Those steps run in sequence and are individually bounded in the
+      # binary, adding up to 20 seconds. This is set explicitly, rather than
+      # left to the Kubernetes default, so that the budget the binary assumes
+      # cannot drift away from what it is given.
       terminationGracePeriodSeconds: 30
       {{- if .Values.operator.nodeSelector }}
       nodeSelector:

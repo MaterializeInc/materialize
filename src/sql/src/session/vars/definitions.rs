@@ -1940,7 +1940,7 @@ feature_flags!(
     {
         name: enable_jq,
         desc: "the jq function",
-        default: true,
+        default: false,
         enable_for_item_parsing: true,
     },
     {

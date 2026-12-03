@@ -17,7 +17,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Sequence
 from time import sleep
-from typing import TypeVar
+from typing import Any, TypeVar
 from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
@@ -277,7 +277,7 @@ def environment(args: argparse.Namespace):
 
     backend_secret_name = f"materialize-backend-{environment_id}"
 
-    resources = [
+    resources: list[dict[str, Any]] = [
         {
             "apiVersion": "v1",
             "kind": "Secret",

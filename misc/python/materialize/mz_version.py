@@ -46,7 +46,9 @@ class TypedVersionBase(Version):
         return cls.parse(version, drop_dev_suffix=drop_dev_suffix)
 
     @classmethod
-    def parse(cls: type[T], version: str, drop_dev_suffix: bool = False) -> T:
+    def parse(
+        cls: type[T], version: str, drop_dev_suffix: bool = False
+    ) -> T:  # ty: ignore[incompatible-method-override]
         """Parses a version string with prefix, for example: v0.45.0-dev (f01773cb1) or v0.115.0-dev.0"""
         expected_prefix = cls.get_prefix()
         if not version.startswith(expected_prefix):

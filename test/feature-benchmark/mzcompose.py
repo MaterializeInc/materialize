@@ -173,6 +173,8 @@ def run_one_scenario(
     scenario_class: type[Scenario],
     args: argparse.Namespace,
     first_run: bool,
+    *,
+    other_first: bool = False,
 ) -> BenchmarkScenarioResult:
     scenario_name = scenario_class.__name__
     print(f"--- Now benchmarking {scenario_name} ...")
@@ -186,10 +188,9 @@ def run_one_scenario(
 
     common_seed = round(time.time())
 
-    early_abort = False
-
     instances = ["this"] if args.skip_other else ["this", "other"]
-    for mz_id, instance in enumerate(instances):
+    measurements = {}
+    for mz_id, instance in enumerate(reversed(instances) if other_first else instances):
         balancerd, tag, size, params = (
             (
                 args.this_balancerd,
@@ -322,30 +323,33 @@ def run_one_scenario(
                 print(
                     f"Skipping scenario {scenario_class} not supported in version {mz_version}"
                 )
-                early_abort = True
             else:
                 aggregations = benchmark.run()
-                scenario_version = benchmark.create_scenario_instance().version()
-                result.set_scenario_version(scenario_version)
-                for aggregation, metric in zip(aggregations, result.metrics):
-                    assert (
-                        aggregation.measurement_type == metric.measurement_type
-                        or aggregation.measurement_type is None
-                    ), f"Aggregation contains {aggregation.measurement_type} but metric contains {metric.measurement_type} as measurement type"
-                    metric.append_point(
-                        aggregation.aggregate(),
-                        aggregation.unit(),
-                        aggregation.name(),
-                    )
+                measurements[instance] = (
+                    benchmark.create_scenario_instance().version(),
+                    aggregations,
+                )
 
         c.kill("cockroach", "materialized", "clusterd", "testdrive")
         c.rm("cockroach", "materialized", "clusterd", "testdrive")
         c.rm_volumes("mzdata")
 
-        if early_abort:
+        if instance not in measurements:
             result.empty()
-            break
+            return result
 
+    # Report points are positional: current first, even when measured second.
+    for instance in instances:
+        scenario_version, aggregations = measurements[instance]
+        result.set_scenario_version(scenario_version)
+        for aggregation, metric in zip(aggregations, result.metrics):
+            assert (
+                aggregation.measurement_type == metric.measurement_type
+                or aggregation.measurement_type is None
+            ), f"Aggregation contains {aggregation.measurement_type} but metric contains {metric.measurement_type} as measurement type"
+            metric.append_point(
+                aggregation.aggregate(), aggregation.unit(), aggregation.name()
+            )
     return result
 
 
@@ -649,7 +653,9 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
         for scenario_class in scenario_classes_remaining:
             try:
-                scenario_result = run_one_scenario(c, scenario_class, args, first_run)
+                scenario_result = run_one_scenario(
+                    c, scenario_class, args, first_run, other_first=run_index > 0
+                )
             except RuntimeError as e:
                 if (
                     "No image found for commit hash" in str(e)

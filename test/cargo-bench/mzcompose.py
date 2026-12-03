@@ -43,9 +43,9 @@ from materialize import MZ_ROOT, buildkite, git, spawn
 from materialize.cargo_bench.ancestor import clamp_to_baseline
 from materialize.cargo_bench.compare import (
     CompareReport,
-    Verdict,
     compare,
     confirm,
+    failure_details,
     render_markdown,
 )
 from materialize.cargo_bench.host import describe_host
@@ -61,6 +61,7 @@ from materialize.cargo_bench.targets import (
 )
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import Composition, WorkflowArgumentParser
+from materialize.mzcompose.test_result import FailedTestExecutionError
 
 SERVICES = []
 
@@ -324,44 +325,37 @@ def loaded_image_digest(executable: Path, scratch: Path) -> str | None:
 
 
 def run_pair(
-    ancestor_bin: BuiltBench,
-    head_bin: BuiltBench,
+    first_bin: BuiltBench,
+    second_bin: BuiltBench,
     env: dict[str, str],
     home: Path,
     filter_args: list[str],
     label_suffix: str,
     header_suffix: str,
+    *,
+    baseline: str = BASELINE,
 ) -> tuple[int | None, int | None]:
-    """Run ancestor then current into `home`, returning each side's exit code on failure, else `None`.
-
-    The current side runs even when the ancestor failed, so a failure on
-    the ancestor still yields current numbers, which then show as new.
-    """
-    ancestor_rc = run_bench(
-        ancestor_bin,
-        [*filter_args, "--save-baseline", BASELINE],
+    """Save the first binary's baseline, compare the second, and return exit codes in run order."""
+    first_rc = run_bench(
+        first_bin,
+        [*filter_args, "--save-baseline", baseline],
         env,
         home,
-        "ancestor" + label_suffix,
+        baseline + label_suffix,
     )
-    # Criterion's --save-baseline leaves a `new/` copy of the ancestor run
-    # behind in addition to the baseline it saves. An id absent at HEAD would
-    # otherwise keep that copy and get reported as a HEAD result carrying the
-    # ancestor's numbers. Criterion recreates `new/` on the HEAD run and only
-    # reads `ancestor/estimates.json` and `ancestor/sample.json` for
-    # comparison, so removing it here is safe.
-    for d in home.rglob("new"):
-        if d.is_dir():
-            shutil.rmtree(d)
-    head_rc = run_bench(
-        head_bin,
-        [*filter_args, "--baseline-lenient", BASELINE],
+    # Criterion also leaves the first side's results in new/. Only the
+    # second side may populate it, including when a benchmark ID is missing.
+    for estimates in home.rglob("new/estimates.json"):
+        shutil.rmtree(estimates.parent)
+    second_rc = run_bench(
+        second_bin,
+        [*filter_args, "--baseline-lenient", baseline],
         env,
         home,
-        "current" + label_suffix,
+        ("current" if baseline == BASELINE else BASELINE) + label_suffix,
         header_suffix,
     )
-    return ancestor_rc, head_rc
+    return first_rc, second_rc
 
 
 def run_benches(
@@ -387,7 +381,7 @@ def run_benches(
     only in the ancestor is never run, since there is no HEAD result to
     compare it against.
 
-    First-pass regressions get up to four paired reruns, filtered to those IDs.
+    First-pass regressions get up to four current-first reruns, filtered to those IDs.
     A clean comparison ends confirmation. Earlier attempts remain in artifacts.
 
     `force_run` runs targets even when their binaries are identical.
@@ -458,31 +452,28 @@ def run_benches(
             current_failures.append(TargetFailure(head_target_by_key[key], head_rc))
         if ancestor_rc is not None or head_rc is not None:
             continue
-        regressed = [
-            r.id
-            for r in compare(target_home, threshold).results
-            if r.verdict == Verdict.REGRESSION
-        ]
+        regressed = compare(target_home, threshold).regressions
         if not regressed:
             continue
         # Criterion's positional filter is a regex over the full benchmark
         # id, so an anchored alternation reruns exactly the flagged ids and
         # nothing else.
-        pattern = "^(?:" + "|".join(re.escape(id) for id in regressed) + ")$"
+        pattern = "^(?:" + "|".join(re.escape(r.id) for r in regressed) + ")$"
         home = results_root / RERUN / Path(*key)
         for attempt in range(4):
             if home.exists():
                 saved = results_root / "attempts" / str(attempt) / Path(*key)
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 home.rename(saved)
-            ancestor_rc, head_rc = run_pair(
-                ancestor_bin,
+            head_rc, ancestor_rc = run_pair(
                 head_bin,
+                ancestor_bin,
                 env,
                 home,
                 [pattern],
                 f", confirming {len(regressed)} regression(s)",
                 header_suffix,
+                baseline="current",
             )
             for rc in (ancestor_rc, head_rc):
                 if rc is not None:
@@ -491,7 +482,7 @@ def run_benches(
                 current_failures.append(TargetFailure(head_target_by_key[key], head_rc))
             if ancestor_rc is not None or head_rc is not None:
                 break
-            if not compare(home, threshold).has_regressions:
+            if not compare(home, threshold, current_first=True).has_regressions:
                 break
     return ancestor_failures, current_failures, rerun_failures, identical
 
@@ -839,7 +830,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
     report = confirm(
         compare(results_root / FIRST_PASS, args.threshold),
-        compare(results_root / RERUN, args.threshold),
+        compare(results_root / RERUN, args.threshold, current_first=True),
     )
     markdown = render_report(
         ancestor,
@@ -859,13 +850,13 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     print("+++ Results")
     print(markdown)
 
-    failed = report.has_regressions or bool(current_failures) or bool(mispredicted)
+    errors = failure_details(report, len(current_failures), mispredicted)
     if buildkite.is_in_buildkite():
         title = ", ".join(shard_packages)
         retry_count = int(os.getenv("BUILDKITE_RETRY_COUNT", "0"))
         if retry_count > 0:
             title += f" (retry #{retry_count})"
-        if failed:
+        if errors:
             title += " [failed]"
         annotation = (
             f"\n\n<details><summary>{title}</summary>\n\n"
@@ -878,7 +869,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
             "--append",
         ]
         # Only failures set the shared style so passing shards preserve it.
-        if failed:
+        if errors:
             annotate_cmd.append("--style=error")
         spawn.runv(
             annotate_cmd,
@@ -901,14 +892,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         except subprocess.CalledProcessError as e:
             print(f"^^^ +++ uploading criterion reports failed: {e}")
 
-    if current_failures:
-        raise RuntimeError(
-            f"{len(current_failures)} bench target(s) failed on the current commit"
-        )
-    if report.has_regressions:
-        regressions = [r.id for r in report.results if r.verdict == Verdict.REGRESSION]
-        raise RuntimeError(f"benchmark regressions: {', '.join(regressions)}")
-    if mispredicted:
-        raise RuntimeError(
-            f"closure prefilter predicted unchanged but binaries differ: {', '.join(mispredicted)}"
+    if errors:
+        raise FailedTestExecutionError(
+            errors, error_summary="\n".join(error.message for error in errors)
         )

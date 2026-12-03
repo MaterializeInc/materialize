@@ -11,20 +11,16 @@ import { Box, BoxProps, useTheme } from "@chakra-ui/react";
 import { useAtom } from "jotai";
 import debounce from "lodash.debounce";
 import React, {
-  memo,
   PropsWithChildren,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useMemo,
   useRef,
+  useState,
 } from "react";
-import AutoSizer from "react-virtualized-auto-sizer";
-import {
-  areEqual,
-  ListChildComponentProps,
-  ListOnItemsRenderedProps,
-  VariableSizeList,
-} from "react-window";
+import { AutoSizer } from "react-virtualized-auto-sizer";
+import { List, RowComponentProps, useListCallbackRef } from "react-window";
 
 import { useFlags } from "~/hooks/useFlags";
 import { MaterializeTheme } from "~/theme";
@@ -32,8 +28,10 @@ import { MaterializeTheme } from "~/theme";
 import { JOTAI_DEBOUNCE_WAIT_MS } from "./constants";
 import heightByListItemIndex, { getTotalHeight } from "./heightByListItem";
 import HistoryOutput from "./HistoryOutput";
+import { isScrollAtBottom } from "./scrollPosition";
 import { historyIdsAtom, shellStateAtom } from "./store/shell";
 import {
+  ShellListHandle,
   ShellVirtualizedListContext,
   useShellVirtualizedList,
 } from "./useShellVirtualizedList";
@@ -56,7 +54,7 @@ function isBottomListItemInDOM(
   return overscanStopIndex - 1 >= lastListIndex;
 }
 
-const ListItem = memo(({ index, style }: ListChildComponentProps) => {
+const ListItem = ({ index, style, ariaAttributes }: RowComponentProps) => {
   const [historyIds] = useAtom(historyIdsAtom);
   const listItemRef = useRef<HTMLDivElement | null>(null);
   const { colors } = useTheme<MaterializeTheme>();
@@ -91,6 +89,7 @@ const ListItem = memo(({ index, style }: ListChildComponentProps) => {
 
   return (
     <Box
+      {...ariaAttributes}
       style={style}
       borderBottomWidth={index === historyIds.length - 1 ? "0px" : "1px"}
       borderBottomColor={colors.border.secondary}
@@ -98,7 +97,7 @@ const ListItem = memo(({ index, style }: ListChildComponentProps) => {
       <HistoryOutput ref={listItemRef} historyId={historyIds[index]} />
     </Box>
   );
-}, areEqual);
+};
 
 /**
  * ShellVirtualizedListProvider exposes an API for managing the following DOM related behavior in the Shell:
@@ -110,8 +109,7 @@ export const ShellVirtualizedListProvider = ({
 }: PropsWithChildren) => {
   const flags = useFlags();
   const keepAutoscrollOnFeatureFlag = flags["keep-autoscroll-on-1364"];
-  const variableSizeListRef = useRef<VariableSizeList>(null);
-  const listOuterRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<ShellListHandle>(null);
 
   const shouldAutoScrollRef = useRef<boolean>(false);
 
@@ -137,11 +135,11 @@ export const ShellVirtualizedListProvider = ({
     shouldAutoScrollRef.current = val;
   }, []);
 
-  const onItemsRendered = useCallback(
-    ({ visibleStopIndex }: ListOnItemsRenderedProps) => {
+  const onRowsRendered = useCallback(
+    ({ stopIndex: visibleStopIndex }: { stopIndex: number }) => {
       virtualListRangeInfoRef.current = {
         visibleStopIndex,
-        // heightByListItemIndex.size should consistent by the time onItemsRendered is called
+        // heightByListItemIndex.size should consistent by the time onRowsRendered is called
         numListItemsSinceLastUpdate: heightByListItemIndex.size,
       };
     },
@@ -166,18 +164,15 @@ export const ShellVirtualizedListProvider = ({
      *
      */
     if (scrollBehavior === "smooth") {
-      const domEl = listOuterRef.current;
+      const domEl = listRef.current?.element;
       if (domEl) {
         domEl.scrollTo({
-          top: listOuterRef.current.scrollHeight,
+          top: domEl.scrollHeight,
           behavior: "smooth",
         });
       }
     } else {
-      variableSizeListRef.current?.scrollToItem(
-        heightByListItemIndex.size - 1,
-        "end",
-      );
+      listRef.current?.scrollToLastRow();
     }
   }, []);
 
@@ -218,11 +213,8 @@ export const ShellVirtualizedListProvider = ({
   );
 
   const isScrolledToBottom = useCallback(() => {
-    const domEl = listOuterRef.current;
-    return (
-      domEl !== null &&
-      domEl?.scrollTop + domEl?.clientHeight >= domEl?.scrollHeight
-    );
+    const domEl = listRef.current?.element;
+    return !!domEl && isScrollAtBottom(domEl);
   }, []);
 
   const setSize = useCallback((index: number, newSize: number) => {
@@ -230,7 +222,7 @@ export const ShellVirtualizedListProvider = ({
 
     if (oldSize !== newSize) {
       heightByListItemIndex.set(index, newSize);
-      variableSizeListRef.current?.resetAfterIndex(index);
+      listRef.current?.resetRowHeights();
     }
   }, []);
 
@@ -240,10 +232,9 @@ export const ShellVirtualizedListProvider = ({
         getSize,
         scrollToBottom: requestScrollToBottom,
         isScrolledToBottom,
-        onItemsRendered,
+        onRowsRendered,
         setSize,
-        variableSizeListRef,
-        listOuterRef,
+        listRef,
         shouldAutoScroll,
         setShouldAutoScroll,
       }}
@@ -256,53 +247,90 @@ export const ShellVirtualizedListProvider = ({
 const ShellVirtualizedList = (props: BoxProps) => {
   const [historyIds] = useAtom(historyIdsAtom);
   const {
-    variableSizeListRef,
-    listOuterRef,
+    listRef,
     getSize,
     isScrolledToBottom,
     shouldAutoScroll,
     setShouldAutoScroll,
-    onItemsRendered,
+    onRowsRendered,
   } = useShellVirtualizedList();
   const [shellState] = useAtom(shellStateAtom);
+  const [list, setList] = useListCallbackRef(null);
+  const lastScrollTopRef = useRef(0);
+  // react-window caches row heights until it gets a new rowHeight function.
+  const [rowHeight, setRowHeight] = useState(
+    () => (index: number) => getSize(index),
+  );
+  const rowCount = historyIds.length;
+
+  useImperativeHandle(
+    listRef,
+    () => ({
+      element: list?.element ?? null,
+      scrollToLastRow: () => {
+        // react-window throws a RangeError for an index outside the list.
+        if (rowCount === 0) return;
+        list?.scrollToRow({
+          index: rowCount - 1,
+          align: "end",
+          behavior: "instant",
+        });
+      },
+      resetRowHeights: () =>
+        setRowHeight(() => (index: number) => getSize(index)),
+    }),
+    [getSize, list, rowCount],
+  );
+
+  const updateShouldAutoScroll = useCallback(
+    (isBackwardScroll: boolean) => {
+      if (isBackwardScroll && !isScrolledToBottom() && shouldAutoScroll()) {
+        setShouldAutoScroll(false);
+      } else if (isScrolledToBottom() && !shouldAutoScroll()) {
+        // Decide to auto scroll if a user scrolls all the way down
+        setShouldAutoScroll(true);
+      }
+    },
+    [isScrolledToBottom, setShouldAutoScroll, shouldAutoScroll],
+  );
+
+  // A list that mounts with all of its rows in view never fires a scroll event.
+  useEffect(() => {
+    updateShouldAutoScroll(false);
+  }, [list, updateShouldAutoScroll]);
 
   return (
-    <Box {...props}>
-      <AutoSizer>
-        {({ height, width }) => {
+    <Box position="relative" {...props}>
+      <AutoSizer
+        // In the layout flow, the list's height would stop this box from
+        // shrinking.
+        style={{ position: "absolute", inset: 0 }}
+        renderProp={({ height, width }) => {
+          if (height === undefined || width === undefined) return null;
           return (
-            <VariableSizeList
-              height={height}
-              width={width}
-              itemCount={historyIds.length}
-              itemSize={getSize}
-              ref={variableSizeListRef}
-              outerRef={listOuterRef}
+            <List
+              style={{ height, width }}
+              rowCount={rowCount}
+              rowHeight={rowHeight}
+              rowComponent={ListItem}
+              rowProps={{}}
+              listRef={setList}
               className={
                 "shell-container " +
                 (shellState.crtEnabled ? "crt-enabled" : "")
               }
-              onItemsRendered={onItemsRendered}
-              onScroll={({ scrollDirection }) => {
-                if (
-                  scrollDirection === "backward" &&
-                  !isScrolledToBottom() &&
-                  shouldAutoScroll()
-                ) {
-                  setShouldAutoScroll(false);
-                } else if (isScrolledToBottom() && !shouldAutoScroll()) {
-                  // Decide to auto scroll if a user scrolls all the way down
-                  setShouldAutoScroll(true);
-                }
+              onRowsRendered={onRowsRendered}
+              onScroll={({ currentTarget: { scrollTop } }) => {
+                const isBackwardScroll = scrollTop < lastScrollTopRef.current;
+                lastScrollTopRef.current = scrollTop;
+                updateShouldAutoScroll(isBackwardScroll);
               }}
-              initialScrollOffset={getTotalHeight(heightByListItemIndex)}
+              defaultScrollOffset={getTotalHeight(heightByListItemIndex)}
               overscanCount={OVERSCAN_COUNT}
-            >
-              {ListItem}
-            </VariableSizeList>
+            />
           );
         }}
-      </AutoSizer>
+      />
     </Box>
   );
 };

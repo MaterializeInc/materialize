@@ -5972,6 +5972,12 @@ pub fn plan_create_secret(
     } = &stmt;
 
     let name = scx.allocate_qualified_name(normalize::unresolved_item_name(name.to_owned())?)?;
+    if !if_not_exists && let Some(item) = scx.catalog.get_item_by_name(&name) {
+        return Err(PlanError::ItemAlreadyExists {
+            name: scx.catalog.resolve_full_name(&name).to_string(),
+            item_type: item.item_type(),
+        });
+    }
     let mut create_sql_statement = stmt.clone();
     create_sql_statement.value = Expr::Value(Value::String("********".to_string()));
     let create_sql =

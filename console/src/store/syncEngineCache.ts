@@ -8,7 +8,6 @@
 // by the Apache License, Version 2.0.
 
 import { atom } from "jotai";
-import { loadable } from "jotai/utils";
 
 import {
   fetchCurrentOrganization,
@@ -17,6 +16,7 @@ import {
 } from "~/api/auth";
 import { Organization } from "~/api/cloudGlobalApi";
 import { appConfigAtom } from "~/config/store";
+import { loadable } from "~/jotai";
 import { getQueryClient } from "~/queryClient";
 import { currentRegionIdSyncAtom } from "~/store/environments";
 

@@ -121,7 +121,7 @@ if TYPE_CHECKING:
 
 
 def ws_connect(ws: websocket.WebSocket, host, port, user: str) -> tuple[int, int]:
-    thread_name = threading.current_thread().getName()
+    thread_name = threading.current_thread().name
     ws.connect(f"ws://{host}:{port}/api/experimental/sql", origin=thread_name)
     ws.send(
         json.dumps(
@@ -690,12 +690,13 @@ class Action:
 
         distinct_on_expr = None
         group_by = bool(exprs) and self.rng.random() < 0.2
+        select_types: list[type | None]
         if group_by:
             num_group = self.rng.randint(1, len(exprs))
             select_list = [expr for _, expr in exprs[:num_group]]
             # Only the group keys come from exprs. The aggregates that follow
             # get None, their result type is not exprs[i]'s.
-            select_types: list[type | None] = [dt for dt, _ in exprs[:num_group]]
+            select_types = [dt for dt, _ in exprs[:num_group]]
             for i in range(self.rng.randint(1, 3)):
                 agg_column = self.rng.choice(all_columns)
                 fn = self.rng.choice(self.aggregate_fns(agg_column))
@@ -930,7 +931,7 @@ class SelectAction(Action):
 
 
 class SQLsmithAction(Action):
-    composition: Composition
+    composition: Composition  # ty: ignore[incompatible-mutable-override]
     queries: list[str]
 
     def __init__(self, rng: random.Random, composition: Composition | None):
@@ -2065,9 +2066,7 @@ class CreateReplacementMaterializedViewAction(Action):
         # to be fully qualified. The replacement goes into the same schema as
         # the view it replaces.
         self.stmt_id += 1
-        tmp_name = (
-            f"{view.name()}_{threading.current_thread().getName()}_{self.stmt_id}"
-        )
+        tmp_name = f"{view.name()}_{threading.current_thread().name}_{self.stmt_id}"
         tmp_mv = f"{view.schema}.{identifier(tmp_name)}"
         exe.execute(
             f"CREATE REPLACEMENT MATERIALIZED VIEW {tmp_mv} FOR {view} AS {view.get_select()}",
@@ -5073,7 +5072,7 @@ class CancelAction(Action):
                 worker.exe.pg_pid
                 for worker in self.workers
                 if worker.exe and worker.exe.pg_pid != -1
-            ]  # type: ignore
+            ]
         )
         worker = None
         for i in range(len(self.workers)):
@@ -5191,7 +5190,7 @@ class ZeroDowntimeDeployAction(Action):
 
 # TODO: Don't restore immediately, keep copy of Database objects
 class BackupRestoreAction(Action):
-    composition: Composition
+    composition: Composition  # ty: ignore[incompatible-mutable-override]
     db: Database
     num: int
 

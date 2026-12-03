@@ -11,7 +11,7 @@
 
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from threading import Thread
@@ -34,7 +34,7 @@ def paused_preparation(
     connection: Connection | None = None,
     action: str = "return",
     expected_completions: int | None = None,
-) -> Iterator[Future[None]]:
+) -> Generator[Future[None]]:
     """Pause preparation, releasing and joining on exit without closing a caller's connection.
 
     Optionally require an exact number of preparation completions on successful exit.

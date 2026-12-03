@@ -1301,7 +1301,7 @@ class ResolvedImage:
                         # want to print output directly to terminal.
                         print(f"Retrying in {sleep_time}s ...")
                         time.sleep(sleep_time)
-                        sleep_time = min(sleep_time * 2, 10)
+                        sleep_time = min(sleep_time * 2, 60)
                         continue
                     else:
                         break
@@ -1505,10 +1505,12 @@ class DependencySet:
             max_retries: Number of retries on failure.
         """
 
-        # Only retry in CI runs since we struggle with flaky docker pulls there
+        # Only retry in CI runs since we struggle with flaky docker pulls there.
+        # 10 attempts with `try_pull`'s back-off span about 4 minutes. In GHCR
+        # incidents single pulls kept failing for minutes while others succeeded.
         if not max_retries:
             max_retries = (
-                5
+                10
                 if ui.env_is_truthy("CI")
                 and not ui.env_is_truthy("CI_ALLOW_LOCAL_BUILD")
                 else 1
@@ -1756,7 +1758,7 @@ class Repository:
             default=Arch.host(),
             help="the CPU architecture to build for",
             type=_parse_arch,
-            metavar="{" + ",".join(m.value for m in Arch) + "}",
+            choices=list(Arch),
         )
         parser.add_argument(
             "--image-registry",

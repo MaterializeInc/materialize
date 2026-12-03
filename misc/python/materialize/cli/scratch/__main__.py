@@ -12,6 +12,7 @@ import sys
 
 import shtab
 
+from materialize import shell_completion
 from materialize.cli.scratch import (
     claude,
     create,
@@ -102,6 +103,30 @@ def main() -> None:
         )
         configure(s)
         s.set_defaults(run=run)
+
+    git_rev = shell_completion.completer(
+        "_scratch_git_revs",
+        "rev",
+        "git for-each-ref --format='%(refname:short)' refs/heads refs/remotes",
+    )
+    completions = {
+        "machine": shell_completion.completer(
+            "_scratch_machines",
+            "machine",
+            r"""ls "$top/misc/scratch" | sed -n 's/\.json$//p'""",
+        ),
+        "git_rev": git_rev,
+        "rev": git_rev,
+        # Listing instance IDs would take an AWS call, and an SSO login once it
+        # expires.
+        "instance": shell_completion.completer(
+            "_scratch_instances", "instance", "echo mine"
+        ),
+    }
+    for s in subparsers.choices.values():
+        for action in s._actions:
+            if action.dest in completions:
+                action.complete = completions[action.dest]  # type: ignore
 
     # Use parse_known_args only when needed (e.g. `claude` passes extra args
     # through to claude-code).  First parse just enough to find the subcommand.

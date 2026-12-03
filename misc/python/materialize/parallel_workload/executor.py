@@ -184,7 +184,7 @@ class Executor:
         if not logging:
             return
 
-        thread_name = threading.current_thread().getName()
+        thread_name = threading.current_thread().name
         self.last_log = msg
         self.last_status = "logged"
 

@@ -7,7 +7,34 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { createStore } from "jotai";
+import { Atom, atom, createStore } from "jotai";
+import { unwrap } from "jotai/utils";
+
+type Loadable<Value> =
+  | { state: "loading" }
+  | { state: "hasError"; error: unknown }
+  | { state: "hasData"; data: Awaited<Value> };
+
+const LOADING: Loadable<unknown> = { state: "loading" };
+
+/**
+ * Wraps an async atom so reads return its loading, error or data state.
+ *
+ * NOTE: The first read of a promise returns loading even if it has settled.
+ * The data follows a tick later.
+ */
+export function loadable<Value>(anAtom: Atom<Value>): Atom<Loadable<Value>> {
+  const unwrappedAtom = unwrap(anAtom, () => LOADING);
+  return atom((get) => {
+    try {
+      const data = get(unwrappedAtom);
+      if (data === LOADING) return LOADING as Loadable<Value>;
+      return { state: "hasData", data: data as Awaited<Value> };
+    } catch (error) {
+      return { state: "hasError", error };
+    }
+  });
+}
 
 let store = createStore();
 
