@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use base64::Engine;
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, Datelike, NaiveDate};
 use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::Column;
 use mz_source_sdk::types::{DataType, Date, Timestamp, Value};
@@ -52,9 +52,12 @@ pub(crate) fn offset_to_timestamp(
 
 /// Parses an RFC 3339 commit timestamp, truncating to microseconds.
 pub(crate) fn parse_offset(s: &str) -> Result<Offset, String> {
-    let micros = DateTime::parse_from_rfc3339(s)
-        .map(|ts| ts.timestamp_micros())
-        .map_err(|e| format!("invalid timestamp {s}: {e}"))?;
+    let micros = match parse_utc(s) {
+        Some((seconds, nanos)) => seconds * 1_000_000 + i64::from(nanos / 1_000),
+        None => DateTime::parse_from_rfc3339(s)
+            .map(|ts| ts.timestamp_micros())
+            .map_err(|e| format!("invalid timestamp {s}: {e}"))?,
+    };
     u64::try_from(micros)
         .map(Offset)
         .map_err(|_| format!("timestamp {s} is before the Unix epoch"))
@@ -330,19 +333,107 @@ fn decode_float<W: Wire>(w: &W) -> Option<f64> {
 }
 
 fn parse_date(s: &str) -> Result<i32, String> {
-    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| format!("{s}: {e}"))?;
+    let date = match s.as_bytes() {
+        [y @ .., b'-', m1, m2, b'-', d1, d2] => parse_ymd(y, &[*m1, *m2], &[*d1, *d2]),
+        _ => None,
+    };
+    let date = match date {
+        Some(date) => date,
+        None => NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| format!("{s}: {e}"))?,
+    };
     let days = date.signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid"));
     i32::try_from(days.num_days()).map_err(|_| format!("date {s} out of range"))
 }
 
 /// Parses an RFC 3339 timestamp (`Z` or `+00:00`, up to nanoseconds).
 pub(crate) fn parse_timestamp(s: &str) -> Result<Timestamp, String> {
+    if let Some((seconds, nanos)) = parse_utc(s) {
+        return Ok(Timestamp { seconds, nanos });
+    }
     let ts = DateTime::parse_from_rfc3339(&pad_year(s))
         .map_err(|e| format!("invalid timestamp {s}: {e}"))?;
     Ok(Timestamp {
         seconds: ts.timestamp(),
         // chrono reports a leap second as a nanosecond count past one second.
         nanos: ts.timestamp_subsec_nanos().min(999_999_999),
+    })
+}
+
+/// Parses the form Spanner writes timestamps in,
+/// `YYYY-MM-DDTHH:MM:SS[.fffffffff]` followed by `Z` or `+00:00`, into
+/// seconds and nanoseconds since the Unix epoch. Returns `None` for anything
+/// else, including leap seconds, which chrono's RFC 3339 parser then handles.
+/// That parser accepts every string this one does, with the same result.
+fn parse_utc(s: &str) -> Option<(i64, u32)> {
+    let b = s.as_bytes();
+    let (head, rest) = b.split_at_checked(19)?;
+    let [
+        y1,
+        y2,
+        y3,
+        y4,
+        b'-',
+        m1,
+        m2,
+        b'-',
+        d1,
+        d2,
+        b'T',
+        h1,
+        h2,
+        b':',
+        i1,
+        i2,
+        b':',
+        s1,
+        s2,
+    ] = *head
+    else {
+        return None;
+    };
+    let date = parse_ymd(&[y1, y2, y3, y4], &[m1, m2], &[d1, d2])?;
+    let (hour, minute, second) = (digits(&[h1, h2])?, digits(&[i1, i2])?, digits(&[s1, s2])?);
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let (fraction, zone) = match rest {
+        [b'.', rest @ ..] => {
+            let len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            if !(1..=9).contains(&len) {
+                return None;
+            }
+            let (fraction, zone) = rest.split_at(len);
+            (
+                digits(fraction)? * 10u32.pow(9 - u32::try_from(len).ok()?),
+                zone,
+            )
+        }
+        zone => (0, zone),
+    };
+    if zone != b"Z" && zone != b"+00:00" {
+        return None;
+    }
+    let days = i64::from(date.num_days_from_ce()) - 719_163;
+    let seconds = days * 86_400 + i64::from(hour * 3_600 + minute * 60 + second);
+    Some((seconds, fraction))
+}
+
+/// A date from four year digits and two month and day digits, if valid.
+fn parse_ymd(year: &[u8], month: &[u8; 2], day: &[u8; 2]) -> Option<NaiveDate> {
+    if year.len() != 4 {
+        return None;
+    }
+    let year = i32::try_from(digits(year)?).ok()?;
+    NaiveDate::from_ymd_opt(year, digits(month)?, digits(day)?)
+}
+
+/// The value of a non-empty run of at most nine ASCII digits.
+fn digits(b: &[u8]) -> Option<u32> {
+    if b.is_empty() || b.len() > 9 {
+        return None;
+    }
+    b.iter().try_fold(0u32, |n, b| {
+        b.is_ascii_digit().then(|| n * 10 + u32::from(b - b'0'))
     })
 }
 
@@ -361,18 +452,21 @@ fn pad_year(s: &str) -> Cow<'_, str> {
 
 /// Parses the `8-4-4-4-12` hexadecimal form Spanner uses for UUIDs.
 fn parse_uuid(s: &str) -> Option<[u8; 16]> {
-    let groups: Vec<&str> = s.split('-').collect();
-    let lengths: Vec<usize> = groups.iter().map(|g| g.len()).collect();
-    if lengths != [8, 4, 4, 4, 12] {
+    // Where each byte's two hex digits start.
+    const BYTES: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+    let b = s.as_bytes();
+    if b.len() != 36 || [8, 13, 18, 23].iter().any(|&i| b[i] != b'-') {
         return None;
     }
-    let hex = groups.concat();
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
     let mut out = [0; 16];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    for (byte, &i) in BYTES.iter().enumerate() {
+        out[byte] = (hex(b[i])? << 4) | hex(b[i + 1])?;
     }
     Some(out)
 }
@@ -552,6 +646,11 @@ mod tests {
             "123e4567e89b12d3a456426614174000",
             "123e4567-e89b-12d3-a456-42661417400g",
             "+23e4567-e89b-12d3-a456-426614174000",
+            "123e4567-e89b-12d3-a456-4266141740000",
+            "123e4567-e89b-12d3-a456-42661417400",
+            "123e4567-e89b-12d3-a4561426614174000",
+            "123e4567-e89b-12d3--456-426614174000",
+            "123e4567-e89b-12d3-a456-42661417400é",
         ] {
             assert!(decode(&DataType::Uuid, &json!(bad)).is_err(), "{bad}");
         }
@@ -614,6 +713,51 @@ mod tests {
             j(&DataType::TimestampTz, json!("9999-12-31T23:59:59.999999Z")),
             ts(253402300799, 999999000)
         );
+    }
+
+    #[test] // allow(test-attribute)
+    fn fast_paths_agree_with_chrono() {
+        let mut fast_dates = 0;
+        let mut fast_timestamps = 0;
+        for year in [
+            0, 1, 999, 1000, 1582, 1900, 1969, 1970, 2000, 2023, 2024, 9999,
+        ] {
+            for month in 0..=13 {
+                for day in [0, 1, 9, 10, 28, 29, 30, 31, 32] {
+                    let date = format!("{year:04}-{month:02}-{day:02}");
+                    let b = date.as_bytes();
+                    let fast = parse_ymd(&b[..4], &[b[5], b[6]], &[b[8], b[9]]);
+                    if fast.is_some() {
+                        fast_dates += 1;
+                        assert_eq!(fast, NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok());
+                    }
+                    for time in ["00:00:00", "23:59:59", "24:00:00", "12:60:00", "12:00:60"] {
+                        for fraction in ["", ".", ".1", ".000001", ".123456789", ".1234567891"] {
+                            for zone in ["Z", "+00:00", "+01:00", "-00:00", "z", ""] {
+                                let s = format!("{date}T{time}{fraction}{zone}");
+                                let Some((seconds, nanos)) = parse_utc(&s) else {
+                                    continue;
+                                };
+                                fast_timestamps += 1;
+                                let chrono = DateTime::parse_from_rfc3339(&s).expect(&s);
+                                assert_eq!(
+                                    (seconds, nanos),
+                                    (chrono.timestamp(), chrono.timestamp_subsec_nanos()),
+                                    "{s}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fast_dates > 0 && fast_timestamps > 0);
+        assert_eq!(
+            parse_utc("2024-02-29T12:34:56.123456Z"),
+            Some((1709210096, 123456000))
+        );
+        assert_eq!(parse_utc("2016-12-31T23:59:60Z"), None);
+        assert_eq!(parse_utc("1-01-01T00:00:00Z"), None);
     }
 
     #[test] // allow(test-attribute)
