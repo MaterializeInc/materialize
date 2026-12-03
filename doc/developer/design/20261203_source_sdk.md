@@ -77,7 +77,7 @@ Building it on an SDK pays the generic cost once and makes the next connector ch
 ## Out of Scope
 
 - Porting existing native sources to the SDK.
-- Implementing the out-of-process transport (designed here, built later).
+- Shipping the out-of-process transport. A prototype proves the design but is unsafe-mode only.
 - The push ingest API (mentioned, not designed).
 - Parallel readers and partitioned offsets (v2, sketched).
 - SSH tunnels and PrivateLink for SDK connectors.
@@ -527,88 +527,93 @@ The tier lives in the registry entry, not in connector code.
 **v1, in process.** Registry entries are `&'static dyn SourceConnector`. The adapter calls the
 reader on its own task as described above.
 
-**v2, out of process.** A versioned gRPC protocol that maps the traits mechanically: each async
-method is a unary RPC, and each writer is a server-streamed event. In Materialize, an
-`OutOfProcessConnector` implements `SourceConnector` by calling the RPCs, so the adapter does not
-change. HTTP/2 flow control on the streams is the backpressure. A violation detected by Materialize
-cancels the stream with `FAILED_PRECONDITION` and closes the reader. A crashed connector process is
-a transient error. Events batch rows and changes to amortize per-message cost.
+**v2, out of process.** A versioned gRPC protocol maps the traits one to one, so a connector
+can run in any language and in its own process. A prototype exists, and the conformance suite
+passes through it.
+
+- `src/source-grpc/proto/materialize/source/v1/source.proto` defines package
+  `materialize.source.v1`. Each async method is a unary RPC, and each writer is a server stream
+  with one event per writer call. The file's comments own the protocol's rules.
+- `mz-source-grpc` is the bridge: an ordinary `SourceConnector`, registered as `grpc`, that calls
+  a remote server. The adapter drives and validates it like any in-process connector.
+- `misc/source-sdk-python` is a Python SDK. An author subclasses `Connector` and `Reader`, writes
+  through `SnapshotWriter` and `ChangeWriter`, and calls `serve`. The writers check the cheap rules
+  locally, so a violation fails where the connector made it.
 
 ```proto
-syntax = "proto3";
-package mz_source_sdk.v1;
-
 service SourceConnector {
-  // First call. Picks a protocol version both sides support and returns ConnectorInfo.
-  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
-  rpc ValidateConfig(ValidateConfigRequest) returns (Empty);
-  rpc CheckConnection(CheckConnectionRequest) returns (Empty);
-  rpc Discover(DiscoverRequest) returns (Discovery);
-  rpc UpstreamFrontier(UpstreamFrontierRequest) returns (Frontier);
-
-  rpc Open(OpenRequest) returns (ReaderHandle);
-  rpc ReaderFrontier(ReaderHandle) returns (Frontier);
-  rpc Snapshot(SnapshotRequest) returns (stream SnapshotEvent);
-  rpc Stream(StreamRequest) returns (stream StreamEvent);
-  rpc Committed(CommittedRequest) returns (Empty);
-  rpc Close(ReaderHandle) returns (Empty);
+  rpc Info(InfoRequest) returns (InfoResponse);
+  rpc CheckConnection(CheckConnectionRequest) returns (CheckConnectionResponse);
+  rpc Discover(DiscoverRequest) returns (DiscoverResponse);
+  rpc UpstreamFrontier(UpstreamFrontierRequest) returns (UpstreamFrontierResponse);
+  rpc Open(OpenRequest) returns (OpenResponse);
+  rpc ReaderFrontier(ReaderFrontierRequest) returns (ReaderFrontierResponse);
+  rpc Snapshot(SnapshotRequest) returns (stream SnapshotResponse);
+  rpc Stream(StreamRequest) returns (stream StreamResponse);
+  rpc Committed(CommittedRequest) returns (CommittedResponse);
 }
 
-message HandshakeRequest { uint32 min_version = 1; uint32 max_version = 2; }
-message HandshakeResponse { uint32 version = 1; ConnectorInfo info = 2; }
-
-message SnapshotRequest { ReaderHandle reader = 1; repeated SnapshotTable tables = 2; }
-message StreamRequest { ReaderHandle reader = 1; uint64 from = 2; }
-
-message SnapshotEvent {
-  oneof event {
-    TableStart start = 1;   // table, frontier
-    Schema schema = 2;      // table, repeated Column
-    Rows rows = 3;          // table, repeated Row
-    uint32 finish = 4;      // table
-  }
-}
-
-message StreamEvent {
-  oneof event {
-    Schema schema = 1;
-    Changes changes = 2;    // offset, repeated Change
-    uint64 progress = 3;
-  }
-}
-
-message Change {
-  uint32 table = 1;
-  oneof kind { Row upsert = 2; Row delete_key = 3; Row insert = 4; Row retract = 5; }
-}
-
-message Row { repeated Value values = 1; }
-
-message Value {
-  oneof kind {
-    google.protobuf.NullValue null = 1;
-    bool bool = 2;  int32 int16 = 3;  int32 int32 = 4;  int64 int64 = 5;
-    float float32 = 6;  double float64 = 7;  string numeric = 8;  string text = 9;
-    bytes bytes = 10;  int32 date = 11;  uint64 time = 12;
-    Timestamp timestamp = 13;  Timestamp timestamp_tz = 14;  Interval interval = 15;
-    bytes uuid = 16;  string jsonb = 17;  ValueList array = 18;
-  }
-}
-
-// Returned as a status detail on failed RPCs and streams.
-message ConnectorError {
-  enum Kind { TRANSIENT = 0; DEFINITE = 1; }
-  Kind kind = 1;
-  optional uint32 table = 2;
-  string message = 3;
-  optional string detail = 4;
-  optional string hint = 5;
-}
+// Test only: lets the conformance suite change and read a remote upstream.
+service ConformanceUpstream { ... }
 ```
 
-Secrets travel in `OpenRequest` and the `Config` messages, so the channel must be a local Unix
-socket or mutually authenticated TLS. Runtime placement (sidecar in the clusterd pod, or a separate
-service) is an open question. Customer-run agents for private networks reuse the same protocol.
+The protocol makes these choices:
+
+- **Errors are data.** Unary responses carry an optional `Error`, and streams end with an `end` or
+  `error` event. `ErrorKind` has only `TRANSIENT` and `DEFINITE`, so a remote cannot claim a
+  contract violation. Any non-OK status, missed deadline, or stream that ends without a terminal
+  event is transient.
+- **Servers are stateless.** There are no reader handles. Every reader call carries the full
+  `Reader`, which is Materialize's `OpenRequest`, so a restarted or load-balanced server needs no
+  session. `Open` lets a server reject a reader early.
+- **Versions are negotiated.** `Info` takes the client's version range and returns the chosen
+  version, or 0. Later calls carry it in a `materialize-protocol-version` header.
+- **Violations cancel the call.** Materialize checks every event with the same `validate` checkers
+  as in process. On a violation the bridge stops reading and drops the stream, which cancels it on
+  the server. A message the bridge cannot decode is a violation too.
+- **Backpressure is HTTP/2 flow control.** Each reader gets its own channel with a 2 MiB stream
+  window and an 8 MiB connection window, so a stalled `Stream` cannot starve a `Snapshot`.
+- **Liveness is bounded.** Unary calls have a 30 s deadline. Streams ask the server for a
+  heartbeat every 5 s while idle, and the bridge fails a stream that is silent for six intervals.
+
+The remote's options are opaque to Materialize in the prototype. The bridge sends the source's
+`CONFIG` JSON as the remote's only source option, and declares `ExactAt` and `read_only_safe:
+false` on the remote's behalf.
+
+Guard rails in the prototype:
+
+1. **Unsafe mode only.** Materialize connects to `URL` from `environmentd` and from replicas, so a
+   user-chosen address could reach internal services. Connector crates cannot apply Materialize's
+   network policy, so `URL` is unsafe-only and the connector cannot be used outside unsafe mode.
+2. **Authentication.** `TOKEN` names a secret that the bridge sends as a bearer token on every
+   call. The Python server compares it in constant time.
+3. **TLS.** `https://` URLs use TLS with the system roots. Plaintext needs the unsafe-only
+   `INSECURE` option.
+4. **Deadlines and limits.** Every call has a deadline, and messages are capped at 4 MiB in both
+   directions. The SDK batches rows at about 1 MiB.
+5. **Validation stays in Materialize.** Remote names, types, rows, and frontiers are untrusted. The
+   bridge forwards them unchanged into the same `validate` paths as native connectors and fixes
+   nothing.
+
+Before this ships outside unsafe mode:
+
+- **Network policy.** The SDK needs a context object from Materialize that resolves and vets
+  addresses, so the bridge connects only where the deployment allows. SSH tunnels and PrivateLink
+  need the same hook.
+- **Placement.** Either the customer hosts the server, and owns its availability and reachability,
+  or Materialize hosts it in a sandbox, which needs isolation, resource limits, egress policy, and
+  an image supply chain. The tiers above may map to these.
+- **Reachability.** Customer-hosted servers in private networks need PrivateLink or SSH tunnel
+  connections on the `grpc` connection, through the network policy hook.
+- **Compatibility policy.** Which versions Materialize supports and for how long, additive-only
+  proto evolution enforced by `buf breaking`, and how an unsupported server is reported.
+- **Remote identity in the catalog.** One `grpc` entry hides the remote's options, snapshot mode,
+  and read-only safety from planning. Production needs per-remote entries, or a catalog object for
+  the remote, so its options are planned and validated like a native connector's. Its secrets
+  would then travel in `Config` messages, which makes TLS mandatory.
+- **Remote text.** Error messages from a remote reach users, and definite errors persist them, so
+  they need length and character limits.
+- **mTLS and custom CAs**, and token rotation.
 
 **Push ingest API (future).** A separate, cheaper public API: clients push rows into a named channel
 with a client-held offset token, and Materialize stores the token atomically with the data so a

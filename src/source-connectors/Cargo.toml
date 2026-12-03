@@ -11,6 +11,7 @@ publish = false
 workspace = true
 
 [dependencies]
+mz-source-grpc = { path = "../source-grpc" }
 mz-source-sdk = { path = "../source-sdk" }
 mz-source-spanner = { path = "../source-spanner" }
 

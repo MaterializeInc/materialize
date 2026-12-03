@@ -8735,8 +8735,26 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "mz-ore",
+ "mz-source-grpc",
  "mz-source-sdk",
  "mz-source-spanner",
+]
+
+[[package]]
+name = "mz-source-grpc"
+version = "0.0.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "mz-source-sdk",
+ "prost",
+ "prost-build",
+ "protobuf-src",
+ "serde_json",
+ "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]

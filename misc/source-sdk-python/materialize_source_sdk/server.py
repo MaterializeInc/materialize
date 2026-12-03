@@ -1,0 +1,361 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+"""Serves a `Connector` over the `materialize.source.v1` protocol.
+
+The protocol's comments own its rules. This server keeps no state between
+calls: every reader call opens a reader from the request and closes it after.
+"""
+
+import asyncio
+import hmac
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import TypeVar
+
+import grpc
+
+from materialize_source_sdk._proto import source_pb2 as pb
+from materialize_source_sdk._proto import source_pb2_grpc as pb_grpc
+from materialize_source_sdk.connector import Connector, Reader
+from materialize_source_sdk.convert import (
+    config_from_proto,
+    error_to_proto,
+    info_to_proto,
+    reader_from_proto,
+    table_desc_to_proto,
+)
+from materialize_source_sdk.errors import ConnectorError, ContractViolation
+from materialize_source_sdk.testing import Upstream, UpstreamServicer
+from materialize_source_sdk.types import OpenRequest, SnapshotTable
+from materialize_source_sdk.writers import (
+    MAX_MESSAGE_BYTES,
+    ChangeWriter,
+    SnapshotWriter,
+)
+
+VERSION = 1
+"""The protocol version this server speaks."""
+
+VERSION_HEADER = "materialize-protocol-version"
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+E = TypeVar("E", pb.SnapshotResponse, pb.StreamResponse)
+
+# Events buffered between the connector and the transport. A full buffer
+# blocks the connector's next writer call.
+_BUFFER = 16
+
+
+def _error(e: BaseException) -> pb.Error:
+    match e:
+        case ConnectorError():
+            return error_to_proto(e)
+        case ContractViolation():
+            # The protocol has no way to claim a violation. Materialize
+            # retries, and the reader fails here again until it is fixed.
+            return error_to_proto(
+                ConnectorError.transient(f"connector broke the contract: {e}")
+            )
+        case _:
+            logger.error("connector raised an unexpected exception", exc_info=e)
+            return error_to_proto(
+                ConnectorError.transient(
+                    f"connector raised {type(e).__name__}: {e}",
+                    hint="This is a bug in the connector.",
+                )
+            )
+
+
+async def _run(call: Callable[[], Awaitable[T]]) -> tuple[T | None, pb.Error | None]:
+    try:
+        return await call(), None
+    except Exception as e:
+        return None, _error(e)
+
+
+class _Guard:
+    """Checks a call's credentials and protocol version."""
+
+    def __init__(self, token: str | None) -> None:
+        self._authorization = f"Bearer {token}".encode() if token else None
+
+    async def check(
+        self, context: grpc.aio.ServicerContext, versioned: bool = True
+    ) -> None:
+        metadata = {k: v for k, v in context.invocation_metadata() or ()}
+        if self._authorization is not None:
+            given = metadata.get("authorization", "")
+            given = given.encode() if isinstance(given, str) else given
+            if not hmac.compare_digest(given, self._authorization):
+                await context.abort(
+                    grpc.StatusCode.UNAUTHENTICATED, "missing or wrong token"
+                )
+        if versioned and metadata.get(VERSION_HEADER) != str(VERSION):
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"this server speaks protocol version {VERSION} only; "
+                "negotiate with Info first",
+            )
+
+
+class _Servicer(pb_grpc.SourceConnectorServicer):
+    def __init__(self, connector: Connector, guard: _Guard) -> None:
+        self._connector = connector
+        self._guard = guard
+        # Running connector tasks, which asyncio holds only weakly.
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    async def Info(self, request, context):
+        await self._guard.check(context, versioned=False)
+        supported = request.min_version <= VERSION <= request.max_version
+        return pb.InfoResponse(
+            version=VERSION if supported else 0,
+            info=info_to_proto(self._connector.info()),
+        )
+
+    async def CheckConnection(self, request, context):
+        await self._guard.check(context)
+        connection = config_from_proto(request.connection)
+        _, error = await _run(lambda: self._connector.check_connection(connection))
+        return pb.CheckConnectionResponse(error=error)
+
+    async def Discover(self, request, context):
+        await self._guard.check(context)
+        connection = config_from_proto(request.connection)
+        source = config_from_proto(request.source)
+        tables, error = await _run(lambda: self._connector.discover(connection, source))
+        return pb.DiscoverResponse(
+            error=error, tables=[table_desc_to_proto(t) for t in tables or ()]
+        )
+
+    async def UpstreamFrontier(self, request, context):
+        await self._guard.check(context)
+        connection = config_from_proto(request.connection)
+        source = config_from_proto(request.source)
+        frontier, error = await _run(
+            lambda: self._connector.upstream_frontier(connection, source)
+        )
+        return pb.UpstreamFrontierResponse(error=error, frontier=frontier or 0)
+
+    async def Open(self, request, context):
+        await self._guard.check(context)
+        open_request = await self._open_request(request.reader, context)
+
+        async def check() -> None:
+            await (await self._connector.open(open_request)).close()
+
+        _, error = await _run(check)
+        return pb.OpenResponse(error=error)
+
+    async def ReaderFrontier(self, request, context):
+        await self._guard.check(context)
+        open_request = await self._open_request(request.reader, context)
+        frontier, error = await _run(
+            lambda: self._with_reader(open_request, lambda r: r.upstream_frontier())
+        )
+        return pb.ReaderFrontierResponse(error=error, frontier=frontier or 0)
+
+    async def Committed(self, request, context):
+        await self._guard.check(context)
+        open_request = await self._open_request(request.reader, context)
+        _, error = await _run(
+            lambda: self._with_reader(
+                open_request, lambda r: r.committed(request.frontier)
+            )
+        )
+        return pb.CommittedResponse(error=error)
+
+    async def Snapshot(self, request, context):
+        await self._guard.check(context)
+        open_request = await self._open_request(request.reader, context)
+        tables = {t.id: t for t in open_request.tables}
+        requested = [SnapshotTable(t.table, t.frontier) for t in request.tables]
+        if any(r.table not in tables for r in requested):
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "snapshot of a table that is not a reader table",
+            )
+        mode = self._connector.info().snapshot_mode
+
+        def make(emit: Callable[[pb.SnapshotResponse], Awaitable[None]]):
+            writer = SnapshotWriter(tables, requested, mode, emit)
+
+            async def work() -> None:
+                await self._with_reader(
+                    open_request, lambda r: r.snapshot(requested, writer)
+                )
+                writer.returned()
+
+            return writer, work
+
+        async for event in self._events(
+            make,
+            request.heartbeat_millis,
+            heartbeat=lambda: pb.SnapshotResponse(heartbeat=pb.Heartbeat()),
+            end=lambda: pb.SnapshotResponse(end=pb.SnapshotEnd()),
+            error=lambda e: pb.SnapshotResponse(error=e),
+        ):
+            yield event
+
+    async def Stream(self, request, context):
+        await self._guard.check(context)
+        open_request = await self._open_request(request.reader, context)
+        tables = {t.id: t for t in open_request.tables}
+
+        def make(emit: Callable[[pb.StreamResponse], Awaitable[None]]):
+            writer = ChangeWriter(tables, request.from_frontier, emit)
+
+            async def work() -> None:
+                await self._with_reader(
+                    open_request, lambda r: r.stream(request.from_frontier, writer)
+                )
+
+            return writer, work
+
+        async for event in self._events(
+            make,
+            request.heartbeat_millis,
+            heartbeat=lambda: pb.StreamResponse(heartbeat=pb.Heartbeat()),
+            end=lambda: pb.StreamResponse(end=pb.StreamEnd()),
+            error=lambda e: pb.StreamResponse(error=e),
+        ):
+            yield event
+
+    async def _open_request(
+        self, reader: pb.Reader, context: grpc.aio.ServicerContext
+    ) -> OpenRequest:
+        try:
+            return reader_from_proto(reader)
+        except (ValueError, KeyError) as e:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+            raise
+
+    async def _with_reader(
+        self, request: OpenRequest, call: Callable[[Reader], Awaitable[T]]
+    ) -> T:
+        reader = await self._connector.open(request)
+        try:
+            return await call(reader)
+        finally:
+            await reader.close()
+
+    async def _events(
+        self,
+        make: Callable[
+            [Callable[[E], Awaitable[None]]],
+            tuple[SnapshotWriter | ChangeWriter, Callable[[], Awaitable[None]]],
+        ],
+        heartbeat_millis: int,
+        heartbeat: Callable[[], E],
+        end: Callable[[], E],
+        error: Callable[[pb.Error], E],
+    ) -> AsyncIterator[E]:
+        """Runs the connector's work in a task and yields its events, then
+        one terminal event."""
+        queue: asyncio.Queue[tuple[E, bool]] = asyncio.Queue(maxsize=_BUFFER)
+
+        async def emit(event: E) -> None:
+            await queue.put((event, False))
+
+        writer, work = make(emit)
+
+        async def run() -> None:
+            try:
+                await work()
+                terminal = end()
+            except Exception as e:
+                terminal = error(_error(e))
+            # A violation the connector caught still ends the call.
+            if writer.violation is not None:
+                terminal = error(_error(writer.violation))
+            await queue.put((terminal, True))
+
+        task = asyncio.create_task(run())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        interval = heartbeat_millis / 1000 if heartbeat_millis else None
+        try:
+            while True:
+                try:
+                    event, last = await asyncio.wait_for(queue.get(), interval)
+                except TimeoutError:
+                    yield heartbeat()
+                    continue
+                yield event
+                if last:
+                    return
+        finally:
+            # Materialize cancelled the call, or it ended. Either way the
+            # connector must stop writing.
+            task.cancel()
+
+
+async def serve_async(
+    connector: Connector,
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    token: str | None = None,
+    credentials: grpc.ServerCredentials | None = None,
+    upstream: Upstream | None = None,
+) -> None:
+    """Serves `connector` until cancelled.
+
+    `token`, if set, is the bearer token every call must carry. `credentials`
+    enables TLS. Without it the server speaks plaintext, which Materialize
+    accepts only in unsafe mode. `upstream`, if set, is also served as the
+    conformance suite's control service. Prints `listening on HOST:PORT` once
+    the server accepts calls, with the bound port if `port` is 0.
+    """
+    options = [
+        ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
+        ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
+    ]
+    server = grpc.aio.server(options=options)
+    guard = _Guard(token)
+    pb_grpc.add_SourceConnectorServicer_to_server(_Servicer(connector, guard), server)
+    if upstream is not None:
+        servicer = UpstreamServicer(upstream, lambda c: guard.check(c, versioned=False))
+        pb_grpc.add_ConformanceUpstreamServicer_to_server(servicer, server)
+    address = f"{host}:{port}"
+    if credentials is None:
+        bound = server.add_insecure_port(address)
+    else:
+        bound = server.add_secure_port(address, credentials)
+    await server.start()
+    print(f"listening on {host}:{bound}", flush=True)
+    try:
+        await server.wait_for_termination()
+    finally:
+        await server.stop(grace=None)
+
+
+def serve(
+    connector: Connector,
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    token: str | None = None,
+    credentials: grpc.ServerCredentials | None = None,
+    upstream: Upstream | None = None,
+) -> None:
+    """Serves `connector` until interrupted, as `serve_async` does."""
+    asyncio.run(
+        serve_async(
+            connector,
+            port,
+            host=host,
+            token=token,
+            credentials=credentials,
+            upstream=upstream,
+        )
+    )

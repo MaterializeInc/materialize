@@ -18,7 +18,8 @@ use std::collections::BTreeSet;
 
 use mz_source_sdk::{OptionScope, SourceConnector};
 
-static CONNECTORS: &[&dyn SourceConnector] = &[&mz_source_spanner::CONNECTOR];
+static CONNECTORS: &[&dyn SourceConnector] =
+    &[&mz_source_grpc::CONNECTOR, &mz_source_spanner::CONNECTOR];
 
 /// Every registered connector.
 pub fn connectors() -> &'static [&'static dyn SourceConnector] {

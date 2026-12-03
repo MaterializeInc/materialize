@@ -1,0 +1,723 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! [`GrpcConnector`] and its reader, which forward every call to a connector server.
+//!
+//! The bridge translates and never interprets. Each event a server streams becomes exactly one
+//! writer call, so Materialize's writers check everything a server sends, as they do for an
+//! in-process connector. The bridge itself rejects only what the SDK's types cannot represent, and
+//! it classifies failures: a server's in-band error keeps its kind, a malformed message is a
+//! contract violation, and everything that goes wrong in transport is transient.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mz_source_sdk::catalog::Discovery;
+use mz_source_sdk::config::{Config, ConfigValue, Secret};
+use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, TableId};
+use mz_source_sdk::spec::OptionType;
+use mz_source_sdk::{
+    Capabilities, ConnectorError, ConnectorInfo, ErrorScope, Offset, OpenRequest, OptionScope,
+    OptionSpec, SnapshotMode, SourceConnector, SourceReader,
+};
+use tonic::metadata::{AsciiMetadataValue, MetadataValue};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
+use tonic::{Code, Request, Response, Status, Streaming};
+
+use crate::proto::source_connector_client::SourceConnectorClient;
+use crate::proto::{self, DecodeError, snapshot_response, stream_response};
+
+const URL: &str = "URL";
+const TOKEN: &str = "TOKEN";
+const INSECURE: &str = "INSECURE";
+const CONFIG: &str = "CONFIG";
+
+/// The deadline of every unary call, sent to the server in `grpc-timeout` and enforced here.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a server heartbeats a `Snapshot` or `Stream` call that has nothing else to send.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+/// How long a `Snapshot` or `Stream` call may go without a message: six heartbeats.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// HTTP/2 pings detect a dead server on a call that is waiting for upstream changes.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_MESSAGE_BYTES: usize = 4 << 20;
+// NOTE: The connection window must exceed the windows of all of a reader's concurrent calls.
+// Materialize stops reading a call while a writer call blocks, and data the bridge has not read
+// still counts against the connection window, so a smaller one would let a blocked `Stream`
+// starve the reader's `Snapshot`.
+const STREAM_WINDOW: u32 = 2 << 20;
+const CONNECTION_WINDOW: u32 = 8 << 20;
+
+/// The `grpc` connector, as registered in `mz-source-connectors`.
+pub static CONNECTOR: GrpcConnector = GrpcConnector;
+
+/// See [`CONNECTOR`].
+#[derive(Debug)]
+pub struct GrpcConnector;
+
+fn connector_info() -> ConnectorInfo {
+    ConnectorInfo {
+        name: "grpc".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "Tables from a connector server that speaks the Materialize source protocol \
+                      over gRPC."
+            .into(),
+        capabilities: Capabilities {
+            snapshot: SnapshotMode::ExactAt,
+            // The bridge cannot know whether a server's readers change the upstream, so
+            // Materialize must not run them in read-only mode.
+            read_only_safe: false,
+        },
+        connection_options: vec![
+            // NOTE: Materialize connects to this URL from `environmentd` and from cluster
+            // replicas, so a user-chosen address could reach internal services. Connector crates
+            // cannot apply Materialize's network policy, so the connector stays unsafe-only until
+            // the SDK passes connectors a policy hook that vets addresses.
+            OptionSpec::new(
+                URL,
+                OptionType::Text,
+                "The address of the connector server, as `https://host:port`.",
+            )
+            .required()
+            .unsafe_only(),
+            OptionSpec::new(
+                TOKEN,
+                OptionType::Secret,
+                "A secret containing a token that Materialize sends to the connector server as \
+                 `authorization: Bearer <token>` with every call.",
+            ),
+            OptionSpec::new(
+                INSECURE,
+                OptionType::Bool,
+                "Allows an `http://` URL, which connects without TLS. For testing only.",
+            )
+            .unsafe_only(),
+        ],
+        source_options: vec![OptionSpec::new(
+            CONFIG,
+            OptionType::Text,
+            "JSON that Materialize passes to the connector server unchanged, as the `CONFIG` \
+             option of the source.",
+        )],
+        table_options: vec![],
+    }
+}
+
+#[async_trait]
+impl SourceConnector for GrpcConnector {
+    fn info(&self) -> &ConnectorInfo {
+        static INFO: LazyLock<ConnectorInfo> = LazyLock::new(connector_info);
+        &INFO
+    }
+
+    fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> {
+        match scope {
+            OptionScope::Connection => {
+                let url: &str = config.get(URL)?;
+                let insecure: Option<bool> = config.get_opt(INSECURE)?;
+                parse_url(url, insecure.unwrap_or(false)).map(|_| ())
+            }
+            OptionScope::Source => {
+                if let Some(json) = config.get_opt::<&str>(CONFIG)? {
+                    serde_json::from_str::<serde_json::Value>(json).map_err(|e| {
+                        ConnectorError::definite(format!("CONFIG is not valid JSON: {e}"))
+                    })?;
+                }
+                Ok(())
+            }
+            OptionScope::Table => Ok(()),
+        }
+    }
+
+    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError> {
+        let remote = Remote::connect(connection)?.negotiate().await?.0;
+        let request = proto::CheckConnectionRequest {
+            connection: Some(remote_connection()),
+        };
+        let response = remote
+            .unary("CheckConnection", request, |mut c, r| async move {
+                c.check_connection(r).await
+            })
+            .await?;
+        remote_result(response.error)
+    }
+
+    async fn discover(
+        &self,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        let remote = Remote::connect(connection)?.negotiate().await?.0;
+        let request = proto::DiscoverRequest {
+            connection: Some(remote_connection()),
+            source: Some(remote_source(source)?),
+        };
+        let response = remote
+            .unary("Discover", request, |mut c, r| async move {
+                c.discover(r).await
+            })
+            .await?;
+        remote_result(response.error)?;
+        proto::discovery(response.tables).map_err(|e| remote.malformed("Discover", e))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        let remote = Remote::connect(connection)?.negotiate().await?.0;
+        let request = proto::UpstreamFrontierRequest {
+            connection: Some(remote_connection()),
+            source: Some(remote_source(source)?),
+        };
+        let response = remote
+            .unary("UpstreamFrontier", request, |mut c, r| async move {
+                c.upstream_frontier(r).await
+            })
+            .await?;
+        remote_result(response.error)?;
+        Ok(Offset(response.frontier))
+    }
+
+    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        // An operator can fix the options of an existing connection, for example by altering a
+        // secret, so these errors are transient here.
+        let remote = Remote::connect(&request.connection).map_err(retryable)?;
+        let (remote, _) = remote.negotiate().await?;
+        let reader = proto::Reader {
+            connection: Some(remote_connection()),
+            source: Some(remote_source(&request.source).map_err(retryable)?),
+            tables: request
+                .tables
+                .iter()
+                .map(proto::ReaderTable::from)
+                .collect(),
+        };
+        let open = proto::OpenRequest {
+            reader: Some(reader.clone()),
+        };
+        let response = remote
+            .unary("Open", open, |mut c, r| async move { c.open(r).await })
+            .await?;
+        let tables = request.tables.iter().map(|t| t.id).collect();
+        let reader = GrpcReader {
+            remote,
+            reader,
+            tables,
+        };
+        if let Some(error) = response.error {
+            return Err(reader.remote_error(error));
+        }
+        Ok(Box::new(reader))
+    }
+}
+
+/// Checks that `url` names a server and uses TLS, unless `insecure` allows plaintext.
+fn parse_url(url: &str, insecure: bool) -> Result<Uri, ConnectorError> {
+    let invalid = |problem: &str| {
+        ConnectorError::definite(format!("invalid URL {url:?}: {problem}"))
+            .with_hint("Set URL to the address of the connector server, as https://host:port.")
+    };
+    let uri: Uri = url.parse().map_err(|e| invalid(&format!("{e}")))?;
+    match uri.scheme_str() {
+        Some("https") => {}
+        Some("http") if insecure => {}
+        Some("http") => {
+            return Err(
+                ConnectorError::definite(format!("URL {url:?} does not use TLS")).with_hint(
+                    "Use an https:// URL. Plaintext http:// URLs need INSECURE = true, which only \
+                 unsafe mode accepts.",
+                ),
+            );
+        }
+        _ => return Err(invalid("the scheme must be https")),
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(invalid("no host"));
+    }
+    if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+        return Err(invalid("a path or query is not allowed"));
+    }
+    Ok(uri)
+}
+
+/// The remote's connection options. The bridge's own options configure the transport, so the
+/// remote gets none.
+fn remote_connection() -> proto::Config {
+    proto::Config::default()
+}
+
+/// The remote's source options: `CONFIG`, if set.
+fn remote_source(source: &Config) -> Result<proto::Config, ConnectorError> {
+    let mut config = Config::new();
+    if let Some(json) = source.get_opt::<&str>(CONFIG)? {
+        config.insert(CONFIG, ConfigValue::Text(json.to_string()));
+    }
+    Ok((&config).into())
+}
+
+/// The remote's error in a unary response, if any. Kind and scope do not matter outside a reader.
+fn remote_result(error: Option<proto::Error>) -> Result<(), ConnectorError> {
+    match error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
+/// Makes an error transient, keeping its message, detail and hint.
+fn retryable(error: ConnectorError) -> ConnectorError {
+    let mut out = ConnectorError::transient(error.message());
+    if let Some(detail) = error.detail() {
+        out = out.with_detail(detail);
+    }
+    if let Some(hint) = error.hint() {
+        out = out.with_hint(hint);
+    }
+    out
+}
+
+/// A client of one connector server.
+#[derive(Clone, Debug)]
+struct Remote {
+    url: String,
+    client: SourceConnectorClient<Channel>,
+    authorization: Option<AsciiMetadataValue>,
+    /// The negotiated protocol revision, or 0 before [`Remote::negotiate`].
+    version: u32,
+}
+
+impl Remote {
+    /// A client on a new channel, which connects on first use.
+    ///
+    /// NOTE: Channels are not cached across calls. A channel runs a worker task on the runtime
+    /// that created it, so a cached one would fail once that runtime shuts down. A reader also
+    /// needs a connection of its own, see `CONNECTION_WINDOW`.
+    fn connect(connection: &Config) -> Result<Remote, ConnectorError> {
+        let url: &str = connection.get(URL)?;
+        let insecure: Option<bool> = connection.get_opt(INSECURE)?;
+        let uri = parse_url(url, insecure.unwrap_or(false))?;
+        let authorization = match connection.get_opt::<&Secret>(TOKEN)? {
+            Some(token) => {
+                let token = token.expose_str()?;
+                let value = MetadataValue::try_from(format!("Bearer {token}")).map_err(|_| {
+                    ConnectorError::definite("TOKEN contains characters not allowed in a header")
+                })?;
+                Some(value)
+            }
+            None => None,
+        };
+        let tls = uri.scheme_str() == Some("https");
+        let mut endpoint = Endpoint::from(uri)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .initial_stream_window_size(STREAM_WINDOW)
+            .initial_connection_window_size(CONNECTION_WINDOW);
+        if tls {
+            endpoint = endpoint
+                .tls_config(ClientTlsConfig::new().with_native_roots())
+                .map_err(|e| {
+                    ConnectorError::definite(format!("cannot configure TLS for {url}: {e}"))
+                })?;
+        }
+        let client = SourceConnectorClient::new(endpoint.connect_lazy())
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        Ok(Remote {
+            url: url.to_string(),
+            client,
+            authorization,
+            version: 0,
+        })
+    }
+
+    /// Agrees on a protocol revision with the server and returns its description.
+    async fn negotiate(mut self) -> Result<(Remote, ConnectorInfo), ConnectorError> {
+        let request = proto::InfoRequest {
+            min_version: proto::MIN_VERSION,
+            max_version: proto::MAX_VERSION,
+        };
+        let response = self
+            .unary("Info", request, |mut c, r| async move { c.info(r).await })
+            .await?;
+        if !(proto::MIN_VERSION..=proto::MAX_VERSION).contains(&response.version) {
+            return Err(ConnectorError::transient(format!(
+                "the connector server at {} speaks none of the protocol revisions {} to {} of \
+                 materialize.source.v1",
+                self.url,
+                proto::MIN_VERSION,
+                proto::MAX_VERSION
+            ))
+            .with_hint("Upgrade the connector server, or point URL at a compatible one."));
+        }
+        let info = response
+            .info
+            .ok_or_else(|| DecodeError("info is missing".into()))
+            .and_then(ConnectorInfo::try_from)
+            .map_err(|e| self.malformed("Info", e))?;
+        if info.capabilities.snapshot != SnapshotMode::ExactAt {
+            return Err(ConnectorError::transient(format!(
+                "connector {} at {} takes {:?} snapshots, but the grpc connector supports only \
+                 ExactAt",
+                info.name, self.url, info.capabilities.snapshot
+            )));
+        }
+        self.version = response.version;
+        Ok((self, info))
+    }
+
+    fn request<T>(&self, message: T, timeout: Option<Duration>) -> Request<T> {
+        let mut request = Request::new(message);
+        if let Some(timeout) = timeout {
+            request.set_timeout(timeout);
+        }
+        let metadata = request.metadata_mut();
+        if let Some(authorization) = &self.authorization {
+            metadata.insert("authorization", authorization.clone());
+        }
+        if self.version > 0 {
+            metadata.insert(proto::VERSION_HEADER, MetadataValue::from(self.version));
+        }
+        request
+    }
+
+    /// Makes a unary call with a deadline.
+    async fn unary<Req, Resp, F, Fut>(
+        &self,
+        what: &str,
+        message: Req,
+        call: F,
+    ) -> Result<Resp, ConnectorError>
+    where
+        F: FnOnce(SourceConnectorClient<Channel>, Request<Req>) -> Fut,
+        Fut: Future<Output = Result<Response<Resp>, Status>>,
+    {
+        let request = self.request(message, Some(CALL_TIMEOUT));
+        match tokio::time::timeout(CALL_TIMEOUT, call(self.client.clone(), request)).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(self.transport(what, &status)),
+            Err(_) => Err(self.transport(
+                what,
+                &Status::deadline_exceeded(format!("no answer within {CALL_TIMEOUT:?}")),
+            )),
+        }
+    }
+
+    /// Starts a server-streaming call, whose events must then arrive at least every
+    /// `IDLE_TIMEOUT`.
+    async fn start_stream<Req, Resp, F, Fut>(
+        &self,
+        what: &str,
+        message: Req,
+        call: F,
+    ) -> Result<Streaming<Resp>, ConnectorError>
+    where
+        F: FnOnce(SourceConnectorClient<Channel>, Request<Req>) -> Fut,
+        Fut: Future<Output = Result<Response<Streaming<Resp>>, Status>>,
+    {
+        let request = self.request(message, None);
+        match tokio::time::timeout(IDLE_TIMEOUT, call(self.client.clone(), request)).await {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => Err(self.transport(what, &status)),
+            Err(_) => Err(self.idle(what)),
+        }
+    }
+
+    /// The next message of a streaming call. A call that ends without a terminal event was cut
+    /// off, for example by a proxy, which is transient.
+    async fn next<T>(&self, what: &str, stream: &mut Streaming<T>) -> Result<T, ConnectorError> {
+        match tokio::time::timeout(IDLE_TIMEOUT, stream.message()).await {
+            Ok(Ok(Some(message))) => Ok(message),
+            Ok(Ok(None)) => Err(ConnectorError::transient(format!(
+                "{what} call to the connector server at {} ended without a terminal event",
+                self.url
+            ))),
+            Ok(Err(status)) => Err(self.transport(what, &status)),
+            Err(_) => Err(self.idle(what)),
+        }
+    }
+
+    fn idle(&self, what: &str) -> ConnectorError {
+        ConnectorError::transient(format!(
+            "{what} call to the connector server at {} sent nothing for {IDLE_TIMEOUT:?}",
+            self.url
+        ))
+        .with_hint(format!(
+            "The server must send a heartbeat every {HEARTBEAT:?} while it has nothing else to \
+             send."
+        ))
+    }
+
+    fn transport(&self, what: &str, status: &Status) -> ConnectorError {
+        let error = ConnectorError::transient(format!(
+            "{what} call to the connector server at {} failed: {}: {}",
+            self.url,
+            status.code(),
+            status.message()
+        ));
+        let hint = match status.code() {
+            Code::Unauthenticated | Code::PermissionDenied => {
+                "Check that TOKEN holds a token the connector server accepts."
+            }
+            Code::Unavailable => "Check that the connector server is running and reachable at URL.",
+            Code::Unimplemented => {
+                "Check that URL points at a server of the Materialize source protocol \
+                 materialize.source.v1."
+            }
+            Code::OutOfRange | Code::ResourceExhausted => {
+                "Messages are limited to 4 MiB. The server must split larger batches."
+            }
+            _ => return error,
+        };
+        error.with_hint(hint)
+    }
+
+    /// A message the SDK's types cannot represent. The server broke the protocol, which only a
+    /// new server release fixes, so this stalls the source like any contract violation.
+    fn malformed(&self, what: &str, error: DecodeError) -> ConnectorError {
+        ConnectorError::contract_violation(format!(
+            "the connector server at {} sent a malformed {what} message: {error}",
+            self.url
+        ))
+    }
+}
+
+/// A reader whose every call carries the full [`proto::Reader`], so the server keeps no state.
+#[derive(Debug)]
+struct GrpcReader {
+    remote: Remote,
+    reader: proto::Reader,
+    tables: BTreeSet<TableId>,
+}
+
+impl GrpcReader {
+    /// A server's in-band error. Its kind and scope are kept, unless the scope names a table the
+    /// reader does not have.
+    fn remote_error(&self, error: proto::Error) -> ConnectorError {
+        let error = ConnectorError::from(error);
+        match error.scope() {
+            ErrorScope::Table(table) if !self.tables.contains(&table) => {
+                ConnectorError::contract_violation(format!(
+                    "the connector server at {} reported an error for unknown {table:?}: {error}",
+                    self.remote.url
+                ))
+            }
+            _ => error,
+        }
+    }
+
+    fn heartbeat_millis() -> u32 {
+        u32::try_from(HEARTBEAT.as_millis()).expect("heartbeat fits u32 milliseconds")
+    }
+}
+
+#[async_trait]
+impl SourceReader for GrpcReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        let request = proto::ReaderFrontierRequest {
+            reader: Some(self.reader.clone()),
+        };
+        let response = self
+            .remote
+            .unary("ReaderFrontier", request, |mut c, r| async move {
+                c.reader_frontier(r).await
+            })
+            .await?;
+        match response.error {
+            Some(error) => Err(self.remote_error(error)),
+            None => Ok(Offset(response.frontier)),
+        }
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        use snapshot_response::Event;
+        const WHAT: &str = "Snapshot";
+        let request = proto::SnapshotRequest {
+            reader: Some(self.reader.clone()),
+            tables: tables.iter().map(proto::SnapshotTable::from).collect(),
+            heartbeat_millis: Self::heartbeat_millis(),
+        };
+        let remote = &self.remote;
+        let mut stream = remote
+            .start_stream(WHAT, request, |mut c, r| async move { c.snapshot(r).await })
+            .await?;
+        let malformed = |e| remote.malformed(WHAT, e);
+        loop {
+            let event = remote.next(WHAT, &mut stream).await?.event;
+            match event.ok_or_else(|| malformed(DecodeError("event is missing".into())))? {
+                Event::Start(start) => {
+                    out.start(TableId(start.table), Offset(start.frontier))
+                        .await?
+                }
+                Event::Schema(schema) => {
+                    let columns = proto::columns(schema.columns).map_err(malformed)?;
+                    out.schema(TableId(schema.table), columns).await?
+                }
+                Event::Rows(rows) => {
+                    let batch = proto::rows(rows.rows).map_err(malformed)?;
+                    out.rows(TableId(rows.table), batch).await?
+                }
+                Event::Finish(finish) => out.finish(TableId(finish.table)).await?,
+                Event::Heartbeat(_) => {}
+                Event::End(_) => return Ok(()),
+                Event::Error(error) => return Err(self.remote_error(error)),
+            }
+        }
+    }
+
+    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+        use stream_response::Event;
+        const WHAT: &str = "Stream";
+        let request = proto::StreamRequest {
+            reader: Some(self.reader.clone()),
+            from_frontier: from.0,
+            heartbeat_millis: Self::heartbeat_millis(),
+        };
+        let remote = &self.remote;
+        let mut stream = remote
+            .start_stream(WHAT, request, |mut c, r| async move { c.stream(r).await })
+            .await?;
+        let malformed = |e| remote.malformed(WHAT, e);
+        loop {
+            let event = remote.next(WHAT, &mut stream).await?.event;
+            match event.ok_or_else(|| malformed(DecodeError("event is missing".into())))? {
+                Event::Schema(schema) => {
+                    let columns = proto::columns(schema.columns).map_err(malformed)?;
+                    out.schema(TableId(schema.table), columns).await?
+                }
+                Event::Changes(changes) => {
+                    let batch = proto::changes(changes.changes).map_err(malformed)?;
+                    out.changes(Offset(changes.offset), batch).await?
+                }
+                Event::Progress(progress) => out.progress(Offset(progress.frontier)).await?,
+                Event::Heartbeat(_) => {}
+                Event::End(_) => return Ok(()),
+                Event::Error(error) => return Err(self.remote_error(error)),
+            }
+        }
+    }
+
+    async fn committed(&self, frontier: Offset) -> Result<(), ConnectorError> {
+        let request = proto::CommittedRequest {
+            reader: Some(self.reader.clone()),
+            frontier: frontier.0,
+        };
+        let response = self
+            .remote
+            .unary("Committed", request, |mut c, r| async move {
+                c.committed(r).await
+            })
+            .await?;
+        match response.error {
+            Some(error) => Err(self.remote_error(error)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connection(url: &str, insecure: Option<bool>) -> Config {
+        let mut config = Config::new();
+        config.insert(URL, ConfigValue::Text(url.into()));
+        if let Some(insecure) = insecure {
+            config.insert(INSECURE, ConfigValue::Bool(insecure));
+        }
+        config
+    }
+
+    #[test] // allow(test-attribute)
+    fn info_is_valid() {
+        CONNECTOR.info().validate().expect("valid info");
+        let url = CONNECTOR
+            .info()
+            .connection_options
+            .iter()
+            .find(|o| o.name == URL);
+        assert!(
+            url.expect("URL option").unsafe_only,
+            "URL must be unsafe-only"
+        );
+    }
+
+    #[test] // allow(test-attribute)
+    fn urls_need_tls_unless_insecure() {
+        let validate = |config: &Config| CONNECTOR.validate_config(OptionScope::Connection, config);
+        validate(&connection("https://connector.example.com:443", None)).expect("https");
+        validate(&connection("http://localhost:50051", Some(true))).expect("insecure http");
+        let error = validate(&connection("http://localhost:50051", None)).unwrap_err();
+        assert!(error.message().contains("does not use TLS"), "{error}");
+        let error = validate(&connection("http://localhost:50051", Some(false))).unwrap_err();
+        assert!(error.message().contains("does not use TLS"), "{error}");
+        for bad in [
+            "connector.example.com:443",
+            "ftp://connector.example.com",
+            "https://connector.example.com/v1",
+            "https://connector.example.com?x=1",
+            "https://",
+        ] {
+            assert!(
+                validate(&connection(bad, None)).is_err(),
+                "{bad} is invalid"
+            );
+        }
+    }
+
+    #[test] // allow(test-attribute)
+    fn config_must_be_json() {
+        let validate = |json: &str| {
+            let mut config = Config::new();
+            config.insert(CONFIG, ConfigValue::Text(json.into()));
+            CONNECTOR.validate_config(OptionScope::Source, &config)
+        };
+        validate(r#"{"tables": ["orders"]}"#).expect("json");
+        assert!(validate("{tables").is_err());
+        CONNECTOR
+            .validate_config(OptionScope::Source, &Config::new())
+            .expect("CONFIG is optional");
+    }
+
+    #[test] // allow(test-attribute)
+    fn remote_errors_keep_their_kind_but_never_claim_violations() {
+        use mz_source_sdk::ErrorKind;
+        let error = |kind: proto::ErrorKind, table: Option<u32>| proto::Error {
+            kind: kind.into(),
+            table,
+            message: "boom".into(),
+            detail: Some("detail".into()),
+            hint: Some("hint".into()),
+        };
+        let definite = ConnectorError::from(error(proto::ErrorKind::Definite, Some(3)));
+        assert_eq!(definite.kind(), ErrorKind::Definite);
+        assert_eq!(definite.scope(), ErrorScope::Table(TableId(3)));
+        assert_eq!(definite.hint(), Some("hint"));
+        let unspecified = ConnectorError::from(error(proto::ErrorKind::Unspecified, None));
+        assert_eq!(unspecified.kind(), ErrorKind::Transient);
+        let unknown = ConnectorError::from(proto::Error {
+            kind: 7,
+            ..error(proto::ErrorKind::Definite, None)
+        });
+        assert_eq!(unknown.kind(), ErrorKind::Transient);
+        let violation = proto::Error::from(&ConnectorError::contract_violation("bad"));
+        assert_eq!(violation.kind(), proto::ErrorKind::Transient);
+    }
+}
