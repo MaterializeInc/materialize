@@ -49,6 +49,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use futures::stream::{self, SelectAll, Stream, StreamExt};
 use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::model;
@@ -192,7 +193,7 @@ impl ChangeStreamReader {
         end: Option<Offset>,
         events: mpsc::Sender<Event>,
     ) -> Result<(), Error> {
-        run_partitions(&self.ctx, start, end, events, |token, start| {
+        run_partitions(&self.ctx, start, end, events, MAX_BATCH, |token, start| {
             partition_stream(
                 self.client.db().clone(),
                 Arc::clone(&self.ctx),
@@ -223,13 +224,21 @@ impl ChangeStreamReader {
     }
 }
 
+/// The most partition messages handled before ready transactions are
+/// released and progress is reported.
+pub(crate) const MAX_BATCH: usize = 64;
+
 /// [`ChangeStreamReader::run`] over the partition queries that `open` starts
-/// from a token and a start offset.
+/// from a token and a start offset. Messages that are already waiting are
+/// handled together, up to `max_batch` of them, before transactions are
+/// released, so a backlog costs one release and one progress report per
+/// batch instead of per message.
 pub(crate) async fn run_partitions(
     ctx: &Context,
     start: Offset,
     end: Option<Offset>,
     events: mpsc::Sender<Event>,
+    max_batch: usize,
     mut open: impl FnMut(Option<Arc<str>>, Offset) -> PartitionStream,
 ) -> Result<(), Error> {
     if end.is_some_and(|end| end <= start) {
@@ -248,51 +257,65 @@ pub(crate) async fn run_partitions(
     partitions.push(open(None, start));
 
     loop {
-        match partitions.next().await {
-            Some(Msg::Records(token, records)) => {
-                for record in records {
-                    match record {
-                        Record::Data(data) => {
-                            advance(&mut live, &token, data.commit_ts);
-                            pending.add(data);
-                        }
-                        Record::Heartbeat(ts) => {
-                            advance(&mut live, &token, Offset(ts.0 + 1));
-                        }
-                        Record::ChildPartitions { start, tokens } => {
-                            advance(&mut live, &token, start);
-                            // A child starting at or after `end` has
-                            // nothing to read.
-                            if end.is_some_and(|end| start >= end) {
-                                continue;
+        let mut msg = partitions.next().await;
+        let mut handled = 0;
+        let failure = loop {
+            match msg {
+                Some(Msg::Records(token, records)) => {
+                    for record in records {
+                        match record {
+                            Record::Data(data) => {
+                                advance(&mut live, &token, data.commit_ts);
+                                pending.add(data);
                             }
-                            for child in tokens {
-                                if started.insert(Arc::clone(&child)) {
-                                    tracing::debug!(
-                                        stream = %ctx.stream, start = %CommitTs(start),
-                                        token = %child, "starting change stream partition"
-                                    );
-                                    live.insert(Some(Arc::clone(&child)), start);
-                                    partitions.push(open(Some(child), start));
+                            Record::Heartbeat(ts) => {
+                                advance(&mut live, &token, Offset(ts.0 + 1));
+                            }
+                            Record::ChildPartitions { start, tokens } => {
+                                advance(&mut live, &token, start);
+                                // A child starting at or after `end` has
+                                // nothing to read.
+                                if end.is_some_and(|end| start >= end) {
+                                    continue;
+                                }
+                                for child in tokens {
+                                    if started.insert(Arc::clone(&child)) {
+                                        tracing::debug!(
+                                            stream = %ctx.stream, start = %CommitTs(start),
+                                            token = %child, "starting change stream partition"
+                                        );
+                                        live.insert(Some(Arc::clone(&child)), start);
+                                        partitions.push(open(Some(child), start));
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                Some(Msg::Finished(token)) => {
+                    live.remove(&token);
+                }
+                // Release what the messages before it made ready first, as
+                // handling messages one at a time would have.
+                Some(Msg::Failed(err)) => break Some(err),
+                // Every stream ends with `Finished` or `Failed`, so no
+                // streams are left only once every partition is removed.
+                None if live.is_empty() => break None,
+                None => {
+                    return Err(Error::Protocol(
+                        "partition queries ended while partitions were live".into(),
+                    ));
+                }
             }
-            Some(Msg::Finished(token)) => {
-                live.remove(&token);
+            handled += 1;
+            if handled == max_batch {
+                break None;
             }
-            Some(Msg::Failed(err)) => return Err(err),
-            // Every stream ends with `Finished` or `Failed`, so no
-            // streams are left only once every partition is removed.
-            None if live.is_empty() => {}
-            None => {
-                return Err(Error::Protocol(
-                    "partition queries ended while partitions were live".into(),
-                ));
+            match partitions.next().now_or_never() {
+                Some(next) => msg = next,
+                None => break None,
             }
-        }
+        };
 
         let frontier = match (live.values().min(), end) {
             (Some(f), Some(end)) => (*f).min(end),
@@ -331,6 +354,9 @@ pub(crate) async fn run_partitions(
                 return Ok(());
             }
             reported = frontier;
+        }
+        if let Some(err) = failure {
+            return Err(err);
         }
         if end.is_some_and(|end| reported >= end) {
             return Ok(());
@@ -684,7 +710,10 @@ impl Eq for KeyOrd {}
 
 #[cfg(test)]
 mod tests {
+    use futures::stream;
     use mz_source_sdk::types::{DataType, Key, Row};
+
+    use crate::client::Dialect;
 
     use super::*;
 
@@ -828,5 +857,167 @@ mod tests {
             redeclare(&declared, &retyped).unwrap()[1].ty,
             DataType::Bytes
         );
+    }
+
+    /// A data record of table 0 with one upsert.
+    fn data(ts: u64, txn: &str, seq: u64, n: u64, id: i64, columns: &Arc<[Column]>) -> Record {
+        let mut row = vec![Value::Int64(id), Value::Text(format!("{txn}/{seq}"))];
+        row.resize(columns.len(), Value::Null);
+        Record::Data(DataRecord {
+            commit_ts: Offset(ts),
+            transaction_id: txn.into(),
+            record_sequence: seq,
+            records_in_transaction: n,
+            table: Some(0),
+            columns: Some(Arc::clone(columns)),
+            changes: vec![(vec![Value::Int64(id)], ChangeKind::Upsert(Row(row)))],
+        })
+    }
+
+    /// Partition messages by token: the root query hands off to `a` and
+    /// `b`, and `a` later hands off to `c`. A transaction spans `b` and `c`,
+    /// a column is added, and equal column lists come in distinct `Arc`s.
+    fn partitions() -> BTreeMap<Option<Arc<str>>, Vec<Msg>> {
+        let token = |t: &str| Some(Arc::<str>::from(t));
+        let children = |start, tokens: &[&str]| Record::ChildPartitions {
+            start: Offset(start),
+            tokens: tokens.iter().map(|t| Arc::from(*t)).collect(),
+        };
+        let narrow: Arc<[Column]> = table().columns.into();
+        let narrow_again: Arc<[Column]> = table().columns.into();
+        let mut wide = table().columns;
+        wide.push(column("b", DataType::Bool));
+        let wide: Arc<[Column]> = wide.into();
+        let mut out = BTreeMap::new();
+        out.insert(
+            None,
+            vec![
+                Msg::Records(None, vec![children(100, &["a", "b"])]),
+                Msg::Finished(None),
+            ],
+        );
+        let mut a = vec![];
+        for ts in 100..110 {
+            a.push(Msg::Records(
+                token("a"),
+                vec![data(ts, "a", 0, 1, 1, &narrow)],
+            ));
+            a.push(Msg::Records(
+                token("a"),
+                vec![Record::Heartbeat(Offset(ts))],
+            ));
+        }
+        a.push(Msg::Records(token("a"), vec![children(110, &["c"])]));
+        a.push(Msg::Finished(token("a")));
+        out.insert(token("a"), a);
+        let mut b = vec![];
+        for ts in (100..130).step_by(3) {
+            let columns = if ts < 115 { &narrow_again } else { &wide };
+            b.push(Msg::Records(
+                token("b"),
+                vec![
+                    data(ts, "x", 0, if ts < 112 { 1 } else { 2 }, 2, columns),
+                    data(ts, "y", 0, 1, 1, columns),
+                ],
+            ));
+        }
+        b.push(Msg::Records(
+            token("b"),
+            vec![Record::Heartbeat(Offset(140))],
+        ));
+        b.push(Msg::Finished(token("b")));
+        out.insert(token("b"), b);
+        let mut c = vec![];
+        for ts in (112..130).step_by(3) {
+            c.push(Msg::Records(
+                token("c"),
+                vec![data(ts, "x", 1, 2, 3, &narrow)],
+            ));
+        }
+        c.push(Msg::Records(
+            token("c"),
+            vec![Record::Heartbeat(Offset(140))],
+        ));
+        c.push(Msg::Finished(token("c")));
+        out.insert(token("c"), c);
+        out
+    }
+
+    /// Runs the reader loop over `partitions()` until `end`, with `fail`
+    /// replacing partition `c`'s last message by a failure.
+    fn run(max_batch: usize, fail: bool) -> (Vec<Event>, Result<(), String>) {
+        let ctx = Context::new("cs", Dialect::GoogleSql, vec![table()], 1000);
+        let mut parts = partitions();
+        if fail {
+            let c = parts.get_mut(&Some(Arc::from("c"))).unwrap();
+            *c.last_mut().unwrap() = Msg::Failed(Error::Protocol("failed".into()));
+        }
+        let open = |token: Option<Arc<str>>, _start| -> PartitionStream {
+            Box::pin(stream::iter(parts.remove(&token).expect("started once")))
+        };
+        let (tx, mut rx) = mpsc::channel(1024);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(run_partitions(
+            &ctx,
+            Offset(100),
+            Some(Offset(150)),
+            tx,
+            max_batch,
+            open,
+        ));
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        (events, result.map_err(|e| e.to_string()))
+    }
+
+    #[test] // allow(test-attribute)
+    fn batching_changes_only_how_often_progress_is_reported() {
+        for fail in [false, true] {
+            let (one, one_result) = run(1, fail);
+            let progress = |events: &[Event]| -> Vec<Offset> {
+                events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::Progress(p) => Some(*p),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let rest = |events: &[Event]| -> Vec<Event> {
+                events
+                    .iter()
+                    .filter(|e| !matches!(e, Event::Progress(_)))
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(one_result.is_err(), fail);
+            // Each offset from 115 on adds column `b` for keys 1 and 2, and
+            // drops it again for key 3.
+            let widths: Vec<usize> = rest(&one)
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Schema { columns, .. } => Some(columns.len()),
+                    _ => None,
+                })
+                .collect();
+            if !fail {
+                assert_eq!(widths, [3, 2].repeat(5));
+            }
+            for max_batch in [2, 3, MAX_BATCH] {
+                let (batched, result) = run(max_batch, fail);
+                assert_eq!(result, one_result);
+                assert_eq!(rest(&batched), rest(&one), "max_batch {max_batch}");
+                let (all, some) = (progress(&one), progress(&batched));
+                assert!(some.iter().all(|p| all.contains(p)), "{some:?} {all:?}");
+                assert_eq!(some.last(), all.last());
+                if max_batch == MAX_BATCH {
+                    assert!(some.len() < all.len(), "{some:?} {all:?}");
+                }
+            }
+        }
     }
 }

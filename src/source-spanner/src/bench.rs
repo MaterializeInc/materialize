@@ -35,7 +35,7 @@ use mz_source_sdk::types::Row;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc;
 
-use crate::change_stream::{Context, Event, Msg, PartitionStream, run_partitions};
+use crate::change_stream::{Context, Event, MAX_BATCH, Msg, PartitionStream, run_partitions};
 use crate::client::Dialect;
 use crate::record::RowParser;
 use crate::snapshot::RowDecoder;
@@ -519,12 +519,12 @@ fn bench_change_record_parse() {
 
 /// The whole reader loop: partitions parse their rows, the loop assembles
 /// and releases transactions, and the consumer converts events to SDK
-/// [`Change`]s as the connector does.
+/// [`Change`]s as the connector does. Cases with 256 partitions compare
+/// releasing after every message (`b1`) with releasing per batch.
 #[test] // allow(test-attribute)
 #[ignore]
 fn bench_change_stream() {
     const CHANGES: usize = 16 * 1024;
-    const PARTITIONS: usize = 4;
     let ty = Arc::new(change_record_type());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -541,22 +541,31 @@ fn bench_change_stream() {
         ),
     ];
     for dialect in [Dialect::GoogleSql, Dialect::PostgreSql] {
-        for mods in [1, 128] {
+        for (mods, partitions, max_batch) in [
+            (1, 4, MAX_BATCH),
+            (128, 4, MAX_BATCH),
+            (1, 256, 1),
+            (1, 256, MAX_BATCH),
+        ] {
             let path = format!("stream {dialect:?} {mods}/txn");
             for shape in &shapes {
+                let name = match partitions {
+                    4 => shape.name.clone(),
+                    _ => format!("{} p{partitions} b{max_batch}", shape.name),
+                };
                 let ctx = Arc::new(Context::new("cs", dialect, vec![shape.table()], 1000));
                 let txns = CHANGES / mods;
                 let rows = change_rows(shape, dialect, txns, mods);
                 let end = Offset(BASE + u64::try_from(txns).expect("fits"));
                 measure(
                     &path,
-                    &shape.name,
+                    &name,
                     CHANGES,
-                    // Partition k reads every PARTITIONS-th transaction.
+                    // Partition k reads every `partitions`-th transaction.
                     || {
-                        let mut parts = vec![Vec::new(); PARTITIONS];
+                        let mut parts = vec![Vec::new(); partitions];
                         for (t, row) in rows.iter().enumerate() {
-                            parts[t % PARTITIONS].push(row.clone());
+                            parts[t % partitions].push(row.clone());
                         }
                         parts
                     },
@@ -564,7 +573,7 @@ fn bench_change_stream() {
                         let mut parts: Vec<_> = parts.into_iter().map(Some).collect();
                         let open = |token: Option<Arc<str>>, start: Offset| -> PartitionStream {
                             let Some(token) = token else {
-                                let tokens = (0..PARTITIONS).map(|k| Arc::from(k.to_string()));
+                                let tokens = (0..partitions).map(|k| Arc::from(k.to_string()));
                                 let children = crate::change_stream::Record::ChildPartitions {
                                     start,
                                     tokens: tokens.collect(),
@@ -591,7 +600,8 @@ fn bench_change_stream() {
                             )
                         };
                         let (tx, mut rx) = mpsc::channel(64);
-                        let read = run_partitions(&ctx, Offset(BASE), Some(end), tx, open);
+                        let read =
+                            run_partitions(&ctx, Offset(BASE), Some(end), tx, max_batch, open);
                         let write = async {
                             let mut out = Vec::new();
                             while let Some(event) = rx.recv().await {
