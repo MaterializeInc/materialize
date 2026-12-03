@@ -271,6 +271,18 @@ impl Report {
         );
     }
 
+    /// Panics with the report if a check failed, or if a check other than those in
+    /// `unsupported` was skipped. Lists only the checks the upstream cannot support, so that a
+    /// connector's test requires every other check, including checks added to the suite later.
+    #[track_caller]
+    pub fn assert_passed_except(&self, unsupported: &[Check]) {
+        let required: Vec<Check> = Check::ALL
+            .into_iter()
+            .filter(|c| !unsupported.contains(c))
+            .collect();
+        self.assert_passed_requiring(&required);
+    }
+
     fn push(&mut self, check: Check, outcome: Outcome, note: Option<String>) {
         self.checks.push(CheckReport {
             check,

@@ -273,6 +273,7 @@ async fn unsupported_upstream_methods_skip_their_checks() {
     ];
     assert_eq!(report.skipped(), skipped);
     report.assert_passed_requiring(&[Check::Resume]);
+    report.assert_passed_except(&skipped);
     for check in skipped {
         let Some(Outcome::Skipped(reason)) = report.outcome(check) else {
             panic!("{} was not skipped:\n{report}", check.name());
@@ -286,6 +287,13 @@ async fn unsupported_upstream_methods_skip_their_checks() {
 async fn required_checks_must_not_be_skipped() {
     let report = check_without(all_tables(SnapshotMode::ExactAt), None, &["apply_tied"]).await;
     report.assert_passed_requiring(&[Check::Ties]);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+#[should_panic(expected = "required checks skipped: ties")]
+async fn checks_not_listed_as_unsupported_must_not_be_skipped() {
+    let report = check_without(all_tables(SnapshotMode::ExactAt), None, &["apply_tied"]).await;
+    report.assert_passed_except(&[Check::UpstreamFaults]);
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
