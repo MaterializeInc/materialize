@@ -625,9 +625,6 @@ impl<'w> Worker<'w> {
                 );
             }
             AsyncStorageWorkerResponse::ExportUpperFetched { id, upper } => {
-                // NOTE: This renders the definition `exports` holds now. `RunSink` renders a new
-                // definition without waiting for this lookup, so rendering the definition the
-                // restart was requested for would replace a newer one with the one it superseded.
                 let Some(mut description) = self.storage_state.exports.get(&id).cloned() else {
                     return;
                 };
