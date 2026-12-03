@@ -36,6 +36,23 @@ CREATE PROCEDURE pgsink.wait_for(query text, expected text) LANGUAGE plpgsql AS 
     PASSWORD SECRET pgsink_pass
   )
 
+# The feature flag gates creating a sink.
+
+> CREATE TABLE pgsink_gated (a int)
+
+$ postgres-execute connection=mz_system
+ALTER SYSTEM SET enable_postgres_sink = false
+
+! CREATE SINK pgsink_gated_snk IN CLUSTER ${arg.single-replica-cluster}
+  FROM pgsink_gated
+  INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'gated')
+contains:CREATE SINK INTO POSTGRES is not available
+
+$ postgres-execute connection=mz_system
+ALTER SYSTEM SET enable_postgres_sink = true
+
+> DROP TABLE pgsink_gated
+
 > CREATE TABLE pgsink_t (a int NOT NULL, b text, c numeric(38, 2), d timestamptz, e jsonb, f uuid, g int[])
 
 > INSERT INTO pgsink_t VALUES
