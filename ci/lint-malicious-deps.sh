@@ -38,8 +38,9 @@ git ls-files -z -- ci/osv-scanner.toml '*Cargo.lock' '*package-lock.json' '*yarn
     -c 'mkdir /tmp/src && tar -xf - -C /tmp/src && exec /osv-scanner scan source -r --x-disable-plugins=transitivedependency/requirements --data-source=native --config=/tmp/src/ci/osv-scanner.toml --format json /tmp/src' \
     > "$out" || status=$?
 if [ "$status" -gt 1 ]; then
-    # Fail open only when osv.dev itself is down. Any other scanner error,
-    # such as a crash on a crafted lockfile, still fails the build.
+    # Fail open only when osv.dev itself is down, with exit 75 so callers can
+    # warn. Any other scanner error, such as a crash on a crafted lockfile,
+    # still fails the build.
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
         -d '{}' https://api.osv.dev/v1/query || true)
     case $code in
@@ -49,7 +50,7 @@ if [ "$status" -gt 1 ]; then
         if command -v buildkite-agent > /dev/null; then
             buildkite-agent annotate --style warning --context malicious-deps "$msg" || true
         fi
-        exit 0
+        exit 75
         ;;
     esac
     echo "osv-scanner failed with exit $status" >&2

@@ -59,7 +59,7 @@ rm "$tmpfile"
 if [ -n "$bootstrap_steps" ]; then
   # The bootstrap installs ci-builder's dependencies before mkpipeline.py,
   # which runs this check for every pipeline, gets to run.
-  ci/lint-malicious-deps.sh
+  ci/lint-malicious-deps.sh || [ $? -eq 75 ]
   queue=hetzner-x86-64-4cpu-8gb-mkpipeline
   if is_truthy "${CI_FORCE_SWITCH_TO_AWS-0}"; then
     queue=linux-x86_64-small
