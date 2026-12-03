@@ -502,12 +502,12 @@ def validate_cursor_on_mv(
     else:
         assert len(r) % 2 == 0, f"Unexpected results: {r}"
         assert len(r) >= 2
-        assert int(r[-2][0]) >= current_time, f"Unexpected results: {r}"  # type: ignore
-        assert int(r[-2][1]) == -1, f"Unexpected results: {r}"  # type: ignore
-        assert int(r[-2][2]) == i * 100 - 1, f"Unexpected results: {r}"  # type: ignore
-    assert int(r[-1][0]) >= current_time, f"Unexpected results: {r}"  # type: ignore
-    assert int(r[-1][1]) == 1, f"Unexpected results: {r}"  # type: ignore
-    assert int(r[-1][2]) == (i + 1) * 100 - 1, f"Unexpected results: {r}"  # type: ignore
+        assert int(r[-2][0]) >= current_time, f"Unexpected results: {r}"
+        assert int(r[-2][1]) == -1, f"Unexpected results: {r}"
+        assert int(r[-2][2]) == i * 100 - 1, f"Unexpected results: {r}"
+    assert int(r[-1][0]) >= current_time, f"Unexpected results: {r}"
+    assert int(r[-1][1]) == 1, f"Unexpected results: {r}"
+    assert int(r[-1][2]) == (i + 1) * 100 - 1, f"Unexpected results: {r}"
 
 
 def validate_data_through_http_connection(

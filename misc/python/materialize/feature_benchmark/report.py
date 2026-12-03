@@ -27,7 +27,7 @@ class ReportMeasurement(Generic[T]):
     result: T | None
     min: T | None
     max: T | None
-    mean: T | None
+    mean: float | None
     variance: float | None
 
     def __init__(self, points: list[T | None]):

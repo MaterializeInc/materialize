@@ -56,12 +56,12 @@ class TaskThread(threading.Thread):
         self._done_queue = done_queue
         resolved = command if spec is None else spec
         assert resolved is not None, "must provide spec or command"
-        if callable(resolved):
-            self._fn: Callable[[], tuple[bool, str]] | None = resolved
-            self._command: list[str] | None = None
+        if isinstance(resolved, list):
+            self._fn: Callable[[], tuple[bool, str]] | None = None
+            self._command: list[str] | None = resolved
         else:
-            self._fn = None
-            self._command = resolved
+            self._fn = resolved
+            self._command = None
 
     def run(self) -> None:
         start = datetime.now(UTC)

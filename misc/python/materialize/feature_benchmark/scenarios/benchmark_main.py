@@ -13,7 +13,7 @@ from math import ceil, floor
 from pathlib import Path
 from textwrap import dedent
 
-from parameterized import parameterized_class  # type: ignore
+from parameterized import parameterized_class
 
 import materialize.optbench.sql
 from materialize.feature_benchmark.action import Action, Kgen, TdAction

@@ -73,6 +73,7 @@ shtab==1.13.0
 sqlparse==0.6.1
 toml==0.10.2
 twine==7.0.0
+ty==1.0.0
 types-Markdown==3.11.3.20261122
 types-prettytable==3.4.2.6
 types-psutil==7.2.2.20261122

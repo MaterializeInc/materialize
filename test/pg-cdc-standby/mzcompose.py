@@ -24,7 +24,7 @@ unblock slot creation; see nudge_standby_snapshots().
 """
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from textwrap import dedent
 from typing import Any, LiteralString
@@ -112,7 +112,7 @@ def _wait_for_standby(c: Composition) -> None:
 
 
 @contextmanager
-def nudge_standby_snapshots(c: Composition) -> Iterator[None]:
+def nudge_standby_snapshots(c: Composition) -> Generator[None]:
     """Periodically emit a standby-snapshot record on the primary.
 
     Creating a logical slot on a standby blocks until a RUNNING_XACTS record is

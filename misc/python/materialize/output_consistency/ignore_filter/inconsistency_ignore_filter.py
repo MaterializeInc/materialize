@@ -128,6 +128,7 @@ class PreExecutionInconsistencyIgnoreFilterBase:
         expression: ExpressionWithArgs,
         operation: DbOperationOrFunction,
         _all_involved_characteristics: set[ExpressionCharacteristics],
+        /,
     ) -> IgnoreVerdict:
         return NoIgnore()
 

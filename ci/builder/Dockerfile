@@ -214,8 +214,7 @@ RUN gpg --dearmor < apt-llvm.asc > /etc/apt/keyrings/apt-llvm.gpg \
 RUN printf '#!/bin/sh\nexec /usr/bin/clang-22 --ld-path=/usr/bin/ld.lld-22 "$@"\n' > /usr/local/bin/clang-lld-22 \
     && chmod +x /usr/local/bin/clang-lld-22
 
-# Install Node.js LTS, for our Python typechecker. This is up here because we don't
-# expect it to change often.
+# Install Node.js LTS. This is up here because we don't expect it to change often.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
@@ -310,13 +309,6 @@ RUN mkdir rust \
 
 # Shims for sanitizers
 COPY sanshim/$ARCH_GCC /sanshim
-
-# Install the locked version of our typechecker -- it'll be invoked via `npx`,
-# so using the same command here should ensure it's installed and cached in the
-# right place
-COPY pyright-version.sh /workdir/
-RUN npx pyright@$(sh /workdir/pyright-version.sh) --help \
-    && npm cache clean --force 2>/dev/null || true
 
 # Install APT repo generator.
 

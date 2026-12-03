@@ -148,8 +148,9 @@ def test(
 
     threads = []
     stop_event = threading.Event()
+    query_stats: dict[str, Any] = {"total": 0, "failed": 0, "slow": 0}
     stats: dict[str, Any] = {
-        "queries": {"total": 0, "failed": 0, "slow": 0},
+        "queries": query_stats,
         "ingestions": {"total": 0, "failed": 0, "slow": 0},
     }
     if create_objects:

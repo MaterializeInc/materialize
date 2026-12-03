@@ -37,7 +37,7 @@ class Arg:
             readable=True,
             resolve_path=True,
         ),
-        callback=lambda ctx, param, value: Path(value),  # type: ignore
+        callback=lambda ctx, param, value: Path(value),
     )
 
     output_file: dict[str, Any] = dict(
@@ -49,7 +49,7 @@ class Arg:
             readable=True,
             resolve_path=True,
         ),
-        callback=lambda ctx, param, value: Path(value),  # type: ignore
+        callback=lambda ctx, param, value: Path(value),
     )
 
     base_suffix: dict[str, Any] = dict(
@@ -102,7 +102,7 @@ class Opt:
     explainee_type: dict[str, Any] = dict(
         type=click.Choice([v.name.lower() for v in list(api.ExplaineeType)]),
         default="catalog_item",
-        callback=lambda ctx, param, v: api.ExplaineeType[v.upper()],  # type: ignore
+        callback=lambda ctx, param, v: api.ExplaineeType[v.upper()],
         help="EXPLAIN mode.",
         metavar="MODE",
     )
@@ -118,7 +118,7 @@ class Opt:
         type=click.Choice([str(v.name.lower()) for v in list(api.ExplainStage)]),
         multiple=True,
         default=["optimized_plan"],  # Most often we'll only the optimized plan.
-        callback=lambda ctx, param, vals: [api.ExplainStage[v.upper()] for v in vals],  # type: ignore
+        callback=lambda ctx, param, vals: [api.ExplainStage[v.upper()] for v in vals],
         help="EXPLAIN stage to export.",
         metavar="STAGE",
     )
@@ -133,7 +133,7 @@ class Opt:
     explain_format: dict[str, Any] = dict(
         type=click.Choice([str(v.name.lower()) for v in list(api.ExplainFormat)]),
         default="text",
-        callback=lambda ctx, param, v: api.ExplainFormat[v.upper()],  # type: ignore
+        callback=lambda ctx, param, v: api.ExplainFormat[v.upper()],
         help="AS [FORMAT] clause to pass to the EXPLAIN command.",
         metavar="FORMAT",
     )
@@ -322,8 +322,8 @@ def analyze() -> None:
 
 
 @analyze.command(name="changes")
-@click.argument("target", **Arg.repository)  # type: ignore
-@click.argument("summary_file", **Arg.output_file)  # type: ignore
+@click.argument("target", **Arg.repository)
+@click.argument("summary_file", **Arg.output_file)
 @click.argument("base_suffix", **Arg.base_suffix)
 @click.argument("diff_suffix", **Arg.diff_suffix)
 @is_documented_by(api.analyze.changes)
@@ -367,7 +367,7 @@ def clone() -> None:
 @click.argument("schema", type=str)
 @click.argument("cluster", type=str)
 @click.argument("object_ids", type=str, nargs=-1)
-@click.argument("ddl_file", **Arg.output_file)  # type: ignore
+@click.argument("ddl_file", **Arg.output_file)
 @click.option("--db-port", **Opt.db_port)
 @click.option("--db-host", **Opt.db_host)
 @click.option("--db-user", **Opt.db_user)

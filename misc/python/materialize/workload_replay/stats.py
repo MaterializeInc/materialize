@@ -143,7 +143,7 @@ def print_replay_stats(stats: dict[str, Any]) -> None:
 
 
 def upload_plots(
-    plot_paths: list[str],
+    plot_paths: list[Path],
     file: str,
 ):
     """Upload plots to Buildkite or save locally."""

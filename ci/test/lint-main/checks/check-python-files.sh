@@ -18,8 +18,6 @@ cd "$(dirname "$0")/../../../.."
 . misc/shlib/shlib.bash
 
 if [[ ! "${MZDEV_NO_PYTHON:-}" ]]; then
-    pyright_version=$(sh ci/builder/pyright-version.sh)
-
     python_files_list=$(mktemp)
     dbt_files_list=$(mktemp)
     ruff_files_list=$(mktemp)
@@ -31,7 +29,7 @@ if [[ ! "${MZDEV_NO_PYTHON:-}" ]]; then
         > "$python_files_list"
     git_files 'misc/dbt-materialize/*.py' > "$dbt_files_list"
 
-    try xargs npx --yes "pyright@$pyright_version" --warnings --threads 4 < "$python_files_list"
+    try xargs bin/pyactivate -m ty check < "$python_files_list"
 
     # Lint tracked files only, see `_ruff_cmd` in `misc/python/materialize/cli/fmt.py`.
     git_files '*.py' '*.pyi' '*.ipynb' | grep -v '^misc/dbt-materialize/' > "$ruff_files_list"

@@ -12,7 +12,7 @@ import random
 import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from materialize.mzcompose import get_default_system_parameters
 from materialize.mzcompose.composition import Composition
@@ -105,13 +105,7 @@ class Capabilities:
 
     def get(self, capability: type[T]) -> list[T]:
         """Get all capabilities of the specified type."""
-        matches: list[T] = [
-            # NOTE: unfortunately pyright can't handle this
-            cap
-            for cap in self._capabilities
-            if type(cap) == capability  # type: ignore
-        ]
-        return matches
+        return [cast(T, cap) for cap in self._capabilities if type(cap) == capability]
 
     def get_capability_names(self, capability: type[T]) -> list[str]:
         return [t.name for t in self.get(capability)]

@@ -18,7 +18,7 @@ import time
 from textwrap import dedent
 from typing import Any
 
-import confluent_kafka  # type: ignore
+import confluent_kafka
 import psycopg
 import pymysql
 from confluent_kafka.admin import AdminClient  # type: ignore
@@ -538,7 +538,7 @@ def run_create_objects_part_1(
                     admin_client = AdminClient(kafka_conf)
                     admin_client.create_topics(
                         [
-                            confluent_kafka.admin.NewTopic(  # type: ignore
+                            confluent_kafka.admin.NewTopic(
                                 topic, num_partitions=1, replication_factor=1
                             )
                         ]
