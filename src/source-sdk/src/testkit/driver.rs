@@ -14,7 +14,7 @@
 //! Materialize would have made durable for them: a committed frontier per table and the table's
 //! changes below it. [`Driver::run`] opens a reader, snapshots every table that has committed
 //! nothing, streams from the smallest resume frontier, checks every writer call with
-//! [`validate`](crate::validate), and commits a table's changes as its frontier advances. When the
+//! [`validate`], and commits a table's changes as its frontier advances. When the
 //! reader goes away, everything uncommitted is dropped, so the next `run` resumes exactly as
 //! Materialize does after a restart.
 //!

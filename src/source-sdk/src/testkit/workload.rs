@@ -118,6 +118,75 @@ impl Workload {
         }
         txn
     }
+
+    /// Transactions for one offset whose order matters: if there is an `Upsert` table, the first
+    /// upserts one of its keys and the last deletes it.
+    pub(crate) fn tie(
+        &self,
+        rng: &mut Rng,
+        truth: &BTreeMap<TableRef, Vec<Row>>,
+    ) -> Vec<Vec<Mutation>> {
+        let mut model = truth.clone();
+        let upsert = self
+            .tables
+            .iter()
+            .find(|t| matches!(t.shape, ChangeShape::Upsert { .. }));
+        let k = rng.below(self.key_space);
+        let mut first = self.transaction(rng, &model);
+        if let Some(table) = upsert {
+            first.push(Mutation {
+                table: table.clone(),
+                kind: ChangeKind::Upsert(row(table, k, rng)),
+            });
+        }
+        for mutation in &first {
+            let rows = model.entry(mutation.table.reference.clone()).or_default();
+            apply(&mutation.table, rows, &mutation.kind);
+        }
+        let mut last = self.transaction(rng, &model);
+        if let Some(table) = upsert {
+            last.push(Mutation {
+                table: table.clone(),
+                kind: ChangeKind::Delete(Key(key_of(table, k))),
+            });
+        }
+        vec![first, last]
+    }
+
+    /// A transaction that writes a new row to the first table, replacing the row with its key if
+    /// the table is keyed.
+    pub(crate) fn row_write(
+        &self,
+        rng: &mut Rng,
+        truth: &BTreeMap<TableRef, Vec<Row>>,
+    ) -> Vec<Mutation> {
+        let table = &self.tables[0];
+        let k = rng.below(self.key_space);
+        let mut txn = vec![];
+        let mut push = |kind| {
+            txn.push(Mutation {
+                table: table.clone(),
+                kind,
+            })
+        };
+        match &table.shape {
+            ChangeShape::Upsert { .. } => push(ChangeKind::Upsert(row(table, k, rng))),
+            ChangeShape::Differential { key } => {
+                let key_values = Values(key_of(table, k));
+                let old = key.as_ref().and_then(|key| {
+                    truth
+                        .get(&table.reference)?
+                        .iter()
+                        .find(|r| project(r, key) == key_values)
+                });
+                if let Some(old) = old {
+                    push(ChangeKind::Retract(old.clone()));
+                }
+                push(ChangeKind::Insert(row(table, k, rng)));
+            }
+        }
+        txn
+    }
 }
 
 fn key_columns(shape: &ChangeShape) -> Vec<usize> {

@@ -621,12 +621,13 @@ streams. It would reuse this crate's type system and error model, but not the re
    workspace dependencies and only allowlisted external ones, and every package under
    `src/source-*` other than the registry has no workspace dependency except `mz-source-sdk`. The
    existing `clippy.toml` bans on `tokio::spawn` then force structured concurrency in connectors.
-2. **Runtime contract enforcement.** One `ContractChecker` state machine in `mz-source-sdk`, used by
-   both the adapter and the conformance kit, so the rules have one implementation. It checks:
+2. **Runtime contract enforcement.** The checkers in `mz_source_sdk::validate` (`SnapshotChecker`,
+   `ChangeChecker`), used by both the adapter and the conformance kit, so the rules have one
+   implementation. It checks:
    offset 0 or decreasing offsets, changes below the last progress, decreasing progress, unknown or
    unrequested tables, change kinds that do not match the table's shape, row arity and
    `DataType::admits` against the current row schema, key arity and types, duplicate column names
-   in a schema declaration, snapshot protocol order (start, rows, finish), `ExactAt` snapshots at a
+   in a schema declaration, snapshot protocol order (start, then schema and rows, then finish), `ExactAt` snapshots at a
    different frontier, `AtCurrent` snapshots below the requested frontier, and `snapshot` returning
    with tables unfinished.
 3. **Conformance kit.** Below. Passing it gates a connector's registry entry.
@@ -699,58 +700,83 @@ during a snapshot (table scope, hint: raise `version_retention_period`, then rec
 
 ### Conformance kit
 
-`mz_source_sdk::testkit`, a module in the SDK crate, so connector crates can use it without
-crossing the boundary. It runs without timely or persist.
+`mz_source_sdk::testkit`, behind the crate's `testkit` feature, so connector crates can use it in
+tests without crossing the boundary. It runs on Tokio, without timely or persist. The contract
+rules live in `mz_source_sdk::validate`, which is always compiled and which the adapter uses too.
 
 ```rust
-/// A model of Materialize's side of the contract. Implements SnapshotWriter and ChangeWriter
-/// with the shared ContractChecker, and accumulates each table as Materialize would: last
-/// row per key for Upsert, a multiset for Differential, plus the frontier.
-pub struct ReferenceDriver { /* ... */ }
-impl ReferenceDriver {
-    pub fn new(info: &ConnectorInfo, tables: Vec<ReaderTable>) -> Self;
-    pub fn snapshot_writer(&mut self) -> impl SnapshotWriter + '_;
-    pub fn change_writer(&mut self) -> impl ChangeWriter + '_;
-    pub fn contents(&self, table: TableId) -> Vec<Row>;  // consolidated, errors on negatives
+/// What Materialize's adapter does with a connector: opens readers, snapshots tables that have
+/// committed nothing, streams from the smallest resume frontier, checks every writer call with
+/// `validate`, and commits each table as its frontier advances. Uncommitted output is dropped
+/// with the reader, so the next run resumes as Materialize does after a restart.
+pub struct Driver<'a> { /* ... */ }
+impl<'a> Driver<'a> {
+    pub fn new(connector: &'a dyn SourceConnector, connection: Config, source: Config,
+        options: DriverOptions) -> Self;
+    pub fn add_table(&mut self, table: ReaderTable, snapshot_frontier: Offset)
+        -> Result<(), Violation>;
+    /// Runs readers until a frontier, the upstream frontier, or a number of writer calls,
+    /// retrying transient errors.
+    pub async fn run(&mut self, until: Until) -> Result<RunReport, RunError>;
     pub fn frontier(&self) -> Offset;
+    pub fn contents(&self, table: TableId) -> Vec<Row>; // last row per key, or a multiset
+    pub fn contents_at(&self, table: TableId, frontier: Offset) -> Option<Vec<Row>>;
+    pub fn error(&self, table: TableId) -> Option<ConnectorError>;
 }
 
-/// Per-connector hooks to drive the upstream, implemented next to each connector.
+/// Per-connector hooks to drive the upstream, implemented next to each connector's tests.
 #[async_trait]
 pub trait Upstream: Send {
-    async fn create_table(&mut self, spec: &TableSpec) -> Result<TableRef, String>;
-    /// Applies one upstream transaction and returns a frontier just past it.
-    async fn apply(&mut self, txn: Vec<Mutation>) -> Result<Offset, String>;
-    async fn add_column(&mut self, table: &TableRef, column: &Column) -> Result<(), String>;
-    async fn drop_column(&mut self, table: &TableRef, column: &str) -> Result<(), String>;
-    async fn drop_table(&mut self, table: &TableRef) -> Result<(), String>;
-    /// The oracle: the table's contents at a frontier, read independently of the connector.
-    async fn read_at(&mut self, table: &TableRef, frontier: Offset) -> Result<Vec<Row>, String>;
+    async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String>;
+    /// The oracle: the table's current contents, read independently of the connector.
+    async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String>;
+
+    // Optional. Each defaults to `UpstreamError::Unsupported`, which skips the checks that need it.
+    async fn apply_tied(&mut self, txns: &[Vec<Mutation>]) -> Result<(), UpstreamError>;
+    async fn add_column(&mut self, table: &TableRef, column: &Column) -> Result<(), UpstreamError>;
+    async fn drop_column(&mut self, table: &TableRef, column: &str) -> Result<(), UpstreamError>;
+    async fn drop_table(&mut self, table: &TableRef) -> Result<(), UpstreamError>;
+    async fn fail_reads(&mut self, reads: usize) -> Result<(), UpstreamError>;
 }
 
-pub async fn run(connector: &dyn SourceConnector, upstream: &mut dyn Upstream, config: KitConfig) -> Report;
+pub async fn conformance::run_all(connector: &dyn SourceConnector, connection: &Config,
+    source: &Config, upstream: &mut dyn Upstream) -> Report;
 ```
 
-Scenarios, each checked against `read_at` at the driver's frontier:
+`run_all` discovers the tables, writes a seeded random workload through `Upstream`, reads the
+ground truth after every transaction, and pins the snapshot frontier between the first
+transactions and the rest. It then drives the connector with fresh `Driver`s. Each check passes,
+fails naming the table, offset and broken rule where it can, or is skipped with a reason:
 
-- Snapshot of tables with every supported type, including nulls and extreme values.
-- Streaming inserts, updates and deletes, multi-table transactions (atomic at one offset), deletes
-  of absent keys.
-- Restart at random points: drop the reader mid-snapshot and mid-stream, reopen from the driver's
-  frontier, compare. Repeated reads from the same frontier must produce identical output (a replay
-  hash, after Feldera's determinism check).
-- Concurrent `snapshot` and `stream` for a table added to a running reader.
-- Idle upstream: progress keeps advancing and reaches each `upstream_frontier` value.
-- Schema changes: add column (ignored), drop ingested column (definite, table scope), retype.
-- Dropped table and dropped upstream object produce definite errors with the right scope.
-- Error classification: injected network faults are transient, never definite.
-- Ties: equal offsets with repeated keys follow the last-sent rule.
+| Check | Property |
+|---|---|
+| `discovery` | Connector info and discovered tables are well formed. |
+| `snapshot` | Each snapshot equals the ground truth at its frontier. |
+| `snapshot_and_stream` | Snapshot plus stream equals the ground truth after the workload. |
+| `upstream_frontier` | Progress reaches the upstream frontier the reader reports. |
+| `atomicity` | Every frontier exposes the state after whole transactions only. |
+| `determinism` | A second reader commits the same changes at the same offsets. |
+| `resume` | Restarting at every progress frontier, or mid-snapshot, commits the same changes. |
+| `transient_errors` | Readers failed by injected transient errors recover to the same result. |
+| `upstream_faults` | Failing upstream reads surface as transient errors, never definite ones. |
+| `ties` | Transactions at one offset follow the last-sent rule, the same way in every reader. |
+| `add_column` | An added column is ignored, also by readers that restart after it. |
+| `drop_column` | Dropping an ingested column is a definite error for that table only. |
+| `drop_table` | Dropping a table is a definite error for that table only. |
 
-The kit also ships `testkit::memory`, an in-memory connector over an in-memory upstream. It is the
-template for new connectors, the subject of the adapter's own tests in `mz-storage` (real timely,
-in-memory persist), and the base of a **mutation suite**: variants that each break one rule
-(regressing offsets, transient error as definite, nondeterministic tie order, missing progress
-when idle, wrong frontier in `start`). The kit must fail every one.
+The last five need the optional `Upstream` methods. All but `upstream_faults` continue the first
+reader, the way a running source sees these changes. Not covered by the suite: retyped columns,
+dropping the upstream object a source reads as a whole, and extreme values, which connector tests
+own. A table added to a running reader is covered by a driver test.
+
+The kit also ships `testkit::mock`, an in-memory upstream and connector that supports both change
+shapes, both snapshot modes and every optional `Upstream` method. It is the template for new
+connectors, the subject of the adapter's own tests in `mz-storage` (real timely, in-memory
+persist), and the base of a **mutation suite**: `Fault` variants that each break one rule
+(duplicated, dropped or split changes, offset 0, regressing offsets, wrong arity, nondeterministic
+order, stalled progress, wrong snapshot frontier, resume gaps, reversed tie order, undeclared
+schema changes, a dropped table reported for the whole source, transient faults reported as
+definite). The kit's own tests show it fails every one, at the check and rule the fault breaks.
 
 ### End to end
 
@@ -797,8 +823,8 @@ when idle, wrong frontier in `start`). The kit must fail every one.
 ## Rollout
 
 1. This PR: `mz-source-sdk` and this document.
-2. Conformance kit, `testkit::memory`, and the shared `ContractChecker`.
-3. Adapter in `mz-storage`, tested against the memory connector.
+2. Conformance kit, `testkit::mock`, and the shared `validate` checkers.
+3. Adapter in `mz-storage`, tested against the mock connector.
 4. One-time control-plane plumbing and `mz-source-connectors`, gated by
    `enabled_source_connectors` (empty by default, pending the product decision).
 5. Spanner wrapper over the engine, emulator suite on the PR pipeline (arm64 works), nightly Cloud
@@ -814,8 +840,8 @@ when idle, wrong frontier in `start`). The kit must fail every one.
 - The official `google-cloud-spanner` Rust client was exercised against the emulator for change
   stream queries, exact-timestamp reads and `PartitionQuery`, with no new versions of its locked
   dependencies.
-- `mz-source-sdk` compiles with the contract in this document. The next prototype is
-  `testkit::memory` driven through the `ReferenceDriver`.
+- `mz-source-sdk` compiles with the contract in this document, and the conformance kit passes
+  `testkit::mock` through the reference `Driver` while failing each of its `Fault` variants.
 
 ## Alternatives
 

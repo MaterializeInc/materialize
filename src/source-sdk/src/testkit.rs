@@ -19,9 +19,11 @@
 //!
 //! The kit needs a Tokio runtime with time enabled, for timeouts.
 
+use std::fmt;
+
 use async_trait::async_trait;
 
-use crate::catalog::TableDesc;
+use crate::catalog::{Column, TableDesc, TableRef};
 use crate::reader::ChangeKind;
 use crate::types::Row;
 
@@ -33,14 +35,73 @@ mod rng;
 mod workload;
 
 /// Drives a connector's real upstream in tests.
+///
+/// Only [`apply`](Self::apply) and [`read_table`](Self::read_table) are required. The other methods
+/// default to [`UpstreamError::Unsupported`], and the conformance checks that need them report
+/// themselves skipped.
 #[async_trait]
 pub trait Upstream: Send {
     /// Applies `txn` as one upstream transaction.
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String>;
 
-    /// Reads the current contents of `table`, independently of the connector, as rows in the order
-    /// of `table.columns`.
+    /// Reads the current contents of `table`, independently of the connector, as rows of the
+    /// columns `table.columns` names, in that order.
     async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String>;
+
+    /// Applies each of `txns` as its own upstream transaction, in order, such that the connector
+    /// reports all of them at one offset.
+    async fn apply_tied(&mut self, txns: &[Vec<Mutation>]) -> Result<(), UpstreamError> {
+        let _ = txns;
+        Err(UpstreamError::Unsupported)
+    }
+
+    /// Appends a nullable `column` to `table`. Existing rows hold null in it.
+    async fn add_column(&mut self, table: &TableRef, column: &Column) -> Result<(), UpstreamError> {
+        let _ = (table, column);
+        Err(UpstreamError::Unsupported)
+    }
+
+    /// Drops the column named `column`, which is not part of a key, from `table`.
+    async fn drop_column(&mut self, table: &TableRef, column: &str) -> Result<(), UpstreamError> {
+        let _ = (table, column);
+        Err(UpstreamError::Unsupported)
+    }
+
+    /// Drops `table`.
+    async fn drop_table(&mut self, table: &TableRef) -> Result<(), UpstreamError> {
+        let _ = table;
+        Err(UpstreamError::Unsupported)
+    }
+
+    /// Makes the next `reads` reads of the connector from the upstream fail the way a lost
+    /// connection would. Zero disarms faults not yet spent.
+    async fn fail_reads(&mut self, reads: usize) -> Result<(), UpstreamError> {
+        let _ = reads;
+        Err(UpstreamError::Unsupported)
+    }
+}
+
+/// Why an optional [`Upstream`] method did not do its work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpstreamError {
+    /// The upstream or its test harness cannot do this.
+    Unsupported,
+    Failed(String),
+}
+
+impl From<String> for UpstreamError {
+    fn from(message: String) -> Self {
+        UpstreamError::Failed(message)
+    }
+}
+
+impl fmt::Display for UpstreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UpstreamError::Unsupported => write!(f, "unsupported"),
+            UpstreamError::Failed(message) => write!(f, "{message}"),
+        }
+    }
 }
 
 /// One write of an upstream transaction.

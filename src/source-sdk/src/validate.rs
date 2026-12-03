@@ -405,6 +405,11 @@ fn record(slot: &mut Option<Violation>, result: Result<(), Violation>) -> Result
 
 /// Checks the calls of one [`SourceReader::snapshot`](crate::SourceReader::snapshot) against the
 /// [`SnapshotWriter`](crate::SnapshotWriter) protocol.
+///
+/// NOTE: A snapshot may start at frontier `Offset(0)`, for example of an upstream that has never
+/// committed. A caller that records "needs a snapshot" as committed frontier `Offset(0)` must
+/// commit a finished snapshot at `max(frontier, Offset(1))`, or every restart snapshots the table
+/// again.
 #[derive(Debug)]
 pub struct SnapshotChecker {
     mode: SnapshotMode,

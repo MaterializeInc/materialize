@@ -84,8 +84,9 @@ pub struct SnapshotTable {
 /// Receives the output of one [`SourceReader::snapshot`] call.
 ///
 /// For each requested table the connector calls [`start`](Self::start) once, then
-/// [`rows`](Self::rows) any number of times, then [`finish`](Self::finish) once. Tables may
-/// interleave. Within one snapshot the rows of an `Upsert` table have distinct keys.
+/// [`schema`](Self::schema) and [`rows`](Self::rows) any number of times, then
+/// [`finish`](Self::finish) once. Tables may interleave. Within one snapshot the rows of an
+/// `Upsert` table have distinct keys.
 ///
 /// Materialize checks each call against this protocol and the rest of the contract where it can,
 /// and fails the call with [`ErrorKind::ContractViolation`](crate::ErrorKind::ContractViolation).
@@ -129,13 +130,18 @@ pub trait ChangeWriter: Send {
     /// rows in the new shape. Materialize matches declared columns to the columns it ingests by
     /// name: extra columns are ignored, and a missing ingested column or a changed type becomes a
     /// definite error for the table.
+    ///
+    /// Nullability is not part of the match. A null in a column the connector declared
+    /// non-nullable is a contract violation. A null in a column the connector declared nullable,
+    /// but that Materialize ingests as `NOT NULL`, is an error for that row only.
     async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError>;
 
     /// Writes changes at `offset`.
     async fn changes(&mut self, offset: Offset, changes: Vec<Change>)
     -> Result<(), ConnectorError>;
 
-    /// States that no later change will have an offset `< frontier`. Frontiers never decrease.
+    /// States that no later change will have an offset `< frontier`. Frontiers never decrease,
+    /// and never fall below the `from` that [`SourceReader::stream`] was called with.
     async fn progress(&mut self, frontier: Offset) -> Result<(), ConnectorError>;
 }
 

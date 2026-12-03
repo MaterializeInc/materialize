@@ -15,6 +15,9 @@
 //! carry data. It then drives the connector with fresh [`Driver`]s and compares what they
 //! committed with the ground truth and with each other.
 //!
+//! The checks from [`Check::UpstreamFaults`] on then change the upstream further, through the
+//! optional [`Upstream`] methods, and are skipped when the upstream does not support them.
+//!
 //! The upstream must see no other writes while the suite runs.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +39,8 @@ use crate::testkit::rng::Rng;
 use crate::testkit::workload::Workload;
 use crate::types::Row;
 use crate::validate::{self, Rule, Values};
+
+mod changes;
 
 /// What the suite does.
 #[derive(Clone, Debug)]
@@ -96,6 +101,20 @@ pub enum Check {
     Resume,
     /// Readers that fail with injected transient errors are retried to the same result.
     TransientErrors,
+    /// Failing upstream reads surface as transient errors, and readers recover from them. Needs
+    /// [`Upstream::fail_reads`].
+    UpstreamFaults,
+    /// Transactions that share an offset follow the last-sent rule, the same way in every reader.
+    /// Needs [`Upstream::apply_tied`].
+    Ties,
+    /// A column added upstream is ignored, also by readers that restart after it. Needs
+    /// [`Upstream::add_column`].
+    AddColumn,
+    /// Dropping an ingested column is a definite error for its table only. Needs
+    /// [`Upstream::drop_column`].
+    DropColumn,
+    /// Dropping a table is a definite error for that table only. Needs [`Upstream::drop_table`].
+    DropTable,
 }
 
 impl Check {
@@ -110,6 +129,11 @@ impl Check {
             Check::Determinism => "determinism",
             Check::Resume => "resume",
             Check::TransientErrors => "transient_errors",
+            Check::UpstreamFaults => "upstream_faults",
+            Check::Ties => "ties",
+            Check::AddColumn => "add_column",
+            Check::DropColumn => "drop_column",
+            Check::DropTable => "drop_table",
         }
     }
 }
@@ -164,11 +188,13 @@ pub struct Report {
 }
 
 impl Report {
-    /// Whether every check passed.
+    /// Whether no check failed. Checks that need an optional [`Upstream`] method the upstream does
+    /// not support are skipped, and do not count against this.
     pub fn passed(&self) -> bool {
-        self.checks
+        !self
+            .checks
             .iter()
-            .all(|c| matches!(c.outcome, Outcome::Passed))
+            .any(|c| matches!(c.outcome, Outcome::Failed(_)))
     }
 
     pub fn outcome(&self, check: Check) -> Option<&Outcome> {
@@ -185,7 +211,7 @@ impl Report {
         }
     }
 
-    /// Panics with the report unless every check passed.
+    /// Panics with the report if a check failed.
     pub fn assert_passed(&self) {
         assert!(self.passed(), "{self}");
     }
@@ -207,7 +233,7 @@ impl Report {
     }
 }
 
-const ALL: [Check; 9] = [
+const ALL: [Check; 14] = [
     Check::Discovery,
     Check::Workload,
     Check::Snapshot,
@@ -217,6 +243,11 @@ const ALL: [Check; 9] = [
     Check::Determinism,
     Check::Resume,
     Check::TransientErrors,
+    Check::UpstreamFaults,
+    Check::Ties,
+    Check::AddColumn,
+    Check::DropColumn,
+    Check::DropTable,
 ];
 
 impl fmt::Display for Report {
@@ -305,7 +336,7 @@ pub async fn run(
         tables,
         history,
     };
-    suite.check(&mut report).await;
+    suite.check(&mut report, upstream).await;
     report
 }
 
@@ -515,7 +546,7 @@ impl<'a> Suite<'a> {
         }
     }
 
-    async fn check(&self, report: &mut Report) {
+    async fn check(&self, report: &mut Report, upstream: &mut dyn Upstream) {
         let mut baseline = self.driver(None);
         let result = baseline.run(Until::UpstreamFrontier).await;
         report.push(
@@ -591,6 +622,8 @@ impl<'a> Suite<'a> {
             ),
         };
         report.push(Check::TransientErrors, outcome, note);
+
+        self.check_changes(report, upstream, baseline, upper).await;
     }
 
     fn check_snapshot(&self, driver: &Driver<'_>, result: &Result<RunReport, RunError>) -> Outcome {
