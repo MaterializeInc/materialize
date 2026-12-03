@@ -38,6 +38,9 @@ pub(super) struct Converter {
     declared: Projection,
     upsert: bool,
     scratch: Row,
+    /// The converted value of each key column of an `Upsert` table, by output column, so that a
+    /// key value is converted once for both the key and the full row.
+    key_values: Vec<Option<Row>>,
 }
 
 impl Converter {
@@ -51,14 +54,23 @@ impl Converter {
             .collect();
         let declared = Projection::new(table, &ingested, &details.table.columns)
             .expect("the discovered columns include every ingested column");
+        let upsert = matches!(details.table.shape, ChangeShape::Upsert { .. });
+        let mut key_values = vec![];
+        if upsert {
+            key_values = vec![None; projection.columns.len()];
+            for &index in projection.key.iter().flatten() {
+                key_values[index] = Some(Row::default());
+            }
+        }
         Ok(Converter {
             table,
             reference: details.table.reference.clone(),
             projection,
             ingested,
             declared,
-            upsert: matches!(details.table.shape, ChangeShape::Upsert { .. }),
+            upsert,
             scratch: Row::default(),
+            key_values,
         })
     }
 
@@ -80,17 +92,44 @@ impl Converter {
     /// upstream key still replaces or deletes the error.
     pub fn upsert(&mut self, row: &SdkRow) -> Result<SourceMessage, ConnectorError> {
         let row = self.declared.apply(row);
-        let key_indices = self.key_indices();
-        let (key, value) = match self.convert(&row)? {
-            Ok(full) => {
-                let datums = full.unpack();
-                let key = Row::pack(key_indices.iter().map(|&i| datums[i]));
-                let mut value = Row::default();
-                value.packer().push_list(datums);
-                (key, value)
+        let Converter {
+            reference,
+            projection,
+            scratch,
+            key_values,
+            ..
+        } = self;
+        let converted = scratch.packer().push_list_with(|packer| {
+            convert_values(
+                reference,
+                &projection.columns,
+                &row,
+                |index, column, value| match &mut key_values[index] {
+                    Some(datum) => {
+                        column.push_value(&mut datum.packer(), value)?;
+                        packer.extend_by_row(datum);
+                        Ok(())
+                    }
+                    None => column.push_value(packer, value),
+                },
+            )
+        })?;
+        let key_indices = projection
+            .key
+            .as_ref()
+            .expect("upsert tables have a projected key");
+        let (key, value) = match converted {
+            Ok(()) => {
+                let mut key = Row::default();
+                let mut packer = key.packer();
+                for &index in key_indices {
+                    packer.extend_by_row(key_values[index].as_ref().expect("a key column"));
+                }
+                (key, scratch.clone())
             }
             Err(error) => {
-                let (key, key_error) = self.key(key_indices.iter().map(|&i| &row.0[i]))?;
+                let values = key_indices.iter().map(|&i| &row.0[i]);
+                let (key, key_error) = pack_key(reference, projection, scratch, values)?;
                 let error = key_error.unwrap_or(error);
                 (key, Row::pack_slice(&[Datum::String(&error)]))
             }
@@ -105,7 +144,12 @@ impl Converter {
     /// The message that deletes the row with key `key`, whose values follow the order of the
     /// table's key.
     pub fn delete(&mut self, key: &[Value]) -> Result<SourceMessage, ConnectorError> {
-        let (key, _) = self.key(key.iter())?;
+        let (key, _) = pack_key(
+            &self.reference,
+            &self.projection,
+            &mut self.scratch,
+            key.iter(),
+        )?;
         Ok(SourceMessage {
             key,
             value: Row::pack_slice(&[Datum::Null]),
@@ -134,55 +178,68 @@ impl Converter {
         })
     }
 
-    fn key_indices(&self) -> Vec<usize> {
-        self.projection
-            .key
-            .clone()
-            .expect("upsert tables have a projected key")
-    }
-
     /// Converts a row in output order, returning a row error for a value Materialize cannot
     /// represent.
     fn convert(&mut self, row: &SdkRow) -> Result<Result<Row, String>, ConnectorError> {
         let mut packer = self.scratch.packer();
-        for (column, value) in self.projection.columns.iter().zip_eq(&row.0) {
-            match column.push_value(&mut packer, value) {
-                Ok(()) => {}
-                Err(ConvertError::Invalid(error)) => {
-                    return Ok(Err(format!("column {}: {error}", column.name)));
-                }
-                Err(ConvertError::TypeMismatch) => {
-                    return Err(mismatch(&self.reference, column, value));
-                }
-            }
-        }
-        Ok(Ok(self.scratch.clone()))
+        let converted = convert_values(
+            &self.reference,
+            &self.projection.columns,
+            row,
+            |_, column, value| column.push_value(&mut packer, value),
+        )?;
+        Ok(converted.map(|()| self.scratch.clone()))
     }
+}
 
-    /// Converts key values, in key order, into a key row and the first value error.
-    fn key<'a>(
-        &mut self,
-        values: impl Iterator<Item = &'a Value>,
-    ) -> Result<(Row, Option<String>), ConnectorError> {
-        let key_indices = self.key_indices();
-        let mut key = Row::default();
-        let mut packer = key.packer();
-        let mut first_error = None;
-        for (&index, value) in key_indices.iter().zip_eq(values) {
-            let column = &self.projection.columns[index];
-            match column.push_value(&mut self.scratch.packer(), value) {
-                Ok(()) => packer.extend_by_row(&self.scratch),
-                Err(ConvertError::Invalid(error)) => {
-                    packer.push(Datum::String(&format!("{value:?}")));
-                    first_error.get_or_insert_with(|| format!("column {}: {error}", column.name));
-                }
-                Err(ConvertError::TypeMismatch) => {
-                    return Err(mismatch(&self.reference, column, value));
-                }
+/// Converts the values of a row in output order with `push`, stopping at the first value
+/// Materialize cannot represent with that value's row error.
+fn convert_values(
+    reference: &TableRef,
+    columns: &[OutputColumn],
+    row: &SdkRow,
+    mut push: impl FnMut(usize, &OutputColumn, &Value) -> Result<(), ConvertError>,
+) -> Result<Result<(), String>, ConnectorError> {
+    for (index, (column, value)) in columns.iter().zip_eq(&row.0).enumerate() {
+        match push(index, column, value) {
+            Ok(()) => {}
+            Err(ConvertError::Invalid(error)) => {
+                return Ok(Err(format!("column {}: {error}", column.name)));
+            }
+            Err(ConvertError::TypeMismatch) => return Err(mismatch(reference, column, value)),
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Converts key values, in key order, into a key row and the first value error.
+fn pack_key<'a>(
+    reference: &TableRef,
+    projection: &TableProjection,
+    scratch: &mut Row,
+    values: impl Iterator<Item = &'a Value>,
+) -> Result<(Row, Option<String>), ConnectorError> {
+    let key_indices = projection
+        .key
+        .as_ref()
+        .expect("upsert tables have a projected key");
+    let mut key = Row::default();
+    let mut packer = key.packer();
+    let mut first_error = None;
+    for (&index, value) in key_indices.iter().zip_eq(values) {
+        let column = &projection.columns[index];
+        match column.push_value(&mut scratch.packer(), value) {
+            Ok(()) => packer.extend_by_row(scratch),
+            Err(ConvertError::Invalid(error)) => {
+                packer.push(Datum::String(&format!("{value:?}")));
+                first_error.get_or_insert_with(|| format!("column {}: {error}", column.name));
+            }
+            Err(ConvertError::TypeMismatch) => {
+                return Err(mismatch(reference, column, value));
             }
         }
-        Ok((key, first_error))
     }
+    Ok((key, first_error))
 }
 
 /// A value that the writer checks should have rejected, which only a contract violation explains.
@@ -278,6 +335,37 @@ mod tests {
         let message = converter.delete(&[Value::Int64(7)]).unwrap();
         assert_eq!(message.key, Row::pack_slice(&[Datum::Int64(7)]));
         assert_eq!(message.value, Row::pack_slice(&[Datum::Null]));
+    }
+
+    #[mz_ore::test]
+    fn composite_keys() {
+        let mut details = details(ChangeShape::Upsert { key: vec![2, 0] }, &[]);
+        details.table.columns[2].nullable = false;
+        let mut converter = Converter::new(TableId(0), &details).unwrap();
+        let message = converter
+            .upsert(&sdk_row(vec![
+                Value::Int64(7),
+                Value::Numeric("1.5".into()),
+                Value::Text("k".into()),
+            ]))
+            .unwrap();
+        let numeric = message.value.unpack_first().unwrap_list().iter().nth(1);
+        let mut full = Row::default();
+        full.packer().push_list([
+            Datum::Int64(7),
+            numeric.expect("three columns"),
+            Datum::String("k"),
+        ]);
+        assert_eq!(message.value, full);
+        assert_eq!(
+            message.key,
+            Row::pack_slice(&[Datum::String("k"), Datum::Int64(7)]),
+            "the key follows key order"
+        );
+        let delete = converter
+            .delete(&[Value::Text("k".into()), Value::Int64(7)])
+            .unwrap();
+        assert_eq!(delete.key, message.key);
     }
 
     #[mz_ore::test]
