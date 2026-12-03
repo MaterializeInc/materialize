@@ -48,9 +48,11 @@ pub fn upgrade(
 /// Returns the rewritten `create_sql` if it is a Postgres connection without
 /// an `SSL MODE` option, and `None` for everything else.
 fn pin_ssl_mode_disable(create_sql: &str) -> Option<String> {
-    // Unparseable SQL is left for item loading to report. It parses every
-    // stored `create_sql` with this same parser on each boot.
-    let mut stmts = mz_sql_parser::parser::parse_statements(create_sql).ok()?;
+    // Skipping an unparseable item would leave it unpinned for good, since this
+    // upgrade never runs again. Item loading parses every stored `create_sql`
+    // with this same parser on each boot, so a failure here is not a new one.
+    let mut stmts = mz_sql_parser::parser::parse_statements(create_sql)
+        .unwrap_or_else(|e| panic!("invalid create_sql persisted to catalog: {e}"));
     let Some(Statement::CreateConnection(mut stmt)) = stmts.pop().map(|s| s.ast) else {
         return None;
     };
