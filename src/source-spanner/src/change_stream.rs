@@ -121,13 +121,35 @@ pub struct ChangeStreamReader {
 
 /// What partition queries need to decode records.
 #[derive(Debug)]
-struct Context {
+pub(crate) struct Context {
     stream: String,
     dialect: Dialect,
     tables: Vec<TableSchema>,
     /// Maps a change record `table_name` to its index in `tables`.
     by_name: BTreeMap<String, usize>,
     heartbeat_millis: i64,
+}
+
+impl Context {
+    pub(crate) fn new(
+        stream: &str,
+        dialect: Dialect,
+        tables: Vec<TableSchema>,
+        heartbeat_millis: i64,
+    ) -> Context {
+        let by_name = tables
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.qualified_name(), i))
+            .collect();
+        Context {
+            stream: stream.to_string(),
+            dialect,
+            tables,
+            by_name,
+            heartbeat_millis,
+        }
+    }
 }
 
 impl ChangeStreamReader {
@@ -147,18 +169,7 @@ impl ChangeStreamReader {
                     options.heartbeat
                 ))
             })?;
-        let by_name = tables
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.qualified_name(), i))
-            .collect();
-        let ctx = Context {
-            stream: stream.to_string(),
-            dialect: client.dialect(),
-            tables,
-            by_name,
-            heartbeat_millis,
-        };
+        let ctx = Context::new(stream, client.dialect(), tables, heartbeat_millis);
         Ok(ChangeStreamReader {
             client,
             ctx: Arc::new(ctx),
@@ -185,130 +196,16 @@ impl ChangeStreamReader {
         end: Option<Offset>,
         events: mpsc::Sender<Event>,
     ) -> Result<(), Error> {
-        if end.is_some_and(|end| end <= start) {
-            return Ok(());
-        }
-        let mut partitions = SelectAll::new();
-        // Running partitions and their frontiers. `None` is the initial
-        // partition-token-NULL query.
-        let mut live: BTreeMap<Option<Arc<str>>, Offset> = BTreeMap::new();
-        let mut started: BTreeSet<Arc<str>> = BTreeSet::new();
-        let mut pending = Pending::default();
-        let mut reported = start;
-        let mut declared: Vec<Vec<Column>> =
-            self.ctx.tables.iter().map(|t| t.columns.clone()).collect();
-
-        live.insert(None, start);
-        partitions.push(self.partition_stream(None, start, end));
-
-        loop {
-            match partitions.next().await {
-                Some(Msg::Records(token, records)) => {
-                    for record in records {
-                        match record {
-                            Record::Data(data) => {
-                                advance(&mut live, &token, data.commit_ts);
-                                pending.add(data);
-                            }
-                            Record::Heartbeat(ts) => {
-                                advance(&mut live, &token, Offset(ts.0 + 1));
-                            }
-                            Record::ChildPartitions { start, tokens } => {
-                                advance(&mut live, &token, start);
-                                // A child starting at or after `end` has
-                                // nothing to read.
-                                if end.is_some_and(|end| start >= end) {
-                                    continue;
-                                }
-                                for child in tokens {
-                                    if started.insert(Arc::clone(&child)) {
-                                        tracing::debug!(
-                                            stream = %self.ctx.stream, start = %CommitTs(start),
-                                            token = %child, "starting change stream partition"
-                                        );
-                                        live.insert(Some(Arc::clone(&child)), start);
-                                        partitions.push(self.partition_stream(
-                                            Some(child),
-                                            start,
-                                            end,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(Msg::Finished(token)) => {
-                    live.remove(&token);
-                }
-                Some(Msg::Failed(err)) => return Err(err),
-                // Every stream ends with `Finished` or `Failed`, so no
-                // streams are left only once every partition is removed.
-                None if live.is_empty() => {}
-                None => {
-                    return Err(Error::Protocol(
-                        "partition queries ended while partitions were live".into(),
-                    ));
-                }
-            }
-
-            let frontier = match (live.values().min(), end) {
-                (Some(f), Some(end)) => (*f).min(end),
-                (Some(f), None) => *f,
-                (None, Some(end)) => end,
-                (None, None) => {
-                    return Err(Error::Protocol(
-                        "every partition ended without child partitions".into(),
-                    ));
-                }
-            };
-            if frontier > reported {
-                for (offset, released) in pending.release(frontier)? {
-                    let mut out = Vec::with_capacity(released.len() + 1);
-                    let mut changes = Vec::with_capacity(released.len());
-                    for change in released {
-                        if let Some(columns) = &change.columns {
-                            if let Some(columns) = redeclare(&declared[change.table], columns) {
-                                declared[change.table].clone_from(&columns);
-                                out.push(Event::Schema {
-                                    table: change.table,
-                                    columns,
-                                });
-                            }
-                        }
-                        changes.push((change.table, change.kind));
-                    }
-                    out.push(Event::Transaction { offset, changes });
-                    for event in out {
-                        if events.send(event).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                }
-                if events.send(Event::Progress(frontier)).await.is_err() {
-                    return Ok(());
-                }
-                reported = frontier;
-            }
-            if end.is_some_and(|end| reported >= end) {
-                return Ok(());
-            }
-        }
-    }
-
-    fn partition_stream(
-        &self,
-        token: Option<Arc<str>>,
-        start: Offset,
-        end: Option<Offset>,
-    ) -> PartitionStream {
-        partition_stream(
-            self.client.db().clone(),
-            Arc::clone(&self.ctx),
-            token,
-            start,
-            end,
-        )
+        run_partitions(&self.ctx, start, end, events, |token, start| {
+            partition_stream(
+                self.client.db().clone(),
+                Arc::clone(&self.ctx),
+                token,
+                start,
+                end,
+            )
+        })
+        .await
     }
 
     /// Checks what change records do not show: that the stream still
@@ -326,6 +223,121 @@ impl ChangeStreamReader {
                 Ok(())
             }
             other => other,
+        }
+    }
+}
+
+/// [`ChangeStreamReader::run`] over the partition queries that `open` starts
+/// from a token and a start offset.
+pub(crate) async fn run_partitions(
+    ctx: &Context,
+    start: Offset,
+    end: Option<Offset>,
+    events: mpsc::Sender<Event>,
+    mut open: impl FnMut(Option<Arc<str>>, Offset) -> PartitionStream,
+) -> Result<(), Error> {
+    if end.is_some_and(|end| end <= start) {
+        return Ok(());
+    }
+    let mut partitions = SelectAll::new();
+    // Running partitions and their frontiers. `None` is the initial
+    // partition-token-NULL query.
+    let mut live: BTreeMap<Option<Arc<str>>, Offset> = BTreeMap::new();
+    let mut started: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut pending = Pending::default();
+    let mut reported = start;
+    let mut declared: Vec<Vec<Column>> = ctx.tables.iter().map(|t| t.columns.clone()).collect();
+
+    live.insert(None, start);
+    partitions.push(open(None, start));
+
+    loop {
+        match partitions.next().await {
+            Some(Msg::Records(token, records)) => {
+                for record in records {
+                    match record {
+                        Record::Data(data) => {
+                            advance(&mut live, &token, data.commit_ts);
+                            pending.add(data);
+                        }
+                        Record::Heartbeat(ts) => {
+                            advance(&mut live, &token, Offset(ts.0 + 1));
+                        }
+                        Record::ChildPartitions { start, tokens } => {
+                            advance(&mut live, &token, start);
+                            // A child starting at or after `end` has
+                            // nothing to read.
+                            if end.is_some_and(|end| start >= end) {
+                                continue;
+                            }
+                            for child in tokens {
+                                if started.insert(Arc::clone(&child)) {
+                                    tracing::debug!(
+                                        stream = %ctx.stream, start = %CommitTs(start),
+                                        token = %child, "starting change stream partition"
+                                    );
+                                    live.insert(Some(Arc::clone(&child)), start);
+                                    partitions.push(open(Some(child), start));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Msg::Finished(token)) => {
+                live.remove(&token);
+            }
+            Some(Msg::Failed(err)) => return Err(err),
+            // Every stream ends with `Finished` or `Failed`, so no
+            // streams are left only once every partition is removed.
+            None if live.is_empty() => {}
+            None => {
+                return Err(Error::Protocol(
+                    "partition queries ended while partitions were live".into(),
+                ));
+            }
+        }
+
+        let frontier = match (live.values().min(), end) {
+            (Some(f), Some(end)) => (*f).min(end),
+            (Some(f), None) => *f,
+            (None, Some(end)) => end,
+            (None, None) => {
+                return Err(Error::Protocol(
+                    "every partition ended without child partitions".into(),
+                ));
+            }
+        };
+        if frontier > reported {
+            for (offset, released) in pending.release(frontier)? {
+                let mut out = Vec::with_capacity(released.len() + 1);
+                let mut changes = Vec::with_capacity(released.len());
+                for change in released {
+                    if let Some(columns) = &change.columns {
+                        if let Some(columns) = redeclare(&declared[change.table], columns) {
+                            declared[change.table].clone_from(&columns);
+                            out.push(Event::Schema {
+                                table: change.table,
+                                columns,
+                            });
+                        }
+                    }
+                    changes.push((change.table, change.kind));
+                }
+                out.push(Event::Transaction { offset, changes });
+                for event in out {
+                    if events.send(event).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            if events.send(Event::Progress(frontier)).await.is_err() {
+                return Ok(());
+            }
+            reported = frontier;
+        }
+        if end.is_some_and(|end| reported >= end) {
+            return Ok(());
         }
     }
 }
@@ -461,14 +473,14 @@ fn read_statement(
     Ok(builder.build())
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Records(Option<Arc<str>>, Vec<Record>),
     Finished(Option<Arc<str>>),
     Failed(Error),
 }
 
 #[derive(Debug)]
-enum Record {
+pub(crate) enum Record {
     Data(DataRecord),
     Heartbeat(Offset),
     ChildPartitions {
@@ -479,7 +491,7 @@ enum Record {
 
 /// A decoded data change record.
 #[derive(Debug)]
-struct DataRecord {
+pub(crate) struct DataRecord {
     commit_ts: Offset,
     transaction_id: String,
     record_sequence: u64,
@@ -494,7 +506,7 @@ struct DataRecord {
     changes: Vec<(Vec<Value>, ChangeKind)>,
 }
 
-type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
+pub(crate) type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
 
 enum PartitionState {
     Start,
@@ -571,7 +583,7 @@ fn partition_stream(
 /// Parses one result row into records. GoogleSQL rows hold an
 /// `ARRAY<STRUCT<...>>` that is converted to JSON by field name. PostgreSQL
 /// rows hold the same structure as JSONB text.
-fn parse_row(
+pub(crate) fn parse_row(
     ctx: &Context,
     values: &[SpannerValue],
     ty: Option<&model::Type>,

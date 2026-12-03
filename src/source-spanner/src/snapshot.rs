@@ -25,6 +25,7 @@ use google_cloud_spanner::model::PartitionOptions;
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement;
 use google_cloud_spanner::transaction::TimestampBound;
+use google_cloud_spanner::value::Value as SpannerValue;
 use mz_source_sdk::Offset;
 use mz_source_sdk::types::{DataType, Row};
 use serde::{Deserialize, Serialize};
@@ -84,21 +85,11 @@ impl SpannerClient {
         partition: &SnapshotPartition,
         table: &TableSchema,
     ) -> Result<SnapshotRows, Error> {
-        let table_name = table.qualified_name();
-        let rs = partition
-            .partition
-            .execute(self.db())
-            .await
-            .map_err(|e| Error::spanner(format!("reading the snapshot of {table_name}"), e))?;
-        Ok(SnapshotRows {
-            rs,
-            table_name,
-            columns: table
-                .columns
-                .iter()
-                .map(|c| (c.name.clone(), c.ty.clone()))
-                .collect(),
-        })
+        let decoder = RowDecoder::new(table);
+        let rs = partition.partition.execute(self.db()).await.map_err(|e| {
+            Error::spanner(format!("reading the snapshot of {}", decoder.table_name), e)
+        })?;
+        Ok(SnapshotRows { rs, decoder })
     }
 
     fn select_sql(&self, table: &TableSchema) -> String {
@@ -123,44 +114,63 @@ impl SpannerClient {
 /// The rows of one [`SnapshotPartition`], streamed from the server.
 pub struct SnapshotRows {
     rs: ResultSet,
-    table_name: String,
-    columns: Vec<(String, DataType)>,
+    decoder: RowDecoder,
 }
 
 impl SnapshotRows {
     /// The next row, in [`TableSchema::columns`] order, or `None` at the end.
     pub async fn next(&mut self) -> Option<Result<Row, Error>> {
-        let row = match self.rs.next().await? {
-            Ok(row) => row,
-            Err(e) => {
-                return Some(Err(Error::spanner(
-                    format!("reading the snapshot of {}", self.table_name),
-                    e,
-                )));
-            }
-        };
-        let values = row.raw_values();
+        match self.rs.next().await? {
+            Ok(row) => Some(self.decoder.decode(row.into_values())),
+            Err(e) => Some(Err(Error::spanner(
+                format!("reading the snapshot of {}", self.decoder.table_name),
+                e,
+            ))),
+        }
+    }
+}
+
+/// Decodes the snapshot rows of one table.
+pub(crate) struct RowDecoder {
+    table_name: String,
+    columns: Vec<(String, DataType)>,
+}
+
+impl RowDecoder {
+    pub(crate) fn new(table: &TableSchema) -> RowDecoder {
+        RowDecoder {
+            table_name: table.qualified_name(),
+            columns: table
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.ty.clone()))
+                .collect(),
+        }
+    }
+
+    /// Decodes the values of one row, in [`TableSchema::columns`] order.
+    pub(crate) fn decode(&self, values: Vec<SpannerValue>) -> Result<Row, Error> {
         let mut out = Vec::with_capacity(self.columns.len());
         for (i, (name, ty)) in self.columns.iter().enumerate() {
             let Some(v) = values.get(i) else {
-                return Some(Err(Error::Protocol(format!(
+                return Err(Error::Protocol(format!(
                     "snapshot row of {} has {} columns, expected {}",
                     self.table_name,
                     values.len(),
                     self.columns.len()
-                ))));
+                )));
             };
             match decode(ty, v) {
                 Ok(v) => out.push(v),
                 Err(detail) => {
-                    return Some(Err(Error::Decode {
+                    return Err(Error::Decode {
                         table: self.table_name.clone(),
                         column: name.clone(),
                         detail,
-                    }));
+                    });
                 }
             }
         }
-        Some(Ok(Row(out)))
+        Ok(Row(out))
     }
 }
