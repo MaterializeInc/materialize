@@ -103,8 +103,14 @@ pub fn plan_select_if_side_effecting(
     // cannot be eagerly evaluated should have been rejected by `extract_sef_call`.
     let temp_storage = RowArena::new();
     let mut args = vec![];
+    let param_datums = params.datums.unpack();
     for mut arg in sef_call.args {
-        arg.bind_parameters_and_simplify_offset(scx, QueryLifetime::OneShot, params)?;
+        arg.bind_parameters_and_simplify_offset(
+            scx,
+            QueryLifetime::OneShot,
+            params,
+            &param_datums,
+        )?;
         let arg = arg.lower_uncorrelated(scx.catalog.system_vars())?;
         args.push(arg);
     }
