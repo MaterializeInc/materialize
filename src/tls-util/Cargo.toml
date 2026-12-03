@@ -17,6 +17,7 @@ pem.workspace = true
 postgres-openssl.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

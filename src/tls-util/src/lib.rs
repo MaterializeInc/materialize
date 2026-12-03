@@ -190,7 +190,7 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
-    let tls_config = match (config.get_ssl_cert(), config.get_ssl_key()) {
+    let mut tls_config = match (config.get_ssl_cert(), config.get_ssl_key()) {
         (Some(ssl_cert), Some(ssl_key)) => {
             let certs = CertificateDer::pem_slice_iter(ssl_cert)
                 .collect::<Result<Vec<_>, _>>()
@@ -209,6 +209,9 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
         }
         (None, None) => builder.with_no_client_auth(),
     };
+    // The openssl connector never resumes sessions. A resumed session skips
+    // the verifier and trusts the certificate checked on the first handshake.
+    tls_config.resumption = rustls::client::Resumption::disabled();
 
     Ok(MakeRustlsConnect {
         config: Arc::new(tls_config),
@@ -302,8 +305,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RustlsTlsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> tokio_postgres::tls::TlsStream for RustlsTlsStream<S> {
     fn channel_binding(&self) -> ChannelBinding {
-        ChannelBinding::none()
+        let (_, session) = self.0.get_ref();
+        match session
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .and_then(tls_server_end_point)
+        {
+            Some(hash) => ChannelBinding::tls_server_end_point(hash),
+            None => ChannelBinding::none(),
+        }
     }
+}
+
+/// Computes the RFC 5929 `tls-server-end-point` channel binding for a DER
+/// server certificate: its hash under the hash function of its signature
+/// algorithm, with MD5 and SHA-1 upgraded to SHA-256.
+///
+/// Returns `None` for unparseable certificates and for signature algorithms
+/// without a single hash function, such as Ed25519 and RSASSA-PSS. The openssl
+/// connector reports no channel binding for those either.
+fn tls_server_end_point(cert: &CertificateDer<'_>) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+    use x509_cert::der::oid::ObjectIdentifier;
+    use x509_cert::der::oid::db::rfc5912::*;
+
+    // Absent from the const-oid database.
+    const ECDSA_WITH_SHA_1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.1");
+
+    let der = cert.as_ref();
+    let oid = x509_cert::Certificate::from_der(der)
+        .ok()?
+        .signature_algorithm()
+        .oid;
+    let hash = match oid {
+        MD_5_WITH_RSA_ENCRYPTION
+        | SHA_1_WITH_RSA_ENCRYPTION
+        | ECDSA_WITH_SHA_1
+        | DSA_WITH_SHA_1
+        | SHA_256_WITH_RSA_ENCRYPTION
+        | ECDSA_WITH_SHA_256
+        | DSA_WITH_SHA_256 => Sha256::digest(der).to_vec(),
+        SHA_224_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_224 | DSA_WITH_SHA_224 => {
+            Sha224::digest(der).to_vec()
+        }
+        SHA_384_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_384 => Sha384::digest(der).to_vec(),
+        SHA_512_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_512 => Sha512::digest(der).to_vec(),
+        _ => return None,
+    };
+    Some(hash)
 }
 
 /// Verifies the server's certificate chain, and its hostname when
@@ -646,6 +695,7 @@ mod tests {
 
     use openssl::asn1::{Asn1Integer, Asn1Time};
     use openssl::bn::{BigNum, MsbOption};
+    use openssl::ec::{EcGroup, EcKey};
     use openssl::hash::MessageDigest;
     use openssl::nid::Nid;
     use openssl::pkey::Private;
@@ -1064,6 +1114,63 @@ mod tests {
             }
             Err(e) => assert!(!expect_ok, "{case}: handshake failed: {e}"),
         }
+    }
+
+    /// A minimal certificate whose signature algorithm is `key`'s under `digest`.
+    fn signed_der(key: &PKey<Private>, digest: MessageDigest) -> Vec<u8> {
+        let mut builder = X509::builder().unwrap();
+        builder.set_serial_number(&random_serial()).unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.sign(key, digest).unwrap();
+        builder.build().to_der().unwrap()
+    }
+
+    /// Checks the digest against openssl's `X509_digest`, which is what
+    /// postgres-openssl sends.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // openssl FFI
+    fn tls_server_end_point_digests() {
+        let rsa = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let p256 = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = PKey::from_ec_key(EcKey::generate(&p256).unwrap()).unwrap();
+        let ed = PKey::generate_ed25519().unwrap();
+        let (sha1, sha224, sha256, sha384, sha512) = (
+            MessageDigest::sha1(),
+            MessageDigest::sha224(),
+            MessageDigest::sha256(),
+            MessageDigest::sha384(),
+            MessageDigest::sha512(),
+        );
+        // (key, signature hash, expected binding hash)
+        let cases = [
+            (&rsa, sha1, Some(sha256)),
+            (&rsa, sha224, Some(sha224)),
+            (&rsa, sha256, Some(sha256)),
+            (&rsa, sha384, Some(sha384)),
+            (&rsa, sha512, Some(sha512)),
+            (&ec, sha256, Some(sha256)),
+            (&ec, sha384, Some(sha384)),
+            (&ed, MessageDigest::null(), None),
+        ];
+        for (i, (key, sign, expected)) in cases.into_iter().enumerate() {
+            let der = signed_der(key, sign);
+            let expected =
+                expected.map(|md| X509::from_der(&der).unwrap().digest(md).unwrap().to_vec());
+            let actual = tls_server_end_point(&CertificateDer::from(der));
+            assert_eq!(actual, expected, "case {i}");
+        }
+    }
+
+    #[mz_ore::test]
+    fn tls_server_end_point_rejects_garbage() {
+        let garbage = CertificateDer::from(vec![0x30, 0x00]);
+        assert_eq!(tls_server_end_point(&garbage), None);
     }
 
     #[mz_ore::test]
