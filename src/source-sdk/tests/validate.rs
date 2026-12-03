@@ -582,6 +582,8 @@ fn projection_follows_the_schema_policy() {
         Value::Int64(1),
     ]);
     assert_eq!(projection.apply(&declared_row), row(1, "a"));
+    assert_eq!(projection.value(&declared_row, 0), &Value::Int64(1));
+    assert_eq!(projection.value(&declared_row, 1), &Value::Text("a".into()));
 
     let dropped = Projection::new(TableId(3), &ingested, &declared[1..2]).unwrap_err();
     assert_eq!(dropped.kind(), ErrorKind::Definite);

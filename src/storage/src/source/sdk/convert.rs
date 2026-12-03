@@ -91,10 +91,10 @@ impl Converter {
     /// represent is replaced by the value's debug form, so that a later change to the same
     /// upstream key still replaces or deletes the error.
     pub fn upsert(&mut self, row: &SdkRow) -> Result<SourceMessage, ConnectorError> {
-        let row = self.declared.apply(row);
         let Converter {
             reference,
             projection,
+            declared,
             scratch,
             key_values,
             ..
@@ -103,7 +103,8 @@ impl Converter {
             convert_values(
                 reference,
                 &projection.columns,
-                &row,
+                declared,
+                row,
                 |index, column, value| match &mut key_values[index] {
                     Some(datum) => {
                         column.push_value(&mut datum.packer(), value)?;
@@ -128,7 +129,7 @@ impl Converter {
                 (key, scratch.clone())
             }
             Err(error) => {
-                let values = key_indices.iter().map(|&i| &row.0[i]);
+                let values = key_indices.iter().map(|&i| declared.value(row, i));
                 let (key, key_error) = pack_key(reference, projection, scratch, values)?;
                 let error = key_error.unwrap_or(error);
                 (key, Row::pack_slice(&[Datum::String(&error)]))
@@ -164,8 +165,7 @@ impl Converter {
         &mut self,
         row: &SdkRow,
     ) -> Result<Result<SourceMessage, DataflowError>, ConnectorError> {
-        let row = self.declared.apply(row);
-        Ok(match self.convert(&row)? {
+        Ok(match self.convert(row)? {
             Ok(value) => Ok(SourceMessage {
                 key: Row::default(),
                 value,
@@ -178,13 +178,14 @@ impl Converter {
         })
     }
 
-    /// Converts a row in output order, returning a row error for a value Materialize cannot
-    /// represent.
+    /// Converts a row in the declared schema into output order, returning a row error for a value
+    /// Materialize cannot represent.
     fn convert(&mut self, row: &SdkRow) -> Result<Result<Row, String>, ConnectorError> {
         let mut packer = self.scratch.packer();
         let converted = convert_values(
             &self.reference,
             &self.projection.columns,
+            &self.declared,
             row,
             |_, column, value| column.push_value(&mut packer, value),
         )?;
@@ -192,15 +193,17 @@ impl Converter {
     }
 }
 
-/// Converts the values of a row in output order with `push`, stopping at the first value
-/// Materialize cannot represent with that value's row error.
+/// Converts the values of a row in the `declared` schema in output order with `push`, stopping
+/// at the first value Materialize cannot represent with that value's row error.
 fn convert_values(
     reference: &TableRef,
     columns: &[OutputColumn],
+    declared: &Projection,
     row: &SdkRow,
     mut push: impl FnMut(usize, &OutputColumn, &Value) -> Result<(), ConvertError>,
 ) -> Result<Result<(), String>, ConnectorError> {
-    for (index, (column, value)) in columns.iter().zip_eq(&row.0).enumerate() {
+    for (index, column) in columns.iter().enumerate() {
+        let value = declared.value(row, index);
         match push(index, column, value) {
             Ok(()) => {}
             Err(ConvertError::Invalid(error)) => {
