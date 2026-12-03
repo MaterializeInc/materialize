@@ -10,7 +10,7 @@
 $ postgres-connect name=mz_system url=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
 
 $ postgres-execute connection=mz_system
-ALTER SYSTEM SET storage_suspend_and_restart_delay = '1s'
+ALTER SYSTEM SET storage_suspend_and_restart_delay = '100ms'
 
 > CREATE SECRET IF NOT EXISTS restart_access_key_secret AS '${arg.s3-access-key}'
 
@@ -37,7 +37,11 @@ ALTER SYSTEM SET storage_suspend_and_restart_delay = '1s'
     MODE APPEND
     WITH (COMMIT INTERVAL '1s');
 
-$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=5s
+> SELECT ss.messages_committed
+  FROM mz_internal.mz_sink_statistics ss
+  JOIN mz_catalog.mz_sinks s ON s.id = ss.id
+  WHERE s.name = 'restart_sink'
+1
 
 $ duckdb-execute name=restart_iceberg
 CREATE SECRET s3_secret_restart (TYPE S3, KEY_ID 'tduser', SECRET '${arg.s3-access-key}', ENDPOINT '${arg.aws-endpoint}', URL_STYLE 'path', USE_SSL false, REGION 'minio');
@@ -56,19 +60,20 @@ SELECT a, _mz_diff FROM iceberg_scan('s3://test-bucket/default_namespace/restart
     WHERE s.name = 'restart_sink' AND h.error LIKE '%synthetic error%';
 true
 
-# The restart is requested 1s after the failure, and then looks up its as-of.
-$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=3s
+# The restart is requested 100ms after the failure, and then looks up its as-of.
+$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=1s
 
 # NOTE: An ALTER SINK waits for the sink to pass the new relation's since,
 # which a failed sink only does for the relation it was created on.
 > ALTER SINK restart_sink SET FROM created_from;
 
 # Let the restart finish its lookup and render.
-$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=10s
+$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=6s
 
 > INSERT INTO created_from VALUES (2);
 
-$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=5s
+# The sink commits every second.
+$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=3s
 
 > SELECT count(*)
     FROM mz_internal.mz_sink_status_history h

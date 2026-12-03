@@ -306,9 +306,9 @@ def workflow_restart_after_alter_sink(c: Composition) -> None:
             depends_on=["minio"],
             sanity_restart=False,
             # The second rendering of the sink fails, and the restart that
-            # follows spends 10s looking up its as-of.
+            # follows spends 6s looking up its as-of.
             environment_extra=[
-                "FAILPOINTS=iceberg_sink_creation_error=1*off->1*return->off;sink_frontier_lookup_delay=return(10000)"
+                "FAILPOINTS=iceberg_sink_creation_error=1*off->1*return->off;sink_frontier_lookup_delay=return(6000)"
             ],
         )
     ):
