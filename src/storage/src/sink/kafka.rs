@@ -1711,7 +1711,7 @@ fn encode_collection<'scope>(
 /// The status the encode operator reports for `error`.
 fn encode_error_status(error: &anyhow::Error) -> HealthStatusMessage {
     let message = format!("{}", error.display_with_causes());
-    // A restart registers the same schema against the same registered versions.
+    // A restart publishes the same schema. NOTE: a fix made in the registry needs a sink restart.
     let incompatible = error.is::<GlueSchemaIncompatibleError>()
         || matches!(
             error.downcast_ref::<PublishError>(),
