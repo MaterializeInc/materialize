@@ -167,14 +167,22 @@ time is the mean of two inits.
 With a run length of 4, two of the three parts are nested runs without stats,
 so nothing is skipped.
 
-Projected effect, not measured in production. A compacted shard still fetches
-the parts at the edges of the audit-log range, three of 21 above. At the
-benchmark's ~300 bytes per row and production's 128 MiB parts, env A fills
-about 21 parts, so its leader-boot snapshot would drop from 34.2s to about 4s
-to 5s, shortening its cutover by about 30s of 99s. Envs B and C fill about 4
-and 3 parts and save at most a few seconds. Env D fits in one part and saves
-nothing. The read-only boot, each preflight DDL check and the takeover get the
-same saving.
+A second run used production-scale data: an optimized build on an m6i.8xlarge
+scratch instance, S3 for blobs, Postgres for consensus, and production's
+128 MiB parts. It wrote 9,705,233 operations, matching env A's audit-log size
+and bytes per row: 11,716 other catalog entries and 372 bytes per row, 3.62 GB
+in all.
+
+| Shard state | Parts (audit-only) | Rows fetched with the skip | Catalog init, skip off | Catalog init, skip on |
+|---|---|---|---:|---:|
+| compacted | 28 (26) | 637,736 of 9,716,949 | 45.8s | 3.2s |
+
+Projected effect, not measured in production. The production-scale run
+fetches 2 of 28 parts and cuts catalog init by 93%. At that ratio env A's
+leader-boot snapshot would drop from 34.2s to about 2.5s, shortening its
+cutover by about 30s of 99s. Envs B and C fill about 5 and 4 parts and save a
+few seconds. Env D fits in one part and saves nothing. The read-only boot,
+each preflight DDL check and the takeover get the same saving.
 
 ## Testing
 
