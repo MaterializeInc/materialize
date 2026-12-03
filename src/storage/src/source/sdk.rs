@@ -153,16 +153,7 @@ impl SourceRender for SdkSourceConnection {
                 (_, None) => ExportState::Sealed,
                 (None, Some(_)) => ExportState::NoData,
                 (Some(details), Some(upper)) => {
-                    let (state, threshold, snapshot) = if *upper == MzOffset::minimum() {
-                        let at = details.snapshot_frontier;
-                        // A table snapshotted at 0 must still commit past 0, or it would look
-                        // like it needs a snapshot again.
-                        let floor = MzOffset::from(at.0.max(1));
-                        (ExportState::Snapshotting { floor }, at, Some(at))
-                    } else {
-                        let floor = *upper;
-                        (ExportState::Streaming { floor }, Offset(upper.offset), None)
-                    };
+                    let (state, threshold, snapshot) = plan_table(details, *upper);
                     tables.push(PlannedTable {
                         output,
                         details: details.clone(),
@@ -392,6 +383,32 @@ impl SourceRender for SdkSourceConnection {
             health,
             probe_stream,
             vec![button.press_on_drop()],
+        )
+    }
+}
+
+/// How a table with resume upper `upper` starts: its state, the offset below which its changes
+/// are dropped, and the frontier to snapshot it at, if it needs a snapshot.
+fn plan_table(
+    details: &SdkSourceExportDetails,
+    upper: MzOffset,
+) -> (ExportState, Offset, Option<Offset>) {
+    let at = details.snapshot_frontier;
+    if upper == MzOffset::minimum() {
+        // A table snapshotted at 0 must still commit past 0, or it would look like it needs a
+        // snapshot again.
+        let floor = MzOffset::from(at.0.max(1));
+        (ExportState::Snapshotting { floor }, at, Some(at))
+    } else {
+        // NOTE: The resume upper can trail the snapshot frontier just after the snapshot commits.
+        // `reclock_resume_uppers` translates the persist upper to the offsets of the last remap
+        // binding below it, and a binding rarely falls exactly at the frontier. The snapshot
+        // already holds every change below its frontier, so applying those changes again would
+        // double them in a `Differential` table.
+        (
+            ExportState::Streaming { floor: upper },
+            Offset(upper.offset).max(at),
+            None,
         )
     }
 }
@@ -645,5 +662,49 @@ mod tests {
             at(300)
         );
         assert_eq!(seal_time(streaming, at(150), None, at(100)), at(150));
+    }
+
+    #[mz_ore::test]
+    fn plan_table_never_applies_changes_the_snapshot_holds() {
+        use mz_source_sdk::catalog::{ChangeShape, Details, TableDesc, TableRef};
+
+        let details = SdkSourceExportDetails {
+            table: TableDesc {
+                reference: TableRef(vec!["d".into()]),
+                columns: vec![],
+                shape: ChangeShape::Differential { key: None },
+                details: Details::default(),
+            },
+            snapshot_frontier: Offset(1000),
+            text_columns: vec![],
+            exclude_columns: vec![],
+            options: Default::default(),
+        };
+        let at = MzOffset::from;
+        assert_eq!(
+            plan_table(&details, at(0)),
+            (
+                ExportState::Snapshotting { floor: at(1000) },
+                Offset(1000),
+                Some(Offset(1000))
+            )
+        );
+        // A resume upper just past the snapshot's commit, but below its frontier.
+        assert_eq!(
+            plan_table(&details, at(900)),
+            (
+                ExportState::Streaming { floor: at(900) },
+                Offset(1000),
+                None
+            )
+        );
+        assert_eq!(
+            plan_table(&details, at(1200)),
+            (
+                ExportState::Streaming { floor: at(1200) },
+                Offset(1200),
+                None
+            )
+        );
     }
 }
