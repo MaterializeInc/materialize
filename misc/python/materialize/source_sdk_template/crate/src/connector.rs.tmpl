@@ -152,8 +152,9 @@ impl SourceReader for {{camel}}Reader {
         out: &mut dyn SnapshotWriter,
     ) -> Result<(), ConnectorError> {
         // Contract: per table, `start(table, frontier)`, then `rows`, then `finish`. The rows are
-        // exactly the effect of every change with offset `< frontier`, and the rows of an `Upsert`
-        // table have distinct keys.
+        // exactly the effect of every change with offset `< frontier`, so an upstream that reads
+        // as of an inclusive position reads at `frontier.prev()`. The rows of an `Upsert` table
+        // have distinct keys.
         let _ = (tables, out);
         Err(not_implemented("SourceReader::snapshot"))
     }

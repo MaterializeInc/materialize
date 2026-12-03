@@ -9,9 +9,8 @@
 
 //! The conformance suite against a {{display}} upstream.
 //!
-//! TODO: run against a test upstream (an emulator or a container) whose address comes from an
-//! environment variable, and start that upstream in `ci/test/cargo-test/mzcompose.py` so CI runs
-//! the suite.
+//! TODO: start the test upstream (an emulator or a container) in
+//! `ci/test/cargo-test/mzcompose.py` and export `{{NAME}}_HOST` there, so CI runs the suite.
 
 use async_trait::async_trait;
 use mz_source_sdk::catalog::TableDesc;
@@ -21,12 +20,16 @@ use mz_source_sdk::types::Row;
 use {{crate_ident}}::CONNECTOR;
 
 /// The upstream the suite writes its workload to and reads its ground truth from.
+///
+/// TODO: implement the optional methods the upstream can support (`apply_tied`, `add_column`,
+/// `drop_column`, `drop_table` and `fail_reads`), each of which enables a check.
 struct {{camel}}Upstream;
 
 #[async_trait(?Send)]
 impl Upstream for {{camel}}Upstream {
     async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
-        // Contract: apply `txn` as one upstream transaction.
+        // Contract: apply `txn` as one upstream transaction. The docs of `Upstream` list the
+        // values the suite writes.
         let _ = txn;
         Err("{{camel}}Upstream::apply is not implemented".into())
     }
@@ -43,13 +46,19 @@ impl Upstream for {{camel}}Upstream {
 // Connector crates cannot depend on `mz-ore`, so `#[mz_ore::test]` is not available.
 #[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn conformance_suite() {
+    // An unreachable upstream fails the suite instead of skipping it, so CI cannot pass without
+    // running it.
+    let host = std::env::var("{{NAME}}_HOST").unwrap_or_else(|_| "localhost".into());
+    // TODO: create the tables the suite checks, in a database or namespace of this test's own.
+    // The suite discovers them when it starts. Cover every type the connector maps, and a
+    // composite key.
     let mut connection = Config::new();
-    connection.insert("HOST", ConfigValue::Text("localhost".into()));
+    connection.insert("HOST", ConfigValue::Text(host));
     let source = Config::new();
     let mut upstream = {{camel}}Upstream;
     let report = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream).await;
     println!("{report}");
-    // TODO: once `Upstream` implements the optional methods, require the checks they enable, so
-    // that a check skipped by mistake fails: `report.assert_passed_requiring(&Check::ALL)`.
-    report.assert_passed();
+    // TODO: list each check the upstream cannot support, with the reason, for example
+    // `conformance::Check::Ties` when every upstream transaction gets an offset of its own.
+    report.assert_passed_except(&[]);
 }

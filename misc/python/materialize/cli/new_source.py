@@ -229,6 +229,8 @@ Next:
   cargo check -p mz-source-{kebab} --all-targets
   cargo test -p mz-source-{kebab} --test conformance   # fails until the connector works
   bin/lint-cargo --lint source-connectors
+Once the option specs are written, pin them:
+  REWRITE=1 cargo test -p mz-source-connectors --test golden
 Then follow doc/developer/source-sdk.md. bin/lint fails until a CI pipeline
 runs the test/{kebab}-cdc composition.""")
     return 0
