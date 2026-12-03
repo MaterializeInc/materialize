@@ -1829,6 +1829,6 @@ async fn conformance_suite() -> anyhow::Result<()> {
     println!("{report}");
     // The emulator commits one transaction per timestamp and cannot inject
     // faults, so `ties` and `upstream_faults` are skipped.
-    report.assert_passed_requiring(&[Check::AddColumn, Check::DropColumn, Check::DropTable]);
+    report.assert_passed_except(&[Check::Ties, Check::UpstreamFaults]);
     Ok(())
 }
