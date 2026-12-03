@@ -179,6 +179,7 @@ def _run_testdrive(
     other_registry_name: str,
     nonexistent_registry_name: str,
     default_schema_name: str,
+    extra_files: tuple[str, ...] = (),
 ) -> None:
     var_args = _testdrive_var_args(
         registry_name=registry_name,
@@ -196,6 +197,7 @@ def _run_testdrive(
         *var_args,
         "glue-schema-registry.td",
         "glue-schema-registry-sink.td",
+        *extra_files,
     )
 
 
@@ -409,6 +411,8 @@ def workflow_aws(c: Composition) -> None:
                 other_registry_name=other_registry_name,
                 nonexistent_registry_name=nonexistent_registry_name,
                 default_schema_name=default_schema_name,
+                # moto marks every schema version available, so this needs real Glue.
+                extra_files=("glue-schema-registry-incompatible.td",),
             )
     finally:
         _cleanup_glue(
