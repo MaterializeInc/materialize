@@ -105,6 +105,7 @@ use mz_persist_client::Diagnostics;
 use mz_persist_client::write::WriteHandle;
 use mz_persist_types::codec_impls::UnitSchema;
 use mz_repr::{Datum, DatumVec, Diff, GlobalId, RelationDesc, Row, RowArena, Timestamp};
+use mz_storage_client::sink::GlueSchemaIncompatibleError;
 use mz_storage_client::sink::progress_key::ProgressKey;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::configuration::StorageConfiguration;
@@ -1701,13 +1702,25 @@ fn encode_collection<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Kafka,
-    });
+    let statuses = errors.map(|error| encode_error_status(&error));
 
     (stream.as_collection(), statuses, button.press_on_drop())
+}
+
+/// The status the encode operator reports for `error`.
+fn encode_error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    // A restart registers the same schema against the same Glue versions.
+    let update = if error.is::<GlueSchemaIncompatibleError>() {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Kafka,
+    }
 }
 
 fn encode_headers(datum: Datum) -> Vec<KafkaHeader> {
@@ -1763,6 +1776,26 @@ mod test {
     use mz_ore::assert_err;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn encode_error_status_suspends_only_glue_incompatibility() {
+        use crate::healthcheck::StallAction;
+
+        let incompatible = anyhow::Error::from(GlueSchemaIncompatibleError {
+            version_id: uuid::Uuid::nil(),
+        })
+        .context("error publishing glue schemas for sink");
+        assert_eq!(
+            encode_error_status(&incompatible).update.stall_action(),
+            StallAction::Suspend
+        );
+        assert_eq!(
+            encode_error_status(&anyhow!("registry unreachable"))
+                .update
+                .stall_action(),
+            StallAction::Restart
+        );
+    }
 
     #[mz_ore::test]
     fn progress_record_migration() {
