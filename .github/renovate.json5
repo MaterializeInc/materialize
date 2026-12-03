@@ -598,16 +598,21 @@
       "matchManagers": ["npm"],
       "matchFileNames": ["console/package.json"],
       "extends": ["packages:eslint"],
-      "matchPackageNames": ["typescript", "@tanstack/eslint-plugin-query", "globals"],
+      "matchPackageNames": ["@tanstack/eslint-plugin-query", "globals"],
       "groupName": "console typescript-and-eslint",
       "separateMajorMinor": false
     },
     {
-      // typescript-eslint 8.74 declares a peer range of `typescript` below 6.1.
+      // typescript-eslint accepts TypeScript only below its next minor, so a
+      // TypeScript minor or major fails console lint until typescript-eslint
+      // catches up. Separate PRs per update type keep it from blocking the
+      // ESLint group or "console simple", and let patches land meanwhile.
       "matchManagers": ["npm"],
       "matchFileNames": ["console/package.json"],
       "matchPackageNames": ["typescript"],
-      "allowedVersions": "<6.1"
+      "groupName": "console typescript",
+      "separateMajorMinor": true,
+      "separateMinorPatch": true
     },
     {
       // Chakra v3 is a rewrite, migrated separately.
