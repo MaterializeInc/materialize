@@ -581,8 +581,8 @@ impl SpannerReader {
             }
             // NOTE: production Spanner is documented to fail reads older than
             // the database's version_retention_period with FAILED_PRECONDITION.
-            // The emulator never garbage collects versions, so this path is
-            // untested.
+            // The emulator enforces the same limit, which
+            // test/spanner-cdc/80-snapshot-retention.td exercises.
             if source
                 .status()
                 .is_some_and(|s| s.code == Code::FailedPrecondition)
