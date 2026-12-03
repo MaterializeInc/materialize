@@ -713,24 +713,20 @@ impl SnapshotWriter for SnapshotOut<'_> {
             return Ok(());
         }
         let output = state.output;
-        let converted: Result<Vec<_>, _> = rows
-            .iter()
-            .map(|row| {
-                let message = if state.converter.is_upsert() {
-                    Ok(state.converter.upsert(row)?)
-                } else {
-                    state.converter.differential(row)?
-                };
-                Ok::<_, ConnectorError>((message, MzOffset::from(0), Diff::ONE))
-            })
-            .collect();
-        match converted {
-            Ok(updates) => {
-                events.data(vec![(output, updates)], None).await;
-                Ok(())
+        let mut updates = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let message = if state.converter.is_upsert() {
+                state.converter.upsert(row).map(Ok)
+            } else {
+                state.converter.differential(row)
+            };
+            match message {
+                Ok(message) => updates.push((message, MzOffset::from(0), Diff::ONE)),
+                Err(error) => return Err(self.fail(error)),
             }
-            Err(error) => Err(self.fail(error)),
         }
+        events.data(vec![(output, updates)], None).await;
+        Ok(())
     }
 
     async fn finish(&mut self, table: TableId) -> Result<(), ConnectorError> {
