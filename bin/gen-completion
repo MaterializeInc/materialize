@@ -33,6 +33,7 @@ completions=(
     cargo-test:--print-completion
     environmentd:--print-completion
     lint:--print-completion
+    llm-check:--print-completion
     mzcompose:completion
     mzimage:completion
     scratch:completion
