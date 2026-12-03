@@ -200,7 +200,7 @@ Write the harness first. Every later step is then test-driven.
 
 | Guard rail | Runs in | Catches |
 |---|---|---|
-| `bin/lint-cargo --lint source-connectors` | `bin/lint` (`check-cargo.sh`) | A connector or the SDK depending on a workspace crate other than `mz-source-sdk` (any section, including target-specific). `testkit` outside `[dev-dependencies]`. Dev features beyond `testkit`. No test calling `conformance::run_all` or `run`. A registered connector without a crate |
+| `bin/lint-cargo --lint source-connectors` | `bin/lint` (`check-cargo.sh`) | A connector or the SDK depending on a workspace crate other than `mz-source-sdk` (any section, including target-specific). Connectors may use `mz-build-tools` in `[build-dependencies]` to find `protoc`. `testkit` outside `[dev-dependencies]`. Dev features beyond `testkit`. No test calling `conformance::run_all` or `run`. A registered connector without a crate |
 | `bin/new-source` | scaffolding | Invalid, reserved and taken names |
 | `ConnectorInfo::validate`, `mz_source_connectors::validate` | `cargo test -p mz-source-connectors` | Invalid names, duplicate or reserved options, a required option with a default, a default of the wrong type, duplicate or keyword connector names |
 | `mz_source_sdk::validate` | the adapter at runtime, and the kit | Offset 0, decreasing offsets or progress, changes below progress, unknown tables, change kinds the shape does not accept, row and key arity and types, nulls in non-nullable columns, snapshot order and frontier, duplicate snapshot keys, ingested columns out of order or without the key |

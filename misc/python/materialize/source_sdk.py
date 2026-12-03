@@ -25,6 +25,9 @@ SDK_CRATE = "mz-source-sdk"
 REGISTRY_CRATE = "mz-source-connectors"
 REGISTRY_LIB = Path("src/source-connectors/src/lib.rs")
 TESTKIT_FEATURE = "testkit"
+# Build scripts locate protoc through this crate, as `deny.toml` requires. It
+# never reaches a connector's runtime code.
+BUILD_TOOLS_CRATE = "mz-build-tools"
 
 _RESERVED_NAMES_RE = re.compile(
     r"const RESERVED_CONNECTOR_NAMES: &\[&str\]\s*=\s*&\[(.*?)\];", re.DOTALL
@@ -156,6 +159,8 @@ def lint(workspace: Workspace) -> list[str]:
             config = toml.load(f)
         for section, package, spec in _dependencies(config):
             if not _is_internal(workspace, package, spec):
+                continue
+            if package == BUILD_TOOLS_CRATE and section.endswith("build-dependencies"):
                 continue
             if package != SDK_CRATE:
                 errors.append(

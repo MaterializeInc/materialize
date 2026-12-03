@@ -681,8 +681,9 @@ streams. It would reuse this crate's type system and error model, but not the re
 
 1. **Crate boundary lint.** A `bin/lint` check over `cargo metadata`: `mz-source-sdk` has no
    workspace dependencies and only allowlisted external ones, and every package under
-   `src/source-*` other than the registry has no workspace dependency except `mz-source-sdk`. The
-   existing `clippy.toml` bans on `tokio::spawn` then force structured concurrency in connectors.
+   `src/source-*` other than the registry has no workspace dependency except `mz-source-sdk`, plus
+   `mz-build-tools` in build scripts, which `deny.toml` requires for `protoc`. The existing
+   `clippy.toml` bans on `tokio::spawn` then force structured concurrency in connectors.
 2. **Runtime contract enforcement.** The checkers in `mz_source_sdk::validate` (`SnapshotChecker`,
    `ChangeChecker`), used by both the adapter and the conformance kit, so the rules have one
    implementation. It checks:

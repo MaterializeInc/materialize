@@ -10,7 +10,7 @@
 fn main() {
     let mut config = prost_build::Config::new();
     config
-        .protoc_executable(protobuf_src::protoc())
+        .protoc_executable(mz_build_tools::protoc())
         .btree_map(["."]);
     tonic_prost_build::configure()
         .compile_with_config(

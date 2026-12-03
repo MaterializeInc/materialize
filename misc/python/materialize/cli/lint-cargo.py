@@ -205,7 +205,8 @@ def check_fuzz_patches_mirror_root(workspace: Workspace) -> bool:
 
 def check_source_connectors(workspace: Workspace) -> bool:
     """Checks the Source SDK boundary: the SDK and each connector crate depend
-    on no workspace crate except the SDK, the `testkit` feature stays out of
+    on no workspace crate except the SDK (and `mz-build-tools` in build
+    scripts), the `testkit` feature stays out of
     production dependencies, each connector runs the conformance suite in a
     test, and each registered connector has a crate."""
 

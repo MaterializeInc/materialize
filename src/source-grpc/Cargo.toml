@@ -26,11 +26,9 @@ async-stream.workspace = true
 mz-source-sdk = { path = "../source-sdk", features = ["testkit"] }
 
 [build-dependencies]
+mz-build-tools = { path = "../build-tools", default-features = false }
 prost-build.workspace = true
-# Connector crates may depend on no workspace crate but `mz-source-sdk`, so this uses protoc from
-# `protobuf-src` directly instead of through `mz-build-tools`.
-protobuf-src.workspace = true
 tonic-prost-build.workspace = true
 
 [features]
-default = []
+default = ["mz-build-tools/default"]
