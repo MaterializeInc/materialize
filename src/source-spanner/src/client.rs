@@ -136,7 +136,7 @@ impl Dialect {
 
     pub(crate) fn quote_ident(self, ident: &str) -> String {
         match self {
-            Dialect::GoogleSql => format!("`{}`", ident.replace('`', "\\`")),
+            Dialect::GoogleSql => format!("`{}`", ident.replace('\\', "\\\\").replace('`', "\\`")),
             Dialect::PostgreSql => format!("\"{}\"", ident.replace('"', "\"\"")),
         }
     }
@@ -451,5 +451,14 @@ mod tests {
         for (key, expected) in cases {
             assert_eq!(error(&key).await, expected, "{key}");
         }
+    }
+
+    #[test] // allow(test-attribute)
+    fn quoted_identifiers_cannot_end_early() {
+        let google = |ident| Dialect::GoogleSql.quote_ident(ident);
+        assert_eq!(google("a`b"), r"`a\`b`");
+        assert_eq!(google(r"a\"), r"`a\\`");
+        assert_eq!(google(r"a\`b"), r"`a\\\`b`");
+        assert_eq!(Dialect::PostgreSql.quote_ident(r#"a"\"#), r#""a""\""#);
     }
 }
