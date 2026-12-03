@@ -1798,9 +1798,9 @@ def workflow_test_sink_restart_after_alter(c: Composition) -> None:
         Clusterd(
             name="clusterd1",
             # The third rendering of the sink fails, and the restart that
-            # follows spends 30s looking up its as-of.
+            # follows spends 10s looking up its as-of.
             environment_extra=[
-                "FAILPOINTS=kafka_sink_creation_error=2*off->1*return->off;sink_frontier_lookup_delay=return(30000)"
+                "FAILPOINTS=kafka_sink_creation_error=2*off->1*return->off;sink_frontier_lookup_delay=return(10000)"
             ],
             workers=2,
         ),
@@ -1810,6 +1810,7 @@ def workflow_test_sink_restart_after_alter(c: Composition) -> None:
         c.testdrive(dedent("""
                 $ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
                 ALTER SYSTEM SET unsafe_enable_unorchestrated_cluster_replicas = true
+                ALTER SYSTEM SET storage_suspend_and_restart_delay = '1s'
 
                 > CREATE CLUSTER cluster1 REPLICAS (r1 (
                     STORAGECTL ADDRESSES ['clusterd1:2100'],
@@ -1835,8 +1836,8 @@ def workflow_test_sink_restart_after_alter(c: Composition) -> None:
                 "kafka: synthetic error"
                 """))
 
-        # The restart is requested 5s after the failure.
-        time.sleep(10)
+        # The restart is requested 1s after the failure.
+        time.sleep(3)
 
         # NOTE: An ALTER SINK waits for the sink to pass the new relation's
         # since, which a failed sink only does for the relation it was created
@@ -1844,7 +1845,7 @@ def workflow_test_sink_restart_after_alter(c: Composition) -> None:
         c.testdrive("> ALTER SINK snk SET FROM created_from")
 
         # Let the restart finish its lookup and render.
-        time.sleep(35)
+        time.sleep(10)
 
         c.testdrive(dedent("""
                 # A restart with the previous definition is fenced off by the new one.
