@@ -11,19 +11,19 @@ menu:
 
 This guide covers how to run Materialize as a production database: sizing,
 access, changes, upstream systems, monitoring, and what to have ready when you
-need help.
+need help. It applies to every deployment. If you run Materialize yourself,
+also see
+[Operating self-managed deployments](/production-readiness/self-managed-operations/),
+which covers the infrastructure underneath. Before go-live, work through the
+[production readiness checklist](/production-readiness/checklist/) for your
+deployment.
 
-It's one of three documents:
-
-- **Operating Materialize in production** (this guide) covers the database
-  itself. It applies to all deployment types.
-- [Operating self-managed deployments](/production-readiness/self-managed-operations/)
-  covers the infrastructure you run Materialize on, such as Kubernetes, the
-  metadata database, and object storage. It only applies if you run Materialize
-  yourself.
-- The [production readiness checklist](/production-readiness/checklist/) is a
-  short list to work through before go-live. It points back to the sections of
-  each guide that apply to your deployment.
+For the split of responsibilities between Materialize and your team, see the
+customer responsibility model for
+[Materialize Cloud](/materialize-cloud/customer-responsibilities/) or
+[self-managed deployments](/self-managed-deployments/customer-responsibilities/).
+This guide is the "how" for the customer side of the database
+responsibilities.
 
 ## 1. Define what "down" means
 
@@ -75,6 +75,9 @@ on production clusters, and put limits on the queries that do.
 - **Limit who can resize, drop, or alter** clusters, sources, and sinks.
 - **Use separate service accounts** for each application, tool, and agent.
   Shared credentials make it hard to tell who ran what.
+- **Harden authentication for people.** Require SSO or MFA where your
+  deployment supports it: configure it in the Console on Materialize Cloud, or
+  see [single sign-on](/self-managed-deployments/sso/) for self-managed.
 
 ### Query guardrails
 
@@ -186,6 +189,11 @@ These upstream events commonly affect Materialize, whatever the source type:
 | Long-running transactions or locks upstream | New snapshots can hang, and unread changes can build up | Monitor long-running transactions and locks on upstream systems. |
 | Adding new tables or a large initial snapshot | The source cluster may need much more memory while it snapshots | Resize the cluster before adding data, watch snapshot progress, then size back down. |
 
+**Back up your source data.** The data of record lives in your upstream
+systems, and recovering from some failures means re-ingesting from them. Back
+up source data on a regular schedule, verify that the backups are complete,
+and store them securely.
+
 ### Sinks
 
 - **Give sinks enough capacity.** A sink that regularly falls behind can block
@@ -276,6 +284,16 @@ often see little or no impact.
 - **Decide what happens when data is stale.** If freshness passes your outage
   threshold, should your application keep serving, fall back, or show a
   warning? Decide ahead of time.
+- **Avoid single points of failure on the path to Materialize.** Check the
+  network path between your applications and Materialize for components that
+  can take every connection down at once, such as a single proxy or NAT
+  gateway, and build in redundancy where you can.
+- **Include Materialize in your disaster recovery plan.** Decide how your
+  applications behave during an extended outage, and how you would re-ingest
+  from your source data backups (section 5) if you had to recreate an
+  environment. For what recovery looks like per deployment, see
+  [disaster recovery on Cloud](/materialize-cloud/disaster-recovery/) and
+  [backup and restore for self-managed](/self-managed-deployments/backup-and-restore/).
 
 ## 8. Be ready to escalate
 

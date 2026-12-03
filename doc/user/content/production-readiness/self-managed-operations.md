@@ -17,9 +17,10 @@ itself (sizing, access, changes, upstream systems, and escalation), see
 which applies to every deployment. Before go-live, work through the
 [production readiness checklist](/production-readiness/checklist/self-managed/).
 
-On self-managed, your team owns the platform under Materialize, so how quickly
-an issue gets resolved depends on who on your side has access and what you can
-see.
+On self-managed, your team owns the platform under Materialize (see the
+[self-managed customer responsibility model](/self-managed-deployments/customer-responsibilities/)),
+so how quickly an issue gets resolved depends on who on your side has access
+and what you can see.
 
 ## 1. Ownership and access
 

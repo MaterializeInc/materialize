@@ -16,6 +16,7 @@ These items come from
       clusters
 - [ ] Ad hoc users, BI tools, and AI agents have their own roles, their own
       cluster where possible, and a default cluster per role
+- [ ] SSO or MFA is required for people where your deployment supports it
 - [ ] `statement_timeout` and `idle_in_transaction_session_timeout` are set on
       application, BI, ad hoc, and agent roles
 - [ ] Application queries are served from clusters with the indexes they need
@@ -40,6 +41,8 @@ These items come from
 - [ ] Owners of each upstream and downstream system know what Materialize
       relies on and coordinate changes with you
 - [ ] Upstream change retention covers an extended Materialize outage
+- [ ] Source data is backed up on a schedule, with backups verified and stored
+      securely
 
 ### Monitoring ([section 6](/production-readiness/operating-materialize/#6-monitor-the-database))
 
@@ -54,6 +57,9 @@ These items come from
 - [ ] Applications retry, reconnect, and use connection pooling
 - [ ] `SUBSCRIBE` clients can resume after a reconnect
 - [ ] You've decided what applications do when data is stale
+- [ ] The network path to Materialize has no single point of failure
+- [ ] Materialize is part of your disaster recovery plan, including how you'd
+      re-ingest from source data backups
 
 ### Escalation ([section 8](/production-readiness/operating-materialize/#8-be-ready-to-escalate))
 

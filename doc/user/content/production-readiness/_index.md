@@ -11,7 +11,10 @@ menu:
 ---
 
 These guides cover how to run Materialize in production and what to have in
-place before go-live.
+place before go-live. They cover your side of the shared responsibility model.
+For the full split of who owns what, see the customer responsibility model for
+[Materialize Cloud](/materialize-cloud/customer-responsibilities/) or
+[self-managed deployments](/self-managed-deployments/customer-responsibilities/).
 
 - [Operating Materialize in production](/production-readiness/operating-materialize/)
   covers the database itself: sizing, access, changes, upstream systems,
