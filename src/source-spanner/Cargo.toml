@@ -2,7 +2,6 @@
 name = "mz-source-spanner"
 description = "The Google Cloud Spanner source connector, built on change streams."
 version = "0.0.0"
-license = "Apache-2.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false

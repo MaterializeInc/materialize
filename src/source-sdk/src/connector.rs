@@ -66,7 +66,7 @@ pub trait SourceConnector: Send + Sync + 'static {
     ) -> Result<Discovery, ConnectorError>;
 
     /// Returns the upstream frontier, as
-    /// [`SourceReader::upstream_frontier`](crate::SourceReader::upstream_frontier) defines it,
+    /// [`SourceReader::upstream_frontier`] defines it,
     /// without opening a reader.
     ///
     /// Materialize records the result as the snapshot frontier of each table it creates, and

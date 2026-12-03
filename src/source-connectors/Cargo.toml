@@ -2,7 +2,6 @@
 name = "mz-source-connectors"
 description = "The registry of source connectors built on mz-source-sdk."
 version = "0.0.0"
-license = "Apache-2.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false

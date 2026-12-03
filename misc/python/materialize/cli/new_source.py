@@ -34,7 +34,6 @@ CARGO_TOML = """\
 name = "{{crate}}"
 description = "The {{display}} source connector."
 version = "0.0.0"
-license = "Apache-2.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
