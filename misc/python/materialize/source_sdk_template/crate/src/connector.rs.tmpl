@@ -1,0 +1,151 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The [`SourceConnector`] and [`SourceReader`] for {{display}}.
+//!
+//! Each method names the contract it must meet in a comment. The rustdoc of `mz-source-sdk` owns
+//! the full contract.
+
+use std::sync::LazyLock;
+
+use async_trait::async_trait;
+use mz_source_sdk::catalog::Discovery;
+use mz_source_sdk::config::Config;
+use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter};
+use mz_source_sdk::spec::OptionType;
+use mz_source_sdk::{
+    Capabilities, ConnectorError, ConnectorInfo, Offset, OpenRequest, OptionScope, OptionSpec,
+    SnapshotMode, SourceConnector, SourceReader,
+};
+
+const HOST: &str = "HOST";
+
+/// The {{display}} connector, as registered in `mz-source-connectors`.
+pub static CONNECTOR: {{camel}}Connector = {{camel}}Connector;
+
+/// See [`CONNECTOR`].
+#[derive(Debug)]
+pub struct {{camel}}Connector;
+
+fn connector_info() -> ConnectorInfo {
+    ConnectorInfo {
+        name: "{{name}}".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "TODO: one line for the documentation.".into(),
+        capabilities: Capabilities {
+            // TODO: v1 supports only `ExactAt`: the reader reads a table exactly as of an offset
+            // that Materialize picks.
+            snapshot: SnapshotMode::ExactAt,
+            // TODO: false if `open` or `committed` changes upstream state.
+            read_only_safe: true,
+        },
+        // Stored statements are re-planned against these specs at every boot, so add options
+        // only as optional or with a default, and never remove or retype one.
+        connection_options: vec![
+            OptionSpec::new(HOST, OptionType::Text, "TODO: describe the option for users.")
+                .required(),
+        ],
+        source_options: vec![],
+        table_options: vec![],
+    }
+}
+
+/// The error of each method that is not written yet. Transient, so an unfinished reader stalls the
+/// source instead of writing a permanent error into its data.
+fn not_implemented(method: &str) -> ConnectorError {
+    ConnectorError::transient(format!("{method} is not implemented in the {{name}} connector"))
+}
+
+#[async_trait]
+impl SourceConnector for {{camel}}Connector {
+    fn info(&self) -> &ConnectorInfo {
+        static INFO: LazyLock<ConnectorInfo> = LazyLock::new(connector_info);
+        &INFO
+    }
+
+    fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> {
+        // Contract: rules across options only, with no I/O. Runs while planning, where secret
+        // options are present but empty, and not when stored statements are re-planned at boot.
+        let _ = (scope, config);
+        Ok(())
+    }
+
+    async fn check_connection(&self, connection: &Config) -> Result<(), ConnectorError> {
+        // Contract: reach the upstream and authenticate. The error goes to the user's statement,
+        // so give it a hint.
+        let _host: &str = connection.get(HOST)?;
+        Err(not_implemented("SourceConnector::check_connection"))
+    }
+
+    async fn discover(
+        &self,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        // Contract: every table the reader can ingest correctly, with its columns, a change shape
+        // (`Upsert` on the upstream key where there is one) and versioned `Details`. Reject
+        // upstream settings the reader cannot handle, with a hint, and leave out columns it
+        // cannot read.
+        let _ = (connection, source);
+        Err(not_implemented("SourceConnector::discover"))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        // Contract: a frontier `U` such that every change with offset `< U` has committed
+        // upstream. Materialize pins it as the snapshot frontier of each new table. Read it from
+        // the upstream's clock, never the local one.
+        let _ = (connection, source);
+        Err(not_implemented("SourceConnector::upstream_frontier"))
+    }
+
+    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        // Contract: a fresh reader for `request.tables`, built on every restart and after every
+        // error. If output order depends on the order of `request.tables`, sort them by id.
+        // TODO: connect, and keep what the reader needs from `request`.
+        let _ = request;
+        Ok(Box::new({{camel}}Reader))
+    }
+}
+
+/// Reads one source's tables. `committed` keeps its default unless the upstream must be told what
+/// Materialize has made durable, for example to release a replication slot.
+struct {{camel}}Reader;
+
+#[async_trait]
+impl SourceReader for {{camel}}Reader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        // Contract: as `SourceConnector::upstream_frontier`, and `stream` must eventually report
+        // progress to at least this frontier, or the source stalls.
+        Err(not_implemented("SourceReader::upstream_frontier"))
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        // Contract: per table, `start(table, frontier)`, then `rows`, then `finish`. The rows are
+        // exactly the effect of every change with offset `< frontier`, and the rows of an `Upsert`
+        // table have distinct keys.
+        let _ = (tables, out);
+        Err(not_implemented("SourceReader::snapshot"))
+    }
+
+    async fn stream(&self, from: Offset, out: &mut dyn ChangeWriter) -> Result<(), ConnectorError> {
+        // Contract: every change with offset `>= from`, one upstream transaction per offset,
+        // offsets never decreasing and never below the last progress, and `progress` even while
+        // the upstream is idle. Return only errors: `Ok(())` closes the source for good.
+        let _ = (from, out);
+        Err(not_implemented("SourceReader::stream"))
+    }
+}

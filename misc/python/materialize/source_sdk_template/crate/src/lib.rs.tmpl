@@ -1,0 +1,22 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The {{display}} source connector, built on the Source SDK.
+//!
+//! [`CONNECTOR`] implements [`mz_source_sdk::SourceConnector`]. The crate depends only on
+//! `mz-source-sdk` and external crates, which `bin/lint-cargo` enforces. How to finish it is in
+//! `doc/developer/source-sdk.md`.
+//!
+//! TODO: describe the upstream mechanism the reader uses for snapshots and for changes, what an
+//! [`Offset`](mz_source_sdk::Offset) is for this upstream, and the upstream settings the connector
+//! requires.
+
+mod connector;
+
+pub use crate::connector::{CONNECTOR, {{camel}}Connector};

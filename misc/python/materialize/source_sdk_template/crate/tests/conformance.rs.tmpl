@@ -1,0 +1,53 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The conformance suite against a {{display}} upstream.
+//!
+//! TODO: run against a test upstream (an emulator or a container) whose address comes from an
+//! environment variable, and start that upstream in `ci/test/cargo-test/mzcompose.py` so CI runs
+//! the suite.
+
+use async_trait::async_trait;
+use mz_source_sdk::catalog::TableDesc;
+use mz_source_sdk::config::{Config, ConfigValue};
+use mz_source_sdk::testkit::{Mutation, Upstream, conformance};
+use mz_source_sdk::types::Row;
+use {{crate_ident}}::CONNECTOR;
+
+/// The upstream the suite writes its workload to and reads its ground truth from.
+struct {{camel}}Upstream;
+
+#[async_trait]
+impl Upstream for {{camel}}Upstream {
+    async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
+        // Contract: apply `txn` as one upstream transaction.
+        let _ = txn;
+        Err("{{camel}}Upstream::apply is not implemented".into())
+    }
+
+    async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String> {
+        // Contract: the table's current rows, in the order of `table.columns`, read without the
+        // connector's code. The suite takes them as ground truth, so a decoding bug shared with
+        // the connector would pass unnoticed.
+        let _ = table;
+        Err("{{camel}}Upstream::read_table is not implemented".into())
+    }
+}
+
+// Connector crates cannot depend on `mz-ore`, so `#[mz_ore::test]` is not available.
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn conformance_suite() {
+    let mut connection = Config::new();
+    connection.insert("HOST", ConfigValue::Text("localhost".into()));
+    let source = Config::new();
+    let mut upstream = {{camel}}Upstream;
+    let report = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream).await;
+    println!("{report}");
+    report.assert_passed();
+}

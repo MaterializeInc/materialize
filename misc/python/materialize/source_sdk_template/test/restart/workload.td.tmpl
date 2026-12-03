@@ -1,0 +1,18 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# 600 transfers 100ms apart, so at least a minute of commits while the
+# workflow restarts Materialize underneath. This file must run only upstream
+# commands, so it keeps going while Materialize is down.
+
+# TODO: upstream, 600 times, 100ms apart, one transaction each:
+#   n = counter.n + 1, and set counter.n = n
+#   accounts[n % 10].balance -= n % 7 + 1
+#   accounts[(n * 7 + 3) % 10].balance += n % 7 + 1
+#   insert into ledger (n, n % 10, (n * 7 + 3) % 10, n % 7 + 1)
