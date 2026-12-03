@@ -10,15 +10,21 @@
 //! The conformance suite passes the correct mock connector and catches each fault the mock can
 //! inject, with the check and rule that fault breaks.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
-use mz_source_sdk::catalog::{ChangeShape, Column, Details, TableDesc, TableRef};
-use mz_source_sdk::config::Config;
+use mz_source_sdk::catalog::{ChangeShape, Column, Details, Discovery, TableDesc, TableRef};
+use mz_source_sdk::config::{Config, ConfigValue, Secret};
+use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::testkit::conformance::{self, Check, Options, Outcome, Report};
 use mz_source_sdk::testkit::mock::{Fault, MockConnector, MockUpstream};
-use mz_source_sdk::testkit::{Mutation, Upstream, UpstreamError};
+use mz_source_sdk::testkit::{Mutation, Upstream, UpstreamError, resolve_config};
 use mz_source_sdk::types::{DataType, Row, Timestamp, Value};
 use mz_source_sdk::validate::Rule;
-use mz_source_sdk::{ChangeKind, SnapshotMode};
+use mz_source_sdk::{
+    ChangeKind, ConnectorContext, ConnectorError, ConnectorInfo, Offset, OpenRequest, OptionScope,
+    OptionSpec, SnapshotMode, SourceConnector, SourceReader,
+};
 
 fn column(name: &str, ty: DataType, nullable: bool) -> Column {
     Column {
@@ -561,4 +567,126 @@ async fn catches_values_the_upstream_reads_back_wrongly() {
     let failure = failed(&report, Check::Workload);
     assert!(failure.message.contains("in column seen"), "{report}");
     assert_eq!(failure.table, Some(users().reference), "{report}");
+}
+
+/// The mock connector with a required secret connection option and a source option with a
+/// default, both of which `open` reads.
+#[derive(Debug)]
+struct WithOptions {
+    mock: MockConnector,
+    info: ConnectorInfo,
+}
+
+impl WithOptions {
+    fn new(upstream: MockUpstream) -> Self {
+        let mock = MockConnector::new(upstream);
+        let mut info = mock.info().clone();
+        info.connection_options =
+            vec![OptionSpec::new("PASSWORD", OptionType::Secret, "A password.").required()];
+        info.source_options = vec![
+            OptionSpec::new("POLL INTERVAL", OptionType::Duration, "How often to poll.")
+                .default(ConfigValue::Duration(Duration::from_millis(10))),
+        ];
+        WithOptions { mock, info }
+    }
+}
+
+#[async_trait]
+impl SourceConnector for WithOptions {
+    fn info(&self) -> &ConnectorInfo {
+        &self.info
+    }
+
+    fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> {
+        if scope == OptionScope::Connection {
+            let password: &Secret = config.get("PASSWORD")?;
+            assert!(password.expose().is_empty(), "planning reads no secrets");
+        }
+        Ok(())
+    }
+
+    async fn check_connection(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<(), ConnectorError> {
+        self.mock.check_connection(cx, connection).await
+    }
+
+    async fn discover(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        self.mock.discover(cx, connection, source).await
+    }
+
+    async fn upstream_frontier(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        self.mock.upstream_frontier(cx, connection, source).await
+    }
+
+    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        let _: &Secret = request.connection.get("PASSWORD")?;
+        let _: Duration = request.source.get("POLL INTERVAL")?;
+        self.mock.open(request).await
+    }
+}
+
+fn password() -> Config {
+    let mut config = Config::new();
+    config.insert(
+        "PASSWORD",
+        ConfigValue::Secret(Secret::new(b"hunter2".to_vec())),
+    );
+    config
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn options_are_resolved_as_planning_resolves_them() {
+    let upstream = all_tables(SnapshotMode::ExactAt);
+    let connector = WithOptions::new(upstream.clone());
+    let report = conformance::run_all(
+        &connector,
+        &password(),
+        &Config::new(),
+        &mut Without(upstream, &[]),
+    )
+    .await;
+    assert_all_passed(&report);
+
+    let resolve = |scope, config: &Config| resolve_config(&connector, scope, config);
+    let source = resolve(OptionScope::Source, &Config::new()).expect("defaults apply");
+    assert_eq!(
+        source.get::<Duration>("POLL INTERVAL").expect("set"),
+        Duration::from_millis(10)
+    );
+    let error = resolve(OptionScope::Connection, &Config::new()).unwrap_err();
+    assert!(error.contains("require option PASSWORD"), "{error}");
+    let mut unknown = password();
+    unknown.insert("HOST", ConfigValue::Text("localhost".into()));
+    let error = resolve(OptionScope::Connection, &unknown).unwrap_err();
+    assert!(error.contains("do not support option HOST"), "{error}");
+    let mut mistyped = Config::new();
+    mistyped.insert("PASSWORD", ConfigValue::Text("hunter2".into()));
+    let error = resolve(OptionScope::Connection, &mistyped).unwrap_err();
+    assert!(error.contains("option PASSWORD is a text"), "{error}");
+
+    let report = conformance::run_all(
+        &connector,
+        &Config::new(),
+        &Config::new(),
+        &mut Without(all_tables(SnapshotMode::ExactAt), &[]),
+    )
+    .await;
+    let failure = failed(&report, Check::Discovery);
+    assert!(
+        failure.message.contains("require option PASSWORD"),
+        "{report}"
+    );
 }

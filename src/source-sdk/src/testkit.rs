@@ -17,6 +17,7 @@
 //! - [`mock`] is an in-memory connector with fault knobs, the kit's own regression subject.
 //! - [`faults`] injects transient errors into readers.
 //! - [`PermissiveContext`] is the [`ConnectorContext`] the kit passes to connectors.
+//! - [`resolve_config`] checks options and applies defaults, as planning does.
 //!
 //! The kit needs a Tokio runtime with time enabled, for timeouts.
 
@@ -38,8 +39,11 @@ pub mod conformance;
 pub mod driver;
 pub mod faults;
 pub mod mock;
+mod options;
 mod rng;
 mod workload;
+
+pub use options::resolve_config;
 
 /// Drives a connector's real upstream in tests.
 ///

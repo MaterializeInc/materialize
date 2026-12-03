@@ -31,13 +31,14 @@ use crate::connector::{ReaderTable, SourceConnector};
 use crate::error::ErrorScope;
 use crate::offset::Offset;
 use crate::reader::{ChangeKind, TableId};
+use crate::spec::OptionScope;
 use crate::testkit::driver::{
     Contents, Driver, DriverOptions, Effect, Event, RunError, RunReport, Until,
 };
 use crate::testkit::faults::FaultPlan;
 use crate::testkit::rng::Rng;
 use crate::testkit::workload::{self, Workload};
-use crate::testkit::{Mutation, PermissiveContext, Upstream};
+use crate::testkit::{Mutation, PermissiveContext, Upstream, resolve_config};
 use crate::types::{Key, Row, Value};
 use crate::validate::{self, Rule, Values};
 
@@ -83,7 +84,7 @@ impl Default for Options {
 /// One conformance check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Check {
-    /// The connector info and the discovered tables are well formed.
+    /// The connector info, the options and the discovered tables are well formed.
     Discovery,
     /// The upstream accepted the workload, reads back what it wrote, and the connector reported
     /// an upstream frontier.
@@ -323,6 +324,9 @@ pub async fn run_all(
 }
 
 /// Runs every check.
+///
+/// `connection` and `source` hold options as a user writes them. The suite resolves them with
+/// [`resolve_config`], so defaults apply.
 pub async fn run(
     connector: &dyn SourceConnector,
     connection: &Config,
@@ -333,6 +337,17 @@ pub async fn run(
     let mut report = Report {
         seed: options.seed,
         checks: vec![],
+    };
+    let resolved = resolve_config(connector, OptionScope::Connection, connection)
+        .and_then(|c| Ok((c, resolve_config(connector, OptionScope::Source, source)?)));
+    let (connection, source) = match &resolved {
+        Ok((connection, source)) => (connection, source),
+        Err(message) => {
+            let failure = Failure::new(format!("invalid options: {message}"));
+            report.push(Check::Discovery, Outcome::Failed(failure), None);
+            report.skip_rest("discovery failed");
+            return report;
+        }
     };
     let tables = match discover(connector, connection, source, options).await {
         Ok(tables) => {
@@ -384,6 +399,8 @@ async fn discover(
     let info = connector.info();
     info.validate()
         .map_err(|e| Failure::new(format!("invalid connector info: {e}")))?;
+    let table_options = resolve_config(connector, OptionScope::Table, &Config::new())
+        .map_err(|e| Failure::new(format!("invalid table options: {e}")))?;
     let discovery = connector
         .discover(&PermissiveContext, connection, source)
         .await
@@ -410,7 +427,7 @@ async fn discover(
             columns: t.columns,
             shape: t.shape,
             details: t.details,
-            options: Config::new(),
+            options: table_options.clone(),
         })
         .collect();
     if tables.is_empty() {

@@ -42,9 +42,10 @@ use crate::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
     TableId,
 };
-use crate::spec::SnapshotMode;
+use crate::spec::{OptionScope, SnapshotMode};
 use crate::testkit::PermissiveContext;
 use crate::testkit::faults::FaultPlan;
+use crate::testkit::options::with_defaults;
 use crate::types::Row;
 use crate::validate::{self, ChangeChecker, Projection, Rule, SnapshotChecker, Values, Violation};
 
@@ -179,6 +180,8 @@ pub struct Driver<'a> {
 }
 
 impl<'a> Driver<'a> {
+    /// A driver that opens readers with `connection` and `source`, after applying the defaults of
+    /// the connector's option specs to them.
     pub fn new(
         connector: &'a dyn SourceConnector,
         connection: Config,
@@ -196,11 +199,12 @@ impl<'a> Driver<'a> {
             stopping: false,
             violation: None,
         };
+        let info = connector.info();
         Driver {
             connector,
             context: Arc::new(PermissiveContext),
-            connection,
-            source,
+            connection: with_defaults(info.options(OptionScope::Connection), connection),
+            source: with_defaults(info.options(OptionScope::Source), source),
             options,
             core: Arc::new(Mutex::new(core)),
         }
