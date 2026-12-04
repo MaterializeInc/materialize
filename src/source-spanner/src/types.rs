@@ -17,7 +17,6 @@
 //! to the same row read from a change stream.
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::fmt;
 
 use base64::Engine;
@@ -109,66 +108,6 @@ impl TableSchema {
             schema => format!("{schema}.{}", self.table_name()),
         }
     }
-}
-
-fn rank(value: &Value) -> u8 {
-    match value {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Int16(_) => 2,
-        Value::Int32(_) => 3,
-        Value::Int64(_) => 4,
-        Value::Float32(_) => 5,
-        Value::Float64(_) => 6,
-        Value::Numeric(_) => 7,
-        Value::Text(_) => 8,
-        Value::Bytes(_) => 9,
-        Value::Date(_) => 10,
-        Value::Time(_) => 11,
-        Value::Timestamp(_) => 12,
-        Value::TimestampTz(_) => 13,
-        Value::Interval(_) => 14,
-        Value::Uuid(_) => 15,
-        Value::Jsonb(_) => 16,
-        Value::Array(_) => 17,
-    }
-}
-
-/// A total order on values, for using primary keys as map keys. Floats
-/// compare by [`f64::total_cmp`].
-pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-        (Value::Int16(a), Value::Int16(b)) => a.cmp(b),
-        (Value::Int32(a), Value::Int32(b)) => a.cmp(b),
-        (Value::Int64(a), Value::Int64(b)) => a.cmp(b),
-        (Value::Float32(a), Value::Float32(b)) => a.total_cmp(b),
-        (Value::Float64(a), Value::Float64(b)) => a.total_cmp(b),
-        (Value::Numeric(a), Value::Numeric(b))
-        | (Value::Text(a), Value::Text(b))
-        | (Value::Jsonb(a), Value::Jsonb(b)) => a.cmp(b),
-        (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
-        (Value::Date(a), Value::Date(b)) => a.cmp(b),
-        (Value::Time(a), Value::Time(b)) => a.cmp(b),
-        (Value::Timestamp(a), Value::Timestamp(b))
-        | (Value::TimestampTz(a), Value::TimestampTz(b)) => a.cmp(b),
-        (Value::Interval(a), Value::Interval(b)) => {
-            (a.months, a.days, a.micros).cmp(&(b.months, b.days, b.micros))
-        }
-        (Value::Uuid(a), Value::Uuid(b)) => a.cmp(b),
-        (Value::Array(a), Value::Array(b)) => cmp_values(a, b),
-        _ => rank(a).cmp(&rank(b)),
-    }
-}
-
-pub(crate) fn cmp_values(a: &[Value], b: &[Value]) -> Ordering {
-    for i in 0..a.len().min(b.len()) {
-        match total_cmp(&a[i], &b[i]) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 /// A value in one of Spanner's two wire forms (protobuf or JSON).
@@ -1044,19 +983,5 @@ mod tests {
         assert_eq!(CommitTs(o).to_string(), "2026-12-03T05:22:01.062124Z");
         assert_eq!(offset_from_timestamp(&offset_to_timestamp(o).unwrap()), o);
         assert!(offset_to_timestamp(Offset(u64::MAX)).is_err());
-    }
-
-    #[test] // allow(test-attribute)
-    fn keys_have_a_total_order() {
-        let nan = Value::Float64(f64::NAN);
-        assert_eq!(total_cmp(&nan, &nan), Ordering::Equal);
-        assert_eq!(
-            cmp_values(
-                &[Value::Int64(1), Value::Text("b".into())],
-                &[Value::Int64(1), Value::Text("a".into())]
-            ),
-            Ordering::Greater
-        );
-        assert_eq!(total_cmp(&Value::Null, &Value::Int64(0)), Ordering::Less);
     }
 }

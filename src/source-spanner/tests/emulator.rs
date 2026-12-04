@@ -456,7 +456,7 @@ async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn multi_table_transactions_are_atomic_and_coalesced() -> anyhow::Result<()> {
+async fn multi_table_transactions_are_atomic() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());
     };
@@ -494,8 +494,12 @@ async fn multi_table_transactions_are_atomic_and_coalesced() -> anyhow::Result<(
 
     let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables, options())?;
     let end = next(insert_then_delete);
-    let (result, collected) = collect(&reader, start, Some(end), None).await;
+    let (result, mut collected) = collect(&reader, start, Some(end), None).await;
     result?;
+    // Changes apply in record order, which is the stream's choice.
+    for (_, changes) in &mut collected.transactions {
+        changes.sort_by_key(|(table, kind)| (*table, format!("{kind:?}")));
+    }
     let row = |id, a: &str| ChangeKind::Upsert(Row(vec![Value::Int64(id), Value::Text(a.into())]));
     assert_eq!(
         collected.transactions,

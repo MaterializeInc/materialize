@@ -41,8 +41,9 @@
 //! transaction with commit timestamp below G has all of its records, which
 //! is checked against `number_of_records_in_transaction`. Ready transactions
 //! are released in commit timestamp order. All transactions at one commit
-//! timestamp become one [`Event::Transaction`], and within it the last
-//! change to a key wins. Then [`Event::Progress`] reports G.
+//! timestamp become one [`Event::Transaction`], in transaction id and then
+//! record sequence order, which decides which change to a key is last. Then
+//! [`Event::Progress`] reports G.
 //!
 //! Every insert and update record lists the table's tracked columns at its
 //! commit timestamp, and its rows follow that list. When the list differs
@@ -54,7 +55,6 @@
 //! exactly that offset are read again, but they were never released, so no
 //! deduplication state is needed. Partition tokens are not persisted.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -71,13 +71,12 @@ use google_cloud_spanner::value::Value as SpannerValue;
 use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::Column;
 use mz_source_sdk::reader::ChangeKind;
-use mz_source_sdk::types::Value;
 use tokio::sync::mpsc;
 
 use crate::client::{Dialect, SpannerClient};
 use crate::error::Error;
 use crate::record::RowParser;
-use crate::types::{CommitTs, TableSchema, cmp_values, offset_to_timestamp};
+use crate::types::{CommitTs, TableSchema, offset_to_timestamp};
 
 /// Change stream reader settings.
 #[derive(Clone, Debug)]
@@ -116,8 +115,10 @@ pub enum Event {
     /// for known columns and reported as nullable for new ones, because
     /// change records do not carry it.
     Schema { table: usize, columns: Vec<Column> },
-    /// Every change committed at `offset`, at most one per key, sorted by
-    /// table and key. Offsets strictly increase.
+    /// Changes committed at `offset`, in the order they apply. If records at
+    /// one offset list different columns for a table, the offset's changes
+    /// are split into two `Transaction` events around the [`Event::Schema`]
+    /// between them. Offsets never decrease.
     Transaction {
         offset: Offset,
         changes: Vec<(usize, ChangeKind)>,
@@ -393,26 +394,39 @@ pub(crate) async fn run_partitions(
         };
         global = frontier;
         if frontier > reported {
-            for (offset, released) in pending.release(frontier)? {
-                let mut out = Vec::with_capacity(released.len() + 1);
-                let mut changes = Vec::with_capacity(released.len());
-                for change in released {
-                    if let Some(columns) = &change.columns {
-                        if let Some(columns) = redeclare(&declared[change.table], columns) {
-                            declared[change.table].clone_from(&columns);
-                            out.push(Event::Schema {
-                                table: change.table,
-                                columns,
-                            });
+            for (offset, records) in pending.release(frontier)? {
+                let mut changes = Vec::new();
+                for record in records {
+                    let table = record.table.expect("only ingested tables are kept");
+                    if let Some(columns) = &record.columns
+                        && !record.changes.is_empty()
+                        && let Some(columns) = redeclare(&declared[table], columns)
+                    {
+                        // The changes before this record follow the old columns.
+                        if !changes.is_empty() {
+                            let changes = std::mem::take(&mut changes);
+                            if events
+                                .send(Event::Transaction { offset, changes })
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
+                        declared[table].clone_from(&columns);
+                        if events.send(Event::Schema { table, columns }).await.is_err() {
+                            return Ok(());
                         }
                     }
-                    changes.push((change.table, change.kind));
+                    changes.extend(record.changes.into_iter().map(|kind| (table, kind)));
                 }
-                out.push(Event::Transaction { offset, changes });
-                for event in out {
-                    if events.send(event).await.is_err() {
-                        return Ok(());
-                    }
+                if !changes.is_empty()
+                    && events
+                        .send(Event::Transaction { offset, changes })
+                        .await
+                        .is_err()
+                {
+                    return Ok(());
                 }
             }
             if events.send(Event::Progress(frontier)).await.is_err() {
@@ -610,8 +624,7 @@ pub(crate) struct DataRecord {
     /// The columns of the rows in `changes`, in table order. `None` for
     /// deletes, which carry only keys.
     pub(crate) columns: Option<Arc<[Column]>>,
-    /// Each change with its key's values.
-    pub(crate) changes: Vec<(Vec<Value>, ChangeKind)>,
+    pub(crate) changes: Vec<ChangeKind>,
 }
 
 pub(crate) type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
@@ -701,15 +714,6 @@ struct PendingTransaction {
     records: Vec<DataRecord>,
 }
 
-/// A released change.
-#[derive(Debug, PartialEq)]
-struct Released {
-    table: usize,
-    /// See [`DataRecord::columns`].
-    columns: Option<Arc<[Column]>>,
-    kind: ChangeKind,
-}
-
 impl Pending {
     fn add(&mut self, record: DataRecord) {
         let txn = self
@@ -728,19 +732,20 @@ impl Pending {
         }
     }
 
-    /// Removes and returns, in commit order, the changes of every commit
-    /// timestamp below `frontier`, coalesced to the last change per key.
+    /// Removes and returns, in commit order, the records of ingested tables
+    /// of every commit timestamp below `frontier`.
     ///
     /// Transactions that share a commit timestamp apply in order of their
-    /// server transaction ids, which makes "last" deterministic.
-    fn release(&mut self, frontier: Offset) -> Result<Vec<(Offset, Vec<Released>)>, Error> {
+    /// server transaction ids, which makes the order of changes to one key
+    /// deterministic.
+    fn release(&mut self, frontier: Offset) -> Result<Vec<(Offset, Vec<DataRecord>)>, Error> {
         let mut out = Vec::new();
         while let Some(entry) = self.by_commit.first_entry() {
             if *entry.key() >= frontier {
                 break;
             }
             let (offset, transactions) = entry.remove_entry();
-            let mut changes: BTreeMap<(usize, KeyOrd), Released> = BTreeMap::new();
+            let mut records = Vec::new();
             for (id, mut txn) in transactions {
                 if txn.seen_records != txn.expected_records {
                     return Err(Error::Protocol(format!(
@@ -751,53 +756,18 @@ impl Pending {
                     )));
                 }
                 txn.records.sort_by_key(|r| r.record_sequence);
-                for record in txn.records {
-                    let table = record.table.expect("only ingested tables are kept");
-                    for (key, kind) in record.changes {
-                        let released = Released {
-                            table,
-                            columns: record.columns.clone(),
-                            kind,
-                        };
-                        changes.insert((table, KeyOrd(key)), released);
-                    }
-                }
+                records.append(&mut txn.records);
             }
-            if !changes.is_empty() {
-                out.push((offset, changes.into_values().collect()));
-            }
+            out.push((offset, records));
         }
         Ok(out)
     }
 }
 
-/// A primary key, totally ordered so it can key a map.
-struct KeyOrd(Vec<Value>);
-
-impl Ord for KeyOrd {
-    fn cmp(&self, other: &Self) -> Ordering {
-        cmp_values(&self.0, &other.0)
-    }
-}
-
-impl PartialOrd for KeyOrd {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for KeyOrd {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for KeyOrd {}
-
 #[cfg(test)]
 mod tests {
     use futures::stream;
-    use mz_source_sdk::types::{DataType, Key, Row};
+    use mz_source_sdk::types::{DataType, Key, Row, Value};
 
     use crate::client::Dialect;
 
@@ -834,17 +804,7 @@ mod tests {
             records_in_transaction: n,
             table: Some(0),
             columns: Some(columns),
-            changes: changes
-                .into_iter()
-                .map(|kind| {
-                    let key = match &kind {
-                        ChangeKind::Upsert(row) => vec![row.0[0].clone()],
-                        ChangeKind::Delete(key) => key.0.clone(),
-                        _ => unreachable!(),
-                    };
-                    (key, kind)
-                })
-                .collect(),
+            changes,
         }
     }
 
@@ -856,15 +816,15 @@ mod tests {
         ChangeKind::Delete(Key(vec![Value::Int64(id)]))
     }
 
-    fn kinds(released: Vec<(Offset, Vec<Released>)>) -> Vec<(Offset, Vec<ChangeKind>)> {
+    fn kinds(released: Vec<(Offset, Vec<DataRecord>)>) -> Vec<(Offset, Vec<ChangeKind>)> {
         released
             .into_iter()
-            .map(|(o, changes)| (o, changes.into_iter().map(|c| c.kind).collect()))
+            .map(|(o, records)| (o, records.into_iter().flat_map(|r| r.changes).collect()))
             .collect()
     }
 
     #[test] // allow(test-attribute)
-    fn release_waits_for_frontier_and_coalesces_per_key() {
+    fn release_waits_for_frontier_and_orders_by_sequence() {
         let mut pending = Pending::default();
         pending.add(record(10, "t1", 1, 2, vec![upsert(1, "late")]));
         pending.add(record(
@@ -880,7 +840,10 @@ mod tests {
         assert_eq!(kinds(pending.release(Offset(10)).unwrap()), vec![]);
         assert_eq!(
             kinds(pending.release(Offset(11)).unwrap()),
-            vec![(Offset(10), vec![upsert(1, "late"), upsert(2, "x")])]
+            vec![(
+                Offset(10),
+                vec![upsert(1, "early"), upsert(2, "x"), upsert(1, "late")]
+            )]
         );
         assert_eq!(
             kinds(pending.release(Offset(100)).unwrap()),
@@ -895,7 +858,10 @@ mod tests {
         pending.add(record(10, "a", 0, 1, vec![upsert(1, "from a"), delete(2)]));
         assert_eq!(
             kinds(pending.release(Offset(11)).unwrap()),
-            vec![(Offset(10), vec![upsert(1, "from b"), delete(2)])]
+            vec![(
+                Offset(10),
+                vec![upsert(1, "from a"), delete(2), upsert(1, "from b")]
+            )]
         );
     }
 
@@ -973,7 +939,7 @@ mod tests {
             records_in_transaction: n,
             table: Some(0),
             columns: Some(Arc::clone(columns)),
-            changes: vec![(vec![Value::Int64(id)], ChangeKind::Upsert(Row(row)))],
+            changes: vec![ChangeKind::Upsert(Row(row))],
         })
     }
 
@@ -1099,8 +1065,8 @@ mod tests {
                     .collect()
             };
             assert_eq!(one_result.is_err(), fail);
-            // Each offset from 115 on adds column `b` for keys 1 and 2, and
-            // drops it again for key 3.
+            // At each offset from 115 on, transaction x adds column `b` for
+            // key 2 and drops it for key 3, then y adds it again for key 1.
             let widths: Vec<usize> = rest(&one)
                 .iter()
                 .filter_map(|e| match e {
@@ -1109,7 +1075,7 @@ mod tests {
                 })
                 .collect();
             if !fail {
-                assert_eq!(widths, [3, 2].repeat(5));
+                assert_eq!(widths, [vec![3], [2, 3].repeat(5)].concat());
             }
             for max_batch in [2, 3, MAX_BATCH] {
                 let (batched, result) = run(max_batch, fail);
