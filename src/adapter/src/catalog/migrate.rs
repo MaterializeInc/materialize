@@ -8,7 +8,7 @@
 // by the Apache License, Version 2.0.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::prelude::*;
 use maplit::btreeset;
@@ -114,6 +114,7 @@ pub(crate) async fn migrate(
         catalog_version
     );
 
+    let rewrite_start = Instant::now();
     rewrite_ast_items(tx, |tx, _id, stmt| {
         // Add per-item AST migrations below.
         //
@@ -133,6 +134,10 @@ pub(crate) async fn migrate(
         ast_rewrite_strip_unsupported_column_collations(stmt)?;
         Ok(())
     })?;
+    info!(
+        "startup: coordinator init: catalog open: rewrite item ASTs complete in {:?}",
+        rewrite_start.elapsed()
+    );
 
     // Load items into catalog. We make sure to consolidate the old updates with the new updates to
     // avoid trying to apply unmigrated items.
@@ -152,7 +157,7 @@ pub(crate) async fn migrate(
         // update storage collection metadata.
         .partition(|(kind, _, _)| matches!(kind, StateUpdateKind::StorageCollectionMetadata(_)));
 
-    let item_updates = item_updates
+    let item_updates: Vec<_> = item_updates
         .into_iter()
         .map(|(kind, ts, diff)| StateUpdate {
             kind,
@@ -172,8 +177,14 @@ pub(crate) async fn migrate(
             .expect("known parameter");
     }
 
+    let apply_start = Instant::now();
+    let item_update_count = item_updates.len();
     let (mut ast_builtin_table_updates, mut ast_catalog_updates) =
         state.apply_updates(item_updates, local_expr_cache).await;
+    info!(
+        "startup: coordinator init: catalog open: apply {item_update_count} item updates complete in {:?}",
+        apply_start.elapsed()
+    );
 
     info!("migrating from catalog version {:?}", catalog_version);
 
