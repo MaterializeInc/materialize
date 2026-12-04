@@ -86,7 +86,7 @@ pub trait SourceConnector: Send + Sync + 'static {
 /// [`SourceConnector::open`] call.
 #[derive(Clone, Debug)]
 pub struct OpenRequest {
-    /// For the reader to keep, to connect and to spawn tasks with.
+    /// For the reader to keep and to connect with.
     pub context: Arc<dyn ConnectorContext>,
     pub connection: Config,
     pub source: Config,

@@ -27,7 +27,7 @@ pub struct TableId(pub u32);
 /// polls [`upstream_frontier`](Self::upstream_frontier) and [`revalidate`](Self::revalidate) on
 /// timers while they run. It cancels work by dropping the returned futures, and after any error it
 /// drops the reader and opens a new one, so a reader must not start work that outlives its futures
-/// or itself (see [`ConnectorContext::spawn`](crate::ConnectorContext::spawn)).
+/// or itself.
 ///
 /// Materialize handles an error from any method except [`committed`](Self::committed) the same
 /// way, by its [`ErrorKind`](crate::ErrorKind) and [`ErrorScope`](crate::ErrorScope). A definite

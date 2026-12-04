@@ -117,7 +117,7 @@ Write the harness first. Every later step is then test-driven.
   `discover` creates nothing.
 - Every method gets a `ConnectorContext`. Resolve each host the user supplies with
   `check_address` and connect to the addresses it returns, so Materialize's network policy
-  applies. Run background work with `spawn`.
+  applies.
 - Set `Capabilities::prefers_single_replica` when every replica of a cluster reading the upstream
   would cost too much.
 - Prefer `ChangeShape::Upsert { key }`. Use `Differential` only with full before images: every
@@ -240,8 +240,8 @@ is needed.
 - [ ] No option was removed or retyped. Secrets use `Secret`, test endpoints are `unsafe_only`.
 - [ ] `discover` rejects unsupported upstream settings with hints, and explains every table and
       column it leaves out.
-- [ ] Every host the user supplies goes through `check_address`. Background work runs through
-      `spawn`. `prefers_single_replica` is set if extra readers cost too much.
+- [ ] Every host the user supplies goes through `check_address`. No work outlives the reader.
+      `prefers_single_replica` is set if extra readers cost too much.
 - [ ] Frontier arithmetic happens only at the connector's edge. No change at `Offset(0)`.
 - [ ] One upstream transaction per offset, in a deterministic order.
 - [ ] `stream` returns `Ok(StreamEnd::UpstreamClosed)` only if the upstream can never change

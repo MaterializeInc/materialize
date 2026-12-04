@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +23,7 @@ use mz_ore::future::{InTask, OreFutureExt};
 use mz_repr::{CatalogItemId, GlobalId};
 use mz_secrets::SecretsReader;
 use mz_source_sdk::config::{Config, ConfigValue, Secret};
-use mz_source_sdk::{ConnectorContext, ConnectorError, SourceConnector, TaskHandle};
+use mz_source_sdk::{ConnectorContext, ConnectorError, SourceConnector};
 use serde::{Deserialize, Serialize};
 
 use crate::AlterCompatible;
@@ -190,18 +189,6 @@ impl ConnectorContext for SdkContext {
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect())
-    }
-
-    fn spawn(&self, name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle {
-        let label = format!("sdk_connector:{name}");
-        let name = name.to_string();
-        let task = async move {
-            // Materialize's panic handler would otherwise abort the process.
-            if let Err(panic) = AssertUnwindSafe(task).ore_catch_unwind().await {
-                tracing::warn!(task = %name, "connector task panicked: {}", panic_message(&*panic));
-            }
-        };
-        TaskHandle::new(mz_ore::task::spawn(|| label, task).abort_on_drop())
     }
 }
 

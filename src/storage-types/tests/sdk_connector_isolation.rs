@@ -113,15 +113,6 @@ async fn connector_panics_fail_only_the_call() {
         error.message(),
         "connector panicking 1 panicked: check_connection panicked"
     );
-
-    let task = cx.spawn(
-        "panicking",
-        Box::pin(async {
-            tokio::task::yield_now().await;
-            panic!("task panicked");
-        }),
-    );
-    task.await;
 }
 
 #[mz_ore::test(tokio::test)]

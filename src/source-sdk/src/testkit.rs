@@ -22,15 +22,12 @@
 //! The kit needs a Tokio runtime with time enabled, for timeouts.
 
 use std::fmt;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 
 use crate::catalog::{Column, TableDesc, TableRef};
-use crate::context::{ConnectorContext, TaskHandle};
+use crate::context::ConnectorContext;
 use crate::error::ConnectorError;
 use crate::reader::ChangeKind;
 use crate::types::Row;
@@ -144,8 +141,7 @@ pub struct Mutation {
     pub kind: ChangeKind,
 }
 
-/// A [`ConnectorContext`] that allows every address and spawns tasks on the current Tokio
-/// runtime.
+/// A [`ConnectorContext`] that allows every address.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PermissiveContext;
 
@@ -166,29 +162,5 @@ impl ConnectorContext for PermissiveContext {
             )));
         }
         Ok(addresses)
-    }
-
-    fn spawn(&self, _name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle {
-        // The kit depends on no Materialize crate, so `mz_ore::task` is out of reach.
-        #[allow(clippy::disallowed_methods)]
-        let handle = tokio::spawn(task);
-        TaskHandle::new(AbortOnDrop(handle))
-    }
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Future for AbortOnDrop {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        // A panicked task completes the handle too, as `TaskHandle` documents.
-        Pin::new(&mut self.0).poll(cx).map(|_| ())
-    }
-}
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }

@@ -121,7 +121,7 @@ impl SourceConnector for {{camel}}Connector {
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
         // Contract: a fresh reader for `request.tables`, built on every restart and after every
         // error. Output must not depend on the order of `request.tables`. Read only the columns
-        // in each table's `ingested`. Start background work with `request.context.spawn`.
+        // in each table's `ingested`.
         // TODO: connect, and keep what the reader needs from `request`.
         let _ = request;
         Ok(Box::new({{camel}}Reader))

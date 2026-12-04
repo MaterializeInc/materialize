@@ -174,7 +174,6 @@ pub trait SourceConnector: Send + Sync + 'static {
 #[async_trait]
 pub trait ConnectorContext: Debug + Send + Sync {
     async fn check_address(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ConnectorError>;
-    fn spawn(&self, name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle;
 }
 ```
 
@@ -191,8 +190,8 @@ pub trait ConnectorContext: Debug + Send + Sync {
 - The **context** is how Materialize lends a connector what it cannot import. `check_address`
   resolves a host and applies the deployment's network policy (`ENFORCE_EXTERNAL_ADDRESSES` in
   Materialize, permissive in the testkit), returning the addresses to connect to, so a DNS change
-  between check and connect cannot bypass it. `spawn` runs a background task that aborts when its
-  handle is dropped. `OpenRequest` carries the same context for the reader.
+  between check and connect cannot bypass it. `OpenRequest` carries the same context for the
+  reader.
 - `upstream_frontier` serves two callers: purification pins it as each new table's snapshot
   frontier, and real-time recency uses it in place of the per-source arm in
   `src/storage-controller/src/rtr.rs:44-115`.
@@ -241,9 +240,8 @@ Why this shape:
   table never stalls the running tables (this matches the per-export frontiers design). Materialize
   cancels by dropping futures and opens a fresh reader after any error. Connectors cannot call
   `tokio::spawn` (`clippy.toml` disallows it outside `mz_ore::task`, and connectors cannot depend
-  on `mz-ore`). Concurrency inside a connector is either structured, for example with
-  `FuturesUnordered`, or a `ConnectorContext::spawn` task whose handle the reader owns. Either way,
-  dropping the reader really stops the work.
+  on `mz-ore`). Concurrency inside a connector is structured, for example with
+  `FuturesUnordered`, so dropping the reader really stops the work.
 - **Closing is explicit.** `stream` returns `StreamEnd::UpstreamClosed` to close the source for
   good. Every other end is an error, so a connector cannot close a source by returning early.
 - **`revalidate` replaces polling loops.** Some upstream changes never appear in the feed: a
@@ -451,9 +449,9 @@ source's resume point until upstream retention runs out, so it is left as an ope
 Connector panics would abort clusterd, because Materialize's panic handler aborts the process
 (`src/ore/src/panic.rs`). The adapter polls connector futures under
 `mz_ore::future::FutureExt::ore_catch_unwind` (`src/ore/src/future.rs:91-96`) and treats a panic as
-an internal error, and `ConnectorContext::spawn` catches panics in the tasks it starts
-(`src/storage-types/tests/sdk_connector_isolation.rs`). Tasks that a connector's client libraries
-spawn with `tokio::spawn` run outside both, so a panic in one still aborts the process.
+an internal error (`src/storage-types/tests/sdk_connector_isolation.rs`). Tasks that a connector's
+client libraries spawn with `tokio::spawn` run outside it, so a panic in one still aborts the
+process.
 
 #### v1.1 changes and why
 
@@ -468,7 +466,7 @@ persisted in production.
 | `revalidate`, called by the adapter | Each connector wrote its own drift-polling loop, and the kit's `drop_table` check passed only because a restarted reader checked its tables (W3, kit round 2 item 20) |
 | `ReaderTable::ingested`, `Discovery::excluded_columns` and `unavailable` | Readers fetched excluded columns, and `CREATE TABLE` on an untracked table said only "not found" (W4, round 2 item 15) |
 | `prefers_single_replica` | Every SDK source ran on one replica, whether or not extra readers were costly (W6) |
-| `ConnectorContext` | Connectors could not apply Materialize's network policy, so the gRPC bridge's `URL` bypassed it, and they could not spawn tasks (control-plane review major 2, friction 10) |
+| `ConnectorContext` | Connectors could not apply Materialize's network policy, so the gRPC bridge's `URL` bypassed it (control-plane review major 2) |
 | Documented: errors outside `snapshot` and `stream`, order within an offset, the offset memory bound | Behavior the adapter already had, but the docs did not state (storage friction 13, 14, 16, W9) |
 | Testkit: `Upstream` is not `Send`, `read_table` is checked against the workload, `assert_passed_requiring` | Upstream clients with non-`Send` futures needed a thread per call, a shared decoding bug passed both sides, and skipped checks passed silently (W11, W12) |
 | Timestamps truncate | Rounding turned Spanner's maximum timestamp into year 10000 and could cross second, day and year boundaries |

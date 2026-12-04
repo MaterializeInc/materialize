@@ -12,7 +12,7 @@
 //! protocol revisions, and a mock that breaks the contract is still caught on the Materialize side.
 
 use std::net::SocketAddr;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use mz_source_sdk::types::{DataType, Row};
 use mz_source_sdk::validate::Rule;
 use mz_source_sdk::{
     Change, ConnectorContext, ConnectorError, ErrorKind, Offset, OpenRequest, ReaderTable,
-    SnapshotMode, SourceConnector, SourceReader, TaskHandle,
+    SnapshotMode, SourceConnector, SourceReader,
 };
 use tokio::sync::mpsc;
 use tonic::codegen::BoxStream;
@@ -771,10 +771,6 @@ impl ConnectorContext for DenyAll {
     ) -> Result<Vec<SocketAddr>, ConnectorError> {
         self.0.lock().expect("lock").push((host.into(), port));
         Err(ConnectorError::transient(format!("{host} is not allowed")))
-    }
-
-    fn spawn(&self, name: &str, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> TaskHandle {
-        PermissiveContext.spawn(name, task)
     }
 }
 
