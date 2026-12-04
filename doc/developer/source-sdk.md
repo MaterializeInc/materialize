@@ -119,8 +119,9 @@ Write the harness first. Every later step is then test-driven.
 - Every method gets a `ConnectorContext`. Resolve each host the user supplies with
   `check_address` and connect to the addresses it returns, so Materialize's network policy
   applies.
-- Set `Capabilities::prefers_single_replica` when every replica of a cluster reading the upstream
-  would cost too much.
+- `Capabilities::new()` sets every flag false. Set `read_only_safe()` only if `open` and the
+  reader leave the upstream unchanged, and `prefers_single_replica()` when every replica of a
+  cluster reading the upstream would cost too much.
 - Prefer `ChangeShape::Upsert { key }`. Use `Differential` only with full before images: every
   retraction must match an earlier insert, or the table goes negative.
 - `Details` carries a version. Keep decoding every version ever written.
@@ -220,8 +221,8 @@ Write the harness first. Every later step is then test-driven.
 | `bin/new-source` | scaffolding | Invalid, reserved and taken names |
 | `ConnectorInfo::validate`, `mz_source_connectors::validate` | `cargo test -p mz-source-connectors` | Invalid names, duplicate or reserved options, a required option with a default, a default of the wrong type, duplicate or keyword connector names |
 | Golden files, generated option docs | `cargo test -p mz-source-connectors` | Removed, retyped or newly required options, changed type mappings and `DETAILS` encodings, option docs that differ from the specs |
-| `mz_source_sdk::validate` | the adapter at runtime, and the kit | Offset 0, decreasing offsets or progress, changes below progress, unknown tables, change kinds the shape does not accept, row and key arity and types, nulls in non-nullable columns, snapshot order and frontier, duplicate snapshot keys, ingested columns out of order or without the key |
-| Conformance kit | `cargo test -p mz-source-<name>` | Options planning rejects, wrong snapshots, gaps, duplicates, torn transactions, nondeterminism, broken resume and retry, a stream that closes a live upstream, tie order, schema-change and dropped-table handling, a `read_table` that disagrees with the applied mutations, required checks that were skipped |
+| `mz_source_sdk::validate` | the adapter at runtime, and the kit | Offset 0, decreasing offsets or progress, changes below progress, unknown tables, change kinds the shape does not accept, row and key arity and types, nulls in non-nullable columns, snapshot order and frontier, ingested columns out of order or without the key |
+| Conformance kit | `cargo test -p mz-source-<name>` | Options planning rejects, wrong snapshots, duplicate snapshot keys, gaps, duplicates, torn transactions, nondeterminism, broken resume and retry, a stream that closes a live upstream, tie order, schema-change and dropped-table handling, a `read_table` that disagrees with the applied mutations, required checks that were skipped |
 | `ConnectorContext::check_address` | connecting | Addresses that `ENFORCE_EXTERNAL_ADDRESSES` forbids |
 | `clippy.toml` | clippy | `tokio::spawn` and its variants, and `Iterator::zip` (use `itertools::Itertools::zip_eq`) |
 | `check-rust-test-attributes.sh` | `bin/lint` | `#[tokio::test]` without `// allow(test-attribute)` |

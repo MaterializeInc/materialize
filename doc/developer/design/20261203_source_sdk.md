@@ -179,7 +179,8 @@ pub trait ConnectorContext: Debug + Send + Sync {
 
 - `info` returns name, version, capabilities (`read_only_safe`, `prefers_single_replica`) and
   option specs for the connection, source and table scopes. `Capabilities` is `#[non_exhaustive]`
-  and built with setters, so that v2 can add the snapshot mode without breaking connectors.
+  and built with `Capabilities::new()`, every flag false, and setters, so that v2 can add the
+  snapshot mode without breaking connectors.
 - `validate_config` checks cross-option rules the specs cannot express. It runs during planning, so
   it does no I/O, and Materialize skips it when re-planning stored statements at boot, so a
   connector can tighten it without breaking existing objects.
@@ -353,9 +354,8 @@ either through that style or a small `FullRow` style, so Materialize column orde
 #### Options
 
 A connector declares `OptionSpec { name, ty, required, default, alterable, unsafe_only,
-description }` per scope. Types are `Text`, `Int`, `Bool`, `Duration`, `Secret` (only `SECRET name`
-accepted) and `Connection(kind)` (only `CONNECTION name`, so the dependency is recorded). The
-generic SQL is:
+description }` per scope. Types are `Text`, `Int`, `Bool`, `Duration` and `Secret` (only
+`SECRET name` accepted). The generic SQL is:
 
 ```sql
 CREATE CONNECTION c TO spanner (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd', CREDENTIALS = SECRET key);
@@ -365,8 +365,8 @@ CREATE TABLE t FROM SOURCE s (REFERENCE "orders");
 
 The generic planner validates names, types and required options against the spec, applies
 defaults, and enforces `alterable` and `unsafe_only`. Redaction does not need the spec: the parser
-cannot see specs, so redacted display hides every literal in a generic option list, and secrets and
-connections print only catalog names. Documentation for each connector's options is generated from
+cannot see specs, so redacted display hides every literal in a generic option list, and secrets
+print only catalog names. Documentation for each connector's options is generated from
 the spec. Values reach the connector as a `Config` of resolved, typed values, with secrets wrapped
 in `Secret` (redacting `Debug`, no `Display`). Spec evolution follows from boot-time re-planning:
 options can be added only as optional or with a default, and never removed or retyped.
@@ -456,11 +456,10 @@ an internal error (`src/storage-types/tests/sdk_connector_isolation.rs`). Tasks 
 client libraries spawn with `tokio::spawn` run outside it, so a panic in one still aborts the
 process.
 
-#### v1.1 changes and why
+#### Decisions from building v1
 
-Building the conformance kit, the adapter, the control plane and the Spanner connector on v1
-found these footguns. v1.1 changes the contract once, for all of them, before anything is
-persisted in production.
+Building the conformance kit, the adapter, the control plane and the Spanner connector found
+these footguns. v1 fixes all of them before anything is persisted in production.
 
 | Change | Why |
 |---|---|
@@ -474,7 +473,16 @@ persisted in production.
 | Testkit: `Upstream` is not `Send`, `read_table` is checked against the workload, `assert_passed_except` | Upstream clients with non-`Send` futures needed a thread per call, a shared decoding bug passed both sides, and skipped checks passed silently (W11, W12) |
 | Timestamps truncate | Rounding turned Spanner's maximum timestamp into year 10000 and could cross second, day and year boundaries |
 
-The gRPC protocol takes these as revision 2, which a revision 1 peer still negotiates.
+v1 also leaves out what nothing uses yet. Each can return in v2 without breaking connectors:
+
+| Left out | Why |
+|---|---|
+| `SnapshotMode` and its `AtCurrent` mode | Materialize cannot run `AtCurrent` yet, and a mode the kit accepts but storage refuses certifies connectors that fail in production. `ExactAt` is implicit |
+| `ConnectorContext::spawn` | No connector needs it, and work merged into the reader's own futures stops when the reader drops. Only Materialize implements the trait, so adding a method breaks no connector |
+| `ErrorKind::ContractViolation` | Every consumer handled it as `Internal`, and the writers detect violations from their own state, not from the kind a connector returns |
+| `Connection`-typed options, list values, table-scope options | Planning can use none of them. A value is a literal or `SECRET <name>`, and `OptionType` and `ConfigValue` are `#[non_exhaustive]` so v2 can add types |
+
+The gRPC protocol carries v1 as its only revision, since no server speaks an older one.
 
 ### What the adapter owns
 
@@ -521,9 +529,10 @@ source.
   before `=`, `,` or `)`, and `=` is mandatory with a value, which removes the ambiguity of
   multi-word names with bare-word values. A value is a literal or `SECRET <name>`.
   `ALTER CONNECTION` falls back to generic names. No new keywords per connector. The registry
-  rejects connector names that collide with existing type keywords (`AWS`, `GCP`, `KAFKA`,
-  `CONFLUENT`, `POSTGRES`, `SSH`, `SQL`, `MYSQL`, `ICEBERG`, `LOAD`, `WEBHOOK`). The `Sdk` display
-  form must round-trip, since `create_sql` is re-parsed at every boot.
+  rejects connector names in the parser's `BUILTIN_CONNECTION_TYPE_KEYWORDS` (`KAFKA`, `POSTGRES`
+  and the other built-in types), and a parser test fails when the parser reads a keyword as a
+  built-in type that the list lacks. The `Sdk` display form must round-trip, since `create_sql` is
+  re-parsed at every boot.
 - **Storage types.** `Connection::Sdk { connector, options }` holding secrets as `CatalogItemId`s
   and connections through a new `ConnectionAccess` associated type, `GenericSourceConnection::Sdk`,
   `SourceExportDetails::Sdk`, and one `oneof` arm `sdk = 6` in `ProtoSourceExportStatementDetails`
@@ -534,10 +543,13 @@ source.
 - **Planner and purification.** `ConnectionDetails::Sdk`, spec validation in place of the static
   allow-lists (`src/sql/src/plan/statement/ddl/connection.rs:115-230`), and one arm each in create
   source, add table, refresh references, table-from-source, progress desc and `SHOW CREATE`.
-  Column definitions and constraints come from one generic function over `(name, DataType,
-  nullable, key)`, lifted from `generate_source_export_statement_values`
-  (`src/sql/src/pure/sql_server.rs:401-532`). SDK sources support only `CREATE TABLE ... FROM
-  SOURCE`, so the old-syntax migration needs no arm.
+  Column definitions and constraints come from `relation_desc_into_table_defs`, which other
+  sources use too. Purification calls `discover` and `upstream_frontier` but not
+  `check_connection`, because `discover` connects with the same options and fails the same way.
+  Purification, connection validation and real-time recency call connectors through one wrapper,
+  `call_connector`, which turns a panic into an internal error and fails a call after 60 s as
+  transient. SDK sources support only `CREATE TABLE ... FROM SOURCE`, so the old-syntax migration
+  needs no arm.
 - **Catalog.** `mz_sources.type` and `mz_connections.type` are the connector name
   (`src/catalog-decode/src/create_sql.rs:312-320`). One generic builtin view of SDK table
   references replaces per-source views, so connectors add no builtins or OIDs.
@@ -562,16 +574,17 @@ connector being linked into one binary but not the other (`src/dyncfgs/src/lib.r
 environmentd plans what clusterd renders. Each binary installs the list in
 `mz_source_sdk::registry` at startup. A lookup before that panics, because an empty registry would
 report every stored object's connector as unknown. A unit test runs `ConnectorInfo::validate` plus
-Materialize-level checks: unique names, no keyword collisions, no reserved option names
-(`DETAILS`, `TEXT COLUMNS`, `EXCLUDE COLUMNS`), no `AtCurrent` connector with `Upsert` tables. A connector cannot be
-removed while catalog objects use it, because boot re-plans them. It is kept as a stub that plans
-but refuses to open.
+the Materialize-level checks in `mz_source_connectors::validate`: unique names, no keyword
+collisions, no reserved option names (`DETAILS`, `TEXT COLUMNS`, `EXCLUDE COLUMNS`), no table
+options. A connector cannot be removed while catalog objects use it, because boot re-plans them.
+It is kept as a stub that plans but refuses to open.
 
 ### Feature gating and tiers
 
 One dyncfg, `enabled_source_connectors`, a comma-separated list of connector names, checked at the
-two sites SQL Server's flag used: connection planning and purification. It is bypassed when
-re-planning stored items at boot, as `enable_for_item_parsing` does today. A single list needs no
+two sites SQL Server's flag used: connection planning and purification. It is bypassed whenever
+the catalog re-plans a stored statement, which it does without a plan context or with
+`PlanContext::replanning` set, as `enable_for_item_parsing` does today. A single list needs no
 per-connector flag registration in mzcompose or parallel-workload, which would otherwise be one
 more per-connector touch point. **The production default (empty, meaning off) is a product
 decision to confirm.**
@@ -596,8 +609,9 @@ passes through it.
 - `mz-source-grpc` is the bridge: an ordinary `SourceConnector`, registered as `grpc`, that calls
   a remote server. The adapter drives and validates it like any in-process connector.
 - `misc/source-sdk-python` is a Python SDK. An author subclasses `Connector` and `Reader`, writes
-  through `SnapshotWriter` and `ChangeWriter`, and calls `serve`. The writers check the cheap rules
-  locally, so a violation fails where the connector made it.
+  through `SnapshotWriter` and `ChangeWriter`, and calls `serve`. A connector receives the
+  source's `CONFIG` parsed from JSON. The writers check only what encoding needs, and Materialize
+  checks the contract as for any connector.
 
 ```proto
 service SourceConnector {
@@ -607,7 +621,7 @@ service SourceConnector {
   rpc UpstreamFrontier(UpstreamFrontierRequest) returns (UpstreamFrontierResponse);
   rpc Open(OpenRequest) returns (OpenResponse);
   rpc ReaderFrontier(ReaderFrontierRequest) returns (ReaderFrontierResponse);
-  rpc Revalidate(RevalidateRequest) returns (RevalidateResponse); // revision 2
+  rpc Revalidate(RevalidateRequest) returns (RevalidateResponse);
   rpc Snapshot(SnapshotRequest) returns (stream SnapshotResponse);
   rpc Stream(StreamRequest) returns (stream StreamResponse);
   rpc Committed(CommittedRequest) returns (CommittedResponse);
@@ -620,16 +634,18 @@ service ConformanceUpstream { ... }
 The protocol makes these choices:
 
 - **Errors are data.** Unary responses carry an optional `Error`, and streams end with an `end` or
-  `error` event. `ErrorKind` has `TRANSIENT`, `DEFINITE` and, from revision 2, `INTERNAL`, so a
-  remote cannot claim a contract violation. Any non-OK status, missed deadline, or stream that ends
-  without a terminal event is transient. From revision 2, an `end` event carries a reason, and one
-  without a known reason is internal.
-- **Servers are stateless.** There are no reader handles. Every reader call carries the full
-  `Reader`, which is Materialize's `OpenRequest`, so a restarted or load-balanced server needs no
-  session. `Open` lets a server reject a reader early.
+  `error` event. `ErrorKind` has `TRANSIENT`, `DEFINITE` and `INTERNAL`, so a remote cannot claim
+  a contract violation. A non-OK status other than a reader call's `NOT_FOUND` (below), a missed
+  deadline, or a stream that ends without a terminal event is transient. An `end` event carries a
+  reason, and one without a known reason is internal.
+- **Servers keep readers.** Materialize names each reader with a random id. `Open` carries the
+  full `Reader`, which is Materialize's `OpenRequest`, and later reader calls carry only the id,
+  so one server-side reader serves the snapshot and the stream. A server that holds no reader for
+  the id, after a restart or behind a load balancer, answers `NOT_FOUND`, and Materialize makes
+  the call again with the full `Reader`. `Open` lets a server reject a reader early.
 - **Versions are negotiated.** `Info` takes the client's version range and returns the chosen
-  version, or 0. Later calls carry it in a `materialize-protocol-version` header. Revision 2 adds
-  only fields, enum values and the `Revalidate` RPC.
+  version, or 0, with the remote's name, version and capabilities. Later calls carry the version
+  in a `materialize-protocol-version` header. Materialize speaks revision 1 only.
 - **Violations cancel the call.** Materialize checks every event with the same `validate` checkers
   as in process. On a violation the bridge stops reading and drops the stream, which cancels it on
   the server. A message the bridge cannot decode is a violation too.
@@ -638,9 +654,10 @@ The protocol makes these choices:
 - **Liveness is bounded.** Unary calls have a 30 s deadline. Streams ask the server for a
   heartbeat every 5 s while idle, and the bridge fails a stream that is silent for six intervals.
 
-The remote's options are opaque to Materialize in the prototype. The bridge sends the source's
-`CONFIG` JSON as the remote's only source option, and declares `ExactAt` and `read_only_safe:
-false` on the remote's behalf.
+The remote's options are opaque to Materialize in the prototype. The remote receives the source's
+`CONFIG` JSON unchanged and declares no options of its own. Planning sees only the `grpc` entry's
+capabilities, which set `prefers_single_replica` and not `read_only_safe`, whatever the remote
+reports in `Info`.
 
 Guard rails in the prototype:
 
@@ -669,10 +686,10 @@ Before this ships outside unsafe mode:
   connections on the `grpc` connection, through the network policy hook.
 - **Compatibility policy.** Which versions Materialize supports and for how long, additive-only
   proto evolution enforced by `buf breaking`, and how an unsupported server is reported.
-- **Remote identity in the catalog.** One `grpc` entry hides the remote's options, snapshot mode,
-  and read-only safety from planning. Production needs per-remote entries, or a catalog object for
-  the remote, so its options are planned and validated like a native connector's. Its secrets
-  would then travel in `Config` messages, which makes TLS mandatory.
+- **Remote identity in the catalog.** One `grpc` entry hides the remote's options and
+  capabilities from planning. Production needs per-remote entries, or a catalog object for the
+  remote, so its options are planned and validated like a native connector's. Its secrets would
+  then travel in the protocol, which makes TLS mandatory.
 - **Remote text.** Error messages from a remote reach users, and definite errors persist them, so
   they need length and character limits.
 - **mTLS and custom CAs**, and token rotation.
@@ -697,7 +714,9 @@ streams. It would reuse this crate's type system and error model, but not the re
    `DataType::admits` against the current row schema, key arity and types, duplicate column names
    in a schema declaration, snapshot protocol order (start, then schema and rows, then finish),
    snapshots at a frontier other than the requested one, and `snapshot` returning with tables
-   unfinished.
+   unfinished. The reference driver also checks what needs a table's contents, distinct keys in an
+   `Upsert` snapshot and non-negative `Differential` counts, which the adapter skips because it
+   would hold those contents in memory.
 3. **Conformance kit.** Below. Passing it gates a connector's registry entry.
 4. **Gating and tiers.** As above.
 5. **Resource limits.** The bounded channel caps bytes in flight per reader. Batch sizes are
@@ -739,13 +758,13 @@ The engine (client, exact-timestamp snapshot, change-stream partitions and front
 |---|---|
 | Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `CREDENTIALS` (secret holding a service-account key JSON), `EMULATOR HOST` (text, unsafe only). `validate_config`: exactly one of `CREDENTIALS` and `EMULATOR HOST`. Planned: `GCP CONNECTION` once `Connection`-typed options exist, and `DATABASE ROLE` for fine-grained access control |
 | Source options | `CHANGE STREAM` (required text) |
-| Capabilities | `ExactAt`, `read_only_safe = true`, `prefers_single_replica = true` (each replica would repeat snapshot reads and change stream queries) |
+| Capabilities | `read_only_safe`, `prefers_single_replica` (each replica would repeat snapshot reads and change stream queries) |
 | Offset | commit timestamp in microseconds since the Unix epoch. Never 0. Fits `u64` |
 | Atomic unit | one transaction, or several transactions with the same commit timestamp |
 | `upstream_frontier` | strong `SELECT CURRENT_TIMESTAMP()` plus 1µs. Server time only: the emulator VM clock ran about 70 ms behind the host |
 | `snapshot(t, F)` | `BatchReadOnlyTransaction` at `read_timestamp = F - 1µs`, `PartitionQuery` per table, `start(t, F)`, rows, `finish(t)` |
 | `stream(from)` | `READ_<cs>(start_timestamp => from, partition_token => NULL)`. The start is inclusive, which matches frontier semantics |
-| Frontier | per partition `F_p`: data at `C` gives `max(F_p, C)`, heartbeat `H` gives `max(F_p, H + 1µs)`, child record at `S` gives `max(F_p, S)` and registers children at `S`. Global `G = min` over live and registered partitions. Release transactions with `commit_ts < G` sorted by `(commit_ts, server_transaction_id, record_sequence)`, then `progress(G)` |
+| Frontier | per partition `F_p`: data at `C` gives `max(F_p, C)`, heartbeat `H` gives `max(F_p, H + 1µs)`, child record at `S` gives `max(F_p, S)` and registers children at `S`. Global `G = min` over live and registered partitions. Release transactions with `commit_ts < G` sorted by `(commit_ts, server_transaction_id, record_sequence)`, then `progress(G)`. A partition reads at most `read_ahead` (10 s of commit time) past `G`. Past that, its query is cancelled and reopened once `G` catches up, which bounds buffered records during catch-up |
 | Shape | `value_capture_type = NEW_ROW`, `Upsert { key = primary key }`. INSERT and UPDATE become `Upsert(keys + new_values)`, DELETE becomes `Delete(keys)` |
 | Schema | each record's `column_types`. When it differs from the last declared schema for the table, `schema()` |
 | Restart | any non-resumable partition error is transient. A new reader resumes from the adapter's frontier with a NULL token, with no dedupe state |
@@ -799,6 +818,7 @@ impl<'a> Driver<'a> {
     pub fn contents(&self, table: TableId) -> Vec<Row>; // last row per key, or a multiset
     pub fn contents_at(&self, table: TableId, frontier: Offset) -> Option<Vec<Row>>;
     pub fn error(&self, table: TableId) -> Option<ConnectorError>;
+    pub fn log(&self, table: TableId) -> BTreeMap<Offset, Effect>; // net effect per offset
 }
 
 /// Per-connector hooks to drive the upstream, implemented next to each connector's tests.
@@ -828,6 +848,7 @@ fails naming the table, offset and broken rule where it can, or is skipped with 
 | Check | Property |
 |---|---|
 | `discovery` | Connector info and discovered tables are well formed. |
+| `workload` | The upstream accepts the workload and reads back what it wrote, and the connector reports an upstream frontier. |
 | `snapshot` | Each snapshot equals the ground truth at its frontier. |
 | `snapshot_and_stream` | Snapshot plus stream equals the ground truth after the workload. |
 | `upstream_frontier` | Progress reaches the upstream frontier the reader reports. |
@@ -852,7 +873,7 @@ dropping the upstream object a source reads as a whole, and extreme values, whic
 own. A table added to a running reader is covered by a driver test.
 
 The kit also ships `testkit::mock`, an in-memory upstream and connector that supports both change
-shapes, both snapshot modes and every optional `Upstream` method. It is the template for new
+shapes and every optional `Upstream` method. It is the template for new
 connectors, the subject of the adapter's own tests in `mz-storage` (real timely, in-memory
 persist), and the base of a **mutation suite**: `Fault` variants that each break one rule
 (duplicated, dropped or split changes, offset 0, regressing offsets, wrong arity, nondeterministic
@@ -972,14 +993,13 @@ definite). The kit's own tests show it fails every one, at the check and rule th
 5. **`Array` mapping.** `T[]` (PostgreSQL arrays, chosen here) or Materialize `list`.
 6. **Upsert dedupe memory.** Is "the largest upstream transaction" an acceptable bound, or should
    the buffer spill?
-7. **Registry injection into `mz-sql`.** Through `SessionCatalog` or through the statement context.
-8. **Out-of-process runtime placement.** Sidecar in the clusterd pod or a separate service.
-9. **Discovery cost.** Should `discover` accept a reference filter for upstreams with many tables?
-10. **Credentials reuse.** v1 Spanner takes a service-account key in its own `CREDENTIALS` secret.
-    Reusing `CREATE CONNECTION ... TO GCP` needs `Connection`-typed options in the planner and a
-    public credentials accessor in `src/storage-types/src/connections/gcp.rs`, and neither path
-    supports workload identity yet. Is a service-account key acceptable for preview?
-11. **`committed()` can outrun a new table's snapshot frontier.** `CREATE TABLE ... FROM SOURCE`
+7. **Out-of-process runtime placement.** Sidecar in the clusterd pod or a separate service.
+8. **Discovery cost.** Should `discover` accept a reference filter for upstreams with many tables?
+9. **Credentials reuse.** v1 Spanner takes a service-account key in its own `CREDENTIALS` secret.
+   Reusing `CREATE CONNECTION ... TO GCP` needs `Connection`-typed options in the SDK and the
+   planner and a public credentials accessor in `src/storage-types/src/connections/gcp.rs`, and
+   neither path supports workload identity yet. Is a service-account key acceptable for preview?
+10. **`committed()` can outrun a new table's snapshot frontier.** `CREATE TABLE ... FROM SOURCE`
     pins the table's snapshot frontier at purification, but the running reader keeps acknowledging
     frontiers of the existing tables until the dataflow restarts with the new one. A connector that
     releases upstream history on `committed()` (a replication slot, for example) can release what

@@ -11,8 +11,8 @@
 //!
 //! [`MockUpstream`] logs each transaction, group of tied transactions and schema change at its own
 //! offset, 10 past the previous one, so frontiers and offsets never coincide by accident. It
-//! supports every optional [`Upstream`] method. [`MockConnector`] supports both change shapes and
-//! both snapshot modes, declares a table's new schema before its first row in that schema, and
+//! supports every optional [`Upstream`] method. [`MockConnector`] supports both change shapes,
+//! declares a table's new schema before its first row in that schema, and
 //! reports a dropped table as a definite error for that table, from
 //! [`revalidate`](SourceReader::revalidate) or when its stream reaches the drop. With a [`Fault`]
 //! set, it breaks one
