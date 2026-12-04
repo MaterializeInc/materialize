@@ -61,9 +61,9 @@ The privileges required to execute this statement are:
 `EXPLAIN ANALYZE` attributes runtime metrics to [`PHYSICAL PLAN` operators](/sql/explain-plan#reference-plan-operators).
 
 The attribution examples in this
-section reference the `wins_by_item` index (and the underlying `winning_bids`
-view) from the [quickstart
-guide](/get-started/#step-2-create-the-source):
+section reference the `wins_by_item` index and the underlying `winning_bids`
+view, built on the [auction load
+generator](/sql/create-source/load-generator/#auction):
 
 ```sql
 CREATE SOURCE auction_house
