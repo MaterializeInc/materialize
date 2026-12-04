@@ -41,6 +41,17 @@ You can now write user-defined functions with [`jq`](/sql/functions/jq/), which 
 jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view. To get started, see [Write functions with jq](/transform-data/user-defined-functions/jq/).
 
 ### Improvements {#v26.53-improvements}
+- **Iceberg sinks are generally available**: [Iceberg sinks](/sql/create-sink/iceberg/) and [Iceberg catalog connections](/sql/create-connection/#iceberg-catalog) are out of public preview. Iceberg catalog connections to GCP BigLake remain in private preview.
+- **Cluster autoscaling is generally available**: [Cluster autoscaling](/clusters/autoscaling/) is out of public preview.
+- **Bulk export to Snowflake is generally available**: [Exporting results to Snowflake](/export-data/snowflake/) is out of public preview.
+- **AWS Glue Schema Registry is generally available**: [AWS Glue Schema Registry connections](/sql/create-connection/#aws-glue-schema-registry), and their use in Kafka sources and sinks, are out of private preview.
+- **SQL Server connections are generally available**: [SQL Server connections](/sql/create-connection/#sql-server) are out of private preview.
+- **Excluding upstream constraints is generally available**: `EXCLUDE CONSTRAINTS`, `EXCLUDE ALL CONSTRAINTS`, and `EXCLUDE ALL NOT NULL CONSTRAINTS`, which let a table created from a PostgreSQL or MySQL source [keep ingesting after an upstream constraint drop](/ingest-data/postgres/source-versioning/#handle-upstream-constraint-drop), are out of public preview.
+- **`TRY_CAST` is generally available**: [`TRY_CAST`](/sql/functions/cast/#try_cast) is out of public preview.
+- **`EXECUTE UNIT TEST` is generally available**: [`EXECUTE UNIT TEST`](/sql/execute-unit-test/) is out of public preview.
+- **`EXPLAIN FILTER PUSHDOWN` is generally available**: [`EXPLAIN FILTER PUSHDOWN`](/sql/explain-filter-pushdown/) is out of public preview.
+- **Notices in the system catalog are generally available**: [`mz_internal.mz_notices`](/sql/system-catalog/mz_internal/#mz_notices) and [`mz_internal.mz_notices_redacted`](/sql/system-catalog/mz_internal/#mz_notices_redacted) are out of public preview.
+- **Password authentication is generally available on Self-Managed**: [Password authentication](/security/self-managed/authentication/) and the `PASSWORD` role option are out of public preview (<red>*Materialize Self-Managed only*</red>).
 - **Faster `COPY FROM STDIN` for CSV**: `COPY FROM STDIN` decodes each wire frame in one copy and scans a whole CSV row per call instead of returning after every input byte, which loaded 1 GiB of CSV with 1 KiB rows 3.3 times faster, in 3.2 seconds instead of 10.7.
 - **Faster prepared-statement execution**: A portal is no longer re-described on every execution, which removed a full planning pass per `SELECT` or DML and cut about 12% of `environmentd` CPU on a query with 50 bound parameters, and a transaction that runs many statements no longer searches portal names from the start, which made 10,000 single-row inserts in one transaction 75% faster.
 - **Faster `last_value` over large peer groups**: `last_value` finds the end of each peer group once rather than walking it again for every row, so a window partition with no `ORDER BY` — where the entire partition is one peer group — is no longer quadratic, and a 20,000-row peer group evaluates 9 times faster.
