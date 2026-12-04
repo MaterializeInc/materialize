@@ -20,12 +20,11 @@ use itertools::Itertools;
 use mz_ore::error::ErrorExt;
 use mz_repr::SqlScalarType;
 use mz_repr::adt::interval::Interval;
-use mz_source_sdk::config::{Config, ConfigValue, Secret};
 use mz_source_sdk::registry;
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{ConnectorError, OptionScope, OptionSpec, SourceConnector};
 use mz_sql_parser::ast::{SdkOption, SdkOptionName, Value, WithOptionValue};
-use mz_storage_types::connections::sdk::{SdkOptionValue, SdkOptions};
+use mz_storage_types::connections::sdk::{SdkOptionValue, SdkOptions, options_config};
 
 use crate::catalog::SessionCatalog;
 use crate::names::Aug;
@@ -246,7 +245,14 @@ pub(crate) fn finish_options(
         }
         match &spec.default {
             Some(default) => {
-                options.insert(spec.name.clone(), stored_default(default)?);
+                // `ConnectorInfo::validate`, which the registry runs, admits only literal defaults.
+                let default = SdkOptionValue::from_literal(default).ok_or_else(|| {
+                    internal_err!(
+                        "source connector option default of type {}",
+                        default.type_name()
+                    )
+                })?;
+                options.insert(spec.name.clone(), default);
             }
             None if spec.required => missing.push(spec.name.as_str()),
             None => {}
@@ -266,7 +272,8 @@ pub(crate) fn finish_options(
         });
     }
     if origin == Origin::New {
-        let config = validation_config(&options);
+        // Planning reads no secrets, so each secret is an empty placeholder.
+        let config = options_config(&options, |_| Vec::new());
         let result = mz_ore::panic::catch_unwind_str(AssertUnwindSafe(|| {
             connector.validate_config(scope, &config)
         }))
@@ -280,39 +287,6 @@ pub(crate) fn finish_options(
         result.map_err(|error| connector_error(connector, error))?;
     }
     Ok(options)
-}
-
-fn stored_default(default: &ConfigValue) -> Result<SdkOptionValue, PlanError> {
-    Ok(match default {
-        ConfigValue::Text(text) => SdkOptionValue::Text(text.clone()),
-        ConfigValue::Int(int) => SdkOptionValue::Int(*int),
-        ConfigValue::Bool(b) => SdkOptionValue::Bool(*b),
-        ConfigValue::Duration(duration) => SdkOptionValue::Duration(*duration),
-        // `ConnectorInfo::validate`, which the registry runs, rejects other defaults.
-        default => {
-            return Err(internal_err!(
-                "source connector option default of type {}",
-                default.type_name()
-            ));
-        }
-    })
-}
-
-/// The [`Config`] that [`SourceConnector::validate_config`] sees. Planning reads no secrets, so
-/// each secret is an empty placeholder.
-fn validation_config(options: &SdkOptions) -> Config {
-    let mut config = Config::new();
-    for (name, value) in options {
-        let value = match value {
-            SdkOptionValue::Text(text) => ConfigValue::Text(text.clone()),
-            SdkOptionValue::Int(int) => ConfigValue::Int(*int),
-            SdkOptionValue::Bool(b) => ConfigValue::Bool(*b),
-            SdkOptionValue::Duration(duration) => ConfigValue::Duration(*duration),
-            SdkOptionValue::Secret(_) => ConfigValue::Secret(Secret::new(Vec::new())),
-        };
-        config.insert(name.clone(), value);
-    }
-    config
 }
 
 /// Writes `value` in the option grammar of `CREATE CONNECTION ... TO <connector>`, so that a
@@ -379,6 +353,7 @@ mod tests {
     use mz_repr::CatalogItemId;
     use mz_repr::adt::numeric::NumericMaxScale;
     use mz_source_sdk::catalog::Discovery;
+    use mz_source_sdk::config::Config;
     use mz_source_sdk::{
         Capabilities, ConnectorContext, ConnectorInfo, Offset, OpenRequest, SourceReader,
     };

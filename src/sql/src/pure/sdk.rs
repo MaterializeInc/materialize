@@ -20,8 +20,7 @@ use mz_source_sdk::config::Config;
 use mz_source_sdk::{ConnectorError, Offset, SourceConnector};
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, ExternalReferences, Ident, TableConstraint,
-    UnresolvedItemName, WithOptionValue,
+    ColumnDef, ExternalReferences, Ident, TableConstraint, UnresolvedItemName, WithOptionValue,
 };
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::sdk::{SdkContext, catch_connector_panic, resolve_options};
@@ -300,8 +299,18 @@ pub(super) fn generate_source_export_statement_values(
         bail_internal!("purified export details must be SDK");
     };
     // `purified_export` already explained any unknown column.
-    let projection = projection(&table, &[], &text_columns, &exclude_columns)?;
-    let (columns, constraints) = table_defs(scx, &projection.relation_desc())?;
+    let desc = projection(&table, &[], &text_columns, &exclude_columns)?.relation_desc();
+    let declared = RelationDesc::builder().with_columns(desc.iter().map(|(name, column_type)| {
+        let scalar_type = declared_type(&column_type.scalar_type);
+        (name.clone(), scalar_type.nullable(column_type.nullable))
+    }));
+    let declared = desc
+        .typ()
+        .keys
+        .iter()
+        .fold(declared, |declared, key| declared.with_key(key.clone()))
+        .finish();
+    let (columns, constraints) = scx.relation_desc_into_table_defs(&declared)?;
 
     text_columns.sort();
     exclude_columns.sort();
@@ -322,47 +331,6 @@ pub(super) fn generate_source_export_statement_values(
             snapshot_frontier,
         }),
     })
-}
-
-/// Like [`StatementContext::relation_desc_into_table_defs`], but keys may have nullable columns.
-/// A source connector's keys treat `NULL` as an ordinary value, so they become
-/// `UNIQUE NULLS NOT DISTINCT` constraints.
-fn table_defs(
-    scx: &StatementContext,
-    desc: &RelationDesc,
-) -> Result<(Vec<ColumnDef<Aug>>, Vec<TableConstraint<Aug>>), PlanError> {
-    let mut columns = vec![];
-    for (name, column_type) in desc.iter() {
-        let data_type = scx.resolve_type(mz_pgrepr::Type::from(&declared_type(
-            &column_type.scalar_type,
-        )))?;
-        let options = if column_type.nullable {
-            vec![]
-        } else {
-            vec![ColumnOptionDef {
-                name: None,
-                option: ColumnOption::NotNull,
-            }]
-        };
-        columns.push(ColumnDef {
-            name: upstream_ident(name.as_str())?,
-            data_type,
-            collation: None,
-            options,
-        });
-    }
-    let constraints = desc
-        .typ()
-        .keys
-        .iter()
-        .map(|key| TableConstraint::Unique {
-            name: None,
-            columns: key.iter().map(|i| columns[*i].name.clone()).collect(),
-            is_primary: false,
-            nulls_not_distinct: key.iter().any(|i| desc.typ().column_types[*i].nullable),
-        })
-        .collect();
-    Ok((columns, constraints))
 }
 
 #[cfg(test)]

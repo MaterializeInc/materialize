@@ -3121,6 +3121,36 @@ mod tests {
         .await;
     }
 
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn test_table_defs_keys_with_nullable_columns_are_nulls_not_distinct() {
+        use mz_sql::ast::display::AstDisplay;
+
+        Catalog::with_debug(|catalog| async move {
+            let conn_catalog = catalog.for_system_session();
+            let scx = StatementContext::new(None, &conn_catalog);
+            let desc = mz_repr::RelationDesc::builder()
+                .with_column("a", SqlScalarType::Int32.nullable(false))
+                .with_column("b", SqlScalarType::Int32.nullable(true))
+                .with_key(vec![0])
+                .with_key(vec![0, 1])
+                .finish();
+            let (_, constraints) = scx
+                .relation_desc_into_table_defs(&desc)
+                .expect("table defs");
+            let constraints: Vec<_> = constraints
+                .iter()
+                .map(|constraint| constraint.to_ast_string_simple())
+                .collect();
+            assert_eq!(
+                constraints,
+                ["UNIQUE (a)", "UNIQUE NULLS NOT DISTINCT (a, b)"]
+            );
+            catalog.expire().await;
+        })
+        .await;
+    }
+
     /// Resolving a statement and resolving its normalized `create_sql` must
     /// yield the same `ResolvedIds`.
     ///

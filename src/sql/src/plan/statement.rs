@@ -12,7 +12,7 @@
 //! This module houses the entry points for planning a SQL statement.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use mz_repr::namespaces::is_system_schema;
@@ -953,12 +953,15 @@ impl<'a> StatementContext<'a> {
         self.catalog.humanize_sql_column_type(typ, postgres_compat)
     }
 
+    /// The column definitions and constraints of a table with `desc`.
+    ///
+    /// A key with a nullable column becomes a `UNIQUE NULLS NOT DISTINCT` constraint, because a
+    /// relation's keys treat `NULL` as an ordinary value.
     pub fn relation_desc_into_table_defs(
         &self,
         desc: &RelationDesc,
     ) -> Result<(Vec<ColumnDef<Aug>>, Vec<TableConstraint<Aug>>), PlanError> {
         let mut columns = vec![];
-        let mut null_cols = BTreeSet::new();
         for (column_name, column_type) in desc.iter() {
             let name = Ident::new(column_name.as_str().to_owned())?;
 
@@ -966,7 +969,6 @@ impl<'a> StatementContext<'a> {
             let data_type = self.resolve_type(ty)?;
 
             let options = if !column_type.nullable {
-                null_cols.insert(columns.len());
                 vec![mz_sql_parser::ast::ColumnOptionDef {
                     name: None,
                     option: mz_sql_parser::ast::ColumnOption::NotNull,
@@ -983,26 +985,17 @@ impl<'a> StatementContext<'a> {
             });
         }
 
-        let mut table_constraints = vec![];
-        for key in desc.typ().keys.iter() {
-            let mut col_names = vec![];
-            for col_idx in key {
-                if !null_cols.contains(col_idx) {
-                    // Note that alternatively we could support NULL values in keys with `NULLS NOT
-                    // DISTINCT` semantics, which treats `NULL` as a distinct value.
-                    sql_bail!(
-                        "[internal error] key columns must be NOT NULL when generating table constraints"
-                    );
-                }
-                col_names.push(columns[*col_idx].name.clone());
-            }
-            table_constraints.push(TableConstraint::Unique {
+        let table_constraints = desc
+            .typ()
+            .keys
+            .iter()
+            .map(|key| TableConstraint::Unique {
                 name: None,
-                columns: col_names,
+                columns: key.iter().map(|i| columns[*i].name.clone()).collect(),
                 is_primary: false,
-                nulls_not_distinct: false,
-            });
-        }
+                nulls_not_distinct: key.iter().any(|i| desc.typ().column_types[*i].nullable),
+            })
+            .collect();
 
         Ok((columns, table_constraints))
     }

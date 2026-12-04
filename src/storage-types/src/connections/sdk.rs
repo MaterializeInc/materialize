@@ -46,6 +46,19 @@ pub enum SdkOptionValue {
     Secret(CatalogItemId),
 }
 
+impl SdkOptionValue {
+    /// The stored form of a value that is not a secret, such as an option's default.
+    pub fn from_literal(value: &ConfigValue) -> Option<Self> {
+        match value {
+            ConfigValue::Text(text) => Some(SdkOptionValue::Text(text.clone())),
+            ConfigValue::Int(int) => Some(SdkOptionValue::Int(*int)),
+            ConfigValue::Bool(b) => Some(SdkOptionValue::Bool(*b)),
+            ConfigValue::Duration(duration) => Some(SdkOptionValue::Duration(*duration)),
+            _ => None,
+        }
+    }
+}
+
 /// A `CREATE CONNECTION ... TO <connector>` connection.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct SdkConnection {
@@ -112,6 +125,21 @@ pub async fn resolve_options(
     secrets_reader: &Arc<dyn SecretsReader>,
     in_task: InTask,
 ) -> Result<Config, anyhow::Error> {
+    let mut secrets = BTreeMap::new();
+    for value in options.values() {
+        if let SdkOptionValue::Secret(id) = value {
+            secrets.insert(*id, secrets_reader.read_in_task_if(in_task, *id).await?);
+        }
+    }
+    Ok(options_config(options, |id| secrets[&id].clone()))
+}
+
+/// Builds the [`Config`] a connector receives from stored options, with `secret` supplying the
+/// contents of each secret.
+pub fn options_config(
+    options: &SdkOptions,
+    mut secret: impl FnMut(CatalogItemId) -> Vec<u8>,
+) -> Config {
     let mut config = Config::new();
     for (name, value) in options {
         let value = match value {
@@ -119,14 +147,11 @@ pub async fn resolve_options(
             SdkOptionValue::Int(int) => ConfigValue::Int(*int),
             SdkOptionValue::Bool(b) => ConfigValue::Bool(*b),
             SdkOptionValue::Duration(duration) => ConfigValue::Duration(*duration),
-            SdkOptionValue::Secret(id) => {
-                let bytes = secrets_reader.read_in_task_if(in_task, *id).await?;
-                ConfigValue::Secret(Secret::new(bytes))
-            }
+            SdkOptionValue::Secret(id) => ConfigValue::Secret(Secret::new(secret(*id))),
         };
         config.insert(name.clone(), value);
     }
-    Ok(config)
+    config
 }
 
 /// Awaits a connector future, turning a panic into an
