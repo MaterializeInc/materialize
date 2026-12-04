@@ -1018,15 +1018,15 @@ pub(super) async fn get_database_object_comments(
     let query = format!(
         r#"
         SELECT col.name AS column_name, c.comment
-        FROM {catalog_table} t
-        JOIN mz_schemas s ON t.schema_id = s.id
-        JOIN mz_databases d ON s.database_id = d.id
+        FROM mz_catalog.{catalog_table} t
+        JOIN mz_catalog.mz_schemas s ON t.schema_id = s.id
+        JOIN mz_catalog.mz_databases d ON s.database_id = d.id
         -- Roles, clusters, databases and schemas draw IDs from their own
         -- allocators, so their comments can carry an item's ID.
         JOIN mz_internal.mz_comments c ON c.id = t.id
             AND c.object_type IN ('table', 'source', 'secret', 'connection')
         -- object_sub_id is the column position of a column comment, NULL otherwise.
-        LEFT JOIN mz_columns col ON col.id = c.id AND col.position = c.object_sub_id
+        LEFT JOIN mz_catalog.mz_columns col ON col.id = c.id AND col.position = c.object_sub_id
         WHERE d.name = $1 AND s.name = $2 AND t.name = $3
         "#
     );
