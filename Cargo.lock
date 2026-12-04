@@ -3652,7 +3652,6 @@ dependencies = [
  "mz-pgrepr",
  "mz-sql-parser",
  "mz-tls-util",
- "openssl",
  "postgres-protocol",
  "prost",
  "prost-build",
