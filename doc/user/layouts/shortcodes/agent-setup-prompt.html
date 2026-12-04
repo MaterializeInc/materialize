@@ -24,17 +24,32 @@
     const copy = root.querySelector(".agent-prompt__copy");
     const label = copy.querySelector(".agent-prompt__copy-label");
 
+    const flash = (text, copied) => {
+      copy.classList.toggle("copied", copied);
+      label.textContent = text;
+      setTimeout(() => {
+        copy.classList.remove("copied");
+        label.textContent = "Copy prompt";
+      }, 2500);
+    };
+
     copy.addEventListener("click", () => {
-      const text = root.querySelector("code").textContent.trim();
-      navigator.clipboard.writeText(text).then(() => {
-        copy.classList.add("copied");
-        label.textContent = "Copied";
-        setTimeout(() => {
-          copy.classList.remove("copied");
-          label.textContent = "Copy prompt";
-        }, 1500);
-      });
-      window.analytics && window.analytics.track("Agent Prompt Copied");
+      const code = root.querySelector("code");
+      // navigator.clipboard is undefined outside a secure context, and the
+      // write can be refused. Either way, select the prompt to copy by hand.
+      const write = navigator.clipboard
+        ? navigator.clipboard.writeText(code.textContent.trim())
+        : Promise.reject();
+      write.then(
+        () => {
+          flash("Copied", true);
+          window.analytics && window.analytics.track("Agent Prompt Copied");
+        },
+        () => {
+          window.getSelection().selectAllChildren(code);
+          flash("Copy failed, prompt selected", false);
+        },
+      );
     });
   })();
 </script>

@@ -25,13 +25,13 @@ Materialize to handle:
 {{< cards >}}
 {{< card title="Live business objects for context layers" >}}
 Turn the data siloed across your microservices into business objects that
-agents and apps can use, kept fresh, up to the second.
+agents and apps can use, kept up to date as the data changes.
 {{< /card >}}
 {{< card title="Proactive agents" >}}
 Define business events in SQL. Materialize pushes each one the moment it
 happens, so agents wake up when the business needs them instead of polling.
 {{< /card >}}
-{{< card title="Interactive vector search pipelines" >}}
+{{< card title="Vector search pipelines" >}}
 Keep search and vector indexes current as operational data changes, without
 rebuilding them.
 {{< /card >}}
@@ -55,16 +55,16 @@ ms](https://materialize.com/whitepapers/serving-performance/).
 
 ### Strong consistency
 
-{{< proof name="zepz" >}}
+{{< proof name="vontive" >}}
 Materialize is [strict serializable](/serve-results/isolation-level/) by
 default. Every query reads all of your views at one point in time, and a
 transaction committed upstream shows up whole, never half applied. Every answer matches what really happened in the business, so you can trust it
 for workloads where correctness matters.
 {{< /proof >}}
 
-### Re-use your data products
+### Reuse your data products
 
-{{< proof name="built" >}}
+{{< proof name="zepz" >}}
 Materialized views stack. Building a medallion architecture, or
 reusing another team's work, is a few lines of SQL on top of existing views, not another pipeline. Stacked views are maintained incrementally too, so the more you reuse, the
 lower your incremental costs.
@@ -81,8 +81,8 @@ storage.
 Compose materialized views that Materialize keeps fresh incrementally.
 {{< /card >}}
 {{< card title="Serve queries" href="/serve-results/" >}}
-Connect and query like you would with PostgreSQL. Indexed point lookups return
-in under 10 ms.
+Connect and query like you would with PostgreSQL, from the clients and drivers
+you already use.
 {{< /card >}}
 {{< card title="Sink results" href="/export-data/" >}}
 Push changes to Kafka for event-driven workflows, or to Iceberg tables in your
@@ -98,5 +98,8 @@ develop locally with the Materialize Emulator.
 {{< /card >}}
 {{< card title="Secure access" href="/security/" >}}
 Single sign-on with SAML and OIDC, and user provisioning with SCIM.
+{{< /card >}}
+{{< card title="Monitor" href="/observability/" >}}
+Monitor the performance of your Materialize region with Datadog and Grafana.
 {{< /card >}}
 {{< /cards >}}

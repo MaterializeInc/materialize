@@ -10,6 +10,9 @@
 | {{ .label }} | {{ .before }} | {{ .after }} |
 {{- end }}
 
+{{ with $p.summary }}{{ . }}
+
+{{ end -}}
 > "{{ $p.quote }}" ({{ $p.attribution }})
 
 [Read the {{ $p.customer }} story]({{ $p.url }})

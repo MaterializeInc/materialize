@@ -18,19 +18,22 @@ bilt:
     latencies in single-digit milliseconds.
   attribution: James Dorado, VP of Data, Bilt Rewards
 
-built:
-  customer: Built Technologies
-  url: https://materialize.com/customer-stories/built/
+vontive:
+  customer: Vontive
+  url: https://materialize.com/customer-stories/vontive/
   stats:
-    - label: Deploy time
-      before: about 8 hours
-      after: "~6 min"
+    - label: Loan eligibility check
+      before: 27 s
+      after: 0.5 s
+  # Story text, not a quote. It sits above the quote, without quotation marks.
+  summary: >-
+    With strong consistency, the results always match the input data, so
+    Vontive can always make accurate loan decisions.
   quote: >-
-    With Materialize, SQL is the primary language, so our whole team can work
-    on our real-time pipelines. We trust our metrics, and we can verify every
-    change before we deploy it. That gives us the confidence we need to move
-    faster.
-  attribution: Joe Buszkiewic, Sr. Staff Engineer, Built Technologies
+    Our success was pretty head-spinning. It didn't take long to set up
+    Materialize, and once we did, we saw loan determination times drop to half
+    a second.
+  attribution: Wolf Rendall, Director of Data Products, Vontive
 
 zepz:
   customer: Zepz

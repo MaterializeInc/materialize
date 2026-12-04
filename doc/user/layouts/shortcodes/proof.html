@@ -34,6 +34,9 @@
     </div>
     </div>
     <figure class="proof__quote">
+      {{- with $p.summary }}
+      <p class="proof__summary">{{ . }}</p>
+      {{- end }}
       <blockquote>{{ $p.quote }}</blockquote>
       <figcaption>{{ $p.attribution }}</figcaption>
       <a class="proof__link" href="{{ $p.url }}">Read the {{ $p.customer }} story&nbsp;&rarr;</a>

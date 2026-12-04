@@ -11,16 +11,14 @@
         justify-content: space-between;
         flex-wrap: wrap;
         gap: var(--nano) var(--milli);
-        padding: 0 var(--milli);
+        padding: var(--nano) var(--milli);
         border-bottom: 1px solid var(--divider-light);
         background: var(--card);
     }
 
     &__label {
-        padding: var(--milli) 0 rem(1.8);
-        border-bottom: 2px solid var(--brand);
-        margin-bottom: -1px;
-        font-size: var(--base);
+        font-size: var(--sm);
+        font-weight: 600;
         color: var(--important);
     }
 
@@ -120,13 +118,24 @@
 .content.content--home {
     flex: 4;
     max-width: 1120px;
+
+    p {
+        max-width: 72ch;
+    }
 }
 
 // Proof panels use two type sizes: --sm for metadata and --base for the rest.
 // The "after" figure stands out by weight and colour alone.
 
 .proof {
+    --proof-accent: var(--link);
     margin: var(--micro) 0 var(--small);
+
+    // The light theme's --link (#7f4eff) is 4.4:1 on the panel tint, under
+    // WCAG AA's 4.5:1 for small text. This darker step is 5.4:1.
+    body.light & {
+        --proof-accent: #6d3ff0;
+    }
 
     &__text {
         max-width: 72ch;
@@ -179,7 +188,7 @@
     &__link:hover {
         font-weight: 500;
         white-space: nowrap;
-        color: var(--link);
+        color: var(--proof-accent);
     }
 
     // Every row, in every panel, uses the same column template, so labels,
@@ -201,7 +210,7 @@
         color: var(--sub);
 
         &--after {
-            color: var(--link);
+            color: var(--proof-accent);
             font-weight: 600;
         }
     }
@@ -214,7 +223,7 @@
 
     &__after {
         font-weight: 600;
-        color: var(--link);
+        color: var(--proof-accent);
         white-space: nowrap;
     }
 
@@ -253,6 +262,14 @@
             padding: var(--nano) 0 0 var(--x-small);
             border-top: none;
             border-left: 1px solid var(--divider-light);
+        }
+
+        .proof__summary {
+            margin: 0 0 var(--milli);
+            max-width: 68ch;
+            font-size: var(--base);
+            line-height: 1.55;
+            color: var(--important);
         }
 
         blockquote {
