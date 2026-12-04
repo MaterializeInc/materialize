@@ -11,6 +11,7 @@
 //! server, passes the conformance suite through [`CONNECTOR`] as it does in process, and a mock
 //! that breaks the contract is still caught on the Materialize side.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -47,10 +48,13 @@ use tonic::{Request, Response, Status};
 /// Events buffered between a reader and its call, which bounds the server's memory.
 const EVENTS: usize = 16;
 
-/// Serves a [`SourceConnector`] over the protocol, as a Rust connector server would. It opens a
-/// reader per call, since every call carries the full reader.
+/// Serves a [`SourceConnector`] over the protocol, as a Rust connector server would. It keeps the
+/// readers it opens and never closes them, which only a test may do.
 struct Served {
     connector: Arc<dyn SourceConnector>,
+    readers: Mutex<BTreeMap<Vec<u8>, Arc<dyn SourceReader>>>,
+    /// Looks up no reader, as a server that restarts before every call would.
+    forget_readers: bool,
     /// Ends streams without a reason, as a server that forgets to set one would.
     reasonless_end: bool,
 }
@@ -59,8 +63,38 @@ impl Served {
     fn new(connector: impl SourceConnector) -> Self {
         Served {
             connector: Arc::new(connector),
+            readers: Mutex::default(),
+            forget_readers: false,
             reasonless_end: false,
         }
+    }
+
+    /// The reader a request names: the one kept for its id, or one opened from its full reader.
+    /// The outer error is the call's status, and the inner one the connector's.
+    async fn reader(
+        &self,
+        reference: Option<proto::ReaderRef>,
+    ) -> Result<Result<Arc<dyn SourceReader>, ConnectorError>, Status> {
+        let reference = reference.unwrap_or_default();
+        let kept = self
+            .readers
+            .lock()
+            .expect("lock")
+            .get(&reference.id)
+            .cloned();
+        if let Some(reader) = kept.filter(|_| !self.forget_readers) {
+            return Ok(Ok(reader));
+        }
+        let Some(reader) = reference.reader else {
+            return Err(Status::not_found("unknown reader"));
+        };
+        let reader = match self.connector.open(open_request(reader)?).await {
+            Ok(reader) => Arc::<dyn SourceReader>::from(reader),
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut readers = self.readers.lock().expect("lock");
+        readers.insert(reference.id, Arc::clone(&reader));
+        Ok(Ok(reader))
     }
 }
 
@@ -70,8 +104,8 @@ fn invalid(error: impl std::fmt::Display) -> Status {
 
 /// The request that opens `reader`. The served connectors take no options, so the reader's
 /// `config_json` is dropped.
-fn reader(reader: Option<proto::Reader>) -> Result<OpenRequest, Status> {
-    let tables = reader.unwrap_or_default().tables.into_iter();
+fn open_request(reader: proto::Reader) -> Result<OpenRequest, Status> {
+    let tables = reader.tables.into_iter();
     Ok(OpenRequest {
         context: Arc::new(PermissiveContext),
         connection: Config::new(),
@@ -85,15 +119,6 @@ fn reader(reader: Option<proto::Reader>) -> Result<OpenRequest, Status> {
 
 fn error(error: Result<(), ConnectorError>) -> Option<proto::Error> {
     error.err().as_ref().map(proto::Error::from)
-}
-
-impl Served {
-    async fn open_reader(
-        &self,
-        request: OpenRequest,
-    ) -> Result<Box<dyn SourceReader>, ConnectorError> {
-        self.connector.open(request).await
-    }
 }
 
 /// A writer that turns each call into an event of a streaming call.
@@ -288,8 +313,7 @@ impl Service for Served {
         &self,
         request: Request<proto::OpenRequest>,
     ) -> Result<Response<proto::OpenResponse>, Status> {
-        let request = reader(request.into_inner().reader)?;
-        let result = self.open_reader(request).await.map(|_| ());
+        let result = self.reader(request.into_inner().reader).await?.map(|_| ());
         Ok(Response::new(proto::OpenResponse {
             error: error(result),
         }))
@@ -299,8 +323,7 @@ impl Service for Served {
         &self,
         request: Request<proto::ReaderFrontierRequest>,
     ) -> Result<Response<proto::ReaderFrontierResponse>, Status> {
-        let request = reader(request.into_inner().reader)?;
-        let result = match self.open_reader(request).await {
+        let result = match self.reader(request.into_inner().reader).await? {
             Ok(reader) => reader.upstream_frontier().await,
             Err(e) => Err(e),
         };
@@ -314,8 +337,7 @@ impl Service for Served {
         &self,
         request: Request<proto::RevalidateRequest>,
     ) -> Result<Response<proto::RevalidateResponse>, Status> {
-        let request = reader(request.into_inner().reader)?;
-        let result = match self.open_reader(request).await {
+        let result = match self.reader(request.into_inner().reader).await? {
             Ok(reader) => reader.revalidate().await,
             Err(e) => Err(e),
         };
@@ -331,14 +353,10 @@ impl Service for Served {
         request: Request<proto::SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
         let request = request.into_inner();
-        let open = reader(request.reader)?;
+        let reader = self.reader(request.reader).await?;
         let tables: Vec<SnapshotTable> = request.tables.into_iter().map(Into::into).collect();
-        let connector = Arc::clone(&self.connector);
         let (tx, rx) = mpsc::channel(EVENTS);
-        let work = async move {
-            let reader = connector.open(open).await?;
-            reader.snapshot(&tables, &mut Events(tx)).await
-        };
+        let work = async move { reader?.snapshot(&tables, &mut Events(tx)).await };
         Ok(Response::new(events(
             request.heartbeat_millis,
             work,
@@ -360,19 +378,15 @@ impl Service for Served {
         request: Request<proto::StreamRequest>,
     ) -> Result<Response<Self::StreamStream>, Status> {
         let request = request.into_inner();
-        let open = reader(request.reader)?;
+        let reader = self.reader(request.reader).await?;
         let from = Offset(request.from_frontier);
-        let connector = Arc::clone(&self.connector);
         let reason = if self.reasonless_end {
             proto::StreamEndReason::Unspecified
         } else {
             proto::StreamEndReason::UpstreamClosed
         };
         let (tx, rx) = mpsc::channel(EVENTS);
-        let work = async move {
-            let reader = connector.open(open).await?;
-            reader.stream(from, &mut Events(tx)).await
-        };
+        let work = async move { reader?.stream(from, &mut Events(tx)).await };
         Ok(Response::new(events(
             request.heartbeat_millis,
             work,
@@ -397,8 +411,7 @@ impl Service for Served {
         request: Request<proto::CommittedRequest>,
     ) -> Result<Response<proto::CommittedResponse>, Status> {
         let request = request.into_inner();
-        let open = reader(request.reader)?;
-        let result = match self.open_reader(open).await {
+        let result = match self.reader(request.reader).await? {
             Ok(reader) => reader.committed(Offset(request.frontier)).await,
             Err(e) => Err(e),
         };
@@ -499,12 +512,16 @@ fn serve(served: Served) -> (Config, impl Future<Output = ()>) {
 }
 
 /// Runs the conformance suite through the bridge against a mock served on a local port.
-async fn check(upstream: MockUpstream, fault: Option<Fault>) -> Report {
+async fn check(upstream: MockUpstream, fault: Option<Fault>, forget_readers: bool) -> Report {
     let mut mock = MockConnector::new(upstream.clone());
     if let Some(fault) = fault {
         mock = mock.with_fault(fault);
     }
-    let (connection, server) = serve(Served::new(mock));
+    let served = Served {
+        forget_readers,
+        ..Served::new(mock)
+    };
+    let (connection, server) = serve(served);
     let (source, mut upstream) = (Config::new(), upstream);
     let suite = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream);
     tokio::select! {
@@ -523,9 +540,11 @@ fn mock_upstream() -> MockUpstream {
 
 #[tokio::test] // allow(test-attribute)
 async fn mock_passes_through_the_bridge() {
-    let report = check(mock_upstream(), None).await;
-    println!("{report}");
-    report.assert_passed_requiring(&Check::ALL);
+    for forget_readers in [false, true] {
+        let report = check(mock_upstream(), None, forget_readers).await;
+        println!("forget_readers {forget_readers}: {report}");
+        report.assert_passed_requiring(&Check::ALL);
+    }
 }
 
 /// The bridge forwards what a server sends without fixing it, so Materialize's writers still
@@ -574,7 +593,7 @@ async fn check_fault(fault: Fault) -> Report {
     let all = tables();
     upstream.add_table(all[0].clone());
     upstream.add_table(all[2].clone());
-    check(upstream, Some(fault)).await
+    check(upstream, Some(fault), false).await
 }
 
 /// A connector over an upstream that has already closed, with one empty table.

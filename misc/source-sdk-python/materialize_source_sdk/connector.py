@@ -78,9 +78,9 @@ class Reader(abc.ABC):
 class Connector(abc.ABC):
     """A source connector, served to Materialize by `serve`.
 
-    The server keeps no state between calls, so every reader call opens a new
-    reader. Keep `open` cheap, and keep reader state that must survive calls
-    in the upstream.
+    The server serves all calls for a reader Materialize opened with one
+    `Reader`, until that reader has had no call for a while. A server that
+    restarts opens a new `Reader` for it.
     """
 
     @abc.abstractmethod

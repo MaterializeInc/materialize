@@ -9,13 +9,14 @@
 
 """Serves a `Connector` over the `materialize.source.v1` protocol.
 
-The protocol's comments own its rules. This server keeps no state between
-calls: every reader call opens a reader from the request and closes it after.
+The protocol's comments own its rules.
 """
 
 import asyncio
+import contextlib
 import hmac
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TypeVar
 
@@ -53,6 +54,10 @@ E = TypeVar("E", pb.SnapshotResponse, pb.StreamResponse)
 # Events buffered between the connector and the transport. A full buffer
 # blocks the connector's next writer call.
 _BUFFER = 16
+
+# A kept reader with no call in flight for this long is closed. While
+# Materialize uses a reader, it probes the reader's frontier every second or so.
+_IDLE_SECONDS = 300.0
 
 
 def _error(e: BaseException) -> pb.Error:
@@ -109,12 +114,34 @@ class _Guard:
             )
 
 
+class _Kept:
+    """The reader the server keeps for one id, opened by the id's first call."""
+
+    def __init__(self, connector: Connector, request: OpenRequest) -> None:
+        self.request = request
+        self.reader: Reader | None = None
+        self.calls = 0
+        self.idle_since = time.monotonic()
+        self._connector = connector
+        self._opening = asyncio.Lock()
+
+    async def open(self) -> Reader:
+        async with self._opening:
+            if self.reader is None:
+                self.reader = await self._connector.open(self.request)
+            return self.reader
+
+    async def call(self, call: Callable[[Reader], Awaitable[T]]) -> T:
+        return await call(await self.open())
+
+
 class _Servicer(pb_grpc.SourceConnectorServicer):
     def __init__(self, connector: Connector, guard: _Guard) -> None:
         self._connector = connector
         self._guard = guard
         # Running connector tasks, which asyncio holds only weakly.
         self._tasks: set[asyncio.Task[None]] = set()
+        self._readers: dict[bytes, _Kept] = {}
 
     async def Info(self, request, context):
         await self._guard.check(context, versioned=False)
@@ -145,100 +172,125 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
 
     async def Open(self, request, context):
         await self._guard.check(context)
-        open_request = await self._open_request(request.reader, context)
-
-        async def check() -> None:
-            await (await self._connector.open(open_request)).close()
-
-        _, error = await _run(check)
+        async with self._reader(request.reader, context) as kept:
+            _, error = await _run(kept.open)
         return pb.OpenResponse(error=error)
 
     async def ReaderFrontier(self, request, context):
         await self._guard.check(context)
-        open_request = await self._open_request(request.reader, context)
-        frontier, error = await _run(
-            lambda: self._with_reader(open_request, lambda r: r.upstream_frontier())
-        )
+        async with self._reader(request.reader, context) as kept:
+            frontier, error = await _run(
+                lambda: kept.call(lambda r: r.upstream_frontier())
+            )
         return pb.ReaderFrontierResponse(error=error, frontier=frontier or 0)
 
     async def Committed(self, request, context):
         await self._guard.check(context)
-        open_request = await self._open_request(request.reader, context)
-        _, error = await _run(
-            lambda: self._with_reader(
-                open_request, lambda r: r.committed(request.frontier)
+        async with self._reader(request.reader, context) as kept:
+            _, error = await _run(
+                lambda: kept.call(lambda r: r.committed(request.frontier))
             )
-        )
         return pb.CommittedResponse(error=error)
 
     async def Revalidate(self, request, context):
         await self._guard.check(context)
-        open_request = await self._open_request(request.reader, context)
-        _, error = await _run(
-            lambda: self._with_reader(open_request, lambda r: r.revalidate())
-        )
+        async with self._reader(request.reader, context) as kept:
+            _, error = await _run(lambda: kept.call(lambda r: r.revalidate()))
         return pb.RevalidateResponse(error=error)
 
     async def Snapshot(self, request, context):
         await self._guard.check(context)
-        open_request = await self._open_request(request.reader, context)
-        tables = {t.id: t for t in open_request.tables}
-        requested = [SnapshotTable(t.table, t.frontier) for t in request.tables]
-        if any(r.table not in tables for r in requested):
-            await context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "snapshot of a table that is not a reader table",
-            )
-
-        def make(emit: Callable[[pb.SnapshotResponse], Awaitable[None]]):
-            writer = SnapshotWriter(tables, requested, emit)
-
-            async def work() -> None:
-                await self._with_reader(
-                    open_request, lambda r: r.snapshot(requested, writer)
+        async with self._reader(request.reader, context) as kept:
+            tables = {t.id: t for t in kept.request.tables}
+            requested = [SnapshotTable(t.table, t.frontier) for t in request.tables]
+            if any(r.table not in tables for r in requested):
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "snapshot of a table that is not a reader table",
                 )
-                writer.returned()
 
-            return writer, work
+            def make(emit: Callable[[pb.SnapshotResponse], Awaitable[None]]):
+                writer = SnapshotWriter(tables, requested, emit)
 
-        async for event in self._events(
-            make,
-            request.heartbeat_millis,
-            heartbeat=lambda: pb.SnapshotResponse(heartbeat=pb.Heartbeat()),
-            end=lambda: pb.SnapshotResponse(end=pb.SnapshotEnd()),
-            error=lambda e: pb.SnapshotResponse(error=e),
-        ):
-            yield event
+                async def work() -> None:
+                    await kept.call(lambda r: r.snapshot(requested, writer))
+                    writer.returned()
+
+                return writer, work
+
+            async for event in self._events(
+                make,
+                request.heartbeat_millis,
+                heartbeat=lambda: pb.SnapshotResponse(heartbeat=pb.Heartbeat()),
+                end=lambda: pb.SnapshotResponse(end=pb.SnapshotEnd()),
+                error=lambda e: pb.SnapshotResponse(error=e),
+            ):
+                yield event
 
     async def Stream(self, request, context):
         await self._guard.check(context)
-        open_request = await self._open_request(request.reader, context)
-        tables = {t.id: t for t in open_request.tables}
+        async with self._reader(request.reader, context) as kept:
+            tables = {t.id: t for t in kept.request.tables}
 
-        def make(emit: Callable[[pb.StreamResponse], Awaitable[None]]):
-            writer = ChangeWriter(tables, request.from_frontier, emit)
+            def make(emit: Callable[[pb.StreamResponse], Awaitable[None]]):
+                writer = ChangeWriter(tables, request.from_frontier, emit)
 
-            async def work() -> None:
-                end = await self._with_reader(
-                    open_request, lambda r: r.stream(request.from_frontier, writer)
-                )
-                if end is not StreamEnd.UPSTREAM_CLOSED:
-                    raise ConnectorError.internal(
-                        f"Reader.stream returned {end!r}, which is not a StreamEnd",
-                        hint="A stream that is caught up must wait for new changes.",
+                async def work() -> None:
+                    end = await kept.call(
+                        lambda r: r.stream(request.from_frontier, writer)
                     )
+                    if end is not StreamEnd.UPSTREAM_CLOSED:
+                        raise ConnectorError.internal(
+                            f"Reader.stream returned {end!r}, which is not a StreamEnd",
+                            hint="A stream that is caught up must wait for new changes.",
+                        )
 
-            return writer, work
+                return writer, work
 
-        closed = pb.StreamEnd(reason=pb.STREAM_END_REASON_UPSTREAM_CLOSED)
-        async for event in self._events(
-            make,
-            request.heartbeat_millis,
-            heartbeat=lambda: pb.StreamResponse(heartbeat=pb.Heartbeat()),
-            end=lambda: pb.StreamResponse(end=closed),
-            error=lambda e: pb.StreamResponse(error=e),
-        ):
-            yield event
+            closed = pb.StreamEnd(reason=pb.STREAM_END_REASON_UPSTREAM_CLOSED)
+            async for event in self._events(
+                make,
+                request.heartbeat_millis,
+                heartbeat=lambda: pb.StreamResponse(heartbeat=pb.Heartbeat()),
+                end=lambda: pb.StreamResponse(end=closed),
+                error=lambda e: pb.StreamResponse(error=e),
+            ):
+                yield event
+
+    @contextlib.asynccontextmanager
+    async def _reader(
+        self, ref: pb.ReaderRef, context: grpc.aio.ServicerContext
+    ) -> AsyncIterator[_Kept]:
+        """The reader `ref` names, which counts as in use until the block
+        ends."""
+        await self._close_idle()
+        kept = self._readers.get(ref.id)
+        if kept is None:
+            if not ref.HasField("reader"):
+                await context.abort(grpc.StatusCode.NOT_FOUND, "unknown reader")
+            request = await self._open_request(ref.reader, context)
+            kept = self._readers[ref.id] = _Kept(self._connector, request)
+        kept.calls += 1
+        try:
+            yield kept
+        finally:
+            kept.calls -= 1
+            kept.idle_since = time.monotonic()
+
+    async def _close_idle(self) -> None:
+        cutoff = time.monotonic() - _IDLE_SECONDS
+        idle = [
+            key
+            for key, kept in self._readers.items()
+            if kept.calls == 0 and kept.idle_since < cutoff
+        ]
+        # Removed before the first await, so no call can pick one up.
+        for kept in [self._readers.pop(key) for key in idle]:
+            if kept.reader is not None:
+                try:
+                    await kept.reader.close()
+                except Exception:
+                    logger.exception("closing an idle reader failed")
 
     async def _open_request(
         self, reader: pb.Reader, context: grpc.aio.ServicerContext
@@ -248,15 +300,6 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
         except (ValueError, KeyError) as e:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             raise
-
-    async def _with_reader(
-        self, request: OpenRequest, call: Callable[[Reader], Awaitable[T]]
-    ) -> T:
-        reader = await self._connector.open(request)
-        try:
-            return await call(reader)
-        finally:
-            await reader.close()
 
     async def _events(
         self,

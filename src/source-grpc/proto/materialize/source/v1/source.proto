@@ -34,13 +34,19 @@ syntax = "proto3";
 // final event of a stream, after which the server ends the call with status `OK`. A remote can
 // declare transient, definite and internal errors. Contract violations are Materialize's to
 // detect: it validates every event against the contract, and on a violation it cancels the call,
-// stalls the source, and reports the violation in the source's status. Any non-OK status, and any
-// stream that ends without a terminal event, is a transport failure, which Materialize treats as a
-// transient error: it drops the reader, backs off, and opens a new one.
+// stalls the source, and reports the violation in the source's status. Any other non-OK status,
+// except `NOT_FOUND` from a reader call (see Readers), and any stream that ends without a terminal
+// event, is a transport failure, which Materialize treats as a transient error: it drops the
+// reader, backs off, and opens a new one.
 //
-// Statelessness. Every data-plane request carries the full `Reader`, so a server needs no session
-// state, and any replica of a server can answer any call. `Open` exists so that a server can reject
-// a reader early, the way `SourceConnector::open` can.
+// Readers. Materialize names each reader it opens with an id of its own choosing, and sends the
+// full `Reader` with `Open` and the id alone with the reader's later calls. A server keeps the
+// reader it opened for an id and serves all of the id's calls with it. A server that holds no
+// reader for an id, for example because it restarted or is another replica behind a load
+// balancer, fails the call with `NOT_FOUND`, and Materialize makes the call again with the full
+// `Reader`. Materialize never says when it is done with a reader, so a server closes readers that
+// have had no call in flight for a while. While Materialize uses a reader, it polls
+// `ReaderFrontier`.
 //
 // Concurrency and cancellation. Materialize runs `Snapshot`, `Stream`, `ReaderFrontier`,
 // `Revalidate` and `Committed` of one reader concurrently, and cancels calls to stop work. A server
@@ -153,14 +159,21 @@ message UpstreamFrontierResponse {
   uint64 frontier = 2;
 }
 
-// A reader: `OpenRequest` of the SDK. Every data-plane request carries it.
+// A reader: `OpenRequest` of the SDK.
 message Reader {
   string config_json = 1;
   repeated ReaderTable tables = 2;
 }
 
+// Names the reader of a data-plane request.
+message ReaderRef {
+  bytes id = 1;
+  // Set by `Open`, and by a call made again after `NOT_FOUND`.
+  Reader reader = 2;
+}
+
 message OpenRequest {
-  Reader reader = 1;
+  ReaderRef reader = 1;
 }
 
 message OpenResponse {
@@ -168,7 +181,7 @@ message OpenResponse {
 }
 
 message ReaderFrontierRequest {
-  Reader reader = 1;
+  ReaderRef reader = 1;
 }
 
 message ReaderFrontierResponse {
@@ -178,7 +191,7 @@ message ReaderFrontierResponse {
 }
 
 message RevalidateRequest {
-  Reader reader = 1;
+  ReaderRef reader = 1;
 }
 
 message RevalidateResponse {
@@ -186,7 +199,7 @@ message RevalidateResponse {
 }
 
 message SnapshotRequest {
-  Reader reader = 1;
+  ReaderRef reader = 1;
   repeated SnapshotTable tables = 2;
   // Send a `Heartbeat` whenever nothing was sent for this long.
   uint32 heartbeat_millis = 3;
@@ -228,7 +241,7 @@ message SnapshotFinish {
 message SnapshotEnd {}
 
 message StreamRequest {
-  Reader reader = 1;
+  ReaderRef reader = 1;
   // `from` of `SourceReader::stream`.
   uint64 from_frontier = 2;
   // Send a `Heartbeat` whenever nothing was sent for this long.
@@ -272,7 +285,7 @@ enum StreamEndReason {
 message Heartbeat {}
 
 message CommittedRequest {
-  Reader reader = 1;
+  ReaderRef reader = 1;
   uint64 frontier = 2;
 }
 

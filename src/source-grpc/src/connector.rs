@@ -17,6 +17,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -205,26 +206,26 @@ impl SourceConnector for GrpcConnector {
             .await
             .map_err(retryable)?;
         remote.negotiate().await?;
-        let reader = proto::Reader {
-            config_json: config_json(&request.source).map_err(retryable)?,
-            tables: request
-                .tables
-                .iter()
-                .map(proto::ReaderTable::from)
-                .collect(),
-        };
-        let open = proto::OpenRequest {
-            reader: Some(reader.clone()),
-        };
-        let response = remote
-            .unary("Open", open, |mut c, r| async move { c.open(r).await })
-            .await?;
-        let tables = request.tables.iter().map(|t| t.id).collect();
         let reader = GrpcReader {
             remote,
-            reader,
-            tables,
+            id: reader_id(),
+            reader: proto::Reader {
+                config_json: config_json(&request.source).map_err(retryable)?,
+                tables: request
+                    .tables
+                    .iter()
+                    .map(proto::ReaderTable::from)
+                    .collect(),
+            },
+            tables: request.tables.iter().map(|t| t.id).collect(),
         };
+        let open = proto::OpenRequest {
+            reader: reader.reference(true),
+        };
+        let response = reader
+            .remote
+            .unary("Open", open, |mut c, r| async move { c.open(r).await })
+            .await?;
         if let Some(error) = response.error {
             return Err(reader.remote_error(error));
         }
@@ -278,6 +279,14 @@ fn config_json(source: &Config) -> Result<String, ConnectorError> {
         .get_opt::<&str>(CONFIG)?
         .unwrap_or_default()
         .to_string())
+}
+
+/// An id for a new reader, random so that the readers of different Materialize processes do not
+/// collide on one server.
+fn reader_id() -> Vec<u8> {
+    // Each `RandomState` has keys of its own, seeded from the OS's randomness.
+    let random = || RandomState::new().hash_one(()).to_le_bytes();
+    [random(), random()].concat()
 }
 
 /// The remote's error in a unary response, if any. Kind and scope do not matter outside a reader.
@@ -401,10 +410,25 @@ impl Remote {
         F: FnOnce(SourceConnectorClient<Channel>, Request<Req>) -> Fut,
         Fut: Future<Output = Result<Response<Resp>, Status>>,
     {
+        self.try_unary(what, message, call)
+            .await?
+            .map_err(|status| self.transport(what, &status))
+    }
+
+    /// [`Remote::unary`], leaving the server's status to the caller.
+    async fn try_unary<Req, Resp, F, Fut>(
+        &self,
+        what: &str,
+        message: Req,
+        call: F,
+    ) -> Result<Result<Resp, Status>, ConnectorError>
+    where
+        F: FnOnce(SourceConnectorClient<Channel>, Request<Req>) -> Fut,
+        Fut: Future<Output = Result<Response<Resp>, Status>>,
+    {
         let request = self.request(message, Some(CALL_TIMEOUT));
         match tokio::time::timeout(CALL_TIMEOUT, call(self.client.clone(), request)).await {
-            Ok(Ok(response)) => Ok(response.into_inner()),
-            Ok(Err(status)) => Err(self.transport(what, &status)),
+            Ok(result) => Ok(result.map(Response::into_inner)),
             Err(_) => Err(self.transport(
                 what,
                 &Status::deadline_exceeded(format!("no answer within {CALL_TIMEOUT:?}")),
@@ -413,21 +437,20 @@ impl Remote {
     }
 
     /// Starts a server-streaming call, whose events must then arrive at least every
-    /// `IDLE_TIMEOUT`.
+    /// `IDLE_TIMEOUT`, leaving the server's status to the caller.
     async fn start_stream<Req, Resp, F, Fut>(
         &self,
         what: &str,
         message: Req,
         call: F,
-    ) -> Result<Streaming<Resp>, ConnectorError>
+    ) -> Result<Result<Streaming<Resp>, Status>, ConnectorError>
     where
         F: FnOnce(SourceConnectorClient<Channel>, Request<Req>) -> Fut,
         Fut: Future<Output = Result<Response<Streaming<Resp>>, Status>>,
     {
         let request = self.request(message, None);
         match tokio::time::timeout(IDLE_TIMEOUT, call(self.client.clone(), request)).await {
-            Ok(Ok(response)) => Ok(response.into_inner()),
-            Ok(Err(status)) => Err(self.transport(what, &status)),
+            Ok(result) => Ok(result.map(Response::into_inner)),
             Err(_) => Err(self.idle(what)),
         }
     }
@@ -515,15 +538,37 @@ impl Service<Uri> for Vetted {
     }
 }
 
-/// A reader whose every call carries the full [`proto::Reader`], so the server keeps no state.
+/// A reader that the server holds under `id`.
 #[derive(Debug)]
 struct GrpcReader {
     remote: Remote,
+    id: Vec<u8>,
     reader: proto::Reader,
     tables: BTreeSet<TableId>,
 }
 
 impl GrpcReader {
+    fn reference(&self, full: bool) -> Option<proto::ReaderRef> {
+        Some(proto::ReaderRef {
+            id: self.id.clone(),
+            reader: full.then(|| self.reader.clone()),
+        })
+    }
+
+    /// Makes a reader call, and makes it again with the full reader if the server holds no reader
+    /// for the id.
+    async fn call<T, F, Fut>(&self, what: &str, call: F) -> Result<T, ConnectorError>
+    where
+        F: Fn(Option<proto::ReaderRef>) -> Fut,
+        Fut: Future<Output = Result<Result<T, Status>, ConnectorError>>,
+    {
+        let result = match call(self.reference(false)).await? {
+            Err(status) if status.code() == Code::NotFound => call(self.reference(true)).await?,
+            result => result,
+        };
+        result.map_err(|status| self.remote.transport(what, &status))
+    }
+
     /// A server's in-band error. Its kind and scope are kept, unless the scope names a table the
     /// reader does not have.
     fn remote_error(&self, error: proto::Error) -> ConnectorError {
@@ -547,13 +592,13 @@ impl GrpcReader {
 #[async_trait]
 impl SourceReader for GrpcReader {
     async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
-        let request = proto::ReaderFrontierRequest {
-            reader: Some(self.reader.clone()),
-        };
+        const WHAT: &str = "ReaderFrontier";
         let response = self
-            .remote
-            .unary("ReaderFrontier", request, |mut c, r| async move {
-                c.reader_frontier(r).await
+            .call(WHAT, |reader| {
+                let request = proto::ReaderFrontierRequest { reader };
+                self.remote.try_unary(WHAT, request, |mut c, r| async move {
+                    c.reader_frontier(r).await
+                })
             })
             .await?;
         match response.error {
@@ -569,14 +614,17 @@ impl SourceReader for GrpcReader {
     ) -> Result<(), ConnectorError> {
         use snapshot_response::Event;
         const WHAT: &str = "Snapshot";
-        let request = proto::SnapshotRequest {
-            reader: Some(self.reader.clone()),
-            tables: tables.iter().map(proto::SnapshotTable::from).collect(),
-            heartbeat_millis: Self::heartbeat_millis(),
-        };
+        let tables: Vec<_> = tables.iter().map(proto::SnapshotTable::from).collect();
         let remote = &self.remote;
-        let mut stream = remote
-            .start_stream(WHAT, request, |mut c, r| async move { c.snapshot(r).await })
+        let mut stream = self
+            .call(WHAT, |reader| {
+                let request = proto::SnapshotRequest {
+                    reader,
+                    tables: tables.clone(),
+                    heartbeat_millis: Self::heartbeat_millis(),
+                };
+                remote.start_stream(WHAT, request, |mut c, r| async move { c.snapshot(r).await })
+            })
             .await?;
         let malformed = |e| remote.malformed(WHAT, e);
         loop {
@@ -603,13 +651,15 @@ impl SourceReader for GrpcReader {
     }
 
     async fn revalidate(&self) -> Result<(), ConnectorError> {
-        let request = proto::RevalidateRequest {
-            reader: Some(self.reader.clone()),
-        };
+        const WHAT: &str = "Revalidate";
         let response = self
-            .remote
-            .unary("Revalidate", request, |mut c, r| async move {
-                c.revalidate(r).await
+            .call(WHAT, |reader| {
+                let request = proto::RevalidateRequest { reader };
+                self.remote.try_unary(
+                    WHAT,
+                    request,
+                    |mut c, r| async move { c.revalidate(r).await },
+                )
             })
             .await?;
         match response.error {
@@ -625,14 +675,16 @@ impl SourceReader for GrpcReader {
     ) -> Result<StreamEnd, ConnectorError> {
         use stream_response::Event;
         const WHAT: &str = "Stream";
-        let request = proto::StreamRequest {
-            reader: Some(self.reader.clone()),
-            from_frontier: from.0,
-            heartbeat_millis: Self::heartbeat_millis(),
-        };
         let remote = &self.remote;
-        let mut stream = remote
-            .start_stream(WHAT, request, |mut c, r| async move { c.stream(r).await })
+        let mut stream = self
+            .call(WHAT, |reader| {
+                let request = proto::StreamRequest {
+                    reader,
+                    from_frontier: from.0,
+                    heartbeat_millis: Self::heartbeat_millis(),
+                };
+                remote.start_stream(WHAT, request, |mut c, r| async move { c.stream(r).await })
+            })
             .await?;
         let malformed = |e| remote.malformed(WHAT, e);
         loop {
@@ -665,14 +717,18 @@ impl SourceReader for GrpcReader {
     }
 
     async fn committed(&self, frontier: Offset) -> Result<(), ConnectorError> {
-        let request = proto::CommittedRequest {
-            reader: Some(self.reader.clone()),
-            frontier: frontier.0,
-        };
+        const WHAT: &str = "Committed";
         let response = self
-            .remote
-            .unary("Committed", request, |mut c, r| async move {
-                c.committed(r).await
+            .call(WHAT, |reader| {
+                let request = proto::CommittedRequest {
+                    reader,
+                    frontier: frontier.0,
+                };
+                self.remote.try_unary(
+                    WHAT,
+                    request,
+                    |mut c, r| async move { c.committed(r).await },
+                )
             })
             .await?;
         match response.error {
