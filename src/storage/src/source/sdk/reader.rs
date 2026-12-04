@@ -36,11 +36,12 @@ use mz_ore::now::NowFn;
 use mz_repr::{Diff, Row};
 use mz_source_sdk::catalog::Column;
 use mz_source_sdk::config::Config;
+use mz_source_sdk::session::{self, Verdict};
 use mz_source_sdk::types::Row as SdkRow;
 use mz_source_sdk::validate::{self, ChangeChecker, SnapshotChecker};
 use mz_source_sdk::{
-    Change, ChangeKind, ChangeWriter, ConnectorContext, ConnectorError, ErrorKind, ErrorScope,
-    Offset, OpenRequest, ReaderTable, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader,
+    Change, ChangeKind, ChangeWriter, ConnectorContext, ConnectorError, ErrorKind, Offset,
+    OpenRequest, ReaderTable, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader,
     StreamEnd, TableId,
 };
 use mz_storage_types::connections::sdk::catch_connector_panic;
@@ -299,34 +300,15 @@ impl Reader {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            match error.kind() {
-                ErrorKind::Transient => return Err(SdkError::Transient(error)),
-                ErrorKind::Internal => return Err(SdkError::Bug(error)),
-                ErrorKind::Definite => {}
-            }
-            let sealed: Vec<usize> = match error.scope() {
-                // NOTE: The error says the stream cannot go on from `outcome.frontier`. A table
-                // with a later threshold has taken nothing from this reader, and the next reader
-                // starts later, where the error need not hold: a start outside the upstream's
-                // retention is such an error. An error that does hold there seals the table then.
-                ErrorScope::Source => self
-                    .tables
-                    .iter()
-                    .filter(|t| t.threshold <= outcome.frontier)
-                    .map(|t| t.output)
-                    .collect(),
-                ErrorScope::Table(id) => match self.tables.iter().find(|t| t.id() == id) {
-                    Some(table) => vec![table.output],
-                    None => {
-                        return Err(SdkError::Bug(ConnectorError::internal(format!(
-                            "definite error for unknown {id:?}: {error}"
-                        ))));
-                    }
-                },
+            let served = self.tables.iter().map(|t| (t.id(), t.threshold));
+            let (sealed, error) = match session::classify(error, outcome.frontier, served) {
+                Verdict::Retry(error) => return Err(SdkError::Transient(error)),
+                Verdict::Bug(error) => return Err(SdkError::Bug(error)),
+                Verdict::Seal { tables, error } => (tables, error),
             };
             let at = MzOffset::from(outcome.frontier.0);
-            for output in sealed {
-                self.events.seal(output, at, &error);
+            for table in self.tables.iter().filter(|t| sealed.contains(&t.id())) {
+                self.events.seal(table.output, at, &error);
             }
             let interrupted = outcome
                 .started_snapshots

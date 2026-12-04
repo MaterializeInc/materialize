@@ -483,6 +483,26 @@ async fn definite_errors_stop_the_table() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn a_source_error_before_the_stream_spares_tables_that_start_later() {
+    let tables = vec![upsert_table("a"), upsert_table("b")];
+    let mut connector = Scripted::new(tables.clone(), vec![], vec![]);
+    connector.revalidate_fails = Some((
+        0,
+        ConnectorError::definite("the start is outside the retention"),
+    ));
+    let mut driver = driver(&connector, &tables[..1], Offset(10));
+    driver
+        .add_table(reader_table(1, &tables[1]), Offset(50))
+        .unwrap();
+    assert!(matches!(
+        driver.run(Until::Frontier(Offset(100))).await,
+        Err(RunError::Definite(_))
+    ));
+    assert!(driver.error(TableId(0)).is_some());
+    assert!(driver.error(TableId(1)).is_none());
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn transient_errors_retry_up_to_the_limit() {
     let tables = vec![upsert_table("t")];
     let connector = Scripted::new(

@@ -36,13 +36,14 @@ use crate::catalog::{ChangeShape, Column};
 use crate::config::Config;
 use crate::connector::{OpenRequest, ReaderTable, SourceConnector};
 use crate::context::ConnectorContext;
-use crate::error::{ConnectorError, ErrorKind, ErrorScope};
+use crate::error::{ConnectorError, ErrorKind};
 use crate::offset::Offset;
 use crate::order::OrderedValues;
 use crate::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
     TableId,
 };
+use crate::session::{self, Verdict};
 use crate::spec::OptionScope;
 use crate::testkit::PermissiveContext;
 use crate::testkit::faults::FaultPlan;
@@ -206,6 +207,7 @@ impl<'a> Driver<'a> {
             tables: BTreeMap::new(),
             frontiers: vec![],
             trace: vec![],
+            served: BTreeMap::new(),
             stream_frontier: Offset(0),
             calls: 0,
             stop: Stop::Never,
@@ -363,15 +365,18 @@ impl<'a> Driver<'a> {
                 }
                 SessionEnd::Error(error) => {
                     core.trace.push(Event::Error(error.clone()));
-                    match error.kind() {
-                        ErrorKind::Definite => {
-                            core.record_definite(&error);
+                    let served = core.served.iter().map(|(table, start)| (*table, *start));
+                    match session::classify(error, core.stream_frontier, served) {
+                        Verdict::Seal { tables, error } => {
+                            for table in tables {
+                                let table = core.tables.get_mut(&table).expect("served table");
+                                table.error.get_or_insert_with(|| error.clone());
+                            }
                             return Err(RunError::Definite(error));
                         }
-                        ErrorKind::Internal => return Err(RunError::Internal(error)),
-                        ErrorKind::Transient => {}
+                        Verdict::Bug(error) => return Err(RunError::Internal(error)),
+                        Verdict::Retry(error) => report.transient_errors.push(error),
                     }
-                    report.transient_errors.push(error);
                     if report.transient_errors.len() > self.options.max_retries {
                         return Err(RunError::RetriesExhausted(report.transient_errors.clone()));
                     }
@@ -382,8 +387,8 @@ impl<'a> Driver<'a> {
 
     /// Opens one reader and drives it until it stops or fails.
     async fn session(&mut self, until: &mut Until) -> SessionEnd {
-        let (request, requested, from, thresholds) = {
-            let core = lock(&self.core);
+        let (request, requested, from) = {
+            let mut core = lock(&self.core);
             let live: Vec<&TableState> =
                 core.tables.values().filter(|t| t.error.is_none()).collect();
             if live.is_empty() {
@@ -397,15 +402,11 @@ impl<'a> Driver<'a> {
                     frontier: t.snapshot_frontier,
                 })
                 .collect();
-            let thresholds: BTreeMap<TableId, Offset> = live
+            let served: BTreeMap<TableId, Offset> = live
                 .iter()
                 .map(|t| (t.table.id, t.resume_frontier()))
                 .collect();
-            let from = thresholds
-                .values()
-                .copied()
-                .min()
-                .expect("live is not empty");
+            let from = served.values().copied().min().expect("live is not empty");
             let mut tables: Vec<ReaderTable> = live.iter().map(|t| t.table.clone()).collect();
             if self.opened % 2 == 1 {
                 tables.reverse();
@@ -417,7 +418,9 @@ impl<'a> Driver<'a> {
                 source: self.source.clone(),
                 tables,
             };
-            (request, requested, from, thresholds)
+            core.served = served;
+            core.stream_frontier = from;
+            (request, requested, from)
         };
 
         let reader = match self.connector.open(request.clone()).await {
@@ -454,7 +457,6 @@ impl<'a> Driver<'a> {
             core: Arc::clone(&self.core),
             checker: ChangeChecker::new(&request.tables, from),
             schemas: Schemas::new(&request.tables),
-            thresholds,
         };
         let reader: &dyn SourceReader = &*reader;
         let snapshot = async {
@@ -611,7 +613,10 @@ struct Core {
     tables: BTreeMap<TableId, TableState>,
     frontiers: Vec<Offset>,
     trace: Vec<Event>,
-    /// The current stream's [`ChangeChecker::frontier`].
+    /// The tables of the current reader, each with the offset its changes start at.
+    served: BTreeMap<TableId, Offset>,
+    /// The current reader's [`ChangeChecker::frontier`]. Until its stream runs, that is the
+    /// offset the stream starts from.
     stream_frontier: Offset,
     /// Writer calls accepted in the current run.
     calls: u64,
@@ -653,7 +658,6 @@ impl Core {
             from,
             snapshot: requested.to_vec(),
         });
-        self.stream_frontier = from;
         self.stop = match until {
             Until::Frontier(frontier) => Stop::Frontier(frontier),
             Until::WriterCalls(calls) => Stop::Calls(calls),
@@ -707,20 +711,6 @@ impl Core {
             Stop::Frontier(frontier) => self.frontier() >= frontier,
             Stop::Calls(calls) => self.calls >= calls,
         };
-    }
-
-    fn record_definite(&mut self, error: &ConnectorError) {
-        let reached = self.stream_frontier;
-        for (id, table) in &mut self.tables {
-            let affected = match error.scope() {
-                // See `ErrorScope::Source` for the tables it spares.
-                ErrorScope::Source => table.resume_frontier() <= reached,
-                ErrorScope::Table(t) => t == *id,
-            };
-            if affected && table.error.is_none() {
-                table.error = Some(error.clone());
-            }
-        }
     }
 
     /// Records a writer call that its checker judged. Every call after a violation fails with it,
@@ -1158,7 +1148,6 @@ struct ChangeSink {
     core: Arc<Mutex<Core>>,
     checker: ChangeChecker,
     schemas: Schemas,
-    thresholds: BTreeMap<TableId, Offset>,
 }
 
 #[async_trait]
@@ -1184,7 +1173,7 @@ impl ChangeWriter for ChangeSink {
         let mut core = lock(&self.core);
         core.accept(checked, Event::Changes(offset, changes.len()))?;
         for change in changes {
-            if offset < self.thresholds[&change.table] || core.table(change.table).error.is_some() {
+            if offset < core.served[&change.table] || core.table(change.table).error.is_some() {
                 continue;
             }
             match self.schemas.project(change.table, change.kind) {
