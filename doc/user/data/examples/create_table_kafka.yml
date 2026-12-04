@@ -97,8 +97,6 @@
         to use in the source. Applies to both the key and value.
     - name: "`<glue_connection_name>` (**SCHEMA NAME** `'<schema_name>'`)"
       description: |
-        **Private preview.** This feature is under active development.
-
         Decode Avro messages using a schema managed in AWS Glue Schema
         Registry. `<glue_connection_name>` is the [AWS Glue Schema Registry
         connection](/sql/create-connection/#aws-glue-schema-registry), and

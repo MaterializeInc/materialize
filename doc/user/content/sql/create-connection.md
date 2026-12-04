@@ -621,8 +621,6 @@ CREATE CONNECTION csr_ssh TO CONFLUENT SCHEMA REGISTRY (
 
 ### AWS Glue Schema Registry
 
-{{< public-preview />}}
-
 An AWS Glue Schema Registry connection establishes a link to an [AWS Glue Schema
 Registry]. You can use AWS Glue Schema Registry connections in the `FORMAT`
 clause of [`CREATE SOURCE`] statements to decode Avro-encoded messages, and of
@@ -975,8 +973,6 @@ whether or not the parameter is set.
 
 ### SQL Server
 
-{{< private-preview />}}
-
 A SQL Server connection establishes a link to a single database of a
 [SQL Server] instance. You can use SQL Server connections to create [sources](/sql/create-source/sql-server).
 
@@ -999,8 +995,6 @@ CREATE CONNECTION sqlserver_connection TO SQL SERVER (
 ```
 
 ### Iceberg Catalog
-
-{{< public-preview />}}
 
 An Iceberg catalog connection establishes a link to an [Apache Iceberg](https://iceberg.apache.org/)
 catalog. You can use Iceberg catalog connections to create [Iceberg sinks](/sql/create-sink/iceberg).
@@ -1030,8 +1024,6 @@ Materialize supports the following catalog type and destination combinations:
 {{< /tab >}}
 {{< tab "Iceberg REST catalog" >}}
 
-{{< public-preview />}}
-
 {{% include-syntax file="examples/create_connection" example="syntax-iceberg-catalog-rest" %}}
 
 {{< /tab >}}
@@ -1055,8 +1047,6 @@ example="example-iceberg-catalog-gcp-connection" %}}
 
 {{< /tab >}}
 {{< tab "Iceberg REST catalog" >}}
-
-{{< public-preview />}}
 
 {{% include-example file="examples/create_connection"
 example="example-iceberg-catalog-databricks-connection" %}}

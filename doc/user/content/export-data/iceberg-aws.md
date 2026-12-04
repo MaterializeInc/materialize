@@ -10,8 +10,6 @@ aliases:
   - /serve-results/sink/iceberg-aws/
 ---
 
-{{< public-preview />}}
-
 This guide walks you through the steps required to set up Iceberg sinks in
 Materialize Cloud.
 
