@@ -544,6 +544,41 @@ async fn replaced_upserts_do_not_count_toward_the_offset_limit() {
 
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
+async fn upserts_past_the_scan_limit_keep_the_last_change_per_key() {
+    let upstream = MockUpstream::new();
+    upstream.add_table(upsert_table());
+    let from = upstream.frontier();
+    let mut changes = vec![upsert(0, "a"), upsert(1, "a"), upsert(1, "z")];
+    changes.extend((2..20).map(|id| upsert(id, "a")));
+    changes.push(upsert(3, "b"));
+    changes.extend((10..30).map(|id| upsert(id, "c")));
+    let first = upstream.commit(&changes).unwrap();
+    let changes: Vec<_> = (0..17).map(|id| upsert(id, "e")).collect();
+    let second = upstream.commit(&changes).unwrap();
+    let tables = vec![plan(0, upsert_table(), from, false)];
+    let mut harness = Harness::start(&upstream, None, tables);
+
+    let events = harness
+        .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > second.0))
+        .await;
+    let mut expected: Vec<_> = (0..30)
+        .map(|id| {
+            let v = match id {
+                1 => "z",
+                3 => "b",
+                10.. => "c",
+                _ => "a",
+            };
+            (0, upsert_shown(id, v), first.0, 1)
+        })
+        .chain((0..17).map(|id| (0, upsert_shown(id, "e"), second.0, 1)))
+        .collect();
+    expected.sort();
+    assert_eq!(updates(&events), expected);
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
 async fn oversized_offset_stalls_the_source() {
     let upstream = MockUpstream::new();
     upstream.add_table(upsert_table());

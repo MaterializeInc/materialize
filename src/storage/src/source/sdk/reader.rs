@@ -55,8 +55,9 @@ use crate::source::types::{FuelSize, Probe, SourceMessage};
 /// The bytes of data the reader may send ahead of the operator.
 const MAX_IN_FLIGHT_BYTES: usize = 64 << 20;
 
-/// The most `Upsert` keys a stream writer keeps an index allocation for between offsets.
-const MAX_RETAINED_KEYS: usize = 4096;
+/// The most upserts to one export at one offset that a stream writer searches by scanning. Past
+/// this the writer indexes the export's upserts by key.
+const MAX_SCANNED_UPSERTS: usize = 16;
 
 /// An update to one export.
 pub(super) type Update = (Result<SourceMessage, DataflowError>, MzOffset, Diff);
@@ -722,9 +723,10 @@ struct ChangeOut<'a> {
     /// Buffered updates by export, in export order. An `Upsert` export holds only the last change
     /// to each key.
     buffered: Batches,
-    /// The position in its export's updates of each buffered `Upsert` change, by export and key.
+    /// The position in its export's updates of each buffered `Upsert` change, by export and key,
+    /// for exports with more than [`MAX_SCANNED_UPSERTS`] of them.
     upsert_positions: HashMap<(usize, Row), usize>,
-    /// The size of the buffered changes.
+    /// The size of the buffered changes and of their index.
     buffered_bytes: usize,
     max_offset_bytes: usize,
     /// Every change below this frontier has been sent.
@@ -804,9 +806,11 @@ impl<'a> ChangeOut<'a> {
     fn take_pending(&mut self) -> Batches {
         self.pending = None;
         self.buffered_bytes = 0;
+        let indexed = self.upsert_positions.len();
         self.upsert_positions.clear();
-        // Keeps the map's allocation for the next offset, but not one sized by a huge offset.
-        self.upsert_positions.shrink_to(MAX_RETAINED_KEYS);
+        // Keeps an allocation sized for offsets like this one, but not one sized by a huge offset
+        // for every small offset after it.
+        self.upsert_positions.shrink_to(indexed);
         std::mem::take(&mut self.buffered)
     }
 
@@ -856,17 +860,41 @@ impl<'a> ChangeOut<'a> {
             let updates = &mut self.buffered[index].1;
             if let Some(message) = upsert {
                 self.buffered_bytes += message.fuel_size();
-                let key = (output, message.key.clone());
+                let position = if updates.len() <= MAX_SCANNED_UPSERTS {
+                    let found = updates
+                        .iter()
+                        .position(|(m, _, _)| matches!(m, Ok(m) if m.key == message.key));
+                    if found.is_none() && updates.len() == MAX_SCANNED_UPSERTS {
+                        let keys = updates.iter().map(|(m, _, _)| match m {
+                            Ok(m) => &m.key,
+                            Err(_) => unreachable!(
+                                "the checker admits only upserts and deletes to an Upsert table"
+                            ),
+                        });
+                        for (position, key) in keys.chain([&message.key]).enumerate() {
+                            self.buffered_bytes += index_entry_bytes(key);
+                            self.upsert_positions
+                                .insert((output, key.clone()), position);
+                        }
+                    }
+                    found
+                } else {
+                    match self.upsert_positions.entry((output, message.key.clone())) {
+                        Entry::Occupied(position) => Some(*position.get()),
+                        Entry::Vacant(position) => {
+                            self.buffered_bytes += index_entry_bytes(&position.key().1);
+                            position.insert(updates.len());
+                            None
+                        }
+                    }
+                };
                 let update = (Ok(message), time, Diff::ONE);
-                match self.upsert_positions.entry(key) {
-                    Entry::Occupied(position) => {
-                        let replaced = std::mem::replace(&mut updates[*position.get()], update);
+                match position {
+                    Some(position) => {
+                        let replaced = std::mem::replace(&mut updates[position], update);
                         self.buffered_bytes -= replaced.0.fuel_size();
                     }
-                    Entry::Vacant(position) => {
-                        position.insert(updates.len());
-                        updates.push(update);
-                    }
+                    None => updates.push(update),
                 }
             }
             if let Some(update) = differential {
@@ -887,6 +915,11 @@ impl<'a> ChangeOut<'a> {
         }
         Ok(())
     }
+}
+
+/// The size of the index entry for an upsert with `key`.
+fn index_entry_bytes(key: &Row) -> usize {
+    key.byte_len() + 2 * std::mem::size_of::<usize>()
 }
 
 #[async_trait]
