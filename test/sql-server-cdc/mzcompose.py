@@ -16,6 +16,8 @@ import os
 import pathlib
 import random
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from textwrap import dedent
 
 from materialize import MZ_ROOT, buildkite
@@ -24,6 +26,7 @@ from materialize.mzcompose.composition import (
     Service,
     WorkflowArgumentParser,
 )
+from materialize.mzcompose.services.clusterd import Clusterd
 from materialize.mzcompose.services.materialized import Materialized
 from materialize.mzcompose.services.mz import Mz
 from materialize.mzcompose.services.sql_server import SqlServer
@@ -42,6 +45,7 @@ SERVICES = [
     ),
     Testdrive(),
     TestCerts(),
+    Clusterd(name="clusterd1"),
     Toxiproxy(),
     SqlServer(
         volumes_extra=[
@@ -398,6 +402,89 @@ def workflow_snapshot_consistency(
             {update_rows} {update_id_offset} {update_rows + update_id_offset - 1}
             """),
     )
+
+
+@contextmanager
+def _snapshot_freshness(
+    c: Composition, failpoint: str, testdrive: Testdrive = Testdrive()
+) -> Iterator[list[str]]:
+    """Runs the setup and add-tables phases of `snapshot-freshness/` against an
+    unorchestrated storage replica that has `failpoint` set. Yields the
+    testdrive arguments for the phases that follow."""
+    # Start with a fresh state
+    for service in ("sql-server", "materialized", "clusterd1"):
+        c.kill(service)
+        c.rm(service)
+
+    args = [
+        f"--var=default-sql-server-user={SqlServer.DEFAULT_USER}",
+        f"--var=default-sql-server-password={SqlServer.DEFAULT_SA_PASSWORD}",
+    ]
+    try:
+        with c.override(
+            SqlServer(),
+            Materialized(support_external_clusterd=True),
+            testdrive,
+            Clusterd(
+                name="clusterd1",
+                environment_extra=[f"FAILPOINTS={failpoint}"],
+                workers=4,
+            ),
+        ):
+            c.up("materialized", "sql-server")
+            # Removing the containers keeps the catalog. A replica left there by
+            # an earlier run would configure `clusterd1` on startup, and the
+            # replica that the setup phase creates would then halt it.
+            c.sql("DROP CLUSTER IF EXISTS storage CASCADE")
+            c.up("clusterd1")
+
+            # Only the setup phase resets Materialize. The later phases build on
+            # the objects it creates.
+            c.run_testdrive_files(*args, "snapshot-freshness/01-setup.td")
+            args.insert(0, "--no-reset")
+            c.run_testdrive_files(*args, "snapshot-freshness/02-add-tables.td")
+            yield args
+    finally:
+        for service in ("clusterd1", "sql-server"):
+            c.kill(service)
+            c.rm(service)
+
+
+def workflow_snapshot_freshness(c: Composition) -> None:
+    """Test that already hydrated tables of a SQL Server source keep ingesting
+    CDC while a newly added table's snapshot runs, and that a table added
+    alongside completes its own snapshot without waiting. The new table's
+    snapshot is held with the sql_server_snapshot_pause failpoint. The held
+    table is also dropped and added again while its snapshot is held."""
+
+    with _snapshot_freshness(c, "sql_server_snapshot_pause=return(t_paused)") as args:
+        c.run_testdrive_files(*args, "snapshot-freshness/03-drop-held.td")
+        with c.override(
+            # turn off the failpoint
+            Clusterd(name="clusterd1", workers=4)
+        ):
+            c.up("clusterd1")
+            c.run_testdrive_files(*args, "snapshot-freshness/04-verify.td")
+
+
+def workflow_snapshot_freshness_release(c: Composition) -> None:
+    """Test that a SQL Server table whose snapshot is held while CDC streams
+    into it converges once the hold lifts within the same dataflow incarnation.
+    What commits is the snapshot plus the updates the persist sink staged behind
+    the held frontier, not a re-run snapshot. The hold is timed with the
+    sql_server_snapshot_pause failpoint, long enough for the staging assertions
+    of the shared add-tables phase and the release phase to run against a
+    frontier that is still held. SQL Server CDC surfaces a change only after
+    its capture job polls, so the hold is longer than the MySQL equivalent."""
+
+    with _snapshot_freshness(
+        c,
+        "sql_server_snapshot_pause=return(t_paused:90000)",
+        # The release waits out the hold. After that the shard upper waits for
+        # the frontier to pass the ceiling the sink committed ahead of it.
+        Testdrive(default_timeout="180s"),
+    ) as args:
+        c.run_testdrive_files(*args, "snapshot-freshness/05-release.td")
 
 
 def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None:
