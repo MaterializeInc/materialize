@@ -1440,8 +1440,11 @@ impl PgwireBalancer {
             let nread =
                 netio::read_exact_or_eof(&mut mz_stream, &mut maybe_ssl_request_response).await?;
             if nread == 1 && maybe_ssl_request_response == [ACCEPT_SSL_ENCRYPTION] {
-                // do a TLS handshake
-                let mut ssl = internal_tls.configure()?.into_ssl(&envd_addr.to_string())?;
+                // do a TLS handshake. A bare IP sends no SNI. rustls servers abort the
+                // handshake on an "ip:port" SNI, since it is not a valid DNS name.
+                let mut ssl = internal_tls
+                    .configure()?
+                    .into_ssl(&envd_addr.ip().to_string())?;
                 ssl.set_connect_state();
                 Conn::Ssl(TlsStream::Openssl(SslStream::new(ssl, mz_stream)?))
             } else {
@@ -2004,7 +2007,7 @@ impl mz_server_core::Server for HttpsBalancer {
                         // do a TLS handshake
                         let mut ssl = internal_tls
                             .configure()?
-                            .into_ssl(&resolved.addr.to_string())?;
+                            .into_ssl(&resolved.addr.ip().to_string())?;
                         ssl.set_connect_state();
                         Conn::Ssl(TlsStream::Openssl(SslStream::new(ssl, mz_stream)?))
                     } else {
