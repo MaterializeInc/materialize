@@ -348,8 +348,6 @@ def encode_row(columns: Sequence[Column], row: Row) -> pb.Row:
         raise ValueError(f"{len(row)} values for {len(columns)} columns")
     values = []
     for column, value in zip(columns, row, strict=True):
-        if value is None and not column.nullable:
-            raise ValueError(f"column {column.name}: null in a non-nullable column")
         try:
             values.append(encode_value(column.type, value))
         except ValueError as e:

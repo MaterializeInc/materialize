@@ -210,11 +210,10 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
                 )
 
             def make(emit: Callable[[pb.SnapshotResponse], Awaitable[None]]):
-                writer = SnapshotWriter(tables, requested, emit)
+                writer = SnapshotWriter(tables, emit)
 
                 async def work() -> None:
                     await kept.call(lambda r: r.snapshot(requested, writer))
-                    writer.returned()
 
                 return writer, work
 
@@ -233,7 +232,7 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
             tables = {t.id: t for t in kept.request.tables}
 
             def make(emit: Callable[[pb.StreamResponse], Awaitable[None]]):
-                writer = ChangeWriter(tables, request.from_frontier, emit)
+                writer = ChangeWriter(tables, emit)
 
                 async def work() -> None:
                     end = await kept.call(

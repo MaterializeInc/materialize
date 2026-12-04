@@ -73,11 +73,9 @@ class ConnectorError(Exception):
 
 
 class ContractViolation(Exception):
-    """A writer call that breaks the contract, caught by the SDK before it
-    reaches Materialize.
+    """A writer call the SDK cannot encode, such as a value that does not fit
+    its column or a row over the protocol's message limit.
 
-    Materialize checks every event itself. The SDK catches the obvious
-    violations early so that they fail where the connector made them. A
-    connector must not catch it: the call ends with an internal error, and
+    A connector must not catch it: the call ends with an internal error, and
     Materialize retries the reader until a fixed connector is deployed.
     """
