@@ -186,7 +186,7 @@ pub async fn reconcile_named_object(
 }
 
 /// Reconcile grants for a single object against `live`, its state in the
-/// catalog: apply desired grants it does not hold yet, revoke stale ones.
+/// catalog: apply desired grants, revoke stale ones.
 ///
 /// Revocations are the set difference (current - desired - default privileges).
 pub async fn reconcile(
@@ -196,10 +196,10 @@ pub async fn reconcile(
     kind: &GrantObjectKind,
     live: &ObjectState,
 ) -> Result<(), CliError> {
+    // Every GRANT runs, even one that `live` shows as held: an apply that
+    // overlaps this one can revoke it after `live` was read.
     for grant in grants {
-        if !is_held(grant, &live.grants, kind.all_privileges()) {
-            executor.execute_sql(grant).await?;
-        }
+        executor.execute_sql(grant).await?;
     }
     let protected: BTreeSet<_> = live
         .default_privileges
@@ -212,35 +212,6 @@ pub async fn reconcile(
     execute_revocations(executor, &revocations, kind.label(), obj_id).await
 }
 
-/// The privileges `grant` names, with `ALL` expanded to `all_privileges`.
-fn granted_privileges(
-    grant: &GrantPrivilegesStatement<Raw>,
-    all_privileges: &[&str],
-) -> Vec<String> {
-    match &grant.privileges {
-        PrivilegeSpecification::All => all_privileges.iter().map(|p| p.to_string()).collect(),
-        PrivilegeSpecification::Privileges(privs) => privs.iter().map(|p| p.to_string()).collect(),
-    }
-}
-
-/// Whether every role in `grant` already holds every privilege it names.
-fn is_held(
-    grant: &GrantPrivilegesStatement<Raw>,
-    current: &[ObjectGrant],
-    all_privileges: &[&str],
-) -> bool {
-    let privs = granted_privileges(grant, all_privileges);
-    // Role names compare case-sensitively, unlike in `desired_grants`: a
-    // case-folded match would skip a GRANT to a role that lacks it.
-    grant.roles.iter().all(|role| {
-        privs.iter().all(|p| {
-            current
-                .iter()
-                .any(|g| g.grantee == role.as_str() && g.privilege_type.eq_ignore_ascii_case(p))
-        })
-    })
-}
-
 /// Extract `(grantee, privilege_type)` pairs from parsed GRANT statements.
 ///
 /// Expands `ALL` privileges based on `all_privileges` (the set of privileges
@@ -251,7 +222,12 @@ pub fn desired_grants(
 ) -> BTreeSet<(String, String)> {
     let mut result = BTreeSet::new();
     for grant in grants {
-        let privs = granted_privileges(grant, all_privileges);
+        let privs: Vec<String> = match &grant.privileges {
+            PrivilegeSpecification::All => all_privileges.iter().map(|p| p.to_string()).collect(),
+            PrivilegeSpecification::Privileges(privs) => {
+                privs.iter().map(|p| p.to_string()).collect()
+            }
+        };
         for role in &grant.roles {
             let role_name = role.as_str().to_lowercase();
             for priv_name in &privs {
@@ -502,36 +478,6 @@ mod tests {
         assert!(result.contains(&("admin".to_string(), "INSERT".to_string())));
         assert!(result.contains(&("admin".to_string(), "UPDATE".to_string())));
         assert!(result.contains(&("admin".to_string(), "DELETE".to_string())));
-    }
-
-    #[mz_ore::test]
-    fn test_is_held() {
-        let current = vec![
-            make_object_grant("reader", "SELECT"),
-            make_object_grant("writer", "SELECT"),
-            make_object_grant("writer", "insert"),
-            make_object_grant("admin", "SELECT"),
-            make_object_grant("admin", "INSERT"),
-            make_object_grant("admin", "UPDATE"),
-            make_object_grant("admin", "DELETE"),
-        ];
-        let held = |sql| {
-            is_held(
-                &parse_grant(sql),
-                &current,
-                GrantObjectKind::Table.all_privileges(),
-            )
-        };
-
-        assert!(held("GRANT SELECT ON TABLE db.s.t TO reader"));
-        assert!(held("GRANT SELECT, INSERT ON TABLE db.s.t TO writer"));
-        assert!(held("GRANT SELECT ON TABLE db.s.t TO reader, writer"));
-        assert!(held("GRANT ALL ON TABLE db.s.t TO admin"));
-        assert!(!held("GRANT INSERT ON TABLE db.s.t TO reader"));
-        assert!(!held("GRANT SELECT, UPDATE ON TABLE db.s.t TO writer"));
-        assert!(!held("GRANT SELECT ON TABLE db.s.t TO reader, other"));
-        assert!(!held("GRANT ALL ON TABLE db.s.t TO writer"));
-        assert!(!held("GRANT SELECT ON TABLE db.s.t TO \"Reader\""));
     }
 
     #[mz_ore::test]
