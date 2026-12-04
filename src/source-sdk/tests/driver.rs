@@ -377,6 +377,25 @@ async fn negative_counts_are_violations() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn upsert_snapshot_keys_are_distinct() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        vec![
+            Step::Start(0, 10),
+            Step::Rows(0, vec![row(1, "a"), row(2, "b")]),
+            Step::Rows(0, vec![row(1, "c")]),
+            Step::Finish(0),
+        ],
+        vec![],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    let violation = violation(driver.run(Until::Frontier(Offset(30))).await);
+    assert_eq!(violation.rule, Rule::DuplicateKey);
+    assert_eq!(violation.table, Some(TableId(0)));
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn retraction_before_insertion_within_an_offset_consolidates() {
     let tables = vec![differential_table("t")];
     let connector = Scripted::new(

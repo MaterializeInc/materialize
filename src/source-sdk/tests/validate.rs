@@ -317,22 +317,6 @@ fn snapshot_frontiers() {
 }
 
 #[test] // allow(test-attribute)
-fn snapshot_upsert_keys_are_distinct() {
-    let mut checker = snapshot();
-    checker.start(TableId(0), Offset(10)).unwrap();
-    checker.rows(TableId(0), &[row(1, "a")]).unwrap();
-    let violation = checker.rows(TableId(0), &[row(1, "b")]).unwrap_err();
-    assert_eq!(violation.rule, Rule::DuplicateKey);
-    assert_eq!(violation.table, Some(TableId(0)));
-
-    let mut unchecked = snapshot().skip_key_check();
-    unchecked.start(TableId(0), Offset(10)).unwrap();
-    unchecked
-        .rows(TableId(0), &[row(1, "a"), row(1, "b")])
-        .unwrap();
-}
-
-#[test] // allow(test-attribute)
 fn values_match_the_declared_schema() {
     let cases = [
         (Row(vec![Value::Int64(1)]), Rule::RowArity),

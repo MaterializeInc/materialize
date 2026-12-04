@@ -22,7 +22,7 @@
 //! tables a multiset whose counts must never go negative. Values are not converted, so the driver
 //! reports no row errors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
@@ -794,6 +794,23 @@ impl TableState {
         let ready = std::mem::replace(&mut self.pending, rest);
         let mut batches = BTreeMap::new();
         if let Some(snapshot) = self.snapshot.take() {
+            if let ChangeShape::Upsert { key } = &self.shape {
+                let mut keys = BTreeSet::new();
+                for row in &snapshot.rows {
+                    let ChangeKind::Upsert(row) = row else {
+                        unreachable!("snapshot rows of an Upsert table are upserts");
+                    };
+                    let values = OrderedValues(key.iter().map(|&i| row.0[i].clone()).collect());
+                    if let Some(duplicate) = keys.replace(values) {
+                        return Err(Violation::new(
+                            Rule::DuplicateKey,
+                            Some((self.desc.id, &self.desc.reference)),
+                            None,
+                            format!("key {:?} appears twice in the snapshot", duplicate.0),
+                        ));
+                    }
+                }
+            }
             batches.insert(Offset(0), snapshot.rows);
         }
         batches.extend(ready);

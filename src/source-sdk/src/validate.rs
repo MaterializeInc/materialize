@@ -27,7 +27,6 @@ use crate::catalog::{ChangeShape, Column, Discovery, TableRef};
 use crate::connector::ReaderTable;
 use crate::error::ConnectorError;
 use crate::offset::Offset;
-use crate::order::OrderedValues;
 use crate::reader::{Change, ChangeKind, SnapshotTable, TableId};
 use crate::types::{DataType, Key, Row, Value};
 
@@ -73,7 +72,8 @@ pub enum Rule {
     SnapshotFrontier,
     /// `snapshot` returned `Ok` before finishing every requested table.
     SnapshotUnfinished,
-    /// Two snapshot rows of an `Upsert` table share a key.
+    /// Two snapshot rows of an `Upsert` table share a key. Only the reference driver checks it,
+    /// because the check holds every key of the snapshot in memory.
     DuplicateKey,
     /// A change at offset 0, which Materialize reserves for snapshot data.
     OffsetZero,
@@ -445,14 +445,6 @@ impl Table {
         Ok(())
     }
 
-    /// The key of an `Upsert` row that passed [`Table::check_row`].
-    fn key_of(&self, row: &Row) -> Option<OrderedValues> {
-        let positions = self.key_positions.as_ref()?;
-        Some(OrderedValues(
-            positions.iter().map(|&p| row.0[p].clone()).collect(),
-        ))
-    }
-
     fn violation(
         &self,
         rule: Rule,
@@ -498,7 +490,6 @@ fn record(slot: &mut Option<Violation>, result: Result<(), Violation>) -> Result
 #[derive(Debug)]
 pub struct SnapshotChecker {
     tables: BTreeMap<TableId, SnapshotState>,
-    check_keys: bool,
     violation: Option<Violation>,
 }
 
@@ -507,7 +498,6 @@ struct SnapshotState {
     table: Table,
     requested: Offset,
     phase: Phase,
-    keys: BTreeSet<OrderedValues>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -532,22 +522,13 @@ impl SnapshotChecker {
                     table: Table::new(table),
                     requested: request.frontier,
                     phase: Phase::Waiting,
-                    keys: BTreeSet::new(),
                 },
             );
         }
         SnapshotChecker {
             tables: states,
-            check_keys: true,
             violation: None,
         }
-    }
-
-    /// Stops checking that `Upsert` snapshot rows have distinct keys. The check holds every key of
-    /// the snapshot in memory.
-    pub fn skip_key_check(mut self) -> Self {
-        self.check_keys = false;
-        self
     }
 
     /// The frontier `table`'s snapshot started at, once it has.
@@ -577,24 +558,12 @@ impl SnapshotChecker {
 
     pub fn rows(&mut self, table: TableId, rows: &[Row]) -> Result<(), Violation> {
         poisoned(&self.violation)?;
-        let check_keys = self.check_keys;
         let result = self.started(table, "rows").and_then(|state| {
             for row in rows {
                 state
                     .table
                     .check_row(row)
                     .map_err(|(rule, detail)| state.table.violation(rule, None, detail))?;
-                if check_keys
-                    && matches!(state.table.shape, ChangeShape::Upsert { .. })
-                    && let Some(key) = state.table.key_of(row)
-                    && let Some(duplicate) = state.keys.replace(key)
-                {
-                    return Err(state.table.violation(
-                        Rule::DuplicateKey,
-                        None,
-                        format!("key {:?} appears twice in the snapshot", duplicate.0),
-                    ));
-                }
             }
             Ok(())
         });
@@ -605,7 +574,6 @@ impl SnapshotChecker {
         poisoned(&self.violation)?;
         let result = self.started(table, "finish").map(|state| {
             state.phase = Phase::Finished;
-            state.keys.clear();
         });
         record(&mut self.violation, result)
     }

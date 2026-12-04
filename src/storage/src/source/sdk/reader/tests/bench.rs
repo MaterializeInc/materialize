@@ -346,7 +346,7 @@ fn bench_sdk_steps() {
                 frontier: Offset(1),
             }];
             let snapshot_checker = || {
-                let mut checker = SnapshotChecker::new(&reader_tables, &requests).skip_key_check();
+                let mut checker = SnapshotChecker::new(&reader_tables, &requests);
                 checker.start(TableId(0), Offset(1)).expect("valid");
                 checker
             };
