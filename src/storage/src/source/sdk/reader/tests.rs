@@ -355,6 +355,21 @@ async fn revalidation_seals_only_the_dropped_table() {
     assert_eq!(updates(&events), vec![(0, upsert_shown(2, "b"), at.0, 1)]);
 }
 
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn a_malformed_table_plan_is_not_blamed_on_the_connector() {
+    let mut table = differential_table();
+    table.reference = TableRef(vec![]);
+    let tables = vec![plan(0, table, Offset(1), false)];
+    let mut harness = Harness::start(&MockUpstream::new(), None, tables);
+
+    let events = harness.until(|e| matches!(e, Event::Failed(_))).await;
+    let Some(Event::Failed(SdkError::Transient(error))) = events.last() else {
+        panic!("expected a transient failure, got {:?}", events.last());
+    };
+    assert!(error.message().contains("Materialize planned"), "{error}");
+}
+
 /// A connector that counts its readers and only reports the upstream frontier through them,
 /// one offset further with every call.
 #[derive(Debug)]

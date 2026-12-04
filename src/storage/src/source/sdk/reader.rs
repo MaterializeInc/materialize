@@ -385,7 +385,10 @@ impl Reader {
             started_snapshots: vec![],
         };
         if let Err(violation) = validate::reader_tables(&reader_tables) {
-            return failed(violation.into());
+            // Materialize planned these tables, so the connector is not at fault.
+            return failed(ConnectorError::transient(format!(
+                "Materialize planned tables that break the source SDK contract: {violation}"
+            )));
         }
         let request = OpenRequest {
             context: Arc::clone(&self.context),

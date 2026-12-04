@@ -245,7 +245,8 @@ pub(crate) fn finish_options(
         }
         match &spec.default {
             Some(default) => {
-                // `ConnectorInfo::validate`, which the registry runs, admits only literal defaults.
+                // `ConnectorInfo::validate` admits only literal defaults. A test of
+                // `mz-source-connectors` runs it on every registered connector.
                 let default = SdkOptionValue::from_literal(default).ok_or_else(|| {
                     internal_err!(
                         "source connector option default of type {}",
