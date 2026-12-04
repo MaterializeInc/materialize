@@ -1789,6 +1789,99 @@ def workflow_test_sink_restart_after_drop(c: Composition) -> None:
     assert c.is_running("clusterd1"), "clusterd1 crashed"
 
 
+def workflow_kafka_sink_broker_move_snapshot(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """Reproduction: a Kafka sink moved to an empty Kafka cluster with ALTER
+    CONNECTION skips its snapshot if it restarts before its first commit there.
+
+    With --control the new cluster is reachable throughout, so the sink does
+    not restart and the snapshot arrives."""
+    parser.add_argument("--control", action="store_true")
+    args = parser.parse_args()
+
+    def wait_for(query: str, expected: str) -> None:
+        for _ in range(120):
+            rows = c.sql_query(query)
+            if rows and str(rows[0][0]) == expected:
+                return
+            time.sleep(1)
+        raise AssertionError(f"{query!r} never returned {expected!r}, got {rows}")
+
+    def topic_records(service: str) -> list[str]:
+        out = c.exec(
+            service,
+            "kafka-console-consumer",
+            "--bootstrap-server=localhost:9092",
+            "--topic=snk",
+            "--from-beginning",
+            "--isolation-level=read_committed",
+            "--timeout-ms=10000",
+            capture=True,
+            check=False,
+        ).stdout
+        return sorted(line for line in out.splitlines() if line.startswith("{"))
+
+    with c.override(Kafka(name="kafka2"), fail_on_new_service=False):
+        c.up("materialized", "kafka", "kafka2")
+
+        c.sql("""
+            CREATE CONNECTION kafka_conn
+              TO KAFKA (BROKER 'kafka:9092', SECURITY PROTOCOL PLAINTEXT);
+            CREATE TABLE t (a int);
+            INSERT INTO t VALUES (1), (2), (3);
+            CREATE SINK snk FROM t
+              INTO KAFKA CONNECTION kafka_conn (TOPIC 'snk')
+              FORMAT JSON ENVELOPE DEBEZIUM;
+            """)
+        committed = """
+            SELECT messages_committed FROM mz_internal.mz_sink_statistics st
+            JOIN mz_sinks s ON s.id = st.id WHERE s.name = 'snk'"""
+        wait_for(committed, "3")
+        print("old cluster:", topic_records("kafka"))
+
+        if not args.control:
+            c.kill("kafka2")
+
+        c.sql("""
+            ALTER CONNECTION kafka_conn SET (BROKER 'kafka2:9092')
+              WITH (VALIDATE = false);
+            """)
+
+        if not args.control:
+            # The sink cannot reach the new cluster, fails and restarts.
+            wait_for(
+                """
+                SELECT count(*) > 0 FROM mz_internal.mz_sink_status_history h
+                JOIN mz_sinks s ON s.id = h.sink_id
+                WHERE s.name = 'snk' AND h.status = 'stalled'""",
+                "True",
+            )
+            print(c.sql_query("""
+                SELECT h.occurred_at, h.status, h.error
+                FROM mz_internal.mz_sink_status_history h
+                JOIN mz_sinks s ON s.id = h.sink_id
+                WHERE s.name = 'snk' ORDER BY 1"""))
+            c.up("kafka2")
+
+        c.sql("INSERT INTO t VALUES (4)")
+        wait_for(
+            "SELECT status FROM mz_internal.mz_sink_statuses WHERE name = 'snk'",
+            "running",
+        )
+        # Rows 1 to 3 were committed to the old cluster. Only records written
+        # to the new cluster move the count past 3.
+        for _ in range(120):
+            records = topic_records("kafka2")
+            if records:
+                break
+            time.sleep(1)
+        time.sleep(5)
+        records = topic_records("kafka2")
+        print("new cluster:", records)
+        assert len(records) == 4, f"expected rows 1 to 4 on the new cluster: {records}"
+
+
 def workflow_test_bootstrap_vars(c: Composition) -> None:
     """Test default system vars values passed with a CLI option."""
 
