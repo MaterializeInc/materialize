@@ -36,7 +36,7 @@ The snapshot and the replication stream now run at the same time on the same rep
 
 {{< private-preview />}}
 
-You can now write user-defined functions with [`jq`](/sql/functions/jq/), which applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`. In SQL, per-row logic such as sorting, filtering, or deduplicating a list means unnesting the list, aggregating it back, and joining it to the original row, which keeps several arrangements in memory. `jq` does the same work in a single step with no extra state, which can significantly reduce memory usage. In real-world usage, replacing a recursive SQL implementation with `jq` cut memory usage from 44.75 GB to 5.87 GB, an 87% reduction.
+You can now write user-defined functions with [`jq`](/sql/functions/jq/), which applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`. In SQL, per-row logic such as sorting, filtering, or deduplicating a list means unnesting the list, aggregating it back, and joining it to the original row, which keeps several arrangements in memory. `jq` does the same work in a single step with no extra state, which can significantly reduce memory usage. In real-world usage, replacing a recursive SQL implementation with `jq` cut memory usage from 44.75 GB to 5.87 GB, an 87% reduction. It also cut hydration time by 30% and hydration CPU by about 13%, with no change to steady-state CPU.
 
 jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view. To get started, see [Write functions with jq](/transform-data/user-defined-functions/jq/).
 
