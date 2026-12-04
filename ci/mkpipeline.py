@@ -1449,11 +1449,12 @@ def add_cargo_test_dependency(
     """Cargo Test normally doesn't have to wait for the build to complete, but it requires a few images (debian-base, postgres), which are rarely changed. So only add a dependency when those images are not on Dockerhub yet."""
     if pipeline_name not in ("test", "nightly"):
         return
-    if ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test":
-        for step in steps(pipeline):
-            if step.get("id") == "cargo-test":
-                step["depends_on"] = "build-x86_64"
-        return
+
+    # cargo-test builds clusterd itself when its image isn't there yet, so on
+    # PRs don't wait for the build just for clusterd.
+    skip_clusterd = (
+        ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test"
+    )
 
     repo = mzbuild.Repository(
         Path("."),
@@ -1462,8 +1463,13 @@ def add_cargo_test_dependency(
         coverage=coverage,
         sanitizer=sanitizer,
     )
-    composition = Composition(repo, name="cargo-test")
-    deps = composition.dependencies
+    composition = Composition(repo, name="cargo-test", munge_services=False)
+    deps = repo.resolve_dependencies(
+        repo.images[config["mzbuild"]]
+        for config in composition.compose["services"].values()
+        if "mzbuild" in config
+        and not (skip_clusterd and config["mzbuild"] == "clusterd")
+    )
     if deps.check():
         # We already have the dependencies available, no need to add a build dependency
         return
