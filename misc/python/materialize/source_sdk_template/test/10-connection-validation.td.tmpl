@@ -7,16 +7,12 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-# Connection options, connection validation and the connector gate.
+# Connection options and connection validation. What every connector shares,
+# such as unknown and missing options and the connector gate, is tested once in
+# test/sqllogictest/source_connectors.slt.
 
 # TODO: create the upstream database this file connects to, and add a case for
 # each rule of validate_config and each failure check_connection reports.
-
-! CREATE CONNECTION c TO {{NAME}} ()
-contains:HOST
-
-! CREATE CONNECTION c TO {{NAME}} (HOST = '${arg.{{name}}-host}', NO SUCH OPTION = 'x')
-contains:NO SUCH OPTION
 
 ! CREATE CONNECTION c TO {{NAME}} (HOST = 'no-such-host:1')
 contains:no-such-host
@@ -24,24 +20,3 @@ contains:no-such-host
 > CREATE CONNECTION {{name}}_conn TO {{NAME}} (HOST = '${arg.{{name}}-host}')
 
 > VALIDATE CONNECTION {{name}}_conn
-
-> SELECT name, type FROM mz_connections WHERE name = '{{name}}_conn'
-{{name}}_conn {{name}}
-
-# Turning the connector off blocks new connections and sources.
-
-$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
-ALTER SYSTEM SET enabled_source_connectors = ''
-
-! CREATE CONNECTION c TO {{NAME}} (HOST = '${arg.{{name}}-host}')
-contains:{{name}}
-
-! CREATE SOURCE {{name}}_src FROM {{NAME}} CONNECTION {{name}}_conn
-contains:{{name}}
-
-$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
-ALTER SYSTEM SET enabled_source_connectors = '{{name}}'
-
-> CREATE SOURCE {{name}}_src FROM {{NAME}} CONNECTION {{name}}_conn
-
-> DROP CONNECTION {{name}}_conn CASCADE

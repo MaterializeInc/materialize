@@ -9,8 +9,8 @@
 
 //! The [`SourceConnector`] and [`SourceReader`] for {{display}}.
 //!
-//! Each method names the contract it must meet in a comment. The rustdoc of `mz-source-sdk` owns
-//! the full contract.
+//! The rustdoc of each trait method is its contract, and `doc/developer/source-sdk.md` gives the
+//! order to write them in.
 
 use std::sync::LazyLock;
 
@@ -38,14 +38,10 @@ fn connector_info() -> ConnectorInfo {
         name: "{{name}}".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         description: "TODO: one line for the documentation.".into(),
+        // TODO: keep each capability only if its documentation holds for this connector.
         capabilities: Capabilities::new()
-            // TODO: remove if `open` or `committed` changes upstream state.
             .read_only_safe()
-            // TODO: remove only if readers of one source on several replicas at once cost the
-            // upstream nothing extra, for example no extra replication slot or change stream.
             .prefers_single_replica(),
-        // Stored statements are re-planned against these specs at every boot, so add options
-        // only as optional or with a default, and never remove or retype one.
         connection_options: vec![
             OptionSpec::new(HOST, OptionType::Text, "TODO: describe the option for users.")
                 .required(),
@@ -69,8 +65,6 @@ impl SourceConnector for {{camel}}Connector {
     }
 
     fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> {
-        // Contract: rules across options only, with no I/O. Runs while planning, where secret
-        // options are present but empty, and not when stored statements are re-planned at boot.
         let _ = (scope, config);
         Ok(())
     }
@@ -80,8 +74,6 @@ impl SourceConnector for {{camel}}Connector {
         cx: &dyn ConnectorContext,
         connection: &Config,
     ) -> Result<(), ConnectorError> {
-        // Contract: reach the upstream and authenticate. The error goes to the user's statement,
-        // so give it a hint. Connect only to addresses `cx.check_address` returns.
         let _host: &str = connection.get(HOST)?;
         let _ = cx;
         Err(not_implemented("SourceConnector::check_connection"))
@@ -93,10 +85,6 @@ impl SourceConnector for {{camel}}Connector {
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError> {
-        // Contract: every table the reader can ingest correctly, with its columns, a change shape
-        // (`Upsert` on the upstream key where there is one) and versioned `Details`. Reject
-        // upstream settings the reader cannot handle, with a hint. List the columns and tables
-        // left out in `excluded_columns` and `unavailable`, with the reason.
         let _ = (cx, connection, source);
         Err(not_implemented("SourceConnector::discover"))
     }
@@ -107,38 +95,29 @@ impl SourceConnector for {{camel}}Connector {
         connection: &Config,
         source: &Config,
     ) -> Result<Offset, ConnectorError> {
-        // Contract: a frontier `U` such that every change with offset `< U` has committed
-        // upstream. Materialize pins it as the snapshot frontier of each new table. Read it from
-        // the upstream's clock, never the local one.
+        // NOTE: Read the frontier from the upstream's clock. The local clock can run ahead of
+        // what has committed upstream.
         let _ = (cx, connection, source);
         Err(not_implemented("SourceConnector::upstream_frontier"))
     }
 
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
-        // Contract: a fresh reader for `request.tables`, built on every restart and after every
-        // error. Output must not depend on the order of `request.tables`. Read only the columns
-        // in each table's `ingested`.
         // TODO: connect, and keep what the reader needs from `request`.
         let _ = request;
         Ok(Box::new({{camel}}Reader))
     }
 }
 
-/// Reads one source's tables. `committed` keeps its default unless the upstream must be told what
-/// Materialize has made durable, for example to release a replication slot.
+/// Reads one source's tables.
 struct {{camel}}Reader;
 
 #[async_trait]
 impl SourceReader for {{camel}}Reader {
     async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
-        // Contract: as `SourceConnector::upstream_frontier`, and `stream` must eventually report
-        // progress to at least this frontier, or the source stalls.
         Err(not_implemented("SourceReader::upstream_frontier"))
     }
 
     async fn revalidate(&self) -> Result<(), ConnectorError> {
-        // Contract: a definite error scoped to each table the upstream dropped, as the stream
-        // would report it. Called before every snapshot and stream, then on a timer.
         Err(not_implemented("SourceReader::revalidate"))
     }
 
@@ -147,10 +126,6 @@ impl SourceReader for {{camel}}Reader {
         tables: &[SnapshotTable],
         out: &mut dyn SnapshotWriter,
     ) -> Result<(), ConnectorError> {
-        // Contract: per table, `start(table, frontier)`, then `rows`, then `finish`. The rows are
-        // exactly the effect of every change with offset `< frontier`, so an upstream that reads
-        // as of an inclusive position reads at `frontier.prev()`. The rows of an `Upsert` table
-        // have distinct keys.
         let _ = (tables, out);
         Err(not_implemented("SourceReader::snapshot"))
     }
@@ -160,9 +135,6 @@ impl SourceReader for {{camel}}Reader {
         from: Offset,
         out: &mut dyn ChangeWriter,
     ) -> Result<StreamEnd, ConnectorError> {
-        // Contract: every change with offset `>= from`, one upstream transaction per offset,
-        // offsets never decreasing and never below the last progress, and `progress` even while
-        // the upstream is idle. Return `Ok` only when the upstream is gone for good.
         let _ = (from, out);
         Err(not_implemented("SourceReader::stream"))
     }

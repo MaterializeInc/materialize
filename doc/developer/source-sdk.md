@@ -58,9 +58,9 @@ snapshot history window before starting.
 
 `bin/new-source <name>` writes:
 
-- `src/source-<name>/`: `Cargo.toml`, `src/lib.rs`, `src/connector.rs` (every trait method, each
-  commented with its contract, an `OptionSpec` example), `tests/conformance.rs` (an `Upstream`
-  stub wired to `conformance::run_all`).
+- `src/source-<name>/`: `Cargo.toml`, `src/lib.rs`, `src/connector.rs` (a stub of every trait
+  method, whose rustdoc in `mz-source-sdk` is its contract, and an `OptionSpec` example),
+  `tests/conformance.rs` (an `Upstream` stub wired to `conformance::run_all`).
 - `test/<name>-cdc/`: `mzcompose.py` with `cdc`, `restart-clusterd` and `restart-materialized`
   workflows from `materialize.mzcompose.helpers.source_sdk`, which also starts Materialize with
   the connector enabled, `setup/setup.td` (checks the gate), connection and CDC `.td` files, and a
