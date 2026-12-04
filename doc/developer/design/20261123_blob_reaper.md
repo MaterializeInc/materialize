@@ -204,7 +204,38 @@ rollup at that seqno.[^add-rollup]
 [^add-rollup]: `add_rollup` refuses exactly those (`internal/state.rs:1433-1463`), and the oldest
 rollup only moves up, so once a rollup can't be added it never can, tombstoned or not.
 
-#### 6.4.2 Shards, case B: shard not in consensus
+#### 6.4.2 A fast path: a version floor
+
+Rule 1 is expensive because it requires walking every live state of `X` and fetching hollow runs.
+Parts from old writers have a cheaper test. A shard `X`'s *version floor* is the oldest of three
+versions:
+
+- the lowest `v` any live state of `X` names,
+- the lowest `v` that unapplied txns name (for a txn-wal data shard), and
+- `X`'s `applier_version`.
+
+Parts below the floor meet rules 1-3 by definition, so every `s<X>/n<v>/` with `v` below the floor
+can be deleted whole. Other keys are still judged by rules 1-3.
+
+Finding the floor from the parts takes the same walk as rule 1. If state tracked each run's lowest
+`v`, kept up to date by append and compaction, for every live seqno, the floor would be cheap to
+find.
+
+This fast path has limitations:
+
+- Leaks at or above the floor, including everything at the current version, still go through
+  rules 1-3.
+- The floor only rises when compaction rewrites the oldest live part. An idle shard's floor never
+  rises.
+- A large shard rarely rewrites its biggest batch, so its floor can lag many releases while each
+  release leaks parts above it. Forcing that compaction would rewrite live data to delete leaks.
+
+So this is an optimization on top of rules 1-3. With the floor in state, we can free every
+shard's old-version leaks from a single state read, while the full examination of state
+may run less often.
+often.
+
+#### 6.4.3 Shards, case B: shard not in consensus
 
 Every key under `s<X>/` is a candidate if every writer is gone: each part's `v`, and each rollup's
 writer version, is older than the oldest build still running. Rollup keys have no version, so the
@@ -220,7 +251,7 @@ older than the oldest running one means an upgrade has finished and those proces
 [^complete-consensus]: This assumes consensus is complete. A wrong or restored-from-backup
 consensus would make real shards look absent, but they would not be discoverable.
 
-#### 6.4.3 Leased
+#### 6.4.4 Leased
 
 The [leased blobs design](20261123_leased_blobs.md) decides when a lease's prefix may go; these rules apply it. The rules read the
 lease shard: a key under an `expired` lease is a candidate, and a key under a
