@@ -15,7 +15,6 @@
 //! and also looks for replaced tables (see [`crate::ddl_history`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 use mz_source_sdk::Offset;
 use mz_source_sdk::catalog::{Column, ExcludedColumn, UnavailableTable};
@@ -51,10 +50,6 @@ pub(crate) struct Discovered {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChangeStreamInfo {
     name: String,
-    value_capture_type: String,
-    /// The stream's `retention_period`. `None` when the option is unset and
-    /// the server default applies.
-    retention: Option<Duration>,
     /// The tables the stream tracks, by `(schema, table)`, or `None` for
     /// `FOR ALL`. A table maps to its tracked columns, or to `None` when the
     /// stream tracks all of them. Key columns are always tracked.
@@ -353,13 +348,8 @@ impl SpannerClient {
             fixes.push(self.dialect().alter_change_stream(stream, setting));
         };
         // OLD_AND_NEW_VALUES is the server default.
-        let value_capture_type = option("value_capture_type")
-            .unwrap_or("OLD_AND_NEW_VALUES")
-            .to_string();
-        if !matches!(
-            value_capture_type.as_str(),
-            "NEW_ROW" | "NEW_ROW_AND_OLD_VALUES"
-        ) {
+        let value_capture_type = option("value_capture_type").unwrap_or("OLD_AND_NEW_VALUES");
+        if !matches!(value_capture_type, "NEW_ROW" | "NEW_ROW_AND_OLD_VALUES") {
             problem(
                 format!(
                     "change stream {stream} uses {value_capture_type}; Materialize requires NEW_ROW"
@@ -449,16 +439,8 @@ impl SpannerClient {
             Some(tracked)
         };
 
-        let retention = option("retention_period")
-            .map(|r| {
-                parse_duration(r)
-                    .ok_or_else(|| Error::Protocol(format!("cannot parse retention_period {r:?}")))
-            })
-            .transpose()?;
         Ok(ChangeStreamInfo {
             name: stream.to_string(),
-            value_capture_type,
-            retention,
             tracked,
         })
     }
@@ -568,34 +550,9 @@ impl SpannerClient {
     }
 }
 
-/// Parses a retention period such as `36h` or `7d`.
-fn parse_duration(s: &str) -> Option<Duration> {
-    let s = s.trim();
-    let split = s.find(|c: char| !c.is_ascii_digit())?;
-    let (n, unit) = s.split_at(split);
-    let n: u64 = n.parse().ok()?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n.checked_mul(60)?,
-        "h" => n.checked_mul(3600)?,
-        "d" => n.checked_mul(86400)?,
-        _ => return None,
-    };
-    Some(Duration::from_secs(secs))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test] // allow(test-attribute)
-    fn retention_periods() {
-        assert_eq!(parse_duration("36h"), Some(Duration::from_secs(36 * 3600)));
-        assert_eq!(parse_duration("7d"), Some(Duration::from_secs(7 * 86400)));
-        assert_eq!(parse_duration("90m"), Some(Duration::from_secs(5400)));
-        assert_eq!(parse_duration("7"), None);
-        assert_eq!(parse_duration("1w"), None);
-    }
 
     #[test] // allow(test-attribute)
     fn track_statement_keeps_the_tables_already_tracked() {
@@ -608,8 +565,6 @@ mod tests {
         ]);
         let info = ChangeStreamInfo {
             name: "cs".into(),
-            value_capture_type: "NEW_ROW".into(),
-            retention: None,
             tracked: Some(tracked),
         };
         assert_eq!(
