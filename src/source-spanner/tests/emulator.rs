@@ -61,11 +61,6 @@ fn instance_id() -> &'static str {
     &INSTANCE
 }
 
-/// The frontier just past `offset`.
-fn next(offset: Offset) -> Offset {
-    Offset(offset.0 + 1)
-}
-
 /// The SQL dialect of a test database.
 #[derive(Clone, Copy)]
 enum Dialect {
@@ -438,7 +433,7 @@ async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
         ]))
         .await?;
     let last = db.exec(&s(&["UPDATE t1 SET b = 31 WHERE id = 3"])).await?;
-    let end = next(last);
+    let end = last.next();
     let expected = snapshot(&db, "cs", &tables, end).await?;
     assert!(
         expected[0].contains(&Row(vec![
@@ -502,7 +497,7 @@ async fn a_snapshot_of_many_tables_reads_every_row_of_each() -> anyhow::Result<(
             )
         })
         .collect();
-    let end = next(db.exec(&inserts).await?);
+    let end = db.exec(&inserts).await?.next();
 
     let contents = snapshot(&db, "cs", &tables, end).await?;
     for (i, contents) in contents.iter().enumerate() {
@@ -559,14 +554,14 @@ async fn multi_table_transactions_are_atomic() -> anyhow::Result<()> {
 
     let connector = SpannerConnector::with_options(options());
     let mut driver = new_driver(&connector, &db, "cs", &tables, start)?;
-    let end = next(insert_then_delete);
+    let end = insert_then_delete.next();
     run(&mut driver, Until::Frontier(end)).await?;
     // Each transaction is one `changes` call. The insert and delete of t2
     // row 2 in one transaction leave no change at all.
     assert_eq!(changes(&driver), [(commit, 3), (insert_then_delete, 1)]);
     let row = |id, a: &str| Row(vec![Value::Int64(id), Value::Text(a.into())]);
     assert_eq!(
-        contents_at(&driver, &tables, next(commit)),
+        contents_at(&driver, &tables, commit.next()),
         [
             vec![row(1, "third"), row(2, "x")],
             vec![row(1, "other table")]
@@ -636,18 +631,18 @@ async fn all_types_round_trip_through_snapshot_and_stream() -> anyhow::Result<()
 
     let connector = SpannerConnector::with_options(options());
     let mut driver = new_driver(&connector, &db, "cs", &tables, start)?;
-    run(&mut driver, Until::Frontier(next(update))).await?;
+    run(&mut driver, Until::Frontier(update.next())).await?;
     assert_eq!(changes(&driver), [(insert, 3), (update, 1)]);
     // Change records and snapshots encode values differently, and must
     // decode to the same rows.
     for offset in [insert, update] {
         assert_eq!(
-            contents_at(&driver, &tables, next(offset)),
-            snapshot(&db, "cs", &tables, next(offset)).await?,
+            contents_at(&driver, &tables, offset.next()),
+            snapshot(&db, "cs", &tables, offset.next()).await?,
             "at {offset}"
         );
     }
-    let rows = contents_at(&driver, &tables, next(update)).remove(0);
+    let rows = contents_at(&driver, &tables, update.next()).remove(0);
     let row1 = &rows
         .iter()
         .find(|r| r.0[0] == Value::Int64(1))
@@ -824,7 +819,7 @@ async fn postgres_dialect_round_trip() -> anyhow::Result<()> {
 
     let connector = SpannerConnector::with_options(options());
     let mut driver = new_driver(&connector, &db, "pcs", &tables, snapshot_frontier)?;
-    let end = next(last);
+    let end = last.next();
     run(&mut driver, Until::Frontier(end)).await?;
     assert_eq!(changes(&driver), [(insert, 2), (last, 1)]);
     let contents = contents_at(&driver, &tables, end);
@@ -943,7 +938,7 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
     let (commits, restarted) = tokio::join!(workload, restarts);
     let commits = commits?;
     let (mut driver, resumed_at) = restarted?;
-    let end = next(*commits.last().context("no commits")?);
+    let end = commits.last().context("no commits")?.next();
     run(&mut driver, Until::Frontier(end)).await?;
 
     // Exactly once: every commit applied once, and the result equals the
@@ -1045,7 +1040,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
             "INSERT INTO t (id, a, b, c) VALUES (1, 'x', 2, 'new')",
         ]))
         .await?;
-    run(&mut driver, Until::Frontier(next(added))).await?;
+    run(&mut driver, Until::Frontier(added.next())).await?;
     assert_eq!(
         driver.contents(t),
         vec![Row(vec![
@@ -1136,10 +1131,10 @@ async fn a_null_written_after_not_null_is_dropped_upstream_is_ingested() -> anyh
         Row(vec![Value::Int64(1), Value::Int64(10)]),
         Row(vec![Value::Int64(2), Value::Null]),
     ];
-    run(&mut driver, Until::Frontier(next(inserted))).await?;
+    run(&mut driver, Until::Frontier(inserted.next())).await?;
     assert_eq!(driver.contents(t), expected, "stream");
 
-    let snapshot = snapshot(&db, "mz_stream", &tables, next(inserted)).await?;
+    let snapshot = snapshot(&db, "mz_stream", &tables, inserted.next()).await?;
     assert_eq!(snapshot, vec![expected], "snapshot");
     Ok(())
 }

@@ -71,7 +71,8 @@ pub trait SourceConnector: Send + Sync + 'static {
     /// without opening a reader.
     ///
     /// Materialize records the result as the snapshot frontier of each table it creates, and
-    /// uses it for real-time recency.
+    /// uses it for real-time recency. When it creates tables, it calls this after
+    /// [`discover`](Self::discover), so every change discovery saw is below the frontier.
     async fn upstream_frontier(
         &self,
         cx: &dyn ConnectorContext,
