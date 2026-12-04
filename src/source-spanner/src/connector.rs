@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use google_cloud_gax::error::rpc::Code;
-use mz_source_sdk::catalog::{ChangeShape, Details, Discovery, TableDesc};
+use mz_source_sdk::catalog::{ChangeShape, Column, Details, Discovery, TableDesc};
 use mz_source_sdk::config::{Config, Secret};
 use mz_source_sdk::reader::{
     Change, ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd, TableId,
@@ -334,9 +334,23 @@ fn table_schema(dialect: Dialect, table: &ReaderTable) -> Result<TableSchema, Co
             table.desc.reference, table.desc.shape
         )));
     };
+    // NOTE: Spanner can drop a column's NOT NULL at any time, and change
+    // records do not carry nullability. Declaring a column non-nullable would
+    // make the first null after such a change a contract violation, which
+    // stalls every table of the source. Declared nullable, the null is an
+    // error for its row only.
+    let columns = table
+        .desc
+        .columns
+        .iter()
+        .map(|column| Column {
+            nullable: true,
+            ..column.clone()
+        })
+        .collect();
     Ok(TableSchema {
         reference: vec![details.schema, details.table],
-        columns: table.desc.columns.clone(),
+        columns,
         key: key.clone(),
     })
 }
@@ -626,9 +640,7 @@ impl SourceReader for SpannerReader {
             let idx = self.table(request.table)?;
             let table = &self.ingested[idx];
             out.start(request.table, request.frontier).await?;
-            if table.columns.len() < self.reader.tables()[idx].columns.len() {
-                out.schema(request.table, table.columns.clone()).await?;
-            }
+            out.schema(request.table, table.columns.clone()).await?;
             // The snapshot at frontier F holds every commit before F, which is
             // what a read at F - 1µs sees.
             if let Some(at) = request.frontier.0.checked_sub(1) {
@@ -658,6 +670,9 @@ impl SourceReader for SpannerReader {
                 .map_err(|e| reader_error(e, &self.ids))
         };
         let write = async {
+            for (idx, table) in self.reader.tables().iter().enumerate() {
+                out.schema(self.ids[idx], table.columns.clone()).await?;
+            }
             while let Some(event) = rx.recv().await {
                 match event {
                     Event::Schema { table, columns } => {
@@ -821,7 +836,14 @@ mod tests {
             options: Config::new(),
         };
         let schema = table_schema(Dialect::PostgreSql, &reader_table(named.clone())).unwrap();
-        assert_eq!(schema, discovered("music"));
+        let mut expected = discovered("music");
+        for column in &mut expected.columns {
+            column.nullable = true;
+        }
+        assert_eq!(
+            schema, expected,
+            "the reader declares every column nullable"
+        );
 
         let err = table_schema(Dialect::GoogleSql, &reader_table(named.clone())).unwrap_err();
         assert_eq!(

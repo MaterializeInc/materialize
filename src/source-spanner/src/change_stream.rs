@@ -111,9 +111,8 @@ impl Default for ChangeStreamOptions {
 pub(crate) enum Event {
     /// The table's tracked columns changed: rows of later changes to it
     /// follow `columns`, until the next `Schema` event for it. Rows start out
-    /// in the order of [`TableSchema::columns`]. Nullability is carried over
-    /// for known columns and reported as nullable for new ones, because
-    /// change records do not carry it.
+    /// in the order of [`TableSchema::columns`]. Every column is nullable,
+    /// because change records do not carry nullability.
     Schema { table: usize, columns: Vec<Column> },
     /// Changes committed at `offset`, in the order they apply. If records at
     /// one offset list different columns for a table, the offset's changes
@@ -432,17 +431,7 @@ fn redeclare(declared: &[Column], record: &[Column]) -> Option<Vec<Column>> {
     if same {
         return None;
     }
-    let columns = record
-        .iter()
-        .map(|r| Column {
-            nullable: declared
-                .iter()
-                .find(|d| d.name == r.name)
-                .is_none_or(|d| d.nullable),
-            ..r.clone()
-        })
-        .collect();
-    Some(columns)
+    Some(record.to_vec())
 }
 
 /// A partition that has not ended.
@@ -761,13 +750,7 @@ mod tests {
     fn table() -> TableSchema {
         TableSchema {
             reference: vec![String::new(), "t".into()],
-            columns: vec![
-                Column {
-                    nullable: false,
-                    ..column("id", DataType::Int64)
-                },
-                column("a", DataType::Text),
-            ],
+            columns: vec![column("id", DataType::Int64), column("a", DataType::Text)],
             key: vec![0],
         }
     }
@@ -899,18 +882,14 @@ mod tests {
     #[test] // allow(test-attribute)
     fn redeclares_only_on_name_or_type_changes() {
         let declared = table().columns;
-        let mut same = declared.clone();
-        same[0].nullable = true;
-        assert_eq!(redeclare(&declared, &same), None);
+        assert_eq!(redeclare(&declared, &declared), None);
 
         let added = vec![
             column("id", DataType::Int64),
             column("a", DataType::Text),
             column("b", DataType::Bytes),
         ];
-        let columns = redeclare(&declared, &added).unwrap();
-        assert_eq!(columns[..2], declared[..]);
-        assert_eq!(columns[2], added[2]);
+        assert_eq!(redeclare(&declared, &added), Some(added.clone()));
 
         let retyped = vec![column("id", DataType::Int64), column("a", DataType::Bytes)];
         assert_eq!(

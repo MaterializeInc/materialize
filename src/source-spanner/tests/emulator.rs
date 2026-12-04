@@ -1019,29 +1019,27 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     let err = driver.error(t).context("dropping column b made no error")?;
     assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
     assert_eq!(err.scope(), ErrorScope::Table(t), "{err}");
-    // Both column changes were declared, with the key's NOT NULL carried
-    // over.
-    let declared: Vec<Vec<_>> = driver
+    // Every session first declares the discovered columns, then each column
+    // change as its first record arrives. Every column is nullable.
+    let mut declared: Vec<Vec<_>> = driver
         .trace()
         .into_iter()
         .filter_map(|event| match event {
             Event::Schema(table, columns) if table == t => {
-                Some(columns.into_iter().map(|c| (c.name, c.nullable)).collect())
+                assert!(columns.iter().all(|c| c.nullable), "{columns:?}");
+                Some(columns.into_iter().map(|c| c.name).collect())
             }
             _ => None,
         })
         .collect();
-    let column = |name: &str, nullable| (name.to_string(), nullable);
+    declared.dedup();
     assert_eq!(
         declared,
         [
-            vec![
-                column("id", false),
-                column("a", true),
-                column("b", true),
-                column("c", true)
-            ],
-            vec![column("id", false), column("a", true), column("c", true)],
+            vec!["id", "a", "b"],
+            vec!["id", "a", "b", "c"],
+            vec!["id", "a", "b"],
+            vec!["id", "a", "c"]
         ]
     );
 
@@ -1071,6 +1069,45 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
             .is_some_and(|h| h.contains("Recreate change stream mz_stream")),
         "{err}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn a_null_written_after_not_null_is_dropped_upstream_is_ingested() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    let db = emulator
+        .database(
+            Dialect::GoogleSql,
+            &[
+                "CREATE TABLE t (id INT64 NOT NULL, v INT64 NOT NULL) PRIMARY KEY (id)",
+                "CREATE CHANGE STREAM mz_stream FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')",
+            ],
+        )
+        .await?;
+    let connector = SpannerConnector::with_options(options());
+    let tables = reader_tables(&connector, &db, "mz_stream", &[1]).await?;
+    let t = TableId(1);
+    assert!(tables[0].desc.columns.iter().all(|c| !c.nullable));
+
+    db.exec(&s(&["INSERT INTO t (id, v) VALUES (1, 10)"]))
+        .await?;
+    let frontier = upstream_frontier(&db, "mz_stream").await?;
+    let mut driver = new_driver(&connector, &db, "mz_stream", &tables, frontier)?;
+    run(&mut driver, Until::Frontier(frontier)).await?;
+
+    db.ddl(&["ALTER TABLE t ALTER COLUMN v INT64"]).await?;
+    let inserted = db.exec(&s(&["INSERT INTO t (id) VALUES (2)"])).await?;
+    let expected = vec![
+        Row(vec![Value::Int64(1), Value::Int64(10)]),
+        Row(vec![Value::Int64(2), Value::Null]),
+    ];
+    run(&mut driver, Until::Frontier(next(inserted))).await?;
+    assert_eq!(driver.contents(t), expected, "stream");
+
+    let snapshot = snapshot(&db, "mz_stream", &tables, next(inserted)).await?;
+    assert_eq!(snapshot, vec![expected], "snapshot");
     Ok(())
 }
 
