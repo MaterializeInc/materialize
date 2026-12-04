@@ -20,6 +20,7 @@
 #![cfg(not(miri))]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,20 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 const PROJECT: &str = "test-project";
-const INSTANCE: &str = "source-spanner-tests";
+// NOTE: The emulator caps an instance at 100 databases and the tests never drop theirs, so a
+// shared instance fails every test with "Too many databases" after about ten runs. Each test
+// process gets its own instance instead.
+static INSTANCE: LazyLock<String> = LazyLock::new(|| {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    format!("tests-{}-{}", std::process::id(), nanos % 1_000_000_000)
+});
+
+fn instance_id() -> &'static str {
+    &INSTANCE
+}
 
 /// The frontier just past `offset`.
 fn next(offset: Offset) -> Offset {
@@ -123,15 +137,15 @@ impl Emulator {
 
     async fn database(self, dialect: Dialect, ddl: &[&str]) -> anyhow::Result<TestDb> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let instance = format!("projects/{PROJECT}/instances/{INSTANCE}");
+        let instance = format!("projects/{PROJECT}/instances/{}", instance_id());
         // Creating an existing instance fails harmlessly.
         self.http
             .post(self.url(&format!("projects/{PROJECT}/instances")))
             .json(&json!({
-                "instanceId": INSTANCE,
+                "instanceId": instance_id(),
                 "instance": {
                     "config": format!("projects/{PROJECT}/instanceConfigs/emulator-config"),
-                    "displayName": INSTANCE,
+                    "displayName": instance_id(),
                     "nodeCount": 1,
                 },
             }))
@@ -164,7 +178,7 @@ impl Emulator {
 
         let client = SpannerClient::connect(&ConnectionConfig {
             project: PROJECT.into(),
-            instance: INSTANCE.into(),
+            instance: instance_id().into(),
             database: name.clone(),
             auth: Auth::Emulator {
                 host: self.grpc.clone(),
@@ -198,7 +212,8 @@ impl TestDb {
         }
         let e = &self.emulator;
         let path = format!(
-            "projects/{PROJECT}/instances/{INSTANCE}/databases/{}/ddl",
+            "projects/{PROJECT}/instances/{}/databases/{}/ddl",
+            instance_id(),
             self.name
         );
         let op: serde_json::Value = e
@@ -992,7 +1007,7 @@ impl TestDb {
     fn connection(&self) -> Config {
         let mut config = Config::new();
         config.insert("PROJECT", ConfigValue::Text(PROJECT.into()));
-        config.insert("INSTANCE", ConfigValue::Text(INSTANCE.into()));
+        config.insert("INSTANCE", ConfigValue::Text(instance_id().into()));
         config.insert("DATABASE", ConfigValue::Text(self.name.clone()));
         config.insert(
             "EMULATOR HOST",
