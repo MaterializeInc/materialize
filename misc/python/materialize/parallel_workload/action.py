@@ -102,6 +102,7 @@ from materialize.parallel_workload.database import (
     MAX_VIEWS,
     MAX_WEBHOOK_SOURCES,
     OCC_CONTENTION_EXHAUSTED_ERROR,
+    WIDENING_CAST,
     Cluster,
     ClusterReplica,
     Column,
@@ -1561,6 +1562,37 @@ def key_predicate(
     return f"{key} BETWEEN {lower} AND {upper}", lambda k: lower <= k <= upper
 
 
+def lookup_predicate(
+    rng: random.Random, expr: str, typ: str, values: list[int]
+) -> tuple[str, Callable[[int | None], bool]]:
+    """A random lookup on an integer expression from Table.lookup_exprs, as
+    SQL and as an equivalent Python function of the expression's value."""
+
+    def probe() -> int:
+        return rng.choice(values or [0]) + rng.choice([0, 0, 0, -1, 1])
+
+    kind = rng.randrange(4)
+    if kind == 0:
+        v = probe()
+        return f"{expr} = {v}", lambda x: x == v
+    if kind == 1:
+        vs = {probe() for _ in range(rng.randint(1, 5))}
+        return f"{expr} IN ({', '.join(map(str, vs))})", lambda x: x in vs
+    if kind == 2:
+        ors = [[probe() for _ in range(rng.randint(1, 2))] for _ in range(3)]
+        sql = " OR ".join(
+            "(" + " AND ".join(f"{expr} = {v}" for v in ands) + ")" for ands in ors
+        )
+        return sql, lambda x: any(all(x == v for v in ands) for ands in ors)
+    # Unless a == b the first branch is a contradiction, which literal
+    # constraints must also find through the extra cast.
+    a, b, c = probe(), probe(), probe()
+    return (
+        f"({expr} = {a} AND {expr}::{WIDENING_CAST[typ]} = {b}) OR {expr} = {c}",
+        lambda x: x == a == b or x == c,
+    )
+
+
 def run_tracked_write(
     exe: Executor,
     table: Table,
@@ -2235,6 +2267,19 @@ class SelectAction(Action):
             )
             check_ms("key lookup", query, expected)
 
+        def oracle_index_lookup() -> None:
+            # Prefer the indexed expressions, so the lookup can use an index.
+            expr, pos, typ = self.rng.choice(
+                table.lookup_indexes or table.lookup_exprs()
+            )
+            values = [row[pos] for row in table_rows if row[pos] is not None]
+            where, pred = lookup_predicate(self.rng, expr, typ, values)
+            expected = Counter(
+                _canon_row(row, columns) for row in table_rows if pred(row[pos])
+            )
+            query = f"SELECT {projection} FROM {table} WHERE {where}"
+            check_ms("index lookup", query, expected)
+
         def oracle_table_kw() -> None:
             # TABLE t returns raw (uncast) values; psycopg represents raw
             # intervals as timedelta, which the normalizer cannot compare, so
@@ -2297,6 +2342,7 @@ class SelectAction(Action):
             (oracle_wmr, False),
             (oracle_window_fns, True),
             (oracle_point_lookup, False),
+            (oracle_index_lookup, False),
             (oracle_table_kw, False),
             (oracle_prepared_bind, False),
             (oracle_repeat_read, False),

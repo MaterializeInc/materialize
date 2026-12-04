@@ -27,8 +27,10 @@ from materialize.data_ingest.data_type import (
     Boolean,
     Bytea,
     DataType,
+    Int,
     Jsonb,
     Long,
+    SmallInt,
     Text,
     TextTextMap,
 )
@@ -104,6 +106,14 @@ MAX_NETWORK_POLICIES = 30
 # oracles) rarely gets outrun: states are at most MAX_ROWS rows, so the
 # memory cost is negligible.
 MAX_TABLE_HISTORY = 150
+
+# Lossless cast of each integer type that lookup expressions evaluate to.
+WIDENING_CAST = {
+    "smallint": "int",
+    "int": "bigint",
+    "bigint": "numeric",
+    "numeric": "numeric",
+}
 
 MAX_INITIAL_DBS = 1
 MAX_INITIAL_SCHEMAS = 1
@@ -240,6 +250,7 @@ class Table(DBObject):
     version: int
     history: "deque[tuple[int, list[list[list[Any]]]]]"
     next_key: int
+    lookup_indexes: list[tuple[str, int, str]]
 
     def __init__(
         self, rng: random.Random, table_id: int, schema: Schema, temp: bool = False
@@ -255,6 +266,13 @@ class Table(DBObject):
             # Leading harness-managed key column, see KeyColumn. next_key is
             # guarded by self.lock like the rest of the tracking state.
             self.columns.insert(0, KeyColumn(Long, self))
+        self.lookup_indexes = []
+        if correctness() and not temp:
+            # Always index `key::int`: with the extra cast of lookup_predicate
+            # it forms a chain of two invertible casts, which index selection
+            # has to see through.
+            key_int, *others = self.lookup_exprs()
+            self.lookup_indexes = [key_int] + rng.sample(others, rng.randint(0, 2))
         self.next_key = 0
         self.num_rows = 0
         self.rename = 0
@@ -262,6 +280,20 @@ class Table(DBObject):
         self.version = 0
         self.pending_writer = None
         self.history = deque([(0, [[]])], maxlen=MAX_TABLE_HISTORY)
+
+    def lookup_exprs(self) -> list[tuple[str, int, str]]:
+        """Correctness mode: integer expressions to index and look up, as (SQL,
+        column position, SQL type). Every cast is lossless, keys stay far below
+        2^31, so an expression's value is its column's."""
+        key = self.columns[0].name(True)
+        exprs = [(f"{key}::int", 0, "int")]
+        for i, column in enumerate(self.columns):
+            if column.data_type in (SmallInt, Int, Long):
+                typ = column.data_type.name()
+                wider = WIDENING_CAST[typ]
+                exprs.append((column.name(True), i, typ))
+                exprs.append((f"{column.name(True)}::{wider}", i, wider))
+        return exprs
 
     def current_states(self) -> list[list[list[Any]]]:
         """The tracked candidate states after the last committed write. Caller
@@ -422,6 +454,8 @@ class Table(DBObject):
             f" quickstart WITH (REFRESH EVERY '5 seconds')"
             f" AS SELECT * FROM {self}"
         )
+        for expr, _, _ in self.lookup_indexes:
+            exe.execute(f"CREATE INDEX IN CLUSTER quickstart ON {self} ({expr})")
 
 
 class View(DBObject):
