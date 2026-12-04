@@ -124,6 +124,8 @@ struct Scripted {
     revalidate_fails: Option<(usize, ConnectorError)>,
     /// Ignores the errors writer calls return and runs the next step.
     swallows_errors: bool,
+    /// Fails every `committed` call with this error.
+    committed_fails: Option<ConnectorError>,
 }
 
 impl Scripted {
@@ -147,6 +149,7 @@ impl Scripted {
             revalidations: Arc::new(AtomicUsize::new(0)),
             revalidate_fails: None,
             swallows_errors: false,
+            committed_fails: None,
         }
     }
 }
@@ -194,6 +197,7 @@ impl SourceConnector for Scripted {
             revalidations: Arc::clone(&self.revalidations),
             revalidate_fails: self.revalidate_fails.clone(),
             swallows_errors: self.swallows_errors,
+            committed_fails: self.committed_fails.clone(),
         }))
     }
 }
@@ -205,6 +209,7 @@ struct ScriptedReader {
     revalidations: Arc<AtomicUsize>,
     revalidate_fails: Option<(usize, ConnectorError)>,
     swallows_errors: bool,
+    committed_fails: Option<ConnectorError>,
 }
 
 #[async_trait]
@@ -274,7 +279,10 @@ impl SourceReader for ScriptedReader {
 
     async fn committed(&self, frontier: Offset) -> Result<(), ConnectorError> {
         self.committed.lock().unwrap().push(frontier);
-        Ok(())
+        match &self.committed_fails {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -510,6 +518,31 @@ async fn committed_frontiers_never_decrease() {
     assert!(!committed.is_empty());
     assert!(committed.is_sorted(), "{committed:?}");
     assert!(*committed.last().unwrap() <= driver.frontier());
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn only_an_internal_committed_error_ends_the_run() {
+    let tables = vec![upsert_table("t")];
+    let run = async |error: ConnectorError| {
+        let mut connector = Scripted::new(
+            tables.clone(),
+            empty_snapshot(1),
+            vec![Step::Progress(25), Step::Progress(30)],
+        );
+        connector.committed_fails = Some(error);
+        let mut driver = driver(&connector, &tables, Offset(10));
+        let result = driver.run(Until::Frontier(Offset(30))).await;
+        assert!(!connector.committed.lock().unwrap().is_empty());
+        result
+    };
+    for error in [
+        ConnectorError::transient("the upstream is away"),
+        ConnectorError::definite("the slot is gone"),
+    ] {
+        run(error).await.unwrap();
+    }
+    let result = run(ConnectorError::internal("a bug")).await;
+    assert!(matches!(result, Err(RunError::Internal(_))), "{result:?}");
 }
 
 async fn seeded_mock(table: TableDesc, rows: i64) -> MockUpstream {

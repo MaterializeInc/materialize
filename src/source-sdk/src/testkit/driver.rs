@@ -525,7 +525,9 @@ async fn drive<'r>(
             && let Poll::Ready(result) = future.as_mut().poll(cx)
         {
             committed = None;
-            if let Err(error) = result {
+            if let Err(error) = result
+                && ends_session(&error)
+            {
                 return Poll::Ready(failed(core, error));
             }
         }
@@ -540,8 +542,10 @@ async fn drive<'r>(
             acknowledged = frontier;
             let mut future = reader.committed(frontier);
             match future.as_mut().poll(cx) {
-                Poll::Ready(Err(error)) => return Poll::Ready(failed(core, error)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) if ends_session(&error) => {
+                    return Poll::Ready(failed(core, error));
+                }
+                Poll::Ready(_) => {}
                 Poll::Pending => committed = Some(future),
             }
         }
@@ -556,6 +560,12 @@ async fn drive<'r>(
         Poll::Pending
     })
     .await
+}
+
+/// Whether an error from [`SourceReader::committed`] ends the session. Materialize only logs any
+/// other and acknowledges again at a later frontier.
+fn ends_session(error: &ConnectorError) -> bool {
+    error.kind() == ErrorKind::Internal
 }
 
 /// Classifies an error that ended a reader future. A violation a writer raised takes precedence
