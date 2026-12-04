@@ -244,6 +244,34 @@ impl OutputColumn {
             push_native(packer, &self.upstream_type, value)
         }
     }
+
+    /// As [`Self::push_value`], for a column of an `Upsert` key. A value that Materialize stores
+    /// truncated is invalid there, because truncation would merge distinct upstream keys.
+    #[inline]
+    pub fn push_key_value(
+        &self,
+        packer: &mut RowPacker,
+        value: &Value,
+        text: &mut String,
+    ) -> Result<(), ConvertError> {
+        if is_truncated(value) {
+            return Err(ConvertError::Invalid(
+                "a key value finer than a microsecond, which Materialize cannot store exactly"
+                    .into(),
+            ));
+        }
+        self.push_value(packer, value, text)
+    }
+}
+
+/// Whether [`convert_time`] or [`convert_timestamp`] drops part of `value`.
+fn is_truncated(value: &Value) -> bool {
+    match value {
+        Value::Time(time) => time.nanos % 1000 != 0,
+        Value::Timestamp(ts) | Value::TimestampTz(ts) => ts.nanos % 1000 != 0,
+        Value::Array(values) => values.iter().any(is_truncated),
+        _ => false,
+    }
 }
 
 fn push_native(packer: &mut RowPacker, ty: &DataType, value: &Value) -> Result<(), ConvertError> {

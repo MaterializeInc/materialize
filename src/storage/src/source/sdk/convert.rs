@@ -111,7 +111,7 @@ impl Converter {
                 row,
                 |index, column, value| match &mut key_values[index] {
                     Some(datum) => {
-                        column.push_value(&mut datum.packer(), value, text)?;
+                        column.push_key_value(&mut datum.packer(), value, text)?;
                         packer.extend_by_row(datum);
                         Ok(())
                     }
@@ -237,7 +237,7 @@ fn pack_key<'a>(
     let mut first_error = None;
     for (&index, value) in key_indices.iter().zip_eq(values) {
         let column = &projection.columns[index];
-        match column.push_value(&mut scratch.packer(), value, text) {
+        match column.push_key_value(&mut scratch.packer(), value, text) {
             Ok(()) => packer.extend_by_row(scratch),
             Err(ConvertError::Invalid(error)) => {
                 packer.push(Datum::String(&format!("{value:?}")));
@@ -263,7 +263,7 @@ fn mismatch(reference: &TableRef, column: &OutputColumn, value: &Value) -> Conne
 mod tests {
     use mz_source_sdk::Offset;
     use mz_source_sdk::catalog::{Details, TableDesc};
-    use mz_source_sdk::types::DataType;
+    use mz_source_sdk::types::{DataType, Timestamp};
 
     use super::*;
 
@@ -404,6 +404,39 @@ mod tests {
             "distinct upstream keys stay distinct"
         );
         assert!(matches!(upsert.value.iter().next(), Some(Datum::String(_))));
+    }
+
+    #[mz_ore::test]
+    fn keys_finer_than_a_microsecond_stay_distinct() {
+        let mut details = details(ChangeShape::Upsert { key: vec![0] }, &[]);
+        details.table.columns[0].ty = DataType::Timestamp;
+        let mut converter = Converter::new(TableId(0), &details).unwrap();
+        let at = |nanos| Value::Timestamp(Timestamp { seconds: 1, nanos });
+        let mut upsert = |key: Value| {
+            converter
+                .upsert(&sdk_row(vec![key, Value::Null, Value::Null]))
+                .unwrap()
+        };
+
+        let exact = upsert(at(1_000));
+        assert!(
+            matches!(exact.value.iter().next(), Some(Datum::List(_))),
+            "a key in whole microseconds converts: {:?}",
+            exact.value
+        );
+
+        let (first, second) = (upsert(at(1_001)), upsert(at(1_002)));
+        assert_ne!(
+            first.key, second.key,
+            "distinct upstream keys stay distinct"
+        );
+        assert_ne!(first.key, exact.key);
+        let Some(Datum::String(error)) = first.value.iter().next() else {
+            panic!("expected an error string, got {:?}", first.value);
+        };
+        assert!(error.starts_with("column id: "), "{error}");
+        let delete = converter.delete(&[at(1_001)]).unwrap();
+        assert_eq!(delete.key, first.key, "a delete reaches the errored key");
     }
 
     #[mz_ore::test]
