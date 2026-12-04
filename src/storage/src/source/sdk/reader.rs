@@ -836,7 +836,8 @@ impl<'a> ChangeOut<'a> {
     /// Converts and buffers changes at `offset`.
     fn buffer(&mut self, offset: Offset, changes: Vec<Change>) -> Result<(), ConnectorError> {
         let time = MzOffset::from(offset.0);
-        for Change { table, kind } in changes {
+        let count = changes.len();
+        for (i, Change { table, kind }) in changes.into_iter().enumerate() {
             let state = self
                 .tables
                 .get_mut(&table)
@@ -864,7 +865,16 @@ impl<'a> ChangeOut<'a> {
             let index = match self.buffered.binary_search_by_key(&output, |(o, _)| *o) {
                 Ok(index) => index,
                 Err(index) => {
-                    self.buffered.insert(index, (output, vec![]));
+                    // Only the first export reserves room for the rest of the call: exact when
+                    // the call changes one table, and at most one spare update per change when
+                    // it changes many.
+                    let capacity = if self.buffered.is_empty() {
+                        count - i
+                    } else {
+                        0
+                    };
+                    self.buffered
+                        .insert(index, (output, Vec::with_capacity(capacity)));
                     index
                 }
             };
