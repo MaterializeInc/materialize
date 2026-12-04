@@ -38,7 +38,13 @@ SERVICES = [
 
 
 def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
-    source_sdk.default(c)
+    def process(name: str) -> None:
+        if name == "default":
+            return
+        with c.test_case(name):
+            c.workflow(name)
+
+    source_sdk.run_sharded(c, process)
 
 
 def workflow_cdc(c: Composition, parser: WorkflowArgumentParser) -> None:

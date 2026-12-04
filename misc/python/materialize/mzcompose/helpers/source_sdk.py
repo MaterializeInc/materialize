@@ -40,16 +40,9 @@ def materialized(connector: str) -> Materialized:
     )
 
 
-def default(c: Composition) -> None:
-    """Runs every other workflow, sharded across Buildkite jobs. `cdc` runs in
-    every job, since it shards its files itself."""
-
-    def process(name: str) -> None:
-        if name == "default":
-            return
-        with c.test_case(name):
-            c.workflow(name)
-
+def run_sharded(c: Composition, process: Callable[[str], None]) -> None:
+    """Runs `process` for every workflow, sharded across Buildkite jobs. `cdc` runs
+    in every job, since it shards its files itself."""
     workflows_with_internal_sharding = ["cdc"]
     sharded_workflows = workflows_with_internal_sharding + buildkite.shard_list(
         sorted([w for w in c.workflows if w not in workflows_with_internal_sharding]),
