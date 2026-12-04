@@ -9,6 +9,8 @@ menu:
 
 {{< warn-if-unreleased "v26.52" >}}
 
+{{< private-preview />}}
+
 In this tutorial, you use the [`jq`](/sql/functions/jq/) function to clean up
 lists stored in a `jsonb` column, and compare its plan with the equivalent SQL.
 
