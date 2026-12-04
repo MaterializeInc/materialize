@@ -40,7 +40,7 @@ use mz_source_sdk::types::{DataType, Date, Key, Row, Timestamp, Value};
 use mz_source_sdk::validate::{self, ChangeChecker, Projection, SnapshotChecker};
 use mz_source_sdk::{
     ConnectorError, ErrorKind, ErrorScope, Offset, OpenRequest, OptionScope, ReaderTable,
-    SnapshotMode, SourceConnector, SourceReader,
+    SourceConnector, SourceReader,
 };
 use mz_source_spanner::{
     Auth, CONNECTOR, ChangeStreamOptions, ChangeStreamReader, ConnectionConfig, Dialect, Error,
@@ -1010,7 +1010,7 @@ async fn reader_tables(
     let discovery = connector
         .discover(&PermissiveContext, &db.connection(), &source(stream))
         .await?;
-    validate::discovery(SnapshotMode::ExactAt, &discovery).map_err(ConnectorError::from)?;
+    validate::discovery(&discovery).map_err(ConnectorError::from)?;
     let tables = discovery.tables;
     assert_eq!(tables.len(), ids.len(), "{tables:?}");
     let mut out = Vec::new();
@@ -1025,7 +1025,7 @@ async fn reader_tables(
             options: Config::new(),
         });
     }
-    validate::reader_tables(SnapshotMode::ExactAt, &out).map_err(ConnectorError::from)?;
+    validate::reader_tables(&out).map_err(ConnectorError::from)?;
     Ok(out)
 }
 
@@ -1086,7 +1086,7 @@ impl Driver {
                 frontier: self.frontier,
             })
             .collect();
-        let checker = SnapshotChecker::new(SnapshotMode::ExactAt, &self.tables, &requested);
+        let checker = SnapshotChecker::new(&self.tables, &requested);
         let mut out = SnapshotOut {
             driver: self,
             checker,

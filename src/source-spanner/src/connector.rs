@@ -24,7 +24,7 @@ use mz_source_sdk::reader::{
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{
     Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, ErrorKind, Offset, OpenRequest,
-    OptionScope, OptionSpec, ReaderTable, SnapshotMode, SourceConnector, SourceReader,
+    OptionScope, OptionSpec, ReaderTable, SourceConnector, SourceReader,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -75,13 +75,11 @@ fn connector_info() -> ConnectorInfo {
         name: "spanner".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         description: "Google Cloud Spanner tables, through a change stream.".into(),
-        capabilities: Capabilities {
-            snapshot: SnapshotMode::ExactAt,
-            read_only_safe: true,
+        capabilities: Capabilities::new()
+            .read_only_safe()
             // Every replica would run its own snapshot reads and change
             // stream queries, multiplying upstream load and cost.
-            prefers_single_replica: true,
-        },
+            .prefers_single_replica(),
         connection_options: vec![
             OptionSpec::new(
                 PROJECT,
@@ -744,7 +742,6 @@ mod tests {
         let info = CONNECTOR.info();
         info.validate().unwrap();
         assert_eq!(info.name, "spanner");
-        assert_eq!(info.capabilities.snapshot, SnapshotMode::ExactAt);
         let names = |scope| {
             info.options(scope)
                 .iter()

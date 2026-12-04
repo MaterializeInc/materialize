@@ -23,7 +23,7 @@ use mz_source_sdk::types::{DataType, Row, Timestamp, Value};
 use mz_source_sdk::validate::Rule;
 use mz_source_sdk::{
     ChangeKind, ConnectorContext, ConnectorError, ConnectorInfo, Offset, OpenRequest, OptionScope,
-    OptionSpec, SnapshotMode, SourceConnector, SourceReader,
+    OptionSpec, SourceConnector, SourceReader,
 };
 
 fn column(name: &str, ty: DataType, nullable: bool) -> Column {
@@ -109,8 +109,8 @@ fn ledger() -> TableDesc {
     )
 }
 
-fn upstream(mode: SnapshotMode, tables: Vec<TableDesc>) -> MockUpstream {
-    let upstream = MockUpstream::new(mode);
+fn upstream(tables: Vec<TableDesc>) -> MockUpstream {
+    let upstream = MockUpstream::new();
     for table in tables {
         upstream.add_table(table);
     }
@@ -207,11 +207,8 @@ fn assert_all_passed(report: &Report) {
     );
 }
 
-fn all_tables(mode: SnapshotMode) -> MockUpstream {
-    match mode {
-        SnapshotMode::ExactAt => upstream(mode, vec![users(), orders(), events(), ledger()]),
-        SnapshotMode::AtCurrent => upstream(mode, vec![events(), ledger()]),
-    }
+fn all_tables() -> MockUpstream {
+    upstream(vec![users(), orders(), events(), ledger()])
 }
 
 fn failed(report: &Report, check: Check) -> &conformance::Failure {
@@ -234,8 +231,8 @@ fn note(report: &Report, check: Check) -> String {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
-async fn exact_at_mock_passes() {
-    let report = check(all_tables(SnapshotMode::ExactAt), None).await;
+async fn mock_passes() {
+    let report = check(all_tables(), None).await;
     report.assert_passed_requiring(&Check::ALL);
     assert!(!note(&report, Check::Resume).starts_with("0 "), "{report}");
     assert!(
@@ -245,14 +242,8 @@ async fn exact_at_mock_passes() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
-async fn at_current_mock_passes() {
-    let report = check(all_tables(SnapshotMode::AtCurrent), None).await;
-    assert_all_passed(&report);
-}
-
-#[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn ties_share_one_offset() {
-    let report = check(all_tables(SnapshotMode::ExactAt), None).await;
+    let report = check(all_tables(), None).await;
     assert_eq!(
         note(&report, Check::Ties),
         "2 transactions at 1 offset",
@@ -262,7 +253,7 @@ async fn ties_share_one_offset() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn unsupported_upstream_methods_skip_their_checks() {
-    let report = check_without(all_tables(SnapshotMode::ExactAt), None, OPTIONAL).await;
+    let report = check_without(all_tables(), None, OPTIONAL).await;
     report.assert_passed();
     let skipped = vec![
         Check::UpstreamFaults,
@@ -285,44 +276,27 @@ async fn unsupported_upstream_methods_skip_their_checks() {
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 #[should_panic(expected = "required checks skipped: ties")]
 async fn required_checks_must_not_be_skipped() {
-    let report = check_without(all_tables(SnapshotMode::ExactAt), None, &["apply_tied"]).await;
+    let report = check_without(all_tables(), None, &["apply_tied"]).await;
     report.assert_passed_requiring(&[Check::Ties]);
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 #[should_panic(expected = "required checks skipped: ties")]
 async fn checks_not_listed_as_unsupported_must_not_be_skipped() {
-    let report = check_without(all_tables(SnapshotMode::ExactAt), None, &["apply_tied"]).await;
+    let report = check_without(all_tables(), None, &["apply_tied"]).await;
     report.assert_passed_except(&[Check::UpstreamFaults]);
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn suite_is_deterministic_for_a_seed() {
-    let first = check(all_tables(SnapshotMode::ExactAt), None).await;
-    let second = check(all_tables(SnapshotMode::ExactAt), None).await;
+    let first = check(all_tables(), None).await;
+    let second = check(all_tables(), None).await;
     assert_eq!(first.to_string(), second.to_string());
-}
-
-#[tokio::test(start_paused = true)] // allow(test-attribute)
-async fn at_current_rejects_upsert_tables() {
-    let report = check(upstream(SnapshotMode::AtCurrent, vec![users()]), None).await;
-    assert_eq!(
-        failed(&report, Check::Discovery).rule,
-        Some(Rule::UpsertAtCurrent)
-    );
-    assert!(matches!(
-        report.outcome(Check::Snapshot),
-        Some(Outcome::Skipped(_))
-    ));
 }
 
 /// Asserts that `check` failed because a writer rejected a call under `rule`, naming the table.
 async fn assert_violation(fault: Fault, check_: Check, rule: Rule) {
-    let report = check(
-        upstream(SnapshotMode::ExactAt, vec![users(), events()]),
-        Some(fault),
-    )
-    .await;
+    let report = check(upstream(vec![users(), events()]), Some(fault)).await;
     let failure = failed(&report, check_);
     assert_eq!(failure.rule, Some(rule), "{fault:?}:\n{report}");
     assert!(
@@ -370,33 +344,21 @@ async fn catches_wrong_snapshot_frontier() {
 /// table, where every change counts.
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_duplicate_changes() {
-    let report = check(
-        upstream(SnapshotMode::ExactAt, vec![events()]),
-        Some(Fault::DuplicateChange),
-    )
-    .await;
+    let report = check(upstream(vec![events()]), Some(Fault::DuplicateChange)).await;
     let failure = failed(&report, Check::SnapshotAndStream);
     assert_eq!(failure.table, Some(events().reference), "{report}");
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_dropped_changes() {
-    let report = check(
-        upstream(SnapshotMode::ExactAt, vec![events()]),
-        Some(Fault::DropChange),
-    )
-    .await;
+    let report = check(upstream(vec![events()]), Some(Fault::DropChange)).await;
     let failure = failed(&report, Check::SnapshotAndStream);
     assert_eq!(failure.table, Some(events().reference), "{report}");
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_nondeterminism() {
-    let report = check(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::Nondeterministic),
-    )
-    .await;
+    let report = check(all_tables(), Some(Fault::Nondeterministic)).await;
     // The first reader is unaffected, so its contents are right.
     assert!(passed(&report, Check::SnapshotAndStream), "{report}");
     let failure = failed(&report, Check::Determinism);
@@ -408,11 +370,7 @@ async fn catches_nondeterminism() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_split_transactions() {
-    let report = check(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::SplitTransaction),
-    )
-    .await;
+    let report = check(all_tables(), Some(Fault::SplitTransaction)).await;
     assert!(passed(&report, Check::SnapshotAndStream), "{report}");
     let failure = failed(&report, Check::Atomicity);
     assert!(
@@ -423,11 +381,7 @@ async fn catches_split_transactions() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_stalled_progress() {
-    let report = check(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::StallProgress),
-    )
-    .await;
+    let report = check(all_tables(), Some(Fault::StallProgress)).await;
     let failure = failed(&report, Check::UpstreamFrontier);
     assert!(failure.message.contains("timed out"), "{report}");
     assert!(failure.offset.is_some(), "{report}");
@@ -435,7 +389,7 @@ async fn catches_stalled_progress() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_resume_gaps() {
-    let report = check(all_tables(SnapshotMode::ExactAt), Some(Fault::ResumeGap)).await;
+    let report = check(all_tables(), Some(Fault::ResumeGap)).await;
     assert!(passed(&report, Check::SnapshotAndStream), "{report}");
     assert!(passed(&report, Check::Determinism), "{report}");
     let failure = failed(&report, Check::Resume);
@@ -448,7 +402,7 @@ async fn catches_resume_gaps() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_tie_order() {
-    let report = check(all_tables(SnapshotMode::ExactAt), Some(Fault::TieOrder)).await;
+    let report = check(all_tables(), Some(Fault::TieOrder)).await;
     assert!(passed(&report, Check::SnapshotAndStream), "{report}");
     let failure = failed(&report, Check::Ties);
     assert!(failure.table.is_some(), "{report}");
@@ -460,11 +414,7 @@ async fn catches_tie_order() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_undeclared_added_columns() {
-    let report = check(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::UndeclaredSchema),
-    )
-    .await;
+    let report = check(all_tables(), Some(Fault::UndeclaredSchema)).await;
     assert!(passed(&report, Check::Ties), "{report}");
     assert_eq!(
         failed(&report, Check::AddColumn).rule,
@@ -475,12 +425,7 @@ async fn catches_undeclared_added_columns() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_undeclared_dropped_columns() {
-    let report = check_without(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::UndeclaredSchema),
-        &["add_column"],
-    )
-    .await;
+    let report = check_without(all_tables(), Some(Fault::UndeclaredSchema), &["add_column"]).await;
     assert_eq!(
         failed(&report, Check::DropColumn).rule,
         Some(Rule::RowArity),
@@ -490,11 +435,7 @@ async fn catches_undeclared_dropped_columns() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_source_scoped_drops() {
-    let report = check(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::SourceScopedDrop),
-    )
-    .await;
+    let report = check(all_tables(), Some(Fault::SourceScopedDrop)).await;
     assert!(passed(&report, Check::DropColumn), "{report}");
     let failure = failed(&report, Check::DropTable);
     assert!(failure.message.contains("whole source"), "{report}");
@@ -502,11 +443,7 @@ async fn catches_source_scoped_drops() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_transient_faults_reported_as_definite() {
-    let report = check(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::TransientAsDefinite),
-    )
-    .await;
+    let report = check(all_tables(), Some(Fault::TransientAsDefinite)).await;
     let failure = failed(&report, Check::UpstreamFaults);
     assert!(failure.message.contains("definite"), "{report}");
     assert!(passed(&report, Check::DropTable), "{report}");
@@ -514,11 +451,7 @@ async fn catches_transient_faults_reported_as_definite() {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_a_stream_that_closes_a_live_upstream() {
-    let report = check(
-        all_tables(SnapshotMode::ExactAt),
-        Some(Fault::CloseWhenCaughtUp),
-    )
-    .await;
+    let report = check(all_tables(), Some(Fault::CloseWhenCaughtUp)).await;
     let failure = failed(&report, Check::SnapshotAndStream);
     assert!(failure.message.contains("UpstreamClosed"), "{report}");
 }
@@ -562,7 +495,7 @@ impl Upstream for Truncating {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_values_the_upstream_reads_back_wrongly() {
-    let upstream = upstream(SnapshotMode::ExactAt, vec![users()]);
+    let upstream = upstream(vec![users()]);
     let connector = MockConnector::new(upstream.clone());
     let report = conformance::run(
         &connector,
@@ -657,7 +590,7 @@ fn password() -> Config {
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn options_are_resolved_as_planning_resolves_them() {
-    let upstream = all_tables(SnapshotMode::ExactAt);
+    let upstream = all_tables();
     let connector = WithOptions::new(upstream.clone());
     let report = conformance::run_all(
         &connector,
@@ -689,7 +622,7 @@ async fn options_are_resolved_as_planning_resolves_them() {
         &connector,
         &Config::new(),
         &Config::new(),
-        &mut Without(all_tables(SnapshotMode::ExactAt), &[]),
+        &mut Without(all_tables(), &[]),
     )
     .await;
     let failure = failed(&report, Check::Discovery);

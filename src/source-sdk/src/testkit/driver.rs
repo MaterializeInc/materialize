@@ -43,7 +43,7 @@ use crate::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
     TableId,
 };
-use crate::spec::{OptionScope, SnapshotMode};
+use crate::spec::OptionScope;
 use crate::testkit::PermissiveContext;
 use crate::testkit::faults::FaultPlan;
 use crate::testkit::options::with_defaults;
@@ -190,7 +190,6 @@ impl<'a> Driver<'a> {
         options: DriverOptions,
     ) -> Self {
         let core = Core {
-            mode: connector.info().capabilities.snapshot,
             tables: BTreeMap::new(),
             frontiers: vec![],
             trace: vec![],
@@ -221,7 +220,7 @@ impl<'a> Driver<'a> {
         let mut core = lock(&self.core);
         let mut all: Vec<_> = core.tables.values().map(|t| t.desc.clone()).collect();
         all.push(table.clone());
-        validate::reader_tables(core.mode, &all)?;
+        validate::reader_tables(&all)?;
         core.tables
             .insert(table.id, TableState::new(table, snapshot_frontier));
         core.note_frontier();
@@ -418,17 +417,16 @@ impl<'a> Driver<'a> {
             }
         }
 
-        let mode = {
+        {
             let mut core = lock(&self.core);
             core.begin_session(&requested, from, *until);
             if core.stopping {
                 return SessionEnd::Stopped;
             }
-            core.mode
-        };
+        }
         let mut snapshot_sink = SnapshotSink {
             core: Arc::clone(&self.core),
-            checker: SnapshotChecker::new(mode, &request.tables, &requested),
+            checker: SnapshotChecker::new(&request.tables, &requested),
             schemas: Schemas::new(&request.tables),
         };
         let mut change_sink = ChangeSink {
@@ -579,7 +577,6 @@ enum Stop {
 
 /// Driver state shared with the writers of the current reader.
 struct Core {
-    mode: SnapshotMode,
     tables: BTreeMap<TableId, TableState>,
     frontiers: Vec<Offset>,
     trace: Vec<Event>,
@@ -694,7 +691,6 @@ impl Core {
 
     fn advance(&mut self) -> Result<(), Violation> {
         let stream = self.stream_frontier;
-        let mode = self.mode;
         for table in self.tables.values_mut() {
             if table.error.is_some() {
                 continue;
@@ -702,21 +698,15 @@ impl Core {
             let target = match &table.snapshot {
                 None => stream,
                 Some(snapshot) => {
-                    let Some(started) = snapshot.started.filter(|_| snapshot.finished) else {
+                    if snapshot.started.is_none() || !snapshot.finished {
                         continue;
-                    };
-                    let target = match mode {
-                        SnapshotMode::ExactAt => stream.max(table.snapshot_frontier),
-                        // The rewind needs every change below the snapshot's frontier.
-                        SnapshotMode::AtCurrent if stream >= started => stream,
-                        SnapshotMode::AtCurrent => continue,
-                    };
+                    }
                     // Frontier 0 means "needs snapshot", so a committed snapshot moves past it.
-                    target.max(Offset(1))
+                    stream.max(table.snapshot_frontier).max(Offset(1))
                 }
             };
             if target > table.frontier || table.snapshot.is_some() {
-                table.commit(mode, target)?;
+                table.commit(target)?;
             }
         }
         self.note_frontier();
@@ -786,22 +776,12 @@ impl TableState {
         }
     }
 
-    fn commit(&mut self, mode: SnapshotMode, target: Offset) -> Result<(), Violation> {
+    fn commit(&mut self, target: Offset) -> Result<(), Violation> {
         let rest = self.pending.split_off(&target);
         let ready = std::mem::replace(&mut self.pending, rest);
         let mut batches = BTreeMap::new();
         if let Some(snapshot) = self.snapshot.take() {
-            let mut rows = snapshot.rows;
-            if mode == SnapshotMode::AtCurrent {
-                // Rewind: the snapshot is at `started`, so retract the changes in
-                // `[snapshot_frontier, started)` at offset 0 to make offset 0 the state at the
-                // snapshot frontier. Those changes also apply at their own offsets below.
-                let started = snapshot.started.expect("committed snapshots started");
-                for (_, changes) in ready.range(self.snapshot_frontier..started) {
-                    rows.extend(changes.iter().map(negate));
-                }
-            }
-            batches.insert(Offset(0), rows);
+            batches.insert(Offset(0), snapshot.rows);
         }
         batches.extend(ready);
         for (offset, changes) in batches {
@@ -820,16 +800,6 @@ impl TableState {
         }
         self.frontier = target;
         Ok(())
-    }
-}
-
-fn negate(change: &ChangeKind) -> ChangeKind {
-    match change {
-        ChangeKind::Insert(row) => ChangeKind::Retract(row.clone()),
-        ChangeKind::Retract(row) => ChangeKind::Insert(row.clone()),
-        ChangeKind::Upsert(_) | ChangeKind::Delete(_) => {
-            unreachable!("AtCurrent tables are Differential, checked by add_table")
-        }
     }
 }
 

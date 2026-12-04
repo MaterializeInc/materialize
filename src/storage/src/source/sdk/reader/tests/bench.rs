@@ -346,9 +346,7 @@ fn bench_sdk_steps() {
                 frontier: Offset(1),
             }];
             let snapshot_checker = || {
-                let mut checker =
-                    SnapshotChecker::new(SnapshotMode::ExactAt, &reader_tables, &requests)
-                        .skip_key_check();
+                let mut checker = SnapshotChecker::new(&reader_tables, &requests).skip_key_check();
                 checker.start(TableId(0), Offset(1)).expect("valid");
                 checker
             };
@@ -618,7 +616,7 @@ async fn bench_reader_task() {
             let mut ns = vec![];
             for rep in 0..=REPS {
                 let connector = Synthetic {
-                    mock: MockConnector::new(MockUpstream::new(SnapshotMode::ExactAt)),
+                    mock: MockConnector::new(MockUpstream::new()),
                     shape,
                     mode,
                 };

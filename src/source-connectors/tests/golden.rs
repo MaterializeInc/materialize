@@ -160,7 +160,6 @@ fn connector_specs_only_grow() {
         let info = connector.info();
         pinned.retain(|name| *name != info.name);
         let current = json!({
-            "snapshot": format!("{:?}", info.capabilities.snapshot),
             "connection": option_specs(info.options(OptionScope::Connection)),
             "source": option_specs(info.options(OptionScope::Source)),
             "table": option_specs(info.options(OptionScope::Table)),
@@ -169,12 +168,6 @@ fn connector_specs_only_grow() {
         let golden = read(&path);
         let mut problems = vec![];
         if let Some(golden) = &golden {
-            if golden["snapshot"] != current["snapshot"] {
-                problems.push(format!(
-                    "snapshot mode changed from {} to {}",
-                    golden["snapshot"], current["snapshot"]
-                ));
-            }
             for scope in ["connection", "source", "table"] {
                 problems.extend(option_problems(scope, golden, &current));
             }

@@ -36,7 +36,7 @@ use crate::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
     TableId,
 };
-use crate::spec::{Capabilities, ConnectorInfo, SnapshotMode};
+use crate::spec::{Capabilities, ConnectorInfo};
 use crate::testkit::driver::{Contents, Effect};
 use crate::testkit::{Mutation, Upstream, UpstreamError};
 use crate::types::{Key, Row, Value};
@@ -62,7 +62,6 @@ struct Shared {
 
 #[derive(Debug)]
 struct MockState {
-    mode: SnapshotMode,
     /// Tables as created. Columns are only appended and key columns are never dropped, so the key
     /// indices stay valid for stored rows.
     tables: Vec<TableDesc>,
@@ -320,13 +319,17 @@ fn store(table: &TableDesc, schema: &Schema, mutation: &Mutation) -> Result<Chan
     }
 }
 
+impl Default for MockUpstream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MockUpstream {
-    /// An upstream whose connector takes snapshots in `mode`.
-    pub fn new(mode: SnapshotMode) -> Self {
+    pub fn new() -> Self {
         MockUpstream {
             shared: Arc::new(Shared {
                 state: Mutex::new(MockState {
-                    mode,
                     tables: vec![],
                     log: vec![],
                     failing_reads: 0,
@@ -545,17 +548,14 @@ pub struct MockConnector {
 
 impl MockConnector {
     pub fn new(upstream: MockUpstream) -> Self {
-        let mode = upstream.lock().mode;
         MockConnector {
             info: ConnectorInfo {
                 name: "mock".into(),
                 version: "1".into(),
                 description: "An in-memory connector for tests.".into(),
-                capabilities: Capabilities {
-                    snapshot: mode,
-                    read_only_safe: true,
-                    prefers_single_replica: true,
-                },
+                capabilities: Capabilities::new()
+                    .read_only_safe()
+                    .prefers_single_replica(),
                 connection_options: vec![],
                 source_options: vec![],
                 table_options: vec![],
@@ -788,16 +788,9 @@ impl SourceReader for MockReader {
         out: &mut dyn SnapshotWriter,
     ) -> Result<(), ConnectorError> {
         self.read()?;
-        let (mode, current) = {
-            let state = self.upstream.lock();
-            (state.mode, state.frontier())
-        };
         let mut pending = Vec::new();
         for request in tables {
-            let frontier = match mode {
-                SnapshotMode::ExactAt => request.frontier,
-                SnapshotMode::AtCurrent => current.max(request.frontier),
-            };
+            let frontier = request.frontier;
             let (reference, columns) = self.table(request.table)?;
             let snapshot = {
                 let state = self.upstream.lock();

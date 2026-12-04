@@ -31,8 +31,8 @@ use mz_source_sdk::types::{
 use mz_source_sdk::{
     Capabilities, Change as SdkChange, ChangeKind, ConnectorContext, ConnectorError,
     ConnectorInfo as SdkInfo, ErrorKind as SdkErrorKind, ErrorScope, OpenRequest as SdkOpenRequest,
-    OptionSpec as SdkOptionSpec, ReaderTable as SdkReaderTable, SnapshotMode as SdkSnapshotMode,
-    SnapshotTable as SdkSnapshotTable, TableId,
+    OptionSpec as SdkOptionSpec, ReaderTable as SdkReaderTable, SnapshotTable as SdkSnapshotTable,
+    TableId,
 };
 
 #[allow(
@@ -157,11 +157,6 @@ impl From<&SdkInfo> for ConnectorInfo {
             name: info.name.clone(),
             version: info.version.clone(),
             description: info.description.clone(),
-            snapshot_mode: match info.capabilities.snapshot {
-                SdkSnapshotMode::ExactAt => SnapshotMode::ExactAt,
-                SdkSnapshotMode::AtCurrent => SnapshotMode::AtCurrent,
-            }
-            .into(),
             read_only_safe: info.capabilities.read_only_safe,
             prefers_single_replica: info.capabilities.prefers_single_replica,
             connection_options: options(&info.connection_options),
@@ -174,25 +169,14 @@ impl From<&SdkInfo> for ConnectorInfo {
 impl TryFrom<ConnectorInfo> for SdkInfo {
     type Error = DecodeError;
     fn try_from(info: ConnectorInfo) -> Result<Self, DecodeError> {
-        let snapshot = match SnapshotMode::try_from(info.snapshot_mode) {
-            Ok(SnapshotMode::ExactAt) => SdkSnapshotMode::ExactAt,
-            Ok(SnapshotMode::AtCurrent) => SdkSnapshotMode::AtCurrent,
-            Ok(SnapshotMode::Unspecified) | Err(_) => {
-                return Err(malformed(format!(
-                    "unknown snapshot mode {}",
-                    info.snapshot_mode
-                )));
-            }
-        };
+        let mut capabilities = Capabilities::new();
+        capabilities.read_only_safe = info.read_only_safe;
+        capabilities.prefers_single_replica = info.prefers_single_replica;
         Ok(SdkInfo {
             name: info.name,
             version: info.version,
             description: info.description,
-            capabilities: Capabilities {
-                snapshot,
-                read_only_safe: info.read_only_safe,
-                prefers_single_replica: info.prefers_single_replica,
-            },
+            capabilities,
             connection_options: decode_all(info.connection_options)?,
             source_options: decode_all(info.source_options)?,
             table_options: decode_all(info.table_options)?,

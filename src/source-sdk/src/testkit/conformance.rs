@@ -420,7 +420,7 @@ async fn discover(
         .discover(&PermissiveContext, connection, source)
         .await
         .map_err(|e| Failure::new(format!("discover failed: {e}")))?;
-    validate::discovery(info.capabilities.snapshot, &discovery).map_err(|v| Failure {
+    validate::discovery(&discovery).map_err(|v| Failure {
         message: v.to_string(),
         rule: Some(v.rule),
         ..Default::default()

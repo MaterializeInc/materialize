@@ -331,11 +331,6 @@ class Change:
         return Change(table, ChangeKind.RETRACT, row)
 
 
-class SnapshotMode(enum.Enum):
-    EXACT_AT = enum.auto()
-    AT_CURRENT = enum.auto()
-
-
 class OptionType(enum.Enum):
     TEXT = enum.auto()
     INT = enum.auto()
@@ -360,7 +355,6 @@ class ConnectorInfo:
     name: str
     version: str
     description: str = ""
-    snapshot_mode: SnapshotMode = SnapshotMode.EXACT_AT
     read_only_safe: bool = True
     prefers_single_replica: bool = True
     connection_options: tuple[OptionSpec, ...] = ()

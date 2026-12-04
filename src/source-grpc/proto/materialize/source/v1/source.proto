@@ -103,22 +103,17 @@ message InfoResponse {
 
 // `ConnectorInfo`.
 message ConnectorInfo {
+  reserved 4;
+  reserved "snapshot_mode";
   string name = 1;
   string version = 2;
   string description = 3;
-  SnapshotMode snapshot_mode = 4;
   bool read_only_safe = 5;
   repeated OptionSpec connection_options = 6;
   repeated OptionSpec source_options = 7;
   repeated OptionSpec table_options = 8;
   // Revision 2. Under revision 1, Materialize assumes true.
   bool prefers_single_replica = 9;
-}
-
-enum SnapshotMode {
-  SNAPSHOT_MODE_UNSPECIFIED = 0;
-  SNAPSHOT_MODE_EXACT_AT = 1;
-  SNAPSHOT_MODE_AT_CURRENT = 2;
 }
 
 message OptionSpec {

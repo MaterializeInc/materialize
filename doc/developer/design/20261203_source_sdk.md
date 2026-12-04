@@ -177,8 +177,9 @@ pub trait ConnectorContext: Debug + Send + Sync {
 }
 ```
 
-- `info` returns name, version, capabilities (`SnapshotMode`, `read_only_safe`,
-  `prefers_single_replica`) and option specs for the connection, source and table scopes.
+- `info` returns name, version, capabilities (`read_only_safe`, `prefers_single_replica`) and
+  option specs for the connection, source and table scopes. `Capabilities` is `#[non_exhaustive]`
+  and built with setters, so that v2 can add the snapshot mode without breaking connectors.
 - `validate_config` checks cross-option rules the specs cannot express. It runs during planning, so
   it does no I/O, and Materialize skips it when re-planning stored statements at boot, so a
   connector can tighten it without breaking existing objects.
@@ -301,7 +302,8 @@ at purification) and stores it in the table's generic details. Pinning is what m
 is durable would snapshot at a later point and show one table's future next to another table's
 present.
 
-`SnapshotMode` is a capability:
+There are two snapshot modes. v1 implements only `ExactAt`, so it is implicit, and v2 adds the
+mode as a capability:
 
 - **`ExactAt` (v1).** The connector reads table `t` exactly at `I_t`. The adapter emits the rows at
   offset 0, holds `t`'s capability at 0 until `finish(t)`, starts the stream at
@@ -321,7 +323,7 @@ The signature is identical in both modes, so implementing `AtCurrent` changes on
 One rule falls out: **the rewind needs full-row retractions, so an `AtCurrent` connector's tables
 must be `Differential`**. An `Upsert` table's input is a sequence of commands, not diffs. Replaying
 changes in `[I, S)` over a snapshot taken at `S` would persist wrong intermediate states for keys
-changed after each binding. The adapter rejects the combination at discovery.
+changed after each binding. The adapter must reject the combination at discovery.
 
 #### Change shapes
 
@@ -690,9 +692,9 @@ streams. It would reuse this crate's type system and error model, but not the re
    offset 0 or decreasing offsets, changes below the last progress, decreasing progress, unknown or
    unrequested tables, change kinds that do not match the table's shape, row arity and
    `DataType::admits` against the current row schema, key arity and types, duplicate column names
-   in a schema declaration, snapshot protocol order (start, then schema and rows, then finish), `ExactAt` snapshots at a
-   different frontier, `AtCurrent` snapshots below the requested frontier, and `snapshot` returning
-   with tables unfinished.
+   in a schema declaration, snapshot protocol order (start, then schema and rows, then finish),
+   snapshots at a frontier other than the requested one, and `snapshot` returning with tables
+   unfinished.
 3. **Conformance kit.** Below. Passing it gates a connector's registry entry.
 4. **Gating and tiers.** As above.
 5. **Resource limits.** The bounded channel caps bytes in flight per reader. Batch sizes are
@@ -704,8 +706,8 @@ streams. It would reuse this crate's type system and error model, but not the re
 ### Limitations of v1
 
 - One reader per source on one worker. Spanner's `PartitionQuery` splits run on that worker only.
-- `ExactAt` only. `AtCurrent` is designed and the contract will not change, but the adapter rejects
-  it.
+- `ExactAt` only. `AtCurrent` is designed, and adding it changes only `Capabilities` and the
+  adapter.
 - Total-order offsets only. No partitioned offsets or opaque cursors.
 - First-party, in-process connectors only. The gRPC bridge is a prototype behind unsafe mode.
 - No `Connection`-typed options, so a connector cannot yet reuse an existing

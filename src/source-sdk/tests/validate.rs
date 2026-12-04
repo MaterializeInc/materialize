@@ -16,8 +16,8 @@ use mz_source_sdk::config::Config;
 use mz_source_sdk::types::{DataType, Key, Row, Time, Value};
 use mz_source_sdk::validate::{self, ChangeChecker, Projection, Rule, SnapshotChecker, Violation};
 use mz_source_sdk::{
-    Change, ChangeKind, ConnectorError, ErrorKind, ErrorScope, Offset, ReaderTable, SnapshotMode,
-    SnapshotTable, TableId,
+    Change, ChangeKind, ConnectorError, ErrorKind, ErrorScope, Offset, ReaderTable, SnapshotTable,
+    TableId,
 };
 
 fn column(name: &str, ty: DataType, nullable: bool) -> Column {
@@ -78,7 +78,7 @@ fn rule(result: Result<(), Violation>) -> Rule {
     result.expect_err("expected a violation").rule
 }
 
-fn snapshot(mode: SnapshotMode) -> SnapshotChecker {
+fn snapshot() -> SnapshotChecker {
     let requested = [
         SnapshotTable {
             table: TableId(0),
@@ -89,7 +89,7 @@ fn snapshot(mode: SnapshotMode) -> SnapshotChecker {
             frontier: Offset(10),
         },
     ];
-    SnapshotChecker::new(mode, &tables(), &requested)
+    SnapshotChecker::new(&tables(), &requested)
 }
 
 fn discovery(tables: Vec<TableDesc>) -> Discovery {
@@ -113,10 +113,7 @@ fn discovery_rules() {
     let id = || column("id", DataType::Int64, false);
     let upsert = || ChangeShape::Upsert { key: vec![0] };
     let ok = desc(vec!["s", "t"], vec![id()], upsert());
-    assert_eq!(
-        validate::discovery(SnapshotMode::ExactAt, &discovery(vec![ok.clone()])),
-        Ok(())
-    );
+    assert_eq!(validate::discovery(&discovery(vec![ok.clone()])), Ok(()));
 
     let cases = [
         (desc(vec![], vec![id()], upsert()), Rule::InvalidTableRef),
@@ -156,30 +153,17 @@ fn discovery_rules() {
         ),
     ];
     for (table, expected) in cases {
-        let result = validate::discovery(SnapshotMode::ExactAt, &discovery(vec![table]));
+        let result = validate::discovery(&discovery(vec![table]));
         assert_eq!(rule(result), expected);
     }
 
     let twice = discovery(vec![ok.clone(), ok.clone()]);
-    assert_eq!(
-        rule(validate::discovery(SnapshotMode::ExactAt, &twice)),
-        Rule::DuplicateTable
-    );
-    assert_eq!(
-        rule(validate::discovery(
-            SnapshotMode::AtCurrent,
-            &discovery(vec![ok])
-        )),
-        Rule::UpsertAtCurrent
-    );
+    assert_eq!(rule(validate::discovery(&twice)), Rule::DuplicateTable);
 
     let mut duplicate_ids = tables();
     duplicate_ids[1].id = TableId(0);
     assert_eq!(
-        rule(validate::reader_tables(
-            SnapshotMode::ExactAt,
-            &duplicate_ids
-        )),
+        rule(validate::reader_tables(&duplicate_ids)),
         Rule::DuplicateTable
     );
 }
@@ -202,14 +186,11 @@ fn discovery_explains_absences() {
         hint: None,
     };
     let check = |excluded_columns, unavailable| {
-        validate::discovery(
-            SnapshotMode::ExactAt,
-            &Discovery {
-                tables: vec![ok.clone()],
-                excluded_columns,
-                unavailable,
-            },
-        )
+        validate::discovery(&Discovery {
+            tables: vec![ok.clone()],
+            excluded_columns,
+            unavailable,
+        })
         .map_err(|violation| violation.rule)
     };
     assert_eq!(
@@ -257,7 +238,7 @@ fn ingested_columns_are_an_ordered_subset_with_the_key() {
     let check = |ingested: &[&str]| {
         let mut tables = tables();
         tables[0].ingested = ingested.iter().map(|c| c.to_string()).collect();
-        validate::reader_tables(SnapshotMode::ExactAt, &tables).map_err(|v| v.rule)
+        validate::reader_tables(&tables).map_err(|v| v.rule)
     };
     assert_eq!(check(&["id", "name"]), Ok(()));
     assert_eq!(check(&["id"]), Ok(()));
@@ -273,7 +254,7 @@ fn ingested_columns_are_an_ordered_subset_with_the_key() {
 
 #[test] // allow(test-attribute)
 fn snapshot_protocol() {
-    let mut checker = snapshot(SnapshotMode::ExactAt);
+    let mut checker = snapshot();
     checker.start(TableId(0), Offset(10)).unwrap();
     checker
         .rows(TableId(0), &[row(1, "a"), row(2, "b")])
@@ -300,19 +281,15 @@ fn snapshot_protocol() {
         },
     ];
     for case in order {
-        assert_eq!(
-            rule(case(&mut snapshot(SnapshotMode::ExactAt))),
-            Rule::SnapshotOrder
-        );
+        assert_eq!(rule(case(&mut snapshot())), Rule::SnapshotOrder);
     }
 
-    let mut unfinished = snapshot(SnapshotMode::ExactAt);
+    let mut unfinished = snapshot();
     unfinished.start(TableId(0), Offset(10)).unwrap();
     unfinished.finish(TableId(0)).unwrap();
     assert_eq!(rule(unfinished.returned()), Rule::SnapshotUnfinished);
 
     let unrequested = SnapshotChecker::new(
-        SnapshotMode::ExactAt,
         &tables(),
         &[SnapshotTable {
             table: TableId(1),
@@ -328,31 +305,27 @@ fn snapshot_protocol() {
 
 #[test] // allow(test-attribute)
 fn snapshot_frontiers() {
-    let mut exact = snapshot(SnapshotMode::ExactAt);
-    assert_eq!(
-        rule(exact.start(TableId(0), Offset(11))),
-        Rule::SnapshotFrontier
-    );
-
-    let mut current = snapshot(SnapshotMode::AtCurrent);
-    current.start(TableId(0), Offset(15)).unwrap();
-    assert_eq!(current.started_at(TableId(0)), Some(Offset(15)));
-    assert_eq!(
-        rule(current.start(TableId(1), Offset(9))),
-        Rule::SnapshotFrontier
-    );
+    for frontier in [9, 11] {
+        assert_eq!(
+            rule(snapshot().start(TableId(0), Offset(frontier))),
+            Rule::SnapshotFrontier
+        );
+    }
+    let mut exact = snapshot();
+    exact.start(TableId(0), Offset(10)).unwrap();
+    assert_eq!(exact.started_at(TableId(0)), Some(Offset(10)));
 }
 
 #[test] // allow(test-attribute)
 fn snapshot_upsert_keys_are_distinct() {
-    let mut checker = snapshot(SnapshotMode::ExactAt);
+    let mut checker = snapshot();
     checker.start(TableId(0), Offset(10)).unwrap();
     checker.rows(TableId(0), &[row(1, "a")]).unwrap();
     let violation = checker.rows(TableId(0), &[row(1, "b")]).unwrap_err();
     assert_eq!(violation.rule, Rule::DuplicateKey);
     assert_eq!(violation.table, Some(TableId(0)));
 
-    let mut unchecked = snapshot(SnapshotMode::ExactAt).skip_key_check();
+    let mut unchecked = snapshot().skip_key_check();
     unchecked.start(TableId(0), Offset(10)).unwrap();
     unchecked
         .rows(TableId(0), &[row(1, "a"), row(1, "b")])
@@ -548,7 +521,7 @@ fn checkers_stay_failed() {
     );
     assert_eq!(checker.progress(Offset(20)), Err(first));
 
-    let mut checker = snapshot(SnapshotMode::ExactAt);
+    let mut checker = snapshot();
     let first = checker.finish(TableId(0)).unwrap_err();
     assert_eq!(checker.start(TableId(0), Offset(10)), Err(first));
 }

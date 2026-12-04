@@ -49,4 +49,4 @@ pub use crate::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
     TableId,
 };
-pub use crate::spec::{Capabilities, ConnectorInfo, OptionScope, OptionSpec, SnapshotMode};
+pub use crate::spec::{Capabilities, ConnectorInfo, OptionScope, OptionSpec};

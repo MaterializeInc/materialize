@@ -21,7 +21,7 @@ use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, StreamE
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{
     Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, Offset, OpenRequest,
-    OptionScope, OptionSpec, SnapshotMode, SourceConnector, SourceReader,
+    OptionScope, OptionSpec, SourceConnector, SourceReader,
 };
 
 const HOST: &str = "HOST";
@@ -38,16 +38,12 @@ fn connector_info() -> ConnectorInfo {
         name: "{{name}}".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         description: "TODO: one line for the documentation.".into(),
-        capabilities: Capabilities {
-            // TODO: v1 supports only `ExactAt`: the reader reads a table exactly as of an offset
-            // that Materialize picks.
-            snapshot: SnapshotMode::ExactAt,
-            // TODO: false if `open` or `committed` changes upstream state.
-            read_only_safe: true,
-            // TODO: false only if readers of one source on several replicas at once cost the
+        capabilities: Capabilities::new()
+            // TODO: remove if `open` or `committed` changes upstream state.
+            .read_only_safe()
+            // TODO: remove only if readers of one source on several replicas at once cost the
             // upstream nothing extra, for example no extra replication slot or change stream.
-            prefers_single_replica: true,
-        },
+            .prefers_single_replica(),
         // Stored statements are re-planned against these specs at every boot, so add options
         // only as optional or with a default, and never remove or retype one.
         connection_options: vec![

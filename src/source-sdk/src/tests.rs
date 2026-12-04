@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::config::{Config, ConfigValue, Secret};
 use crate::error::ErrorKind;
-use crate::spec::{Capabilities, ConnectorInfo, OptionSpec, OptionType, SnapshotMode};
+use crate::spec::{Capabilities, ConnectorInfo, OptionSpec, OptionType};
 use crate::types::{DataType, Value};
 
 fn info(options: Vec<OptionSpec>) -> ConnectorInfo {
@@ -22,11 +22,9 @@ fn info(options: Vec<OptionSpec>) -> ConnectorInfo {
         name: "test_connector".into(),
         version: "1".into(),
         description: "test".into(),
-        capabilities: Capabilities {
-            snapshot: SnapshotMode::ExactAt,
-            read_only_safe: true,
-            prefers_single_replica: true,
-        },
+        capabilities: Capabilities::new()
+            .read_only_safe()
+            .prefers_single_replica(),
         connection_options: options,
         source_options: vec![],
         table_options: vec![],

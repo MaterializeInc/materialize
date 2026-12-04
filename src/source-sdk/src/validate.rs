@@ -29,7 +29,6 @@ use crate::error::ConnectorError;
 use crate::offset::Offset;
 use crate::order::OrderedValues;
 use crate::reader::{Change, ChangeKind, SnapshotTable, TableId};
-use crate::spec::SnapshotMode;
 use crate::types::{DataType, Key, Row, Value};
 
 /// A contract rule that connector output broke.
@@ -52,9 +51,6 @@ pub enum Rule {
     InvalidType,
     /// A key index is out of range or repeated.
     InvalidKey,
-    /// An `Upsert` table under [`SnapshotMode::AtCurrent`], whose rewind needs full-row
-    /// retractions.
-    UpsertAtCurrent,
     /// A call names a table the reader does not serve, a snapshot call names a table that was not
     /// requested, or an excluded column names a table discovery does not list.
     UnknownTable,
@@ -73,7 +69,7 @@ pub enum Rule {
     /// A snapshot call out of protocol order: `start` twice, or another call before `start` or after
     /// `finish`.
     SnapshotOrder,
-    /// A snapshot started at a frontier its [`SnapshotMode`] does not allow.
+    /// A snapshot started at a frontier other than the requested one.
     SnapshotFrontier,
     /// `snapshot` returned `Ok` before finishing every requested table.
     SnapshotUnfinished,
@@ -144,9 +140,8 @@ impl From<Violation> for ConnectorError {
     }
 }
 
-/// Checks the result of [`SourceConnector::discover`](crate::SourceConnector::discover) for a
-/// connector with snapshot mode `mode`.
-pub fn discovery(mode: SnapshotMode, discovery: &Discovery) -> Result<(), Violation> {
+/// Checks the result of [`SourceConnector::discover`](crate::SourceConnector::discover).
+pub fn discovery(discovery: &Discovery) -> Result<(), Violation> {
     let violation = |(rule, detail)| Violation::new(rule, None, None, detail);
     let mut references = BTreeSet::new();
     let duplicate = |reference: &TableRef| {
@@ -158,7 +153,7 @@ pub fn discovery(mode: SnapshotMode, discovery: &Discovery) -> Result<(), Violat
         )
     };
     for desc in &discovery.tables {
-        check_table(mode, &desc.reference, &desc.columns, &desc.shape).map_err(violation)?;
+        check_table(&desc.reference, &desc.columns, &desc.shape).map_err(violation)?;
         if !references.insert(&desc.reference) {
             return Err(duplicate(&desc.reference));
         }
@@ -204,11 +199,11 @@ pub fn discovery(mode: SnapshotMode, discovery: &Discovery) -> Result<(), Violat
 /// Checks the tables of an [`OpenRequest`](crate::OpenRequest) with the same rules as
 /// [`discovery`], plus distinct [`TableId`]s and well-formed
 /// [`ingested`](ReaderTable::ingested) columns.
-pub fn reader_tables(mode: SnapshotMode, tables: &[ReaderTable]) -> Result<(), Violation> {
+pub fn reader_tables(tables: &[ReaderTable]) -> Result<(), Violation> {
     let mut ids = BTreeSet::new();
     for table in tables {
         let at = Some((table.id, &table.reference));
-        check_table(mode, &table.reference, &table.columns, &table.shape)
+        check_table(&table.reference, &table.columns, &table.shape)
             .and_then(|()| check_ingested(table))
             .map_err(|(rule, detail)| Violation::new(rule, at, None, detail))?;
         if !ids.insert(table.id) {
@@ -226,7 +221,6 @@ pub fn reader_tables(mode: SnapshotMode, tables: &[ReaderTable]) -> Result<(), V
 type Failure = (Rule, String);
 
 fn check_table(
-    mode: SnapshotMode,
     reference: &TableRef,
     columns: &[Column],
     shape: &ChangeShape,
@@ -245,12 +239,6 @@ fn check_table(
                 format!("{reference}: key index {index} is out of range or repeated"),
             ));
         }
-    }
-    if mode == SnapshotMode::AtCurrent && matches!(shape, ChangeShape::Upsert { .. }) {
-        return Err((
-            Rule::UpsertAtCurrent,
-            format!("{reference}: AtCurrent snapshots need Differential tables"),
-        ));
     }
     Ok(())
 }
@@ -509,7 +497,6 @@ fn record(slot: &mut Option<Violation>, result: Result<(), Violation>) -> Result
 /// again.
 #[derive(Debug)]
 pub struct SnapshotChecker {
-    mode: SnapshotMode,
     tables: BTreeMap<TableId, SnapshotState>,
     check_keys: bool,
     violation: Option<Violation>,
@@ -532,7 +519,7 @@ enum Phase {
 
 impl SnapshotChecker {
     /// A checker for a snapshot of `requested`, which must name only tables in `tables`.
-    pub fn new(mode: SnapshotMode, tables: &[ReaderTable], requested: &[SnapshotTable]) -> Self {
+    pub fn new(tables: &[ReaderTable], requested: &[SnapshotTable]) -> Self {
         let mut states = BTreeMap::new();
         for request in requested {
             let table = tables
@@ -550,7 +537,6 @@ impl SnapshotChecker {
             );
         }
         SnapshotChecker {
-            mode,
             tables: states,
             check_keys: true,
             violation: None,
@@ -639,7 +625,6 @@ impl SnapshotChecker {
     }
 
     fn check_start(&mut self, table: TableId, frontier: Offset) -> Result<(), Violation> {
-        let mode = self.mode;
         let state = self
             .tables
             .get_mut(&table)
@@ -649,21 +634,12 @@ impl SnapshotChecker {
                 .table
                 .violation(Rule::SnapshotOrder, None, "snapshot started twice"));
         }
-        let allowed = match mode {
-            SnapshotMode::ExactAt => frontier == state.requested,
-            SnapshotMode::AtCurrent => frontier >= state.requested,
-        };
-        if !allowed {
+        if frontier != state.requested {
             return Err(state.table.violation(
                 Rule::SnapshotFrontier,
                 None,
                 format!(
-                    "snapshot started at frontier {frontier}, but {:?} requires it at {}{}",
-                    mode,
-                    match mode {
-                        SnapshotMode::ExactAt => "",
-                        SnapshotMode::AtCurrent => "or past ",
-                    },
+                    "snapshot started at frontier {frontier}, but it was requested at {}",
                     state.requested
                 ),
             ));
@@ -899,13 +875,10 @@ mod tests {
     #[test] // allow(test-attribute)
     fn names_must_be_writable_as_identifiers() {
         let check = |table: TableDesc| {
-            discovery(
-                SnapshotMode::ExactAt,
-                &Discovery {
-                    tables: vec![table],
-                    ..Default::default()
-                },
-            )
+            discovery(&Discovery {
+                tables: vec![table],
+                ..Default::default()
+            })
             .map_err(|violation| violation.rule)
         };
         let longest = "x".repeat(MAX_NAME_LENGTH);

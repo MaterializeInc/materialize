@@ -22,7 +22,7 @@ use mz_source_sdk::config::Config;
 use mz_source_sdk::types::{DataType, Date, Interval, Time, Timestamp, Value};
 use mz_source_sdk::{
     Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, ErrorKind, Offset, OpenRequest,
-    SnapshotMode, SourceConnector, SourceReader,
+    SourceConnector, SourceReader,
 };
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::ConnectionContext;
@@ -38,11 +38,9 @@ impl Panicking {
             name: "panicking".into(),
             version: "1".into(),
             description: String::new(),
-            capabilities: Capabilities {
-                snapshot: SnapshotMode::ExactAt,
-                read_only_safe: true,
-                prefers_single_replica: true,
-            },
+            capabilities: Capabilities::new()
+                .read_only_safe()
+                .prefers_single_replica(),
             connection_options: vec![],
             source_options: vec![],
             table_options: vec![],

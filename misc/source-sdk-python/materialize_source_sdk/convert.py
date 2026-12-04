@@ -40,7 +40,6 @@ from materialize_source_sdk.types import (
     ReaderTable,
     Row,
     Secret,
-    SnapshotMode,
     TableDesc,
     TableRef,
     Time,
@@ -254,11 +253,6 @@ def info_to_proto(info: ConnectorInfo) -> pb.ConnectorInfo:
         name=info.name,
         version=info.version,
         description=info.description,
-        snapshot_mode=(
-            pb.SNAPSHOT_MODE_EXACT_AT
-            if info.snapshot_mode == SnapshotMode.EXACT_AT
-            else pb.SNAPSHOT_MODE_AT_CURRENT
-        ),
         read_only_safe=info.read_only_safe,
         prefers_single_replica=info.prefers_single_replica,
         connection_options=options(info.connection_options),

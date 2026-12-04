@@ -64,12 +64,8 @@ pub trait SourceReader: Send + Sync {
 
     /// Writes a snapshot of each table in `tables` to `out`.
     ///
-    /// A snapshot at frontier `F` holds exactly the effect of every change with offset `< F`.
-    /// Under [`SnapshotMode::ExactAt`](crate::SnapshotMode::ExactAt) each table's snapshot is at
-    /// the requested frontier. Under [`SnapshotMode::AtCurrent`](crate::SnapshotMode::AtCurrent)
-    /// it may be at any frontier at or past the requested one, and Materialize rewinds the
-    /// difference using the changes that [`stream`](Self::stream) reports. Either way,
-    /// [`SnapshotWriter::start`] reports the frontier actually used.
+    /// A snapshot at frontier `F` holds exactly the effect of every change with offset `< F`. Each
+    /// table's snapshot is at the requested frontier, which [`SnapshotWriter::start`] repeats.
     async fn snapshot(
         &self,
         tables: &[SnapshotTable],

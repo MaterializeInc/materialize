@@ -11,11 +11,11 @@
 
 use mz_ore::now::SYSTEM_TIME;
 use mz_repr::Datum;
+use mz_source_sdk::ConnectorInfo;
 use mz_source_sdk::catalog::{ChangeShape, Details, Discovery, TableDesc, TableRef};
 use mz_source_sdk::testkit::mock::{Fault, MockConnector, MockUpstream};
 use mz_source_sdk::testkit::{Mutation, PermissiveContext, Upstream};
 use mz_source_sdk::types::{DataType, Key, Value};
-use mz_source_sdk::{ConnectorInfo, SnapshotMode};
 use tokio::sync::Notify;
 
 use super::*;
@@ -218,7 +218,7 @@ fn upsert_shown(id: i64, v: &str) -> String {
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
 async fn snapshot_then_stream() {
-    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let upstream = MockUpstream::new();
     upstream.add_table(upsert_table());
     upstream.add_table(differential_table());
     upstream.commit(&[upsert(1, "a"), insert(5)]).unwrap();
@@ -259,7 +259,7 @@ async fn snapshot_then_stream() {
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
 async fn resume_skips_durable_changes() {
-    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let upstream = MockUpstream::new();
     upstream.add_table(upsert_table());
     let first = upstream.commit(&[upsert(1, "a")]).unwrap();
     let second = upstream.commit(&[delete(1), upsert(2, "b")]).unwrap();
@@ -295,7 +295,7 @@ async fn contract_violations_stall() {
         Fault::RegressOffset,
         Fault::WrongSnapshotFrontier,
     ] {
-        let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+        let upstream = MockUpstream::new();
         upstream.add_table(upsert_table());
         upstream.commit(&[upsert(1, "a")]).unwrap();
         let snapshot_at = upstream.frontier();
@@ -322,7 +322,7 @@ async fn contract_violations_stall() {
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
 async fn revalidation_seals_only_the_dropped_table() {
-    let mut upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let mut upstream = MockUpstream::new();
     upstream.add_table(upsert_table());
     upstream.add_table(differential_table());
     upstream.commit(&[upsert(1, "a"), insert(5)]).unwrap();
@@ -354,7 +354,7 @@ async fn revalidation_seals_only_the_dropped_table() {
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
 async fn no_tables_probe_the_connector() {
-    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let upstream = MockUpstream::new();
     upstream.add_table(upsert_table());
     let at = upstream.commit(&[upsert(1, "a")]).unwrap();
     let mut harness = Harness::start(&upstream, None, vec![]);
@@ -476,7 +476,7 @@ impl SourceReader for FlushInterruptedReader {
 async fn definite_error_mid_flush_sends_no_offset_twice() {
     let big = 1 << 20;
     let connector = FlushInterrupted {
-        mock: MockConnector::new(MockUpstream::new(SnapshotMode::ExactAt)),
+        mock: MockConnector::new(MockUpstream::new()),
         big,
     };
     let tables = vec![
@@ -526,7 +526,7 @@ async fn definite_error_mid_flush_sends_no_offset_twice() {
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
 async fn replaced_upserts_do_not_count_toward_the_offset_limit() {
-    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let upstream = MockUpstream::new();
     upstream.add_table(upsert_table());
     let from = upstream.frontier();
     let mut changes: Vec<_> = (0..100).map(|i| upsert(1, &format!("v{i}"))).collect();
@@ -550,7 +550,7 @@ async fn replaced_upserts_do_not_count_toward_the_offset_limit() {
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
 async fn oversized_offset_stalls_the_source() {
-    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let upstream = MockUpstream::new();
     upstream.add_table(upsert_table());
     let from = upstream.frontier();
     let small = upstream.commit(&[upsert(1, "a")]).unwrap();
@@ -680,7 +680,7 @@ impl SourceReader for FlakyProbesReader {
 
 fn flaky_probes(failures: u32) -> Harness {
     let connector = FlakyProbes {
-        mock: MockConnector::new(MockUpstream::new(SnapshotMode::ExactAt)),
+        mock: MockConnector::new(MockUpstream::new()),
         failures,
     };
     let tables = vec![plan(0, upsert_table(), Offset(1), true)];

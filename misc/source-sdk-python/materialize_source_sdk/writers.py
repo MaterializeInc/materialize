@@ -32,7 +32,6 @@ from materialize_source_sdk.types import (
     Kind,
     ReaderTable,
     Row,
-    SnapshotMode,
     SnapshotTable,
     Upsert,
 )
@@ -127,11 +126,9 @@ class SnapshotWriter(_Writer):
         self,
         tables: Mapping[int, ReaderTable],
         requested: Sequence[SnapshotTable],
-        mode: SnapshotMode,
         emit: SnapshotEmit,
     ) -> None:
         super().__init__()
-        self._mode = mode
         self._emit = emit
         self._tables = {r.table: _Table(tables[r.table]) for r in requested}
         self._requested = {r.table: r.frontier for r in requested}
@@ -144,12 +141,10 @@ class SnapshotWriter(_Writer):
         if self._phases[table] != _Phase.WAITING:
             raise self._fail(f"{state.name}: snapshot started twice")
         requested = self._requested[table]
-        exact = self._mode == SnapshotMode.EXACT_AT
-        if frontier < requested or (exact and frontier != requested):
+        if frontier != requested:
             raise self._fail(
-                f"{state.name}: snapshot started at frontier {frontier}, but "
-                f"{self._mode.name} requires {'' if exact else 'at least '}"
-                f"{requested}"
+                f"{state.name}: snapshot started at frontier {frontier}, but it was "
+                f"requested at {requested}"
             )
         self._phases[table] = _Phase.STARTED
         await self._emit(

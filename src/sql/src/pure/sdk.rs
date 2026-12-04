@@ -95,8 +95,7 @@ impl Upstream {
                     .discover(&self.cx, &self.connection, &self.source),
             )
             .await?;
-        let mode = self.connector.info().capabilities.snapshot;
-        mz_source_sdk::validate::discovery(mode, &discovery)
+        mz_source_sdk::validate::discovery(&discovery)
             .map_err(|violation| connector_error(self.connector, violation.into()))?;
         Ok(discovery)
     }

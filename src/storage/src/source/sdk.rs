@@ -28,7 +28,7 @@ use mz_ore::error::ErrorExt;
 use mz_ore::future::InTask;
 use mz_repr::{Diff, GlobalId};
 use mz_source_sdk::config::Config;
-use mz_source_sdk::{ConnectorError, Offset, SnapshotMode};
+use mz_source_sdk::{ConnectorError, Offset};
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::connections::sdk::{
     SdkContext, SdkOptions, lookup_connector, resolve_options,
@@ -67,8 +67,6 @@ enum SdkError {
     /// The connector broke the contract or reported an internal error. The dataflow restarts
     /// after a delay, which recovers once a fixed connector is deployed, without a new snapshot.
     Bug(ConnectorError),
-    /// This version of Materialize cannot run the source. The dataflow stays down.
-    Unsupported(String),
 }
 
 impl SdkError {
@@ -89,9 +87,6 @@ impl SdkError {
                         .into(),
                 ),
             ),
-            SdkError::Unsupported(message) => {
-                HealthStatusUpdate::suspending(format!("{connector}: {message}"), None)
-            }
         }
     }
 }
@@ -220,14 +215,6 @@ impl SourceRender for SdkSourceConnection {
                         self.connector
                     ))));
                 };
-                if connector.info().capabilities.snapshot == SnapshotMode::AtCurrent {
-                    return Err(SdkError::Unsupported(
-                        "the connector takes AtCurrent snapshots, which this version of \
-                         Materialize does not support"
-                            .into(),
-                    ));
-                }
-
                 for (export, caps) in exports.iter().zip_eq(data_caps.iter_mut()) {
                     match export.resume_upper.as_option() {
                         Some(upper) => {

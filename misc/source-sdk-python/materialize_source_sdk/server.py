@@ -200,10 +200,9 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
                 grpc.StatusCode.INVALID_ARGUMENT,
                 "snapshot of a table that is not a reader table",
             )
-        mode = self._connector.info().snapshot_mode
 
         def make(emit: Callable[[pb.SnapshotResponse], Awaitable[None]]):
-            writer = SnapshotWriter(tables, requested, mode, emit)
+            writer = SnapshotWriter(tables, requested, emit)
 
             async def work() -> None:
                 await self._with_reader(

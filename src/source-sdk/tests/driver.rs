@@ -25,8 +25,8 @@ use mz_source_sdk::types::{DataType, Row, Value};
 use mz_source_sdk::validate::Rule;
 use mz_source_sdk::{
     Change, ChangeKind, ChangeWriter, ConnectorContext, ConnectorError, ErrorKind, ErrorScope,
-    Offset, OpenRequest, ReaderTable, SnapshotMode, SnapshotTable, SnapshotWriter, SourceConnector,
-    SourceReader, StreamEnd, TableId,
+    Offset, OpenRequest, ReaderTable, SnapshotTable, SnapshotWriter, SourceConnector, SourceReader,
+    StreamEnd, TableId,
 };
 
 fn int(name: &str) -> Column {
@@ -134,11 +134,9 @@ impl Scripted {
                 name: "scripted".into(),
                 version: "1".into(),
                 description: "replays a script".into(),
-                capabilities: Capabilities {
-                    snapshot: SnapshotMode::ExactAt,
-                    read_only_safe: true,
-                    prefers_single_replica: true,
-                },
+                capabilities: Capabilities::new()
+                    .read_only_safe()
+                    .prefers_single_replica(),
                 connection_options: vec![],
                 source_options: vec![],
                 table_options: vec![],
@@ -461,8 +459,8 @@ async fn committed_frontiers_never_decrease() {
     assert!(*committed.last().unwrap() <= driver.frontier());
 }
 
-async fn seeded_mock(mode: SnapshotMode, table: TableDesc, rows: i64) -> MockUpstream {
-    let mut upstream = MockUpstream::new(mode);
+async fn seeded_mock(table: TableDesc, rows: i64) -> MockUpstream {
+    let mut upstream = MockUpstream::new();
     upstream.add_table(table.clone());
     for id in 0..rows {
         let kind = match table.shape {
@@ -481,7 +479,7 @@ async fn seeded_mock(mode: SnapshotMode, table: TableDesc, rows: i64) -> MockUps
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn restarts_mid_snapshot_by_snapshotting_again() {
     let table = upsert_table("t");
-    let upstream = seeded_mock(SnapshotMode::ExactAt, table.clone(), 7).await;
+    let upstream = seeded_mock(table.clone(), 7).await;
     let connector = MockConnector::new(upstream.clone());
     let pin = upstream.frontier();
     let mut driver = driver(&connector, std::slice::from_ref(&table), pin);
@@ -508,7 +506,7 @@ async fn restarts_mid_snapshot_by_snapshotting_again() {
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn resumes_from_the_committed_frontier() {
     let table = upsert_table("t");
-    let mut upstream = seeded_mock(SnapshotMode::ExactAt, table.clone(), 2).await;
+    let mut upstream = seeded_mock(table.clone(), 2).await;
     let connector = MockConnector::new(upstream.clone());
     let pin = upstream.frontier();
     for id in 10..13 {
@@ -542,44 +540,9 @@ async fn resumes_from_the_committed_frontier() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
-async fn at_current_rewinds_to_the_pinned_frontier() {
-    let table = differential_table("t");
-    let mut upstream = seeded_mock(SnapshotMode::AtCurrent, table.clone(), 3).await;
-    let connector = MockConnector::new(upstream.clone());
-    let pin = upstream.frontier();
-    let txn = [
-        Mutation {
-            table: table.clone(),
-            kind: ChangeKind::Retract(row(0, "x")),
-        },
-        Mutation {
-            table: table.clone(),
-            kind: ChangeKind::Insert(row(9, "z")),
-        },
-    ];
-    upstream.apply(&txn).await.unwrap();
-    let mut driver = driver(&connector, std::slice::from_ref(&table), pin);
-
-    driver.run(Until::UpstreamFrontier).await.unwrap();
-    let started = driver.trace().into_iter().find_map(|e| match e {
-        Event::Start(_, frontier) => Some(frontier),
-        _ => None,
-    });
-    assert!(started > Some(pin), "the snapshot should be past the pin");
-    assert_eq!(
-        driver.contents_at(TableId(0), pin),
-        Some(upstream.contents_at(&table.reference, pin))
-    );
-    assert_eq!(
-        driver.contents(TableId(0)),
-        upstream.contents_at(&table.reference, upstream.frontier())
-    );
-}
-
-#[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn transient_fault_wrapper_is_retried_to_the_same_result() {
     let table = upsert_table("t");
-    let upstream = seeded_mock(SnapshotMode::ExactAt, table.clone(), 9).await;
+    let upstream = seeded_mock(table.clone(), 9).await;
     let pin = upstream.frontier();
     let connector = TransientFaults::new(
         MockConnector::new(upstream.clone()),
@@ -598,7 +561,7 @@ async fn transient_fault_wrapper_is_retried_to_the_same_result() {
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn table_added_later_snapshots_while_others_resume() {
     let (a, b) = (upsert_table("a"), differential_table("b"));
-    let mut upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let mut upstream = MockUpstream::new();
     upstream.add_table(a.clone());
     upstream.add_table(b.clone());
     let write = |id: i64| {

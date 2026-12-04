@@ -13,8 +13,8 @@ An upstream fits v1 when all of these hold:
 
 - [ ] Every committed change has a totally ordered position that fits a `u64` (`Offset`), such as
       a commit timestamp, an LSN or a table version. Changes that commit together share it.
-- [ ] A table can be read exactly as of a position Materialize picks (`SnapshotMode::ExactAt`), for
-      as long as a snapshot takes.
+- [ ] A table can be read exactly as of a position Materialize picks, for as long as a snapshot
+      takes.
 - [ ] The change feed resumes from any position within its retention.
 - [ ] Tables have a key and changes carry the full new row (`Upsert`), or changes carry full
       before and after images (`Differential`).

@@ -437,14 +437,13 @@ impl Session<'_> {
         read_only: &watch::Receiver<bool>,
     ) -> Outcome {
         let connector = self.connector;
-        let mode = connector.info().capabilities.snapshot;
         let reader_tables = request.tables.clone();
         let failed = |error: ConnectorError| Outcome {
             result: Err(error),
             frontier: from,
             started_snapshots: vec![],
         };
-        if let Err(violation) = validate::reader_tables(mode, &reader_tables) {
+        if let Err(violation) = validate::reader_tables(&reader_tables) {
             return failed(violation.into());
         }
         let reader = match catch_connector_panic(connector, connector.open(request)).await {
@@ -468,7 +467,7 @@ impl Session<'_> {
             .collect();
         // NOTE: The distinct-key check holds every key of an `Upsert` snapshot in memory, which
         // does not scale to production tables. The conformance kit enforces the rule instead.
-        let checker = SnapshotChecker::new(mode, &reader_tables, &requests).skip_key_check();
+        let checker = SnapshotChecker::new(&reader_tables, &requests).skip_key_check();
         let mut snapshot_out = SnapshotOut::new(checker, tables, self.events);
         let mut change_out = ChangeOut::new(
             &reader_tables,

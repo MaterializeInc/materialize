@@ -90,13 +90,14 @@ fn is_option_name(name: &str) -> bool {
     })
 }
 
-/// Static properties that change how Materialize drives a connector.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Static properties that change how Materialize drives a connector, built with
+/// [`Capabilities::new`] and its setters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capabilities {
-    pub snapshot: SnapshotMode,
     /// Whether the reader leaves the upstream unchanged, so Materialize may run it in read-only
     /// mode during a zero-downtime upgrade. A connector whose `open` or `committed` changes
-    /// upstream state, for example by creating a replication slot, must set this to false.
+    /// upstream state, for example by creating a replication slot, must leave this false.
     pub read_only_safe: bool,
     /// Whether Materialize should run the source on one replica of a multi-replica cluster, for
     /// example because concurrent readers would compete for an upstream resource. Otherwise every
@@ -104,18 +105,21 @@ pub struct Capabilities {
     pub prefers_single_replica: bool,
 }
 
-/// How a connector takes snapshots. [`SourceReader::snapshot`](crate::SourceReader::snapshot)
-/// owns the exact contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SnapshotMode {
-    /// The connector reads each table exactly as of a frontier Materialize chooses.
-    ExactAt,
-    /// The connector reads each table as of a frontier of its choosing, at or past the requested
-    /// one, and Materialize rewinds the difference using the change stream.
-    ///
-    /// The rewind retracts already-applied changes at offset 0, which needs full-row retractions,
-    /// so every table of such a connector must be `Differential`.
-    AtCurrent,
+impl Capabilities {
+    /// Every property false.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read_only_safe(mut self) -> Self {
+        self.read_only_safe = true;
+        self
+    }
+
+    pub fn prefers_single_replica(mut self) -> Self {
+        self.prefers_single_replica = true;
+        self
+    }
 }
 
 /// The statement an option belongs to.

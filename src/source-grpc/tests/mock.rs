@@ -36,7 +36,7 @@ use mz_source_sdk::types::{DataType, Row};
 use mz_source_sdk::validate::Rule;
 use mz_source_sdk::{
     Change, ConnectorContext, ConnectorError, ErrorKind, Offset, OpenRequest, ReaderTable,
-    SnapshotMode, SourceConnector, SourceReader,
+    SourceConnector, SourceReader,
 };
 use tokio::sync::mpsc;
 use tonic::codegen::BoxStream;
@@ -522,7 +522,7 @@ async fn check(upstream: MockUpstream, fault: Option<Fault>, version: u32) -> Re
 }
 
 fn mock_upstream() -> MockUpstream {
-    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let upstream = MockUpstream::new();
     for table in tables() {
         upstream.add_table(table);
     }
@@ -580,7 +580,7 @@ async fn error_kinds_survive_the_bridge() {
 }
 
 async fn check_fault(fault: Fault) -> Report {
-    let upstream = MockUpstream::new(SnapshotMode::ExactAt);
+    let upstream = MockUpstream::new();
     let all = tables();
     upstream.add_table(all[0].clone());
     upstream.add_table(all[2].clone());
@@ -606,11 +606,7 @@ impl SourceConnector for Closed {
             name: "closed".into(),
             version: "1".into(),
             description: "An upstream that closed.".into(),
-            capabilities: Capabilities {
-                snapshot: SnapshotMode::ExactAt,
-                read_only_safe: true,
-                prefers_single_replica: false,
-            },
+            capabilities: Capabilities::new().read_only_safe(),
             connection_options: vec![],
             source_options: vec![],
             table_options: vec![],

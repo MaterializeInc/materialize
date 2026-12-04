@@ -31,7 +31,7 @@ use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, StreamE
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{
     Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, ErrorScope, Offset, OpenRequest,
-    OptionScope, OptionSpec, SnapshotMode, SourceConnector, SourceReader,
+    OptionScope, OptionSpec, SourceConnector, SourceReader,
 };
 use tokio::net::TcpStream;
 use tonic::codegen::Service;
@@ -79,14 +79,9 @@ fn connector_info() -> ConnectorInfo {
         description: "Tables from a connector server that speaks the Materialize source protocol \
                       over gRPC."
             .into(),
-        capabilities: Capabilities {
-            snapshot: SnapshotMode::ExactAt,
-            // The bridge cannot know whether a server's readers change the upstream, so
-            // Materialize must not run them in read-only mode.
-            read_only_safe: false,
-            // Nor whether its readers may run on several replicas at once.
-            prefers_single_replica: true,
-        },
+        // The bridge cannot know whether a server's readers leave the upstream unchanged or may
+        // run on several replicas at once, so it assumes neither.
+        capabilities: Capabilities::new().prefers_single_replica(),
         connection_options: vec![
             // NOTE: `Remote::connect` checks the URL's addresses against Materialize's network
             // policy. The option is still unsafe-only, which keeps the bridge out of production
@@ -398,13 +393,6 @@ impl Remote {
             .ok_or_else(|| DecodeError("info is missing".into()))
             .and_then(ConnectorInfo::try_from)
             .map_err(|e| self.malformed("Info", e))?;
-        if info.capabilities.snapshot != SnapshotMode::ExactAt {
-            return Err(ConnectorError::transient(format!(
-                "connector {} at {} takes {:?} snapshots, but the grpc connector supports only \
-                 ExactAt",
-                info.name, self.url, info.capabilities.snapshot
-            )));
-        }
         self.version = response.version;
         Ok((self, info))
     }
