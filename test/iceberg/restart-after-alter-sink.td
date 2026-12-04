@@ -67,13 +67,21 @@ $ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=1s
 # which a failed sink only does for the relation it was created on.
 > ALTER SINK restart_sink SET FROM created_from;
 
-# Let the restart finish its lookup and render.
-$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=6s
+# Each rendering of the sink reports `starting` once. The restart's is the
+# fourth, after the creation and the two ALTER SINKs.
+> SELECT count(*)
+    FROM mz_internal.mz_sink_status_history h
+    JOIN mz_sinks s ON s.id = h.sink_id
+    WHERE s.name = 'restart_sink' AND h.status = 'starting';
+4
 
 > INSERT INTO created_from VALUES (2);
 
-# The sink commits every second.
-$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=3s
+> SELECT ss.messages_committed
+  FROM mz_internal.mz_sink_statistics ss
+  JOIN mz_catalog.mz_sinks s ON s.id = ss.id
+  WHERE s.name = 'restart_sink'
+2
 
 > SELECT count(*)
     FROM mz_internal.mz_sink_status_history h
