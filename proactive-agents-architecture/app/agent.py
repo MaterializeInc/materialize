@@ -60,7 +60,8 @@ def mz_timestamp(msg: Message) -> int:
 def read_context(
     mz: psycopg.Connection, shipment_id: int, exception_type: str, ts: int
 ) -> dict[str, Any] | None:
-    """Returns the shipment context if the exception is open at ts.
+    """Returns the shipment context if the exception is open at ts, or at the
+    earliest timestamp Materialize can still serve if it has compacted ts.
 
     A query without AS OF can pick a timestamp earlier than the event and miss
     the exception the event announced.
@@ -74,9 +75,12 @@ def read_context(
     with mz.cursor(row_factory=dict_row) as cur:
         try:
             cur.execute(f"{query} AS OF {int(ts)}", (shipment_id, exception_type))
-        except psycopg.errors.DataException:
+        except psycopg.errors.DataException as e:
+            if e.sqlstate != "22000":
+                raise
             # Materialize has compacted ts, for example after the agent was
             # paused. Every timestamp it can still serve is later than ts.
+            print(f"ts {ts} compacted, reading the latest context", flush=True)
             cur.execute(query, (shipment_id, exception_type))
         return cur.fetchone()
 
