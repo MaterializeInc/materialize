@@ -7164,7 +7164,67 @@ WHERE op.privilege_type = 'SELECT'
 /// views and indexed views; non-indexed regular views are excluded to
 /// avoid triggering full recompute on query. Comments are optional
 /// enrichment.
-pub static MZ_MCP_DATA_PRODUCT_DETAILS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+/// A SQL `CASE` mapping a column to its JSON Schema type and comment, given the
+/// aliases of its `mz_columns` row and `mz_comments` row. Shared by
+/// `mz_mcp_data_product_details` and `mz_mcp_data_product_reads`, so the agent
+/// and `/api/mcp` routes report the same column types.
+fn mcp_column_json_schema_sql(col: &str, comment: &str) -> String {
+    format!(
+        "
+            CASE
+                WHEN {col}.type IN (
+                    'uint2', 'uint4','uint8', 'int', 'integer', 'smallint',
+                    'double', 'double precision', 'bigint', 'float',
+                    'numeric', 'real'
+                ) THEN jsonb_build_object(
+                    'type', 'number',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'boolean' THEN jsonb_build_object(
+                    'type', 'boolean',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'bytea' THEN jsonb_build_object(
+                    'type', 'string',
+                    'description', {comment}.comment,
+                    'contentEncoding', 'base64',
+                    'contentMediaType', 'application/octet-stream'
+                )
+                WHEN {col}.type = 'date' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'date',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'time' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'time',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type ilike 'timestamp%' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'date-time',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'jsonb' THEN jsonb_build_object(
+                    'type', 'object',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'uuid' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'uuid',
+                    'description', {comment}.comment
+                )
+                ELSE jsonb_build_object(
+                    'type', 'string',
+                    'description', {comment}.comment
+                )
+            END
+"
+    )
+}
+
+pub static MZ_MCP_DATA_PRODUCT_DETAILS: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
     name: "mz_mcp_data_product_details",
     schema: MZ_INTERNAL_SCHEMA,
     oid: oid::VIEW_MZ_MCP_DATA_PRODUCT_DETAILS_OID,
@@ -7203,7 +7263,7 @@ pub static MZ_MCP_DATA_PRODUCT_DETAILS: LazyLock<BuiltinView> = LazyLock::new(||
             "Readiness summary as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). `hydrated` is true only when the cluster has at least one replica and the dataflow is hydrated on every replica. Reads against a non-hydrated data product block until the dataflow catches up (they never return partial data). Check this before reading: if `hydrated` is false and `replica_count > 0`, wait and retry; if `replica_count` is 0, the cluster has no replicas and that needs operator action, not a retry. A null `cluster` means your role lacks USAGE on that cluster, and only materialized views appear that way, since a view is listed only with an index on a cluster you can use. A read of such a row runs on another cluster and returns the materialized view's stored results, so `hydration` then reports the materialized view's own cluster, the one that keeps those results current.",
         ),
     ]),
-    sql: r#"
+    sql: Box::leak([r#"
 WITH details_raw AS (
     SELECT
         '"' || op.database || '"."' || op.schema || '"."' || op.name || '"' AS object_name,
@@ -7214,54 +7274,9 @@ WITH details_raw AS (
         'indexedColumns', jsonb_agg(distinct ccol.name) FILTER (WHERE ccol.position = ic.on_position),
         'properties', jsonb_strip_nulls(jsonb_object_agg(
             ccol.name,
-            CASE
-                WHEN ccol.type IN (
-                    'uint2', 'uint4','uint8', 'int', 'integer', 'smallint',
-                    'double', 'double precision', 'bigint', 'float',
-                    'numeric', 'real'
-                ) THEN jsonb_build_object(
-                    'type', 'number',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'boolean' THEN jsonb_build_object(
-                    'type', 'boolean',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'bytea' THEN jsonb_build_object(
-                    'type', 'string',
-                    'description', cts_col.comment,
-                    'contentEncoding', 'base64',
-                    'contentMediaType', 'application/octet-stream'
-                )
-                WHEN ccol.type = 'date' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'date',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'time' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'time',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type ilike 'timestamp%%' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'date-time',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'jsonb' THEN jsonb_build_object(
-                    'type', 'object',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'uuid' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'uuid',
-                    'description', cts_col.comment
-                )
-                ELSE jsonb_build_object(
-                    'type', 'string',
-                    'description', cts_col.comment
-                )
-            END
+"#,
+        mcp_column_json_schema_sql("ccol", "cts_col").as_str(),
+        r#"
         ))
     ), '{"type": "object", "properties": {}}'::jsonb) AS schema
 FROM mz_internal.mz_show_my_object_privileges op
@@ -7369,15 +7384,17 @@ FROM details_raw d
 LEFT JOIN hydration h
     ON h.object_name = d.object_name
    AND h.cluster IS NOT DISTINCT FROM d.cluster
-"#,
+"#].concat().into_boxed_str()),
     access: vec![PUBLIC_SELECT],
     ontology: None,
+}
 });
 
 /// One row per MCP data product, with the single place the server picks to
 /// read it from. Used by the `/api/mcp` route's `list_data_products` and
 /// `get_data_product_details` tools.
-pub static MZ_MCP_DATA_PRODUCT_READS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+pub static MZ_MCP_DATA_PRODUCT_READS: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
     name: "mz_mcp_data_product_reads",
     schema: MZ_INTERNAL_SCHEMA,
     oid: oid::VIEW_MZ_MCP_DATA_PRODUCT_READS_OID,
@@ -7388,7 +7405,7 @@ pub static MZ_MCP_DATA_PRODUCT_READS: LazyLock<BuiltinView> = LazyLock::new(|| B
         .with_column("columns", SqlScalarType::Jsonb.nullable(false))
         .with_column("cluster", SqlScalarType::String.nullable(true))
         .with_column("uses_index", SqlScalarType::Bool.nullable(false))
-        .with_column("indexed_columns", SqlScalarType::Jsonb.nullable(false))
+        .with_column("index_keys", SqlScalarType::Jsonb.nullable(false))
         .with_column("hydration", SqlScalarType::Jsonb.nullable(false))
         .with_column("faster_read_available", SqlScalarType::Bool.nullable(false))
         .finish(),
@@ -7408,15 +7425,15 @@ pub static MZ_MCP_DATA_PRODUCT_READS: LazyLock<BuiltinView> = LazyLock::new(|| B
         ),
         (
             "cluster",
-            "Cluster to read the object on: the cluster you can use with an index on the object, preferring a hydrated index. Null for a materialized view with no such index: run the read on any cluster, and it returns the stored results.",
+            "Cluster to read the object on, one you can use with an index on the object. Null when the read uses a materialized view's stored results: run it on any cluster. A hydrated read is picked first, and at equal readiness an index is picked over stored results.",
         ),
         (
             "uses_index",
             "Whether a read on `cluster` is served from an index.",
         ),
         (
-            "indexed_columns",
-            "Key columns of the indexes on `cluster`, as a JSON array. Empty when `uses_index` is false.",
+            "index_keys",
+            "Keys of the indexes on `cluster`, as a JSON array with one array of key columns per index. An expression key part shows as its SQL text. Empty when `uses_index` is false.",
         ),
         (
             "hydration",
@@ -7431,7 +7448,7 @@ pub static MZ_MCP_DATA_PRODUCT_READS: LazyLock<BuiltinView> = LazyLock::new(|| B
     // is readable only through an index on a cluster the role can use, since a
     // read anywhere else recomputes it. A materialized view also reads its
     // stored results from any cluster.
-    sql: r#"
+    sql: Box::leak([r#"
 WITH products AS (
     SELECT DISTINCT
         '"' || op.database || '"."' || op.schema || '"."' || op.name || '"' AS object_name,
@@ -7489,7 +7506,8 @@ reads AS (
         rd.uses_index,
         rd.cluster_id,
         COUNT(rr.replica_id)::int AS replica_count,
-        COUNT(rr.replica_id) FILTER (WHERE rr.hydrated)::int AS hydrated_replica_count
+        COUNT(rr.replica_id) FILTER (WHERE rr.hydrated)::int AS hydrated_replica_count,
+        COUNT(rr.replica_id) > 0 AND bool_and(rr.hydrated) AS hydrated
     FROM (SELECT DISTINCT object_id, uses_index, cluster_id FROM read_dataflows) rd
     LEFT JOIN read_replicas rr
         ON rr.object_id = rd.object_id
@@ -7497,9 +7515,9 @@ reads AS (
        AND rr.cluster_id = rd.cluster_id
     GROUP BY 1, 2, 3
 ),
--- A hydrated index beats a hydrating one, and either beats the stored
--- results of a materialized view. An index on a cluster with no replicas
--- never makes progress, so it comes last. Ties break by cluster name.
+-- A hydrated read beats one that would block, and at equal readiness an index
+-- beats a materialized view's stored results. An index on a cluster with no
+-- replicas never makes progress, so it comes last. Ties break by cluster name.
 picked AS (
     SELECT DISTINCT ON (r.object_id)
         r.object_id,
@@ -7507,28 +7525,35 @@ picked AS (
         r.cluster_id,
         CASE WHEN r.uses_index THEN c.name END AS cluster,
         r.replica_count,
-        r.hydrated_replica_count
+        r.hydrated_replica_count,
+        r.hydrated
     FROM reads r
     JOIN mz_clusters c ON c.id = r.cluster_id
     ORDER BY
         r.object_id,
         CASE
-            WHEN r.uses_index AND r.replica_count > 0 AND r.hydrated_replica_count = r.replica_count THEN 1
-            WHEN r.uses_index AND r.replica_count > 0 THEN 2
-            WHEN NOT r.uses_index THEN 3
-            ELSE 4
+            WHEN r.uses_index AND r.hydrated THEN 1
+            WHEN NOT r.uses_index AND r.hydrated THEN 2
+            WHEN r.uses_index AND r.replica_count > 0 THEN 3
+            WHEN NOT r.uses_index THEN 4
+            ELSE 5
         END,
         c.name
 ),
-indexed_columns AS (
-    SELECT object_id, cluster_id, jsonb_agg(name ORDER BY position, name) AS indexed_columns
+-- The distinct keys of the usable indexes on each cluster, each in key order.
+-- An expression key part shows as its SQL text.
+index_keys AS (
+    SELECT object_id, cluster_id, jsonb_agg(index_key ORDER BY index_key::text) AS index_keys
     FROM (
-        SELECT i.object_id, i.cluster_id, col.name, min(ic.index_position) AS position
+        SELECT DISTINCT
+            i.object_id,
+            i.cluster_id,
+            jsonb_agg(COALESCE(col.name, ic.on_expression) ORDER BY ic.index_position) AS index_key
         FROM indexes i
         JOIN mz_index_columns ic ON ic.index_id = i.index_id
-        JOIN mz_columns col ON col.id = i.object_id AND col.position = ic.on_position
+        LEFT JOIN mz_columns col ON col.id = i.object_id AND col.position = ic.on_position
         WHERE i.usable
-        GROUP BY 1, 2, 3
+        GROUP BY i.object_id, i.cluster_id, i.index_id
     )
     GROUP BY 1, 2
 ),
@@ -7545,54 +7570,9 @@ columns AS (
         p.object_id,
         jsonb_strip_nulls(jsonb_object_agg(
             col.name,
-            CASE
-                WHEN col.type IN (
-                    'uint2', 'uint4','uint8', 'int', 'integer', 'smallint',
-                    'double', 'double precision', 'bigint', 'float',
-                    'numeric', 'real'
-                ) THEN jsonb_build_object(
-                    'type', 'number',
-                    'description', cm.comment
-                )
-                WHEN col.type = 'boolean' THEN jsonb_build_object(
-                    'type', 'boolean',
-                    'description', cm.comment
-                )
-                WHEN col.type = 'bytea' THEN jsonb_build_object(
-                    'type', 'string',
-                    'description', cm.comment,
-                    'contentEncoding', 'base64',
-                    'contentMediaType', 'application/octet-stream'
-                )
-                WHEN col.type = 'date' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'date',
-                    'description', cm.comment
-                )
-                WHEN col.type = 'time' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'time',
-                    'description', cm.comment
-                )
-                WHEN col.type ilike 'timestamp%' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'date-time',
-                    'description', cm.comment
-                )
-                WHEN col.type = 'jsonb' THEN jsonb_build_object(
-                    'type', 'object',
-                    'description', cm.comment
-                )
-                WHEN col.type = 'uuid' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'uuid',
-                    'description', cm.comment
-                )
-                ELSE jsonb_build_object(
-                    'type', 'string',
-                    'description', cm.comment
-                )
-            END
+"#,
+        mcp_column_json_schema_sql("col", "cm").as_str(),
+        r#"
         )) AS columns
     FROM products p
     JOIN mz_columns col ON col.id = p.object_id
@@ -7607,9 +7587,9 @@ SELECT
     COALESCE(cols.columns, '{}'::jsonb) AS columns,
     pk.cluster,
     pk.uses_index,
-    COALESCE(ixcol.indexed_columns, '[]'::jsonb) AS indexed_columns,
+    COALESCE(ixk.index_keys, '[]'::jsonb) AS index_keys,
     jsonb_build_object(
-        'hydrated', pk.replica_count > 0 AND pk.hydrated_replica_count = pk.replica_count,
+        'hydrated', pk.hydrated,
         'replica_count', pk.replica_count,
         'hydrated_replica_count', pk.hydrated_replica_count
     ) AS hydration,
@@ -7621,13 +7601,14 @@ JOIN picked pk ON pk.object_id = p.object_id
 LEFT JOIN mz_internal.mz_comments oc
     ON oc.id = p.object_id AND oc.object_type = p.object_type AND oc.object_sub_id IS NULL
 LEFT JOIN columns cols ON cols.object_id = p.object_id
-LEFT JOIN indexed_columns ixcol
-    ON pk.uses_index AND ixcol.object_id = pk.object_id AND ixcol.cluster_id = pk.cluster_id
+LEFT JOIN index_keys ixk
+    ON pk.uses_index AND ixk.object_id = pk.object_id AND ixk.cluster_id = pk.cluster_id
 LEFT JOIN index_comments ixc
     ON pk.uses_index AND ixc.object_id = pk.object_id AND ixc.cluster_id = pk.cluster_id
-"#,
+"#].concat().into_boxed_str()),
     access: vec![PUBLIC_SELECT],
     ontology: None,
+}
 });
 
 pub static MZ_SHOW_ROLE_MEMBERS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {

@@ -321,7 +321,7 @@ const UNIFIED_DISCOVERY_QUERY: &str = "SELECT object_name, cluster, description 
      FROM mz_internal.mz_mcp_data_product_reads ORDER BY object_name";
 /// Selects the columns of [`DataProductReadRow`], in its field order.
 const UNIFIED_DETAILS_QUERY_PREFIX: &str = "SELECT object_name, object_type, description, \
-     columns, cluster, uses_index, indexed_columns, hydration, faster_read_available \
+     columns, cluster, uses_index, index_keys, hydration, faster_read_available \
      FROM mz_internal.mz_mcp_data_product_reads WHERE object_name = ";
 
 /// MCP request errors, mapped to JSON-RPC error codes.
@@ -1536,7 +1536,7 @@ Tools:
 
 Reading data products:
 - Pass `read.cluster` from get_data_product_details to query. It is the cluster where the read uses an index.
-- A null `read.cluster` means the product is a materialized view with no index your role can use. Omit `cluster`, and the query returns its stored results.
+- A null `read.cluster` means the read uses a materialized view's stored results. Omit `cluster`.
 - Check `read.hydration` before reading. Reads never return partial data: a read of a product that is not hydrated blocks until the dataflow catches up, and may hit the request timeout. If `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the cluster has no replicas and the read cannot make progress until one is added.
 - `read.faster_read_available` means an index on the product exists on a cluster your role cannot use. If reads are slow, an admin can grant access to it.
 
@@ -1597,7 +1597,7 @@ fn handle_discover(
 
 const DATA_PRODUCTS_DESCRIPTION: &str = "Discover all available real-time data views (data products) that represent business entities like customers, orders, products, etc. Each data product provides fresh, queryable data with defined schemas. Use this first to see what data is available before querying specific information.";
 
-const UNIFIED_DATA_PRODUCT_DETAILS_DESCRIPTION: &str = "Get one data product's columns and how to read it. `read.cluster` is the cluster to pass to `query`: the cluster your role can use with an index on the product, preferring a hydrated index. A null `read.cluster` means the product is a materialized view with no index your role can use: omit `cluster`, and the query returns its stored results. `read.uses_index` says whether the read is served from an index. `read.hydration` (`{hydrated, replica_count, hydrated_replica_count}`) describes that read. Reads never return partial data: if `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the read cannot make progress until a replica is added. `read.faster_read_available` is true when an index on the product exists on a cluster your role cannot use.";
+const UNIFIED_DATA_PRODUCT_DETAILS_DESCRIPTION: &str = "Get one data product's columns and how to read it. `read.cluster` is the cluster to pass to `query`, one your role can use with an index on the product. A null `read.cluster` means the read uses a materialized view's stored results: omit `cluster`. The server picks a hydrated read first, and at equal readiness an index over stored results. `read.uses_index` says whether the read is served from an index, and `read.index_keys` lists each index's key columns. `read.hydration` (`{hydrated, replica_count, hydrated_replica_count}`) describes that read. Reads never return partial data: if `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the read cannot make progress until a replica is added. `read.faster_read_available` is true when an index on the product exists on a cluster your role cannot use.";
 
 const DATA_PRODUCT_DETAILS_DESCRIPTION: &str = "Get the complete schema and structure of a specific data product, plus a `hydration` object reporting whether the dataflow is ready across the cluster's replicas (`{hydrated, replica_count, hydrated_replica_count}`). This shows you exactly what fields are available, their types, and what data you can query. Reads never return partial data, so check `hydration` before reading: if `hydrated` is false and `replica_count` is greater than 0 the dataflow is still warming up (a read would block until it catches up, possibly hitting the request timeout), so wait and retry; if `replica_count` is 0 the cluster has no replicas and the read cannot make progress until one is added.";
 
@@ -2038,7 +2038,7 @@ struct DataProductReadRow(
     serde_json::Value,
     Option<String>,
     bool,
-    serde_json::Value,
+    Vec<Vec<String>>,
     serde_json::Value,
     bool,
 );
@@ -2059,7 +2059,7 @@ struct DataProductReadDetails {
 struct DataProductRead {
     cluster: Option<String>,
     uses_index: bool,
-    indexed_columns: serde_json::Value,
+    index_keys: Vec<Vec<String>>,
     hydration: serde_json::Value,
     faster_read_available: bool,
 }
@@ -2073,7 +2073,7 @@ impl From<DataProductReadRow> for DataProductReadDetails {
             columns,
             cluster,
             uses_index,
-            indexed_columns,
+            index_keys,
             hydration,
             faster_read_available,
         ) = row;
@@ -2085,7 +2085,7 @@ impl From<DataProductReadRow> for DataProductReadDetails {
             read: DataProductRead {
                 cluster,
                 uses_index,
-                indexed_columns,
+                index_keys,
                 hydration,
                 faster_read_available,
             },

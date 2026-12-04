@@ -357,9 +357,9 @@ object_name  text  Fully␠qualified␠object␠name␠(database.schema.name).
 object_type  text  `materialized-view`␠or␠`view`.
 description  text  Object␠comment,␠otherwise␠the␠comment␠of␠an␠index␠on␠`cluster`.
 columns  jsonb  Each␠column's␠JSON␠Schema␠type␠and␠comment,␠keyed␠by␠column␠name.
-cluster  text  Cluster␠to␠read␠the␠object␠on:␠the␠cluster␠you␠can␠use␠with␠an␠index␠on␠the␠object,␠preferring␠a␠hydrated␠index.␠Null␠for␠a␠materialized␠view␠with␠no␠such␠index:␠run␠the␠read␠on␠any␠cluster,␠and␠it␠returns␠the␠stored␠results.
+cluster  text  Cluster␠to␠read␠the␠object␠on,␠one␠you␠can␠use␠with␠an␠index␠on␠the␠object.␠Null␠when␠the␠read␠uses␠a␠materialized␠view's␠stored␠results:␠run␠it␠on␠any␠cluster.␠A␠hydrated␠read␠is␠picked␠first,␠and␠at␠equal␠readiness␠an␠index␠is␠picked␠over␠stored␠results.
 uses_index  boolean  Whether␠a␠read␠on␠`cluster`␠is␠served␠from␠an␠index.
-indexed_columns  jsonb  Key␠columns␠of␠the␠indexes␠on␠`cluster`,␠as␠a␠JSON␠array.␠Empty␠when␠`uses_index`␠is␠false.
+index_keys  jsonb  Keys␠of␠the␠indexes␠on␠`cluster`,␠as␠a␠JSON␠array␠with␠one␠array␠of␠key␠columns␠per␠index.␠An␠expression␠key␠part␠shows␠as␠its␠SQL␠text.␠Empty␠when␠`uses_index`␠is␠false.
 hydration  jsonb  Readiness␠of␠the␠read␠as␠a␠JSON␠object␠with␠`hydrated`␠(bool),␠`replica_count`␠(int),␠and␠`hydrated_replica_count`␠(int).␠It␠describes␠the␠indexes␠on␠`cluster`,␠or,␠when␠`cluster`␠is␠null,␠the␠materialized␠view's␠own␠cluster,␠which␠keeps␠the␠stored␠results␠current.␠`hydrated`␠is␠true␠only␠when␠that␠cluster␠has␠at␠least␠one␠replica␠and␠every␠replica␠is␠hydrated.␠A␠read␠that␠is␠not␠hydrated␠blocks␠until␠it␠is.␠If␠`replica_count`␠is␠0,␠the␠read␠cannot␠make␠progress␠until␠a␠replica␠is␠added.
 faster_read_available  boolean  True␠when␠the␠read␠does␠not␠use␠an␠index,␠but␠an␠index␠on␠the␠object␠exists␠on␠a␠cluster␠your␠role␠cannot␠use.
 

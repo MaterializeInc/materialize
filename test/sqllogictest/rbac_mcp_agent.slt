@@ -653,11 +653,11 @@ COMPLETE 0
 # DEX-208: mz_mcp_data_product_reads lists each product once, with the one
 # cluster the /api/mcp route picks to read it on.
 simple conn=agent_restricted,user=agent
-SELECT object_name, object_type, cluster, uses_index, indexed_columns, faster_read_available
+SELECT object_name, object_type, cluster, uses_index, index_keys, faster_read_available
 FROM mz_internal.mz_mcp_data_product_reads ORDER BY object_name;
 ----
 "materialize"."agent_objects"."compute_only",materialized-view,NULL,f,[],f
-"materialize"."agent_objects"."multi_indexed",materialized-view,quickstart,t,["id"],f
+"materialize"."agent_objects"."multi_indexed",materialized-view,quickstart,t,[["id"]],f
 "materialize"."agent_objects"."next_arrivals",materialized-view,NULL,f,[],f
 "materialize"."agent_objects"."transfer_windows",materialized-view,NULL,f,[],f
 COMPLETE 4
@@ -721,11 +721,39 @@ GRANT SELECT ON agent_objects.two_index_view TO agent;
 COMPLETE 0
 
 simple conn=agent_restricted,user=agent
-SELECT cluster, uses_index, indexed_columns, (hydration->>'replica_count')::int
+SELECT cluster, uses_index, index_keys, (hydration->>'replica_count')::int
 FROM mz_internal.mz_mcp_data_product_reads WHERE object_name = '"materialize"."agent_objects"."two_index_view"';
 ----
-agent_serving,t,["id"],1
+agent_serving,t,[["id"]],1
 COMPLETE 1
+
+# Each index on the picked cluster keeps its own key, so an agent can tell
+# which filters an index serves.
+simple conn=mz_system,user=mz_system
+CREATE INDEX two_index_view_pair IN CLUSTER agent_serving ON agent_objects.two_index_view (label, id);
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+CREATE INDEX two_index_view_expr IN CLUSTER agent_serving ON agent_objects.two_index_view (upper(label));
+----
+COMPLETE 0
+
+simple conn=agent_restricted,user=agent
+SELECT index_keys FROM mz_internal.mz_mcp_data_product_reads WHERE object_name = '"materialize"."agent_objects"."two_index_view"';
+----
+[["id"],["label","id"],["pg_catalog.upper(label)"]]
+COMPLETE 1
+
+simple conn=mz_system,user=mz_system
+DROP INDEX agent_objects.two_index_view_pair;
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+DROP INDEX agent_objects.two_index_view_expr;
+----
+COMPLETE 0
 
 # With only the dead index left, the view still reads there: it has nowhere
 # else to go, and replica_count 0 tells the agent the read cannot progress.
@@ -735,10 +763,10 @@ DROP INDEX agent_objects.two_index_view_live;
 COMPLETE 0
 
 simple conn=agent_restricted,user=agent
-SELECT cluster, uses_index, indexed_columns, (hydration->>'replica_count')::int
+SELECT cluster, uses_index, index_keys, (hydration->>'replica_count')::int
 FROM mz_internal.mz_mcp_data_product_reads WHERE object_name = '"materialize"."agent_objects"."two_index_view"';
 ----
-agent_aaa_dead,t,["label"],0
+agent_aaa_dead,t,[["label"]],0
 COMPLETE 1
 
 # A materialized view prefers its stored results over a dead index.
