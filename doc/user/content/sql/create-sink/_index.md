@@ -58,8 +58,6 @@ For details, see [CREATE Sink: Kafka/Redpanda](/sql/create-sink/kafka/).
 
 {{< tab "Iceberg" >}}
 
-{{< public-preview />}}
-
 {{< tabs >}}
 
 {{< tab "MODE UPSERT" >}}

@@ -1222,7 +1222,7 @@
     {
       "name": "enable_jq",
       "typeName": "boolean",
-      "default": "on",
+      "default": "off",
       "description": "Whether the jq function is allowed (Materialize).",
       "scope": "environment",
       "userVisible": false,
@@ -3048,7 +3048,7 @@
     {
       "name": "persist_compaction_memory_bound_bytes",
       "typeName": "unsigned integer",
-      "default": "1073741824",
+      "default": "536870912",
       "description": "Attempt to limit compaction to this amount of memory.",
       "scope": "environment",
       "userVisible": false,

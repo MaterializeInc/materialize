@@ -1183,6 +1183,24 @@ pub fn plan_webhook_validate_using(
             scalar_type,
             nullable: false,
         });
+        // A stored source naming one of these panics at boot, which re-plans
+        // user sources before them (`sort_item_updates`). Other non-secrets
+        // stay accepted, since stored sources using them boot today and
+        // rejecting them would make those panic instead.
+        if let ResolvedItemName::Item { id, .. } = &secret
+            && id.is_user()
+            && matches!(
+                scx.catalog.get_item(id).item_type(),
+                CatalogItemType::Table
+                    | CatalogItemType::View
+                    | CatalogItemType::MaterializedView
+                    | CatalogItemType::Index
+                    | CatalogItemType::Sink
+                    | CatalogItemType::MetricSink
+            )
+        {
+            return Err(PlanError::InvalidSecret(Box::new(secret)));
+        }
         let ResolvedItemName::Item {
             id,
             full_name: FullItemName { item, .. },

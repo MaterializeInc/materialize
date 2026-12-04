@@ -167,7 +167,7 @@ def add_deps(
 
 
 def write_dot_graph(
-    member_meta: dict[str, dict[str, str]],
+    member_meta: dict[str, dict[str, str | bool]],
     local_deps: DepMap,
     areas: dict[str, list[str]],
     out: IO,

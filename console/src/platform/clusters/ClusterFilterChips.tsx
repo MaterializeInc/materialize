@@ -15,6 +15,7 @@ import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { HydrationBucket } from "~/platform/maintained-objects/filters";
 
 import { HYDRATION_COLUMN_ID, hydrationFilterLabel } from "./hydrationFilters";
+import { OWNER_COLUMN_ID, ownerFilterLabel } from "./ownerFilters";
 import {
   REPLICA_COLUMN_ID,
   replicaCountFilterLabel,
@@ -68,6 +69,29 @@ const hydrationChips = <TData extends RowData>(
   }));
 };
 
+/**
+ * The owner selection: one chip per selected role, as for hydration. A role
+ * whose name isn't known, as while the roles load, goes by its id.
+ */
+const ownerChips = <TData extends RowData>(
+  table: Table<UniversalTableFeatures, TData>,
+  ownerName: (ownerId: string) => string | undefined,
+): Chip[] => {
+  const column = table.getColumn(OWNER_COLUMN_ID);
+  if (!column) return [];
+
+  const selected = (column.getFilterValue() as string[] | undefined) ?? [];
+
+  return selected.map((owner) => ({
+    key: `${OWNER_COLUMN_ID}:${owner}`,
+    label: ownerFilterLabel(ownerName(owner) ?? owner),
+    onRemove: () => {
+      const next = selected.filter((other) => other !== owner);
+      column.setFilterValue(next.length ? next : undefined);
+    },
+  }));
+};
+
 const replicaCountChips = <TData extends RowData>(
   table: Table<UniversalTableFeatures, TData>,
 ): Chip[] => {
@@ -88,6 +112,8 @@ export interface ClusterFilterChipsProps<TData extends RowData> {
   table: Table<UniversalTableFeatures, TData>;
   /** The utilization columns, in the order their chips should appear. */
   utilizationColumns: readonly { id: string; header: string }[];
+  /** The name of the role with this id, for the owner filter's chips. */
+  ownerName: (ownerId: string) => string | undefined;
 }
 
 /**
@@ -101,9 +127,11 @@ export interface ClusterFilterChipsProps<TData extends RowData> {
 export const ClusterFilterChips = <TData extends RowData>({
   table,
   utilizationColumns,
+  ownerName,
 }: ClusterFilterChipsProps<TData>) => {
   const chips = [
     ...replicaCountChips(table),
+    ...ownerChips(table, ownerName),
     ...utilizationChips(table, utilizationColumns),
     ...hydrationChips(table),
   ];

@@ -21,6 +21,7 @@ import subprocess
 import time
 import uuid
 from textwrap import dedent
+from typing import Any
 from urllib.parse import quote
 
 import pg8000
@@ -46,7 +47,7 @@ OTHER_USER = "u2@example.com"
 GROUP_SYNC_USER = "u3@example.com"
 ADMIN_ROLE = "MaterializePlatformAdmin"
 OTHER_ROLE = "MaterializePlatform"
-USERS = {
+USERS: dict[str, dict[str, Any]] = {
     ADMIN_USER: {
         "email": ADMIN_USER,
         "password": str(uuid.uuid4()),

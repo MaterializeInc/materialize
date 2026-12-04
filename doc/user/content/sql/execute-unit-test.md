@@ -6,10 +6,6 @@ menu:
     parent: "commands"
 ---
 
-{{< public-preview >}}
-`EXECUTE UNIT TEST`
-{{< /public-preview >}}
-
 `EXECUTE UNIT TEST` defines a unit test for a view or materialized view. A test
 substitutes literal rows for the view's dependencies, runs the view against
 that fixed input, and compares the result to a set of expected rows. Tests are

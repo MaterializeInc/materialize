@@ -392,8 +392,14 @@ pub fn details(a: JsonbRef<'_>) -> Result<Jsonb, String> {
         out: &mut RowPacker,
     ) -> Result<(), String> {
         let mut entries = collect_entries(dict, variant, path)?;
-        // `Datum::Map` requires keys in ascending order.
+        // Datum::Map` requires keys in ascending order.
+        // Flattening and renaming can map distinct input fields to the same key.
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for [(key, _), (next_key, _)] in entries.array_windows() {
+            if key == next_key {
+                return Err(format!("duplicate key {key:?} in {variant}"));
+            }
+        }
         out.push_dict_with(|out| {
             for (k, temp) in &entries {
                 out.push(Datum::String(k));

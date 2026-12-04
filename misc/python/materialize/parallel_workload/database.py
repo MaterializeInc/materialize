@@ -582,7 +582,7 @@ class KafkaSource(DBObject):
     executor: KafkaExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[KafkaColumn]
+    columns: list[KafkaColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -811,7 +811,7 @@ class MySqlSource(DBObject):
     executor: MySqlExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[MySqlColumn]
+    columns: list[MySqlColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -873,7 +873,7 @@ class PostgresSource(DBObject):
     executor: PgExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[PostgresColumn]
+    columns: list[PostgresColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -926,7 +926,7 @@ class SqlServerSource(DBObject):
     executor: SqlServerExecutor
     generator: Iterator[Transaction]
     lock: threading.Lock
-    columns: list[SqlServerColumn]
+    columns: list[SqlServerColumn]  # ty: ignore[incompatible-attribute-override]
     schema: Schema
 
     def __init__(
@@ -988,7 +988,7 @@ class LoadGeneratorSource(DBObject):
     source_id: int
     cluster: "Cluster"
     schema: Schema
-    columns: list[LoadGeneratorColumn]
+    columns: list[LoadGeneratorColumn]  # ty: ignore[incompatible-attribute-override]
     tick_interval: str
     up_to: int
 

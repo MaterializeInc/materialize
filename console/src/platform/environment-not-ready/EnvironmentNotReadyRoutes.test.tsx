@@ -13,6 +13,10 @@ import React from "react";
 import server from "~/api/mocks/server";
 import { dummyValidUser } from "~/external-library-wrappers/__mocks__/frontegg";
 import {
+  type ITeamUserPermission,
+  User,
+} from "~/external-library-wrappers/frontegg";
+import {
   disabledEnvironment,
   healthyEnvironment,
   InitializeStateFn,
@@ -27,10 +31,11 @@ const renderRoutes = (
   initialRouterEntries: string[],
   initializeState: InitializeStateFn = ({ set }) =>
     setFakeEnvironment(set, "aws/us-east-1", disabledEnvironment),
+  user: User = dummyValidUser,
 ) => {
   return renderComponent(
     <RenderWithPathname>
-      <EnvironmentNotReadyRoutes user={dummyValidUser} />
+      <EnvironmentNotReadyRoutes user={user} />
     </RenderWithPathname>,
     { initializeState, initialRouterEntries },
   );
@@ -48,6 +53,19 @@ describe("EnvironmentNotReadyRoutes", () => {
       await screen.findByText(
         "Where would you like to run your Materialize environment?",
       ),
+    ).toBeVisible();
+  });
+
+  it("hides region setup from a region admin without database access", async () => {
+    await renderRoutes(["/enable-region"], undefined, {
+      ...dummyValidUser,
+      permissions: [
+        { key: "materialize.environment.read" },
+        { key: "materialize.environment.write" },
+      ] as ITeamUserPermission[],
+    });
+    expect(
+      await screen.findByText("You don't have database access"),
     ).toBeVisible();
   });
 

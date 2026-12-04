@@ -51,9 +51,11 @@ use mz_ore::cast::CastLossy;
 use mz_repr::namespaces::{self, SYSTEM_SCHEMAS};
 use mz_sql::names::ResolvedDatabaseSpecifier;
 use mz_sql::parse::{parse_item_name_with_limit, parse_with_limit};
+use mz_sql::plan::is_side_effecting_func_name;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{APPLICATION_NAME, Var, VarInput};
 use mz_sql_parser::ast::display::{AstDisplay, escaped_string_literal};
+use mz_sql_parser::ast::visit::{self, Visit};
 use mz_sql_parser::ast::visit_mut::{self, VisitMut};
 use mz_sql_parser::ast::{
     CteBlock, Function, Ident, Raw, RawItemName, ShowStatement, Statement, UnresolvedItemName,
@@ -2170,10 +2172,52 @@ fn validate_readonly_query(sql: &str) -> Result<(), McpRequestError> {
         | Statement::ExplainTimestamp(_)
         | Statement::ExplainSinkSchema(_)
         | Statement::ExplainAnalyzeObject(_)
-        | Statement::ExplainAnalyzeCluster(_) => Ok(()),
-        _ => Err(McpRequestError::QueryValidationFailed(
-            "Only SELECT, SHOW, and EXPLAIN statements are allowed".to_string(),
-        )),
+        | Statement::ExplainAnalyzeCluster(_) => {}
+        _ => {
+            return Err(McpRequestError::QueryValidationFailed(
+                "Only SELECT, SHOW, and EXPLAIN statements are allowed".to_string(),
+            ));
+        }
+    }
+
+    // A SELECT of a side-effecting function such as `pg_cancel_backend` plans
+    // to `Plan::SideEffectingFunc`, which `BEGIN READ ONLY` does not block.
+    let mut finder = SideEffectingCallFinder::default();
+    finder.visit_statement(&stmt.ast);
+    if !finder.rejected.is_empty() {
+        return Err(McpRequestError::QueryValidationFailed(format!(
+            "Query calls functions with side effects or by ID: {}. Only read-only queries are allowed.",
+            finder.rejected.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Collects calls to side-effecting functions, and calls that name a function
+/// by ID.
+///
+/// NOTE: Materialize has no user-defined functions, so a function name always
+/// refers to a builtin and its last part identifies it. Revisit this check if
+/// `CREATE FUNCTION` is ever added.
+#[derive(Default)]
+struct SideEffectingCallFinder {
+    rejected: Vec<String>,
+}
+
+impl<'ast> Visit<'ast, Raw> for SideEffectingCallFinder {
+    fn visit_function(&mut self, function: &'ast Function<Raw>) {
+        let rejected = match &function.name {
+            // The name in `[<id> AS <name>]` need not be the function's name.
+            RawItemName::Id(..) => true,
+            RawItemName::Name(name) => name
+                .0
+                .last()
+                .is_some_and(|ident| is_side_effecting_func_name(ident.as_str())),
+        };
+        if rejected {
+            self.rejected.push(function.name.to_ast_string_simple());
+        }
+        visit::visit_function(self, function);
     }
 }
 
@@ -2671,6 +2715,24 @@ mod tests {
         assert!(validate_readonly_query("DELETE FROM t").is_err());
         assert!(validate_readonly_query("CREATE TABLE t (a INT)").is_err());
         assert!(validate_readonly_query("DROP TABLE t").is_err());
+    }
+
+    #[mz_ore::test]
+    fn test_validate_readonly_query_rejects_side_effecting_functions() {
+        for sql in [
+            "SELECT pg_cancel_backend(1)",
+            "SELECT pg_catalog.pg_cancel_backend(1)",
+            "SELECT materialize.pg_catalog.pg_cancel_backend(1)",
+            r#"SELECT "pg_cancel_backend"(1)"#,
+            "SELECT [s1 AS pg_catalog.abs](1)",
+            "SELECT * FROM mz_tables WHERE pg_cancel_backend(1)",
+            "SELECT (SELECT pg_cancel_backend(1))",
+            "EXPLAIN SELECT pg_cancel_backend(1)",
+        ] {
+            let err = validate_readonly_query(sql).expect_err(sql).to_string();
+            assert!(err.contains("side effects"), "{sql}: {err}");
+        }
+        assert!(validate_readonly_query("SELECT abs(-1), pg_backend_pid()").is_ok());
     }
 
     #[mz_ore::test]

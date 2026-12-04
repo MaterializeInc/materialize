@@ -166,10 +166,11 @@ def enable_nightly_for_labeled_pr(
     pipeline: Any, pipeline_name: str, labels: set[str]
 ) -> bool:
     """Activate the test pipeline's Nightly trigger step on a PR carrying the
-    `ci-nightly` label. Returns whether it was activated."""
+    `ci-nightly` label but not `ci-no-nightly`. Returns whether it was
+    activated."""
     if pipeline_name != "test" or not ui.env_is_truthy("BUILDKITE_PULL_REQUEST"):
         return False
-    if "ci-nightly" not in labels:
+    if "ci-nightly" not in labels or "ci-no-nightly" in labels:
         return False
     for step in steps(pipeline):
         if step.get("id") == "nightly":
@@ -267,7 +268,9 @@ def enable_nightly_for_changed_tests(
             # This build's `buildkite/test` status is the required check for
             # merging, and an async trigger's result never reaches it.
             step["async"] = False
-            env = step.setdefault("build", {}).setdefault("env", {})
+            # Buildkite cancels older Nightly builds on the same branch.
+            step["build"]["branch"] = "${BUILDKITE_BRANCH}-auto"
+            env = step["build"].setdefault("env", {})
             # See `enable_nightly_for_labeled_pr`.
             env["BUILDKITE_PULL_REQUEST"] = "$BUILDKITE_PULL_REQUEST"
             if lto:
@@ -345,6 +348,8 @@ so it is executed.""",
     args = parser.parse_args()
 
     if not args.dry_run:
+        # Before any step that installs or builds the dependencies it checks.
+        spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
@@ -355,6 +360,13 @@ so it is executed.""",
     raw = raw.replace("$RUST_VERSION", rust_version())
 
     pipeline = yaml.safe_load(raw)
+
+    if args.pipeline == "deploy" and not os.environ["BUILDKITE_TAG"]:
+        # Only releases are scanned. A skipped step needs no agent and still
+        # satisfies deploy-docker's depends_on.
+        for step in steps(pipeline):
+            if step.get("id") == "deploy-malware-scan":
+                step["skip"] = True
 
     lto = (
         pipeline.get("env", {}).get("CI_LTO", 0) == 1
@@ -420,7 +432,7 @@ so it is executed.""",
         and not os.getenv("CI_TEST_SELECTION")
         and not args.coverage
         and args.sanitizer == Sanitizer.none
-        and not {"ci-no-build", "ci-no-test"} & pr_labels
+        and not {"ci-no-build", "ci-no-test", "ci-no-nightly"} & pr_labels
         # The trigger targets this repository's Nightly pipeline.
         and git.get_github_repo().lower() == git.DEFAULT_GITHUB_REPO.lower()
     ):
@@ -500,6 +512,12 @@ so it is executed.""",
                 "ci-nightly",
                 "Test code changed, also triggering and waiting for Nightly: "
                 + ", ".join(nightly_selection),
+            )
+        elif "ci-no-nightly" in pr_labels and fail_build_reason is None:
+            annotate(
+                "warning",
+                "ci-nightly",
+                "**`ci-no-nightly`** GitHub label: not triggering Nightly",
             )
 
     trim_for_pr_nightly = args.pipeline == "nightly" and ui.env_is_truthy(
@@ -958,6 +976,13 @@ SHARED_AUTOMATIC_RETRIES = [
     {
         "exit_status": -1,
         "signal_reason": "none",
+        "limit": 2,
+    },
+    {
+        # The agent reports a job exiting 125 this way, which is what
+        # `docker run` returns when it cannot pull the ci-builder image.
+        "exit_status": -1,
+        "signal_reason": "process_run_error",
         "limit": 2,
     },
     {
@@ -1424,11 +1449,12 @@ def add_cargo_test_dependency(
     """Cargo Test normally doesn't have to wait for the build to complete, but it requires a few images (debian-base, postgres), which are rarely changed. So only add a dependency when those images are not on Dockerhub yet."""
     if pipeline_name not in ("test", "nightly"):
         return
-    if ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test":
-        for step in steps(pipeline):
-            if step.get("id") == "cargo-test":
-                step["depends_on"] = "build-x86_64"
-        return
+
+    # cargo-test builds clusterd itself when its image isn't there yet, so on
+    # PRs don't wait for the build just for clusterd.
+    skip_clusterd = (
+        ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test"
+    )
 
     repo = mzbuild.Repository(
         Path("."),
@@ -1437,8 +1463,13 @@ def add_cargo_test_dependency(
         coverage=coverage,
         sanitizer=sanitizer,
     )
-    composition = Composition(repo, name="cargo-test")
-    deps = composition.dependencies
+    composition = Composition(repo, name="cargo-test", munge_services=False)
+    deps = repo.resolve_dependencies(
+        repo.images[config["mzbuild"]]
+        for config in composition.compose["services"].values()
+        if "mzbuild" in config
+        and not (skip_clusterd and config["mzbuild"] == "clusterd")
+    )
     if deps.check():
         # We already have the dependencies available, no need to add a build dependency
         return

@@ -16,7 +16,7 @@ from materialize.cloudtest.k8s.api.k8s_resource import K8sResource
 
 
 class K8sSecret(K8sResource):
-    secret = V1Secret
+    secret: V1Secret
 
     def __init__(self, namespace: str = DEFAULT_K8S_NAMESPACE):
         super().__init__(namespace)
@@ -37,5 +37,5 @@ class K8sSecret(K8sResource):
         except ApiException:
             pass
         core_v1_api.create_namespaced_secret(
-            body=self.secret, namespace=self.namespace()  # type: ignore
+            body=self.secret, namespace=self.namespace()
         )

@@ -28,7 +28,16 @@ cmd=$1 && shift
 directory="$(dirname "$0")"
 
 supported_shells=(bash zsh)
-python_autocompletions=(scratch mzcompose)
+# NAME:ARG, where `bin/NAME ARG SHELL` prints the completion script for bin/NAME.
+completions=(
+    cargo-test:--print-completion
+    environmentd:--print-completion
+    lint:--print-completion
+    mzcompose:completion
+    mzimage:completion
+    scratch:completion
+    sqllogictest:--print-completion
+)
 
 . misc/shlib/shlib.bash
 
@@ -46,11 +55,12 @@ fi
 
 case "$cmd" in
     generate)
-        for name in "${python_autocompletions[@]}"; do
+        for completion in "${completions[@]}"; do
+          name=${completion%%:*}
           for shell in "${supported_shells[@]}"; do
             mkdir -p "$directory"/../misc/completions/"$shell"
             # shellcheck disable=SC2016
-            "$directory"/pyactivate -m materialize.cli."$name" completion "$shell" | "$SED" -e 's/[[:space:]]*$//' -e :a -e '/^\n*$/{$d;N;ba}' > "$directory"/../misc/completions/"$shell"/_"$name"
+            "$directory/$name" "${completion#*:}" "$shell" | "$SED" -e 's/[[:space:]]*$//' -e :a -e '/^\n*$/{$d;N;ba}' > "$directory"/../misc/completions/"$shell"/_"$name"
           done
         done
         ;;
@@ -60,7 +70,8 @@ case "$cmd" in
             shasum=shasum
         fi
 
-        for name in "${python_autocompletions[@]}"; do
+        for completion in "${completions[@]}"; do
+          name=${completion%%:*}
           for shell in "${supported_shells[@]}"; do
             if [ ! -f "$directory/../misc/completions/$shell/_$name" ]; then
               printf "missing shell completion scripts. try running \`bin/gen-completion generate\` and checking in the changes\n"
@@ -68,7 +79,7 @@ case "$cmd" in
             fi
 
             # shellcheck disable=SC2016
-            latest=$("$directory"/pyactivate -m materialize.cli."$name" completion "$shell" | "$SED" -e 's/[[:space:]]*$//' -e :a -e '/^\n*$/{$d;N;ba}' | "$shasum")
+            latest=$("$directory/$name" "${completion#*:}" "$shell" | "$SED" -e 's/[[:space:]]*$//' -e :a -e '/^\n*$/{$d;N;ba}' | "$shasum")
             existing=$("$shasum" < "$directory"/../misc/completions/"$shell"/_"$name")
 
             if [[ "$latest" != "$existing" ]]; then

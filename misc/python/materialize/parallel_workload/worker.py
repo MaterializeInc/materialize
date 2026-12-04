@@ -191,7 +191,7 @@ class Worker:
                         self.exe.rollback_next = True
                     break
             else:
-                thread_name = threading.current_thread().getName()
+                thread_name = threading.current_thread().name
                 self.occurred_exception = e
                 print(f"+++ [{thread_name}] Query failed: {e.query} {e.msg}")
                 raise

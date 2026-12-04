@@ -59,7 +59,7 @@ class SqlOperationWithInput(Operation):
 
         return data
 
-    def sql_statement_based_on_input(self, input: OperationData) -> str:
+    def sql_statement_based_on_input(self, input: OperationData, /) -> str:
         raise NotImplementedError
 
 
@@ -73,7 +73,7 @@ class SqlOperationWithSeed(SqlOperationWithInput):
     def sql_statement_based_on_input(self, input: OperationData) -> str:
         return self.sql_statement(str(input.get(self.seed_key)))
 
-    def sql_statement(self, seed: str) -> str:
+    def sql_statement(self, seed: str, /) -> str:
         raise NotImplementedError
 
 
@@ -90,7 +90,7 @@ class SqlOperationWithTwoSeeds(SqlOperationWithInput):
             str(input.get(self.seed_key1)), str(input.get(self.seed_key2))
         )
 
-    def sql_statement(self, seed1: str, seed2: str) -> str:
+    def sql_statement(self, seed1: str, seed2: str, /) -> str:
         raise NotImplementedError
 
 

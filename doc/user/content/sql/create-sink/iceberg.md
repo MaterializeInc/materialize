@@ -9,8 +9,6 @@ menu:
     weight: 30
 ---
 
-{{< public-preview />}}
-
 Use `CREATE SINK ... INTO ICEBERG CATALOG...` to create Iceberg sinks. Iceberg
 sinks write data from Materialize into an Iceberg table hosted on AWS S3
 Tables or Google Cloud BigLake. As data changes in Materialize, your Iceberg

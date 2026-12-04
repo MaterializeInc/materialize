@@ -15,8 +15,8 @@ from collections.abc import Callable
 from typing import Any
 
 import psycopg
-from antithesis.assertions import always, reachable  # pyright: ignore
-from antithesis.random import AntithesisRandom  # pyright: ignore
+from antithesis.assertions import always, reachable
+from antithesis.random import AntithesisRandom
 
 LIVE = """
 SELECT s.shard_id, o.id, o.name

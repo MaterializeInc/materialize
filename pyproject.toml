@@ -42,38 +42,32 @@ ignore = [
 [tool.ruff.lint.isort]
 known-first-party = ["materialize"]
 
-[tool.pyright]
-# Allow pyright to find imports for python files
-# in random folders, e.g. mzcompose.py files
-extraPaths = ["misc/python"]
-venvPath = "./misc/python"
-venv = "venv"
-exclude = ["**/venv", "**/.terraform"]
-stubPath = "./misc/python/stubs"
+[tool.ty.environment]
+# `.` resolves the `ci` package and `misc/python` the `materialize` package.
+root = [".", "misc/python"]
+# Hand-written stubs for libraries that ship no or incomplete types. They take
+# precedence over the installed packages.
+extra-paths = ["misc/python/stubs"]
 
-reportMissingImports = "warning"
-reportMissingModuleSource = "warning"
-reportMissingTypeStubs = "warning"
-reportOptionalMemberAccess = "warning"
-reportUnboundVariable = "warning"
-reportPrivateImportUsage = "warning"
-reportTypedDictNotRequiredAccess = "none"
-reportOptionalSubscript = "warning"
-typeCheckingMode = "basic"
-ignore = [
-  # Rust build artifacts are not subject to our static analysis.
-  "target/",
+[tool.ty.analysis]
+# Pinned in the `requirements.txt` next to the tests that use them and installed
+# only in those tests' containers.
+allowed-unresolved-imports = [
+  "adbc_driver_postgresql.**",
+  "antithesis.**",
+  "duckdb",
 ]
 
 [tool.ty.src]
 exclude = [
   "**/venv",
   "**/.terraform",
+  # Rust build artifacts are not subject to our static analysis.
   "target/",
 ]
 
-[tool.ty.environment]
-root = ["misc/python"]
+[tool.ty.terminal]
+error-on-warning = true
 
 [tool.pytest.ini_options]
 log_cli = true

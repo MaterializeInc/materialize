@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from parameterized import parameterized_class  # type: ignore
+from parameterized import parameterized_class
 
 import materialize.optbench
 import materialize.optbench.sql

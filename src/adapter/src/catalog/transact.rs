@@ -2100,6 +2100,22 @@ impl Catalog {
                             ErrorKind::ReadOnlySystemSchema(schema_name),
                         )));
                     }
+                    if name.qualifiers.schema_spec.is_system() {
+                        // Builtins live outside the durable items collection's uniqueness check.
+                        let schema = state.get_schema(
+                            &name.qualifiers.database_spec,
+                            &name.qualifiers.schema_spec,
+                            &SYSTEM_CONN_ID,
+                        );
+                        let namespace = match &item {
+                            CatalogItem::Type(_) => &schema.types,
+                            CatalogItem::Func(_) => &schema.functions,
+                            _ => &schema.items,
+                        };
+                        if namespace.contains_key(&name.item) {
+                            return Err(SqlCatalogError::ItemAlreadyExists(id, name.item).into());
+                        }
+                    }
                     let schema_id = name.qualifiers.schema_spec.clone().into();
                     let item_type = item.typ();
                     let (create_sql, global_id, versions) = item.to_serialized();

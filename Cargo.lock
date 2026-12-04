@@ -5427,12 +5427,13 @@ dependencies = [
 
 [[package]]
 name = "k8s-controller"
-version = "0.15.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a3b0942b7474d1a2fd03662b6e233ee9d92231dc6b1cd09a0ff757f317ad812"
+checksum = "24521d5a1ad4dfc6a7f6d9a7758919b5d2402ce03554ccfe55b3ca208b4e10e8"
 dependencies = [
  "async-trait",
  "futures",
+ "json-patch",
  "k8s-openapi",
  "kube",
  "kube-runtime",
@@ -6912,6 +6913,7 @@ dependencies = [
  "mz-storage",
  "mz-storage-types",
  "mz-timely-util",
+ "mz-tls-util",
  "mz-txn-wal",
  "num_cpus",
  "rustls",
@@ -7349,6 +7351,7 @@ dependencies = [
  "mz-sql",
  "mz-sql-parser",
  "mz-storage-types",
+ "mz-tls-util",
  "mz-tracing",
  "nix 0.31.4",
  "num_cpus",
@@ -9327,9 +9330,11 @@ dependencies = [
  "anyhow",
  "mz-ore",
  "openssl",
+ "pem 4.0.0",
  "postgres-openssl",
  "rustls",
  "rustls-native-certs",
+ "sha2 0.11.2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -11617,7 +11622,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.29.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=a52ca1e7f3c37530aabd3c4c521ea62410fba0be#a52ca1e7f3c37530aabd3c4c521ea62410fba0be"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=be92f7bddfbef9aa80519a15514e133b61e540a6#be92f7bddfbef9aa80519a15514e133b61e540a6"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11634,7 +11639,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.3.0+2.16.0"
-source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=a52ca1e7f3c37530aabd3c4c521ea62410fba0be#a52ca1e7f3c37530aabd3c4c521ea62410fba0be"
+source = "git+https://github.com/MaterializeInc/rust-rdkafka.git?rev=be92f7bddfbef9aa80519a15514e133b61e540a6#be92f7bddfbef9aa80519a15514e133b61e540a6"
 dependencies = [
  "cmake",
  "libc",

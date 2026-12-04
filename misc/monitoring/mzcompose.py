@@ -34,13 +34,14 @@ SERVICES = [
         "tempo",
         {
             # renovate: datasource=docker depName=grafana/tempo versioning=docker
-            "image": "grafana/tempo:2.2.0@sha256:0f77cc5f7a3941a903ddaebe8990c82f43b5021b65ec45cdfc7471defce481ca",
+            "image": "grafana/tempo:3.1.1@sha256:64e2fbd56d9c2b3412a4b430a58ea59e91a670b1e75f920a0c702213ad145044",
             "ports": ["4317:4317", "3200:3200"],
             "volumes": [
                 "./tempo.yml:/etc/tempo.yml",
                 "../../mzdata/tempo:/tmp/tempo",
             ],
             "command": ["-config.file=/etc/tempo.yml"],
+            "user": "root",
             "allow_host_ports": True,
         },
     ),

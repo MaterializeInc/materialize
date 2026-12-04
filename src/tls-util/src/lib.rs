@@ -10,11 +10,13 @@
 //! A tiny utility library for making TLS connectors.
 
 use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use mz_ore::secure::{Zeroize, Zeroizing};
 use openssl::pkcs12::Pkcs12;
 use openssl::pkey::PKey;
@@ -28,7 +30,7 @@ use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, InvalidDnsNameError, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
-use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
+use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::ChannelBinding;
@@ -188,7 +190,7 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
-    let tls_config = match (config.get_ssl_cert(), config.get_ssl_key()) {
+    let mut tls_config = match (config.get_ssl_cert(), config.get_ssl_key()) {
         (Some(ssl_cert), Some(ssl_key)) => {
             let certs = CertificateDer::pem_slice_iter(ssl_cert)
                 .collect::<Result<Vec<_>, _>>()
@@ -207,6 +209,9 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
         }
         (None, None) => builder.with_no_client_auth(),
     };
+    // The openssl connector never resumes sessions. A resumed session skips
+    // the verifier and trusts the certificate checked on the first handshake.
+    tls_config.resumption = rustls::client::Resumption::disabled();
 
     Ok(MakeRustlsConnect {
         config: Arc::new(tls_config),
@@ -300,8 +305,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RustlsTlsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> tokio_postgres::tls::TlsStream for RustlsTlsStream<S> {
     fn channel_binding(&self) -> ChannelBinding {
-        ChannelBinding::none()
+        let (_, session) = self.0.get_ref();
+        match session
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .and_then(tls_server_end_point)
+        {
+            Some(hash) => ChannelBinding::tls_server_end_point(hash),
+            None => ChannelBinding::none(),
+        }
     }
+}
+
+/// Computes the RFC 5929 `tls-server-end-point` channel binding for a DER
+/// server certificate: its hash under the hash function of its signature
+/// algorithm, with MD5 and SHA-1 upgraded to SHA-256.
+///
+/// Returns `None` for unparseable certificates and for signature algorithms
+/// without a single hash function, such as Ed25519 and RSASSA-PSS. The openssl
+/// connector reports no channel binding for those either.
+fn tls_server_end_point(cert: &CertificateDer<'_>) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+    use x509_cert::der::oid::ObjectIdentifier;
+    use x509_cert::der::oid::db::rfc5912::*;
+
+    // Absent from the const-oid database.
+    const ECDSA_WITH_SHA_1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.1");
+
+    let der = cert.as_ref();
+    let oid = x509_cert::Certificate::from_der(der)
+        .ok()?
+        .signature_algorithm()
+        .oid;
+    let hash = match oid {
+        MD_5_WITH_RSA_ENCRYPTION
+        | SHA_1_WITH_RSA_ENCRYPTION
+        | ECDSA_WITH_SHA_1
+        | DSA_WITH_SHA_1
+        | SHA_256_WITH_RSA_ENCRYPTION
+        | ECDSA_WITH_SHA_256
+        | DSA_WITH_SHA_256 => Sha256::digest(der).to_vec(),
+        SHA_224_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_224 | DSA_WITH_SHA_224 => {
+            Sha224::digest(der).to_vec()
+        }
+        SHA_384_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_384 => Sha384::digest(der).to_vec(),
+        SHA_512_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_512 => Sha512::digest(der).to_vec(),
+        _ => return None,
+    };
+    Some(hash)
 }
 
 /// Verifies the server's certificate chain, and its hostname when
@@ -561,13 +612,90 @@ pub fn pkcs12der_from_pem(
     Ok(Pkcs12Archive { der, pass })
 }
 
+/// The environment variable that names the CA bundle trusted by OpenSSL's
+/// default verify paths, `openssl-probe` and `rustls-native-certs`.
+pub const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
+
+/// Makes TLS clients in this process trust the PEM-encoded CA certificates in
+/// `path` in addition to the system's CAs, and returns the path of the merged
+/// bundle.
+///
+/// # Safety
+///
+/// Sets [`SSL_CERT_FILE`] in the process environment, so it must be called
+/// before the process spawns any threads.
+pub unsafe fn install_additional_trust_bundle(path: &Path) -> Result<PathBuf, anyhow::Error> {
+    let additional = std::fs::read(path)
+        .with_context(|| format!("reading additional trust bundle {}", path.display()))?;
+    // Reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set, and the
+    // platform's store otherwise. Once `SSL_CERT_FILE` points at the merged
+    // bundle, clients stop reading the platform's store, so a certificate
+    // that fails to load here would silently stop being trusted.
+    let system = rustls_native_certs::load_native_certs();
+    if let Some(err) = system.errors.first() {
+        anyhow::bail!(
+            "loading system CA certificates: {err} ({} errors)",
+            system.errors.len()
+        );
+    }
+    if system.certs.is_empty() {
+        anyhow::bail!("no system CA certificates found");
+    }
+    let merged = merge_trust_bundles(system.certs, &additional)
+        .with_context(|| format!("parsing additional trust bundle {}", path.display()))?;
+    // The temporary directory may be shared with other users, as under the
+    // process orchestrator. Writing to a predictable name there would let
+    // another user pre-create the file and keep write access to the CAs this
+    // process trusts, so create it exclusively under a random name.
+    // NOTE: the clusterd and environmentd entrypoints match this name to remove
+    // bundles that earlier runs left in a `/tmp` that outlives restarts.
+    let mut file = tempfile::Builder::new()
+        .prefix("mz-trust-bundle-")
+        .suffix(".pem")
+        .tempfile()
+        .context("creating merged CA bundle")?;
+    file.write_all(merged.as_bytes())
+        .with_context(|| format!("writing merged CA bundle {}", file.path().display()))?;
+    let (_, merged_path) = file.keep().context("keeping merged CA bundle")?;
+    // SAFETY: the caller guarantees that the process has not spawned threads.
+    unsafe { std::env::set_var(SSL_CERT_FILE, &merged_path) };
+    Ok(merged_path)
+}
+
+/// Encodes the `system` certificates followed by the PEM certificates in
+/// `additional` as one PEM bundle.
+fn merge_trust_bundles(
+    system: Vec<CertificateDer<'static>>,
+    additional: &[u8],
+) -> Result<String, anyhow::Error> {
+    let additional = CertificateDer::pem_slice_iter(additional)
+        .collect::<Result<Vec<_>, _>>()
+        .context("decoding PEM")?;
+    if additional.is_empty() {
+        anyhow::bail!("no PEM-encoded certificates found");
+    }
+    // Parse each certificate as a trust anchor, as rustls does when it builds
+    // a verifier.
+    for cert in &additional {
+        RootCertStore::empty().add(cert.clone())?;
+    }
+    let pems: Vec<_> = system
+        .iter()
+        .chain(&additional)
+        .map(|cert| pem::Pem::new("CERTIFICATE", cert.as_ref()))
+        .collect();
+    Ok(pem::encode_many(&pems))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use openssl::asn1::{Asn1Integer, Asn1Time};
     use openssl::bn::{BigNum, MsbOption};
+    use openssl::ec::{EcGroup, EcKey};
     use openssl::hash::MessageDigest;
     use openssl::nid::Nid;
     use openssl::pkey::Private;
@@ -596,7 +724,11 @@ mod tests {
 
     impl TestCa {
         fn new() -> TestCa {
-            TestCa::with_cn("mz-tls-util test CA")
+            // OpenSSL finds an issuer by subject name, so CAs that share a
+            // name shadow each other in one trust store.
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            TestCa::with_cn(&format!("mz-tls-util test CA {id}"))
         }
 
         /// A self-signed `CA:TRUE` certificate with no subjectAltName, the
@@ -982,6 +1114,129 @@ mod tests {
             }
             Err(e) => assert!(!expect_ok, "{case}: handshake failed: {e}"),
         }
+    }
+
+    /// A minimal certificate whose signature algorithm is `key`'s under `digest`.
+    fn signed_der(key: &PKey<Private>, digest: MessageDigest) -> Vec<u8> {
+        let mut builder = X509::builder().unwrap();
+        builder.set_serial_number(&random_serial()).unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        builder.sign(key, digest).unwrap();
+        builder.build().to_der().unwrap()
+    }
+
+    /// Checks the digest against openssl's `X509_digest`, which is what
+    /// postgres-openssl sends.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // openssl FFI
+    fn tls_server_end_point_digests() {
+        let rsa = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let p256 = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec = PKey::from_ec_key(EcKey::generate(&p256).unwrap()).unwrap();
+        let ed = PKey::generate_ed25519().unwrap();
+        let (sha1, sha224, sha256, sha384, sha512) = (
+            MessageDigest::sha1(),
+            MessageDigest::sha224(),
+            MessageDigest::sha256(),
+            MessageDigest::sha384(),
+            MessageDigest::sha512(),
+        );
+        // (key, signature hash, expected binding hash)
+        let cases = [
+            (&rsa, sha1, Some(sha256)),
+            (&rsa, sha224, Some(sha224)),
+            (&rsa, sha256, Some(sha256)),
+            (&rsa, sha384, Some(sha384)),
+            (&rsa, sha512, Some(sha512)),
+            (&ec, sha256, Some(sha256)),
+            (&ec, sha384, Some(sha384)),
+            (&ed, MessageDigest::null(), None),
+        ];
+        for (i, (key, sign, expected)) in cases.into_iter().enumerate() {
+            let der = signed_der(key, sign);
+            let expected =
+                expected.map(|md| X509::from_der(&der).unwrap().digest(md).unwrap().to_vec());
+            let actual = tls_server_end_point(&CertificateDer::from(der));
+            assert_eq!(actual, expected, "case {i}");
+        }
+    }
+
+    #[mz_ore::test]
+    fn tls_server_end_point_rejects_garbage() {
+        let garbage = CertificateDer::from(vec![0x30, 0x00]);
+        assert_eq!(tls_server_end_point(&garbage), None);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // uses openssl FFI
+    fn merge_trust_bundles_appends_to_system_bundle() {
+        let system = CertificateDer::from_pem_slice(&TestCa::new().cert.to_pem().unwrap()).unwrap();
+        let additional = TestCa::new().cert.to_pem().unwrap();
+
+        let merged = merge_trust_bundles(vec![system.clone()], &additional).unwrap();
+        let certs = CertificateDer::pem_slice_iter(merged.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            certs,
+            vec![system, CertificateDer::from_pem_slice(&additional).unwrap()]
+        );
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // uses openssl FFI
+    fn merge_trust_bundles_rejects_bundle_without_certificates() {
+        let system = CertificateDer::from_pem_slice(&TestCa::new().cert.to_pem().unwrap()).unwrap();
+        let not_x509 = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for additional in [&b""[..], b"not a certificate", not_x509] {
+            assert!(
+                merge_trust_bundles(vec![system.clone()], additional).is_err(),
+                "accepted {:?}",
+                String::from_utf8_lossy(additional)
+            );
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // uses the network and openssl FFI
+    async fn additional_trust_bundle_keeps_system_roots() {
+        let system_ca = TestCa::new();
+        let additional_ca = TestCa::new();
+
+        let mut system_file = tempfile::NamedTempFile::new().unwrap();
+        system_file
+            .write_all(&system_ca.cert.to_pem().unwrap())
+            .unwrap();
+        let mut additional_file = tempfile::NamedTempFile::new().unwrap();
+        additional_file
+            .write_all(&additional_ca.cert.to_pem().unwrap())
+            .unwrap();
+        // SAFETY: the environment is process global. nextest, which CI uses,
+        // runs each test in its own process. Under plain `cargo test` this can
+        // race with other tests reading the environment.
+        let merged_path = unsafe {
+            std::env::set_var(SSL_CERT_FILE, system_file.path());
+            install_additional_trust_bundle(additional_file.path()).unwrap()
+        };
+        assert_eq!(
+            std::env::var_os(SSL_CERT_FILE),
+            Some(merged_path.clone().into())
+        );
+
+        let mut config = tokio_postgres::Config::new();
+        config.ssl_mode(SslMode::VerifyFull);
+        for ca in [&system_ca, &additional_ca] {
+            let (server_cert, server_key) = ca.issue("server", Some("localhost"));
+            let addr = run_tls_server(&server_cert, &server_key, None);
+            assert_server_ok(openssl_connect(&config, "localhost", addr).await).await;
+        }
+        std::fs::remove_file(merged_path).unwrap();
     }
 
     #[mz_ore::test]

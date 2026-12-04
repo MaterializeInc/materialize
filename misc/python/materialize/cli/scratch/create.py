@@ -204,7 +204,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
-    extra_tags = {}
+    extra_tags: dict[str, str] = {}
     if args.extra_tags:
         extra_tags = json.loads(args.extra_tags)
         if not isinstance(extra_tags, dict) or not all(

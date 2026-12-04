@@ -11,7 +11,43 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from materialize.buildkite_insights.data.build_history import BuildHistory
 from materialize.cli import ci_annotate_errors
+
+
+def test_cargo_bench_regression_details_render_as_a_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BUILDKITE_STEP_KEY", "cargo-bench")
+    rows = [f"| some/bench/{i} | +23.6% |" for i in range(500)]
+    table = "\n".join(["| Benchmark | Change |", "| --- | --- |", *rows])
+    error = ci_annotate_errors.ObservedErrorWithLocation(
+        error_message="benchmark regressions: some/bench",
+        error_details=table,
+        error_type="Unknown error",
+        internal_error_type="UNKNOWN ERROR",
+        location="workflow-default",
+    )
+    annotation = ci_annotate_errors.Annotation(
+        suite_name="Cargo bench",
+        buildkite_job_id="job",
+        is_failure=True,
+        ignore_failure=False,
+        build_history_on_main=BuildHistory("nightly", "main", []),
+        test_cmd="bench",
+        test_desc="bench",
+        unknown_errors=[error],
+    )
+    assert f"\n\n{table}\n" in annotation.to_markdown()
+    shortened = annotation.to_markdown(approx_max_length=1_000)
+    shown = [
+        line for line in shortened.splitlines() if line.startswith("| some/bench/")
+    ]
+    assert 0 < len(shown) < len(rows)
+    assert shown == rows[: len(shown)]
+    assert f"{len(rows) - len(shown)} regression rows omitted." in shortened
 
 
 def test_log_start_at_last(tmp_path: Path) -> None:

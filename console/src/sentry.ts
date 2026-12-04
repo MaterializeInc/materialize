@@ -28,6 +28,9 @@ export type SentryConfig = {
   release: Sentry.BrowserOptions["release"];
 };
 
+/** Parts of header and query parameter names the SDK left out before version 11. */
+const PII_HEADER_SNIPPETS = ["forwarded", "-ip", "remote-", "via", "-user"];
+
 // We have to initialize Sentry before calling withSentryReactRouterV7Routing
 // which prevents us from putting this in a function.
 
@@ -38,6 +41,24 @@ if (appConfig.mode === "cloud") {
     enabled: true,
     environment: sentryConfig.environment,
     release: sentryConfig.release,
+    // NOTE: `beforeSendTransaction` only runs with the "static" lifecycle.
+    traceLifecycle: "static",
+    // The SDK's defaults before version 11, so that it collects nothing new.
+    attachStacktrace: false,
+    dataCollection: {
+      userInfo: false,
+      cookies: false,
+      httpHeaders: {
+        request: { deny: PII_HEADER_SNIPPETS },
+        response: { deny: PII_HEADER_SNIPPETS },
+      },
+      httpBodies: [],
+      urlQueryParams: { deny: PII_HEADER_SNIPPETS },
+      genAI: { inputs: false, outputs: false },
+      databaseQueryData: false,
+      queues: false,
+      graphQL: { document: false, variables: false },
+    },
     beforeSend: (event) => {
       if (sentryConfig !== null) return event;
 
@@ -65,12 +86,15 @@ if (appConfig.mode === "cloud") {
     },
     integrations: [
       Sentry.reactRouterV7BrowserTracingIntegration({
-        useEffect,
         useLocation,
         useNavigationType,
         createRoutesFromChildren,
         matchRoutes,
+        instrumentBfcacheRestore: false,
       }),
+      // What the SDK did by default before version 11.
+      Sentry.browserSessionIntegration({ lifecycle: "route" }),
+      Sentry.userTimingIntegration(),
     ],
     normalizeDepth: 8,
     tracesSampler: (samplingContext) => {

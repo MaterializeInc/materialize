@@ -10,7 +10,7 @@ import os
 import subprocess
 
 from kubernetes.client import AppsV1Api, CoreV1Api, RbacAuthorizationV1Api
-from kubernetes.config import new_client_from_config  # type: ignore
+from kubernetes.config import new_client_from_config
 
 from materialize import MZ_ROOT, mzbuild, ui
 from materialize.cloudtest import DEFAULT_K8S_CONTEXT_NAME

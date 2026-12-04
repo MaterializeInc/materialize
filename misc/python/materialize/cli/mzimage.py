@@ -13,7 +13,17 @@ import argparse
 import sys
 from typing import Any
 
-from materialize import MZ_ROOT, mzbuild, ui
+import shtab
+
+from materialize import MZ_ROOT, mzbuild, shell_completion, ui
+
+# Repeats how `mzbuild.Repository` finds images, because building one takes
+# 0.3 s, too slow for a keypress.
+_COMPLETE_IMAGE = shell_completion.completer(
+    "_mzimage_images",
+    "image",
+    r"""cd "$top" && git ls-files -z --cached --others --exclude-standard -- '*/mzbuild.yml' ':(exclude)misc/python' | xargs -0 sed -n "s/^name: *[\"']*\([A-Za-z0-9_.-]*\).*/\1/p" --""",
+)
 
 
 def main() -> int:
@@ -82,7 +92,7 @@ def _parse_args() -> argparse.Namespace:
         subparser = add_subcommand(name, **kwargs)
         subparser.add_argument(
             "image", help="the name of an mzbuild image in this repository"
-        )
+        ).complete = _COMPLETE_IMAGE  # type: ignore
         return subparser
 
     add_subcommand(
@@ -126,6 +136,12 @@ def _parse_args() -> argparse.Namespace:
         "--transitive",
         action="store_true",
         help="compute transitive inputs and dependencies",
+    )
+
+    shtab.add_argument_to(
+        subparsers.add_parser("completion", help="Generate shell completion script"),
+        "shell",
+        parent=parser,
     )
 
     return parser.parse_args()

@@ -272,7 +272,7 @@ class KillMz(MzcomposeAction):
     def __init__(
         self, mz_service: str = "materialized", capture_logs: bool = False
     ) -> None:
-        self.mz_service = mz_service
+        self.mz_service: str = mz_service
         self.capture_logs = capture_logs
 
     def execute(self, e: Executor) -> None:
@@ -443,7 +443,7 @@ class WaitReadyMz(MzcomposeAction):
     def __init__(
         self, mz_service: str = "materialized", timeout: int | None = None
     ) -> None:
-        self.mz_service = mz_service
+        self.mz_service: str = mz_service
         self.timeout = timeout
 
     def execute(self, e: Executor) -> None:
@@ -459,7 +459,7 @@ class PromoteMz(MzcomposeAction):
         self, mz_service: str = "materialized", *, retire_mz_service: str | None
     ) -> None:
         """See `Composition.promote_mz` for `retire_mz_service`."""
-        self.mz_service = mz_service
+        self.mz_service: str = mz_service
         self.retire_mz_service = retire_mz_service
 
     def execute(self, e: Executor) -> None:

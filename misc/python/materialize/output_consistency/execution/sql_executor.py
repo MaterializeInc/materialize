@@ -128,7 +128,7 @@ class PgWireDatabaseSqlExecutor(SqlExecutor):
             exit(1)
         except (ProgrammingError, DatabaseError, SyntaxError, InternalError_) as err:
             raise SqlExecutionError(self._extract_message_from_error(err))
-        except DataError as err:  # type: ignore
+        except DataError as err:
             raise SqlExecutionError(err.args[0])
         except ValueError as err:
             self.output_printer.print_error(f"Query with value error is: {sql}")

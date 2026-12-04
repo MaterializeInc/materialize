@@ -95,6 +95,20 @@ function buildDefinitions() {
 // `lang` to "jsx", which cannot parse the TypeScript that `svgrTemplate` emits.
 const svgrOxcOptions = { lang: "tsx" } as const;
 
+// Version 11 of the plugin names Vercel deploys after the bare environment.
+// This keeps the `vercel-` prefix that existing deploys have.
+function getSentryDeploy() {
+  const vercelEnv = process.env.VERCEL_TARGET_ENV;
+  if (!process.env.VERCEL || !vercelEnv) return false;
+
+  return {
+    env: `vercel-${vercelEnv}`,
+    url: process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : undefined,
+  };
+}
+
 const plugins = [
   wasm(),
   createHtmlPlugin({
@@ -115,7 +129,9 @@ const plugins = [
   react(),
   babel({
     plugins: ["@emotion"],
-    presets: ["jotai/babel/preset"],
+    // The preset only labels atoms created by jotai imports, so name the
+    // `loadable` helper from `~/jotai`.
+    presets: [["jotai-babel/preset", { customAtomNames: ["loadable"] }]],
   }),
 ];
 
@@ -126,6 +142,7 @@ if (seperateSourceMaps) {
       project: "console",
       release: {
         name: getSentryRelease(),
+        deploy: getSentryDeploy(),
       },
       authToken: process.env.SENTRY_AUTH_TOKEN,
     }),

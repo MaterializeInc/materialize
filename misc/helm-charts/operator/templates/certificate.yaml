@@ -45,6 +45,7 @@ spec:
   renewBefore: {{ .Values.operator.certificate.caRenewBefore }}
   privateKey:
     algorithm: ECDSA
+    size: 384
     rotationPolicy: Always
   issuerRef:
     name: {{ include "materialize-operator.fullname" . }}-self-signed
@@ -80,6 +81,7 @@ spec:
   secretName: {{ include "materialize-operator.fullname" . }}-cert
   privateKey:
     algorithm: ECDSA
+    size: 384
     rotationPolicy: Always
   issuerRef:
     name: {{ include "materialize-operator.fullname" . }}-ca

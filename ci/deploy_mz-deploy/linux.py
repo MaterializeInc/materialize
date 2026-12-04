@@ -15,7 +15,7 @@ from ci.deploy.deploy_util import rust_version
 from materialize import mzbuild, spawn
 from materialize.rustc_flags import Sanitizer
 
-from . import deploy_util
+from . import deploy_util  # ty: ignore[import-not-found]
 
 
 def main() -> None:

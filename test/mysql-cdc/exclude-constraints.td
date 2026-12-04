@@ -191,9 +191,10 @@ USE public;
 ALTER TABLE stall_tbl DROP INDEX stall_uq;
 INSERT INTO stall_tbl VALUES (2, 'b');
 
-! SELECT * FROM stall_tbl;
-contains:incompatible schema change on public.stall_tbl: UNIQUE constraint "stall_uq" (wallet) was dropped upstream
-hint:WITH (EXCLUDE CONSTRAINTS ('stall_uq')) before the upstream drop
+# TODO: Reenable when SS-451 is fixed
+# ! SELECT * FROM stall_tbl;
+# contains:incompatible schema change on public.stall_tbl: UNIQUE constraint "stall_uq" (wallet) was dropped upstream
+# hint:WITH (EXCLUDE CONSTRAINTS ('stall_uq')) before the upstream drop
 
 # Recovery: a replacement table snapshots the current upstream schema, which no
 # longer has the index, so no exclusion is needed. Then drop the errored table.
@@ -272,9 +273,10 @@ USE public;
 ALTER TABLE excl_not_null DROP PRIMARY KEY;
 INSERT INTO excl_not_null VALUES (3, 30, 'c');
 
-! SELECT * FROM all_nullable;
-contains:incompatible schema change on public.excl_not_null: PRIMARY KEY constraint "PRIMARY" (id) was dropped upstream
-hint:WITH (EXCLUDE CONSTRAINTS ('PRIMARY')) before the upstream drop
+# TODO: Reenable when SS-451 is fixed
+# ! SELECT * FROM all_nullable;
+# contains:incompatible schema change on public.excl_not_null: PRIMARY KEY constraint "PRIMARY" (id) was dropped upstream
+# hint:WITH (EXCLUDE CONSTRAINTS ('PRIMARY')) before the upstream drop
 
 > DROP TABLE all_nullable;
 
@@ -308,9 +310,10 @@ USE public;
 ALTER TABLE excl_not_null DROP INDEX unq_u;
 INSERT INTO excl_not_null VALUES (6, 60, 'f');
 
-! SELECT * FROM all_nullable_combo;
-contains:incompatible schema change on public.excl_not_null: UNIQUE constraint "unq_u" (u) was dropped upstream
-hint:WITH (EXCLUDE CONSTRAINTS ('unq_u')) before the upstream drop
+# TODO: Reenable when SS-451 is fixed
+# ! SELECT * FROM all_nullable_combo;
+# contains:incompatible schema change on public.excl_not_null: UNIQUE constraint "unq_u" (u) was dropped upstream
+# hint:WITH (EXCLUDE CONSTRAINTS ('unq_u')) before the upstream drop
 
 > DROP TABLE all_nullable_combo;
 

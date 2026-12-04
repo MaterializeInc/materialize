@@ -14,6 +14,10 @@ reset-server
 query error invalid table definition for "t1"
 CREATE TABLE t1 (a int, b text VERSION ADDED 0);
 
+# Use a history that older releases reject with an invalid-table error.
+query error column "b" specified more than once
+CREATE TABLE t1 (a int, b int VERSION ADDED 2, b text VERSION ADDED 3);
+
 statement ok
 CREATE TABLE t2 (a int);
 
@@ -441,3 +445,17 @@ DROP TABLE t2 CASCADE;
 query TTIT
 SELECT * FROM mz_internal.mz_comments WHERE id = 'u1';
 ----
+
+simple
+CREATE TABLE repeated_version (a int, a int VERSION ADDED 1, b text VERSION ADDED 1);
+----
+COMPLETE 0
+
+query TTTT
+SHOW COLUMNS FROM repeated_version;
+----
+a  true  integer  (empty)
+b  true  text  (empty)
+
+statement ok
+DROP TABLE repeated_version;

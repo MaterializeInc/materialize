@@ -84,7 +84,7 @@ steps:
         depends_on: antithesis
         timeout_in_minutes: 180
         agents:
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         coverage: skip
         sanitizer: skip
         branches: "main"
@@ -197,6 +197,21 @@ steps:
           - ./ci/plugins/scratch-aws-access: ~
         artifact_paths: [sbom.json, inspector-results.json]
 
+  - id: malware-scan
+    label: ":mag: ClamAV scan of customer images"
+    command: bin/ci-builder run stable bin/pyactivate -m ci.deploy.malware_scan
+    # Any change can alter a scanned image, so PR-triggered Nightly keeps this.
+    inputs: ["*"]
+    depends_on: [build-x86_64, build-aarch64]
+    env:
+      CI_MALWARE_SCAN: "1"
+    timeout_in_minutes: 60
+    artifact_paths: [malware-scan/*.log]
+    agents:
+      queue: linux-x86_64
+    coverage: skip
+    sanitizer: skip
+
   - id: miri-test
     topics: [kafka, mysql, postgres]
     label: ":rust: Miri test (full)"
@@ -222,7 +237,7 @@ steps:
         timeout_in_minutes: 120
         parallelism: 12
         agents:
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: hetzner-x86-64-dedi-8cpu-32gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: feature-benchmark
@@ -241,7 +256,7 @@ steps:
           MZ_GHCR: 0
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: hetzner-x86-64-dedi-8cpu-32gb
         parallelism: 4
         plugins:
           - ./ci/plugins/mzcompose:
@@ -299,7 +314,7 @@ steps:
           MZ_GHCR: 0
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: hetzner-x86-64-dedi-8cpu-32gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: scalability
@@ -374,7 +389,7 @@ steps:
                 - --compare-against
                 - common-ancestor
         agents:
-          queue: hetzner-x86-64-dedi-8cpu-32gb
+          queue: hetzner-x86-64-dedi-4cpu-16gb
 
       - id: console-scalability
         topics: [iceberg, kafka, mysql, postgres, sql-server, ssh-tunnel]
@@ -394,7 +409,7 @@ steps:
               args: [--skip-large]
         agents:
           # Larger instance is more stable in performance
-          queue: hetzner-x86-64-dedi-16cpu-64gb
+          queue: hetzner-x86-64-dedi-8cpu-32gb
 
   - group: Kafka
     key: kafka
@@ -515,7 +530,7 @@ steps:
         parallelism: 2
         agents:
           # Larger agent because Azurite is slow
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: testdrive
@@ -666,7 +681,7 @@ steps:
       # The SQL Server Docker image isn't available on ARM.
       #
       # See: <https://github.com/microsoft/mssql-docker/issues/864>
-      queue: hetzner-x86-64-8cpu-16gb
+      queue: hetzner-x86-64-4cpu-8gb
 
   - id: sql-server-cdc-azure
     topics: [sql-server]
@@ -683,7 +698,7 @@ steps:
           composition: sql-server-cdc
           run: azure
     agents:
-      queue: linux-aarch64-small
+      queue: linux-aarch64-small-ondemand
     skip: "https://linear.app/materializeinc/issue/SS-552"
 
   - id: http-auth
@@ -707,7 +722,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -756,7 +771,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -769,7 +784,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -781,7 +796,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -807,7 +822,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -819,7 +834,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -844,7 +859,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -856,7 +871,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: zippy
@@ -874,7 +889,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: kafka-resumption
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
 
       - id: mysql-cdc-resumption
         topics: [mysql]
@@ -886,7 +901,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-cdc-resumption
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
 
       - id: pg-cdc-resumption
         topics: [postgres]
@@ -898,7 +913,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc-resumption
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
 
       - id: sql-server-resumption-old-syntax
         topics: [sql-server]
@@ -913,7 +928,7 @@ steps:
           # The SQL Server Docker image isn't available on ARM.
           #
           # See: <https://github.com/microsoft/mssql-docker/issues/864>
-          queue: hetzner-x86-64-8cpu-16gb
+          queue: hetzner-x86-64-4cpu-8gb
 
   - group: CDC with old source syntax
     key: cdc-old-source-syntax
@@ -951,7 +966,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: mysql-cdc-resumption-old-syntax
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
 
       - id: mysql-rtr-old-syntax
         topics: [mysql]
@@ -997,7 +1012,7 @@ steps:
           - ./ci/plugins/mzcompose:
               composition: pg-cdc-resumption-old-syntax
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
 
       - id: pg-cdc-old-syntax-multi-version-upgrade-random
         topics: [postgres, upgrade]
@@ -1060,7 +1075,7 @@ steps:
               composition: testdrive-old-kafka-src-syntax
               run: migration
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
         parallelism: 4
 
       - id: sql-server-cdc-old-syntax
@@ -1076,7 +1091,7 @@ steps:
           # The SQL Server Docker image isn't available on ARM.
           #
           # See: <https://github.com/microsoft/mssql-docker/issues/864>
-          queue: hetzner-x86-64-8cpu-16gb
+          queue: hetzner-x86-64-4cpu-8gb
 
 
   - group: AWS
@@ -1093,7 +1108,7 @@ steps:
               limit: 1
         agents:
           # Because of scratch-aws-access
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/scratch-aws-access: ~
           - ./ci/plugins/mzcompose:
@@ -1121,7 +1136,7 @@ steps:
               limit: 1
         agents:
           # Because of scratch-aws-access
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/scratch-aws-access: ~
           - ./ci/plugins/mzcompose:
@@ -1148,7 +1163,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # because of GCP access
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/mzcompose:
               composition: gcp
@@ -1346,7 +1361,7 @@ steps:
         timeout_in_minutes: 60
         parallelism: 2
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: hetzner-x86-64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: platform-checks
@@ -1469,7 +1484,7 @@ steps:
         agents:
           # TODO(def-): Debezium DNS flakiness doesn't allow running on hetzner
           # queue: hetzner-aarch64-4cpu-8gb
-          queue: linux-aarch64-medium
+          queue: linux-aarch64
         inputs:
           - test/cloudtest
           - misc/python/materialize/cloudtest
@@ -1498,7 +1513,7 @@ steps:
         agents:
           # TODO(def-): Debezium DNS flakiness doesn't allow running on hetzner
           # queue: hetzner-aarch64-4cpu-8gb
-          queue: linux-aarch64-medium
+          queue: linux-aarch64
         inputs:
           - test/cloudtest
           - misc/python/materialize/cloudtest
@@ -1527,7 +1542,7 @@ steps:
         agents:
           # TODO(def-): Debezium DNS flakiness doesn't allow running on hetzner
           # queue: hetzner-aarch64-4cpu-8gb
-          queue: linux-aarch64-medium
+          queue: linux-aarch64
         inputs:
           - test/cloudtest
           - misc/python/materialize/cloudtest
@@ -1556,7 +1571,7 @@ steps:
         agents:
           # TODO(def-): Debezium DNS flakiness doesn't allow running on hetzner
           # queue: hetzner-aarch64-4cpu-8gb
-          queue: linux-aarch64-medium
+          queue: linux-aarch64
         inputs:
           - test/cloudtest
           - misc/python/materialize/cloudtest
@@ -1603,7 +1618,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1616,7 +1631,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1629,7 +1644,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1642,7 +1657,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 40
         agents:
-          queue: hetzner-aarch64-8cpu-16gb
+          queue: hetzner-aarch64-4cpu-8gb
         artifact_paths: [test/persist/maelstrom/**/*.log]
         plugins:
           - ./ci/plugins/mzcompose:
@@ -1682,7 +1697,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # Requires LAUNCHDARKLY_API_TOKEN
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/mzcompose:
               composition: launchdarkly
@@ -1693,7 +1708,7 @@ steps:
         timeout_in_minutes: 30
         agents:
           # Requires LAUNCHDARKLY_API_TOKEN
-          queue: linux-aarch64-small
+          queue: linux-aarch64-small-ondemand
         plugins:
           - ./ci/plugins/mzcompose:
               composition: launchdarkly-flag-consistency
@@ -1721,7 +1736,7 @@ steps:
       concurrency: 1
       concurrency_group: 'cloud-canary'
       agents:
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       plugins:
         - ./ci/plugins/mzcompose:
             composition: cloud-canary
@@ -1735,7 +1750,7 @@ steps:
       concurrency_group: 'mz-e2e-test'
       agents:
         # Requires real Mz access, CONFLUENT_CLOUD_QA_CANARY_KAFKA_USERNAME, etc.
-        queue: linux-aarch64-small
+        queue: linux-aarch64-small-ondemand
       plugins:
         - ./ci/plugins/mzcompose:
             composition: mz-e2e
@@ -1914,7 +1929,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlsmith
@@ -1925,7 +1940,7 @@ steps:
         depends_on: build-aarch64
         timeout_in_minutes: 60
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: sqlsmith
@@ -2255,7 +2270,7 @@ steps:
         artifact_paths: [parallel-workload-queries.log.zst]
         timeout_in_minutes: 90
         agents:
-          queue: hetzner-x86-64-12cpu-24gb
+          queue: hetzner-x86-64-8cpu-16gb
         plugins:
           - ./ci/plugins/mzcompose:
               composition: parallel-workload
@@ -2470,7 +2485,7 @@ steps:
         agents:
           # TODO: Debezium DNS flakiness doesn't allow running on hetzner
           # queue: hetzner-aarch64-4cpu-8gb
-          queue: linux-aarch64-medium
+          queue: linux-aarch64
         plugins:
           - ./ci/plugins/cloudtest:
               args: [-m=long, test/cloudtest/test_storage_shared_fate.py]
@@ -2589,7 +2604,7 @@ steps:
               run: documentation-defaults
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
 
       - id: orchestratord-rolling-upgrade-downtime
         topics: [0dt-migration, self-managed, upgrade]
@@ -2633,7 +2648,7 @@ steps:
               args: [--action=noop, --properties=individual, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
 
       - id: orchestratord-combine
         topics: [self-managed]
@@ -2647,7 +2662,7 @@ steps:
               args: [--action=noop, --properties=combine, --runtime=1200, --recreate-cluster]
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
 
       - id: orchestratord-upgrade-individual
         topics: [self-managed, upgrade]
@@ -2717,7 +2732,7 @@ steps:
               run: balancer
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
 
       - id: orchestratord-revert-rollout
         topics: [self-managed]
@@ -2745,7 +2760,7 @@ steps:
               run: rollout-timeout
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
 
       - id: orchestratord-force-promote-without-skip
         topics: [self-managed]
@@ -2802,6 +2817,21 @@ steps:
               args: [--recreate-cluster]
               ci-builder: stable
         agents:
+          queue: hetzner-aarch64-8cpu-16gb
+
+      - id: orchestratord-oidc-auth-tls
+        topics: [self-managed]
+        label: Orchestratord OIDC auth end-to-end with a private CA
+        artifact_paths: ["mz_debug_*.zip"]
+        depends_on: devel-docker-tags
+        timeout_in_minutes: 60
+        plugins:
+          - ./ci/plugins/mzcompose:
+              composition: orchestratord
+              run: oidc-auth-tls
+              args: [--recreate-cluster]
+              ci-builder: stable
+        agents:
           queue: hetzner-aarch64-16cpu-32gb
 
       - id: orchestratord-clusterd-generation-scheduling
@@ -2845,7 +2875,7 @@ steps:
               run: server-side-apply
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
 
       - id: orchestratord-failure-events
         topics: [self-managed]
@@ -2859,7 +2889,7 @@ steps:
               run: failure-events
               ci-builder: stable
         agents:
-          queue: hetzner-aarch64-16cpu-32gb
+          queue: hetzner-aarch64-8cpu-16gb
 
       - id: orchestratord-recreate-with-last-known-status
         topics: [self-managed]
@@ -2922,7 +2952,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: iceberg
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: hetzner-aarch64-4cpu-8gb
 
   - group: "Race Condition"
     key: race-condition
@@ -2945,7 +2975,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 60
          agents:
-           queue: hetzner-x86-64-12cpu-24gb
+           queue: hetzner-x86-64-8cpu-16gb
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -2972,7 +3002,7 @@ steps:
          depends_on: build-x86_64
          timeout_in_minutes: 60
          agents:
-           queue: hetzner-x86-64-12cpu-24gb
+           queue: hetzner-x86-64-8cpu-16gb
          plugins:
            - ./ci/plugins/mzcompose:
                composition: race-condition
@@ -3038,7 +3068,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: dbt-materialize
     agents:
-      queue: hetzner-aarch64-8cpu-16gb
+      queue: hetzner-aarch64-4cpu-8gb
 
   - id: storage-usage
     topics: [kafka, postgres]
@@ -3073,7 +3103,7 @@ steps:
       - ./ci/plugins/mzcompose:
           composition: rtr-combined
     agents:
-      queue: hetzner-aarch64-16cpu-32gb
+      queue: hetzner-aarch64-8cpu-16gb
 
   - id: dyncfg
     label: "Dyncfg"

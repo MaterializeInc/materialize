@@ -8,7 +8,8 @@
 // by the Apache License, Version 2.0.
 
 import { useAtom } from "jotai";
-import { atomFamily, atomWithStorage, createJSONStorage } from "jotai/utils";
+import { atomWithStorage, createJSONStorage } from "jotai/utils";
+import { atomFamily } from "jotai-family";
 
 import { UI_PREVIEWS, UiPreview, UiPreviewKey } from "~/config/uiPreviews";
 import { useAppConfig } from "~/config/useAppConfig";
