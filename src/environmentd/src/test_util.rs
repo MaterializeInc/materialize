@@ -66,21 +66,18 @@ use mz_server_core::listeners::{
 use mz_server_core::{ReloadTrigger, TlsCertConfig};
 use mz_sql::catalog::EnvironmentId;
 use mz_storage_types::connections::ConnectionContext;
+use mz_tls_util::MakeRustlsConnect;
 use mz_tracing::CloneableEnvFilter;
-use openssl::asn1::Asn1Time;
-use openssl::error::ErrorStack;
-use openssl::hash::MessageDigest;
-use openssl::nid::Nid;
-use openssl::pkey::{PKey, Private};
-use openssl::rsa::Rsa;
-use openssl::ssl::{SslConnector, SslConnectorBuilder, SslMethod, SslOptions};
-use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
-use openssl::x509::{X509, X509Name, X509NameBuilder};
 use postgres::error::DbError;
 use postgres::tls::{MakeTlsConnect, TlsConnect};
 use postgres::types::{FromSql, Type};
 use postgres::{NoTls, Socket};
-use postgres_openssl::MakeTlsConnector;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType,
+};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
@@ -1828,77 +1825,77 @@ pub fn make_header<H: Header>(h: H) -> HeaderMap {
     map
 }
 
-pub fn make_pg_tls<F>(configure: F) -> MakeTlsConnector
-where
-    F: FnOnce(&mut SslConnectorBuilder) -> Result<(), ErrorStack>,
-{
-    let mut connector_builder = SslConnector::builder(SslMethod::tls()).unwrap();
-    // Disable TLS v1.3 because `postgres` and `hyper` produce stabler error
-    // messages with TLS v1.2.
-    //
-    // Briefly, in TLS v1.3, failing to present a client certificate does not
-    // error during the TLS handshake, as it does in TLS v1.2, but on the first
-    // attempt to read from the stream. But both `postgres` and `hyper` write a
-    // bunch of data before attempting to read from the stream. With a failed
-    // TLS v1.3 connection, sometimes `postgres` and `hyper` succeed in writing
-    // out this data, and then return a nice error message on the call to read.
-    // But sometimes the connection is closed before they write out the data,
-    // and so they report "connection closed" before they ever call read, never
-    // noticing the underlying SSL error.
-    //
-    // It's unclear who's bug this is. Is it on `hyper`/`postgres` to call read
-    // if writing to the stream fails to see if a TLS error occured? Is it on
-    // OpenSSL to provide a better API [1]? Is it a protocol issue that ought to
-    // be corrected in TLS v1.4? We don't want to answer these questions, so we
-    // just avoid TLS v1.3 for now.
-    //
-    // [1]: https://github.com/openssl/openssl/issues/11118
-    let options = connector_builder.options() | SslOptions::NO_TLSV1_3;
-    connector_builder.set_options(options);
-    configure(&mut connector_builder).unwrap();
-    MakeTlsConnector::new(connector_builder.build())
+/// How a test client authenticates the server's certificate.
+#[derive(Clone, Debug)]
+pub enum TlsVerify {
+    /// Encrypt, but accept any certificate.
+    None,
+    /// Trust only the CA certificates in this PEM file.
+    Ca(PathBuf),
+    /// Trust the platform's root certificates.
+    Platform,
+}
+
+impl TlsVerify {
+    /// Returns a rustls client config that verifies the server this way.
+    pub fn client_config(&self) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        match self {
+            TlsVerify::None => return mz_tls_util::make_unverified_rustls_config(),
+            TlsVerify::Ca(path) => {
+                for cert in CertificateDer::pem_file_iter(path).unwrap() {
+                    roots.add(cert.unwrap()).unwrap();
+                }
+            }
+            TlsVerify::Platform => {
+                roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            }
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(config)
+    }
+}
+
+/// Returns a tokio-postgres TLS connector that verifies the server per
+/// `verify`, built by the connector production code uses.
+pub fn make_pg_tls(verify: TlsVerify) -> MakeRustlsConnect {
+    let mut config = tokio_postgres::Config::new();
+    match verify {
+        TlsVerify::None => config.ssl_mode(SslMode::Require),
+        TlsVerify::Ca(path) => config
+            .ssl_mode(SslMode::VerifyFull)
+            .ssl_root_cert(&fs::read(path).unwrap()),
+        TlsVerify::Platform => config.ssl_mode(SslMode::VerifyFull),
+    };
+    mz_tls_util::make_tls_rustls(&config).unwrap()
 }
 
 /// A certificate authority for use in tests.
 pub struct Ca {
     pub dir: TempDir,
-    pub name: X509Name,
-    pub cert: X509,
-    pub pkey: PKey<Private>,
+    issuer: CertifiedIssuer<'static, KeyPair>,
 }
 
 impl Ca {
     fn make_ca(name: &str, parent: Option<&Ca>) -> Result<Ca, Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
-        let rsa = Rsa::generate(2048)?;
-        let pkey = PKey::from_rsa(rsa)?;
-        let name = {
-            let mut builder = X509NameBuilder::new()?;
-            builder.append_entry_by_nid(Nid::COMMONNAME, name)?;
-            builder.build()
+        // RSA, because tests also sign RS256 JWTs with the CA key.
+        let key = KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)?;
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer = match parent {
+            Some(parent) => CertifiedIssuer::signed_by(params, key, &parent.issuer)?,
+            None => CertifiedIssuer::self_signed(params, key)?,
         };
-        let cert = {
-            let mut builder = X509::builder()?;
-            builder.set_version(2)?;
-            builder.set_pubkey(&pkey)?;
-            builder.set_issuer_name(parent.map(|ca| &ca.name).unwrap_or(&name))?;
-            builder.set_subject_name(&name)?;
-            builder.set_not_before(&*Asn1Time::days_from_now(0)?)?;
-            builder.set_not_after(&*Asn1Time::days_from_now(365)?)?;
-            builder.append_extension(BasicConstraints::new().critical().ca().build()?)?;
-            builder.sign(
-                parent.map(|ca| &ca.pkey).unwrap_or(&pkey),
-                MessageDigest::sha256(),
-            )?;
-            builder.build()
-        };
-        fs::write(dir.path().join("ca.crt"), cert.to_pem()?)?;
-        Ok(Ca {
-            dir,
-            name,
-            cert,
-            pkey,
-        })
+        fs::write(dir.path().join("ca.crt"), issuer.pem())?;
+        Ok(Ca { dir, issuer })
     }
 
     /// Creates a new root certificate authority.
@@ -1909,6 +1906,21 @@ impl Ca {
     /// Returns the path to the CA's certificate.
     pub fn ca_cert_path(&self) -> PathBuf {
         self.dir.path().join("ca.crt")
+    }
+
+    /// Returns the CA's certificate in PEM form.
+    pub fn cert_pem(&self) -> String {
+        self.issuer.pem()
+    }
+
+    /// Returns the CA's PKCS#8 private key in PEM form.
+    pub fn key_pem(&self) -> String {
+        self.issuer.key().serialize_pem()
+    }
+
+    /// Returns the CA's public key in PEM form.
+    pub fn public_key_pem(&self) -> String {
+        self.issuer.key().public_key_pem()
     }
 
     /// Requests a new intermediate certificate authority.
@@ -1930,35 +1942,22 @@ impl Ca {
     where
         I: IntoIterator<Item = IpAddr>,
     {
-        let rsa = Rsa::generate(2048)?;
-        let pkey = PKey::from_rsa(rsa)?;
-        let subject_name = {
-            let mut builder = X509NameBuilder::new()?;
-            builder.append_entry_by_nid(Nid::COMMONNAME, name)?;
-            builder.build()
-        };
-        let cert = {
-            let mut builder = X509::builder()?;
-            builder.set_version(2)?;
-            builder.set_pubkey(&pkey)?;
-            builder.set_issuer_name(self.cert.subject_name())?;
-            builder.set_subject_name(&subject_name)?;
-            builder.set_not_before(&*Asn1Time::days_from_now(0)?)?;
-            builder.set_not_after(&*Asn1Time::days_from_now(365)?)?;
-            for ip in ips {
-                builder.append_extension(
-                    SubjectAlternativeName::new()
-                        .ip(&ip.to_string())
-                        .build(&builder.x509v3_context(None, None))?,
-                )?;
-            }
-            builder.sign(&self.pkey, MessageDigest::sha256())?;
-            builder.build()
-        };
+        let key = KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)?;
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.subject_alt_names = ips.into_iter().map(SanType::IpAddress).collect();
+        // macOS's platform verifier, which reqwest uses, rejects server certs
+        // without the serverAuth EKU.
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let cert = params.signed_by(&key, &self.issuer)?;
         let cert_path = self.dir.path().join(Path::new(name).with_extension("crt"));
         let key_path = self.dir.path().join(Path::new(name).with_extension("key"));
-        fs::write(&cert_path, cert.to_pem()?)?;
-        fs::write(&key_path, pkey.private_key_to_pem_pkcs8()?)?;
+        fs::write(&cert_path, cert.pem())?;
+        fs::write(&key_path, key.serialize_pem())?;
         Ok((cert_path, key_path))
     }
 }

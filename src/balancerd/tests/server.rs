@@ -25,7 +25,7 @@ use mz_balancerd::{
     BUILD_INFO, BalancerConfig, BalancerResolver, BalancerService, CancellationResolver,
     FronteggResolver, SniTemplate, TenantDnsResolver,
 };
-use mz_environmentd::test_util::{self, Ca, make_pg_tls};
+use mz_environmentd::test_util::{self, Ca, TlsVerify, make_pg_tls};
 use mz_frontegg_auth::{
     Authenticator as FronteggAuthentication, AuthenticatorConfig as FronteggConfig,
     DEFAULT_REFRESH_DROP_FACTOR, DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
@@ -45,7 +45,6 @@ use mz_pgwire_common::{
     MAX_STARTUP_FRAME_SIZE, REJECT_ENCRYPTION, VERSION_3,
 };
 use mz_server_core::TlsCertConfig;
-use openssl::ssl::{SslConnectorBuilder, SslVerifyMode};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -92,9 +91,8 @@ async fn test_balancer() {
     )]);
 
     let issuer = "frontegg-mock".to_owned();
-    let encoding_key =
-        EncodingKey::from_rsa_pem(&ca.pkey.private_key_to_pem_pkcs8().unwrap()).unwrap();
-    let decoding_key = DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap();
+    let encoding_key = EncodingKey::from_rsa_pem(ca.key_pem().as_bytes()).unwrap();
+    let decoding_key = DecodingKey::from_rsa_pem(ca.public_key_pem().as_bytes()).unwrap();
 
     const EXPIRES_IN_SECS: i64 = 50;
     let frontegg_server = FronteggMockServer::start(
@@ -117,7 +115,7 @@ async fn test_balancer() {
     let frontegg_auth = FronteggAuthentication::new(
         FronteggConfig {
             admin_api_token_url: frontegg_server.auth_api_token_url(),
-            decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
+            decoding_key: DecodingKey::from_rsa_pem(ca.public_key_pem().as_bytes()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
             admin_role: "mzadmin".to_string(),
@@ -179,7 +177,7 @@ async fn test_balancer() {
     });
 
     let body = r#"{"query": "select 12234"}"#;
-    let ca_cert = reqwest::Certificate::from_pem(&ca.cert.to_pem().unwrap()).unwrap();
+    let ca_cert = reqwest::Certificate::from_pem(ca.cert_pem().as_bytes()).unwrap();
     let client = reqwest::Client::builder()
         .add_root_certificate(ca_cert)
         // No pool so that connections are never re-used which can use old ssl certs.
@@ -227,9 +225,7 @@ async fn test_balancer() {
             balancer_pgwire_listen.port()
         ));
 
-        let tls = make_pg_tls(Box::new(|b: &mut SslConnectorBuilder| {
-            Ok(b.set_verify(SslVerifyMode::NONE))
-        }));
+        let tls = make_pg_tls(TlsVerify::None);
 
         let (pg_client, conn) = tokio_postgres::connect(&conn_str, tls.clone())
             .await
@@ -374,14 +370,10 @@ async fn test_balancer() {
                 for _ in 0..CONNS {
                     let conn_str = Arc::clone(&conn_str);
                     let handle = task::spawn(|| "test conn", async move {
-                        let (pg_client, conn) = tokio_postgres::connect(
-                            &conn_str,
-                            make_pg_tls(Box::new(|b: &mut SslConnectorBuilder| {
-                                Ok(b.set_verify(SslVerifyMode::NONE))
-                            })),
-                        )
-                        .await
-                        .unwrap();
+                        let (pg_client, conn) =
+                            tokio_postgres::connect(&conn_str, make_pg_tls(TlsVerify::None))
+                                .await
+                                .unwrap();
                         task::spawn(|| "balancer-pg_client", async move {
                             let _ = conn.await;
                         });
