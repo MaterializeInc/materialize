@@ -84,6 +84,7 @@ use anyhow::{Context, anyhow, bail};
 use differential_dataflow::{AsCollection, Hashable, VecCollection};
 use futures::StreamExt;
 use maplit::btreemap;
+use mz_ccsr::PublishError;
 use mz_expr::{Eval, MirScalarExpr};
 use mz_interchange::avro::{AvroEncoder, AvroSchemaId};
 use mz_interchange::encode::Encode;
@@ -105,6 +106,7 @@ use mz_persist_client::Diagnostics;
 use mz_persist_client::write::WriteHandle;
 use mz_persist_types::codec_impls::UnitSchema;
 use mz_repr::{Datum, DatumVec, Diff, GlobalId, RelationDesc, Row, RowArena, Timestamp};
+use mz_storage_client::sink::GlueSchemaIncompatibleError;
 use mz_storage_client::sink::progress_key::ProgressKey;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::configuration::StorageConfiguration;
@@ -1701,13 +1703,30 @@ fn encode_collection<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Kafka,
-    });
+    let statuses = errors.map(|error| encode_error_status(&error));
 
     (stream.as_collection(), statuses, button.press_on_drop())
+}
+
+/// The status the encode operator reports for `error`.
+fn encode_error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    // A restart publishes the same schema. NOTE: a fix made in the registry needs a sink restart.
+    let incompatible = error.is::<GlueSchemaIncompatibleError>()
+        || matches!(
+            error.downcast_ref::<PublishError>(),
+            Some(PublishError::IncompatibleSchema)
+        );
+    let update = if incompatible {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Kafka,
+    }
 }
 
 fn encode_headers(datum: Datum) -> Vec<KafkaHeader> {
@@ -1763,6 +1782,35 @@ mod test {
     use mz_ore::assert_err;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn encode_error_status_suspends_only_schema_incompatibility() {
+        use crate::healthcheck::StallAction;
+
+        let action = |error: anyhow::Error| {
+            let error = error.context("error publishing schemas for sink");
+            encode_error_status(&error).update.stall_action()
+        };
+
+        let glue = GlueSchemaIncompatibleError {
+            version_id: uuid::Uuid::nil(),
+        };
+        assert_eq!(action(glue.into()), StallAction::Suspend);
+        assert_eq!(
+            action(PublishError::IncompatibleSchema.into()),
+            StallAction::Suspend
+        );
+
+        let server = PublishError::Server {
+            code: 500,
+            message: "unavailable".into(),
+        };
+        assert_eq!(action(server.into()), StallAction::Restart);
+        assert_eq!(
+            action(anyhow!("registry unreachable")),
+            StallAction::Restart
+        );
+    }
 
     #[mz_ore::test]
     fn progress_record_migration() {
