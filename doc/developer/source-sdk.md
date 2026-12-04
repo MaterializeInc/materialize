@@ -145,9 +145,8 @@ Write the harness first. Every later step is then test-driven.
   `order::OrderedValues` as a map key.
 - `ReaderTable::ingested` names the columns Materialize keeps, in column order and with the key.
   Read only those where the upstream allows it, and declare them with `schema` first.
-- No `tokio::spawn` (`clippy.toml` bans it). Use `ConnectorContext::spawn` and keep the handle in
-  the reader, or merge streams with `FuturesUnordered` or `SelectAll`, so dropping the reader
-  cancels all work.
+- No `tokio::spawn` (`clippy.toml` bans it). Merge concurrent work into the reader's own stream
+  with `FuturesUnordered` or `SelectAll`, so dropping the reader cancels all of it.
 - Output must be a deterministic function of upstream history. Sort `request.tables` by id if
   output order depends on it.
 
