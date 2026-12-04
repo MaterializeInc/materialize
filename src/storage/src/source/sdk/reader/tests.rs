@@ -843,6 +843,123 @@ async fn a_dropped_progress_call_keeps_the_buffered_offset() {
     );
 }
 
+/// The first offset [`StartsLate`] can stream from.
+const RETAINED: Offset = Offset(50);
+
+/// A connector whose stream fails the source with a definite error when it starts below
+/// [`RETAINED`], and otherwise changes table 1 at offset 100. Its snapshots start and never end.
+#[derive(Debug)]
+struct StartsLate {
+    /// Lends its info, which no test here depends on.
+    mock: MockConnector,
+}
+
+#[async_trait]
+impl SourceConnector for StartsLate {
+    fn info(&self) -> &ConnectorInfo {
+        self.mock.info()
+    }
+
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        Err(ConnectorError::transient("not used"))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        Ok(Offset(101))
+    }
+
+    async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        Ok(Box::new(StartsLateReader))
+    }
+}
+
+struct StartsLateReader;
+
+#[async_trait]
+impl SourceReader for StartsLateReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Ok(Offset(101))
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        for SnapshotTable { table, frontier } in tables {
+            out.start(*table, *frontier).await?;
+        }
+        std::future::pending().await
+    }
+
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
+        if from < RETAINED {
+            return Err(ConnectorError::definite(
+                "the start is outside the retention",
+            ));
+        }
+        let change = Change {
+            table: TableId(1),
+            kind: ChangeKind::Insert(SdkRow(vec![Value::Int64(7)])),
+        };
+        out.changes(Offset(100), vec![change]).await?;
+        out.progress(Offset(101)).await?;
+        std::future::pending().await
+    }
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn a_source_error_at_an_early_start_spares_tables_that_start_later() {
+    let connector = StartsLate {
+        mock: MockConnector::new(MockUpstream::new()),
+    };
+    let tables = vec![
+        plan(0, upsert_table(), Offset(10), true),
+        plan(1, differential_table(), Offset(100), false),
+    ];
+    let mut harness = Harness::start_with(Box::new(connector), Events::channel(2), 1 << 30, tables);
+
+    let events = harness
+        .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > 100))
+        .await;
+    let sealed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Seal { output, .. } => Some(*output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sealed, vec![0], "{events:?}");
+    assert_eq!(
+        updates(&events),
+        vec![(1, format!("{:?}", vec![Datum::Int64(7)]), 100, 1)],
+        "{events:?}"
+    );
+}
+
 /// A connector whose reader's first `failures` probes fail transiently, and whose snapshot of its
 /// one table finishes only after those failures.
 #[derive(Debug)]

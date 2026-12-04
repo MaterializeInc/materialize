@@ -44,7 +44,8 @@ pub enum ErrorKind {
 /// Which tables a definite error applies to. Errors of every other kind affect the whole reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorScope {
-    /// Every table of the source.
+    /// Every table the reader has streamed to. A table that only starts at a later offset, such
+    /// as one whose snapshot is pending, is retried by a reader that starts there.
     Source,
     /// One table of the reader.
     Table(TableId),

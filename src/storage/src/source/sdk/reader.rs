@@ -282,7 +282,7 @@ impl Reader {
 
     /// Opens readers until the stream ends.
     ///
-    /// A definite error seals the tables it names and opens a new reader for the rest, which
+    /// A definite error seals the tables it applies to and opens a new reader for the rest, which
     /// resumes from the sent frontier. If a snapshot was in flight, its rows cannot be withdrawn,
     /// so the error restarts the dataflow instead.
     async fn run_sessions(&mut self) -> Result<(), SdkError> {
@@ -308,7 +308,16 @@ impl Reader {
                 ErrorKind::Definite => {}
             }
             let sealed: Vec<usize> = match error.scope() {
-                ErrorScope::Source => self.tables.iter().map(|t| t.output).collect(),
+                // NOTE: The error says the stream cannot go on from `outcome.frontier`. A table
+                // with a later threshold has taken nothing from this reader, and the next reader
+                // starts later, where the error need not hold: a start outside the upstream's
+                // retention is such an error. An error that does hold there seals the table then.
+                ErrorScope::Source => self
+                    .tables
+                    .iter()
+                    .filter(|t| t.threshold <= outcome.frontier)
+                    .map(|t| t.output)
+                    .collect(),
                 ErrorScope::Table(id) => match self.tables.iter().find(|t| t.id() == id) {
                     Some(table) => vec![table.output],
                     None => {

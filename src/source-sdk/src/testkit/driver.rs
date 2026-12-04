@@ -666,9 +666,11 @@ impl Core {
     }
 
     fn record_definite(&mut self, error: &ConnectorError) {
+        let reached = self.stream_frontier;
         for (id, table) in &mut self.tables {
             let affected = match error.scope() {
-                ErrorScope::Source => true,
+                // See `ErrorScope::Source` for the tables it spares.
+                ErrorScope::Source => table.resume_frontier() <= reached,
                 ErrorScope::Table(t) => t == *id,
             };
             if affected && table.error.is_none() {
