@@ -268,7 +268,7 @@ impl RowParser {
                     ChangeKind::Upsert(Row(row))
                 }
             };
-            record.changes.push(kind);
+            record.changes.push((table_idx, kind));
         }
         if let Some(layout) = layout {
             record.columns = Some(Arc::clone(&layout.columns));
@@ -1264,7 +1264,7 @@ mod tests {
             assert_eq!(r.record_sequence, 1);
             assert_eq!(r.records_in_transaction, 2);
             assert_eq!(r.table, Some(0));
-            assert_eq!(r.changes, vec![row.clone()]);
+            assert_eq!(r.changes, vec![(0, row.clone())]);
             assert_eq!(r.columns.as_deref(), Some(&columns[..]));
 
             // A dropped column shows up as a record with fewer columns, and
@@ -1276,9 +1276,9 @@ mod tests {
             listed.retain(|c| c["name"] == "id");
             let r = data(parse(&mut parser, &dropped));
             assert_eq!(r.columns.as_deref(), Some(&columns[..1]));
-            assert_eq!(r.changes[0], upsert(vec![Value::Int64(1)]));
+            assert_eq!(r.changes[0].1, upsert(vec![Value::Int64(1)]));
             let r = data(parse(&mut parser, record));
-            assert_eq!(r.changes[0], row);
+            assert_eq!(r.changes[0].1, row);
 
             // A key column listed with another type than discovered decodes
             // as listed.
@@ -1296,7 +1296,7 @@ mod tests {
             }
             let r = data(parse(&mut parser, &retyped));
             assert_eq!(
-                r.changes[0],
+                r.changes[0].1,
                 upsert(vec![Value::Text("1".into()), Value::Text("x".into())])
             );
 
@@ -1305,7 +1305,7 @@ mod tests {
             let r = data(parse(&mut parser, &deleted));
             assert_eq!(r.columns, None);
             let delete = ChangeKind::Delete(Key(vec![Value::Int64(1)]));
-            assert_eq!(r.changes, vec![delete]);
+            assert_eq!(r.changes, vec![(0, delete)]);
 
             let mut untracked = record.clone();
             untracked["data_change_record"]["table_name"] = "other".into();

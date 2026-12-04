@@ -418,7 +418,11 @@ pub(crate) async fn run_partitions(
                             return Ok(());
                         }
                     }
-                    changes.extend(record.changes.into_iter().map(|kind| (table, kind)));
+                    if changes.is_empty() {
+                        changes = record.changes;
+                    } else {
+                        changes.extend(record.changes);
+                    }
                 }
                 if !changes.is_empty()
                     && events
@@ -624,7 +628,8 @@ pub(crate) struct DataRecord {
     /// The columns of the rows in `changes`, in table order. `None` for
     /// deletes, which carry only keys.
     pub(crate) columns: Option<Arc<[Column]>>,
-    pub(crate) changes: Vec<ChangeKind>,
+    /// Each change with the index of `table`, as [`Event::Transaction`] sends it.
+    pub(crate) changes: Vec<(usize, ChangeKind)>,
 }
 
 pub(crate) type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
@@ -704,7 +709,8 @@ fn partition_stream(
 /// Transactions read but not yet released.
 #[derive(Default)]
 struct Pending {
-    by_commit: BTreeMap<Offset, BTreeMap<String, PendingTransaction>>,
+    /// By commit timestamp and server transaction id.
+    transactions: BTreeMap<(Offset, String), PendingTransaction>,
 }
 
 struct PendingTransaction {
@@ -715,12 +721,11 @@ struct PendingTransaction {
 }
 
 impl Pending {
-    fn add(&mut self, record: DataRecord) {
+    fn add(&mut self, mut record: DataRecord) {
+        let id = std::mem::take(&mut record.transaction_id);
         let txn = self
-            .by_commit
-            .entry(record.commit_ts)
-            .or_default()
-            .entry(record.transaction_id.clone())
+            .transactions
+            .entry((record.commit_ts, id))
             .or_insert_with(|| PendingTransaction {
                 expected_records: record.records_in_transaction,
                 seen_records: 0,
@@ -739,26 +744,25 @@ impl Pending {
     /// server transaction ids, which makes the order of changes to one key
     /// deterministic.
     fn release(&mut self, frontier: Offset) -> Result<Vec<(Offset, Vec<DataRecord>)>, Error> {
-        let mut out = Vec::new();
-        while let Some(entry) = self.by_commit.first_entry() {
-            if *entry.key() >= frontier {
+        let mut out: Vec<(Offset, Vec<DataRecord>)> = Vec::new();
+        while let Some(entry) = self.transactions.first_entry() {
+            if entry.key().0 >= frontier {
                 break;
             }
-            let (offset, transactions) = entry.remove_entry();
-            let mut records = Vec::new();
-            for (id, mut txn) in transactions {
-                if txn.seen_records != txn.expected_records {
-                    return Err(Error::Protocol(format!(
-                        "transaction {id} at {} has {} records, expected {}",
-                        CommitTs(offset),
-                        txn.seen_records,
-                        txn.expected_records
-                    )));
-                }
-                txn.records.sort_by_key(|r| r.record_sequence);
-                records.append(&mut txn.records);
+            let ((offset, id), mut txn) = entry.remove_entry();
+            if txn.seen_records != txn.expected_records {
+                return Err(Error::Protocol(format!(
+                    "transaction {id} at {} has {} records, expected {}",
+                    CommitTs(offset),
+                    txn.seen_records,
+                    txn.expected_records
+                )));
             }
-            out.push((offset, records));
+            txn.records.sort_by_key(|r| r.record_sequence);
+            match out.last_mut() {
+                Some((last, records)) if *last == offset => records.append(&mut txn.records),
+                _ => out.push((offset, txn.records)),
+            }
         }
         Ok(out)
     }
@@ -804,7 +808,7 @@ mod tests {
             records_in_transaction: n,
             table: Some(0),
             columns: Some(columns),
-            changes,
+            changes: changes.into_iter().map(|kind| (0, kind)).collect(),
         }
     }
 
@@ -819,7 +823,10 @@ mod tests {
     fn kinds(released: Vec<(Offset, Vec<DataRecord>)>) -> Vec<(Offset, Vec<ChangeKind>)> {
         released
             .into_iter()
-            .map(|(o, records)| (o, records.into_iter().flat_map(|r| r.changes).collect()))
+            .map(|(o, records)| {
+                let changes = records.into_iter().flat_map(|r| r.changes);
+                (o, changes.map(|(_, kind)| kind).collect())
+            })
             .collect()
     }
 
@@ -939,7 +946,7 @@ mod tests {
             records_in_transaction: n,
             table: Some(0),
             columns: Some(Arc::clone(columns)),
-            changes: vec![ChangeKind::Upsert(Row(row))],
+            changes: vec![(0, ChangeKind::Upsert(Row(row)))],
         })
     }
 
