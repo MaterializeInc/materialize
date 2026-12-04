@@ -25,7 +25,7 @@ use crate::connections::inline::{
     ReferencedConnection,
 };
 use crate::connections::sdk::{
-    SdkContext, SdkOptions, catch_connector_panic, lookup_connector, resolve_options,
+    SdkContext, SdkOptions, call_connector, lookup_connector, resolve_options,
 };
 use crate::controller::AlterError;
 use crate::sources::envelope::{KeyEnvelope, NoneEnvelope, UpsertEnvelope, UpsertStyle};
@@ -161,8 +161,9 @@ impl SdkSourceConnection<InlinedConnection> {
             resolve_options(&self.connection.options, secrets_reader, InTask::Yes).await?;
         let source = resolve_options(&self.options, secrets_reader, InTask::Yes).await?;
         let cx = SdkContext::new(storage_configuration);
-        let frontier = catch_connector_panic(
+        let frontier = call_connector(
             connector,
+            "upstream_frontier",
             connector.upstream_frontier(&cx, &connection, &source),
         )
         .await?;

@@ -57,7 +57,9 @@ pub trait SourceConnector: Send + Sync + 'static {
     ///
     /// Runs when a source or table is created and on `ALTER SOURCE ... REFRESH REFERENCES`. This
     /// is where a connector rejects upstream configuration its reader cannot handle correctly,
-    /// with a hint on how to fix it, because a failure here creates nothing.
+    /// with a hint on how to fix it, because a failure here creates nothing. Materialize does not
+    /// call [`check_connection`](Self::check_connection) first, so an unreachable upstream or a
+    /// rejected credential must fail here with the same error.
     async fn discover(
         &self,
         cx: &dyn ConnectorContext,

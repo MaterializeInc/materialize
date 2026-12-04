@@ -87,6 +87,7 @@ insta.workspace = true
 mz-alloc-default = { path = "../alloc-default" }
 mz-bench-util = { path = "../bench-util" }
 mz-persist = { path = "../persist" }
+mz-source-sdk = { path = "../source-sdk", features = ["testkit"] }
 mz-storage-types = { path = ".", features = ["proptest"] }
 proptest.workspace = true
 proptest-derive.workspace = true

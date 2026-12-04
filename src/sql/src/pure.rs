@@ -1482,7 +1482,6 @@ async fn execute_create_source_preparation(
                 });
             }
             let upstream = sdk::Upstream::new(&source, storage_configuration).await?;
-            upstream.check_connection().await?;
             let discovery = upstream.discover().await?;
             let reference_client = SourceReferenceClient::Sdk {
                 tables: discovery.tables,

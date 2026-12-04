@@ -10,7 +10,6 @@
 //! Purification for sources whose connector is from the `mz-source-connectors` registry.
 
 use std::future::Future;
-use std::time::Duration;
 
 use itertools::Itertools;
 use mz_ore::future::InTask;
@@ -23,7 +22,7 @@ use mz_sql_parser::ast::{
     ColumnDef, ExternalReferences, Ident, TableConstraint, UnresolvedItemName, WithOptionValue,
 };
 use mz_storage_types::configuration::StorageConfiguration;
-use mz_storage_types::connections::sdk::{SdkContext, catch_connector_panic, resolve_options};
+use mz_storage_types::connections::sdk::{SdkContext, call_connector, resolve_options};
 use mz_storage_types::sources::sdk::type_mapping::{ProjectionError, TableProjection};
 use mz_storage_types::sources::{
     ExternalReferenceResolutionError, SdkSourceConnection, SdkSourceExportStatementDetails,
@@ -36,9 +35,6 @@ use crate::plan::{PlanError, StatementContext};
 
 use super::references::ReferenceMetadata;
 use super::{PurifiedExportDetails, PurifiedSourceExport};
-
-/// How long purification waits for one call to a connector.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A source connector with the resolved options of one source.
 pub(super) struct Upstream {
@@ -77,14 +73,6 @@ impl Upstream {
         self.connector
     }
 
-    pub(super) async fn check_connection(&self) -> Result<(), PlanError> {
-        self.call(
-            "check_connection",
-            self.connector.check_connection(&self.cx, &self.connection),
-        )
-        .await
-    }
-
     /// Lists the source's tables, rejecting a discovery that breaks the connector contract.
     pub(super) async fn discover(&self) -> Result<Discovery, PlanError> {
         let discovery = self
@@ -113,19 +101,9 @@ impl Upstream {
         method: &str,
         future: impl Future<Output = Result<T, ConnectorError>>,
     ) -> Result<T, PlanError> {
-        let result =
-            tokio::time::timeout(CALL_TIMEOUT, catch_connector_panic(self.connector, future))
-                .await
-                .map_err(|_| PlanError::SourceConnector {
-                    message: format!(
-                        "{}: {method} did not finish within {} seconds",
-                        self.connector.info().name,
-                        CALL_TIMEOUT.as_secs()
-                    ),
-                    detail: None,
-                    hint: Some("Check that Materialize can reach the upstream.".into()),
-                })?;
-        result.map_err(|e| connector_error(self.connector, e))
+        call_connector(self.connector, method, future)
+            .await
+            .map_err(|e| connector_error(self.connector, e))
     }
 }
 

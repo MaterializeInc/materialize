@@ -91,7 +91,8 @@ impl SdkConnection {
         .await
         .map_err(SdkConnectionValidationError::Secrets)?;
         let cx = SdkContext::new(storage_configuration);
-        catch_connector_panic(connector, connector.check_connection(&cx, &config))
+        let check = connector.check_connection(&cx, &config);
+        call_connector(connector, "check_connection", check)
             .await
             .map_err(|error| SdkConnectionValidationError::Connector {
                 connector: self.connector.clone(),
@@ -152,6 +153,31 @@ pub fn options_config(
         config.insert(name.clone(), value);
     }
     config
+}
+
+/// How long Materialize waits for one control-plane call to a connector.
+pub const CONNECTOR_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Awaits a control-plane call to a connector, such as `check_connection` or `discover`, as
+/// [`catch_connector_panic`] does, and fails it with a transient error after
+/// [`CONNECTOR_CALL_TIMEOUT`].
+pub async fn call_connector<T>(
+    connector: &dyn SourceConnector,
+    method: &str,
+    future: impl Future<Output = Result<T, ConnectorError>>,
+) -> Result<T, ConnectorError> {
+    tokio::time::timeout(
+        CONNECTOR_CALL_TIMEOUT,
+        catch_connector_panic(connector, future),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(ConnectorError::transient(format!(
+            "{method} did not finish within {} seconds",
+            CONNECTOR_CALL_TIMEOUT.as_secs()
+        ))
+        .with_hint("Check that Materialize can reach the upstream."))
+    })
 }
 
 /// Awaits a connector future, turning a panic into an
@@ -244,5 +270,27 @@ impl SdkConnectionValidationError {
             Self::Connector { error, .. } => error.hint().map(Into::into),
             Self::UnknownConnector(_) | Self::Secrets(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_source_sdk::ErrorKind;
+    use mz_source_sdk::testkit::mock::{MockConnector, MockUpstream};
+
+    use super::*;
+
+    #[mz_ore::test(tokio::test(start_paused = true))]
+    async fn connector_calls_time_out() {
+        let connector = MockConnector::new(MockUpstream::new());
+        let error = call_connector(
+            &connector,
+            "discover",
+            std::future::pending::<Result<(), _>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Transient);
+        assert_eq!(error.message(), "discover did not finish within 60 seconds");
     }
 }
