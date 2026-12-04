@@ -161,6 +161,31 @@ SELECT count(*) FROM mz_types WHERE name = 'int4'
 ----
 1
 
+# Check that the per-kind type relations cover mz_types exactly
+query I
+WITH kinds AS (
+    SELECT id FROM mz_array_types
+    UNION ALL SELECT id FROM mz_base_types
+    UNION ALL SELECT id FROM mz_list_types
+    UNION ALL SELECT id FROM mz_map_types
+    UNION ALL SELECT id FROM mz_pseudo_types
+)
+SELECT count(*) FROM (
+    (SELECT id FROM kinds EXCEPT ALL SELECT id FROM mz_types)
+    UNION ALL
+    (SELECT id FROM mz_types EXCEPT ALL SELECT id FROM kinds)
+)
+----
+0
+
+# The comparison above still passes when `mz_types` and a per-kind relation
+# pick up the same extra ids. Such a row repeats its type's oid, thus assert
+# that each OID is unique.
+query I
+SELECT count(*) - count(DISTINCT oid) FROM mz_types
+----
+0
+
 # --- mz_array_types -----------------------------------------------------------
 
 # Array types are all builtin; element references resolve to the element's id.
