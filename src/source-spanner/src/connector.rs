@@ -234,7 +234,6 @@ impl SourceConnector for SpannerConnector {
         tables.sort_by_key(|t| t.id);
         let ids: Vec<TableId> = tables.iter().map(|t| t.id).collect();
         let mut schemas = Vec::with_capacity(tables.len());
-        let mut ingested = Vec::with_capacity(tables.len());
         let mut discovered_at = BTreeMap::new();
         for table in &tables {
             let schema = table_schema(client.dialect(), table)?;
@@ -245,8 +244,7 @@ impl SourceConnector for SpannerConnector {
             {
                 discovered_at.insert(schema.reference.clone(), Offset(at));
             }
-            ingested.push(ingested_schema(&schema, &table.ingested));
-            schemas.push(schema);
+            schemas.push(ingested_schema(&schema, &table.ingested));
         }
         let client = client.watching(Watch::new(discovered_at));
         let reader = ChangeStreamReader::new(client.clone(), stream, schemas, self.options.clone())
@@ -255,7 +253,6 @@ impl SourceConnector for SpannerConnector {
             client,
             reader,
             ids,
-            ingested,
         }))
     }
 }
@@ -505,9 +502,6 @@ struct SpannerReader {
     reader: ChangeStreamReader,
     /// Sorted. Position `i` is table `i` of `reader`.
     ids: Vec<TableId>,
-    /// Position `i` is table `i` of `reader`, restricted to the columns
-    /// Materialize ingests, which are all that snapshots read.
-    ingested: Vec<TableSchema>,
 }
 
 /// Why reading a table's snapshot failed.
@@ -638,7 +632,7 @@ impl SourceReader for SpannerReader {
     ) -> Result<(), ConnectorError> {
         for request in tables {
             let idx = self.table(request.table)?;
-            let table = &self.ingested[idx];
+            let table = &self.reader.tables()[idx];
             out.start(request.table, request.frontier).await?;
             out.schema(request.table, table.columns.clone()).await?;
             // The snapshot at frontier F holds every commit before F, which is

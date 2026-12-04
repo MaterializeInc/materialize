@@ -437,7 +437,8 @@ impl<'a> JsonText<'a> {
 struct Layout {
     /// The column list this was built from.
     raw: Vec<RawColumn<'static>>,
-    /// The row's columns: the listed ones of supported types, by position.
+    /// The row's columns: the listed ones that the table ingests and that
+    /// have a supported type, by position.
     columns: Arc<[Column]>,
     /// Where each row column's value comes from.
     sources: Vec<Source>,
@@ -460,6 +461,11 @@ impl Layout {
         let mut listed = Vec::new();
         for c in raw {
             let name = string(c.name.clone(), "name")?;
+            // The values of a column the table does not ingest are skipped
+            // without decoding them. The key is always ingested.
+            if !c.is_key && !table.columns.iter().any(|column| column.name == *name) {
+                continue;
+            }
             let ty = c.ty.as_ref().ok_or_else(missing_json)?.parse()?;
             // Columns of unsupported types are left out, as discovery does.
             let Some(ty) = column_type_from_record_type(&ty) else {
@@ -1300,6 +1306,29 @@ mod tests {
             assert_eq!(r.columns.as_deref(), Some(&columns[..1]));
             assert_eq!(r.changes[0].1, upsert(vec![Value::Int64(1)]));
             let r = data(parse(&mut parser, record));
+            assert_eq!(r.changes[0].1, row);
+
+            // A column the table does not ingest is left out of the row.
+            let mut wider = record.clone();
+            let change = &mut wider["data_change_record"];
+            let (ty, position, new_values) = match dialect {
+                Dialect::GoogleSql => (
+                    json!("{\"code\":\"STRING\"}"),
+                    json!("3"),
+                    json!("{\"a\":\"x\",\"b\":\"skipped\"}"),
+                ),
+                Dialect::PostgreSql => (
+                    json!({"code": "STRING"}),
+                    json!(3),
+                    json!({"a": "x", "b": "skipped"}),
+                ),
+            };
+            change["column_types"].as_array_mut().unwrap().push(json!({
+                "name": "b", "type": ty, "is_primary_key": false, "ordinal_position": position
+            }));
+            change["mods"][0]["new_values"] = new_values;
+            let r = data(parse(&mut parser, &wider));
+            assert_eq!(r.columns.as_deref(), Some(&columns[..]));
             assert_eq!(r.changes[0].1, row);
 
             // A key column listed with another type than discovered decodes

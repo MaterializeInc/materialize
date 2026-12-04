@@ -109,7 +109,7 @@ impl Default for ChangeStreamOptions {
 /// the reader's table list.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
-    /// The table's tracked columns changed: rows of later changes to it
+    /// The table's ingested columns changed: rows of later changes to it
     /// follow `columns`, until the next `Schema` event for it. Rows start out
     /// in the order of [`TableSchema::columns`]. Every column is nullable,
     /// because change records do not carry nullability.
@@ -141,6 +141,8 @@ pub(crate) struct ChangeStreamReader {
 pub(crate) struct Context {
     pub(crate) stream: String,
     pub(crate) dialect: Dialect,
+    /// Each table with the columns to read, which are the ones Materialize
+    /// ingests.
     pub(crate) tables: Vec<TableSchema>,
     /// Maps a change record `table_name` to its index in `tables`.
     pub(crate) by_name: BTreeMap<String, usize>,

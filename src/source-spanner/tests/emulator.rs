@@ -994,7 +994,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     let mut driver = new_driver(&connector, &db, "mz_stream", &tables, frontier)?;
     run(&mut driver, Until::Frontier(frontier)).await?;
 
-    // An added column is declared and ignored.
+    // An added column is not ingested, so it changes nothing.
     db.ddl(&["ALTER TABLE t ADD COLUMN c STRING(MAX)"]).await?;
     let added = db
         .exec(&s(&[
@@ -1019,8 +1019,8 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     let err = driver.error(t).context("dropping column b made no error")?;
     assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
     assert_eq!(err.scope(), ErrorScope::Table(t), "{err}");
-    // Every session first declares the discovered columns, then each column
-    // change as its first record arrives. Every column is nullable.
+    // Every session first declares the ingested columns, then a change to
+    // them as its first record arrives. Every column is nullable.
     let mut declared: Vec<Vec<_>> = driver
         .trace()
         .into_iter()
@@ -1033,15 +1033,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
         })
         .collect();
     declared.dedup();
-    assert_eq!(
-        declared,
-        [
-            vec!["id", "a", "b"],
-            vec!["id", "a", "b", "c"],
-            vec!["id", "a", "b"],
-            vec!["id", "a", "c"]
-        ]
-    );
+    assert_eq!(declared, [vec!["id", "a", "b"], vec!["id", "a"]]);
 
     // A dropped table leaves no record. Revalidation reports it as the
     // table's definite error.
