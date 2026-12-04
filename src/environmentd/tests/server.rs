@@ -7150,19 +7150,11 @@ fn test_mcp_query_rejects_side_effecting_functions() {
         let body: ToolCallResponse = res.json().unwrap();
         let message = match (body.result, body.error) {
             (_, Some(error)) => error.message,
-            (Some(result), None) if result.is_error => result
-                .content
-                .into_iter()
-                .map(|content| content.text)
-                .collect(),
-            (Some(result), None) => panic!(
-                "{route}: pg_cancel_backend must be rejected, got: {}",
-                result
-                    .content
-                    .into_iter()
-                    .map(|c| c.text)
-                    .collect::<String>()
-            ),
+            (Some(result), None) => {
+                let text: String = result.content.into_iter().map(|c| c.text).collect();
+                assert!(result.is_error, "{route}: must be rejected, got: {text}");
+                text
+            }
             (None, None) => panic!("{route}: empty JSON-RPC response"),
         };
         assert!(
