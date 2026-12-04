@@ -93,7 +93,6 @@ fn option_specs(specs: &[OptionSpec]) -> Value {
                 "type": format!("{:?}", spec.ty),
                 "required": spec.required,
                 "default": spec.default.as_ref().map(|default| format!("{default:?}")),
-                "alterable": spec.alterable,
                 "unsafe_only": spec.unsafe_only,
             })
         })

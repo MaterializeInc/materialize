@@ -353,8 +353,8 @@ either through that style or a small `FullRow` style, so Materialize column orde
 
 #### Options
 
-A connector declares `OptionSpec { name, ty, required, default, alterable, unsafe_only,
-description }` per scope. Types are `Text`, `Int`, `Bool`, `Duration` and `Secret` (only
+A connector declares `OptionSpec { name, ty, required, default, unsafe_only, description }` per
+scope. Types are `Text`, `Int`, `Bool`, `Duration` and `Secret` (only
 `SECRET name` accepted). The generic SQL is:
 
 ```sql
@@ -364,7 +364,7 @@ CREATE TABLE t FROM SOURCE s (REFERENCE "orders");
 ```
 
 The generic planner validates names, types and required options against the spec, applies
-defaults, and enforces `alterable` and `unsafe_only`. Redaction does not need the spec: the parser
+defaults, and enforces `unsafe_only`. Redaction does not need the spec: the parser
 cannot see specs, so redacted display hides every literal in a generic option list, and secrets
 print only catalog names. Documentation for each connector's options is generated from
 the spec. Values reach the connector as a `Config` of resolved, typed values, with secrets wrapped
@@ -533,7 +533,8 @@ source.
   (`src/sql-parser/src/parser.rs:2674, 3758`). Generic options: the name is the maximal run of words
   before `=`, `,` or `)`, and `=` is mandatory with a value, which removes the ambiguity of
   multi-word names with bare-word values. A value is a literal or `SECRET <name>`.
-  `ALTER CONNECTION` falls back to generic names. No new keywords per connector. The registry
+  `ALTER CONNECTION` rejects connections to a connector, because no option can change after
+  creation. No new keywords per connector. The registry
   rejects connector names in the parser's `BUILTIN_CONNECTION_TYPE_KEYWORDS` (`KAFKA`, `POSTGRES`
   and the other built-in types), and a parser test fails when the parser reads a keyword as a
   built-in type that the list lacks. The `Sdk` display form must round-trip, since `create_sql` is

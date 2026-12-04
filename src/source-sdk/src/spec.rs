@@ -154,8 +154,6 @@ pub struct OptionSpec {
     /// Whether every statement must set the option.
     pub required: bool,
     pub default: Option<ConfigValue>,
-    /// Whether `ALTER CONNECTION` or `ALTER SOURCE` may change the option.
-    pub alterable: bool,
     /// Whether the option is only accepted in unsafe mode, for test settings such as an emulator
     /// endpoint.
     pub unsafe_only: bool,
@@ -164,14 +162,13 @@ pub struct OptionSpec {
 }
 
 impl OptionSpec {
-    /// An optional, unalterable option with no default.
+    /// An optional option with no default.
     pub fn new(name: impl Into<String>, ty: OptionType, description: impl Into<String>) -> Self {
         OptionSpec {
             name: name.into(),
             ty,
             required: false,
             default: None,
-            alterable: false,
             unsafe_only: false,
             description: description.into(),
         }
@@ -184,11 +181,6 @@ impl OptionSpec {
 
     pub fn default(mut self, value: ConfigValue) -> Self {
         self.default = Some(value);
-        self
-    }
-
-    pub fn alterable(mut self) -> Self {
-        self.alterable = true;
         self
     }
 

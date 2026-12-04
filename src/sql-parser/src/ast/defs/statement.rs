@@ -30,8 +30,8 @@ use crate::ast::{
     AstInfo, ColumnDef, ConnectionOption, ConnectionOptionName, CreateConnectionOption,
     CreateConnectionType, CreateSinkConnection, CreateSourceConnection, CreateSourceOption,
     CreateSourceOptionName, DeferredItemName, Expr, Format, FormatSpecifier, IcebergSinkMode,
-    Ident, IntervalValue, KeyConstraint, MaterializedViewOption, Query, SdkOption, SdkOptionName,
-    SelectItem, SinkEnvelope, SourceEnvelope, SourceIncludeMetadata, SubscribeOutput, TableAlias,
+    Ident, IntervalValue, KeyConstraint, MaterializedViewOption, Query, SdkOption, SelectItem,
+    SinkEnvelope, SourceEnvelope, SourceIncludeMetadata, SubscribeOutput, TableAlias,
     TableConstraint, TableWithJoins, UnresolvedDatabaseName, UnresolvedItemName,
     UnresolvedObjectName, UnresolvedSchemaName, Value,
 };
@@ -3417,13 +3417,6 @@ pub enum AlterConnectionAction<T: AstInfo> {
     RotateKeys,
     SetOption(ConnectionOption<T>),
     DropOption(ConnectionOptionName),
-    /// Sets an option that is not a built-in option name. The parser does not know the
-    /// connection's type, so an SDK connection's option whose name is also a built-in option
-    /// name, such as `DATABASE`, arrives as [`AlterConnectionAction::SetOption`].
-    SetSdkOption(SdkOption<T>),
-    /// Drops an option that is not a built-in option name. See
-    /// [`AlterConnectionAction::SetSdkOption`].
-    DropSdkOption(SdkOptionName),
 }
 
 impl<T: AstInfo> AstDisplay for AlterConnectionAction<T> {
@@ -3438,16 +3431,6 @@ impl<T: AstInfo> AstDisplay for AlterConnectionAction<T> {
             AlterConnectionAction::DropOption(option) => {
                 f.write_str("DROP (");
                 f.write_node(option);
-                f.write_str(")");
-            }
-            AlterConnectionAction::SetSdkOption(option) => {
-                f.write_str("SET (");
-                f.write_node(option);
-                f.write_str(")");
-            }
-            AlterConnectionAction::DropSdkOption(name) => {
-                f.write_str("DROP (");
-                f.write_node(name);
                 f.write_str(")");
             }
         }

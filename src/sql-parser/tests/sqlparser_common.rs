@@ -873,11 +873,6 @@ fn test_connection_option_redaction() {
             redacted_absent: &["stream_leak"],
             redacted_present: &["FROM spanner CONNECTION conn_ref (CHANGE STREAM = '<REDACTED>')"],
         },
-        Case {
-            sql: "ALTER CONNECTION c SET (EMULATOR HOST = 'host_leak'), DROP (EMULATOR HOST)",
-            redacted_absent: &["host_leak"],
-            redacted_present: &["SET (EMULATOR HOST = '<REDACTED>')", "DROP (EMULATOR HOST)"],
-        },
     ];
 
     for case in cases {

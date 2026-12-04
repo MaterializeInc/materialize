@@ -76,15 +76,9 @@ fn table(info: &ConnectorInfo, scope: OptionScope, out: &mut String) {
     if specs.is_empty() {
         return;
     }
-    let (statement, alter) = match scope {
-        OptionScope::Connection => (
-            format!("CREATE CONNECTION ... TO {}", info.name),
-            "ALTER CONNECTION",
-        ),
-        OptionScope::Source => (
-            format!("CREATE SOURCE ... FROM {}", info.name),
-            "ALTER SOURCE",
-        ),
+    let statement = match scope {
+        OptionScope::Connection => format!("CREATE CONNECTION ... TO {}", info.name),
+        OptionScope::Source => format!("CREATE SOURCE ... FROM {}", info.name),
     };
     writeln!(out, "Options of `{statement}`:\n").unwrap();
     writeln!(out, "| Option | Type | Default | Description |").unwrap();
@@ -95,10 +89,7 @@ fn table(info: &ConnectorInfo, scope: OptionScope, out: &mut String) {
             (None, true) => "Required".into(),
             (None, false) => String::new(),
         };
-        let mut description = spec.description.replace('\n', " ").replace('|', "\\|");
-        if spec.alterable {
-            write!(description, " Can be changed with `{alter}`.").unwrap();
-        }
+        let description = spec.description.replace('\n', " ").replace('|', "\\|");
         writeln!(
             out,
             "| `{}` | {} | {default} | {description} |",

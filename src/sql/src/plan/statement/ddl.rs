@@ -83,11 +83,11 @@ use mz_sql_parser::ast::{
     NetworkPolicyRuleOptionName, OnHydrationOptionValue, PgConfigOption, PgConfigOptionName,
     ProtobufSchema, QualifiedReplica, RefreshAtOptionValue, RefreshEveryOptionValue,
     RefreshOptionValue, ReplicaDefinition, ReplicaOption, ReplicaOptionName, RoleAttribute,
-    SdkOption, SdkOptionName, SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata,
-    SqlServerConfigOption, SqlServerConfigOptionName, Statement, TableConstraint,
-    TableFromSourceColumns, TableFromSourceOption, TableFromSourceOptionName, TableOption,
-    TableOptionName, UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName,
-    UnresolvedSchemaName, Value, ViewDefinition, WithOptionValue,
+    SdkOption, SetRoleVar, SourceErrorPolicy, SourceIncludeMetadata, SqlServerConfigOption,
+    SqlServerConfigOptionName, Statement, TableConstraint, TableFromSourceColumns,
+    TableFromSourceOption, TableFromSourceOptionName, TableOption, TableOptionName,
+    UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName, UnresolvedSchemaName, Value,
+    ViewDefinition, WithOptionValue,
 };
 use mz_sql_parser::ast::{
     AlterQueryPolicyStatement, CreateQueryPolicyStatement, QueryPolicyOption,
@@ -8116,7 +8116,10 @@ pub fn plan_alter_connection(
     };
 
     if let Connection::Sdk(connection) = &connection {
-        return plan_alter_sdk_connection(scx, entry.id(), connection, actions, validate);
+        sql_bail!(
+            "ALTER CONNECTION is not supported for {} connections",
+            connection.connector
+        );
     }
 
     let connection_type = match connection {
@@ -8131,7 +8134,7 @@ pub fn plan_alter_connection(
         Connection::MySql(_) => CreateConnectionType::MySql,
         Connection::SqlServer(_) => CreateConnectionType::SqlServer,
         Connection::IcebergCatalog(_) => CreateConnectionType::IcebergCatalog,
-        Connection::Sdk(_) => bail_internal!("SDK connections are handled separately above"),
+        Connection::Sdk(_) => bail_internal!("SDK connections are rejected above"),
     };
 
     // Collect all options irrespective of action taken on them.
@@ -8140,15 +8143,6 @@ pub fn plan_alter_connection(
         .map(|action: &AlterConnectionAction<Aug>| match action {
             AlterConnectionAction::SetOption(option) => Ok(option.name.clone()),
             AlterConnectionAction::DropOption(name) => Ok(name.clone()),
-            AlterConnectionAction::SetSdkOption(option) => {
-                sql_bail!(
-                    "{connection_type} connections do not support {} values",
-                    option.name
-                )
-            }
-            AlterConnectionAction::DropSdkOption(name) => {
-                sql_bail!("{connection_type} connections do not support {name} values")
-            }
             AlterConnectionAction::RotateKeys => {
                 Err(internal_err!("RotateKeys is handled separately above"))
             }
@@ -8172,10 +8166,8 @@ pub fn plan_alter_connection(
             AlterConnectionAction::DropOption(name) => {
                 drop_options.insert(name);
             }
-            AlterConnectionAction::SetSdkOption(_)
-            | AlterConnectionAction::DropSdkOption(_)
-            | AlterConnectionAction::RotateKeys => {
-                bail_internal!("{action} is rejected or handled above")
+            AlterConnectionAction::RotateKeys => {
+                bail_internal!("RotateKeys is handled separately above")
             }
         }
     }
@@ -8249,91 +8241,6 @@ pub fn plan_alter_connection(
             validate,
         },
     }))
-}
-
-fn plan_alter_sdk_connection(
-    scx: &StatementContext,
-    id: CatalogItemId,
-    connection: &SdkConnection,
-    actions: Vec<AlterConnectionAction<Aug>>,
-    validate: bool,
-) -> Result<Plan, PlanError> {
-    let connector = sdk::lookup_connector(&connection.connector)?;
-    sdk::require_enabled(scx.catalog, connector)?;
-    let mut options = connection.options.clone();
-    let mut set_options = BTreeMap::new();
-    let mut drop_options = BTreeSet::new();
-    for action in actions {
-        let (name, value) = match action {
-            // The parser reads an option named like a built-in one with the built-in grammar,
-            // which also admits forms that `CREATE CONNECTION ... TO <connector>` rejects.
-            AlterConnectionAction::SetOption(ConnectionOption { name, value }) => {
-                let name = sdk_option_name(&name)?;
-                let value = value.ok_or_else(|| sql_err!("option {name} requires a value"))?;
-                if !in_sdk_option_grammar(&value) {
-                    return Err(PlanError::InvalidOptionValue {
-                        option_name: name.to_string(),
-                        err: Box::new(sql_err!("expected a literal or SECRET <name>")),
-                    });
-                }
-                (name, Some(value))
-            }
-            AlterConnectionAction::DropOption(name) => (sdk_option_name(&name)?, None),
-            AlterConnectionAction::SetSdkOption(SdkOption { name, value }) => (name, Some(value)),
-            AlterConnectionAction::DropSdkOption(name) => (name, None),
-            AlterConnectionAction::RotateKeys => {
-                bail_internal!("RotateKeys is handled separately")
-            }
-        };
-        let spec = sdk::spec(connector, OptionScope::Connection, &name)?;
-        if !spec.alterable {
-            sql_bail!("cannot ALTER {} option {name}", connection.connector);
-        }
-        if set_options.contains_key(&name) || drop_options.contains(&name) {
-            sql_bail!("option {name} specified more than once");
-        }
-        match value {
-            Some(value) => {
-                let planned = sdk::plan_value(scx.catalog, spec, sdk::Origin::New, value)?;
-                // The adapter writes this value into the stored statement, which must re-parse.
-                set_options.insert(name, sdk::unplan_value(scx.catalog, &planned)?);
-                options.insert(spec.name.clone(), planned);
-            }
-            None => {
-                options.remove(&spec.name);
-                drop_options.insert(name);
-            }
-        }
-    }
-    // Checks the altered connection as a whole. The adapter re-plans its rewritten statement,
-    // which skips the connector's own checks because it is no longer a new statement.
-    sdk::finish_options(
-        connector,
-        OptionScope::Connection,
-        sdk::Origin::New,
-        options,
-    )?;
-    Ok(Plan::AlterConnection(AlterConnectionPlan {
-        id,
-        action: crate::plan::AlterConnectionAction::AlterSdkOptions {
-            set_options,
-            drop_options,
-            validate,
-        },
-    }))
-}
-
-/// Whether the option grammar of `CREATE CONNECTION ... TO <connector>` can write `value`.
-fn in_sdk_option_grammar(value: &WithOptionValue<Aug>) -> bool {
-    matches!(
-        value,
-        WithOptionValue::Value(_) | WithOptionValue::Secret(_)
-    )
-}
-
-fn sdk_option_name(name: &ConnectionOptionName) -> Result<SdkOptionName, PlanError> {
-    SdkOptionName::new(&name.to_ast_string_simple())
-        .ok_or_else(|| internal_err!("built-in option {name} is not a valid SDK option name"))
 }
 
 pub fn describe_alter_sink(

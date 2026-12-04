@@ -18,17 +18,16 @@ use std::time::Duration;
 
 use itertools::Itertools;
 use mz_repr::SqlScalarType;
-use mz_repr::adt::interval::Interval;
 use mz_source_sdk::registry;
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{ConnectorError, OptionScope, OptionSpec, SourceConnector};
-use mz_sql_parser::ast::{SdkOption, SdkOptionName, Value, WithOptionValue};
+use mz_sql_parser::ast::{SdkOption, SdkOptionName, WithOptionValue};
 use mz_storage_types::connections::sdk::{SdkOptionValue, SdkOptions, options_config};
 
 use crate::catalog::SessionCatalog;
 use crate::names::Aug;
 use crate::plan::with_options::{self, TryFromValue};
-use crate::plan::{PlanError, StatementContext, literal};
+use crate::plan::{PlanError, StatementContext};
 use crate::session::vars::{ENABLED_SOURCE_CONNECTORS, Var};
 
 /// Returns the registered connector named `name`.
@@ -95,8 +94,7 @@ pub(crate) enum Origin {
 
 impl Origin {
     /// Classifies by the plan context. The catalog re-plans a stored statement without one, as
-    /// at boot or after `ALTER CONNECTION` rewrites it, or with one marked
-    /// [`replanning`](crate::plan::PlanContext::replanning).
+    /// at boot, or with one marked [`replanning`](crate::plan::PlanContext::replanning).
     pub(crate) fn of(scx: &StatementContext) -> Self {
         match scx.pcx {
             Some(pcx) if !pcx.replanning => Origin::New,
@@ -293,35 +291,6 @@ pub(crate) fn finish_options(
     Ok(options)
 }
 
-/// Writes `value` in the option grammar of `CREATE CONNECTION ... TO <connector>`, so that a
-/// statement storing it re-parses and re-plans to `value`.
-pub(crate) fn unplan_value(
-    catalog: &dyn SessionCatalog,
-    value: &SdkOptionValue,
-) -> Result<WithOptionValue<Aug>, PlanError> {
-    match value {
-        SdkOptionValue::Secret(id) => with_options::Secret::from(*id)
-            .try_into_value(catalog)
-            .ok_or_else(|| internal_err!("secret {id} cannot be written as an option value")),
-        value => Ok(WithOptionValue::Value(unplan_literal(value)?)),
-    }
-}
-
-fn unplan_literal(value: &SdkOptionValue) -> Result<Value, PlanError> {
-    Ok(match value {
-        SdkOptionValue::Text(text) => Value::String(text.clone()),
-        SdkOptionValue::Int(int) => Value::Number(int.to_string()),
-        SdkOptionValue::Bool(b) => Value::Boolean(*b),
-        SdkOptionValue::Duration(duration) => {
-            // `plan_value` admits only durations that fit an interval.
-            let interval = Interval::from_duration(duration)
-                .map_err(|_| internal_err!("duration {duration:?} does not fit an interval"))?;
-            Value::Interval(literal::unplan_interval(&interval))
-        }
-        SdkOptionValue::Secret(_) => return Err(internal_err!("a secret is not a literal")),
-    })
-}
-
 /// The type that a column of a source connector table declares in its `CREATE TABLE` statement.
 ///
 /// Array types take no type modifiers in SQL (`scalar_type_from_catalog` rejects them), so an
@@ -349,7 +318,6 @@ mod tests {
     use std::sync::LazyLock;
 
     use async_trait::async_trait;
-    use mz_ore::collections::CollectionExt;
     use mz_repr::CatalogItemId;
     use mz_repr::adt::numeric::NumericMaxScale;
     use mz_source_sdk::catalog::Discovery;
@@ -357,8 +325,6 @@ mod tests {
     use mz_source_sdk::{
         Capabilities, ConnectorContext, ConnectorInfo, Offset, OpenRequest, SourceReader,
     };
-    use mz_sql_parser::ast::Statement;
-    use mz_sql_parser::ast::display::AstDisplay;
 
     use super::*;
 
@@ -570,48 +536,5 @@ mod tests {
             declared_type(&SqlScalarType::Array(Box::new(numeric))),
             SqlScalarType::Array(Box::new(SqlScalarType::Numeric { max_scale: None }))
         );
-    }
-
-    /// A value `ALTER CONNECTION` stores must survive printing and parsing `create_sql`.
-    #[mz_ore::test]
-    fn unplanned_literals_reparse_to_the_same_value() {
-        let cases = [
-            SdkOptionValue::Text("it's".into()),
-            SdkOptionValue::Int(-5),
-            SdkOptionValue::Int(i64::MAX),
-            SdkOptionValue::Bool(false),
-            SdkOptionValue::Duration(Duration::from_millis(90_500)),
-        ];
-        for value in cases {
-            let literal = unplan_literal(&value).unwrap();
-            let sql = format!(
-                "CREATE CONNECTION c TO x (SOME OPTION = {})",
-                literal.to_ast_string_stable()
-            );
-            let statement = mz_sql_parser::parser::parse_statements(&sql)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"))
-                .into_element()
-                .ast;
-            let Statement::CreateConnection(statement) = statement else {
-                panic!("{sql} is not CREATE CONNECTION");
-            };
-            let WithOptionValue::Value(parsed) = statement.sdk_values.into_element().value else {
-                panic!("{sql} has no literal");
-            };
-            let replanned = match &value {
-                SdkOptionValue::Text(_) => {
-                    SdkOptionValue::Text(String::try_from_value(parsed).unwrap())
-                }
-                SdkOptionValue::Int(_) => SdkOptionValue::Int(i64::try_from_value(parsed).unwrap()),
-                SdkOptionValue::Bool(_) => {
-                    SdkOptionValue::Bool(bool::try_from_value(parsed).unwrap())
-                }
-                SdkOptionValue::Duration(_) => {
-                    SdkOptionValue::Duration(Duration::try_from_value(parsed).unwrap())
-                }
-                SdkOptionValue::Secret(_) => unreachable!(),
-            };
-            assert_eq!(replanned, value, "{sql}");
-        }
     }
 }

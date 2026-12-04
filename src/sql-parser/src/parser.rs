@@ -6848,68 +6848,20 @@ impl<'a> Parser<'a> {
             }
             SET => {
                 self.expect_token(&Token::LParen)?;
-                self.parse_parenthesized_builtin_or_sdk(
-                    |parser| {
-                        let option = parser.parse_connection_option_unified()?;
-                        Ok(AlterConnectionAction::SetOption(option))
-                    },
-                    |parser| {
-                        Ok(AlterConnectionAction::SetSdkOption(
-                            parser.parse_sdk_option()?,
-                        ))
-                    },
-                )?
+                let option = self.parse_connection_option_unified()?;
+                self.expect_token(&Token::RParen)?;
+                AlterConnectionAction::SetOption(option)
             }
             DROP | RESET => {
                 self.expect_token(&Token::LParen)?;
-                self.parse_parenthesized_builtin_or_sdk(
-                    |parser| {
-                        let name = parser.parse_connection_option_name()?;
-                        Ok(AlterConnectionAction::DropOption(name))
-                    },
-                    |parser| {
-                        let name = parser.parse_sdk_option_name()?;
-                        Ok(AlterConnectionAction::DropSdkOption(name))
-                    },
-                )?
+                let option = self.parse_connection_option_name()?;
+                self.expect_token(&Token::RParen)?;
+                AlterConnectionAction::DropOption(option)
             }
             _ => unreachable!(),
         };
 
         Ok(r)
-    }
-
-    /// Parses with `builtin` and then a right parenthesis, or else with `sdk` and then a right
-    /// parenthesis.
-    ///
-    /// `ALTER CONNECTION` does not name the connection's type, so every statement that parsed
-    /// before source connectors existed must keep parsing with `builtin`. If both fail, the error
-    /// is `sdk`'s only when `builtin` did not recognize the first token, so statements with a
-    /// built-in option name keep their errors.
-    fn parse_parenthesized_builtin_or_sdk<T>(
-        &mut self,
-        builtin: impl FnOnce(&mut Self) -> Result<T, ParserError>,
-        sdk: impl FnOnce(&mut Self) -> Result<T, ParserError>,
-    ) -> Result<T, ParserError> {
-        let start = self.index;
-        let start_pos = self.peek_pos();
-        let builtin_err = match builtin(self) {
-            Ok(parsed) => match self.expect_token(&Token::RParen) {
-                Ok(()) => return Ok(parsed),
-                Err(e) => e,
-            },
-            Err(e) => e,
-        };
-        self.index = start;
-        let sdk_result = sdk(self).and_then(|parsed| {
-            self.expect_token(&Token::RParen)?;
-            Ok(parsed)
-        });
-        match sdk_result {
-            Ok(parsed) => Ok(parsed),
-            Err(sdk_err) if builtin_err.pos == start_pos => Err(sdk_err),
-            Err(_) => Err(builtin_err),
-        }
     }
 
     /// Parses a single valid option in the WITH block of a create source

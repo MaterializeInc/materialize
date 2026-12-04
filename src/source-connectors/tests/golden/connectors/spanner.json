@@ -5,7 +5,6 @@
       "type": "Text",
       "required": true,
       "default": null,
-      "alterable": false,
       "unsafe_only": false
     },
     {
@@ -13,7 +12,6 @@
       "type": "Text",
       "required": true,
       "default": null,
-      "alterable": false,
       "unsafe_only": false
     },
     {
@@ -21,7 +19,6 @@
       "type": "Text",
       "required": true,
       "default": null,
-      "alterable": false,
       "unsafe_only": false
     },
     {
@@ -29,7 +26,6 @@
       "type": "Secret",
       "required": false,
       "default": null,
-      "alterable": false,
       "unsafe_only": false
     },
     {
@@ -37,7 +33,6 @@
       "type": "Text",
       "required": false,
       "default": null,
-      "alterable": false,
       "unsafe_only": true
     }
   ],
@@ -47,7 +42,6 @@
       "type": "Text",
       "required": true,
       "default": null,
-      "alterable": false,
       "unsafe_only": false
     }
   ]

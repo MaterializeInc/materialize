@@ -90,27 +90,21 @@ CREATE CONNECTION c TO SPANNER (PROJECT = 'p', INSTANCE = 'i', DATABASE = 'd') W
 
 # --- ALTER CONNECTION ---------------------------------------------------------
 
-statement error cannot ALTER spanner option DATABASE
+statement error ALTER CONNECTION is not supported for spanner connections
 ALTER CONNECTION spanner_conn SET (DATABASE = 'other') WITH (VALIDATE = false)
 
-# The built-in option grammar also admits bare names, which stored SDK options cannot hold.
-statement error invalid DATABASE option value: expected a literal or SECRET <name>
-ALTER CONNECTION spanner_conn SET (DATABASE = other) WITH (VALIDATE = false)
+statement error ALTER CONNECTION is not supported for spanner connections
+ALTER CONNECTION spanner_conn RESET (DATABASE)
 
-statement error cannot ALTER spanner option EMULATOR HOST
-ALTER CONNECTION spanner_conn SET (EMULATOR HOST = 'localhost:9020') WITH (VALIDATE = false)
+# Connector option names are not part of the ALTER CONNECTION grammar.
+statement error Expected one of
+ALTER CONNECTION spanner_conn SET (EMULATOR HOST = 'localhost:9020')
 
-statement error cannot ALTER spanner option EMULATOR HOST
-ALTER CONNECTION spanner_conn RESET (EMULATOR HOST) WITH (VALIDATE = false)
-
-statement error spanner connections do not support option REGION
-ALTER CONNECTION spanner_conn SET (REGION = 'r') WITH (VALIDATE = false)
+statement error materialize.public.spanner_conn is not an SSH connection
+ALTER CONNECTION spanner_conn ROTATE KEYS
 
 statement ok
 CREATE CONNECTION ssh_conn TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz')
-
-statement error SSH TUNNEL connections do not support EMULATOR HOST values
-ALTER CONNECTION ssh_conn SET (EMULATOR HOST = 'h') WITH (VALIDATE = false)
 
 # --- CREATE SOURCE ------------------------------------------------------------
 

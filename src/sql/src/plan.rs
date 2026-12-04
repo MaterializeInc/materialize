@@ -53,7 +53,7 @@ use mz_repr::{
 };
 use mz_sql_parser::ast::{
     AlterSourceAddSubsourceOption, ClusterAlterOptionValue, ConnectionOptionName, CreateSinkOption,
-    CreateSinkOptionName, QualifiedReplica, RawDataType, SdkOptionName, SelectStatement,
+    CreateSinkOptionName, QualifiedReplica, RawDataType, SelectStatement,
     TransactionIsolationLevel, TransactionMode, UnresolvedItemName, Value, WithOptionValue,
 };
 use mz_ssh_util::keys::SshKeyPair;
@@ -1304,12 +1304,6 @@ pub enum AlterConnectionAction {
     AlterOptions {
         set_options: BTreeMap<ConnectionOptionName, Option<WithOptionValue<Aug>>>,
         drop_options: BTreeSet<ConnectionOptionName>,
-        validate: bool,
-    },
-    /// Alters a connection to a source connector from the connector registry.
-    AlterSdkOptions {
-        set_options: BTreeMap<SdkOptionName, WithOptionValue<Aug>>,
-        drop_options: BTreeSet<SdkOptionName>,
         validate: bool,
     },
 }
