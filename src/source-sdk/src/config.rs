@@ -19,7 +19,7 @@ use crate::error::ConnectorError;
 ///
 /// Materialize builds it from a statement and the connector's
 /// [`OptionSpec`](crate::OptionSpec)s: every value has its spec's type, defaults are applied,
-/// required options are present, and secrets and connections are resolved. The getters still
+/// required options are present, and secrets are resolved. The getters still
 /// return errors instead of panicking, so a mismatch between a connector's spec and its own
 /// getters surfaces as an [internal](crate::ErrorKind::Internal) error that names the option.
 #[derive(Clone, Debug, Default)]
@@ -69,13 +69,13 @@ impl Config {
 
 /// The value of one option.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ConfigValue {
     Text(String),
     Int(i64),
     Bool(bool),
     Duration(Duration),
     Secret(Secret),
-    Connection(ResolvedConnection),
 }
 
 impl ConfigValue {
@@ -87,7 +87,6 @@ impl ConfigValue {
             ConfigValue::Bool(_) => "boolean",
             ConfigValue::Duration(_) => "duration",
             ConfigValue::Secret(_) => "secret",
-            ConfigValue::Connection(_) => "connection",
         }
     }
 }
@@ -122,19 +121,6 @@ impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(<redacted>)")
     }
-}
-
-/// Another Materialize connection that an option refers to, with its secrets resolved.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ResolvedConnection {
-    Gcp(GcpConnection),
-}
-
-/// A `CREATE CONNECTION ... TO GCP` connection.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GcpConnection {
-    /// A service account key in Google's JSON key format.
-    pub service_account_key: Secret,
 }
 
 /// A Rust type that an option value can be read as.
@@ -191,16 +177,6 @@ impl<'a> FromConfigValue<'a> for &'a Secret {
     fn from_config_value(value: &'a ConfigValue) -> Option<Self> {
         match value {
             ConfigValue::Secret(secret) => Some(secret),
-            _ => None,
-        }
-    }
-}
-
-impl<'a> FromConfigValue<'a> for &'a ResolvedConnection {
-    const EXPECTED: &'static str = "connection";
-    fn from_config_value(value: &'a ConfigValue) -> Option<Self> {
-        match value {
-            ConfigValue::Connection(connection) => Some(connection),
             _ => None,
         }
     }

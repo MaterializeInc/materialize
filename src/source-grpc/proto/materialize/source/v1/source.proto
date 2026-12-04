@@ -139,7 +139,8 @@ enum OptionType {
   OPTION_TYPE_BOOL = 3;
   OPTION_TYPE_DURATION = 4;
   OPTION_TYPE_SECRET = 5;
-  OPTION_TYPE_GCP_CONNECTION = 6;
+  reserved 6;
+  reserved "OPTION_TYPE_GCP_CONNECTION";
 }
 
 // The options of one scope, keyed by option name. Secrets travel in clear inside the channel, which
@@ -149,23 +150,20 @@ message Config {
 }
 
 message ConfigValue {
+  reserved 6;
+  reserved "gcp_connection";
   oneof kind {
     string text = 1;
     int64 int = 2;
     bool bool = 3;
     Duration duration = 4;
     bytes secret = 5;
-    GcpConnection gcp_connection = 6;
   }
 }
 
 message Duration {
   uint64 seconds = 1;
   uint32 nanos = 2;
-}
-
-message GcpConnection {
-  bytes service_account_key = 1;
 }
 
 message CheckConnectionRequest {

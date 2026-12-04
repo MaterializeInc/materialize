@@ -32,7 +32,6 @@ from materialize_source_sdk.types import (
     Details,
     Differential,
     Discovery,
-    GcpConnection,
     Interval,
     Kind,
     OpenRequest,
@@ -80,7 +79,6 @@ _OPTION_TYPES: dict[OptionType, int] = {
     OptionType.BOOL: pb.OPTION_TYPE_BOOL,
     OptionType.DURATION: pb.OPTION_TYPE_DURATION,
     OptionType.SECRET: pb.OPTION_TYPE_SECRET,
-    OptionType.GCP_CONNECTION: pb.OPTION_TYPE_GCP_CONNECTION,
 }
 
 
@@ -210,11 +208,6 @@ def config_value_to_proto(value: ConfigValue) -> pb.ConfigValue:
             )
         case Secret():
             return pb.ConfigValue(secret=value.expose())
-        case GcpConnection():
-            key = value.service_account_key.expose()
-            return pb.ConfigValue(
-                gcp_connection=pb.GcpConnection(service_account_key=key)
-            )
 
 
 def config_value_from_proto(msg: pb.ConfigValue) -> ConfigValue:
@@ -231,8 +224,6 @@ def config_value_from_proto(msg: pb.ConfigValue) -> ConfigValue:
             )
         case "secret":
             return Secret(msg.secret)
-        case "gcp_connection":
-            return GcpConnection(Secret(msg.gcp_connection.service_account_key))
         case other:
             raise ValueError(f"unknown option value {other}")
 

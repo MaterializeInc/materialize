@@ -8318,11 +8318,10 @@ fn plan_alter_sdk_connection(
 
 /// Whether the option grammar of `CREATE CONNECTION ... TO <connector>` can write `value`.
 fn in_sdk_option_grammar(value: &WithOptionValue<Aug>) -> bool {
-    match value {
-        WithOptionValue::Value(_) | WithOptionValue::Secret(_) => true,
-        WithOptionValue::Sequence(values) => values.iter().all(in_sdk_option_grammar),
-        _ => false,
-    }
+    matches!(
+        value,
+        WithOptionValue::Value(_) | WithOptionValue::Secret(_)
+    )
 }
 
 fn sdk_option_name(name: &ConnectionOptionName) -> Result<SdkOptionName, PlanError> {

@@ -266,12 +266,7 @@ class Secret:
         return hash(self._data)
 
 
-@dataclass(frozen=True)
-class GcpConnection:
-    service_account_key: Secret
-
-
-ConfigValue = str | int | bool | datetime.timedelta | Secret | GcpConnection
+ConfigValue = str | int | bool | datetime.timedelta | Secret
 
 Config = Mapping[str, ConfigValue]
 """The options of one scope, keyed by option name."""
@@ -347,7 +342,6 @@ class OptionType(enum.Enum):
     BOOL = enum.auto()
     DURATION = enum.auto()
     SECRET = enum.auto()
-    GCP_CONNECTION = enum.auto()
 
 
 @dataclass(frozen=True)

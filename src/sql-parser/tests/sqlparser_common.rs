@@ -859,15 +859,13 @@ fn test_connection_option_redaction() {
         },
         Case {
             // The parser cannot see a source connector's option specs, so every literal is
-            // redacted, and references keep their catalog names.
-            sql: "CREATE CONNECTION c TO spanner (PROJECT = 'project_leak', PORT = 4321, KEYS = ['k_leak', SECRET key_ref], CREDENTIALS = SECRET creds_ref, GCP CONNECTION = CONNECTION gcp_ref)",
-            redacted_absent: &["project_leak", "4321", "k_leak"],
+            // redacted, and secrets keep their catalog names.
+            sql: "CREATE CONNECTION c TO spanner (PROJECT = 'project_leak', PORT = 4321, CREDENTIALS = SECRET creds_ref)",
+            redacted_absent: &["project_leak", "4321"],
             redacted_present: &[
                 "PROJECT = '<REDACTED>'",
                 "PORT = '<REDACTED>'",
-                "KEYS = ('<REDACTED>', SECRET key_ref)",
                 "CREDENTIALS = SECRET creds_ref",
-                "GCP CONNECTION = CONNECTION gcp_ref",
             ],
         },
         Case {

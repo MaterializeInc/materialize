@@ -104,8 +104,8 @@ Write the harness first. Every later step is then test-driven.
   there, so check presence only.
 - `REWRITE=1 cargo test -p mz-source-connectors` pins the specs in the registry's golden file and
   generates the option reference for the user docs. Commit both.
-- Keep `table_options` empty: `CREATE TABLE ... FROM SOURCE` has no syntax for them yet.
-  `OptionType::Connection` is rejected in v1.
+- Keep `table_options` empty: `CREATE TABLE ... FROM SOURCE` has no syntax for them yet, and the
+  registry rejects them.
 
 ### 5. Control plane
 

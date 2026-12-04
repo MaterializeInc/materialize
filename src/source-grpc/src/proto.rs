@@ -22,11 +22,8 @@ use mz_source_sdk::catalog::{
     ExcludedColumn as SdkExcludedColumn, TableDesc as SdkTableDesc, TableRef as SdkTableRef,
     UnavailableTable as SdkUnavailableTable,
 };
-use mz_source_sdk::config::{
-    Config as SdkConfig, ConfigValue as SdkConfigValue, GcpConnection as SdkGcpConnection,
-    ResolvedConnection, Secret,
-};
-use mz_source_sdk::spec::{ConnectionKind, OptionType as SdkOptionType};
+use mz_source_sdk::config::{Config as SdkConfig, ConfigValue as SdkConfigValue, Secret};
+use mz_source_sdk::spec::OptionType as SdkOptionType;
 use mz_source_sdk::types::{
     DataType as SdkDataType, Date, Interval as SdkInterval, Key, Row as SdkRow, Time,
     Timestamp as SdkTimestamp, Value as SdkValue,
@@ -127,11 +124,8 @@ impl From<&SdkConfigValue> for ConfigValue {
                 nanos: duration.subsec_nanos(),
             }),
             SdkConfigValue::Secret(secret) => Kind::Secret(secret.expose().to_vec()),
-            SdkConfigValue::Connection(ResolvedConnection::Gcp(gcp)) => {
-                Kind::GcpConnection(GcpConnection {
-                    service_account_key: gcp.service_account_key.expose().to_vec(),
-                })
-            }
+            // A value type the protocol cannot carry. The receiver rejects the unset kind.
+            _ => return ConfigValue { kind: None },
         };
         ConfigValue { kind: Some(kind) }
     }
@@ -152,11 +146,6 @@ impl TryFrom<ConfigValue> for SdkConfigValue {
                 SdkConfigValue::Duration(time::Duration::new(seconds, nanos))
             }
             Kind::Secret(bytes) => SdkConfigValue::Secret(Secret::new(bytes)),
-            Kind::GcpConnection(gcp) => {
-                SdkConfigValue::Connection(ResolvedConnection::Gcp(SdkGcpConnection {
-                    service_account_key: Secret::new(gcp.service_account_key),
-                }))
-            }
         })
     }
 }
@@ -219,7 +208,8 @@ impl From<&SdkOptionSpec> for OptionSpec {
             SdkOptionType::Bool => OptionType::Bool,
             SdkOptionType::Duration => OptionType::Duration,
             SdkOptionType::Secret => OptionType::Secret,
-            SdkOptionType::Connection(ConnectionKind::Gcp) => OptionType::GcpConnection,
+            // A type the protocol cannot carry. The receiver rejects it as unknown.
+            _ => OptionType::Unspecified,
         };
         OptionSpec {
             name: spec.name.clone(),
@@ -242,7 +232,6 @@ impl TryFrom<OptionSpec> for SdkOptionSpec {
             Ok(OptionType::Bool) => SdkOptionType::Bool,
             Ok(OptionType::Duration) => SdkOptionType::Duration,
             Ok(OptionType::Secret) => SdkOptionType::Secret,
-            Ok(OptionType::GcpConnection) => SdkOptionType::Connection(ConnectionKind::Gcp),
             Ok(OptionType::Unspecified) | Err(_) => {
                 return Err(malformed(format!(
                     "option {}: unknown type {}",

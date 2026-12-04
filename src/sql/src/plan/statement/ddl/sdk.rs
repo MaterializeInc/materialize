@@ -175,8 +175,8 @@ pub(crate) fn plan_value(
         OptionType::Secret => {
             with_options::Secret::try_from_value(value).map(|id| SdkOptionValue::Secret(id.into()))
         }
-        OptionType::Connection(_) => Err(PlanError::Unsupported {
-            feature: format!("connection-typed option {}", spec.name),
+        ty => Err(PlanError::Unsupported {
+            feature: format!("option {} of type {ty:?}", spec.name),
             discussion_no: None,
         }),
     };
@@ -287,10 +287,11 @@ fn stored_default(default: &ConfigValue) -> Result<SdkOptionValue, PlanError> {
         ConfigValue::Int(int) => SdkOptionValue::Int(*int),
         ConfigValue::Bool(b) => SdkOptionValue::Bool(*b),
         ConfigValue::Duration(duration) => SdkOptionValue::Duration(*duration),
-        // `ConnectorInfo::validate`, which the registry runs, rejects these defaults.
-        ConfigValue::Secret(_) | ConfigValue::Connection(_) => {
+        // `ConnectorInfo::validate`, which the registry runs, rejects other defaults.
+        default => {
             return Err(internal_err!(
-                "source connector option default is a secret or connection"
+                "source connector option default of type {}",
+                default.type_name()
             ));
         }
     })

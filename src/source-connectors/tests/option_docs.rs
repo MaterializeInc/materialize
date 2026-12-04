@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mz_source_sdk::config::ConfigValue;
-use mz_source_sdk::spec::{ConnectionKind, OptionType};
+use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{ConnectorInfo, OptionScope};
 
 fn docs_dir() -> PathBuf {
@@ -36,7 +36,7 @@ fn type_name(ty: OptionType) -> &'static str {
         OptionType::Bool => "boolean",
         OptionType::Duration => "interval",
         OptionType::Secret => "secret",
-        OptionType::Connection(ConnectionKind::Gcp) => "GCP connection",
+        ty => unimplemented!("document option type {ty:?}"),
     }
 }
 
@@ -60,8 +60,8 @@ fn default(value: &ConfigValue) -> String {
         ConfigValue::Int(int) => format!("`{int}`"),
         ConfigValue::Bool(b) => format!("`{b}`"),
         ConfigValue::Duration(duration) => format!("`{}`", interval(*duration)),
-        // `ConnectorInfo::validate` rejects these defaults.
-        ConfigValue::Secret(_) | ConfigValue::Connection(_) => unreachable!("no such default"),
+        // `ConnectorInfo::validate` rejects other defaults.
+        value => unreachable!("default {value:?}"),
     }
 }
 

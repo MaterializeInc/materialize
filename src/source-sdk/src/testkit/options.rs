@@ -39,11 +39,6 @@ pub fn resolve_config(
             ));
         };
         let admitted = match (spec.ty, value) {
-            (OptionType::Connection(_), _) => {
-                return Err(format!(
-                    "connection-typed option {name} is not supported in v1"
-                ));
-            }
             (OptionType::Text, ConfigValue::Text(_))
             | (OptionType::Int, ConfigValue::Int(_))
             | (OptionType::Bool, ConfigValue::Bool(_))

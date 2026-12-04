@@ -517,12 +517,11 @@ source.
   (...)` fall back to an identifier where `expect_one_of_keywords` is used today
   (`src/sql-parser/src/parser.rs:2674, 3758`). Generic options: the name is the maximal run of words
   before `=`, `,` or `)`, and `=` is mandatory with a value, which removes the ambiguity of
-  multi-word names with bare-word values. `CONNECTION <name>` becomes `WithOptionValue::Item` so name
-  resolution records the dependency (`src/sql/src/names.rs:2087-2099`). `ALTER CONNECTION` falls back
-  to generic names. No new keywords per connector. The registry rejects connector names that collide
-  with existing type keywords (`AWS`, `GCP`, `KAFKA`, `CONFLUENT`, `POSTGRES`, `SSH`, `SQL`, `MYSQL`,
-  `ICEBERG`, `LOAD`, `WEBHOOK`). The `Sdk` display form must round-trip, since `create_sql` is
-  re-parsed at every boot.
+  multi-word names with bare-word values. A value is a literal or `SECRET <name>`.
+  `ALTER CONNECTION` falls back to generic names. No new keywords per connector. The registry
+  rejects connector names that collide with existing type keywords (`AWS`, `GCP`, `KAFKA`,
+  `CONFLUENT`, `POSTGRES`, `SSH`, `SQL`, `MYSQL`, `ICEBERG`, `LOAD`, `WEBHOOK`). The `Sdk` display
+  form must round-trip, since `create_sql` is re-parsed at every boot.
 - **Storage types.** `Connection::Sdk { connector, options }` holding secrets as `CatalogItemId`s
   and connections through a new `ConnectionAccess` associated type, `GenericSourceConnection::Sdk`,
   `SourceExportDetails::Sdk`, and one `oneof` arm `sdk = 6` in `ProtoSourceExportStatementDetails`
@@ -709,8 +708,8 @@ streams. It would reuse this crate's type system and error model, but not the re
   it.
 - Total-order offsets only. No partitioned offsets or opaque cursors.
 - First-party, in-process connectors only. The gRPC bridge is a prototype behind unsafe mode.
-- `Connection`-typed options are designed but rejected by the planner, so a connector cannot yet
-  reuse an existing `CREATE CONNECTION ... TO GCP` (or AWS) object.
+- No `Connection`-typed options, so a connector cannot yet reuse an existing
+  `CREATE CONNECTION ... TO GCP` (or AWS) object. No table-scope options either.
 - Public endpoints only: no SSH tunnels or PrivateLink.
 - Schemas are frozen at table creation. New upstream columns need the table to be recreated.
 - `CREATE TABLE ... FROM SOURCE` only. No subsource syntax and no `INCLUDE` metadata columns.
@@ -733,7 +732,7 @@ The engine (client, exact-timestamp snapshot, change-stream partitions and front
 
 | Contract | Spanner |
 |---|---|
-| Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `CREDENTIALS` (secret holding a service-account key JSON), `EMULATOR HOST` (text, unsafe only). `validate_config`: exactly one of `CREDENTIALS` and `EMULATOR HOST`. Planned: `GCP CONNECTION` once `Connection`-typed options are planned, and `DATABASE ROLE` for fine-grained access control |
+| Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `CREDENTIALS` (secret holding a service-account key JSON), `EMULATOR HOST` (text, unsafe only). `validate_config`: exactly one of `CREDENTIALS` and `EMULATOR HOST`. Planned: `GCP CONNECTION` once `Connection`-typed options exist, and `DATABASE ROLE` for fine-grained access control |
 | Source options | `CHANGE STREAM` (required text) |
 | Capabilities | `ExactAt`, `read_only_safe = true`, `prefers_single_replica = true` (each replica would repeat snapshot reads and change stream queries) |
 | Offset | commit timestamp in microseconds since the Unix epoch. Never 0. Fits `u64` |

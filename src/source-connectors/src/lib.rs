@@ -67,7 +67,8 @@ const ENDPOINT_WORDS: &[&str] = &[
 /// Checks the rules every registered connector must follow, beyond
 /// [`ConnectorInfo::validate`](mz_source_sdk::ConnectorInfo::validate): unique names, no name that
 /// collides with an existing SQL type keyword, no option that shadows one Materialize interprets,
-/// and no endpoint option outside unsafe mode.
+/// no endpoint option outside unsafe mode, and no table options, which planning does not accept
+/// yet.
 pub fn validate(connectors: &[&dyn SourceConnector]) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for connector in connectors {
@@ -79,6 +80,12 @@ pub fn validate(connectors: &[&dyn SourceConnector]) -> Result<(), String> {
         if RESERVED_CONNECTOR_NAMES.contains(&info.name.as_str()) {
             return Err(format!(
                 "connector name {} is a reserved keyword",
+                info.name
+            ));
+        }
+        if !info.table_options.is_empty() {
+            return Err(format!(
+                "connector {} declares table options, which Materialize does not plan yet",
                 info.name
             ));
         }
@@ -233,5 +240,13 @@ mod tests {
             ],
         );
         validate(&[&a, &ok]).expect("valid");
+
+        let mut table = fake("epsilon", vec![]);
+        table.0.table_options = vec![OptionSpec::new("TOPIC", OptionType::Text, "")];
+        assert!(
+            validate(&[&table])
+                .unwrap_err()
+                .contains("declares table options")
+        );
     }
 }

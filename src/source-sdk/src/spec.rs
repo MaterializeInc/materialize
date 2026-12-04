@@ -28,7 +28,8 @@ pub struct ConnectorInfo {
     pub connection_options: Vec<OptionSpec>,
     /// Options of `CREATE SOURCE ... FROM <name> CONNECTION c (...)`.
     pub source_options: Vec<OptionSpec>,
-    /// Options of `CREATE TABLE ... FROM SOURCE ... WITH (...)`.
+    /// Options of `CREATE TABLE ... FROM SOURCE ... WITH (...)`. Materialize does not plan table
+    /// options yet and refuses to register a connector that declares any.
     pub table_options: Vec<OptionSpec>,
 }
 
@@ -127,8 +128,8 @@ pub enum OptionScope {
 
 /// One option a connector accepts in SQL.
 ///
-/// Materialize validates statements against these specs, applies defaults, resolves secrets and
-/// connections, and redacts values in logs. Stored statements are re-planned against the current
+/// Materialize validates statements against these specs, applies defaults, resolves secrets, and
+/// redacts values in logs. Stored statements are re-planned against the current
 /// specs at every boot, so an option may only be added as optional or with a default, and an
 /// existing option may never be removed or change type.
 #[derive(Clone, Debug)]
@@ -185,6 +186,7 @@ impl OptionSpec {
 
 /// The type of an option's value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OptionType {
     Text,
     Int,
@@ -193,8 +195,6 @@ pub enum OptionType {
     Duration,
     /// A reference to a Materialize secret, written `SECRET name`. Literals are rejected.
     Secret,
-    /// A reference to another Materialize connection, written `CONNECTION name`.
-    Connection(ConnectionKind),
 }
 
 impl OptionType {
@@ -207,11 +207,4 @@ impl OptionType {
                 | (OptionType::Duration, ConfigValue::Duration(_))
         )
     }
-}
-
-/// The kinds of Materialize connection an option can refer to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectionKind {
-    /// `CREATE CONNECTION ... TO GCP`.
-    Gcp,
 }

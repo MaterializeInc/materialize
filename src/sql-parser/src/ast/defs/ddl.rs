@@ -1206,8 +1206,7 @@ impl_display!(SdkOptionName);
 /// `CREATE CONNECTION ... TO <connector> (<name> = <value>, ...)`.
 ///
 /// The parser cannot see the connector's option specs, so redacted display hides every literal.
-/// `SECRET` and `CONNECTION` values print the referenced catalog names. A `CONNECTION` value is
-/// a [`WithOptionValue::Item`].
+/// `SECRET` values print the referenced catalog name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SdkOption<T: AstInfo> {
     pub name: SdkOptionName,
@@ -1218,35 +1217,10 @@ impl<T: AstInfo> AstDisplay for SdkOption<T> {
     fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
         f.write_node(&self.name);
         f.write_str(" = ");
-        fmt_sdk_option_value(f, &self.value);
+        f.write_node(&self.value);
     }
 }
 impl_display_t!(SdkOption);
-
-// `WithOptionValue::Item` displays as a bare name, which the option grammar rejects, so `Item`s
-// get their `CONNECTION` keyword back here, at any depth.
-fn fmt_sdk_option_value<T: AstInfo, W: fmt::Write>(
-    f: &mut AstFormatter<W>,
-    value: &WithOptionValue<T>,
-) {
-    match value {
-        WithOptionValue::Item(name) => {
-            f.write_str("CONNECTION ");
-            f.write_node(name);
-        }
-        WithOptionValue::Sequence(values) => {
-            f.write_str("(");
-            for (i, value) in values.iter().enumerate() {
-                if i > 0 {
-                    f.write_str(", ");
-                }
-                fmt_sdk_option_value(f, value);
-            }
-            f.write_str(")");
-        }
-        value => f.write_node(value),
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CreateConnectionOptionName {

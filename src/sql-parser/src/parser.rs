@@ -2795,19 +2795,13 @@ impl<'a> Parser<'a> {
         Ok(SdkOptionName(words.join(" ")))
     }
 
-    /// Parses a literal, `SECRET <name>`, `CONNECTION <name>`, or a list of those.
+    /// Parses a literal or `SECRET <name>`.
     ///
     /// Bare names are rejected: they would print unredacted, and the planner could not tell a
     /// text value from a reference.
     fn parse_sdk_option_value(&mut self) -> Result<WithOptionValue<Raw>, ParserError> {
-        if let Some(values) = self.parse_option_sequence(Parser::parse_sdk_option_value)? {
-            return Ok(WithOptionValue::Sequence(values));
-        }
         if self.parse_keyword(SECRET) {
             return Ok(WithOptionValue::Secret(self.parse_raw_name()?));
-        }
-        if self.parse_keyword(CONNECTION) {
-            return Ok(WithOptionValue::Item(self.parse_raw_name()?));
         }
         match self.peek_token() {
             Some(
@@ -2817,11 +2811,7 @@ impl<'a> Parser<'a> {
                 | Token::Op(_)
                 | Token::Keyword(TRUE | FALSE | NULL | INTERVAL),
             ) => Ok(WithOptionValue::Value(self.parse_value()?)),
-            token => self.expected(
-                self.peek_pos(),
-                "literal, SECRET <name>, CONNECTION <name>, or list",
-                token,
-            ),
+            token => self.expected(self.peek_pos(), "literal or SECRET <name>", token),
         }
     }
 

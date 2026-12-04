@@ -49,20 +49,17 @@ parse-statement
 CREATE CONNECTION IF NOT EXISTS c TO spanner (
     PROJECT = 'p',
     credentials = SECRET db.s.creds,
-    gcp connection = CONNECTION g,
     PORT = 5432,
     OFFSET = -1,
     ENABLED = true,
     NOTHING = NULL,
     TIMEOUT = INTERVAL '10s',
-    HOSTS = ['a', 'b'],
-    NESTED = (CONNECTION g, SECRET s, 'x'),
     KEY1 = x'00'
 ) WITH (VALIDATE = false)
 ----
-CREATE CONNECTION IF NOT EXISTS c TO spanner (PROJECT = 'p', CREDENTIALS = SECRET db.s.creds, GCP CONNECTION = CONNECTION g, PORT = 5432, OFFSET = -1, ENABLED = true, NOTHING = NULL, TIMEOUT = INTERVAL '10s', HOSTS = ('a', 'b'), NESTED = (CONNECTION g, SECRET s, 'x'), KEY1 = X'00') WITH (VALIDATE = false)
+CREATE CONNECTION IF NOT EXISTS c TO spanner (PROJECT = 'p', CREDENTIALS = SECRET db.s.creds, PORT = 5432, OFFSET = -1, ENABLED = true, NOTHING = NULL, TIMEOUT = INTERVAL '10s', KEY1 = X'00') WITH (VALIDATE = false)
 =>
-CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("c")]), connection_type: Sdk(Ident("spanner")), if_not_exists: true, values: [], sdk_values: [SdkOption { name: SdkOptionName("PROJECT"), value: Value(String("p")) }, SdkOption { name: SdkOptionName("CREDENTIALS"), value: Secret(Name(UnresolvedItemName([Ident("db"), Ident("s"), Ident("creds")]))) }, SdkOption { name: SdkOptionName("GCP CONNECTION"), value: Item(Name(UnresolvedItemName([Ident("g")]))) }, SdkOption { name: SdkOptionName("PORT"), value: Value(Number("5432")) }, SdkOption { name: SdkOptionName("OFFSET"), value: Value(Number("-1")) }, SdkOption { name: SdkOptionName("ENABLED"), value: Value(Boolean(true)) }, SdkOption { name: SdkOptionName("NOTHING"), value: Value(Null) }, SdkOption { name: SdkOptionName("TIMEOUT"), value: Value(Interval(IntervalValue { value: "10s", precision_high: Year, precision_low: Second, fsec_max_precision: None })) }, SdkOption { name: SdkOptionName("HOSTS"), value: Sequence([Value(String("a")), Value(String("b"))]) }, SdkOption { name: SdkOptionName("NESTED"), value: Sequence([Item(Name(UnresolvedItemName([Ident("g")]))), Secret(Name(UnresolvedItemName([Ident("s")]))), Value(String("x"))]) }, SdkOption { name: SdkOptionName("KEY1"), value: Value(HexString("00")) }], with_options: [CreateConnectionOption { name: Validate, value: Some(Value(Boolean(false))) }] })
+CreateConnection(CreateConnectionStatement { name: UnresolvedItemName([Ident("c")]), connection_type: Sdk(Ident("spanner")), if_not_exists: true, values: [], sdk_values: [SdkOption { name: SdkOptionName("PROJECT"), value: Value(String("p")) }, SdkOption { name: SdkOptionName("CREDENTIALS"), value: Secret(Name(UnresolvedItemName([Ident("db"), Ident("s"), Ident("creds")]))) }, SdkOption { name: SdkOptionName("PORT"), value: Value(Number("5432")) }, SdkOption { name: SdkOptionName("OFFSET"), value: Value(Number("-1")) }, SdkOption { name: SdkOptionName("ENABLED"), value: Value(Boolean(true)) }, SdkOption { name: SdkOptionName("NOTHING"), value: Value(Null) }, SdkOption { name: SdkOptionName("TIMEOUT"), value: Value(Interval(IntervalValue { value: "10s", precision_high: Year, precision_low: Second, fsec_max_precision: None })) }, SdkOption { name: SdkOptionName("KEY1"), value: Value(HexString("00")) }], with_options: [CreateConnectionOption { name: Validate, value: Some(Value(Boolean(false))) }] })
 
 parse-statement
 CREATE CONNECTION c TO spanner ()
@@ -100,9 +97,30 @@ CREATE CONNECTION c TO spanner (PROJECT 'p')
                                         ^
 
 parse-statement
+CREATE CONNECTION c TO spanner (GCP CONNECTION = CONNECTION g)
+----
+error: Expected literal or SECRET <name>, found CONNECTION
+CREATE CONNECTION c TO spanner (GCP CONNECTION = CONNECTION g)
+                                                 ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (HOSTS = ('a', 'b'))
+----
+error: Expected literal or SECRET <name>, found left parenthesis
+CREATE CONNECTION c TO spanner (HOSTS = ('a', 'b'))
+                                        ^
+
+parse-statement
+CREATE CONNECTION c TO spanner (HOSTS = ['a', 'b'])
+----
+error: Expected literal or SECRET <name>, found left square bracket
+CREATE CONNECTION c TO spanner (HOSTS = ['a', 'b'])
+                                        ^
+
+parse-statement
 CREATE CONNECTION c TO spanner (PROJECT = p)
 ----
-error: Expected literal, SECRET <name>, CONNECTION <name>, or list, found identifier "p"
+error: Expected literal or SECRET <name>, found identifier "p"
 CREATE CONNECTION c TO spanner (PROJECT = p)
                                           ^
 
@@ -219,11 +237,11 @@ ALTER CONNECTION c SET (DATABASE = 'db'), DROP (DATABASE)
 AlterConnection(AlterConnectionStatement { name: UnresolvedItemName([Ident("c")]), if_exists: false, actions: [SetOption(ConnectionOption { name: Database, value: Some(Value(String("db"))) }), DropOption(Database)], with_options: [] })
 
 parse-statement
-ALTER CONNECTION c SET (CREDENTIALS = SECRET s), SET (GCP CONNECTION = CONNECTION g), SET (PORT = 1)
+ALTER CONNECTION c SET (CREDENTIALS = SECRET s), SET (PORT = 1)
 ----
-ALTER CONNECTION c SET (CREDENTIALS = SECRET s), SET (GCP CONNECTION = CONNECTION g), SET (PORT = 1)
+ALTER CONNECTION c SET (CREDENTIALS = SECRET s), SET (PORT = 1)
 =>
-AlterConnection(AlterConnectionStatement { name: UnresolvedItemName([Ident("c")]), if_exists: false, actions: [SetSdkOption(SdkOption { name: SdkOptionName("CREDENTIALS"), value: Secret(Name(UnresolvedItemName([Ident("s")]))) }), SetSdkOption(SdkOption { name: SdkOptionName("GCP CONNECTION"), value: Item(Name(UnresolvedItemName([Ident("g")]))) }), SetOption(ConnectionOption { name: Port, value: Some(Value(Number("1"))) })], with_options: [] })
+AlterConnection(AlterConnectionStatement { name: UnresolvedItemName([Ident("c")]), if_exists: false, actions: [SetSdkOption(SdkOption { name: SdkOptionName("CREDENTIALS"), value: Secret(Name(UnresolvedItemName([Ident("s")]))) }), SetOption(ConnectionOption { name: Port, value: Some(Value(Number("1"))) })], with_options: [] })
 
 parse-statement
 ALTER CONNECTION c SET (EMULATOR HOST 'localhost:9010')
