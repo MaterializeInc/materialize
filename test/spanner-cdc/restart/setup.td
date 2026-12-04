@@ -13,7 +13,6 @@
 # between.
 
 $ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
-ALTER SYSTEM SET enabled_source_connectors = 'spanner'
 ALTER SYSTEM SET enable_logical_compaction_window = true
 
 $ spanner-connect name=spanner project=test-project instance=test-instance database=test-db recreate=true

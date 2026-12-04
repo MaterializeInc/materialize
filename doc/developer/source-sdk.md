@@ -62,7 +62,8 @@ snapshot history window before starting.
   commented with its contract, an `OptionSpec` example), `tests/conformance.rs` (an `Upstream`
   stub wired to `conformance::run_all`).
 - `test/<name>-cdc/`: `mzcompose.py` with `cdc`, `restart-clusterd` and `restart-materialized`
-  workflows, `setup/setup.td` (enables the gate), connection and CDC `.td` files, and a
+  workflows from `materialize.mzcompose.helpers.source_sdk`, which also starts Materialize with
+  the connector enabled, `setup/setup.td` (checks the gate), connection and CDC `.td` files, and a
   bank-transfer workload whose invariants must hold across restarts.
 - One line each in the root `members` and `default-members`, in
   `src/source-connectors/Cargo.toml`, and in `CONNECTORS` in `src/source-connectors/src/lib.rs`.
@@ -183,8 +184,8 @@ Write the harness first. Every later step is then test-driven.
 ### 10. End-to-end tests
 
 - Add the upstream as an mzcompose service in `misc/python/materialize/mzcompose/services/`
-  (Spanner: `spanner_emulator.py`), with the image pinned by digest and a renovate comment. Replace
-  `UPSTREAM` and the `TODO` steps in the generated files.
+  (Spanner: `spanner_emulator.py`), with the image pinned by digest and a renovate comment. Fill in
+  `UPSTREAM`, `UPSTREAM_ADDRESS` and the `TODO` steps in the generated files.
 - Drive upstream writes from `mzcompose.py` where possible. A testdrive action
   (`src/testdrive/src/action/<name>.rs`, as Spanner did) edits shared code.
 - List what the emulator cannot reproduce, and cover it with a nightly run against the real
