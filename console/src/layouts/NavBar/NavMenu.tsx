@@ -39,7 +39,6 @@ import { MonitorIcon } from "~/svg/Monitor";
 import AdminIcon from "~/svg/nav/AdminIcon";
 import { ClustersIcon } from "~/svg/nav/ClustersIcon";
 import { DataIcon } from "~/svg/nav/DataIcon";
-import GalleryIcon from "~/svg/nav/GalleryIcon";
 import HelpIcon from "~/svg/nav/HelpIcon";
 import { MonitoringIcon } from "~/svg/nav/MonitoringIcon";
 import { ShellIcon } from "~/svg/nav/ShellIcon";
@@ -94,11 +93,6 @@ const getNavItems = ({
       href: `/regions/${regionSlug}/clusters`,
       icon: <ClustersIcon />,
       label: "Clusters",
-    },
-    {
-      href: `/regions/${regionSlug}/integrations`,
-      icon: <GalleryIcon />,
-      label: "Integrations",
     },
     {
       href: flags["environment-overview-2855"]

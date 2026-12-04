@@ -35,7 +35,6 @@ import BlockedState from "~/platform/environment-not-ready/BlockedState";
 import { EnvironmentNotReadyRoutes } from "~/platform/environment-not-ready/EnvironmentNotReadyRoutes";
 import { EnvironmentOverviewRoutes } from "~/platform/environment-overview/EnvironmentOverviewRoutes";
 import FreshnessRoutes from "~/platform/freshness/FreshnessRoutes";
-import IntegrationsRoutes from "~/platform/integrations/IntegrationsRoutes";
 import { MaintainedObjectsRoutes } from "~/platform/maintained-objects/MaintainedObjectsRoutes";
 import { ObjectExplorerDetailRoutes } from "~/platform/object-explorer/ObjectExplorerDetailRoutes";
 import { ObjectExplorerRoutes } from "~/platform/object-explorer/ObjectExplorerRoutes";
@@ -388,17 +387,6 @@ const EnvironmentRoutes = () => {
             element={
               <BaseLayout>
                 <QueryHistoryRoutes />
-              </BaseLayout>
-            }
-          />
-        </Route>
-        <Route path="integrations">
-          <Route
-            index
-            path="*"
-            element={
-              <BaseLayout>
-                <IntegrationsRoutes />
               </BaseLayout>
             }
           />

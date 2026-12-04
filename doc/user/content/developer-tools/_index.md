@@ -20,6 +20,7 @@ Use these tools to develop with Materialize and manage your deployments:
 {{< linkbox title="Develop and connect" >}}
 - [Materialize Emulator](/developer-tools/install-materialize-emulator/)
 - [Console](/developer-tools/console/)
+- [VS Code extension](/developer-tools/vs-code/)
 {{</ linkbox >}}
 
 {{< linkbox title="Agents and debugging" >}}
