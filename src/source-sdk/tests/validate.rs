@@ -12,7 +12,6 @@
 use mz_source_sdk::catalog::{
     ChangeShape, Column, Details, Discovery, ExcludedColumn, TableDesc, TableRef, UnavailableTable,
 };
-use mz_source_sdk::config::Config;
 use mz_source_sdk::types::{DataType, Key, Row, Time, Value};
 use mz_source_sdk::validate::{self, ChangeChecker, Projection, Rule, SnapshotChecker, Violation};
 use mz_source_sdk::{
@@ -44,7 +43,6 @@ fn tables() -> Vec<ReaderTable> {
                 details: Details::default(),
             },
             ingested: vec!["id".into(), "name".into()],
-            options: Config::new(),
         },
         ReaderTable {
             id: TableId(1),
@@ -55,7 +53,6 @@ fn tables() -> Vec<ReaderTable> {
                 details: Details::default(),
             },
             ingested: vec!["id".into(), "name".into()],
-            options: Config::new(),
         },
     ]
 }

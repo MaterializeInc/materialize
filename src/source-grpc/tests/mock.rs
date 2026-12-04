@@ -618,7 +618,6 @@ impl SourceConnector for Closed {
             capabilities: Capabilities::new().read_only_safe(),
             connection_options: vec![],
             source_options: vec![],
-            table_options: vec![],
         });
         &INFO
     }
@@ -708,7 +707,6 @@ async fn run_closed(served: Served) -> Result<bool, RunError> {
             id: TableId(0),
             desc: closed_table(),
             ingested: vec!["id".into()],
-            options: Config::new(),
         };
         driver.add_table(table, Offset(1)).expect("valid table");
         driver

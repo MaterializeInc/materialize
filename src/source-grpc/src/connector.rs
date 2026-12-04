@@ -113,7 +113,6 @@ fn connector_info() -> ConnectorInfo {
             "JSON that Materialize passes to the connector server unchanged, as the `CONFIG` \
              option of the source.",
         )],
-        table_options: vec![],
     }
 }
 
@@ -139,7 +138,6 @@ impl SourceConnector for GrpcConnector {
                 }
                 Ok(())
             }
-            OptionScope::Table => Ok(()),
         }
     }
 

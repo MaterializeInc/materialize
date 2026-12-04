@@ -99,7 +99,6 @@ fn plan(output: usize, table: TableDesc, threshold: Offset, snapshot: bool) -> T
         snapshot_frontier: threshold,
         text_columns: vec![],
         exclude_columns: vec![],
-        options: Default::default(),
     };
     TablePlan::new(output, details, threshold, snapshot.then_some(threshold)).expect("convertible")
 }

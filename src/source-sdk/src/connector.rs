@@ -113,5 +113,4 @@ pub struct ReaderTable {
     /// A reader may leave the other columns out of its rows, after declaring the narrower schema.
     /// Otherwise Materialize ignores their values.
     pub ingested: Vec<String>,
-    pub options: Config,
 }

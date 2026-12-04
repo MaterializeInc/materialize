@@ -27,7 +27,6 @@ pub fn resolve_config(
     let noun = match scope {
         OptionScope::Connection => "connections",
         OptionScope::Source => "sources",
-        OptionScope::Table => "tables",
     };
     for (name, value) in config.iter() {
         let Some(spec) = specs.iter().find(|s| s.name == name) else {

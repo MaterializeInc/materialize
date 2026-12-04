@@ -399,8 +399,6 @@ async fn discover(
     let info = connector.info();
     info.validate()
         .map_err(|e| Failure::new(format!("invalid connector info: {e}")))?;
-    let table_options = resolve_config(connector, OptionScope::Table, &Config::new())
-        .map_err(|e| Failure::new(format!("invalid table options: {e}")))?;
     let discovery = connector
         .discover(&PermissiveContext, connection, source)
         .await
@@ -424,7 +422,6 @@ async fn discover(
             id: TableId(u32::try_from(i).expect("fewer than 2^32 tables")),
             ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
             desc,
-            options: table_options.clone(),
         })
         .collect();
     if tables.is_empty() {

@@ -297,7 +297,6 @@ mod tests {
             snapshot_frontier: Offset(5),
             text_columns: vec![],
             exclude_columns: exclude.iter().map(|c| c.to_string()).collect(),
-            options: Default::default(),
         }
     }
 

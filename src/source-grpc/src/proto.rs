@@ -20,7 +20,6 @@ use mz_source_sdk::catalog::{
     ExcludedColumn as SdkExcludedColumn, TableDesc as SdkTableDesc, TableRef as SdkTableRef,
     UnavailableTable as SdkUnavailableTable,
 };
-use mz_source_sdk::config::Config as SdkConfig;
 use mz_source_sdk::types::{
     DataType as SdkDataType, Date, Interval as SdkInterval, Key, Row as SdkRow, Time,
     Timestamp as SdkTimestamp, Value as SdkValue,
@@ -363,7 +362,6 @@ impl TryFrom<ReaderTable> for SdkReaderTable {
             id: TableId(table.id),
             desc,
             ingested: table.ingested,
-            options: SdkConfig::new(),
         })
     }
 }

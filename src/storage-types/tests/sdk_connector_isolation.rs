@@ -43,7 +43,6 @@ impl Panicking {
                 .prefers_single_replica(),
             connection_options: vec![],
             source_options: vec![],
-            table_options: vec![],
         })
     }
 }

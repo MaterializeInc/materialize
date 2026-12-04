@@ -785,7 +785,6 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use crate::catalog::{Details, TableDesc};
-    use crate::config::Config;
 
     use super::*;
 
@@ -832,7 +831,6 @@ mod tests {
                 details: Details::default(),
             },
             ingested: vec![],
-            options: Config::new(),
         };
         let mut checker = ChangeChecker::new(&[reader_table], Offset(1));
         let column = Column {

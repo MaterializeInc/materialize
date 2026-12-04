@@ -59,7 +59,6 @@ fn reader_table(id: u32, desc: &TableDesc) -> ReaderTable {
         id: TableId(id),
         ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
         desc: desc.clone(),
-        options: Config::new(),
     }
 }
 
@@ -142,7 +141,6 @@ impl Scripted {
                     .prefers_single_replica(),
                 connection_options: vec![],
                 source_options: vec![],
-                table_options: vec![],
             },
             tables,
             snapshot,

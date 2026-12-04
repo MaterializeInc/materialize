@@ -28,9 +28,6 @@ pub struct ConnectorInfo {
     pub connection_options: Vec<OptionSpec>,
     /// Options of `CREATE SOURCE ... FROM <name> CONNECTION c (...)`.
     pub source_options: Vec<OptionSpec>,
-    /// Options of `CREATE TABLE ... FROM SOURCE ... WITH (...)`. Materialize does not plan table
-    /// options yet and refuses to register a connector that declares any.
-    pub table_options: Vec<OptionSpec>,
 }
 
 impl ConnectorInfo {
@@ -38,7 +35,6 @@ impl ConnectorInfo {
         match scope {
             OptionScope::Connection => &self.connection_options,
             OptionScope::Source => &self.source_options,
-            OptionScope::Table => &self.table_options,
         }
     }
 
@@ -48,11 +44,7 @@ impl ConnectorInfo {
         if !is_connector_name(&self.name) {
             return Err(format!("invalid connector name {:?}", self.name));
         }
-        for scope in [
-            OptionScope::Connection,
-            OptionScope::Source,
-            OptionScope::Table,
-        ] {
+        for scope in [OptionScope::Connection, OptionScope::Source] {
             let mut names = BTreeSet::new();
             for spec in self.options(scope) {
                 let name = &spec.name;
@@ -127,7 +119,6 @@ impl Capabilities {
 pub enum OptionScope {
     Connection,
     Source,
-    Table,
 }
 
 /// One option a connector accepts in SQL.

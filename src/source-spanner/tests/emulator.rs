@@ -293,7 +293,6 @@ async fn reader_tables(
             id: TableId(ids[i]),
             ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
             desc,
-            options: Config::new(),
         });
     }
     Ok(out)
@@ -1202,7 +1201,6 @@ impl Upstream for SpannerUpstream<'_> {
             id: TableId(1),
             ingested: table.columns.iter().map(|c| c.name.clone()).collect(),
             desc: table.clone(),
-            options: Config::new(),
         };
         let read = async {
             let frontier = upstream_frontier(self.db, self.stream).await?;

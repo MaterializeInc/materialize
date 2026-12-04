@@ -203,8 +203,6 @@ pub(super) struct TablePlan {
     /// The index of the table's export, which also names it to the connector as a [`TableId`].
     pub output: usize,
     pub details: SdkSourceExportDetails,
-    /// Resolved from `details.options` before the reader starts.
-    pub options: Config,
     /// Changes below this offset are already durable or covered by the table's snapshot.
     pub threshold: Offset,
     /// The frontier to snapshot the table at, while it needs a snapshot.
@@ -233,7 +231,6 @@ impl TablePlan {
         Ok(TablePlan {
             output,
             details,
-            options: Config::new(),
             threshold,
             snapshot,
             converter,
@@ -472,7 +469,6 @@ fn reader_table(table: &TablePlan) -> ReaderTable {
             .map(|c| c.name.clone())
             .collect(),
         desc: desc.clone(),
-        options: table.options.clone(),
     }
 }
 

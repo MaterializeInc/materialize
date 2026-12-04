@@ -183,9 +183,6 @@ pub struct SdkSourceExportDetails {
     pub text_columns: Vec<String>,
     /// Columns not ingested.
     pub exclude_columns: Vec<String>,
-    /// The table-scope options, already validated against the connector's specs with defaults
-    /// applied.
-    pub options: SdkOptions,
 }
 
 impl AlterCompatible for SdkSourceExportDetails {}

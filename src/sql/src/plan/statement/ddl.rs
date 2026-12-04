@@ -1968,14 +1968,7 @@ pub fn plan_create_table_from_source(
                     details.connector
                 );
             }
-            let connector = sdk::lookup_connector(&details.connector)?;
-            let options = sdk::plan_options(
-                scx.catalog,
-                connector,
-                OptionScope::Table,
-                sdk::Origin::of(scx),
-                &[],
-            )?;
+            sdk::lookup_connector(&details.connector)?;
             SourceExportDetails::Sdk(SdkSourceExportDetails {
                 table: details.table,
                 snapshot_frontier: details.snapshot_frontier,
@@ -1984,7 +1977,6 @@ pub fn plan_create_table_from_source(
                     .into_iter()
                     .map(|c| c.into_string())
                     .collect(),
-                options,
             })
         }
         SourceExportStatementDetails::Kafka {} => {

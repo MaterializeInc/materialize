@@ -162,13 +162,12 @@ fn connector_specs_only_grow() {
         let current = json!({
             "connection": option_specs(info.options(OptionScope::Connection)),
             "source": option_specs(info.options(OptionScope::Source)),
-            "table": option_specs(info.options(OptionScope::Table)),
         });
         let path = dir.join(format!("{}.json", info.name));
         let golden = read(&path);
         let mut problems = vec![];
         if let Some(golden) = &golden {
-            for scope in ["connection", "source", "table"] {
+            for scope in ["connection", "source"] {
                 problems.extend(option_problems(scope, golden, &current));
             }
         }

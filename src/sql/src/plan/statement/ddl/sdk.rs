@@ -109,7 +109,6 @@ fn scope_noun(scope: OptionScope) -> &'static str {
     match scope {
         OptionScope::Connection => "connections",
         OptionScope::Source => "sources",
-        OptionScope::Table => "tables",
     }
 }
 
@@ -428,7 +427,6 @@ mod tests {
                 OptionSpec::new("HOST", OptionType::Text, "").unsafe_only(),
             ],
             source_options: vec![OptionSpec::new("STREAM", OptionType::Text, "").required()],
-            table_options: vec![],
         });
         let fake: &'static dyn SourceConnector = Box::leak(Box::new(fake));
         Box::leak(Box::new([fake]))

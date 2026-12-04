@@ -238,7 +238,7 @@ impl SourceRender for SdkSourceConnection {
                 let (probe_tx, probe_rx) = watch::channel(None);
                 let (committed_tx, committed_rx) = watch::channel(None);
                 let stream_from = tables.iter().map(|t| t.threshold).min();
-                let resolve = resolve_args(config.config.connection_context.clone(), self, tables);
+                let resolve = resolve_args(config.config.connection_context.clone(), self);
                 let timestamp_interval = config.timestamp_interval;
                 let max_offset_bytes =
                     STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES.get(config.config.config_set());
@@ -250,7 +250,7 @@ impl SourceRender for SdkSourceConnection {
                 let _reader = mz_ore::task::spawn(|| format!("sdk_reader:{}", config.id), {
                     async move {
                         match resolve.await {
-                            Ok((connection, source, tables)) => {
+                            Ok((connection, source)) => {
                                 let reader = Reader {
                                     connector,
                                     context,
@@ -343,12 +343,11 @@ fn plan_table(
     }
 }
 
-/// Resolves the connection, source and table options, reading secrets.
+/// Resolves the connection and source options, reading secrets.
 async fn resolve_args(
     context: ConnectionContext,
     connection: SdkSourceConnection,
-    mut tables: Vec<TablePlan>,
-) -> Result<(Config, Config, Vec<TablePlan>), ConnectorError> {
+) -> Result<(Config, Config), ConnectorError> {
     let resolve = |options: SdkOptions| {
         let secrets_reader = Arc::clone(&context.secrets_reader);
         async move {
@@ -364,10 +363,7 @@ async fn resolve_args(
     };
     let connection_config = resolve(connection.connection.options).await?;
     let source_config = resolve(connection.options).await?;
-    for table in &mut tables {
-        table.options = resolve(table.details.options.clone()).await?;
-    }
-    Ok((connection_config, source_config, tables))
+    Ok((connection_config, source_config))
 }
 
 /// The most events the operator handles between capability downgrades, which bounds how far
@@ -708,7 +704,6 @@ mod tests {
             snapshot_frontier: Offset(1000),
             text_columns: vec![],
             exclude_columns: vec![],
-            options: Default::default(),
         };
         let at = MzOffset::from;
         assert_eq!(

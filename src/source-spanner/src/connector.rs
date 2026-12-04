@@ -139,7 +139,6 @@ fn connector_info() -> ConnectorInfo {
             )
             .required(),
         ],
-        table_options: vec![],
     }
 }
 
@@ -171,7 +170,6 @@ impl SourceConnector for SpannerConnector {
                     )
                 })
             }
-            OptionScope::Table => Ok(()),
         }
     }
 
@@ -844,7 +842,6 @@ mod tests {
             id: TableId(7),
             ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
             desc,
-            options: Config::new(),
         };
         let (schema, at) = table_schema(Dialect::PostgreSql, &reader_table(named.clone())).unwrap();
         assert_eq!(at, Offset(5));

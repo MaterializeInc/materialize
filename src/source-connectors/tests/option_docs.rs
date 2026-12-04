@@ -85,7 +85,6 @@ fn table(info: &ConnectorInfo, scope: OptionScope, out: &mut String) {
             format!("CREATE SOURCE ... FROM {}", info.name),
             "ALTER SOURCE",
         ),
-        OptionScope::Table => ("CREATE TABLE ... FROM SOURCE".to_string(), "ALTER TABLE"),
     };
     writeln!(out, "Options of `{statement}`:\n").unwrap();
     writeln!(out, "| Option | Type | Default | Description |").unwrap();
@@ -117,11 +116,7 @@ fn render(info: &ConnectorInfo) -> String {
          # `REWRITE=1 cargo test -p mz-source-connectors --test option_docs`. Do not edit.\n---\n\n",
         info.name
     );
-    for scope in [
-        OptionScope::Connection,
-        OptionScope::Source,
-        OptionScope::Table,
-    ] {
+    for scope in [OptionScope::Connection, OptionScope::Source] {
         table(info, scope, &mut out);
     }
     out.truncate(out.trim_end().len());

@@ -178,7 +178,7 @@ pub trait ConnectorContext: Debug + Send + Sync {
 ```
 
 - `info` returns name, version, capabilities (`read_only_safe`, `prefers_single_replica`) and
-  option specs for the connection, source and table scopes. `Capabilities` is `#[non_exhaustive]`
+  option specs for the connection and source scopes. `Capabilities` is `#[non_exhaustive]`
   and built with `Capabilities::new()`, every flag false, and setters, so that v2 can add the
   snapshot mode without breaking connectors.
 - `validate_config` checks cross-option rules the specs cannot express. It runs during planning, so

@@ -27,7 +27,6 @@ fn info(options: Vec<OptionSpec>) -> ConnectorInfo {
             .prefers_single_replica(),
         connection_options: options,
         source_options: vec![],
-        table_options: vec![],
     }
 }
 
