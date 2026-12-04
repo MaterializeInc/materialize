@@ -20,6 +20,27 @@ image=ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 
+# The scan runs before any Buildkite step exists, so it posts its own GitHub
+# status. The pipeline slug in the context keeps a triggered Nightly on the
+# same commit from overwriting the test pipeline's result. Never fails the
+# build. The token goes in on stdin to keep it out of argv.
+post_status() {
+    token=${GITHUB_CI_ISSUE_REFERENCE_CHECKER_TOKEN:-${GITHUB_TOKEN:-}}
+    if [ -z "$token" ] || [ -z "${BUILDKITE_COMMIT:-}" ] || [ -z "${BUILDKITE_REPO:-}" ]; then
+        return 0
+    fi
+    repo=$(printf '%s\n' "$BUILDKITE_REPO" | sed -e 's#^.*github\.com[:/]##' -e 's#\.git$##')
+    body=$(jq -n --arg state "$1" --arg description "$2" \
+        --arg context "osv/malicious-deps (${BUILDKITE_PIPELINE_SLUG:-unknown})" \
+        --arg target_url "${BUILDKITE_BUILD_URL:-}" \
+        '{$state, $description, $context, $target_url}')
+    printf 'header = "Authorization: Bearer %s"\n' "$token" \
+    | curl -sf -o /dev/null --max-time 15 -K - \
+        -H 'Accept: application/vnd.github+json' -d "$body" \
+        "https://api.github.com/repos/$repo/statuses/$BUILDKITE_COMMIT" \
+    || echo "failed to post the malicious-deps GitHub status" >&2
+}
+
 # Runs on the agent host before ci-builder exists. Lockfiles go in on stdin,
 # so the scanner can't touch the checkout. osv-scanner exits 1 for any
 # vulnerability.
@@ -50,14 +71,22 @@ if [ "$status" -gt 1 ]; then
         if command -v buildkite-agent > /dev/null; then
             buildkite-agent annotate --style warning --context malicious-deps "$msg" || true
         fi
+        # GitHub statuses have no warning state. "error" shows red, but blocks
+        # a merge only if this context is made a required check.
+        post_status error "Skipped: osv.dev unavailable, lockfiles not checked"
         exit 75
         ;;
     esac
     echo "osv-scanner failed with exit $status" >&2
+    post_status failure "osv-scanner failed with exit $status"
     exit "$status"
 fi
 
-jq -e '[.results[]?.packages[]? | .package as $p | .vulnerabilities[]?
+if ! jq -e '[.results[]?.packages[]? | .package as $p | .vulnerabilities[]?
         | select([.id, (.aliases // [])[]] | any(startswith("MAL-")))
         | "\(.id): \($p.ecosystem) \($p.name) \($p.version)"]
-       | (.[] | "malicious package: \(.)\n" | stderr), length == 0' "$out" > /dev/null
+       | (.[] | "malicious package: \(.)\n" | stderr), length == 0' "$out" > /dev/null; then
+    post_status failure "Malicious package in a lockfile, see the build log"
+    exit 1
+fi
+post_status success "No OSV malicious-package advisories in lockfiles"

@@ -102,15 +102,21 @@ def get_imported_files(compositions: set[str]) -> dict[str, list[str]]:
     return {c: _imported_files[c] for c in compositions}
 
 
-def post_github_status(
-    context: str, state: str, description: str, target_url: str
-) -> None:
-    """Post a GitHub commit status for this build's commit. Never raises."""
+def post_ci_trigger_status() -> None:
+    """Post a GitHub commit status linking to the CI trigger page for PRs."""
+    if not ui.env_is_truthy("BUILDKITE_PULL_REQUEST"):
+        return
+    # The trigger page resolves PR numbers in this repository only.
+    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
+        return
+    pr_number = os.environ["BUILDKITE_PULL_REQUEST"]
     token = os.getenv("GITHUB_CI_ISSUE_REFERENCE_CHECKER_TOKEN") or os.getenv(
         "GITHUB_TOKEN"
     )
+    if not token:
+        return
     commit = os.getenv("BUILDKITE_COMMIT", "")
-    if not token or not commit:
+    if not commit:
         return
     try:
         resp = requests.post(
@@ -120,66 +126,16 @@ def post_github_status(
                 "Accept": "application/vnd.github.v3+json",
             },
             json={
-                "state": state,
-                "target_url": target_url,
-                "description": description,
-                "context": context,
+                "state": "success",
+                "target_url": f"https://ci.dev.materialize.com/trigger/{pr_number}",
+                "description": "Trigger Nightly/Release Qualification/...",
+                "context": "Additional CI runs",
             },
-            timeout=15,
         )
         resp.raise_for_status()
-        print(f"Posted {context} status to GitHub")
+        print("Posted CI trigger link status to GitHub")
     except Exception as e:
-        print(f"Failed to post {context} status: {e}")
-
-
-def post_ci_trigger_status() -> None:
-    """Post a GitHub commit status linking to the CI trigger page for PRs."""
-    if not ui.env_is_truthy("BUILDKITE_PULL_REQUEST"):
-        return
-    # The trigger page resolves PR numbers in this repository only.
-    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
-        return
-    pr_number = os.environ["BUILDKITE_PULL_REQUEST"]
-    post_github_status(
-        "Additional CI runs",
-        "success",
-        "Trigger Nightly/Release Qualification/...",
-        f"https://ci.dev.materialize.com/trigger/{pr_number}",
-    )
-
-
-def check_malicious_deps() -> None:
-    """Run the OSV malicious-package scan and report it as its own GitHub status."""
-    # The scan runs here, outside any pipeline step, so Buildkite posts no
-    # status for it and a failure would otherwise only show as a red pipeline.
-    build_url = os.getenv("BUILDKITE_BUILD_URL", "")
-    try:
-        spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
-    except subprocess.CalledProcessError as e:
-        # Exit 75 means osv.dev was down and the scan was skipped. The build
-        # fails open, but the status is red so the skip isn't mistaken for a pass.
-        if e.returncode == 75:
-            post_github_status(
-                "osv/malicious-deps",
-                "error",
-                "Skipped: osv.dev unavailable, lockfiles not checked",
-                build_url,
-            )
-            return
-        post_github_status(
-            "osv/malicious-deps",
-            "failure",
-            "Scan failed or found a malicious package, see mkpipeline log",
-            build_url,
-        )
-        raise
-    post_github_status(
-        "osv/malicious-deps",
-        "success",
-        "No OSV malicious-package advisories in lockfiles",
-        build_url,
-    )
+        print(f"Failed to post CI trigger link status: {e}")
 
 
 def get_pull_request_labels() -> set[str]:
@@ -394,7 +350,12 @@ so it is executed.""",
 
     if not args.dry_run:
         # Before any step that installs or builds the dependencies it checks.
-        check_malicious_deps()
+        # Exit 75 means osv.dev was down. The scan fails open.
+        try:
+            spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
+        except subprocess.CalledProcessError as e:
+            if e.returncode != 75:
+                raise
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
