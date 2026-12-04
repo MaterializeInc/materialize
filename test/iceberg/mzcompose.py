@@ -321,6 +321,24 @@ def workflow_alter_table_add_column(c: Composition) -> None:
     ), "sink dataflow was not suspended after the schema mismatch"
 
 
+def workflow_recreate_sink_overcompacted(c: Composition) -> None:
+    """A sink whose input is compacted past the frontier already committed to
+    its table can never resume, so it must stall without restarting."""
+    key = _setup(c)
+
+    c.run_testdrive_files(
+        f"--var=s3-access-key={key}",
+        "--var=aws-endpoint=minio:9000",
+        "recreate-sink-overcompacted.td",
+    )
+
+    logs = c.invoke("logs", "materialized", capture=True)
+    assert re.search(
+        r"suspending \S+ because of: .*cannot resume: input compacted to",
+        logs.stdout,
+    ), "sink dataflow was not suspended after the overcompaction"
+
+
 def _polaris_get(table_url: str, access_token: str) -> dict:
     """GET table metadata from Polaris REST API (always returns latest)."""
     req = urllib.request.Request(
@@ -582,6 +600,31 @@ def workflow_fenced_writer(c: Composition) -> None:
     restart no longer notices the newer writer.
 
     So we can't use iceberg-rust's built-in commit path."""
+    _assert_forged_snapshot_suspends(
+        c,
+        lambda current: {
+            "operation": "append",
+            "mz-sink-id": "u0",
+            "mz-frontier": current["summary"]["mz-frontier"],
+            "mz-sink-version": "999",
+        },
+        error_pattern=r"another writer with version",
+    )
+
+
+def workflow_foreign_writer(c: Composition) -> None:
+    """A snapshot from a writer other than Materialize carries no mz-*
+    properties, so the sink must stall without restarting."""
+    _assert_forged_snapshot_suspends(
+        c, lambda _: {"operation": "append"}, error_pattern=r"missing 'mz-frontier'"
+    )
+
+
+def _assert_forged_snapshot_suspends(
+    c: Composition, summary: Callable[[dict], dict], error_pattern: str
+) -> None:
+    """Forge a snapshot with `summary(current)` onto the sink's table, then
+    assert the sink stops committing and suspends with `error_pattern`."""
     key = _setup(c)
 
     c.run_testdrive_files(
@@ -613,11 +656,10 @@ def workflow_fenced_writer(c: Composition) -> None:
 
     await_condition("first sink commit", timeout=60, check=first_commit_done)
 
-    def forge_newer_writer_snapshot() -> int:
-        """Commit a snapshot that claims mz-sink-version 999, as a sink with a
-        newer version would. Reuses the current snapshot's manifest list so the
-        table stays readable without writing new files. Returns the forged
-        snapshot's sequence number."""
+    def forge_snapshot() -> int:
+        """Commit a snapshot with `summary`, reusing the current snapshot's
+        manifest list so the table stays readable without writing new files.
+        Returns the forged snapshot's sequence number."""
         meta = load_metadata()
         assert meta is not None
         current_id = meta["refs"]["main"]["snapshot-id"]
@@ -642,12 +684,7 @@ def workflow_fenced_writer(c: Composition) -> None:
                             "timestamp-ms": int(time.time() * 1000),
                             "manifest-list": current["manifest-list"],
                             "schema-id": meta["current-schema-id"],
-                            "summary": {
-                                "operation": "append",
-                                "mz-sink-id": "u0",
-                                "mz-frontier": current["summary"]["mz-frontier"],
-                                "mz-sink-version": "999",
-                            },
+                            "summary": summary(current),
                         },
                     },
                     {
@@ -670,7 +707,7 @@ def workflow_fenced_writer(c: Composition) -> None:
     # snapshot, failing our requirement. Retry on conflict with fresh metadata.
     for attempt in range(5):
         try:
-            forged_seq = forge_newer_writer_snapshot()
+            forged_seq = forge_snapshot()
             break
         except urllib.error.HTTPError as e:
             if e.code != 409 or attempt == 4:
@@ -678,7 +715,7 @@ def workflow_fenced_writer(c: Composition) -> None:
     else:
         raise AssertionError("unreachable")
 
-    # Give the fenced sink something to commit.
+    # Give the sink something to commit.
     for i in range(5):
         c.sql(f"INSERT INTO fence_src VALUES ({i + 4}, 'row_{i + 4}')")
         time.sleep(1)
@@ -688,12 +725,9 @@ def workflow_fenced_writer(c: Composition) -> None:
         meta = load_metadata()
         assert meta is not None
         for snapshot in meta["snapshots"]:
-            if (
-                snapshot["sequence-number"] > forged_seq
-                and snapshot["summary"].get("mz-sink-version") != "999"
-            ):
+            if snapshot["sequence-number"] > forged_seq:
                 raise AssertionError(
-                    "fenced sink committed past the newer writer: "
+                    "sink committed past the forged snapshot: "
                     f"snapshot {snapshot['snapshot-id']} "
                     f"summary {snapshot['summary']}"
                 )
@@ -706,11 +740,18 @@ def workflow_fenced_writer(c: Composition) -> None:
         )
         assert status_rows, "fence_sink not found in mz_sink_statuses"
         status, error = status_rows[0]
-        if status != "running" and ("another writer" in error or "Fenced off" in error):
-            return
+        if status != "running" and re.search(error_pattern, error):
+            break
         if time.time() > deadline:
-            raise AssertionError(f"sink not fenced: status={status!r} error={error!r}")
+            raise AssertionError(f"sink not stalled: status={status!r} error={error!r}")
         time.sleep(1)
+
+    # A restarted sink suspends from its startup check, without the commit context.
+    logs = c.invoke("logs", "materialized", capture=True)
+    assert re.search(
+        rf"suspending \S+ because of: .*failed to commit batch.*({error_pattern})",
+        logs.stdout,
+    ), "commit operator did not suspend the sink dataflow"
 
 
 def workflow_prefix_writer(c: Composition) -> None:

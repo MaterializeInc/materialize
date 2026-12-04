@@ -179,8 +179,6 @@ Source type                                | Return type                        
 
 ### `TRY_CAST`
 
-{{< public-preview />}}
-
 {{< warn-if-unreleased "v26.47" >}}
 
 `TRY_CAST` accepts the same explicit casts as `CAST`, and returns `NULL` where

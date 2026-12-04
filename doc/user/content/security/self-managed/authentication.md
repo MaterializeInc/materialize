@@ -125,8 +125,6 @@ spec:
 
 ### Configuring password authentication
 
-{{< public-preview />}}
-
 Password authentication requires users to log in with a password.
 
 To configure Self-Managed Materialize for password authentication, update the following fields:

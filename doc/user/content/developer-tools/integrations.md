@@ -55,6 +55,51 @@ See also the following integration guides for BI tools:
 
 - [Foreign data wrapper](/serve-results/fdw-setup/)
 
+## Data sources
+
+- Kafka: [Amazon MSK](/ingest-data/kafka/amazon-msk/),
+  [Confluent Cloud](/ingest-data/kafka/confluent-cloud/),
+  [Redpanda](/ingest-data/redpanda/),
+  [WarpStream](/ingest-data/kafka/warpstream/),
+  [Self-hosted Kafka](/ingest-data/kafka/kafka-self-hosted/)
+- PostgreSQL: [Amazon RDS](/ingest-data/postgres/amazon-rds/),
+  [Amazon Aurora](/ingest-data/postgres/amazon-aurora/),
+  [Neon](/ingest-data/postgres/neon/),
+  [Self-hosted PostgreSQL](/ingest-data/postgres/self-hosted/)
+- MySQL: [Amazon RDS](/ingest-data/mysql/amazon-rds/),
+  [Amazon Aurora](/ingest-data/mysql/amazon-aurora/),
+  [Azure DB](/ingest-data/mysql/azure-db/),
+  [Google Cloud SQL](/ingest-data/mysql/google-cloud-sql/),
+  [Self-hosted MySQL](/ingest-data/mysql/self-hosted/)
+- Webhooks: [Segment](/ingest-data/webhooks/segment/),
+  [RudderStack](/ingest-data/webhooks/rudderstack/),
+  [Webhook sources](/sql/create-source/webhook/)
+
+For the full list of sources, see [Ingest data](/ingest-data/).
+
+## Data sinks
+
+- [Kafka and Redpanda](/export-data/kafka/)
+- [Census](/export-data/census/)
+
+For the full list of sinks, see [Export data](/export-data/).
+
+## Network security
+
+- [AWS PrivateLink](/ingest-data/network-security/privatelink/)
+- [SSH tunnels](/ingest-data/network-security/ssh-tunnel/)
+
+## Monitoring
+
+- [Grafana](/observability/cloud/grafana/)
+- [Datadog](/observability/cloud/datadog/)
+
+## Developer tools
+
+- [dbt](/developer-tools/dbt/)
+- [Terraform](/developer-tools/terraform/)
+- [VS Code extension](/developer-tools/vs-code/)
+
 ## Materialize Tools
 
 - [mz-debug (Debug tool)](/developer-tools/mz-debug/)

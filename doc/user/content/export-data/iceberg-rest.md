@@ -10,8 +10,6 @@ aliases:
   - /serve-results/sink/iceberg-rest/
 ---
 
-{{< public-preview />}}
-
 This guide walks you through setting up an Iceberg sink to a catalog that
 implements the [Iceberg REST catalog
 specification](https://iceberg.apache.org/rest-catalog-spec/), with tables

@@ -11,8 +11,6 @@ aliases:
   - /serve-results/sink/iceberg/
 ---
 
-{{< public-preview />}}
-
 Iceberg sinks provide exactly once delivery of updates from Materialize into
 [Apache Iceberg](https://iceberg.apache.org/)[^1] tables. As data changes in
 Materialize, the corresponding Iceberg tables are automatically kept up to date.

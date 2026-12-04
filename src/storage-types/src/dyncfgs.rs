@@ -582,7 +582,7 @@ pub const SINK_ENSURE_TOPIC_CONFIG: Config<&'static str> = Config::new(
 /// reaches the blob target size.
 pub const STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD: Config<Duration> = Config::new(
     "storage_persist_sink_description_lookahead",
-    Duration::ZERO,
+    Duration::from_secs(10),
     "Determines how far past the remap upper the source persist sink will commit to a ceiling \
     in order to group data into one batch and one description, and whether the Postgres and \
     MySQL replication streams are read while a snapshot runs. Zero disables both, leaving every \

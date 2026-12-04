@@ -234,7 +234,7 @@ impl Context {
             console.external_certificate_secret_name(),
             None,
             CertificatePrivateKeyAlgorithm::Ecdsa,
-            Some(256),
+            Some(384),
         )
     }
 
