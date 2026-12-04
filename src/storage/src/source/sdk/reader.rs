@@ -171,14 +171,10 @@ impl Events {
                 Some(detail) => format!("{}: {detail}", error.message()),
                 None => error.message().to_string(),
             };
-            let error = DataflowError::SourceError(Box::new(SourceError {
-                error: SourceErrorDetails::Other(message.into()),
-                hint: error.hint().map(Into::into),
-            }));
             self.send(Event::Seal {
                 output,
                 offset,
-                error,
+                error: definite_error(message, error.hint()),
             });
         }
     }
@@ -189,22 +185,63 @@ impl Events {
     }
 }
 
+/// The error that ends an export for good.
+fn definite_error(message: String, hint: Option<&str>) -> DataflowError {
+    DataflowError::SourceError(Box::new(SourceError {
+        error: SourceErrorDetails::Other(message.into()),
+        hint: hint.map(Into::into),
+    }))
+}
+
 /// A table the reader serves.
 pub(super) struct TablePlan {
     /// The index of the table's export, which also names it to the connector as a [`TableId`].
     pub output: usize,
     pub details: SdkSourceExportDetails,
+    /// Resolved from `details.options` before the reader starts.
     pub options: Config,
     /// Changes below this offset are already durable or covered by the table's snapshot.
     pub threshold: Offset,
     /// The frontier to snapshot the table at, while it needs a snapshot.
     pub snapshot: Option<Offset>,
+    /// Converts rows in the discovered schema. Every writer takes a clone, because a schema the
+    /// connector declares lasts only for that writer.
+    converter: Converter,
 }
 
 impl TablePlan {
-    fn id(&self) -> TableId {
-        TableId(u32::try_from(self.output).expect("fewer than 2^32 exports"))
+    /// Plans a table, or fails with the definite error that ends it when Materialize cannot
+    /// convert its rows.
+    pub fn new(
+        output: usize,
+        details: SdkSourceExportDetails,
+        threshold: Offset,
+        snapshot: Option<Offset>,
+    ) -> Result<Self, DataflowError> {
+        let converter = Converter::new(table_id(output), &details).map_err(|error| {
+            let hint = error.hint();
+            definite_error(
+                error.to_string(),
+                Some(hint.as_deref().unwrap_or("Recreate the table.")),
+            )
+        })?;
+        Ok(TablePlan {
+            output,
+            details,
+            options: Config::new(),
+            threshold,
+            snapshot,
+            converter,
+        })
     }
+
+    fn id(&self) -> TableId {
+        table_id(self.output)
+    }
+}
+
+fn table_id(output: usize) -> TableId {
+    TableId(u32::try_from(output).expect("fewer than 2^32 exports"))
 }
 
 /// The reader task: what it reads, where it reports, and the tables it still serves.
@@ -244,18 +281,6 @@ impl Reader {
     /// resumes from the sent frontier. If a snapshot was in flight, its rows cannot be withdrawn,
     /// so the error restarts the dataflow instead.
     async fn run_sessions(&mut self) -> Result<(), SdkError> {
-        for table in &self.tables {
-            if let Err(error) = Converter::new(table.id(), &table.details) {
-                let error = ConnectorError::definite(error.to_string()).with_hint(
-                    error
-                        .hint()
-                        .unwrap_or_else(|| "Recreate the table.".to_string()),
-                );
-                self.events
-                    .seal(table.output, MzOffset::from(table.threshold.0), &error);
-            }
-        }
-
         // Every change below this frontier has been sent, once a reader has streamed.
         let mut frontier: Option<Offset> = None;
         loop {
@@ -595,7 +620,7 @@ impl<'a> SnapshotOut<'a> {
             .map(|t| {
                 let state = SnapshotState {
                     output: t.output,
-                    converter: Converter::new(t.id(), &t.details).expect("checked at start"),
+                    converter: t.converter.clone(),
                     started: false,
                     finished: false,
                 };
@@ -729,7 +754,7 @@ impl<'a> ChangeOut<'a> {
             .map(|t| {
                 let state = ChangeState {
                     output: t.output,
-                    converter: Converter::new(t.id(), &t.details).expect("checked at start"),
+                    converter: t.converter.clone(),
                     threshold: t.threshold,
                     schema_error: None,
                 };

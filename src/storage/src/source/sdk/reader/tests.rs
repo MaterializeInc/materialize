@@ -90,19 +90,14 @@ fn insert(x: i64) -> Mutation {
 }
 
 fn plan(output: usize, table: TableDesc, threshold: Offset, snapshot: bool) -> TablePlan {
-    TablePlan {
-        output,
-        details: SdkSourceExportDetails {
-            table,
-            snapshot_frontier: threshold,
-            text_columns: vec![],
-            exclude_columns: vec![],
-            options: Default::default(),
-        },
-        options: Config::new(),
-        threshold,
-        snapshot: snapshot.then_some(threshold),
-    }
+    let details = SdkSourceExportDetails {
+        table,
+        snapshot_frontier: threshold,
+        text_columns: vec![],
+        exclude_columns: vec![],
+        options: Default::default(),
+    };
+    TablePlan::new(output, details, threshold, snapshot.then_some(threshold)).expect("convertible")
 }
 
 /// A running reader task and the ends of its channels.

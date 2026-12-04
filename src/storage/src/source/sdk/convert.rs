@@ -29,6 +29,7 @@ use crate::source::types::SourceMessage;
 /// `Upsert` tables produce messages for
 /// [`UpsertStyle::FullRow`](mz_storage_types::sources::envelope::UpsertStyle::FullRow).
 /// `Differential` tables produce the output row as the value, or a row error.
+#[derive(Clone)]
 pub(super) struct Converter {
     table: TableId,
     reference: TableRef,

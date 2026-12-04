@@ -133,6 +133,8 @@ impl SourceRender for SdkSourceConnection {
     ) {
         let mut exports = Vec::with_capacity(config.source_exports.len());
         let mut tables = Vec::new();
+        // Tables whose rows Materialize cannot convert, sealed as the operator starts.
+        let mut unconvertible = Vec::new();
         for (output, (id, export)) in config.source_exports.iter().enumerate() {
             let resume_upper = Antichain::from_iter(
                 config.source_resume_uppers[id]
@@ -149,12 +151,12 @@ impl SourceRender for SdkSourceConnection {
                 (None, Some(_)) => ExportState::NoData,
                 (Some(details), Some(upper)) => {
                     let (state, threshold, snapshot) = plan_table(details, *upper);
-                    tables.push(PlannedTable {
-                        output,
-                        details: details.clone(),
-                        threshold,
-                        snapshot,
-                    });
+                    match TablePlan::new(output, details.clone(), threshold, snapshot) {
+                        Ok(table) => tables.push(table),
+                        Err(error) => {
+                            unconvertible.push((output, MzOffset::from(threshold.0), error))
+                        }
+                    }
                     state
                 }
             };
@@ -278,6 +280,9 @@ impl SourceRender for SdkSourceConnection {
                     staged: BTreeMap::new(),
                     config: &config,
                 };
+                for (output, offset, error) in unconvertible {
+                    operator.seal(output, offset, error).await;
+                }
                 let mut resume_uppers = std::pin::pin!(resume_uppers.fuse());
                 loop {
                     tokio::select! {
@@ -397,19 +402,11 @@ fn plan_table(
     }
 }
 
-/// A table to read, before its options are resolved.
-struct PlannedTable {
-    output: usize,
-    details: SdkSourceExportDetails,
-    threshold: Offset,
-    snapshot: Option<Offset>,
-}
-
 /// Resolves the connection, source and table options, reading secrets.
 async fn resolve_args(
     context: ConnectionContext,
     connection: SdkSourceConnection,
-    tables: Vec<PlannedTable>,
+    mut tables: Vec<TablePlan>,
 ) -> Result<(Config, Config, Vec<TablePlan>), ConnectorError> {
     let resolve = |options: SdkOptions| {
         let secrets_reader = Arc::clone(&context.secrets_reader);
@@ -426,17 +423,10 @@ async fn resolve_args(
     };
     let connection_config = resolve(connection.connection.options).await?;
     let source_config = resolve(connection.options).await?;
-    let mut plans = Vec::with_capacity(tables.len());
-    for table in tables {
-        plans.push(TablePlan {
-            output: table.output,
-            options: resolve(table.details.options.clone()).await?,
-            details: table.details,
-            threshold: table.threshold,
-            snapshot: table.snapshot,
-        });
+    for table in &mut tables {
+        table.options = resolve(table.details.options.clone()).await?;
     }
-    Ok((connection_config, source_config, plans))
+    Ok((connection_config, source_config, tables))
 }
 
 /// The capabilities, outputs and statistics of the operator's responsible worker.
