@@ -543,7 +543,7 @@ async fn mock_passes_through_the_bridge() {
     for forget_readers in [false, true] {
         let report = check(mock_upstream(), None, forget_readers).await;
         println!("forget_readers {forget_readers}: {report}");
-        report.assert_passed_requiring(&Check::ALL);
+        report.assert_passed_except(&[]);
     }
 }
 

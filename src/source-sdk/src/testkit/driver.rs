@@ -159,10 +159,12 @@ pub enum Event {
     },
     Start(TableId, Offset),
     SnapshotSchema(TableId, Vec<Column>),
-    Rows(TableId, Vec<Row>),
+    /// A `rows` call, with the number of rows.
+    Rows(TableId, usize),
     Finish(TableId),
     Schema(TableId, Vec<Column>),
-    Changes(Offset, Vec<Change>),
+    /// A `changes` call, with the number of changes.
+    Changes(Offset, usize),
     Progress(Offset),
     /// The driver recorded a definite error for a table, for example a dropped ingested column.
     TableError(TableId, ConnectorError),
@@ -1035,7 +1037,7 @@ impl SnapshotWriter for SnapshotSink {
         hold_if_stopping(&self.core).await;
         let checked = self.checker.rows(table, &rows);
         let mut core = lock(&self.core);
-        core.accept(checked, Event::Rows(table, rows.clone()))?;
+        core.accept(checked, Event::Rows(table, rows.len()))?;
         if core.table(table).error.is_none() {
             let upsert = matches!(core.table(table).desc.shape, ChangeShape::Upsert { .. });
             let mut projected = Vec::with_capacity(rows.len());
@@ -1108,7 +1110,7 @@ impl ChangeWriter for ChangeSink {
         hold_if_stopping(&self.core).await;
         let checked = self.checker.changes(offset, &changes);
         let mut core = lock(&self.core);
-        core.accept(checked, Event::Changes(offset, changes.clone()))?;
+        core.accept(checked, Event::Changes(offset, changes.len()))?;
         for change in changes {
             if offset < self.thresholds[&change.table] || core.table(change.table).error.is_some() {
                 continue;

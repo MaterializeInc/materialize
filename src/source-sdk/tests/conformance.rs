@@ -233,7 +233,7 @@ fn note(report: &Report, check: Check) -> String {
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn mock_passes() {
     let report = check(all_tables(), None).await;
-    report.assert_passed_requiring(&Check::ALL);
+    report.assert_passed_except(&[]);
     assert!(!note(&report, Check::Resume).starts_with("0 "), "{report}");
     assert!(
         !note(&report, Check::TransientErrors).starts_with("0 "),
@@ -254,7 +254,6 @@ async fn ties_share_one_offset() {
 #[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn unsupported_upstream_methods_skip_their_checks() {
     let report = check_without(all_tables(), None, OPTIONAL).await;
-    report.assert_passed();
     let skipped = vec![
         Check::UpstreamFaults,
         Check::Ties,
@@ -262,22 +261,14 @@ async fn unsupported_upstream_methods_skip_their_checks() {
         Check::DropColumn,
         Check::DropTable,
     ];
-    assert_eq!(report.skipped(), skipped);
-    report.assert_passed_requiring(&[Check::Resume]);
     report.assert_passed_except(&skipped);
+    assert_eq!(report.skipped(), skipped);
     for check in skipped {
         let Some(Outcome::Skipped(reason)) = report.outcome(check) else {
             panic!("{} was not skipped:\n{report}", check.name());
         };
         assert!(reason.starts_with("upstream does not support"), "{report}");
     }
-}
-
-#[tokio::test(start_paused = true)] // allow(test-attribute)
-#[should_panic(expected = "required checks skipped: ties")]
-async fn required_checks_must_not_be_skipped() {
-    let report = check_without(all_tables(), None, &["apply_tied"]).await;
-    report.assert_passed_requiring(&[Check::Ties]);
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)

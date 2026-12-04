@@ -18,7 +18,7 @@ use mz_source_sdk::catalog::{ChangeShape, Column, Details, Discovery, TableDesc,
 use mz_source_sdk::config::Config;
 use mz_source_sdk::spec::{Capabilities, ConnectorInfo};
 use mz_source_sdk::testkit::driver::{Driver, DriverOptions, Event, RunError, Until};
-use mz_source_sdk::testkit::faults::{FaultPlan, TransientFaults};
+use mz_source_sdk::testkit::faults::FaultPlan;
 use mz_source_sdk::testkit::mock::{MockConnector, MockUpstream};
 use mz_source_sdk::testkit::{Mutation, Upstream};
 use mz_source_sdk::types::{DataType, Row, Value};
@@ -540,15 +540,21 @@ async fn resumes_from_the_committed_frontier() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
-async fn transient_fault_wrapper_is_retried_to_the_same_result() {
+async fn transient_faults_are_retried_to_the_same_result() {
     let table = upsert_table("t");
     let upstream = seeded_mock(table.clone(), 9).await;
     let pin = upstream.frontier();
-    let connector = TransientFaults::new(
-        MockConnector::new(upstream.clone()),
-        FaultPlan::new(7, 2, 3),
+    let connector = MockConnector::new(upstream.clone());
+    let mut driver = Driver::new(
+        &connector,
+        Config::new(),
+        Config::new(),
+        DriverOptions {
+            transient_faults: Some(FaultPlan::new(7, 2, 3)),
+            ..Default::default()
+        },
     );
-    let mut driver = driver(&connector, std::slice::from_ref(&table), pin);
+    driver.add_table(reader_table(0, &table), pin).unwrap();
     let report = driver.run(Until::UpstreamFrontier).await.unwrap();
     assert_eq!(report.transient_errors.len(), 2);
     assert_eq!(report.sessions, 3);

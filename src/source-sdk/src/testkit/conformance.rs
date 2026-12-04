@@ -248,21 +248,16 @@ impl Report {
         }
     }
 
-    /// Panics with the report if a check failed.
+    /// Panics with the report if a check failed, or if a check other than those in
+    /// `unsupported` was skipped. Lists only the checks the upstream cannot support, so that a
+    /// connector's test requires every other check, including checks added to the suite later.
     #[track_caller]
-    pub fn assert_passed(&self) {
+    pub fn assert_passed_except(&self, unsupported: &[Check]) {
         assert!(self.passed(), "{self}");
-    }
-
-    /// Panics with the report if a check failed, or if a check in `required` was skipped, so that
-    /// a test notices when an optional [`Upstream`] method it relies on stops working.
-    #[track_caller]
-    pub fn assert_passed_requiring(&self, required: &[Check]) {
-        self.assert_passed();
         let skipped: Vec<&str> = self
             .skipped()
             .into_iter()
-            .filter(|c| required.contains(c))
+            .filter(|c| !unsupported.contains(c))
             .map(Check::name)
             .collect();
         assert!(
@@ -270,18 +265,6 @@ impl Report {
             "required checks skipped: {}\n{self}",
             skipped.join(", ")
         );
-    }
-
-    /// Panics with the report if a check failed, or if a check other than those in
-    /// `unsupported` was skipped. Lists only the checks the upstream cannot support, so that a
-    /// connector's test requires every other check, including checks added to the suite later.
-    #[track_caller]
-    pub fn assert_passed_except(&self, unsupported: &[Check]) {
-        let required: Vec<Check> = Check::ALL
-            .into_iter()
-            .filter(|c| !unsupported.contains(c))
-            .collect();
-        self.assert_passed_requiring(&required);
     }
 
     fn push(&mut self, check: Check, outcome: Outcome, note: Option<String>) {
@@ -526,15 +509,7 @@ async fn transact(
     if workload.is_empty() {
         return Ok(truth);
     }
-    let current = descs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| {
-            let rows = truth[i].iter().map(|v| Row(v.0.clone())).collect();
-            (d.reference.clone(), rows)
-        })
-        .collect();
-    let txn = workload.transaction(rng, &current);
+    let txn = workload.transaction(rng, &workload::models(descs, &truth));
     upstream
         .apply(&txn)
         .await
@@ -577,11 +552,12 @@ fn check_read_back(
             },
         })
         .collect();
-    let expected = workload::applied(descs, rows(&truth), &txn);
+    let mut expected = workload::models(descs, &rows(&truth));
+    workload::apply(&mut expected, &txn);
     let read = rows(read);
     for (i, desc) in descs.iter().enumerate() {
-        let (wrote, got) = (&expected[i], &read[i]);
-        if wrote == got {
+        let (wrote, got) = (expected[&desc.reference].sorted(), &read[i]);
+        if wrote == *got {
             continue;
         }
         let column_values = |rows: &[OrderedValues], j: usize| {
@@ -593,11 +569,11 @@ fn check_read_back(
             values
         };
         let column = (0..desc.columns.len())
-            .find(|&j| column_values(wrote, j) != column_values(got, j))
+            .find(|&j| column_values(&wrote, j) != column_values(got, j))
             .map_or(String::new(), |j| {
                 format!(" in column {}", desc.columns[j].name)
             });
-        let diff = diff_rows(wrote, got).unwrap_or_default();
+        let diff = diff_rows(&wrote, got).unwrap_or_default();
         return Err(Failure {
             table: Some(desc.reference.clone()),
             ..Failure::new(format!(

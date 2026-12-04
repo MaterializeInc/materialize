@@ -471,7 +471,7 @@ persisted in production.
 | `prefers_single_replica` | Every SDK source ran on one replica, whether or not extra readers were costly (W6) |
 | `ConnectorContext` | Connectors could not apply Materialize's network policy, so the gRPC bridge's `URL` bypassed it (control-plane review major 2) |
 | Documented: errors outside `snapshot` and `stream`, order within an offset, the offset memory bound | Behavior the adapter already had, but the docs did not state (storage friction 13, 14, 16, W9) |
-| Testkit: `Upstream` is not `Send`, `read_table` is checked against the workload, `assert_passed_requiring` | Upstream clients with non-`Send` futures needed a thread per call, a shared decoding bug passed both sides, and skipped checks passed silently (W11, W12) |
+| Testkit: `Upstream` is not `Send`, `read_table` is checked against the workload, `assert_passed_except` | Upstream clients with non-`Send` futures needed a thread per call, a shared decoding bug passed both sides, and skipped checks passed silently (W11, W12) |
 | Timestamps truncate | Rounding turned Spanner's maximum timestamp into year 10000 and could cross second, day and year boundaries |
 
 The gRPC protocol takes these as revision 2, which a revision 1 peer still negotiates.
@@ -842,8 +842,9 @@ fails naming the table, offset and broken rule where it can, or is skipped with 
 | `drop_table` | Dropping a table is a definite error for that table only. |
 
 After every transaction, the suite compares `read_table` with the mutations it applied, so a value
-that both the connector and `read_table` decode wrongly fails. `Report::assert_passed_requiring` names checks
-that must run, so an upstream hook that goes missing fails the test instead of skipping.
+that both the connector and `read_table` decode wrongly fails. `Report::assert_passed_except` names the
+checks the upstream cannot support and requires every other one, so an upstream hook that goes missing
+fails the test instead of skipping.
 
 The last five need the optional `Upstream` methods. All but `upstream_faults` continue the first
 reader, the way a running source sees these changes. Not covered by the suite: retyped columns,

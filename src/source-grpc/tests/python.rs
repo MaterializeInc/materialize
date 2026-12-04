@@ -26,7 +26,7 @@ use mz_source_grpc::proto::{self, mutation};
 use mz_source_sdk::catalog::{Column, TableDesc, TableRef};
 use mz_source_sdk::config::{Config, ConfigValue};
 use mz_source_sdk::reader::ChangeKind;
-use mz_source_sdk::testkit::conformance::{self, Check};
+use mz_source_sdk::testkit::conformance;
 use mz_source_sdk::testkit::{Mutation, Upstream, UpstreamError};
 use mz_source_sdk::types::Row;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -174,6 +174,6 @@ async fn python_example_passes_through_the_bridge() {
     connection.insert("INSECURE", ConfigValue::Bool(true));
     let report = conformance::run_all(&CONNECTOR, &connection, &Config::new(), &mut upstream).await;
     println!("{report}");
-    report.assert_passed_requiring(&Check::ALL);
+    report.assert_passed_except(&[]);
     drop(stdout);
 }

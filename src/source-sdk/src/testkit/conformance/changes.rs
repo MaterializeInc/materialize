@@ -15,9 +15,9 @@
 //! continue the first reader, the way a running source sees these changes, so a failure in one of
 //! them skips the rest.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use crate::catalog::{ChangeShape, Column, TableDesc, TableRef};
+use crate::catalog::{ChangeShape, Column, TableDesc};
 use crate::error::ErrorScope;
 use crate::offset::Offset;
 use crate::order::OrderedValues;
@@ -27,9 +27,9 @@ use crate::testkit::conformance::{
 };
 use crate::testkit::driver::{Driver, RunError, Until};
 use crate::testkit::rng::Rng;
-use crate::testkit::workload::Workload;
+use crate::testkit::workload::{self, Models, Workload};
 use crate::testkit::{Upstream, UpstreamError};
-use crate::types::{DataType, Row};
+use crate::types::DataType;
 
 /// Random transactions each check writes after changing the upstream.
 const TRANSACTIONS: usize = 4;
@@ -147,20 +147,10 @@ impl Live<'_, '_> {
         !self.workload(&[i]).1.is_empty()
     }
 
-    /// The current rows of `descs`, in their columns, by table.
-    async fn current(
-        &mut self,
-        descs: &[TableDesc],
-    ) -> Result<BTreeMap<TableRef, Vec<Row>>, Failure> {
+    /// The current contents of `descs`, in their columns.
+    async fn current(&mut self, descs: &[TableDesc]) -> Result<Models, Failure> {
         let rows = read_all(&mut *self.upstream, descs).await?;
-        Ok(rows
-            .into_iter()
-            .enumerate()
-            .map(|(j, rows)| {
-                let rows = rows.into_iter().map(|v| Row(v.0)).collect();
-                (descs[j].reference.clone(), rows)
-            })
-            .collect())
+        Ok(workload::models(descs, &rows))
     }
 
     /// Applies `count` random transactions to `tables`.

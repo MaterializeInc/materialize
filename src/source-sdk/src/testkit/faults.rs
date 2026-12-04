@@ -20,16 +20,12 @@ use std::task::Poll;
 
 use async_trait::async_trait;
 
-use crate::catalog::{Column, Discovery};
-use crate::config::Config;
-use crate::connector::{OpenRequest, SourceConnector};
-use crate::context::ConnectorContext;
+use crate::catalog::Column;
 use crate::error::ConnectorError;
 use crate::offset::Offset;
 use crate::reader::{
     Change, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd, TableId,
 };
-use crate::spec::{ConnectorInfo, OptionScope};
 use crate::testkit::rng::Rng;
 use crate::types::Row;
 
@@ -63,64 +59,6 @@ impl FaultPlan {
             inner: reader,
             budget: Budget(Mutex::new(fail_at)),
         })
-    }
-}
-
-/// A connector whose readers fail as `plan` says.
-#[derive(Debug)]
-pub struct TransientFaults<C> {
-    inner: C,
-    plan: Mutex<FaultPlan>,
-}
-
-impl<C> TransientFaults<C> {
-    pub fn new(inner: C, plan: FaultPlan) -> Self {
-        TransientFaults {
-            inner,
-            plan: Mutex::new(plan),
-        }
-    }
-}
-
-#[async_trait]
-impl<C: SourceConnector> SourceConnector for TransientFaults<C> {
-    fn info(&self) -> &ConnectorInfo {
-        self.inner.info()
-    }
-
-    fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> {
-        self.inner.validate_config(scope, config)
-    }
-
-    async fn check_connection(
-        &self,
-        cx: &dyn ConnectorContext,
-        connection: &Config,
-    ) -> Result<(), ConnectorError> {
-        self.inner.check_connection(cx, connection).await
-    }
-
-    async fn discover(
-        &self,
-        cx: &dyn ConnectorContext,
-        connection: &Config,
-        source: &Config,
-    ) -> Result<Discovery, ConnectorError> {
-        self.inner.discover(cx, connection, source).await
-    }
-
-    async fn upstream_frontier(
-        &self,
-        cx: &dyn ConnectorContext,
-        connection: &Config,
-        source: &Config,
-    ) -> Result<Offset, ConnectorError> {
-        self.inner.upstream_frontier(cx, connection, source).await
-    }
-
-    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
-        let reader = self.inner.open(request).await?;
-        Ok(self.plan.lock().expect("plan lock poisoned").wrap(reader))
     }
 }
 

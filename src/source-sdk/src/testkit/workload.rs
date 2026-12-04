@@ -20,8 +20,12 @@ use crate::catalog::{ChangeShape, Column, TableDesc, TableRef};
 use crate::order::OrderedValues;
 use crate::reader::ChangeKind;
 use crate::testkit::Mutation;
+use crate::testkit::driver::{Contents, Effect};
 use crate::testkit::rng::Rng;
 use crate::types::{DataType, Date, Interval, Key, Row, Time, Timestamp, Value};
+
+/// Tables' contents by reference, in all their columns.
+pub(crate) type Models = BTreeMap<TableRef, Contents>;
 
 pub(crate) struct Workload {
     tables: Vec<TableDesc>,
@@ -60,58 +64,55 @@ impl Workload {
     }
 
     /// One transaction against tables whose current contents are `truth`.
-    pub(crate) fn transaction(
-        &self,
-        rng: &mut Rng,
-        truth: &BTreeMap<TableRef, Vec<Row>>,
-    ) -> Vec<Mutation> {
-        let mut models: BTreeMap<TableRef, Vec<Row>> = BTreeMap::new();
+    pub(crate) fn transaction(&self, rng: &mut Rng, truth: &Models) -> Vec<Mutation> {
+        let mut models = truth.clone();
         let mut txn = vec![];
         let count = 1 + rng.below(self.max_mutations);
         for _ in 0..count {
             let table = &self.tables[rng.index(self.tables.len())];
-            let rows = models
+            let model = models
                 .entry(table.reference.clone())
-                .or_insert_with(|| truth.get(&table.reference).cloned().unwrap_or_default());
-            let mut push = |kind: ChangeKind, rows: &mut Vec<Row>| {
-                apply(table, rows, &kind);
-                txn.push(Mutation {
+                .or_insert_with(|| Contents::new(&table.shape));
+            let mut push = |kind: ChangeKind, model: &mut Contents| {
+                let mutation = Mutation {
                     table: table.clone(),
                     kind,
-                });
+                };
+                apply_one(model, &mutation);
+                txn.push(mutation);
             };
             let k = rng.below(self.key_space);
+            let key_values = OrderedValues(key_of(table, k));
             match &table.shape {
-                ChangeShape::Upsert { key } => {
-                    let key_values = OrderedValues(key_of(table, k));
-                    let exists = rows.iter().any(|r| project(r, key) == key_values);
+                ChangeShape::Upsert { .. } => {
+                    let exists = row_with_key(model, &table.shape, &key_values).is_some();
                     if (exists && rng.one_in(3)) || (!exists && rng.one_in(10)) {
-                        push(ChangeKind::Delete(Key(key_values.0)), rows);
+                        push(ChangeKind::Delete(Key(key_values.0)), model);
                     } else {
-                        push(ChangeKind::Upsert(row(table, k, rng)), rows);
+                        push(ChangeKind::Upsert(row(table, k, rng)), model);
                         if rng.one_in(4) {
-                            push(ChangeKind::Upsert(row(table, k, rng)), rows);
+                            push(ChangeKind::Upsert(row(table, k, rng)), model);
                         }
                     }
                 }
-                ChangeShape::Differential { key: Some(key) } => {
-                    let key_values = OrderedValues(key_of(table, k));
-                    match rows.iter().find(|r| project(r, key) == key_values).cloned() {
+                ChangeShape::Differential { key: Some(_) } => {
+                    match row_with_key(model, &table.shape, &key_values) {
                         Some(old) => {
-                            push(ChangeKind::Retract(old), rows);
+                            push(ChangeKind::Retract(old), model);
                             if !rng.one_in(3) {
-                                push(ChangeKind::Insert(row(table, k, rng)), rows);
+                                push(ChangeKind::Insert(row(table, k, rng)), model);
                             }
                         }
-                        None => push(ChangeKind::Insert(row(table, k, rng)), rows),
+                        None => push(ChangeKind::Insert(row(table, k, rng)), model),
                     }
                 }
                 ChangeShape::Differential { key: None } => {
+                    let rows = model.sorted();
                     if !rows.is_empty() && rng.one_in(3) {
                         let old = rows[rng.index(rows.len())].clone();
-                        push(ChangeKind::Retract(old), rows);
+                        push(ChangeKind::Retract(Row(old.0)), model);
                     } else {
-                        push(ChangeKind::Insert(row(table, k, rng)), rows);
+                        push(ChangeKind::Insert(row(table, k, rng)), model);
                     }
                 }
             }
@@ -121,11 +122,7 @@ impl Workload {
 
     /// Transactions for one offset whose order matters: if there is an `Upsert` table, the first
     /// upserts one of its keys and the last deletes it.
-    pub(crate) fn tie(
-        &self,
-        rng: &mut Rng,
-        truth: &BTreeMap<TableRef, Vec<Row>>,
-    ) -> Vec<Vec<Mutation>> {
+    pub(crate) fn tie(&self, rng: &mut Rng, truth: &Models) -> Vec<Vec<Mutation>> {
         let mut model = truth.clone();
         let upsert = self
             .tables
@@ -139,10 +136,7 @@ impl Workload {
                 kind: ChangeKind::Upsert(row(table, k, rng)),
             });
         }
-        for mutation in &first {
-            let rows = model.entry(mutation.table.reference.clone()).or_default();
-            apply(&mutation.table, rows, &mutation.kind);
-        }
+        apply(&mut model, &first);
         let mut last = self.transaction(rng, &model);
         if let Some(table) = upsert {
             last.push(Mutation {
@@ -155,11 +149,7 @@ impl Workload {
 
     /// A transaction that writes a new row to the first table, replacing the row with its key if
     /// the table is keyed.
-    pub(crate) fn row_write(
-        &self,
-        rng: &mut Rng,
-        truth: &BTreeMap<TableRef, Vec<Row>>,
-    ) -> Vec<Mutation> {
+    pub(crate) fn row_write(&self, rng: &mut Rng, truth: &Models) -> Vec<Mutation> {
         let table = &self.tables[0];
         let k = rng.below(self.key_space);
         let mut txn = vec![];
@@ -173,14 +163,11 @@ impl Workload {
             ChangeShape::Upsert { .. } => push(ChangeKind::Upsert(row(table, k, rng))),
             ChangeShape::Differential { key } => {
                 let key_values = OrderedValues(key_of(table, k));
-                let old = key.as_ref().and_then(|key| {
-                    truth
-                        .get(&table.reference)?
-                        .iter()
-                        .find(|r| project(r, key) == key_values)
+                let old = key.as_ref().and_then(|_| {
+                    row_with_key(truth.get(&table.reference)?, &table.shape, &key_values)
                 });
                 if let Some(old) = old {
-                    push(ChangeKind::Retract(old.clone()));
+                    push(ChangeKind::Retract(old));
                 }
                 push(ChangeKind::Insert(row(table, k, rng)));
             }
@@ -189,33 +176,53 @@ impl Workload {
     }
 }
 
-/// The sorted contents of `descs` after `txn`, given their contents `truth`.
-pub(crate) fn applied(
-    descs: &[TableDesc],
-    truth: Vec<Vec<OrderedValues>>,
-    txn: &[Mutation],
-) -> Vec<Vec<OrderedValues>> {
-    let mut tables: Vec<Vec<Row>> = truth
-        .into_iter()
-        .map(|rows| rows.into_iter().map(|v| Row(v.0)).collect())
-        .collect();
-    for mutation in txn {
-        if let Some(i) = descs
+/// The models of `descs` with the sorted contents `tables`.
+pub(crate) fn models(descs: &[TableDesc], tables: &[Vec<OrderedValues>]) -> Models {
+    let model = |desc: &TableDesc, rows: &[OrderedValues]| {
+        let rows = rows
             .iter()
-            .position(|d| d.reference == mutation.table.reference)
-        {
-            apply(&descs[i], &mut tables[i], &mutation.kind);
+            .map(|row| match desc.shape {
+                ChangeShape::Upsert { .. } => ChangeKind::Upsert(Row(row.0.clone())),
+                ChangeShape::Differential { .. } => ChangeKind::Insert(Row(row.0.clone())),
+            })
+            .collect();
+        let mut model = Contents::new(&desc.shape);
+        // Inserts never make a count negative.
+        let _ = model.apply(&Effect::of(&desc.shape, rows));
+        model
+    };
+    descs
+        .iter()
+        .enumerate()
+        .map(|(i, desc)| (desc.reference.clone(), model(desc, &tables[i])))
+        .collect()
+}
+
+/// Applies `txn` to the models of the tables it writes.
+pub(crate) fn apply(models: &mut Models, txn: &[Mutation]) {
+    for mutation in txn {
+        if let Some(model) = models.get_mut(&mutation.table.reference) {
+            apply_one(model, mutation);
         }
     }
-    tables
-        .into_iter()
-        .map(|rows| {
-            let mut rows: Vec<OrderedValues> =
-                rows.into_iter().map(|r| OrderedValues(r.0)).collect();
-            rows.sort();
-            rows
-        })
-        .collect()
+}
+
+fn apply_one(model: &mut Contents, mutation: &Mutation) {
+    let effect = Effect::of(&mutation.table.shape, vec![mutation.kind.clone()]);
+    // The workload retracts only rows that exist, so no count goes negative.
+    let _ = model.apply(&effect);
+}
+
+/// The row of `model` whose key, under `shape`, is `key`.
+fn row_with_key(model: &Contents, shape: &ChangeShape, key: &OrderedValues) -> Option<Row> {
+    let row = match model {
+        Contents::Upsert(rows) => rows.get(key),
+        Contents::Differential(counts) => {
+            let columns = key_columns(shape);
+            counts.keys().find(|row| project(row, &columns) == *key)
+        }
+    };
+    row.map(|row| Row(row.0.clone()))
 }
 
 fn key_columns(shape: &ChangeShape) -> Vec<usize> {
@@ -232,7 +239,7 @@ fn key_of(table: &TableDesc, k: u64) -> Vec<Value> {
         .collect()
 }
 
-fn project(row: &Row, key: &[usize]) -> OrderedValues {
+fn project(row: &OrderedValues, key: &[usize]) -> OrderedValues {
     OrderedValues(key.iter().map(|&i| row.0[i].clone()).collect())
 }
 
@@ -250,34 +257,6 @@ fn row(table: &TableDesc, k: u64, rng: &mut Rng) -> Row {
             }
         })
         .collect())
-}
-
-/// Mirrors the mutation on the transaction's working copy of a table.
-fn apply(table: &TableDesc, rows: &mut Vec<Row>, kind: &ChangeKind) {
-    let position = |rows: &[Row], target: &OrderedValues, columns: &[usize]| {
-        rows.iter().position(|r| &project(r, columns) == target)
-    };
-    match (&table.shape, kind) {
-        (ChangeShape::Upsert { key }, ChangeKind::Upsert(row)) => {
-            if let Some(i) = position(rows, &project(row, key), key) {
-                rows.remove(i);
-            }
-            rows.push(row.clone());
-        }
-        (ChangeShape::Upsert { key }, ChangeKind::Delete(values)) => {
-            if let Some(i) = position(rows, &OrderedValues(values.0.clone()), key) {
-                rows.remove(i);
-            }
-        }
-        (_, ChangeKind::Insert(row)) => rows.push(row.clone()),
-        (_, ChangeKind::Retract(row)) => {
-            let all: Vec<usize> = (0..table.columns.len()).collect();
-            if let Some(i) = position(rows, &project(row, &all), &all) {
-                rows.remove(i);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn nullable_value(column: &Column, rng: &mut Rng) -> Value {
