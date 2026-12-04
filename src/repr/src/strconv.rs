@@ -911,7 +911,8 @@ pub fn format_bytes<F>(buf: &mut F, bytes: &[u8]) -> Nestable
 where
     F: FormatBuffer,
 {
-    write!(buf, "\\x{}", hex::encode(bytes));
+    buf.write_str("\\x");
+    buf.write_str(&const_hex::encode(bytes));
     Nestable::MayNeedEscaping
 }
 

@@ -40,10 +40,10 @@ columnar.workspace = true
 columnation.workspace = true
 chrono.workspace = true
 compact_bytes.workspace = true
+const-hex.workspace = true
 dec = { workspace = true, features = ["serde"] }
 differential-dataflow.workspace = true
 enum-kinds.workspace = true
-hex.workspace = true
 itertools.workspace = true
 mz-ore = { path = "../ore", features = [
     "bytes",
