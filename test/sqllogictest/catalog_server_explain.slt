@@ -10851,7 +10851,7 @@ Explained Query:
                   →Arrange (#2{cluster_id})
                     →Map/Filter/Project
                       Project: #0..=#2, #6..=#8
-                      Map: bigint_to_integer(#3), bigint_to_integer(#4), ((#5 = 0) AND (#3 > 0))
+                      Map: bigint_to_integer(#3), bigint_to_integer(#4), ((#3 > 0) AND coalesce((#5 = 0), false))
                         →Accumulable GroupAggregate
                           Simple aggregates: count(#3{replica_id}), count(case when #4{hydrated} then #3{replica_id} else null end), sum(boolean_to_integer(NOT(#4{hydrated})))
                           Key:

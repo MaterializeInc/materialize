@@ -7507,7 +7507,7 @@ reads AS (
         rd.cluster_id,
         COUNT(rr.replica_id)::int AS replica_count,
         COUNT(rr.replica_id) FILTER (WHERE rr.hydrated)::int AS hydrated_replica_count,
-        COUNT(rr.replica_id) > 0 AND bool_and(rr.hydrated) AS hydrated
+        COUNT(rr.replica_id) > 0 AND COALESCE(bool_and(rr.hydrated), false) AS hydrated
     FROM (SELECT DISTINCT object_id, uses_index, cluster_id FROM read_dataflows) rd
     LEFT JOIN read_replicas rr
         ON rr.object_id = rd.object_id
