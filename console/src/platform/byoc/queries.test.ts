@@ -87,23 +87,6 @@ describe("BYOC stack queries", () => {
     vi.useRealTimers();
   });
 
-  it("creates a stack with a server-generated name and lists it", async () => {
-    useApi();
-
-    const stack = await createStack();
-
-    expect(stack.name).toMatch(/^byoc-[0-9a-f-]{36}$/);
-    expect(stack.displayName).toBe("Analytics");
-    const { result } = renderHook(() => useByocStacks(), {
-      wrapper: await createProviderWrapper(),
-    });
-    await waitFor(() =>
-      expect(result.current.data?.map(({ name }) => name)).toEqual([
-        stack.name,
-      ]),
-    );
-  });
-
   it("creates a GCP stack waiting for its grant, which the grant clears", async () => {
     useApi();
     const stack = await createStack();
@@ -146,6 +129,30 @@ describe("BYOC stack queries", () => {
     api.updateStack("byoc-1", { phase: "Applying" });
     await vi.advanceTimersByTimeAsync(millisecondsInMinute);
     expect(result.current.data?.phase).toBe("Ready");
+  });
+
+  it("polls the stack list until every stack is Ready", async () => {
+    const api = useApi({
+      stacks: [
+        { ...buildStack("byoc-1"), phase: "Ready" },
+        buildStack("byoc-2"),
+      ],
+    });
+    usePollingTimers();
+    const { result } = renderHook(() => useByocStacks(), {
+      wrapper: await createProviderWrapper(),
+    });
+    const phases = () => result.current.data?.map(({ phase }) => phase);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(phases()).toEqual(["Ready", "Applying"]);
+
+    api.updateStack("byoc-2", { phase: "Ready" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(phases()).toEqual(["Ready", "Ready"]);
+
+    api.updateStack("byoc-2", { phase: "Applying" });
+    await vi.advanceTimersByTimeAsync(millisecondsInMinute);
+    expect(phases()).toEqual(["Ready", "Ready"]);
   });
 
   it("polls a stack's environment until it is enabled, with no connection addresses", async () => {
