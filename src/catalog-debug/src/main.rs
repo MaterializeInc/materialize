@@ -169,6 +169,9 @@ enum Action {
         secrets: SecretsReaderCliArgs,
         /// Map of cluster name to resource specification. Check the README for latest values.
         cluster_replica_sizes: String,
+        /// Skip the persist parts that hold only audit log entries, as `environmentd` does at boot.
+        #[clap(long)]
+        skip_audit_log_parts: bool,
     },
 }
 
@@ -216,12 +219,20 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     let persist_client = persist_clients.open(persist_location).await?;
     let organization_id = args.environment_id.organization_id();
     let metrics = Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry));
+    let skip_audit_log_parts = matches!(
+        args.action,
+        Action::UpgradeCheck {
+            skip_audit_log_parts: true,
+            ..
+        }
+    );
     let openable_state = persist_backed_catalog_state(
         persist_client.clone(),
         organization_id,
         BUILD_INFO.semver_version(),
         args.deploy_generation,
         metrics,
+        skip_audit_log_parts,
     )
     .await?;
 
@@ -266,6 +277,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         Action::UpgradeCheck {
             secrets,
             cluster_replica_sizes,
+            ..
         } => {
             let cluster_replica_sizes =
                 ClusterReplicaSizeMap::parse_from_str(&cluster_replica_sizes, false)

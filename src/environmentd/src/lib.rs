@@ -243,6 +243,8 @@ pub struct CatalogConfig {
     pub persist_clients: Arc<PersistClientCache>,
     /// Persist catalog metrics.
     pub metrics: Arc<mz_catalog::durable::Metrics>,
+    /// Whether catalog init skips persist parts that hold only audit log entries.
+    pub skip_audit_log_parts: bool,
 }
 
 pub struct Listener<C> {
@@ -484,6 +486,7 @@ impl Listeners {
             BUILD_INFO.semver_version(),
             Some(config.controller.deploy_generation),
             Arc::clone(&config.catalog_config.metrics),
+            config.catalog_config.skip_audit_log_parts,
         )
         .await?;
 
@@ -698,6 +701,7 @@ impl Listeners {
                 deploy_generation: config.controller.deploy_generation,
                 deployment_state: deployment_state.clone(),
                 catalog_metrics: Arc::clone(&config.catalog_config.metrics),
+                skip_audit_log_parts: config.catalog_config.skip_audit_log_parts,
                 caught_up_max_wait: with_0dt_deployment_max_wait,
                 panic_after_timeout: enable_0dt_deployment_panic_after_timeout,
                 bootstrap_args: bootstrap_args.clone(),
