@@ -18,6 +18,7 @@
 //! its snapshot was taken at, so no change is applied twice.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -40,13 +41,15 @@ use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::{
     MzOffset, SdkSourceConnection, SdkSourceExportDetails, SourceExportDetails, SourceTimestamp,
 };
-use mz_timely_util::builder_async::{OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton};
+use mz_timely_util::builder_async::{
+    AsyncOutputHandle, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
+};
 use timely::container::CapacityContainerBuilder;
 use timely::dataflow::operators::vec::Map;
 use timely::dataflow::operators::{CapabilitySet, Concat};
 use timely::dataflow::{Scope, StreamVec};
 use timely::progress::{Antichain, Timestamp};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::healthcheck::{HealthStatusMessage, HealthStatusUpdate, StatusNamespace};
 use crate::source::types::{
@@ -54,7 +57,7 @@ use crate::source::types::{
 };
 use crate::source::{RawSourceCreationConfig, SourceMessage};
 
-use self::reader::{Event, Events, Reader, TablePlan};
+use self::reader::{Envelope, Event, Events, Reader, TablePlan};
 
 mod convert;
 mod reader;
@@ -231,8 +234,8 @@ impl SourceRender for SdkSourceConnection {
                 // Upsert rehydration must finish before new data arrives.
                 start_signal.await;
 
-                let (events, mut event_rx) = Events::channel();
-                let (probe_tx, mut probe_rx) = watch::channel(None);
+                let (events, event_rx) = Events::channel();
+                let (probe_tx, probe_rx) = watch::channel(None);
                 let (committed_tx, committed_rx) = watch::channel(None);
                 let stream_from = tables.iter().map(|t| t.threshold).min();
                 let resolve = resolve_args(config.config.connection_context.clone(), self, tables);
@@ -275,6 +278,10 @@ impl SourceRender for SdkSourceConnection {
                     exports,
                     data_caps,
                     data_outputs: SharedFuel::new(data_outputs),
+                    probe_output,
+                    probe_cap,
+                    health_output,
+                    health_cap,
                     stream_frontier: MzOffset::from(stream_from.map_or(0, |f| f.0)),
                     upstream_frontier: None,
                     staged: BTreeMap::new(),
@@ -283,75 +290,9 @@ impl SourceRender for SdkSourceConnection {
                 for (output, offset, error) in unconvertible {
                     operator.seal(output, offset, error).await;
                 }
-                let mut resume_uppers = std::pin::pin!(resume_uppers.fuse());
-                loop {
-                    tokio::select! {
-                        envelope = event_rx.recv() => {
-                            let Some((event, _permit)) = envelope else {
-                                return Err(SdkError::Transient(ConnectorError::transient(
-                                    "the reader task exited",
-                                )));
-                            };
-                            match event {
-                                Event::Data { batches, frontier } => {
-                                    for (output, updates) in batches {
-                                        operator.data(output, updates).await;
-                                    }
-                                    if let Some(frontier) = frontier {
-                                        operator.frontier(frontier);
-                                    }
-                                }
-                                Event::Running => {
-                                    let ids = operator.live_ids().map(Some);
-                                    for id in ids.chain(std::iter::once(None)) {
-                                        let status = HealthStatusMessage {
-                                            id,
-                                            namespace: StatusNamespace::Sdk,
-                                            update: HealthStatusUpdate::running(),
-                                        };
-                                        health_output.give(&health_cap[0], status);
-                                    }
-                                }
-                                Event::SnapshotDone { output } => operator.snapshot_done(output),
-                                Event::Seal {
-                                    output,
-                                    offset,
-                                    error,
-                                } => operator.seal(output, offset, error).await,
-                                Event::Ended => {
-                                    for caps in operator.data_caps.iter_mut() {
-                                        *caps = CapabilitySet::new();
-                                    }
-                                    // Closing the upstream frontier closes the remap shard.
-                                    let probe = Probe {
-                                        probe_ts: (config.now_fn)().into(),
-                                        upstream_frontier: Antichain::new(),
-                                    };
-                                    probe_output.give(&probe_cap[0], probe);
-                                    return Ok(());
-                                }
-                                Event::Failed(error) => return Err(error),
-                            }
-                        }
-                        Ok(()) = probe_rx.changed() => {
-                            let probe = probe_rx.borrow_and_update().clone();
-                            if let Some(probe) = probe {
-                                let probe = operator.probe(probe);
-                                probe_output.give(&probe_cap[0], probe);
-                            }
-                        }
-                        Some(uppers) = resume_uppers.next() => {
-                            operator.committed(&uppers);
-                            if let Some(frontier) = uppers.source.and_then(|s| s.into_option()) {
-                                committed_tx.send_if_modified(|committed| {
-                                    let modified = *committed != Some(frontier);
-                                    *committed = Some(frontier);
-                                    modified
-                                });
-                            }
-                        }
-                    }
-                }
+                operator
+                    .run(event_rx, probe_rx, resume_uppers, committed_tx)
+                    .await
             }))
         });
 
@@ -429,11 +370,19 @@ async fn resolve_args(
     Ok((connection_config, source_config, tables))
 }
 
+/// The most events the operator handles between capability downgrades, which bounds how far
+/// the capabilities trail the updates already given.
+const MAX_BATCH_EVENTS: usize = 256;
+
 /// The capabilities, outputs and statistics of the operator's responsible worker.
 struct Operator<'a> {
     exports: Vec<Export>,
     data_caps: &'a mut [CapabilitySet<MzOffset>],
     data_outputs: SharedFuel<MzOffset, CapacityContainerBuilder<Vec<reader::Update>>>,
+    probe_output: AsyncOutputHandle<MzOffset, CapacityContainerBuilder<Vec<Probe<MzOffset>>>>,
+    probe_cap: &'a CapabilitySet<MzOffset>,
+    health_output: AsyncOutputHandle<MzOffset, CapacityContainerBuilder<Vec<HealthStatusMessage>>>,
+    health_cap: &'a CapabilitySet<MzOffset>,
     /// Every change below this frontier has been emitted.
     stream_frontier: MzOffset,
     /// The largest upstream frontier probed so far.
@@ -444,6 +393,112 @@ struct Operator<'a> {
 }
 
 impl Operator<'_> {
+    /// Handles the reader's events, probes and committed frontiers until the reader ends or
+    /// fails.
+    async fn run(
+        &mut self,
+        mut events: mpsc::UnboundedReceiver<Envelope>,
+        mut probes: watch::Receiver<Option<Probe<MzOffset>>>,
+        resume_uppers: impl futures::Stream<Item = ResumeUppers<MzOffset>>,
+        committed: watch::Sender<Option<MzOffset>>,
+    ) -> Result<(), SdkError> {
+        let mut resume_uppers = std::pin::pin!(resume_uppers.fuse());
+        let mut batch = Vec::with_capacity(MAX_BATCH_EVENTS);
+        loop {
+            tokio::select! {
+                received = events.recv_many(&mut batch, MAX_BATCH_EVENTS) => {
+                    if received == 0 {
+                        return Err(SdkError::Transient(ConnectorError::transient(
+                            "the reader task exited",
+                        )));
+                    }
+                    if let ControlFlow::Break(result) = self.events(&mut batch).await {
+                        return result;
+                    }
+                }
+                Ok(()) = probes.changed() => {
+                    let probe = probes.borrow_and_update().clone();
+                    if let Some(probe) = probe {
+                        let probe = self.probe(probe);
+                        self.probe_output.give(&self.probe_cap[0], probe);
+                    }
+                }
+                Some(uppers) = resume_uppers.next() => {
+                    self.committed(&uppers);
+                    if let Some(frontier) = uppers.source.and_then(|s| s.into_option()) {
+                        committed.send_if_modified(|committed| {
+                            let modified = *committed != Some(frontier);
+                            *committed = Some(frontier);
+                            modified
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles a batch of events, and breaks with the operator's result once the reader ends or
+    /// fails.
+    ///
+    /// A run of `Data` events gives its updates under the capabilities it found, and moves them to
+    /// its last frontier once. Downgrading per event would flush a timely message per export for
+    /// every offset, and every later stage would see a frontier change per offset.
+    async fn events(&mut self, batch: &mut Vec<Envelope>) -> ControlFlow<Result<(), SdkError>> {
+        let mut frontier = None;
+        for (event, _permit) in batch.drain(..) {
+            if !matches!(event, Event::Data { .. })
+                && let Some(frontier) = frontier.take()
+            {
+                self.frontier(frontier);
+            }
+            match event {
+                Event::Data {
+                    batches,
+                    frontier: advanced,
+                } => {
+                    for (output, updates) in batches {
+                        self.data(output, updates).await;
+                    }
+                    frontier = std::cmp::max(frontier, advanced);
+                }
+                Event::Running => {
+                    let ids = self.live_ids().map(Some);
+                    for id in ids.chain(std::iter::once(None)) {
+                        let status = HealthStatusMessage {
+                            id,
+                            namespace: StatusNamespace::Sdk,
+                            update: HealthStatusUpdate::running(),
+                        };
+                        self.health_output.give(&self.health_cap[0], status);
+                    }
+                }
+                Event::SnapshotDone { output } => self.snapshot_done(output),
+                Event::Seal {
+                    output,
+                    offset,
+                    error,
+                } => self.seal(output, offset, error).await,
+                Event::Ended => {
+                    for caps in self.data_caps.iter_mut() {
+                        *caps = CapabilitySet::new();
+                    }
+                    // Closing the upstream frontier closes the remap shard.
+                    let probe = Probe {
+                        probe_ts: (self.config.now_fn)().into(),
+                        upstream_frontier: Antichain::new(),
+                    };
+                    self.probe_output.give(&self.probe_cap[0], probe);
+                    return ControlFlow::Break(Ok(()));
+                }
+                Event::Failed(error) => return ControlFlow::Break(Err(error)),
+            }
+        }
+        if let Some(frontier) = frontier {
+            self.frontier(frontier);
+        }
+        ControlFlow::Continue(())
+    }
+
     /// The exports that have not ended.
     fn live_ids(&self) -> impl Iterator<Item = GlobalId> + '_ {
         self.exports
