@@ -404,7 +404,7 @@ async fn discover(
     let discovery = connector
         .discover(&PermissiveContext, connection, source)
         .await
-        .map_err(|e| Failure::new(format!("discover failed: {e}")))?;
+        .map_err(|e| Failure::new(format!("discover failed: {e:#}")))?;
     validate::discovery(&discovery).map_err(|v| Failure {
         message: v.to_string(),
         rule: Some(v.rule),
@@ -478,7 +478,7 @@ async fn run_workload(
     let pin = connector
         .upstream_frontier(&PermissiveContext, connection, source)
         .await
-        .map_err(|e| Failure::new(format!("upstream_frontier failed: {e}")))?;
+        .map_err(|e| Failure::new(format!("upstream_frontier failed: {e:#}")))?;
     let mut states = vec![truth.clone()];
     for _ in 0..options.transactions {
         truth = transact(upstream, &workload, &descs, &mut rng, truth).await?;
@@ -706,11 +706,11 @@ impl<'a> Suite<'a> {
         };
         let reader =
             self.connector.open(request).await.map_err(|e| {
-                Failure::new(format!("opening a reader without tables failed: {e}"))
+                Failure::new(format!("opening a reader without tables failed: {e:#}"))
             })?;
         reader.upstream_frontier().await.map_err(|e| {
             Failure::new(format!(
-                "upstream_frontier of a reader without tables failed: {e}"
+                "upstream_frontier of a reader without tables failed: {e:#}"
             ))
         })?;
         Ok(())

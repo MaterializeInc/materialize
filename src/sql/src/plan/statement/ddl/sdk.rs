@@ -17,7 +17,6 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use itertools::Itertools;
-use mz_ore::error::ErrorExt;
 use mz_repr::SqlScalarType;
 use mz_repr::adt::interval::Interval;
 use mz_source_sdk::registry;
@@ -334,13 +333,9 @@ pub fn declared_type(ty: &SqlScalarType) -> SqlScalarType {
 
 /// Converts an error a connector returned into the error shown to the user.
 pub(crate) fn connector_error(connector: &dyn SourceConnector, error: ConnectorError) -> PlanError {
-    let detail = error
-        .detail()
-        .map(Into::into)
-        .or_else(|| std::error::Error::source(&error).map(|cause| cause.to_string_with_causes()));
     PlanError::SourceConnector {
         message: format!("{}: {}", connector.info().name, error.message()),
-        detail,
+        detail: error.explanation(),
         hint: error.hint().map(Into::into),
     }
 }

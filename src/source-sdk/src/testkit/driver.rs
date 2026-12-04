@@ -132,8 +132,8 @@ impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RunError::ContractViolation(violation) => write!(f, "{violation}"),
-            RunError::Definite(error) => write!(f, "definite error: {error}"),
-            RunError::Internal(error) => write!(f, "internal error: {error}"),
+            RunError::Definite(error) => write!(f, "definite error: {error:#}"),
+            RunError::Internal(error) => write!(f, "internal error: {error:#}"),
             RunError::Timeout {
                 frontier,
                 target,
@@ -149,7 +149,7 @@ impl fmt::Display for RunError {
                 f,
                 "gave up after {} transient errors, the last: {}",
                 errors.len(),
-                errors.last().map_or(String::new(), ToString::to_string)
+                errors.last().map_or(String::new(), |e| format!("{e:#}"))
             ),
         }
     }
@@ -683,7 +683,7 @@ impl Core {
         };
         if let Some(last) = retried.last() {
             waiting.push_str(&format!(
-                ", after {} transient errors, the last: {last}",
+                ", after {} transient errors, the last: {last:#}",
                 retried.len()
             ));
         }

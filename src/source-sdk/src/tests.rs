@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use crate::config::{Config, ConfigValue, Secret};
-use crate::error::ErrorKind;
+use crate::error::{ConnectorError, ErrorKind};
 use crate::spec::{Capabilities, ConnectorInfo, OptionSpec, OptionType};
 use crate::types::{DataType, Value};
 
@@ -139,4 +139,31 @@ fn config_getters_report_the_option() {
     let binary = Secret::new(vec![0xff]).expose_str().unwrap_err();
     assert_eq!(binary.kind(), ErrorKind::Transient);
     assert!(binary.hint().is_some_and(|h| h.contains("ALTER SECRET")));
+}
+
+#[test] // allow(test-attribute)
+fn errors_explain_themselves_with_detail_and_new_causes() {
+    let io = std::io::Error::other("connection reset");
+    let bare = ConnectorError::transient("cannot connect");
+    assert_eq!(bare.explanation(), None);
+    assert_eq!(format!("{bare:#}"), "cannot connect");
+
+    let error = ConnectorError::transient("cannot connect")
+        .with_detail("tried 3 times")
+        .with_hint("Check the firewall.")
+        .with_cause(io);
+    assert_eq!(error.to_string(), "cannot connect");
+    assert_eq!(
+        error.explanation().as_deref(),
+        Some("tried 3 times: connection reset")
+    );
+    assert_eq!(
+        format!("{error:#}"),
+        "cannot connect: tried 3 times: connection reset (hint: Check the firewall.)"
+    );
+
+    // A message built from the cause does not repeat it.
+    let io = std::io::Error::other("connection reset");
+    let repeated = ConnectorError::transient(format!("cannot connect: {io}")).with_cause(io);
+    assert_eq!(repeated.explanation(), None);
 }

@@ -199,7 +199,7 @@ impl Live<'_, '_> {
                 }
                 Err(RunError::Definite(error)) => {
                     return Err(Failure::new(format!(
-                        "a definite error for the whole source stopped every table: {error}"
+                        "a definite error for the whole source stopped every table: {error:#}"
                     )));
                 }
                 Err(error) => return Err(self.suite.run_failure(&error)),
@@ -218,7 +218,7 @@ impl Live<'_, '_> {
                 return Outcome::Failed(Failure {
                     table: Some(table.desc.reference.clone()),
                     ..Failure::new(format!(
-                        "table {} has an unexpected definite error: {error}",
+                        "table {} has an unexpected definite error: {error:#}",
                         table.desc.reference
                     ))
                 });
@@ -264,7 +264,7 @@ impl Live<'_, '_> {
             }
             Some(error) if error.scope() != ErrorScope::Table(table.id) => {
                 return failure(format!(
-                    "{what} made a definite error for the whole source, not for table {}: {error}",
+                    "{what} made a definite error for the whole source, not for table {}: {error:#}",
                     table.desc.reference
                 ));
             }
@@ -301,7 +301,7 @@ impl Live<'_, '_> {
         Ok(match result {
             Err(RunError::Definite(error)) => {
                 let failure = Failure::new(format!(
-                    "a failing upstream read surfaced as a definite error: {error}"
+                    "a failing upstream read surfaced as a definite error: {error:#}"
                 ));
                 (Outcome::Failed(failure), None)
             }

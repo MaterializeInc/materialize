@@ -74,8 +74,8 @@ enum SdkError {
 
 impl SdkError {
     fn status(&self, connector: &str) -> HealthStatusUpdate {
-        let describe = |error: &ConnectorError| match error.detail() {
-            Some(detail) => format!("{connector}: {}: {detail}", error.message()),
+        let describe = |error: &ConnectorError| match error.explanation() {
+            Some(explanation) => format!("{connector}: {}: {explanation}", error.message()),
             None => format!("{connector}: {}", error.message()),
         };
         match self {

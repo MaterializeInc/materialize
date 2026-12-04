@@ -173,8 +173,8 @@ impl Events {
     /// Ends the export at `output` with `error` unless it has already ended.
     fn seal(&self, output: usize, offset: MzOffset, error: &ConnectorError) {
         if !self.sealed[output].swap(true, Ordering::Relaxed) {
-            let message = match error.detail() {
-                Some(detail) => format!("{}: {detail}", error.message()),
+            let message = match error.explanation() {
+                Some(explanation) => format!("{}: {explanation}", error.message()),
                 None => error.message().to_string(),
             };
             self.send(Event::Seal {

@@ -107,7 +107,8 @@ impl ConnectorError {
         self
     }
 
-    /// Records the underlying error, available through [`Error::source`].
+    /// Records the underlying error, available through [`Error::source`] and shown to users
+    /// with the detail (see [`explanation`](Self::explanation)).
     pub fn with_cause(mut self, cause: impl Error + Send + Sync + 'static) -> Self {
         self.cause = Some(Arc::new(cause));
         self
@@ -132,11 +133,41 @@ impl ConnectorError {
     pub fn hint(&self) -> Option<&str> {
         self.hint.as_deref()
     }
+
+    /// The detail and the chain of causes, joined by `: `, for a surface that shows the message
+    /// and the hint in fields of their own.
+    ///
+    /// A cause whose text the message, the detail or an earlier cause already contains is left
+    /// out, because connectors often build the message from the cause.
+    pub fn explanation(&self) -> Option<String> {
+        let mut parts: Vec<String> = self.detail.iter().cloned().collect();
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            let text = error.to_string();
+            if !self.message.contains(&text) && !parts.iter().any(|part| part.contains(&text)) {
+                parts.push(text);
+            }
+            cause = error.source();
+        }
+        (!parts.is_empty()).then(|| parts.join(": "))
+    }
 }
 
+/// Prints the message. The alternate form (`{:#}`) adds the
+/// [`explanation`](ConnectorError::explanation) and the hint, for logs and test output.
 impl fmt::Display for ConnectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message)?;
+        if !f.alternate() {
+            return Ok(());
+        }
+        if let Some(explanation) = self.explanation() {
+            write!(f, ": {explanation}")?;
+        }
+        if let Some(hint) = &self.hint {
+            write!(f, " (hint: {hint})")?;
+        }
+        Ok(())
     }
 }
 
