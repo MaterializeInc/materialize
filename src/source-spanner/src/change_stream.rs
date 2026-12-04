@@ -201,19 +201,15 @@ impl ChangeStreamReader {
     }
 
     /// Reads transactions with commit timestamps at or after `start` and
-    /// sends them to `events`, followed by progress.
-    ///
-    /// With `end`, returns after reporting `Progress(end)`. Spanner rejects an
-    /// `end` more than about ten minutes in the future. Without `end`, runs
-    /// until `events` is closed. Dropping the future cancels every partition
-    /// query. After an error, call again from the last reported progress.
+    /// sends them to `events`, followed by progress, until `events` is
+    /// closed. Dropping the future cancels every partition query. After an
+    /// error, call again from the last reported progress.
     ///
     /// Dropped and untracked tables leave no trace in the stream, so only
     /// [`ChangeStreamReader::revalidate`] reports them.
     pub(crate) async fn run(
         &self,
         start: Offset,
-        end: Option<Offset>,
         events: mpsc::Sender<Event>,
     ) -> Result<(), Error> {
         let open = |token, start| {
@@ -222,19 +218,9 @@ impl ChangeStreamReader {
                 Arc::clone(&self.ctx),
                 token,
                 start,
-                end,
             )
         };
-        run_partitions(
-            &self.ctx,
-            start,
-            end,
-            events,
-            MAX_BATCH,
-            self.read_ahead,
-            open,
-        )
-        .await
+        run_partitions(&self.ctx, start, events, MAX_BATCH, self.read_ahead, open).await
     }
 
     /// Checks what change records do not show: that the stream still
@@ -269,15 +255,11 @@ pub(crate) const MAX_BATCH: usize = 64;
 pub(crate) async fn run_partitions(
     ctx: &Context,
     start: Offset,
-    end: Option<Offset>,
     events: mpsc::Sender<Event>,
     max_batch: usize,
     read_ahead: u64,
     mut open: impl FnMut(Option<Arc<str>>, Offset) -> PartitionStream,
 ) -> Result<(), Error> {
-    if end.is_some_and(|end| end <= start) {
-        return Ok(());
-    }
     let mut partitions = SelectAll::new();
     // Every partition, running or parked, by slot. Queries tag their
     // messages with it.
@@ -335,11 +317,6 @@ pub(crate) async fn run_partitions(
                             }
                             Record::ChildPartitions { start, tokens } => {
                                 advance(&mut live, slot, start);
-                                // A child starting at or after `end` has
-                                // nothing to read.
-                                if end.is_some_and(|end| start >= end) {
-                                    continue;
-                                }
                                 for child in tokens {
                                     if started.contains_key(&child) {
                                         continue;
@@ -386,15 +363,10 @@ pub(crate) async fn run_partitions(
             }
         };
 
-        let frontier = match (live.values().map(|p| p.frontier).min(), end) {
-            (Some(f), Some(end)) => f.min(end),
-            (Some(f), None) => f,
-            (None, Some(end)) => end,
-            (None, None) => {
-                return Err(Error::Protocol(
-                    "every partition ended without child partitions".into(),
-                ));
-            }
+        let Some(frontier) = live.values().map(|p| p.frontier).min() else {
+            return Err(Error::Protocol(
+                "every partition ended without child partitions".into(),
+            ));
         };
         global = frontier;
         // A parent that has yet to report a child starting at S is at or
@@ -447,9 +419,6 @@ pub(crate) async fn run_partitions(
         }
         if let Some(err) = failure {
             return Err(err);
-        }
-        if end.is_some_and(|end| reported >= end) {
-            return Ok(());
         }
     }
 }
@@ -655,7 +624,6 @@ fn partition_stream(
     ctx: Arc<Context>,
     token: Option<Arc<str>>,
     start: Offset,
-    end: Option<Offset>,
 ) -> PartitionStream {
     let state = PartitionState::Start(db, token);
     Box::pin(stream::unfold(state, move |state| {
@@ -671,7 +639,7 @@ fn partition_stream(
                         &ctx.stream,
                         token.as_deref(),
                         start,
-                        end.map(|end| Offset(end.0 - 1)),
+                        None,
                         ctx.heartbeat_millis,
                     );
                     let stmt = match stmt {
@@ -772,6 +740,9 @@ impl Pending {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
+    use futures::future::{self, Either};
     use futures::stream;
     use mz_source_sdk::types::{DataType, Key, Row, Value};
 
@@ -963,9 +934,65 @@ mod tests {
         })
     }
 
+    /// A query that returns `msgs`, then stays open unless they end with
+    /// `Finished` or `Failed`, as the query of a partition with nothing new
+    /// to report does.
+    fn query(msgs: Vec<Msg>) -> PartitionStream {
+        let ends = matches!(msgs.last(), Some(Msg::Finished | Msg::Failed(_)));
+        let msgs = stream::iter(msgs);
+        if ends {
+            Box::pin(msgs)
+        } else {
+            Box::pin(msgs.chain(stream::pending()))
+        }
+    }
+
+    /// Runs the reader loop from `start` over the queries `open` starts until
+    /// it reports progress `until`, then drops it, as a consumer that stops
+    /// reading does. Returns the events up to that progress, each passed to
+    /// `received` as it arrives, and the loop's result if it returned first.
+    /// The channel holds one event, so the loop sends each event only once
+    /// the one before it was received.
+    fn read_until(
+        start: Offset,
+        until: Offset,
+        max_batch: usize,
+        read_ahead: u64,
+        open: impl FnMut(Option<Arc<str>>, Offset) -> PartitionStream,
+        mut received: impl FnMut(&Event),
+    ) -> (Vec<Event>, Result<(), Error>) {
+        let ctx = Context::new("cs", Dialect::GoogleSql, vec![table()], 1000);
+        let (tx, mut rx) = mpsc::channel(1);
+        let read = run_partitions(&ctx, start, tx, max_batch, read_ahead, open);
+        let consume = async {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                received(&event);
+                let done = matches!(event, Event::Progress(p) if p >= until);
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+            events
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            match future::select(pin!(read), pin!(consume)).await {
+                // The loop dropped its sender, so `consume` ends after its
+                // last event.
+                Either::Left((result, consume)) => (consume.await, result),
+                Either::Right((events, _)) => (events, Ok(())),
+            }
+        })
+    }
+
     /// Partition messages by token: the root query hands off to `a` and
     /// `b`, and `a` later hands off to `c`. A transaction spans `b` and `c`,
     /// a column is added, and equal column lists come in distinct `Arc`s.
+    /// `b` and `c` end with a heartbeat at 140 and stay open.
     fn partitions() -> BTreeMap<Option<Arc<str>>, Vec<Msg>> {
         let token = |t: &str| Some(Arc::<str>::from(t));
         let children = |start, tokens: &[&str]| Record::ChildPartitions {
@@ -1002,47 +1029,29 @@ mod tests {
             ]));
         }
         b.push(Msg::Records(vec![Record::Heartbeat(Offset(140))]));
-        b.push(Msg::Finished);
         out.insert(token("b"), b);
         let mut c = vec![];
         for ts in (112..130).step_by(3) {
             c.push(Msg::Records(vec![data(ts, "x", 1, 2, 3, &narrow)]));
         }
         c.push(Msg::Records(vec![Record::Heartbeat(Offset(140))]));
-        c.push(Msg::Finished);
         out.insert(token("c"), c);
         out
     }
 
-    /// Runs the reader loop over `partitions()` until `end`, with `fail`
-    /// replacing partition `c`'s last message by a failure.
+    /// Runs the reader loop over `partitions()` until its progress passes
+    /// every record, with `fail` replacing partition `c`'s heartbeat by a
+    /// failure.
     fn run(max_batch: usize, fail: bool) -> (Vec<Event>, Result<(), String>) {
-        let ctx = Context::new("cs", Dialect::GoogleSql, vec![table()], 1000);
         let mut parts = partitions();
         if fail {
             let c = parts.get_mut(&Some(Arc::from("c"))).unwrap();
             *c.last_mut().unwrap() = Msg::Failed(Error::Protocol("failed".into()));
         }
-        let open = |token: Option<Arc<str>>, _start| -> PartitionStream {
-            Box::pin(stream::iter(parts.remove(&token).expect("started once")))
-        };
-        let (tx, mut rx) = mpsc::channel(1024);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(run_partitions(
-            &ctx,
-            Offset(100),
-            Some(Offset(150)),
-            tx,
-            max_batch,
-            u64::MAX,
-            open,
-        ));
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
+        let open =
+            |token: Option<Arc<str>>, _start| query(parts.remove(&token).expect("started once"));
+        let (events, result) =
+            read_until(Offset(100), Offset(141), max_batch, u64::MAX, open, |_| {});
         (events, result.map_err(|e| e.to_string()))
     }
 
@@ -1102,7 +1111,6 @@ mod tests {
     fn run_skewed(read_ahead: u64) -> (Vec<Event>, usize, usize) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let ctx = Context::new("cs", Dialect::GoogleSql, vec![table()], 1000);
         let columns: Arc<[Column]> = table().columns.into();
         let records = move |token: &str| -> Vec<Record> {
             let step = if token == "dense" { 1 } else { 10 };
@@ -1126,7 +1134,7 @@ mod tests {
                     start: Offset(1000),
                     tokens: vec![Arc::from("dense"), Arc::from("sparse")],
                 };
-                return Box::pin(stream::iter([Msg::Records(vec![children]), Msg::Finished]));
+                return query(vec![Msg::Records(vec![children]), Msg::Finished]);
             };
             let mut msgs: Vec<Msg> = records(&token)
                 .into_iter()
@@ -1134,14 +1142,13 @@ mod tests {
                 .map(|r| Msg::Records(vec![r]))
                 .collect();
             msgs.push(Msg::Records(vec![Record::Heartbeat(Offset(21000))]));
-            msgs.push(Msg::Finished);
             let (kept, received, max_buffered) = (
                 Arc::clone(&kept),
                 Arc::clone(&received),
                 Arc::clone(&max_buffered),
             );
             let mut last_was_data = false;
-            Box::pin(stream::iter(msgs).map(move |msg| {
+            Box::pin(query(msgs).map(move |msg| {
                 if last_was_data {
                     let buffered =
                         kept.fetch_add(1, Ordering::Relaxed) + 1 - received.load(Ordering::Relaxed);
@@ -1152,32 +1159,21 @@ mod tests {
                 msg
             }))
         };
-        // A channel of one sends each event only once the one before it was
-        // received, so `received` lags the reader by at most one event.
-        let (tx, mut rx) = mpsc::channel(1);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let read = run_partitions(
-            &ctx,
+        // `read_until` receives each event before the next is sent, so
+        // `received` lags the reader by at most one event.
+        let count = |event: &Event| {
+            if let Event::Transaction { changes, .. } = event {
+                received.fetch_add(changes.len(), Ordering::Relaxed);
+            }
+        };
+        let (events, result) = read_until(
             Offset(1000),
-            Some(Offset(21001)),
-            tx,
+            Offset(21001),
             MAX_BATCH,
             read_ahead,
             open,
+            count,
         );
-        let write = async {
-            let mut events = Vec::new();
-            while let Some(event) = rx.recv().await {
-                if let Event::Transaction { changes, .. } = &event {
-                    received.fetch_add(changes.len(), Ordering::Relaxed);
-                }
-                events.push(event);
-            }
-            events
-        };
-        let (result, events) = runtime.block_on(futures::future::join(read, write));
         result.unwrap();
         (events, opened, max_buffered.load(Ordering::Relaxed))
     }
@@ -1242,25 +1238,19 @@ mod tests {
             vec![
                 Msg::Records(vec![data(105, "t", 0, 1, 1, &columns)]),
                 heartbeat(200),
-                Msg::Finished,
             ],
         );
-        let ctx = Context::new("cs", Dialect::GoogleSql, vec![table()], 1000);
-        let open = |token: Option<Arc<str>>, _start| -> PartitionStream {
-            Box::pin(stream::iter(parts.remove(&token).expect("started once")))
-        };
-        let (tx, mut rx) = mpsc::channel(1024);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let read = run_partitions(&ctx, Offset(100), Some(Offset(150)), tx, 1, u64::MAX, open);
-        runtime.block_on(read).unwrap();
-        let mut offsets = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            if let Event::Transaction { offset, .. } = event {
-                offsets.push(offset);
-            }
-        }
+        let open =
+            |token: Option<Arc<str>>, _start| query(parts.remove(&token).expect("started once"));
+        let (events, result) = read_until(Offset(100), Offset(150), 1, u64::MAX, open, |_| {});
+        result.unwrap();
+        let offsets: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Transaction { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect();
         assert_eq!(offsets, [Offset(105)]);
     }
 }

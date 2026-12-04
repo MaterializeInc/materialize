@@ -653,7 +653,7 @@ impl SourceReader for SpannerReader {
         let (tx, mut rx) = mpsc::channel(EVENT_BUFFER);
         let read = async {
             self.reader
-                .run(from, None, tx)
+                .run(from, tx)
                 .await
                 .map_err(|e| reader_error(e, &self.ids))
         };
@@ -679,8 +679,8 @@ impl SourceReader for SpannerReader {
             Ok(())
         };
         futures::future::try_join(read, write).await?;
-        // An unbounded `run` returns `Ok` only once `rx` is dropped, which
-        // `write` does only on error. A change stream never closes.
+        // `run` returns `Ok` only once `rx` is dropped, which `write` does
+        // only on error. A change stream never closes.
         Err(ConnectorError::internal(
             "the change stream reader stopped unexpectedly",
         ))

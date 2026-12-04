@@ -21,10 +21,12 @@
 //! ```
 
 use std::hint::black_box;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Instant;
 
 use base64::Engine;
+use futures::future::{self, Either};
 use futures::stream::{self, StreamExt};
 use google_cloud_spanner::model;
 use google_cloud_spanner::value::Value as SpannerValue;
@@ -36,7 +38,7 @@ use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc;
 
 use crate::change_stream::{
-    ChangeStreamOptions, Context, Event, MAX_BATCH, Msg, PartitionStream, run_partitions,
+    ChangeStreamOptions, Context, Event, MAX_BATCH, Msg, PartitionStream, Record, run_partitions,
 };
 use crate::client::Dialect;
 use crate::record::RowParser;
@@ -576,7 +578,7 @@ fn bench_change_stream() {
                         let open = |token: Option<Arc<str>>, start: Offset| -> PartitionStream {
                             let Some(token) = token else {
                                 let tokens = (0..partitions).map(|k| Arc::from(k.to_string()));
-                                let children = crate::change_stream::Record::ChildPartitions {
+                                let children = Record::ChildPartitions {
                                     start,
                                     tokens: tokens.collect(),
                                 };
@@ -589,45 +591,48 @@ fn bench_change_stream() {
                             let rows = parts[k].take().expect("each partition starts once");
                             let mut parser = RowParser::new(Arc::clone(&ctx));
                             let ty = Arc::clone(&ty);
+                            // A heartbeat moves the partition to `end`, where
+                            // it stays open.
+                            let heartbeat = Record::Heartbeat(Offset(end.0 - 1));
                             Box::pin(
                                 stream::iter(rows)
                                     .map(move |row| match parser.parse(&row, Some(&ty)) {
                                         Ok(records) => Msg::Records(records),
                                         Err(e) => Msg::Failed(e),
                                     })
-                                    .chain(stream::iter([Msg::Finished])),
+                                    .chain(stream::iter([Msg::Records(vec![heartbeat])]))
+                                    .chain(stream::pending()),
                             )
                         };
                         let (tx, mut rx) = mpsc::channel(64);
                         let read_ahead = ChangeStreamOptions::DEFAULT.read_ahead.as_micros();
                         let read_ahead = u64::try_from(read_ahead).expect("fits");
-                        let read = run_partitions(
-                            &ctx,
-                            Offset(BASE),
-                            Some(end),
-                            tx,
-                            max_batch,
-                            read_ahead,
-                            open,
-                        );
+                        let read =
+                            run_partitions(&ctx, Offset(BASE), tx, max_batch, read_ahead, open);
                         let write = async {
                             let mut out = Vec::new();
                             while let Some(event) = rx.recv().await {
-                                if let Event::Transaction { offset, changes } = event {
-                                    let changes: Vec<_> = changes
-                                        .into_iter()
-                                        .map(|(table, kind)| Change {
-                                            table: TableId(u32::try_from(table).expect("fits")),
-                                            kind,
-                                        })
-                                        .collect();
-                                    out.push((offset, changes));
+                                match event {
+                                    Event::Transaction { offset, changes } => {
+                                        let changes: Vec<_> = changes
+                                            .into_iter()
+                                            .map(|(table, kind)| Change {
+                                                table: TableId(u32::try_from(table).expect("fits")),
+                                                kind,
+                                            })
+                                            .collect();
+                                        out.push((offset, changes));
+                                    }
+                                    Event::Progress(frontier) if frontier >= end => break,
+                                    _ => {}
                                 }
                             }
                             out
                         };
-                        let (result, out) = runtime.block_on(futures::future::join(read, write));
-                        result.expect("runs");
+                        let out = match runtime.block_on(future::select(pin!(read), pin!(write))) {
+                            Either::Right((out, _)) => out,
+                            Either::Left((result, _)) => panic!("the reader stopped: {result:?}"),
+                        };
                         assert_eq!(out.iter().map(|(_, c)| c.len()).sum::<usize>(), CHANGES);
                         out
                     },
