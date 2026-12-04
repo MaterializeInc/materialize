@@ -661,8 +661,10 @@ struct KafkaMessage {
     /// A hash of the key that can be used for partitioning.
     hash: u64,
     /// The message key.
+    #[serde(with = "serde_bytes")]
     key: Option<Vec<u8>>,
     /// The message value.
+    #[serde(with = "serde_bytes")]
     value: Option<Vec<u8>>,
     /// Message headers.
     headers: Vec<KafkaHeader>,
@@ -674,6 +676,7 @@ struct KafkaHeader {
     /// The header key.
     key: String,
     /// The header value.
+    #[serde(with = "serde_bytes")]
     value: Option<Vec<u8>>,
 }
 
