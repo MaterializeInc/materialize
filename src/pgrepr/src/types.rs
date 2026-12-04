@@ -569,10 +569,9 @@ impl Type {
     ///
     /// We use this function such that our builtin relation `mz_catalog.mz_columns`
     /// can get a type's name from its durably stored `oid` using a SQL scalar function.
-    /// However, we can replace the scalar function with a join on `mz_builtin_types` once it's been
-    /// implemented.
     ///
-    /// TODO(SQL-495): Remove this function once `mz_builtin_types` is merged.
+    /// TODO(SQL-977): Remove this function by replacing the scalar function with a
+    /// join on `mz_builtin_types`.
     pub fn name_from_oid(oid: u32) -> Option<&'static str> {
         match oid {
             oid::TYPE_LIST_OID => Some(LIST.name()),

@@ -629,7 +629,7 @@ pub static MZ_COLUMNS: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
     // can be joined against `mz_types.oid` to resolve the
     // ambiguity.
     //
-    // TODO(SQL-495): `mz_type_name` may be NULL if we ever forget to map an OID
+    // TODO(SQL-977): `mz_type_name` may be NULL if we ever forget to map an OID
     // to a name in `mz-pgrepr`. So a type it cannot name reads 'unknown' until
     // we replace `mz_type_name` with a join on `mz_builtin_types`.
     let sql = format!(
