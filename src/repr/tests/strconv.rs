@@ -659,6 +659,48 @@ fn test_format_date() {
 }
 
 #[mz_ore::test]
+fn test_format_float() {
+    for (f, e) in [
+        (0.0, "0"),
+        (-0.0, "-0"),
+        (1.0, "1"),
+        (-1.5, "-1.5"),
+        (0.1, "0.1"),
+        (1e15, "1000000000000000"),
+        (1e16, "1e+16"),
+        (1.5e16, "1.5e+16"),
+        (123456789012345680.0, "1.2345678901234568e+17"),
+        (1e-5, "0.00001"),
+        (1e-6, "1e-6"),
+        (1.5e-7, "1.5e-7"),
+        (f64::MAX, "1.7976931348623157e+308"),
+        (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
+        (5e-324, "5e-324"),
+        (f64::INFINITY, "Infinity"),
+        (f64::NEG_INFINITY, "-Infinity"),
+        (f64::NAN, "NaN"),
+    ] {
+        let mut buf = String::new();
+        strconv::format_float64(&mut buf, f);
+        assert_eq!(buf, e);
+    }
+
+    for (f, e) in [
+        (0.1, "0.1"),
+        (1e12, "1000000000000"),
+        (1e13, "1e+13"),
+        (1e-6, "0.000001"),
+        (1e-7, "1e-7"),
+        (f32::MAX, "3.4028235e+38"),
+        (f32::MIN_POSITIVE, "1.1754944e-38"),
+    ] {
+        let mut buf = String::new();
+        strconv::format_float32(&mut buf, f);
+        assert_eq!(buf, e);
+    }
+}
+
+#[mz_ore::test]
 fn test_format_timestamp() {
     run_test_format_timestamp(
         NaiveDate::from_ymd_opt(20000, 2, 3)

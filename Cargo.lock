@@ -8462,7 +8462,6 @@ dependencies = [
  "rand 0.10.4",
  "regex",
  "regex-syntax",
- "ryu",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -8476,6 +8475,7 @@ dependencies = [
  "tracing-core",
  "tracing-subscriber",
  "uuid",
+ "zmij",
 ]
 
 [[package]]
