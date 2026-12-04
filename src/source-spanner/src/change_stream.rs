@@ -81,9 +81,9 @@ use crate::types::{CommitTs, TableSchema, offset_to_timestamp};
 /// Change stream reader settings.
 #[derive(Clone, Debug)]
 pub struct ChangeStreamOptions {
-    /// How often an idle partition reports a heartbeat. This bounds how
-    /// stale the reported progress gets when nothing is written. Spanner
-    /// accepts 100ms to 300s.
+    /// How often an idle partition reports a heartbeat. Progress waits for
+    /// the slowest partition, so one idle partition delays every transaction
+    /// by up to this long. Spanner accepts 100ms to 300s.
     pub heartbeat: Duration,
     /// How far, in commit time, partitions are read past the global
     /// frontier. Buffered change records are those committed within this
@@ -94,7 +94,7 @@ pub struct ChangeStreamOptions {
 
 impl ChangeStreamOptions {
     pub const DEFAULT: ChangeStreamOptions = ChangeStreamOptions {
-        heartbeat: Duration::from_secs(1),
+        heartbeat: Duration::from_millis(250),
         read_ahead: Duration::from_secs(10),
     };
 }
