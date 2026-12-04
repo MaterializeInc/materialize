@@ -36,7 +36,7 @@ use serde_json::value::RawValue;
 use crate::change_stream::{Context, DataRecord, Record};
 use crate::client::Dialect;
 use crate::error::Error;
-use crate::types::{TableSchema, ValueSeed, column_type_from_record_type, decode, parse_offset};
+use crate::types::{TableSchema, ValueSeed, column_type_from_record_type, parse_offset};
 
 /// Parses the rows of one partition query.
 pub(crate) struct RowParser {
@@ -50,6 +50,8 @@ pub(crate) struct RowParser {
     layouts: Vec<Option<Layout>>,
     /// Decoded fields of the object being read, by plan slot.
     slots: Vec<Option<Result<Value, String>>>,
+    /// Decoded fields of [`Layout::keys`], by plan slot.
+    retyped: Vec<Option<Result<Value, String>>>,
 }
 
 impl RowParser {
@@ -66,6 +68,7 @@ impl RowParser {
             keys,
             layouts,
             slots: Vec::new(),
+            retyped: Vec::new(),
         }
     }
 
@@ -198,6 +201,7 @@ impl RowParser {
             keys,
             layouts,
             slots,
+            retyped,
             ..
         } = self;
         let Some(&table_idx) = ctx.by_name.get(&*table_name) else {
@@ -255,20 +259,16 @@ impl RowParser {
                 Some(layout) => {
                     let new_values = m.new_values.ok_or_else(missing_json)?;
                     decode_object(&mut layout.new_values, &new_values, slots)?;
-                    let mut keys_value = None;
+                    if !layout.keys.names.is_empty() {
+                        decode_object(&mut layout.keys, &keys_json, retyped)?;
+                    }
                     let mut row = Vec::with_capacity(layout.sources.len());
                     for (i, source) in layout.sources.iter().enumerate() {
                         let column = &layout.columns[i];
                         row.push(match *source {
                             Source::Key(k) => key[k].clone(),
                             Source::NewValue(slot) => take(slots, slot, table, column)?,
-                            Source::Keys => {
-                                let keys_value = match &mut keys_value {
-                                    Some(v) => v,
-                                    None => keys_value.insert(keys_json.parse()?),
-                                };
-                                json_field(keys_value, table, column)?
-                            }
+                            Source::Keys(slot) => take(retyped, slot, table, column)?,
                         });
                     }
                     ChangeKind::Upsert(Row(row))
@@ -299,18 +299,6 @@ fn take(
         }),
         None => Err(no_value(table, column)),
     }
-}
-
-/// Decodes `column` from a parsed JSON object.
-fn json_field(source: &JsonValue, table: &TableSchema, column: &Column) -> Result<Value, Error> {
-    let wire = source
-        .get(&column.name)
-        .ok_or_else(|| no_value(table, column))?;
-    decode(&column.ty, wire).map_err(|detail| Error::Decode {
-        table: table.qualified_name(),
-        column: column.name.clone(),
-        detail,
-    })
 }
 
 fn no_value(table: &TableSchema, column: &Column) -> Error {
@@ -454,6 +442,7 @@ struct Layout {
     /// Where each row column's value comes from.
     sources: Vec<Source>,
     new_values: ObjectPlan,
+    keys: ObjectPlan,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -462,8 +451,8 @@ enum Source {
     Key(usize),
     /// This slot of `new_values`.
     NewValue(usize),
-    /// The `keys` object, for a key column that differs from the table's.
-    Keys,
+    /// This slot of `keys`, for a key column that differs from the table's.
+    Keys(usize),
 }
 
 impl Layout {
@@ -489,6 +478,7 @@ impl Layout {
         let mut columns = Vec::with_capacity(listed.len());
         let mut sources = Vec::with_capacity(listed.len());
         let mut new_values = Vec::new();
+        let mut keys = Vec::new();
         for (_, column, is_key) in listed {
             let source = if is_key {
                 // A key column listed as discovered reuses the decoded key.
@@ -496,7 +486,13 @@ impl Layout {
                     let key = &table.columns[k];
                     key.name == column.name && key.ty == column.ty
                 });
-                k.map_or(Source::Keys, Source::Key)
+                k.map_or_else(
+                    || {
+                        keys.push(columns.len());
+                        Source::Keys(keys.len() - 1)
+                    },
+                    Source::Key,
+                )
             } else {
                 new_values.push(columns.len());
                 Source::NewValue(new_values.len() - 1)
@@ -505,6 +501,7 @@ impl Layout {
             sources.push(source);
         }
         let new_values = ObjectPlan::new(new_values.iter().map(|&i| &columns[i]));
+        let keys = ObjectPlan::new(keys.iter().map(|&i| &columns[i]));
         Ok(Layout {
             raw: raw
                 .iter()
@@ -518,6 +515,7 @@ impl Layout {
             columns: columns.into(),
             sources,
             new_values,
+            keys,
         })
     }
 
