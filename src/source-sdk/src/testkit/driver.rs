@@ -119,6 +119,8 @@ pub enum RunError {
     Timeout {
         frontier: Offset,
         target: Option<Offset>,
+        /// What the run was still waiting for.
+        waiting: String,
     },
     /// More transient errors than [`DriverOptions::max_retries`].
     RetriesExhausted(Vec<ConnectorError>),
@@ -132,13 +134,17 @@ impl fmt::Display for RunError {
             RunError::ContractViolation(violation) => write!(f, "{violation}"),
             RunError::Definite(error) => write!(f, "definite error: {error}"),
             RunError::Internal(error) => write!(f, "internal error: {error}"),
-            RunError::Timeout { frontier, target } => match target {
-                Some(target) => write!(
-                    f,
-                    "timed out at frontier {frontier} before reaching frontier {target}"
-                ),
-                None => write!(f, "timed out at frontier {frontier}"),
-            },
+            RunError::Timeout {
+                frontier,
+                target,
+                waiting,
+            } => {
+                write!(f, "timed out at frontier {frontier}")?;
+                if let Some(target) = target {
+                    write!(f, " before reaching frontier {target}")?;
+                }
+                write!(f, ", waiting for {waiting}")
+            }
             RunError::RetriesExhausted(errors) => write!(
                 f,
                 "gave up after {} transient errors, the last: {}",
@@ -250,6 +256,7 @@ impl<'a> Driver<'a> {
         let result =
             tokio::time::timeout(timeout, self.run_sessions(&mut until, &mut report)).await;
         let mut core = lock(&self.core);
+        let waiting = core.waiting(&report.transient_errors);
         core.end_session();
         report.frontier = core.frontier();
         report.target = match until {
@@ -262,6 +269,7 @@ impl<'a> Driver<'a> {
             Err(_elapsed) => Err(RunError::Timeout {
                 frontier: report.frontier,
                 target: report.target,
+                waiting,
             }),
         }
     }
@@ -654,6 +662,32 @@ impl Core {
         self.stopping = false;
         self.violation = None;
         self.check_stop();
+    }
+
+    /// What the current reader has yet to do, for a run that timed out after retrying `retried`.
+    fn waiting(&self, retried: &[ConnectorError]) -> String {
+        let unfinished: Vec<_> = self
+            .tables
+            .values()
+            .filter(|t| t.error.is_none() && t.snapshot.as_ref().is_some_and(|s| !s.finished))
+            .map(|t| t.table.desc.reference.to_string())
+            .collect();
+        let mut waiting = if matches!(self.stop, Stop::Never) {
+            // `begin_session` has not run for the current reader.
+            "a reader to open: `open`, `revalidate` or `upstream_frontier` has not returned"
+                .to_string()
+        } else if unfinished.is_empty() {
+            format!("`stream` to report progress past {}", self.stream_frontier)
+        } else {
+            format!("`snapshot` to finish {}", unfinished.join(", "))
+        };
+        if let Some(last) = retried.last() {
+            waiting.push_str(&format!(
+                ", after {} transient errors, the last: {last}",
+                retried.len()
+            ));
+        }
+        waiting
     }
 
     /// Drops everything the last reader did not commit.

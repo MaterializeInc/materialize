@@ -109,6 +109,8 @@ enum Step {
     Fail(ConnectorError),
     /// Ends the stream with [`StreamEnd::UpstreamClosed`].
     Close,
+    /// Stops the snapshot here without returning.
+    Hang,
 }
 
 /// A connector whose readers replay fixed scripts, then wait forever.
@@ -238,6 +240,7 @@ impl SourceReader for ScriptedReader {
                 Step::Finish(t) => out.finish(TableId(t)).await,
                 Step::Schema(t, columns) => out.schema(TableId(t), columns).await,
                 Step::Fail(error) => return Err(error),
+                Step::Hang => std::future::pending().await,
                 step => panic!("{step:?} is not a snapshot step"),
             };
             if !self.swallows_errors {
@@ -543,6 +546,31 @@ async fn only_an_internal_committed_error_ends_the_run() {
     }
     let result = run(ConnectorError::internal("a bug")).await;
     assert!(matches!(result, Err(RunError::Internal(_))), "{result:?}");
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn a_timeout_names_what_the_run_waited_for() {
+    let tables = vec![upsert_table("t")];
+    let waiting = async |snapshot: Vec<Step>, stream: Vec<Step>| {
+        let connector = Scripted::new(tables.clone(), snapshot, stream);
+        let mut driver = driver(&connector, &tables, Offset(10));
+        match driver.run(Until::Frontier(Offset(30))).await {
+            Err(RunError::Timeout { waiting, .. }) => waiting,
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        waiting(
+            vec![Step::Start(0, 10), Step::Hang],
+            vec![Step::Progress(25)]
+        )
+        .await,
+        "`snapshot` to finish t"
+    );
+    assert_eq!(
+        waiting(empty_snapshot(1), vec![Step::Progress(25)]).await,
+        "`stream` to report progress past 25"
+    );
 }
 
 async fn seeded_mock(table: TableDesc, rows: i64) -> MockUpstream {
