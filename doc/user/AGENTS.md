@@ -169,6 +169,15 @@ that guide. Do not summarize or explain what the guide covers; the guide's own
 page does that. Notes about docs-wide changes, such as a reorganization, may
 carry a short sentence of context.
 
+## Reference architectures
+
+Runnable example code for the pattern pages under
+`content/fundamentals/architecture-patterns/` lives in the
+[materialize-reference-architectures](https://github.com/MaterializeInc/materialize-reference-architectures)
+repository, one directory per pattern. Add new example code there, not in this
+repository, and have the page's clone instructions point to that repository and
+`cd` into the pattern's directory.
+
 ## Draft documentation from PRDs or engineering designs
 
 When asked to draft documentation from a PRD or engineering specification, do

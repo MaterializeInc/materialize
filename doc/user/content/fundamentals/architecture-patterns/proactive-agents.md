@@ -38,13 +38,15 @@ business exceptions the agent should respond to.
 {{< /tab >}}
 {{< tab "Reference repo" >}}
 
-Run the complete example locally with Docker. It includes Postgres, Redpanda,
-the Materialize Emulator, a shipment simulator, the agent, and a dashboard at
-`http://localhost:8080`.
+Run the complete example locally with Docker. It lives in the `proactive-agents`
+directory of the
+[Materialize reference architectures](https://github.com/MaterializeInc/materialize-reference-architectures)
+repository, and includes Postgres, Redpanda, the Materialize Emulator, a
+shipment simulator, the agent, and a dashboard at `http://localhost:8080`.
 
 ```bash
-git clone https://github.com/MaterializeInc/proactive-agents-architecture
-cd proactive-agents-architecture
+git clone https://github.com/MaterializeInc/materialize-reference-architectures
+cd materialize-reference-architectures/proactive-agents
 docker compose up --build
 ```
 
