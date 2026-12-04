@@ -37,6 +37,7 @@ use mz_ore::cast::{CastFrom, CastLossy};
 use mz_ore::metrics::Counter;
 use mz_ore::now::SYSTEM_TIME;
 use mz_ore::url::SensitiveUrl;
+pub use mz_tls_util::TlsProfile;
 use tracing::debug;
 
 use crate::error::PostgresError;
@@ -67,6 +68,8 @@ pub trait PostgresClientKnobs: std::fmt::Debug + Send + Sync {
     /// Server-side `statement_timeout` to set on each connection. A value of
     /// zero is a sentinel that means "do not set a statement timeout".
     fn statement_timeout(&self) -> Duration;
+    /// The TLS profile for new connections, read once when the client opens.
+    fn tls_profile(&self) -> TlsProfile;
 }
 
 /// The transaction isolation level applied to new connections.
@@ -265,7 +268,7 @@ impl PostgresClient {
         pg_config.keepalives_interval(config.knobs.keepalives_interval());
         pg_config.keepalives_retries(config.knobs.keepalives_retries());
 
-        let tls = mz_tls_util::make_tls_rustls(&pg_config)
+        let tls = mz_tls_util::make_tls_rustls_with_profile(&pg_config, config.knobs.tls_profile())
             .map_err(|tls_err| PostgresError::Indeterminate(tls_err.into()))?;
 
         let pg_manager = PgManager::from_config(
@@ -421,6 +424,9 @@ mod tests {
         }
         fn statement_timeout(&self) -> Duration {
             Duration::ZERO
+        }
+        fn tls_profile(&self) -> TlsProfile {
+            TlsProfile::Default
         }
     }
 

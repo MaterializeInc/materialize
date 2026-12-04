@@ -29,6 +29,7 @@ use mz_ore::url::SensitiveUrl;
 use mz_postgres_client::metrics::PostgresClientMetrics;
 use mz_postgres_client::{
     Connection, IsolationLevel, PostgresClient, PostgresClientConfig, PostgresClientKnobs,
+    TlsProfile,
 };
 use postgres_protocol::escape::escape_identifier;
 use tokio_postgres::error::SqlState;
@@ -250,6 +251,10 @@ impl PostgresConsensusConfig {
 
             fn statement_timeout(&self) -> Duration {
                 Duration::ZERO
+            }
+
+            fn tls_profile(&self) -> TlsProfile {
+                TlsProfile::Default
             }
         }
 

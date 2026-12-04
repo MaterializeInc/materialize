@@ -7094,6 +7094,7 @@ dependencies = [
  "mz-storage-client",
  "mz-storage-controller",
  "mz-storage-types",
+ "mz-tls-util",
  "mz-txn-wal",
  "regex",
  "serde",

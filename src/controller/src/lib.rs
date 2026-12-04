@@ -58,6 +58,7 @@ use mz_storage_client::storage_collections::{self, StorageCollections};
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::controller::StorageError;
+use mz_tls_util::TlsProfile;
 use mz_txn_wal::metrics::Metrics as TxnMetrics;
 use timely::progress::Antichain;
 use tokio::sync::mpsc;
@@ -176,6 +177,8 @@ pub struct Controller {
 
     /// The URL for Persist PubSub.
     persist_pubsub_url: String,
+    /// The metadata store TLS profile, passed to each replica.
+    metadata_store_tls_profile: TlsProfile,
 
     /// Arguments for secrets readers.
     secrets_args: SecretsReaderCliArgs,
@@ -296,6 +299,7 @@ impl Controller {
             metrics_rx: _,
             now: _,
             persist_pubsub_url: _,
+            metadata_store_tls_profile: _,
             secrets_args: _,
             unfulfilled_watch_sets_by_object: _,
             unfulfilled_watch_sets,
@@ -689,6 +693,7 @@ impl Controller {
 
         let controller_metrics = ControllerMetrics::new(&config.metrics_registry);
 
+        let metadata_store_tls_profile = config.persist_clients.cfg().metadata_store_tls_profile;
         let txns_metrics = Arc::new(TxnMetrics::new(&config.metrics_registry));
         let collections_ctl = storage_collections::StorageCollectionsImpl::new(
             config.persist_location.clone(),
@@ -749,6 +754,7 @@ impl Controller {
             metrics_rx,
             now: config.now,
             persist_pubsub_url: config.persist_pubsub_url,
+            metadata_store_tls_profile,
             secrets_args: config.secrets_args,
             unfulfilled_watch_sets_by_object: BTreeMap::new(),
             unfulfilled_watch_sets: BTreeMap::new(),

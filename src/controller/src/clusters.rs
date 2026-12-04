@@ -702,6 +702,7 @@ impl Controller {
         let aws_external_id_prefix = self.connection_context().aws_external_id_prefix.clone();
         let aws_connection_role_arn = self.connection_context().aws_connection_role_arn.clone();
         let persist_pubsub_url = self.persist_pubsub_url.clone();
+        let metadata_store_tls_profile = self.metadata_store_tls_profile;
         let secrets_args = self.secrets_args.to_flags();
 
         // These configure the replica's process rather than environmentd's, so
@@ -782,6 +783,7 @@ impl Controller {
                         format!("--opentelemetry-resource=cluster_id={}", cluster_id),
                         format!("--opentelemetry-resource=replica_id={}", replica_id),
                         format!("--persist-pubsub-url={}", persist_pubsub_url),
+                        format!("--metadata-store-tls-profile={metadata_store_tls_profile}"),
                         format!("--environment-id={}", environment_id),
                         format!(
                             "--storage-timely-config={}",

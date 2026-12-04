@@ -29,7 +29,7 @@ use mz_ore::now::NowFn;
 use mz_persist::cfg::BlobKnobs;
 use mz_persist::retry::Retry;
 use mz_persist::s3::{BLOB_HTTP_POOL_MAX_IN_FLIGHT_PER_CLIENT, BlobHttpPool};
-use mz_postgres_client::PostgresClientKnobs;
+use mz_postgres_client::{PostgresClientKnobs, TlsProfile};
 use proptest_derive::Arbitrary;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -114,6 +114,9 @@ pub struct PersistConfig {
     pub is_cc_active: bool,
     /// Memory limit of the process, if known.
     pub announce_memory_limit: Option<usize>,
+    /// TLS profile for connections to the metadata store. A startup setting,
+    /// because persist reads its dynamic configs over this connection.
+    pub metadata_store_tls_profile: TlsProfile,
     /// A clock to use for all leasing and other non-debugging use.
     pub now: NowFn,
     /// Persist [Config]s that can change value dynamically within the lifetime
@@ -175,6 +178,7 @@ impl PersistConfig {
             build_version: build_info.semver_version(),
             is_cc_active: false,
             announce_memory_limit: None,
+            metadata_store_tls_profile: TlsProfile::Default,
             now,
             configs: Arc::new(configs),
             configs_synced_once: Arc::new(configs_synced_once),
@@ -693,6 +697,10 @@ impl PostgresClientKnobs for PersistConfig {
     fn statement_timeout(&self) -> Duration {
         // Persist consensus does not use a server-side statement timeout.
         Duration::ZERO
+    }
+
+    fn tls_profile(&self) -> TlsProfile {
+        self.metadata_store_tls_profile
     }
 }
 

@@ -38,6 +38,7 @@ use mz_service::transport;
 use mz_service::transport::ClusterServerMetrics;
 use mz_storage::storage_state::StorageInstanceContext;
 use mz_storage_types::connections::ConnectionContext;
+use mz_tls_util::TlsProfile;
 use mz_txn_wal::operator::TxnsContext;
 use tokio::runtime::Handle;
 use tower::Service;
@@ -107,6 +108,15 @@ struct Args {
         default_value = "http://localhost:6879"
     )]
     persist_pubsub_url: String,
+    /// The TLS profile for connections to the metadata store. `strict`
+    /// requires TLS 1.3 and refuses servers without it.
+    #[clap(
+        long,
+        env = "METADATA_STORE_TLS_PROFILE",
+        value_name = "default|strict",
+        default_value = "default"
+    )]
+    metadata_store_tls_profile: TlsProfile,
 
     // === Cloud options. ===
     /// An external ID to be supplied to all AWS AssumeRole operations.
@@ -411,6 +421,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         PersistConfig::new(&BUILD_INFO, SYSTEM_TIME.clone(), mz_dyncfgs::all_dyncfgs());
     persist_cfg.is_cc_active = args.is_cc;
     persist_cfg.announce_memory_limit = args.announce_memory_limit;
+    persist_cfg.metadata_store_tls_profile = args.metadata_store_tls_profile;
     // Start with compaction disabled, will get enabled once a cluster receives AllowWrites.
     persist_cfg.disable_compaction();
 
