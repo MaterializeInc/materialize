@@ -34,8 +34,9 @@ NULL. Each type accepts:
 
 import datetime
 import enum
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
 TableRef = tuple[str, ...]
 """The path of an upstream table, outermost part first."""
@@ -244,32 +245,9 @@ class Discovery:
     unavailable: tuple[UnavailableTable, ...] = ()
 
 
-class Secret:
-    """The contents of a Materialize secret, which never prints."""
-
-    def __init__(self, data: bytes) -> None:
-        self._data = data
-
-    def expose(self) -> bytes:
-        return self._data
-
-    def expose_str(self) -> str:
-        return self._data.decode()
-
-    def __repr__(self) -> str:
-        return "Secret(<redacted>)"
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Secret) and other._data == self._data
-
-    def __hash__(self) -> int:
-        return hash(self._data)
-
-
-ConfigValue = str | int | bool | datetime.timedelta | Secret
-
-Config = Mapping[str, ConfigValue]
-"""The options of one scope, keyed by option name."""
+Config = Any
+"""The source's `CONFIG` option, parsed from JSON, or `None` if it is
+unset."""
 
 
 @dataclass(frozen=True)
@@ -282,13 +260,11 @@ class ReaderTable:
     reader may leave out the others once it declares a schema without them."""
     shape: ChangeShape
     details: Details
-    options: Config = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class OpenRequest:
-    connection: Config
-    source: Config
+    config: Config
     tables: tuple[ReaderTable, ...]
 
 
@@ -331,32 +307,9 @@ class Change:
         return Change(table, ChangeKind.RETRACT, row)
 
 
-class OptionType(enum.Enum):
-    TEXT = enum.auto()
-    INT = enum.auto()
-    BOOL = enum.auto()
-    DURATION = enum.auto()
-    SECRET = enum.auto()
-
-
-@dataclass(frozen=True)
-class OptionSpec:
-    name: str
-    type: OptionType
-    description: str = ""
-    required: bool = False
-    default: ConfigValue | None = None
-    alterable: bool = False
-    unsafe_only: bool = False
-
-
 @dataclass(frozen=True)
 class ConnectorInfo:
     name: str
     version: str
-    description: str = ""
     read_only_safe: bool = True
     prefers_single_replica: bool = True
-    connection_options: tuple[OptionSpec, ...] = ()
-    source_options: tuple[OptionSpec, ...] = ()
-    table_options: tuple[OptionSpec, ...] = ()

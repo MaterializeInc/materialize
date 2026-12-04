@@ -26,7 +26,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 use mz_source_sdk::catalog::Discovery;
-use mz_source_sdk::config::{Config, ConfigValue, Secret};
+use mz_source_sdk::config::{Config, Secret};
 use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd, TableId};
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{
@@ -147,10 +147,8 @@ impl SourceConnector for GrpcConnector {
         cx: &dyn ConnectorContext,
         connection: &Config,
     ) -> Result<(), ConnectorError> {
-        let remote = Remote::connect(cx, connection).await?.negotiate().await?.0;
-        let request = proto::CheckConnectionRequest {
-            connection: Some(remote_connection()),
-        };
+        let remote = Remote::connect(cx, connection).await?.negotiate().await?;
+        let request = proto::CheckConnectionRequest {};
         let response = remote
             .unary("CheckConnection", request, |mut c, r| async move {
                 c.check_connection(r).await
@@ -165,10 +163,9 @@ impl SourceConnector for GrpcConnector {
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError> {
-        let remote = Remote::connect(cx, connection).await?.negotiate().await?.0;
+        let remote = Remote::connect(cx, connection).await?.negotiate().await?;
         let request = proto::DiscoverRequest {
-            connection: Some(remote_connection()),
-            source: Some(remote_source(source)?),
+            config_json: config_json(source)?,
         };
         let mut response = remote
             .unary("Discover", request, |mut c, r| async move {
@@ -185,10 +182,9 @@ impl SourceConnector for GrpcConnector {
         connection: &Config,
         source: &Config,
     ) -> Result<Offset, ConnectorError> {
-        let remote = Remote::connect(cx, connection).await?.negotiate().await?.0;
+        let remote = Remote::connect(cx, connection).await?.negotiate().await?;
         let request = proto::UpstreamFrontierRequest {
-            connection: Some(remote_connection()),
-            source: Some(remote_source(source)?),
+            config_json: config_json(source)?,
         };
         let response = remote
             .unary("UpstreamFrontier", request, |mut c, r| async move {
@@ -205,10 +201,9 @@ impl SourceConnector for GrpcConnector {
         let remote = Remote::connect(&*request.context, &request.connection)
             .await
             .map_err(retryable)?;
-        let (remote, _) = remote.negotiate().await?;
+        let remote = remote.negotiate().await?;
         let reader = proto::Reader {
-            connection: Some(remote_connection()),
-            source: Some(remote_source(&request.source).map_err(retryable)?),
+            config_json: config_json(&request.source).map_err(retryable)?,
             tables: request
                 .tables
                 .iter()
@@ -274,19 +269,12 @@ fn bearer(token: &Secret) -> Result<AsciiMetadataValue, ConnectorError> {
     Ok(value)
 }
 
-/// The remote's connection options. The bridge's own options configure the transport, so the
-/// remote gets none.
-fn remote_connection() -> proto::Config {
-    proto::Config::default()
-}
-
-/// The remote's source options: `CONFIG`, if set.
-fn remote_source(source: &Config) -> Result<proto::Config, ConnectorError> {
-    let mut config = Config::new();
-    if let Some(json) = source.get_opt::<&str>(CONFIG)? {
-        config.insert(CONFIG, ConfigValue::Text(json.to_string()));
-    }
-    Ok((&config).into())
+/// The source's `CONFIG`, or empty if unset.
+fn config_json(source: &Config) -> Result<String, ConnectorError> {
+    Ok(source
+        .get_opt::<&str>(CONFIG)?
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// The remote's error in a unary response, if any. Kind and scope do not matter outside a reader.
@@ -369,8 +357,8 @@ impl Remote {
         })
     }
 
-    /// Agrees on a protocol revision with the server and returns its description.
-    async fn negotiate(mut self) -> Result<(Remote, ConnectorInfo), ConnectorError> {
+    /// Agrees on a protocol revision with the server.
+    async fn negotiate(mut self) -> Result<Remote, ConnectorError> {
         let request = proto::InfoRequest {
             min_version: proto::MIN_VERSION,
             max_version: proto::MAX_VERSION,
@@ -388,13 +376,8 @@ impl Remote {
             ))
             .with_hint("Upgrade the connector server, or point URL at a compatible one."));
         }
-        let info = response
-            .info
-            .ok_or_else(|| DecodeError("info is missing".into()))
-            .and_then(ConnectorInfo::try_from)
-            .map_err(|e| self.malformed("Info", e))?;
         self.version = response.version;
-        Ok((self, info))
+        Ok(self)
     }
 
     fn request<T>(&self, message: T, timeout: Option<Duration>) -> Request<T> {
@@ -710,6 +693,8 @@ impl SourceReader for GrpcReader {
 
 #[cfg(test)]
 mod tests {
+    use mz_source_sdk::config::ConfigValue;
+
     use super::*;
 
     fn connection(url: &str, insecure: Option<bool>) -> Config {

@@ -17,7 +17,7 @@ import datetime
 import decimal
 import json
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 
 from materialize_source_sdk._proto import source_pb2 as pb
 from materialize_source_sdk.errors import ConnectorError, ErrorKind
@@ -25,7 +25,6 @@ from materialize_source_sdk.types import (
     ChangeShape,
     Column,
     Config,
-    ConfigValue,
     ConnectorInfo,
     DataType,
     Date,
@@ -35,11 +34,8 @@ from materialize_source_sdk.types import (
     Interval,
     Kind,
     OpenRequest,
-    OptionSpec,
-    OptionType,
     ReaderTable,
     Row,
-    Secret,
     TableDesc,
     TableRef,
     Time,
@@ -70,14 +66,6 @@ _INT_RANGES: dict[Kind, tuple[int, int]] = {
     Kind.INT16: (-(2**15), 2**15 - 1),
     Kind.INT32: (-(2**31), 2**31 - 1),
     Kind.INT64: (-(2**63), 2**63 - 1),
-}
-
-_OPTION_TYPES: dict[OptionType, int] = {
-    OptionType.TEXT: pb.OPTION_TYPE_TEXT,
-    OptionType.INT: pb.OPTION_TYPE_INT,
-    OptionType.BOOL: pb.OPTION_TYPE_BOOL,
-    OptionType.DURATION: pb.OPTION_TYPE_DURATION,
-    OptionType.SECRET: pb.OPTION_TYPE_SECRET,
 }
 
 
@@ -192,72 +180,18 @@ def discovery_to_proto(discovery: Discovery) -> pb.DiscoverResponse:
     )
 
 
-def config_value_to_proto(value: ConfigValue) -> pb.ConfigValue:
-    match value:
-        case bool():
-            return pb.ConfigValue(bool=value)
-        case int():
-            return pb.ConfigValue(int=value)
-        case str():
-            return pb.ConfigValue(text=value)
-        case datetime.timedelta():
-            seconds, micros = divmod(value // datetime.timedelta(microseconds=1), 10**6)
-            return pb.ConfigValue(
-                duration=pb.Duration(seconds=seconds, nanos=micros * 1_000)
-            )
-        case Secret():
-            return pb.ConfigValue(secret=value.expose())
-
-
-def config_value_from_proto(msg: pb.ConfigValue) -> ConfigValue:
-    match msg.WhichOneof("kind"):
-        case "text":
-            return msg.text
-        case "int":
-            return msg.int
-        case "bool":
-            return msg.bool
-        case "duration":
-            return datetime.timedelta(
-                seconds=msg.duration.seconds, microseconds=msg.duration.nanos // 1_000
-            )
-        case "secret":
-            return Secret(msg.secret)
-        case other:
-            raise ValueError(f"unknown option value {other}")
-
-
-def config_from_proto(msg: pb.Config) -> Config:
-    return {name: config_value_from_proto(v) for name, v in msg.values.items()}
-
-
-def _option_to_proto(spec: OptionSpec) -> pb.OptionSpec:
-    return pb.OptionSpec(
-        name=spec.name,
-        type=_OPTION_TYPES[spec.type],  # type: ignore[arg-type]
-        required=spec.required,
-        default_value=(
-            config_value_to_proto(spec.default) if spec.default is not None else None
-        ),
-        alterable=spec.alterable,
-        unsafe_only=spec.unsafe_only,
-        description=spec.description,
-    )
+def config_from_json(text: str) -> Config:
+    """Parses a request's `config_json`, which is empty when the source sets
+    no `CONFIG`."""
+    return json.loads(text) if text else None
 
 
 def info_to_proto(info: ConnectorInfo) -> pb.ConnectorInfo:
-    def options(specs: Iterable[OptionSpec]) -> list[pb.OptionSpec]:
-        return [_option_to_proto(s) for s in specs]
-
     return pb.ConnectorInfo(
         name=info.name,
         version=info.version,
-        description=info.description,
         read_only_safe=info.read_only_safe,
         prefers_single_replica=info.prefers_single_replica,
-        connection_options=options(info.connection_options),
-        source_options=options(info.source_options),
-        table_options=options(info.table_options),
     )
 
 
@@ -270,15 +204,10 @@ def reader_from_proto(msg: pb.Reader) -> OpenRequest:
             ingested=tuple(t.ingested),
             shape=shape_from_proto(t.shape),
             details=Details(t.details.version, t.details.bytes),
-            options=config_from_proto(t.options),
         )
         for t in msg.tables
     )
-    return OpenRequest(
-        connection=config_from_proto(msg.connection),
-        source=config_from_proto(msg.source),
-        tables=tables,
-    )
+    return OpenRequest(config=config_from_json(msg.config_json), tables=tables)
 
 
 def error_to_proto(error: ConnectorError) -> pb.Error:

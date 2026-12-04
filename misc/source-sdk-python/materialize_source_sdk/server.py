@@ -25,7 +25,7 @@ from materialize_source_sdk._proto import source_pb2 as pb
 from materialize_source_sdk._proto import source_pb2_grpc as pb_grpc
 from materialize_source_sdk.connector import Connector, Reader, StreamEnd
 from materialize_source_sdk.convert import (
-    config_from_proto,
+    config_from_json,
     discovery_to_proto,
     error_to_proto,
     info_to_proto,
@@ -130,28 +130,21 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
 
     async def CheckConnection(self, request, context):
         await self._guard.check(context)
-        connection = config_from_proto(request.connection)
-        _, error = await _run(lambda: self._connector.check_connection(connection))
+        _, error = await _run(self._connector.check_connection)
         return pb.CheckConnectionResponse(error=error)
 
     async def Discover(self, request, context):
         await self._guard.check(context)
-        connection = config_from_proto(request.connection)
-        source = config_from_proto(request.source)
-        discovery, error = await _run(
-            lambda: self._connector.discover(connection, source)
-        )
+        config = config_from_json(request.config_json)
+        discovery, error = await _run(lambda: self._connector.discover(config))
         if discovery is None:
             return pb.DiscoverResponse(error=error)
         return discovery_to_proto(discovery)
 
     async def UpstreamFrontier(self, request, context):
         await self._guard.check(context)
-        connection = config_from_proto(request.connection)
-        source = config_from_proto(request.source)
-        frontier, error = await _run(
-            lambda: self._connector.upstream_frontier(connection, source)
-        )
+        config = config_from_json(request.config_json)
+        frontier, error = await _run(lambda: self._connector.upstream_frontier(config))
         return pb.UpstreamFrontierResponse(error=error, frontier=frontier or 0)
 
     async def Open(self, request, context):

@@ -14,25 +14,21 @@
 //! the contract is for Materialize's writers to check, as for any connector.
 
 use std::fmt;
-use std::sync::Arc;
-use std::time;
 
 use mz_source_sdk::catalog::{
     ChangeShape as SdkChangeShape, Column as SdkColumn, Details as SdkDetails, Discovery,
     ExcludedColumn as SdkExcludedColumn, TableDesc as SdkTableDesc, TableRef as SdkTableRef,
     UnavailableTable as SdkUnavailableTable,
 };
-use mz_source_sdk::config::{Config as SdkConfig, ConfigValue as SdkConfigValue, Secret};
-use mz_source_sdk::spec::OptionType as SdkOptionType;
+use mz_source_sdk::config::Config as SdkConfig;
 use mz_source_sdk::types::{
     DataType as SdkDataType, Date, Interval as SdkInterval, Key, Row as SdkRow, Time,
     Timestamp as SdkTimestamp, Value as SdkValue,
 };
 use mz_source_sdk::{
-    Capabilities, Change as SdkChange, ChangeKind, ConnectorContext, ConnectorError,
-    ConnectorInfo as SdkInfo, ErrorKind as SdkErrorKind, ErrorScope, OpenRequest as SdkOpenRequest,
-    OptionSpec as SdkOptionSpec, ReaderTable as SdkReaderTable, SnapshotTable as SdkSnapshotTable,
-    TableId,
+    Change as SdkChange, ChangeKind, ConnectorError, ConnectorInfo as SdkInfo,
+    ErrorKind as SdkErrorKind, ErrorScope, ReaderTable as SdkReaderTable,
+    SnapshotTable as SdkSnapshotTable, TableId,
 };
 
 #[allow(
@@ -88,153 +84,14 @@ where
     items.into_iter().map(S::try_from).collect()
 }
 
-impl From<&SdkConfig> for Config {
-    fn from(config: &SdkConfig) -> Self {
-        Config {
-            values: config
-                .iter()
-                .map(|(name, value)| (name.to_string(), value.into()))
-                .collect(),
-        }
-    }
-}
-
-impl TryFrom<Config> for SdkConfig {
-    type Error = DecodeError;
-    fn try_from(config: Config) -> Result<Self, DecodeError> {
-        let mut out = SdkConfig::new();
-        for (name, value) in config.values {
-            let value = SdkConfigValue::try_from(value)
-                .map_err(|e| malformed(format!("option {name}: {e}")))?;
-            out.insert(name, value);
-        }
-        Ok(out)
-    }
-}
-
-impl From<&SdkConfigValue> for ConfigValue {
-    fn from(value: &SdkConfigValue) -> Self {
-        use config_value::Kind;
-        let kind = match value {
-            SdkConfigValue::Text(text) => Kind::Text(text.clone()),
-            SdkConfigValue::Int(int) => Kind::Int(*int),
-            SdkConfigValue::Bool(b) => Kind::Bool(*b),
-            SdkConfigValue::Duration(duration) => Kind::Duration(Duration {
-                seconds: duration.as_secs(),
-                nanos: duration.subsec_nanos(),
-            }),
-            SdkConfigValue::Secret(secret) => Kind::Secret(secret.expose().to_vec()),
-            // A value type the protocol cannot carry. The receiver rejects the unset kind.
-            _ => return ConfigValue { kind: None },
-        };
-        ConfigValue { kind: Some(kind) }
-    }
-}
-
-impl TryFrom<ConfigValue> for SdkConfigValue {
-    type Error = DecodeError;
-    fn try_from(value: ConfigValue) -> Result<Self, DecodeError> {
-        use config_value::Kind;
-        Ok(match required(value.kind, "value")? {
-            Kind::Text(text) => SdkConfigValue::Text(text),
-            Kind::Int(int) => SdkConfigValue::Int(int),
-            Kind::Bool(b) => SdkConfigValue::Bool(b),
-            Kind::Duration(Duration { seconds, nanos }) => {
-                if nanos >= 1_000_000_000 {
-                    return Err(malformed(format!("duration nanos {nanos} out of range")));
-                }
-                SdkConfigValue::Duration(time::Duration::new(seconds, nanos))
-            }
-            Kind::Secret(bytes) => SdkConfigValue::Secret(Secret::new(bytes)),
-        })
-    }
-}
-
 impl From<&SdkInfo> for ConnectorInfo {
     fn from(info: &SdkInfo) -> Self {
-        let options = |specs: &[SdkOptionSpec]| specs.iter().map(OptionSpec::from).collect();
         ConnectorInfo {
             name: info.name.clone(),
             version: info.version.clone(),
-            description: info.description.clone(),
             read_only_safe: info.capabilities.read_only_safe,
             prefers_single_replica: info.capabilities.prefers_single_replica,
-            connection_options: options(&info.connection_options),
-            source_options: options(&info.source_options),
-            table_options: options(&info.table_options),
         }
-    }
-}
-
-impl TryFrom<ConnectorInfo> for SdkInfo {
-    type Error = DecodeError;
-    fn try_from(info: ConnectorInfo) -> Result<Self, DecodeError> {
-        let mut capabilities = Capabilities::new();
-        capabilities.read_only_safe = info.read_only_safe;
-        capabilities.prefers_single_replica = info.prefers_single_replica;
-        Ok(SdkInfo {
-            name: info.name,
-            version: info.version,
-            description: info.description,
-            capabilities,
-            connection_options: decode_all(info.connection_options)?,
-            source_options: decode_all(info.source_options)?,
-            table_options: decode_all(info.table_options)?,
-        })
-    }
-}
-
-impl From<&SdkOptionSpec> for OptionSpec {
-    fn from(spec: &SdkOptionSpec) -> Self {
-        let ty = match spec.ty {
-            SdkOptionType::Text => OptionType::Text,
-            SdkOptionType::Int => OptionType::Int,
-            SdkOptionType::Bool => OptionType::Bool,
-            SdkOptionType::Duration => OptionType::Duration,
-            SdkOptionType::Secret => OptionType::Secret,
-            // A type the protocol cannot carry. The receiver rejects it as unknown.
-            _ => OptionType::Unspecified,
-        };
-        OptionSpec {
-            name: spec.name.clone(),
-            r#type: ty.into(),
-            required: spec.required,
-            default_value: spec.default.as_ref().map(ConfigValue::from),
-            alterable: spec.alterable,
-            unsafe_only: spec.unsafe_only,
-            description: spec.description.clone(),
-        }
-    }
-}
-
-impl TryFrom<OptionSpec> for SdkOptionSpec {
-    type Error = DecodeError;
-    fn try_from(spec: OptionSpec) -> Result<Self, DecodeError> {
-        let ty = match OptionType::try_from(spec.r#type) {
-            Ok(OptionType::Text) => SdkOptionType::Text,
-            Ok(OptionType::Int) => SdkOptionType::Int,
-            Ok(OptionType::Bool) => SdkOptionType::Bool,
-            Ok(OptionType::Duration) => SdkOptionType::Duration,
-            Ok(OptionType::Secret) => SdkOptionType::Secret,
-            Ok(OptionType::Unspecified) | Err(_) => {
-                return Err(malformed(format!(
-                    "option {}: unknown type {}",
-                    spec.name, spec.r#type
-                )));
-            }
-        };
-        Ok(SdkOptionSpec {
-            ty,
-            required: spec.required,
-            default: spec
-                .default_value
-                .map(SdkConfigValue::try_from)
-                .transpose()?,
-            alterable: spec.alterable,
-            unsafe_only: spec.unsafe_only,
-            description: spec.description,
-            name: spec.name,
-        })
     }
 }
 
@@ -489,7 +346,6 @@ impl From<&SdkReaderTable> for ReaderTable {
             columns: table.columns.iter().map(Column::from).collect(),
             shape: Some((&table.shape).into()),
             details: Some((&table.details).into()),
-            options: Some((&table.options).into()),
             ingested: table.ingested.clone(),
         }
     }
@@ -511,32 +367,9 @@ impl TryFrom<ReaderTable> for SdkReaderTable {
             columns: desc.columns,
             shape: desc.shape,
             details: desc.details,
-            options: table.options.unwrap_or_default().try_into()?,
+            options: SdkConfig::new(),
         })
     }
-}
-
-impl From<&SdkOpenRequest> for Reader {
-    fn from(request: &SdkOpenRequest) -> Self {
-        Reader {
-            connection: Some((&request.connection).into()),
-            source: Some((&request.source).into()),
-            tables: request.tables.iter().map(ReaderTable::from).collect(),
-        }
-    }
-}
-
-/// Decodes a [`Reader`] into the request that opens it, with the server's `context`.
-pub fn open_request(
-    reader: Reader,
-    context: Arc<dyn ConnectorContext>,
-) -> Result<SdkOpenRequest, DecodeError> {
-    Ok(SdkOpenRequest {
-        context,
-        connection: reader.connection.unwrap_or_default().try_into()?,
-        source: reader.source.unwrap_or_default().try_into()?,
-        tables: decode_all(reader.tables)?,
-    })
 }
 
 impl From<&SdkSnapshotTable> for SnapshotTable {

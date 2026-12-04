@@ -508,16 +508,12 @@ class MemoryConnector(Connector):
         self.store = store
 
     def info(self) -> ConnectorInfo:
-        return ConnectorInfo(
-            name="memory_orders",
-            version="1",
-            description="An in-memory upstream, for examples and tests.",
-        )
+        return ConnectorInfo(name="memory_orders", version="1")
 
-    async def check_connection(self, connection: Config) -> None:
+    async def check_connection(self) -> None:
         pass
 
-    async def discover(self, connection: Config, source: Config) -> Discovery:
+    async def discover(self, config: Config) -> Discovery:
         current = self.store.frontier()
         tables = []
         for table in self.store.tables:
@@ -526,7 +522,7 @@ class MemoryConnector(Connector):
                 tables.append(schema.desc(table))
         return Discovery(tuple(tables))
 
-    async def upstream_frontier(self, connection: Config, source: Config) -> int:
+    async def upstream_frontier(self, config: Config) -> int:
         return self.store.frontier()
 
     async def open(self, request: OpenRequest) -> Reader:

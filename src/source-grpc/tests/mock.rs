@@ -71,12 +71,19 @@ fn invalid(error: impl std::fmt::Display) -> Status {
     Status::invalid_argument(error.to_string())
 }
 
-fn config(config: Option<proto::Config>) -> Result<Config, Status> {
-    config.unwrap_or_default().try_into().map_err(invalid)
-}
-
+/// The request that opens `reader`. The served connectors take no options, so the reader's
+/// `config_json` is dropped.
 fn reader(reader: Option<proto::Reader>) -> Result<OpenRequest, Status> {
-    proto::open_request(reader.unwrap_or_default(), Arc::new(PermissiveContext)).map_err(invalid)
+    let tables = reader.unwrap_or_default().tables.into_iter();
+    Ok(OpenRequest {
+        context: Arc::new(PermissiveContext),
+        connection: Config::new(),
+        source: Config::new(),
+        tables: tables
+            .map(ReaderTable::try_from)
+            .collect::<Result<_, _>>()
+            .map_err(invalid)?,
+    })
 }
 
 fn error(error: Result<(), ConnectorError>) -> Option<proto::Error> {
@@ -238,12 +245,11 @@ impl Service for Served {
 
     async fn check_connection(
         &self,
-        request: Request<proto::CheckConnectionRequest>,
+        _: Request<proto::CheckConnectionRequest>,
     ) -> Result<Response<proto::CheckConnectionResponse>, Status> {
-        let connection = config(request.into_inner().connection)?;
         let result = self
             .connector
-            .check_connection(&PermissiveContext, &connection)
+            .check_connection(&PermissiveContext, &Config::new())
             .await;
         Ok(Response::new(proto::CheckConnectionResponse {
             error: error(result),
@@ -252,13 +258,11 @@ impl Service for Served {
 
     async fn discover(
         &self,
-        request: Request<proto::DiscoverRequest>,
+        _: Request<proto::DiscoverRequest>,
     ) -> Result<Response<proto::DiscoverResponse>, Status> {
-        let request = request.into_inner();
-        let (connection, source) = (config(request.connection)?, config(request.source)?);
         let discovery = self
             .connector
-            .discover(&PermissiveContext, &connection, &source)
+            .discover(&PermissiveContext, &Config::new(), &Config::new())
             .await;
         Ok(Response::new(match discovery {
             Ok(discovery) => proto::DiscoverResponse::from(&discovery),
@@ -271,13 +275,11 @@ impl Service for Served {
 
     async fn upstream_frontier(
         &self,
-        request: Request<proto::UpstreamFrontierRequest>,
+        _: Request<proto::UpstreamFrontierRequest>,
     ) -> Result<Response<proto::UpstreamFrontierResponse>, Status> {
-        let request = request.into_inner();
-        let (connection, source) = (config(request.connection)?, config(request.source)?);
         let result = self
             .connector
-            .upstream_frontier(&PermissiveContext, &connection, &source)
+            .upstream_frontier(&PermissiveContext, &Config::new(), &Config::new())
             .await;
         Ok(Response::new(proto::UpstreamFrontierResponse {
             frontier: result.as_ref().map_or(0, |f| f.0),

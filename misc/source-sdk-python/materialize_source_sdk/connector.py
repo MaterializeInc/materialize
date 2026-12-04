@@ -88,18 +88,18 @@ class Connector(abc.ABC):
         """Describes the connector. It must not change while serving."""
 
     @abc.abstractmethod
-    async def check_connection(self, connection: Config) -> None:
+    async def check_connection(self) -> None:
         """Checks that the upstream is reachable and the credentials work."""
 
     @abc.abstractmethod
-    async def discover(self, connection: Config, source: Config) -> Discovery:
-        """Lists the upstream tables that a source with these options can
+    async def discover(self, config: Config) -> Discovery:
+        """Lists the upstream tables that a source with this `config` can
         ingest, and explains the tables and columns it leaves out. Reject
         upstream configuration the reader cannot handle here, with a hint on
         how to fix it."""
 
     @abc.abstractmethod
-    async def upstream_frontier(self, connection: Config, source: Config) -> int:
+    async def upstream_frontier(self, config: Config) -> int:
         """Returns the upstream's current frontier, as
         `Reader.upstream_frontier` does."""
 

@@ -23,6 +23,10 @@ syntax = "proto3";
 // revision 2. Elements marked "Revision 2" are new in it: a revision 1 peer ignores their fields
 // and never calls their RPCs.
 //
+// Options. The bridge's connection options configure the transport and stay in Materialize. The
+// server receives the source's `CONFIG` option, unchanged, as `config_json`, which is empty when
+// the source does not set it. A server declares no options of its own.
+//
 // Authentication. When the Materialize connection sets `TOKEN`, every call carries
 // `authorization: Bearer <token>`. Servers that require a token must reject calls without it with
 // `UNAUTHENTICATED`.
@@ -101,77 +105,23 @@ message InfoResponse {
   ConnectorInfo info = 2;
 }
 
-// `ConnectorInfo`.
+// The name, version and capabilities of `ConnectorInfo`.
 message ConnectorInfo {
-  reserved 4;
-  reserved "snapshot_mode";
   string name = 1;
   string version = 2;
-  string description = 3;
-  bool read_only_safe = 5;
-  repeated OptionSpec connection_options = 6;
-  repeated OptionSpec source_options = 7;
-  repeated OptionSpec table_options = 8;
+  bool read_only_safe = 3;
   // Revision 2. Under revision 1, Materialize assumes true.
-  bool prefers_single_replica = 9;
+  bool prefers_single_replica = 4;
 }
 
-message OptionSpec {
-  string name = 1;
-  OptionType type = 2;
-  bool required = 3;
-  // Unset when the option has no default.
-  ConfigValue default_value = 4;
-  bool alterable = 5;
-  bool unsafe_only = 6;
-  string description = 7;
-}
-
-enum OptionType {
-  OPTION_TYPE_UNSPECIFIED = 0;
-  OPTION_TYPE_TEXT = 1;
-  OPTION_TYPE_INT = 2;
-  OPTION_TYPE_BOOL = 3;
-  OPTION_TYPE_DURATION = 4;
-  OPTION_TYPE_SECRET = 5;
-  reserved 6;
-  reserved "OPTION_TYPE_GCP_CONNECTION";
-}
-
-// The options of one scope, keyed by option name. Secrets travel in clear inside the channel, which
-// is why Materialize requires TLS outside unsafe mode.
-message Config {
-  map<string, ConfigValue> values = 1;
-}
-
-message ConfigValue {
-  reserved 6;
-  reserved "gcp_connection";
-  oneof kind {
-    string text = 1;
-    int64 int = 2;
-    bool bool = 3;
-    Duration duration = 4;
-    bytes secret = 5;
-  }
-}
-
-message Duration {
-  uint64 seconds = 1;
-  uint32 nanos = 2;
-}
-
-message CheckConnectionRequest {
-  Config connection = 1;
-}
+message CheckConnectionRequest {}
 
 message CheckConnectionResponse {
   Error error = 1;
 }
 
 message DiscoverRequest {
-  Config connection = 1;
-  Config source = 2;
+  string config_json = 1;
 }
 
 message DiscoverResponse {
@@ -199,8 +149,7 @@ message UnavailableTable {
 }
 
 message UpstreamFrontierRequest {
-  Config connection = 1;
-  Config source = 2;
+  string config_json = 1;
 }
 
 message UpstreamFrontierResponse {
@@ -211,9 +160,8 @@ message UpstreamFrontierResponse {
 
 // A reader: `OpenRequest` of the SDK. Every data-plane request carries it.
 message Reader {
-  Config connection = 1;
-  Config source = 2;
-  repeated ReaderTable tables = 3;
+  string config_json = 1;
+  repeated ReaderTable tables = 2;
 }
 
 message OpenRequest {
@@ -450,9 +398,8 @@ message ReaderTable {
   repeated Column columns = 3;
   ChangeShape shape = 4;
   Details details = 5;
-  Config options = 6;
   // `ReaderTable::ingested`. Revision 2.
-  repeated string ingested = 7;
+  repeated string ingested = 6;
 }
 
 message Change {
