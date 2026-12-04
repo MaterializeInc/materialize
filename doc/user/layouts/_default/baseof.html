@@ -82,8 +82,7 @@ Apache License, Version 2.0. */}}
         {{ partial "footer.html" . }}
       </main>
 
-      {{- /* The home page has no "On this page" list, so it gives the column to the content. */}}
-      {{ if not .IsHome }}{{ partial "toc.html" . }}{{ end }}
+      {{ partial "toc.html" . }}
     </div>
     {{ end }}
 
