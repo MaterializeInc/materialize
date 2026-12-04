@@ -14,9 +14,7 @@ use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use google_cloud_gax::error::rpc::Code;
-use mz_source_sdk::catalog::{
-    ChangeShape, Details, Discovery, ExcludedColumn, TableDesc, TableRef, UnavailableTable,
-};
+use mz_source_sdk::catalog::{ChangeShape, Details, Discovery, TableDesc};
 use mz_source_sdk::config::{Config, Secret};
 use mz_source_sdk::reader::{
     Change, ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd, TableId,
@@ -192,24 +190,15 @@ impl SourceConnector for SpannerConnector {
         let stream: &str = source.get(CHANGE_STREAM)?;
         let discovered = client.discover_tables(stream).await.map_err(ddl_error)?;
         let dialect = client.dialect();
-        let mut discovery = Discovery::default();
+        let mut discovery = Discovery {
+            unavailable: discovered.unavailable,
+            ..Discovery::default()
+        };
         for table in discovered.tables {
-            let desc = table_desc(dialect, table.schema, discovered.at);
+            discovery.excluded_columns.extend(table.excluded_columns);
             discovery
-                .excluded_columns
-                .extend(table.excluded_columns.into_iter().map(|c| ExcludedColumn {
-                    table: desc.reference.clone(),
-                    column: c.name,
-                    reason: c.reason,
-                }));
-            discovery.tables.push(desc);
-        }
-        for table in discovered.unavailable {
-            discovery.unavailable.push(UnavailableTable {
-                reference: table_ref(&table.reference[0], &table.reference[1]),
-                reason: table.reason,
-                hint: table.hint,
-            });
+                .tables
+                .push(table_desc(dialect, table.schema, discovered.at));
         }
         Ok(discovery)
     }
@@ -307,27 +296,15 @@ impl TableDetails {
     }
 }
 
-/// The reference of table `table` in schema `schema`. PostgreSQL dialect
-/// tables keep `public`, so that a reference to `public.t` resolves as it
-/// would in PostgreSQL.
-fn table_ref(schema: &str, table: &str) -> TableRef {
-    match schema {
-        "" => TableRef(vec![table.to_string()]),
-        _ => TableRef(vec![schema.to_string(), table.to_string()]),
-    }
-}
-
 fn table_desc(dialect: Dialect, schema: TableSchema, discovered_at: Option<Offset>) -> TableDesc {
-    let (schema_name, table_name) = (schema.schema_name(), schema.table_name());
-    let reference = table_ref(schema_name, table_name);
     let details = TableDetails {
         dialect,
-        schema: schema_name.to_string(),
-        table: table_name.to_string(),
+        schema: schema.schema_name().to_string(),
+        table: schema.table_name().to_string(),
         discovered_at: discovered_at.map(|at| at.0),
     };
     TableDesc {
-        reference,
+        reference: schema.table_ref(),
         details: details.encode(),
         columns: schema.columns,
         shape: ChangeShape::Upsert { key: schema.key },
@@ -712,7 +689,7 @@ impl SourceReader for SpannerReader {
 
 #[cfg(test)]
 mod tests {
-    use mz_source_sdk::catalog::Column;
+    use mz_source_sdk::catalog::{Column, TableRef};
     use mz_source_sdk::config::ConfigValue;
     use mz_source_sdk::types::DataType;
 

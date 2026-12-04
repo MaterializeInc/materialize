@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use mz_source_sdk::Offset;
-use mz_source_sdk::catalog::Column;
+use mz_source_sdk::catalog::{Column, ExcludedColumn, UnavailableTable};
 
 use crate::change_stream;
 use crate::client::{Dialect, SpannerClient};
@@ -35,22 +35,6 @@ const SYSTEM_SCHEMAS: &str =
 pub(crate) struct DiscoveredTable {
     pub(crate) schema: TableSchema,
     pub(crate) excluded_columns: Vec<ExcludedColumn>,
-}
-
-/// A column left out of a [`DiscoveredTable`]'s schema.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExcludedColumn {
-    pub(crate) name: String,
-    pub(crate) reason: String,
-}
-
-/// A user table that cannot be ingested.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UnavailableTable {
-    /// `[schema, table]`, as in [`TableSchema::reference`].
-    pub(crate) reference: Vec<String>,
-    pub(crate) reason: String,
-    pub(crate) hint: Option<String>,
 }
 
 /// The user tables of a database, split by whether they can be ingested.
@@ -212,14 +196,15 @@ impl SpannerClient {
                         unsupported_key = Some((c.str(2).to_string(), spanner_type));
                     }
                     table.excluded_columns.push(ExcludedColumn {
-                        name: c.str(2).to_string(),
+                        table: table.schema.table_ref(),
+                        column: c.str(2).to_string(),
                         reason,
                     });
                 }
             }
             if let Some((column, ty)) = unsupported_key {
                 out.unavailable.push(UnavailableTable {
-                    reference: vec![id.0.clone(), id.1.clone()],
+                    reference: table.schema.table_ref(),
                     reason: format!(
                         "its primary key column {column} has type {ty}, which is not supported"
                     ),
@@ -286,7 +271,7 @@ impl SpannerClient {
             let (schema, name) = (table.schema.schema_name(), table.schema.table_name());
             if !info.tracks_table(schema, name) {
                 out.unavailable.push(UnavailableTable {
-                    reference: table.schema.reference.clone(),
+                    reference: table.schema.table_ref(),
                     reason: format!("change stream {stream} does not track it"),
                     hint: Some(format!(
                         "Run {}, then create the table again.",
@@ -306,7 +291,8 @@ impl SpannerClient {
                     kept.columns.push(column.clone());
                 } else {
                     table.excluded_columns.push(ExcludedColumn {
-                        name: column.name.clone(),
+                        table: table.schema.table_ref(),
+                        column: column.name.clone(),
                         reason: format!("change stream {stream} does not track it"),
                     });
                 }

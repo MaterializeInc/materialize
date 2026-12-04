@@ -22,7 +22,7 @@ use std::fmt;
 use base64::Engine;
 use chrono::{DateTime, Datelike, NaiveDate};
 use mz_source_sdk::Offset;
-use mz_source_sdk::catalog::Column;
+use mz_source_sdk::catalog::{Column, TableRef};
 use mz_source_sdk::types::{DataType, Date, Timestamp, Value};
 use serde::Deserialize;
 use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
@@ -98,6 +98,16 @@ impl TableSchema {
 
     pub(crate) fn table_name(&self) -> &str {
         self.reference.get(1).map(String::as_str).unwrap_or("")
+    }
+
+    /// The table's reference in Materialize. PostgreSQL dialect tables keep
+    /// `public`, so that a reference to `public.t` resolves as it would in
+    /// PostgreSQL.
+    pub(crate) fn table_ref(&self) -> TableRef {
+        match self.schema_name() {
+            "" => TableRef(vec![self.table_name().to_string()]),
+            schema => TableRef(vec![schema.to_string(), self.table_name().to_string()]),
+        }
     }
 
     /// The name change records use for this table: `table` for the default
