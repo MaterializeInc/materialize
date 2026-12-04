@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 20 1280 545" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" role="img" aria-labelledby="t">
+  <title id="t">Live search index architecture: Postgres tables flow through CDC into Materialize source tables and a product_search materialized view. A Kafka sink pushes each change with its before and after values to a topic. Kafka Connect runs perfect-embedding, which embeds only changed text, and the OpenSearch connector upserts or deletes documents. Apps and agents run hybrid searches against OpenSearch and write changes back to Postgres.</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9c4dc"/>
+    </marker>
+    <marker id="am" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d14be0"/>
+    </marker>
+    <g id="tbl">
+      <rect width="30" height="30" rx="5" fill="#3a3650"/>
+      <path d="M8 8 H22 V22 H8 Z M8 13 H22 M15 13 V22" fill="none" stroke="#f2f0fa" stroke-width="2.2"/>
+    </g>
+  </defs>
+  <rect width="1280" height="640" fill="#14121f"/>
+
+  <!-- Source systems -->
+  <rect x="40" y="170" width="160" height="300" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="120" y="202" fill="#f2f0fa" font-size="16" text-anchor="middle" letter-spacing="1">POSTGRES</text>
+  <g font-size="15" fill="#f2f0fa" text-anchor="middle">
+    <rect x="62" y="222" width="116" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="120" y="244">products</text>
+    <rect x="62" y="264" width="116" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="120" y="286">brands</text>
+    <rect x="62" y="306" width="116" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="120" y="328">prices</text>
+    <rect x="62" y="348" width="116" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="120" y="370">inventory</text>
+    <rect x="62" y="390" width="116" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="120" y="412">reviews</text>
+  </g>
+  <text x="120" y="452" fill="#c9c4dc" font-size="13" text-anchor="middle">SYSTEM OF RECORD</text>
+
+  <!-- CDC arrow -->
+  <path d="M200 320 H262" stroke="#c9c4dc" stroke-width="1.5" stroke-dasharray="6 5" fill="none" marker-end="url(#a)"/>
+  <text x="231" y="308" fill="#c9c4dc" font-size="14" text-anchor="middle">CDC</text>
+
+  <!-- Materialize -->
+  <rect x="270" y="130" width="400" height="400" rx="14" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="470" y="166" fill="#f2f0fa" font-size="18" text-anchor="middle" letter-spacing="2">MATERIALIZE</text>
+  <g font-family="ui-sans-serif, system-ui, -apple-system, Helvetica, Arial, sans-serif" font-size="14" fill="#a8a4b8" text-anchor="middle">
+    <text x="355" y="198">Sources</text>
+    <text x="355" y="214">(tables from CDC)</text>
+    <text x="560" y="198">Search document</text>
+    <text x="560" y="214">(materialized view)</text>
+  </g>
+  <rect x="295" y="228" width="120" height="196" rx="8" fill="none" stroke="#6d4fd8" stroke-width="1.5"/>
+  <g font-size="13" fill="#f2f0fa" text-anchor="middle">
+    <use href="#tbl" x="340" y="242"/><text x="355" y="287">products</text>
+    <use href="#tbl" x="340" y="306"/><text x="355" y="351">prices, ...</text>
+  </g>
+  <rect x="480" y="228" width="160" height="196" rx="8" fill="none" stroke="#b52bc9" stroke-width="1.5"/>
+  <g font-size="13" fill="#f2f0fa" text-anchor="middle">
+    <use href="#tbl" x="545" y="262"/><text x="560" y="307">product_search</text>
+    <text x="560" y="330" fill="#a8a4b8">content (text)</text>
+    <text x="560" y="348" fill="#a8a4b8">price, in_stock,</text>
+    <text x="560" y="366" fill="#a8a4b8">rating, ...</text>
+  </g>
+  <g stroke="#c9c4dc" stroke-width="1.2" stroke-dasharray="4 4" fill="none" marker-end="url(#a)">
+    <path d="M415 300 C445 300 445 277 541 277"/>
+  </g>
+  <rect x="295" y="436" width="345" height="26" rx="6" fill="#2a1830" stroke="#b52bc9"/>
+  <text x="467" y="453" fill="#f2f0fa" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">Incrementally maintained as Postgres changes</text>
+  <rect x="500" y="478" width="120" height="36" rx="6" fill="#2a2739" stroke="#8b86a3"/>
+  <text x="560" y="501" fill="#f2f0fa" font-size="14" text-anchor="middle" letter-spacing="1">KAFKA SINK</text>
+  <path d="M560 424 V474" stroke="#d14be0" stroke-width="1.5" fill="none" marker-end="url(#am)"/>
+
+  <!-- Kafka topic -->
+  <path d="M620 496 H722" stroke="#d14be0" stroke-width="1.5" fill="none" marker-end="url(#am)"/>
+  <text x="672" y="486" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">before/after</text>
+  <rect x="730" y="462" width="150" height="68" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="805" y="490" fill="#f2f0fa" font-size="16" text-anchor="middle" letter-spacing="1">KAFKA</text>
+  <text x="805" y="510" fill="#a8a4b8" font-size="12" text-anchor="middle">product_search_v1</text>
+
+  <!-- Kafka Connect -->
+  <path d="M805 462 V392" stroke="#d14be0" stroke-width="1.5" fill="none" marker-end="url(#am)"/>
+  <rect x="720" y="230" width="170" height="156" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="805" y="260" fill="#f2f0fa" font-size="15" text-anchor="middle" letter-spacing="1">KAFKA CONNECT</text>
+  <rect x="736" y="276" width="138" height="44" rx="6" fill="#2a1830" stroke="#b52bc9"/>
+  <text x="805" y="295" fill="#f2f0fa" font-size="12" text-anchor="middle">perfect-embedding</text>
+  <text x="805" y="311" fill="#a8a4b8" font-size="11" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">embed changed text only</text>
+  <rect x="736" y="328" width="138" height="44" rx="6" fill="#2a2739" stroke="#8b86a3"/>
+  <text x="805" y="347" fill="#f2f0fa" font-size="12" text-anchor="middle">OpenSearch</text>
+  <text x="805" y="363" fill="#a8a4b8" font-size="11" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">connector</text>
+
+  <!-- OpenSearch -->
+  <path d="M890 350 H952" stroke="#d14be0" stroke-width="1.5" fill="none" marker-end="url(#am)"/>
+  <text x="921" y="340" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">upsert</text>
+  <rect x="960" y="290" width="150" height="120" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="1035" y="322" fill="#f2f0fa" font-size="15" text-anchor="middle" letter-spacing="1">OPENSEARCH</text>
+  <g font-size="12" fill="#a8a4b8" text-anchor="middle" font-family="ui-sans-serif, system-ui, Helvetica, Arial, sans-serif">
+    <text x="1035" y="348">BM25 + vectors</text>
+    <text x="1035" y="366">alias: products</text>
+  </g>
+
+  <!-- Apps and agents -->
+  <rect x="1150" y="300" width="110" height="100" rx="10" fill="#1c1a29" stroke="#b52bc9" stroke-width="1.5"/>
+  <text x="1205" y="340" fill="#f2f0fa" font-size="14" text-anchor="middle" letter-spacing="1">APPS &amp;</text>
+  <text x="1205" y="360" fill="#f2f0fa" font-size="14" text-anchor="middle" letter-spacing="1">AGENTS</text>
+  <path d="M1146 350 H1114" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <text x="1205" y="422" fill="#c9c4dc" font-size="13" text-anchor="middle">hybrid search</text>
+
+  <!-- Write back -->
+  <path d="M1205 300 V70 H120 V162" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <text x="660" y="60" fill="#c9c4dc" font-size="14" text-anchor="middle">act: write to the system of record, and the change is searchable moments later</text>
+</svg>
