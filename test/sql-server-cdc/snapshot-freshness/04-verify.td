@@ -20,11 +20,14 @@
 > SELECT * FROM t_before
 1
 2
+3
+4
 
 > SELECT * FROM t_alongside
 10
 20
 30
+40
 
 > SELECT s.name, bool_and(u.snapshot_committed)
   FROM mz_internal.mz_source_statuses s

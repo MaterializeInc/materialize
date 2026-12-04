@@ -454,15 +454,17 @@ def workflow_snapshot_freshness(c: Composition) -> None:
     """Test that already hydrated tables of a SQL Server source keep ingesting
     CDC while a newly added table's snapshot runs, and that a table added
     alongside completes its own snapshot without waiting. The new table's
-    snapshot is held with the sql_server_snapshot_pause failpoint."""
+    snapshot is held with the sql_server_snapshot_pause failpoint. The held
+    table is also dropped and added again while its snapshot is held."""
 
     with _snapshot_freshness(c, "sql_server_snapshot_pause=return(t_paused)") as args:
+        c.run_testdrive_files(*args, "snapshot-freshness/03-drop-held.td")
         with c.override(
             # turn off the failpoint
             Clusterd(name="clusterd1", workers=4)
         ):
             c.up("clusterd1")
-            c.run_testdrive_files(*args, "snapshot-freshness/03-verify.td")
+            c.run_testdrive_files(*args, "snapshot-freshness/04-verify.td")
 
 
 def workflow_snapshot_freshness_release(c: Composition) -> None:
@@ -482,7 +484,7 @@ def workflow_snapshot_freshness_release(c: Composition) -> None:
         # the frontier to pass the ceiling the sink committed ahead of it.
         Testdrive(default_timeout="180s"),
     ) as args:
-        c.run_testdrive_files(*args, "snapshot-freshness/04-release.td")
+        c.run_testdrive_files(*args, "snapshot-freshness/05-release.td")
 
 
 def workflow_large_scale(c: Composition, parser: WorkflowArgumentParser) -> None:
