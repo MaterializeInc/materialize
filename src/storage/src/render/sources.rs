@@ -603,7 +603,7 @@ fn upsert_commands<'scope, T: Timestamp, FromTime: Timestamp>(
                 UpsertStyle::FullRow => match row.iter().next().unwrap() {
                     Datum::List(full_row) => {
                         let mut packer = row_buf.packer();
-                        packer.extend(full_row.iter());
+                        packer.extend_by_list(full_row);
                         packer.extend_by_row(&metadata);
                         Some(Ok(row_buf.clone()))
                     }
