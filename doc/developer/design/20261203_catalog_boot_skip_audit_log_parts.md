@@ -36,6 +36,27 @@ The same snapshot also runs in the read-only boot, in every preflight DDL
 check, and in the takeover. In env A each of these paid about 34s, read from
 the `mz_catalog_snapshot_latency_seconds` histogram.
 
+The audit log costs more than the snapshot. Env A's v26.51 to v26.53 cutover
+(Dec 3, 2026) was down for about 106s, from fencing the old deployment to
+serving SQL, and about 64s of it scales with the audit log:
+
+| Step | Time | Scales with the audit log |
+|------|-----:|---------------------------|
+| Takeover, after fencing the old deployment | 10.5s | yes |
+| Halt and restart | 1.5s | no |
+| Leader boot: catalog init (snapshot 37.7s, apply updates 5.4s) | 43.4s | yes |
+| Leader boot: durable catalog open | 10.2s | yes |
+| Leader boot: coordinator catalog open | 19.5s | no |
+| Leader boot: storage collections init | 16.4s | no |
+| Leader boot: other steps | 4.2s | no |
+
+Durable catalog open partitions out and drops the audit-log rows of the
+snapshot. Across the largest production environments it grows by about 1
+microsecond per audit-log entry: 10.2s at 9.7M entries, 2.4s at 2.9M, 0.3s at
+0.48M. The takeover runs the same open right after it fences the old
+deployment, which is why 9.1s of its 10.5s pass before the catalog upgrade
+starts.
+
 ## Success Criteria
 
 * The catalog snapshot at boot fetches only the parts at the edges of the
@@ -206,11 +227,14 @@ in all.
 | compacted | 28 (26) | 637,736 of 9,716,949 | 45.8s | 3.2s |
 
 Projected effect, not measured in production. The production-scale run
-fetches 2 of 28 parts and cuts catalog init by 93%. At that ratio env A's
-leader-boot snapshot would drop from 34.2s to about 2.5s, shortening its
-cutover by about 30s of 99s. Envs B and C fill about 5 and 4 parts and save a
-few seconds. Env D fits in one part and saves nothing. The read-only boot,
-each preflight DDL check and the takeover get the same saving.
+fetches 2 of 28 parts and cuts catalog init by 93%. Durable catalog open and
+the takeover's first 9.1s only drop the audit-log rows that were fetched, so
+they shrink by the same ratio. For env A's Dec 3 cutover this projects catalog
+init from 43.4s to about 3s, durable catalog open from 10.2s to about 0.7s and
+the takeover from 10.5s to about 2s: about 58s off 106s of downtime. Envs B and C fill
+about 5 and 4 parts and save a few seconds. Env D fits in one part and saves
+nothing. The read-only boot and each preflight DDL check save the same share of
+their snapshot.
 
 ## Testing
 
