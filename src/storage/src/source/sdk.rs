@@ -234,7 +234,7 @@ impl SourceRender for SdkSourceConnection {
                 // Upsert rehydration must finish before new data arrives.
                 start_signal.await;
 
-                let (events, event_rx) = Events::channel();
+                let (events, event_rx) = Events::channel(export_count);
                 let (probe_tx, probe_rx) = watch::channel(None);
                 let (committed_tx, committed_rx) = watch::channel(None);
                 let stream_from = tables.iter().map(|t| t.threshold).min();

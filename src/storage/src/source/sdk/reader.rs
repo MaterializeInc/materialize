@@ -20,11 +20,11 @@
 //! key within an offset, which the upsert operator could not order because the changes share a
 //! time. One offset's buffered changes are bounded by `storage_source_sdk_max_offset_bytes`.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -102,21 +102,19 @@ pub(super) struct Events {
     tx: mpsc::UnboundedSender<Envelope>,
     in_flight: Arc<Semaphore>,
     running: AtomicBool,
-    sealed: Mutex<BTreeSet<usize>>,
-    /// Whether `sealed` is not empty, which spares the per-change check the lock until an export
-    /// is sealed.
-    any_sealed: AtomicBool,
+    /// Whether each export, by output index, has ended.
+    sealed: Box<[AtomicBool]>,
 }
 
 impl Events {
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<Envelope>) {
+    /// The channel of a source with `outputs` exports.
+    pub fn channel(outputs: usize) -> (Self, mpsc::UnboundedReceiver<Envelope>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let events = Events {
             tx,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BYTES)),
             running: AtomicBool::new(false),
-            sealed: Mutex::new(BTreeSet::new()),
-            any_sealed: AtomicBool::new(false),
+            sealed: (0..outputs).map(|_| AtomicBool::new(false)).collect(),
         };
         (events, rx)
     }
@@ -164,9 +162,7 @@ impl Events {
 
     /// Ends the export at `output` with `error` unless it has already ended.
     fn seal(&self, output: usize, offset: MzOffset, error: &ConnectorError) {
-        let newly_sealed = self.sealed.lock().expect("lock poisoned").insert(output);
-        self.any_sealed.store(true, Ordering::Relaxed);
-        if newly_sealed {
+        if !self.sealed[output].swap(true, Ordering::Relaxed) {
             let message = match error.detail() {
                 Some(detail) => format!("{}: {detail}", error.message()),
                 None => error.message().to_string(),
@@ -180,8 +176,7 @@ impl Events {
     }
 
     fn is_sealed(&self, output: usize) -> bool {
-        self.any_sealed.load(Ordering::Relaxed)
-            && self.sealed.lock().expect("lock poisoned").contains(&output)
+        self.sealed[output].load(Ordering::Relaxed)
     }
 }
 

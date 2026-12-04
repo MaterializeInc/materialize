@@ -448,7 +448,7 @@ fn bench_sdk_steps() {
             });
             let writer = measure(|| {
                 let mut watch = Stopwatch::default();
-                let (events, mut rx) = Events::channel();
+                let (events, mut rx) = Events::channel(1);
                 let mut snapshot = SnapshotOut::new(snapshot_checker(), &tables, &events);
                 let mut stream =
                     ChangeOut::new(&reader_tables, Offset(1), &tables, &events, usize::MAX);
@@ -623,7 +623,7 @@ async fn bench_reader_task() {
                 let start = Instant::now();
                 let mut harness = Harness::start_with(
                     Box::new(connector),
-                    Events::channel(),
+                    Events::channel(1),
                     usize::MAX,
                     vec![mode.plan(shape)],
                 );

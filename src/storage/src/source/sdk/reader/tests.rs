@@ -9,6 +9,9 @@
 
 //! Runs the reader task against the SDK's mock connector, without timely.
 
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
 use mz_ore::now::SYSTEM_TIME;
 use mz_repr::Datum;
 use mz_source_sdk::ConnectorInfo;
@@ -115,7 +118,12 @@ impl Harness {
         if let Some(fault) = fault {
             connector = connector.with_fault(fault);
         }
-        Self::start_with(Box::new(connector), Events::channel(), 1 << 30, tables)
+        Self::start_with(
+            Box::new(connector),
+            Events::channel(tables.len()),
+            1 << 30,
+            tables,
+        )
     }
 
     fn start_with(
@@ -480,7 +488,7 @@ async fn definite_error_mid_flush_sends_no_offset_twice() {
         plan(2, upsert_table(), Offset(1), true),
     ];
     // Leave room for output 0's change at `AT`, but not for output 1's.
-    let (events, rx) = Events::channel();
+    let (events, rx) = Events::channel(3);
     let held = Arc::clone(&events.in_flight)
         .acquire_many_owned(u32::try_from(MAX_IN_FLIGHT_BYTES - (64 << 10)).unwrap())
         .await
@@ -529,7 +537,7 @@ async fn replaced_upserts_do_not_count_toward_the_offset_limit() {
     let at = upstream.commit(&changes).unwrap();
     let tables = vec![plan(0, upsert_table(), from, false)];
     let connector = Box::new(MockConnector::new(upstream.clone()));
-    let mut harness = Harness::start_with(connector, Events::channel(), 1024, tables);
+    let mut harness = Harness::start_with(connector, Events::channel(1), 1024, tables);
 
     let events = harness
         .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > at.0))
@@ -588,7 +596,7 @@ async fn oversized_offset_stalls_the_source() {
     let at = upstream.commit(&large).unwrap();
     let tables = vec![plan(0, upsert_table(), from, false)];
     let connector = Box::new(MockConnector::new(upstream.clone()));
-    let mut harness = Harness::start_with(connector, Events::channel(), 1024, tables);
+    let mut harness = Harness::start_with(connector, Events::channel(1), 1024, tables);
 
     let events = harness.until(|e| matches!(e, Event::Failed(_))).await;
     let Some(Event::Failed(SdkError::Transient(error))) = events.last() else {
@@ -714,7 +722,7 @@ fn flaky_probes(failures: u32) -> Harness {
         failures,
     };
     let tables = vec![plan(0, upsert_table(), Offset(1), true)];
-    Harness::start_with(Box::new(connector), Events::channel(), 1 << 30, tables)
+    Harness::start_with(Box::new(connector), Events::channel(1), 1 << 30, tables)
 }
 
 #[mz_ore::test(tokio::test)]
