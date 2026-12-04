@@ -70,12 +70,13 @@ fn validate_rejects_inconsistent_options() {
         OptionSpec::new("PROJECT", OptionType::Text, ""),
     ];
     let required_with_default = vec![
-        OptionSpec::new("PORT", OptionType::Int, "")
+        OptionSpec::new("RETRIES", OptionType::Int, "")
             .required()
             .default(ConfigValue::Int(1)),
     ];
-    let wrong_default_type =
-        vec![OptionSpec::new("PORT", OptionType::Int, "").default(ConfigValue::Text("1".into()))];
+    let wrong_default_type = vec![
+        OptionSpec::new("RETRIES", OptionType::Int, "").default(ConfigValue::Text("1".into())),
+    ];
     let secret_default = vec![
         OptionSpec::new("KEY", OptionType::Secret, "")
             .default(ConfigValue::Secret(Secret::new(vec![1]))),
@@ -88,6 +89,32 @@ fn validate_rejects_inconsistent_options() {
     ] {
         assert!(info(options).validate().is_err());
     }
+}
+
+#[test] // allow(test-attribute)
+fn validate_rejects_names_materialize_interprets() {
+    for name in ["DETAILS", "TEXT COLUMNS", "EXCLUDE COLUMNS"] {
+        let options = vec![OptionSpec::new(name, OptionType::Text, "")];
+        let error = info(options).validate().unwrap_err();
+        assert!(error.contains("reserved"), "{name}: {error}");
+    }
+}
+
+#[test] // allow(test-attribute)
+fn validate_keeps_endpoint_options_unsafe_only() {
+    for name in ["HOST", "EMULATOR HOST", "URL", "BOOTSTRAP SERVERS", "PORT"] {
+        let options = vec![OptionSpec::new(name, OptionType::Text, "")];
+        let error = info(options).validate().unwrap_err();
+        assert!(
+            error.contains("names a network endpoint"),
+            "{name}: {error}"
+        );
+        let options = vec![OptionSpec::new(name, OptionType::Text, "").unsafe_only()];
+        assert_eq!(info(options).validate(), Ok(()), "{name}");
+    }
+    // Whole words decide, so a name that merely contains one is no endpoint.
+    let options = vec![OptionSpec::new("GHOST TABLES", OptionType::Bool, "")];
+    assert_eq!(info(options).validate(), Ok(()));
 }
 
 #[test] // allow(test-attribute)

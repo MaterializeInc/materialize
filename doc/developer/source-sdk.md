@@ -102,7 +102,7 @@ Write the harness first. Every later step is then test-driven.
   `EXCLUDE COLUMNS` are reserved.
 - Credentials are `OptionType::Secret`.
 - An option whose name contains `ADDRESS`, `BROKER`, `ENDPOINT`, `HOST`, `PORT`, `SERVER`, `URI`
-  or `URL` (or a plural) must be `.unsafe_only()`, and a registry test fails otherwise.
+  or `URL` (or a plural) must be `.unsafe_only()`, and the conformance suite fails otherwise.
   Materialize cannot yet vet an endpoint a user supplies, so only test endpoints are options, and
   the connector derives its production endpoint from the others. Do not rename an option to get
   around the rule. A connector that needs a user-supplied endpoint needs an endpoint option type
@@ -231,7 +231,8 @@ Write the harness first. Every later step is then test-driven.
 |---|---|---|
 | `bin/lint-cargo --lint source-connectors` | `bin/lint` (`check-cargo.sh`) | A connector or the SDK depending on a workspace crate other than `mz-source-sdk` (any section, including target-specific). Connectors may use `mz-build-tools` in `[build-dependencies]` to find `protoc`. `testkit` outside `[dev-dependencies]`. Dev features beyond `testkit`. No test calling `conformance::run_all` or `run`. A registered connector without a crate |
 | `bin/new-source` | scaffolding | Invalid, reserved and taken names |
-| `ConnectorInfo::validate`, `mz_source_connectors::validate` | `cargo test -p mz-source-connectors` | Invalid names, duplicate or reserved options, a required option with a default, a default of the wrong type, an endpoint option that is not unsafe-only, duplicate or keyword connector names |
+| `ConnectorInfo::validate` | the conformance suite, and `cargo test -p mz-source-connectors` | Invalid names, duplicate or reserved options, a required option with a default, a default of the wrong type, an endpoint option that is not unsafe-only |
+| `mz_source_connectors::validate` | `cargo test -p mz-source-connectors` | Duplicate or keyword connector names |
 | Golden files, generated option docs | `cargo test -p mz-source-connectors` | Removed, retyped or newly required options, changed type mappings and `DETAILS` encodings, option docs that differ from the specs |
 | `mz_source_sdk::validate` | the adapter at runtime, and the kit | Offset 0, decreasing offsets or progress, changes below progress, unknown tables, change kinds the shape does not accept, row and key arity and types, nulls in non-nullable columns, snapshot order and frontier, ingested columns out of order or without the key |
 | Conformance kit | `cargo test -p mz-source-<name>` | Options planning rejects, wrong snapshots, duplicate snapshot keys, gaps, duplicates, torn transactions, nondeterminism, broken resume and retry, a stream that closes a live upstream, tie order, schema-change and dropped-table handling, a `read_table` that disagrees with the applied mutations, required checks that were skipped |

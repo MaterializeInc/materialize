@@ -13,6 +13,20 @@ use std::collections::BTreeSet;
 
 use crate::config::ConfigValue;
 
+/// Option names that Materialize itself interprets in source statements.
+const RESERVED_OPTION_NAMES: &[&str] = &["DETAILS", "TEXT COLUMNS", "EXCLUDE COLUMNS"];
+
+/// Words in an option name that mark it as naming a network endpoint.
+///
+/// NOTE: Materialize cannot check that a connector passes an endpoint option through
+/// `ConnectorContext::check_address`, so a connector that skipped it would let SQL users reach
+/// internal addresses, such as a cloud metadata service. Until an option type lets Materialize
+/// vet endpoints itself, [`ConnectorInfo::validate`] keeps such options unsafe-only.
+const ENDPOINT_WORDS: &[&str] = &[
+    "ADDRESS", "BROKER", "BROKERS", "ENDPOINT", "HOST", "HOSTS", "PORT", "SERVER", "SERVERS",
+    "URI", "URL",
+];
+
 /// What Materialize needs to know about a connector before calling it.
 #[derive(Clone, Debug)]
 pub struct ConnectorInfo {
@@ -38,8 +52,10 @@ impl ConnectorInfo {
         }
     }
 
-    /// Checks that the description is well formed. Materialize refuses to register a connector
-    /// that fails this check.
+    /// Checks that the description is well formed: valid and unique names, no option name that
+    /// Materialize interprets itself, consistent defaults, and no endpoint option outside unsafe
+    /// mode. The conformance suite and a test of the connector list in `mz-source-connectors` run
+    /// it.
     pub fn validate(&self) -> Result<(), String> {
         if !is_connector_name(&self.name) {
             return Err(format!("invalid connector name {:?}", self.name));
@@ -53,6 +69,18 @@ impl ConnectorInfo {
                 }
                 if !names.insert(name.as_str()) {
                     return Err(format!("duplicate {scope:?} option {name}"));
+                }
+                if RESERVED_OPTION_NAMES.contains(&name.as_str()) {
+                    return Err(format!(
+                        "{scope:?} option {name} is reserved for Materialize"
+                    ));
+                }
+                let names_endpoint = name.split(' ').any(|word| ENDPOINT_WORDS.contains(&word));
+                if names_endpoint && !spec.unsafe_only {
+                    return Err(format!(
+                        "option {name} names a network endpoint, so it must be unsafe-only until \
+                         Materialize vets endpoint options"
+                    ));
                 }
                 if spec.required && spec.default.is_some() {
                     return Err(format!("required option {name} has a default"));

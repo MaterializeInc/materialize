@@ -573,10 +573,10 @@ An explicit static list in the `mz_dyncfgs::all_dyncfgs` style. `inventory` or `
 connector being linked into one binary but not the other (`src/dyncfgs/src/lib.rs:20-26`), and
 environmentd plans what clusterd renders. Each binary installs the list in
 `mz_source_sdk::registry` at startup. A lookup before that panics, because an empty registry would
-report every stored object's connector as unknown. A unit test runs `ConnectorInfo::validate` plus
-the Materialize-level checks in `mz_source_connectors::validate`: unique names, no keyword
-collisions, no reserved option names (`DETAILS`, `TEXT COLUMNS`, `EXCLUDE COLUMNS`), no table
-options. A connector cannot be removed while catalog objects use it, because boot re-plans them.
+report every stored object's connector as unknown. A unit test runs `ConnectorInfo::validate`, which
+also rejects reserved option names (`DETAILS`, `TEXT COLUMNS`, `EXCLUDE COLUMNS`) and endpoint
+options outside unsafe mode, plus the checks across connectors in
+`mz_source_connectors::validate`: unique names and no keyword collisions. A connector cannot be removed while catalog objects use it, because boot re-plans them.
 It is kept as a stub that plans but refuses to open.
 
 ### Feature gating and tiers
