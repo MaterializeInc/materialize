@@ -1011,29 +1011,26 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
         ])]
     );
 
-    // Dropping an ingested column is the table's definite error, which the
-    // adapter derives from the declared columns.
+    // Dropping an ingested column is the table's definite error. Revalidation
+    // finds the statement in the schema change history.
     db.ddl(&["ALTER TABLE t DROP COLUMN b"]).await?;
-    let updated = db.exec(&s(&["UPDATE t SET a = 'y' WHERE id = 1"])).await?;
-    run(&mut driver, Until::Frontier(next(updated))).await?;
-    let err = driver.error(t).context("dropping column b made no error")?;
-    assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
+    let err = definite(driver.run(Until::Frontier(Offset(u64::MAX))).await)?;
     assert_eq!(err.scope(), ErrorScope::Table(t), "{err}");
-    // Every session first declares the ingested columns, then a change to
-    // them as its first record arrives. Every column is nullable.
-    let mut declared: Vec<Vec<_>> = driver
-        .trace()
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Schema(table, columns) if table == t => {
-                assert!(columns.iter().all(|c| c.nullable), "{columns:?}");
-                Some(columns.into_iter().map(|c| c.name).collect())
-            }
-            _ => None,
-        })
-        .collect();
-    declared.dedup();
-    assert_eq!(declared, [vec!["id", "a", "b"], vec!["id", "a"]]);
+    assert!(
+        err.message().contains("upstream column b was dropped"),
+        "{err}"
+    );
+    // Every session declared the ingested columns, all nullable, and nothing
+    // else.
+    for event in driver.trace() {
+        if let Event::Schema(table, columns) = event
+            && table == t
+        {
+            let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["id", "a", "b"]);
+            assert!(columns.iter().all(|c| c.nullable), "{columns:?}");
+        }
+    }
 
     // A dropped table leaves no record. Revalidation reports it as the
     // table's definite error.
@@ -1100,6 +1097,43 @@ async fn a_null_written_after_not_null_is_dropped_upstream_is_ingested() -> anyh
 
     let snapshot = snapshot(&db, "mz_stream", &tables, next(inserted)).await?;
     assert_eq!(snapshot, vec![expected], "snapshot");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn a_column_dropped_and_added_back_fails_its_table() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    let db = emulator
+        .database(
+            Dialect::GoogleSql,
+            &[
+                "CREATE TABLE t (id INT64 NOT NULL, v STRING(MAX)) PRIMARY KEY (id)",
+                "CREATE CHANGE STREAM mz_stream FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')",
+            ],
+        )
+        .await?;
+    let connector = SpannerConnector::with_options(options());
+    let tables = reader_tables(&connector, &db, "mz_stream", &[1]).await?;
+    let t = TableId(1);
+
+    db.exec(&s(&["INSERT INTO t (id, v) VALUES (1, 'x')"]))
+        .await?;
+    let frontier = upstream_frontier(&db, "mz_stream").await?;
+    let mut driver = new_driver(&connector, &db, "mz_stream", &tables, frontier)?;
+    run(&mut driver, Until::Frontier(frontier)).await?;
+
+    // No record shows the change: the row keeps its key, and the column list
+    // of later records is the discovered one.
+    db.ddl(&["ALTER TABLE t DROP COLUMN v"]).await?;
+    db.ddl(&["ALTER TABLE t ADD COLUMN v STRING(MAX)"]).await?;
+    let err = definite(driver.run(Until::Frontier(Offset(u64::MAX))).await)?;
+    assert_eq!(err.scope(), ErrorScope::Table(t), "{err}");
+    assert!(
+        err.message().contains("upstream column v was dropped"),
+        "{err}"
+    );
     Ok(())
 }
 

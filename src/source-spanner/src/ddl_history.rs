@@ -7,14 +7,15 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Finds ingested tables that were replaced upstream, from the database's
-//! schema change history.
+//! Finds ingested tables and columns that were replaced upstream, from the
+//! database's schema change history.
 //!
 //! Change streams record no schema changes, and `information_schema` holds no
-//! table creation time or ID, so a table dropped and recreated with the same
-//! columns between two revalidations looks unchanged, while Materialize keeps
-//! the old table's rows. The `UpdateDatabaseDdl` operations Spanner keeps for
-//! 7 days list each statement with its commit timestamp, which shows the drop.
+//! creation time or ID, so a table or column dropped and recreated with the
+//! same definition between two revalidations looks unchanged, while
+//! Materialize keeps the old one's values. The `UpdateDatabaseDdl` operations
+//! Spanner keeps for 7 days list each statement with its commit timestamp,
+//! which shows the drop.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,7 @@ use mz_source_sdk::Offset;
 
 use crate::client::Dialect;
 use crate::error::Error;
+use crate::types::TableSchema;
 
 /// The tables a reader checks for replacement.
 #[derive(Debug, Default)]
@@ -107,6 +109,31 @@ pub(crate) fn replacement<'a>(
         .min_by_key(|s| s.committed)
 }
 
+/// The first statement in `history` committed after `since` that dropped one
+/// of `table`'s columns, with the column's name.
+pub(crate) fn column_drop<'a>(
+    dialect: Dialect,
+    history: &'a [DdlStatement],
+    table: &'a TableSchema,
+    since: Offset,
+) -> Option<(&'a DdlStatement, &'a str)> {
+    history
+        .iter()
+        .filter(|s| s.committed > since)
+        .filter_map(|s| {
+            let (name, dropped) = dropped_column(dialect, &s.statement)?;
+            if !names(dialect, &name, table.schema_name(), table.table_name()) {
+                return None;
+            }
+            let column = table.columns.iter().find(|c| match dialect {
+                Dialect::GoogleSql => c.name.eq_ignore_ascii_case(&dropped),
+                Dialect::PostgreSql => c.name == dropped,
+            })?;
+            Some((s, column.name.as_str()))
+        })
+        .min_by_key(|(s, _)| s.committed)
+}
+
 /// Whether `name`, as [`removed_tables`] returns it, names table `table` of
 /// schema `schema`.
 fn names(dialect: Dialect, name: &[String], schema: &str, table: &str) -> bool {
@@ -167,6 +194,36 @@ pub(crate) fn removed_tables(dialect: Dialect, statement: &str) -> Vec<Vec<Strin
         }
     }
     out
+}
+
+/// The column `statement` drops, as the name parts of its table and its own
+/// name.
+///
+/// Recognizes `ALTER TABLE [IF EXISTS] [ONLY] t DROP COLUMN [IF EXISTS] c`,
+/// and the PostgreSQL form without `COLUMN`.
+pub(crate) fn dropped_column(dialect: Dialect, statement: &str) -> Option<(Vec<String>, String)> {
+    let tokens = tokenize(dialect, statement);
+    let mut p = Parser {
+        dialect,
+        tokens: &tokens,
+        pos: 0,
+    };
+    if !p.keywords(&["ALTER", "TABLE"]) {
+        return None;
+    }
+    p.keywords(&["IF", "EXISTS"]);
+    p.keywords(&["ONLY"]);
+    let table = p.name()?;
+    if !p.keywords(&["DROP"]) {
+        return None;
+    }
+    // Without `COLUMN`, PostgreSQL's `DROP c` reads like `DROP CONSTRAINT c`,
+    // which drops no column.
+    if !p.keywords(&["COLUMN"]) && (dialect == Dialect::GoogleSql || p.keywords(&["CONSTRAINT"])) {
+        return None;
+    }
+    p.keywords(&["IF", "EXISTS"]);
+    Some((table, p.part()?))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,6 +419,73 @@ mod tests {
         );
         // `#` starts no comment in PostgreSQL.
         assert_eq!(removed(p, "# DROP TABLE t"), Vec::<String>::new());
+    }
+
+    #[test] // allow(test-attribute)
+    fn dropped_columns() {
+        let dropped = |dialect, sql| {
+            dropped_column(dialect, sql).map(|(table, column)| (table.join("."), column))
+        };
+        let found = |table: &str, column: &str| Some((table.to_string(), column.to_string()));
+        let g = Dialect::GoogleSql;
+        assert_eq!(dropped(g, "ALTER TABLE T DROP COLUMN v"), found("T", "v"));
+        assert_eq!(
+            dropped(g, "alter table sch.`T` drop column `My Col`"),
+            found("sch.T", "My Col")
+        );
+        for sql in [
+            "ALTER TABLE T DROP CONSTRAINT c",
+            "ALTER TABLE T DROP ROW DELETION POLICY",
+            "ALTER TABLE T DROP v",
+            "ALTER TABLE T ADD COLUMN v STRING(MAX)",
+            "ALTER TABLE T ALTER COLUMN v STRING(10)",
+            "DROP TABLE T",
+        ] {
+            assert_eq!(dropped(g, sql), None, "{sql}");
+        }
+
+        let p = Dialect::PostgreSql;
+        assert_eq!(dropped(p, "ALTER TABLE T DROP COLUMN V"), found("t", "v"));
+        assert_eq!(
+            dropped(
+                p,
+                "ALTER TABLE IF EXISTS ONLY t DROP COLUMN IF EXISTS \"V\""
+            ),
+            found("t", "V")
+        );
+        assert_eq!(dropped(p, "ALTER TABLE t DROP v"), found("t", "v"));
+        assert_eq!(dropped(p, "ALTER TABLE t DROP CONSTRAINT c"), None);
+    }
+
+    #[test] // allow(test-attribute)
+    fn column_drop_matches_ingested_columns_after_since() {
+        let column = |name: &str| mz_source_sdk::catalog::Column {
+            name: name.into(),
+            ty: mz_source_sdk::types::DataType::Int64,
+            nullable: true,
+        };
+        let table = TableSchema {
+            reference: vec![String::new(), "T".into()],
+            columns: vec![column("id"), column("V")],
+            key: vec![0],
+        };
+        let statement = |sql: &str, at| DdlStatement {
+            statement: sql.into(),
+            committed: Offset(at),
+        };
+        let history = vec![
+            statement("ALTER TABLE t DROP COLUMN v", 10),
+            statement("ALTER TABLE t ADD COLUMN v INT64", 20),
+            statement("ALTER TABLE t DROP COLUMN other", 30),
+            statement("ALTER TABLE u DROP COLUMN v", 40),
+        ];
+        let g = Dialect::GoogleSql;
+        let found =
+            |since| column_drop(g, &history, &table, Offset(since)).map(|(s, c)| (s.committed, c));
+        assert_eq!(found(0), Some((Offset(10), "V")));
+        assert_eq!(found(10), None, "only columns the table ingests count");
+        // PostgreSQL names are case-sensitive.
+        assert!(column_drop(Dialect::PostgreSql, &history, &table, Offset(0)).is_none());
     }
 
     #[test] // allow(test-attribute)

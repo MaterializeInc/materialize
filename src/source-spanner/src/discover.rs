@@ -449,8 +449,8 @@ impl SpannerClient {
     /// full new rows, and that every one of `tables` still exists, is still
     /// tracked by it, and was not replaced.
     ///
-    /// Column changes are left to the records, which list each table's
-    /// current columns.
+    /// Other column changes are left to the records, which list each
+    /// table's current columns.
     pub(crate) async fn revalidate(
         &self,
         stream: &str,
@@ -488,9 +488,9 @@ impl SpannerClient {
         self.check_replaced(tables).await
     }
 
-    /// Fails the first of `tables` that was dropped or renamed away after it
-    /// was discovered. The other checks miss that when a table of the same
-    /// name and columns took its place.
+    /// Fails the first of `tables` that was dropped or renamed away, or lost
+    /// one of its columns, after it was discovered. The other checks miss
+    /// that when a table or column of the same definition took its place.
     async fn check_replaced(&self, tables: &[TableSchema]) -> Result<(), Error> {
         let watch = self.watch();
         if watch.since.is_empty() {
@@ -516,6 +516,24 @@ impl SpannerClient {
                         CommitTs(change.committed)
                     ),
                     hint: "Materialize still holds rows of the replaced table. Drop the table \
+                           in Materialize and create it again."
+                        .into(),
+                });
+            }
+            if let Some((change, column)) =
+                ddl_history::column_drop(self.dialect(), &history, table, since)
+            {
+                return Err(Error::TableUnavailable {
+                    table: i,
+                    name: table.qualified_name(),
+                    // Worded as Materialize words a column missing from the
+                    // declared ones, since either error can come first.
+                    detail: format!(
+                        "changed: upstream column {column} was dropped by `{}`, committed at {}",
+                        change.statement,
+                        CommitTs(change.committed)
+                    ),
+                    hint: "Materialize still holds the dropped column's values. Drop the table \
                            in Materialize and create it again."
                         .into(),
                 });
