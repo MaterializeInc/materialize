@@ -87,7 +87,7 @@ describe("ConnectDrawer", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("offers the unified MCP server on environments that serve it", async () => {
+  it("defaults to the unified MCP server on environments that serve it", async () => {
     await renderComponent(
       <ConnectDrawer isOpen onClose={vi.fn()} user={dummyValidUser} />,
       {
@@ -104,18 +104,17 @@ describe("ConnectDrawer", () => {
     );
     const user = userEvent.setup();
 
-    // Developer stays the default.
-    expect(
-      await screen.findByText(/Select the materialize-developer server/),
-    ).toBeVisible();
-
-    await user.click(screen.getByText("Data products and SQL in one server"));
-
     expect(
       await screen.findByText(/Select the materialize server/),
     ).toBeVisible();
     expect(
       screen.getByText(new RegExp(`https://${ENVIRONMENT_HOST}/api/mcp$`)),
+    ).toBeVisible();
+
+    await user.click(screen.getByText("Troubleshooting & observability"));
+
+    expect(
+      await screen.findByText(/Select the materialize-developer server/),
     ).toBeVisible();
   });
 

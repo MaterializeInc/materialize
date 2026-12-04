@@ -52,6 +52,13 @@ export interface McpServer {
 
 export const MCP_SERVERS: McpServer[] = [
   {
+    id: "unified",
+    label: "Materialize",
+    blurb: "Data products and SQL in one server",
+    serverName: "materialize",
+    path: "/api/mcp",
+  },
+  {
     id: "developer",
     label: "Developer",
     blurb: "Troubleshooting & observability",
@@ -65,16 +72,10 @@ export const MCP_SERVERS: McpServer[] = [
     serverName: "materialize-agent",
     path: "/api/mcp/agent",
   },
-  {
-    id: "unified",
-    label: "Materialize",
-    blurb: "Data products and SQL in one server",
-    serverName: "materialize",
-    path: "/api/mcp",
-  },
 ];
 
-/** The servers the environment serves, in display order. */
+/** The servers the environment serves, in display order. The first is the
+ * default. */
 export const availableMcpServers = (
   ctx: Pick<ConnectContext, "unifiedAvailable">,
 ) =>

@@ -267,7 +267,9 @@ export interface ConnectMcpPanelProps {
 /** MCP Server tab: pick a server, connect a client, install agent skills. */
 export const ConnectMcpPanel = ({ ctx }: ConnectMcpPanelProps) => {
   const { colors } = useTheme<MaterializeTheme>();
-  const [serverId, setServerId] = useState<McpServerId>("developer");
+  // Unset until the user picks one, so the default follows `servers` once the
+  // environment version gate resolves.
+  const [serverId, setServerId] = useState<McpServerId>();
   const [clientId, setClientId] = useState<McpClientId>("claude-code");
   const [useTokenFlow, setUseTokenFlow] = useState(false);
 

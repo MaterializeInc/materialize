@@ -342,6 +342,6 @@ describe("availableMcpServers", () => {
     ).toEqual(["developer", "agent"]);
     expect(
       availableMcpServers({ unifiedAvailable: true }).map(({ id }) => id),
-    ).toEqual(["developer", "agent", "unified"]);
+    ).toEqual(["unified", "developer", "agent"]);
   });
 });
