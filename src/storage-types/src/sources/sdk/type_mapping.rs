@@ -216,10 +216,16 @@ pub enum ConvertError {
 
 impl OutputColumn {
     /// Pushes `value`, a value of [`Self::upstream_type`], as a datum of [`Self::column_type`].
+    /// `text` is scratch space for `TEXT COLUMNS`, which callers reuse across values.
     ///
     /// On error the packer may hold a partial datum, so the caller must discard the row.
     #[inline]
-    pub fn push_value(&self, packer: &mut RowPacker, value: &Value) -> Result<(), ConvertError> {
+    pub fn push_value(
+        &self,
+        packer: &mut RowPacker,
+        value: &Value,
+        text: &mut String,
+    ) -> Result<(), ConvertError> {
         if let Value::Null = value {
             if !self.column_type.nullable {
                 return Err(ConvertError::Invalid(
@@ -230,9 +236,9 @@ impl OutputColumn {
             return Ok(());
         }
         if self.as_text {
-            let mut text = String::new();
-            format_value(&mut text, &self.upstream_type, value)?;
-            packer.push(Datum::String(&text));
+            text.clear();
+            format_value(text, &self.upstream_type, value)?;
+            packer.push(Datum::String(text));
             Ok(())
         } else {
             push_native(packer, &self.upstream_type, value)
@@ -460,7 +466,9 @@ mod tests {
 
     fn convert(column: &OutputColumn, value: Value) -> Result<Row, ConvertError> {
         let mut row = Row::default();
-        column.push_value(&mut row.packer(), &value)?;
+        // Scratch left over from another value must not leak into this one.
+        let mut text = "stale".to_string();
+        column.push_value(&mut row.packer(), &value, &mut text)?;
         Ok(row)
     }
 

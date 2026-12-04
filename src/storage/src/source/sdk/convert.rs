@@ -39,6 +39,7 @@ pub(super) struct Converter {
     declared: Projection,
     upsert: bool,
     scratch: Row,
+    text: String,
     /// The converted value of each key column of an `Upsert` table, by output column, so that a
     /// key value is converted once for both the key and the full row.
     key_values: Vec<Option<Row>>,
@@ -71,6 +72,7 @@ impl Converter {
             declared,
             upsert,
             scratch: Row::default(),
+            text: String::new(),
             key_values,
         })
     }
@@ -97,6 +99,7 @@ impl Converter {
             projection,
             declared,
             scratch,
+            text,
             key_values,
             ..
         } = self;
@@ -108,11 +111,11 @@ impl Converter {
                 row,
                 |index, column, value| match &mut key_values[index] {
                     Some(datum) => {
-                        column.push_value(&mut datum.packer(), value)?;
+                        column.push_value(&mut datum.packer(), value, text)?;
                         packer.extend_by_row(datum);
                         Ok(())
                     }
-                    None => column.push_value(packer, value),
+                    None => column.push_value(packer, value, text),
                 },
             )
         })?;
@@ -131,7 +134,7 @@ impl Converter {
             }
             Err(error) => {
                 let values = key_indices.iter().map(|&i| declared.value(row, i));
-                let (key, key_error) = pack_key(reference, projection, scratch, values)?;
+                let (key, key_error) = pack_key(reference, projection, scratch, text, values)?;
                 let error = key_error.unwrap_or(error);
                 (key, Row::pack_slice(&[Datum::String(&error)]))
             }
@@ -150,6 +153,7 @@ impl Converter {
             &self.reference,
             &self.projection,
             &mut self.scratch,
+            &mut self.text,
             key.iter(),
         )?;
         Ok(SourceMessage {
@@ -188,7 +192,7 @@ impl Converter {
             &self.projection.columns,
             &self.declared,
             row,
-            |_, column, value| column.push_value(&mut packer, value),
+            |_, column, value| column.push_value(&mut packer, value, &mut self.text),
         )?;
         Ok(converted.map(|()| self.scratch.clone()))
     }
@@ -221,6 +225,7 @@ fn pack_key<'a>(
     reference: &TableRef,
     projection: &TableProjection,
     scratch: &mut Row,
+    text: &mut String,
     values: impl Iterator<Item = &'a Value>,
 ) -> Result<(Row, Option<String>), ConnectorError> {
     let key_indices = projection
@@ -232,7 +237,7 @@ fn pack_key<'a>(
     let mut first_error = None;
     for (&index, value) in key_indices.iter().zip_eq(values) {
         let column = &projection.columns[index];
-        match column.push_value(&mut scratch.packer(), value) {
+        match column.push_value(&mut scratch.packer(), value, text) {
             Ok(()) => packer.extend_by_row(scratch),
             Err(ConvertError::Invalid(error)) => {
                 packer.push(Datum::String(&format!("{value:?}")));

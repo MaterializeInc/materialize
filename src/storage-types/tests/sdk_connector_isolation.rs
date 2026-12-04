@@ -202,7 +202,7 @@ fn hostile_values_fail_conversion() {
             column_type: scalar_type(ty).expect("supported").nullable(true),
         };
         let mut row = mz_repr::Row::default();
-        column.push_value(&mut row.packer(), value)
+        column.push_value(&mut row.packer(), value, &mut String::new())
     };
     for (ty, value) in cases {
         let shown = format!("{value:?}");
