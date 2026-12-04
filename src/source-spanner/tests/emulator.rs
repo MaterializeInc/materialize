@@ -20,7 +20,6 @@
 #![cfg(not(miri))]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -31,16 +30,14 @@ use google_cloud_spanner::client::{DatabaseClient, Spanner};
 use google_cloud_spanner::statement::Statement;
 use mz_source_sdk::catalog::{ChangeShape, Column, TableDesc, TableRef};
 use mz_source_sdk::config::{Config, ConfigValue};
-use mz_source_sdk::reader::{
-    Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, TableId,
-};
+use mz_source_sdk::reader::{ChangeKind, TableId};
 use mz_source_sdk::testkit::conformance::{self, Check};
+use mz_source_sdk::testkit::driver::{Driver, DriverOptions, RunError, RunReport, Until};
 use mz_source_sdk::testkit::{Mutation, PermissiveContext, Upstream, UpstreamError};
 use mz_source_sdk::types::{DataType, Date, Key, Row, Timestamp, Value};
-use mz_source_sdk::validate::{self, ChangeChecker, Projection, SnapshotChecker};
+use mz_source_sdk::validate;
 use mz_source_sdk::{
-    ConnectorError, ErrorKind, ErrorScope, Offset, OpenRequest, OptionScope, ReaderTable,
-    SourceConnector, SourceReader,
+    ConnectorError, ErrorKind, ErrorScope, Offset, OptionScope, ReaderTable, SourceConnector,
 };
 use mz_source_spanner::{
     Auth, CONNECTOR, ChangeStreamOptions, ChangeStreamReader, ConnectionConfig, Dialect, Error,
@@ -1042,252 +1039,73 @@ async fn reader_tables(
             options: Config::new(),
         });
     }
-    validate::reader_tables(&out).map_err(ConnectorError::from)?;
     Ok(out)
 }
 
-/// Plays Materialize's part: checks every writer call with
-/// `mz_source_sdk::validate`, projects rows onto the discovered columns, and
-/// applies changes once the stream's frontier passes them, so that dropping
-/// a stream loses exactly what Materialize would not have committed.
-struct Driver {
-    tables: Vec<ReaderTable>,
-    /// Rows by formatted key, in the order of each table's discovered columns.
-    contents: BTreeMap<TableId, BTreeMap<String, Row>>,
-    /// Every applied change, by offset.
-    log: BTreeMap<Offset, Vec<Change>>,
-    frontier: Offset,
-}
-
-impl Driver {
-    fn new(tables: Vec<ReaderTable>, frontier: Offset) -> Driver {
-        Driver {
-            contents: tables.iter().map(|t| (t.id, BTreeMap::new())).collect(),
-            tables,
-            log: BTreeMap::new(),
-            frontier,
-        }
-    }
-
-    fn table(&self, id: TableId) -> &ReaderTable {
-        self.tables
-            .iter()
-            .find(|t| t.id == id)
-            .expect("known table")
-    }
-
-    fn apply(&mut self, change: &Change) {
-        let ChangeShape::Upsert { key } = &self.table(change.table).shape else {
-            panic!("Spanner tables are upserts");
-        };
-        let key: Vec<&Value> = match &change.kind {
-            ChangeKind::Upsert(row) => key.iter().map(|&i| &row.0[i]).collect(),
-            ChangeKind::Delete(Key(key)) => key.iter().collect(),
-            other => panic!("Spanner tables are upserts, got {other:?}"),
-        };
-        let key = format!("{key:?}");
-        let contents = self.contents.get_mut(&change.table).expect("known table");
-        match &change.kind {
-            ChangeKind::Upsert(row) => contents.insert(key, row.clone()),
-            _ => contents.remove(&key),
-        };
-    }
-
-    /// Snapshots every table at the driver's frontier.
-    async fn snapshot(&mut self, reader: &dyn SourceReader) -> Result<(), ConnectorError> {
-        let requested: Vec<_> = self
-            .tables
-            .iter()
-            .map(|t| SnapshotTable {
-                table: t.id,
-                frontier: self.frontier,
-            })
-            .collect();
-        let checker = SnapshotChecker::new(&self.tables, &requested);
-        let mut out = SnapshotOut {
-            driver: self,
-            checker,
-        };
-        reader.snapshot(&requested, &mut out).await?;
-        out.checker.returned()?;
-        Ok(())
-    }
-
-    /// Revalidates the reader, then streams from the driver's frontier until
-    /// `stop_at`, if given, or until the reader fails, revalidating it every
-    /// second. Reaching `stop_at` returns `Ok`.
-    async fn stream(
-        &mut self,
-        reader: &dyn SourceReader,
-        stop_at: Option<Offset>,
-    ) -> Result<(), ConnectorError> {
-        reader.revalidate().await?;
-        let revalidate = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if let Err(e) = reader.revalidate().await {
-                    return e;
-                }
-            }
-        };
-        let from = self.frontier;
-        let projections = self
-            .tables
-            .iter()
-            .map(|t| {
-                let projection = Projection::new(t.id, &t.columns, &t.columns).expect("identity");
-                (t.id, projection)
-            })
-            .collect();
-        let mut out = StreamOut {
-            checker: ChangeChecker::new(&self.tables, from),
-            driver: self,
-            projections,
-            pending: Vec::new(),
-            stop_at,
-        };
-        let result = tokio::select! {
-            result = reader.stream(from, &mut out) => result,
-            error = revalidate => Err(error),
-        };
-        match result {
-            Err(e) if e.message() == STOP => Ok(()),
-            Ok(end) => panic!("a Spanner stream never ends, but it returned {end:?}"),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-const STOP: &str = "the test driver reached its stop frontier";
-
-struct SnapshotOut<'a> {
-    driver: &'a mut Driver,
-    checker: SnapshotChecker,
-}
-
-#[async_trait]
-impl SnapshotWriter for SnapshotOut<'_> {
-    async fn start(&mut self, table: TableId, frontier: Offset) -> Result<(), ConnectorError> {
-        Ok(self.checker.start(table, frontier)?)
-    }
-
-    async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError> {
-        Ok(self.checker.schema(table, &columns)?)
-    }
-
-    async fn rows(&mut self, table: TableId, rows: Vec<Row>) -> Result<(), ConnectorError> {
-        self.checker.rows(table, &rows)?;
-        for row in rows {
-            self.driver.apply(&Change {
-                table,
-                kind: ChangeKind::Upsert(row),
-            });
-        }
-        Ok(())
-    }
-
-    async fn finish(&mut self, table: TableId) -> Result<(), ConnectorError> {
-        Ok(self.checker.finish(table)?)
-    }
-}
-
-struct StreamOut<'a> {
-    driver: &'a mut Driver,
-    checker: ChangeChecker,
-    projections: BTreeMap<TableId, Projection>,
-    /// Projected changes not yet below the frontier.
-    pending: Vec<(Offset, Vec<Change>)>,
-    stop_at: Option<Offset>,
-}
-
-impl StreamOut<'_> {
-    fn commit(&mut self) -> Result<(), ConnectorError> {
-        let frontier = self.checker.frontier();
-        let (done, pending) = std::mem::take(&mut self.pending)
-            .into_iter()
-            .partition(|(offset, _)| *offset < frontier);
-        self.pending = pending;
-        for (offset, changes) in done {
-            for change in &changes {
-                self.driver.apply(change);
-            }
-            self.driver.log.entry(offset).or_default().extend(changes);
-        }
-        self.driver.frontier = self.driver.frontier.max(frontier);
-        match self.stop_at {
-            Some(stop) if self.driver.frontier >= stop => Err(ConnectorError::transient(STOP)),
-            _ => Ok(()),
-        }
-    }
-}
-
-#[async_trait]
-impl ChangeWriter for StreamOut<'_> {
-    async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError> {
-        self.checker.schema(table, &columns)?;
-        let ingested = &self.driver.table(table).columns;
-        let projection = Projection::new(table, ingested, &columns)?;
-        self.projections.insert(table, projection);
-        Ok(())
-    }
-
-    async fn changes(
-        &mut self,
-        offset: Offset,
-        changes: Vec<Change>,
-    ) -> Result<(), ConnectorError> {
-        self.checker.changes(offset, &changes)?;
-        let changes = changes
-            .into_iter()
-            .map(|change| {
-                let kind = match change.kind {
-                    ChangeKind::Upsert(row) => {
-                        ChangeKind::Upsert(self.projections[&change.table].apply(&row))
-                    }
-                    other => other,
-                };
-                Change {
-                    table: change.table,
-                    kind,
-                }
-            })
-            .collect();
-        self.pending.push((offset, changes));
-        self.commit()
-    }
-
-    async fn progress(&mut self, frontier: Offset) -> Result<(), ConnectorError> {
-        self.checker.progress(frontier)?;
-        self.commit()
-    }
-}
-
-/// The driver's contents in the shape of [`snapshot`]'s state, with tables
-/// numbered in `ids` order.
-fn driver_state(driver: &Driver, ids: &[u32]) -> State {
-    let mut state = State::new();
-    for (i, id) in ids.iter().enumerate() {
-        for (key, row) in &driver.contents[&TableId(*id)] {
-            state.insert((i, key.clone()), row.0.clone());
-        }
-    }
-    state
-}
-
-async fn open(
-    connector: &dyn SourceConnector,
+/// The reference driver over `tables`, which it snapshots at
+/// `snapshot_frontier`.
+fn new_driver<'a>(
+    connector: &'a dyn SourceConnector,
     db: &TestDb,
     stream: &str,
     tables: &[ReaderTable],
-) -> anyhow::Result<Box<dyn SourceReader>> {
-    let request = OpenRequest {
-        context: Arc::new(PermissiveContext),
-        connection: db.connection(),
-        source: source(stream),
-        // Reversed, so the reader cannot rely on Materialize's order.
-        tables: tables.iter().rev().cloned().collect(),
-    };
-    Ok(connector.open(request).await?)
+    snapshot_frontier: Offset,
+) -> anyhow::Result<Driver<'a>> {
+    let mut driver = Driver::new(
+        connector,
+        db.connection(),
+        source(stream),
+        DriverOptions::default(),
+    );
+    for table in tables {
+        driver
+            .add_table(table.clone(), snapshot_frontier)
+            .map_err(ConnectorError::from)?;
+    }
+    Ok(driver)
+}
+
+/// Runs `driver` until `until`, which a Spanner stream reaches before it
+/// could end.
+async fn run(driver: &mut Driver<'_>, until: Until) -> anyhow::Result<RunReport> {
+    let run = driver.run(until).await?;
+    if run.closed {
+        bail!(
+            "a Spanner stream never ends, but it ended at {}",
+            run.frontier
+        );
+    }
+    Ok(run)
+}
+
+/// The run's definite error.
+fn definite(result: Result<RunReport, RunError>) -> anyhow::Result<ConnectorError> {
+    match result {
+        Err(RunError::Definite(error)) => Ok(error),
+        other => bail!("expected a definite error, got {other:?}"),
+    }
+}
+
+/// The driver's contents at `frontier` in the shape of [`snapshot`]'s state,
+/// with tables numbered in `tables` order.
+fn driver_state(
+    driver: &Driver<'_>,
+    tables: &[ReaderTable],
+    schemas: &[TableSchema],
+    frontier: Offset,
+) -> State {
+    let mut state = State::new();
+    for (i, table) in tables.iter().enumerate() {
+        let rows = driver
+            .contents_at(table.id, frontier)
+            .expect("the driver committed the frontier");
+        let changes: Vec<_> = rows
+            .into_iter()
+            .map(|row| (i, ChangeKind::Upsert(row)))
+            .collect();
+        apply(&mut state, schemas, &changes);
+    }
+    state
 }
 
 #[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
@@ -1327,9 +1145,12 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
         "INSERT INTO Albums (singer, album, title) VALUES (1, 1, 'first')",
     ]))
     .await?;
-    let snapshot_frontier = connector
-        .upstream_frontier(&PermissiveContext, &db.connection(), &source("mz_stream"))
-        .await?;
+    let upstream_frontier = async || {
+        connector
+            .upstream_frontier(&PermissiveContext, &db.connection(), &source("mz_stream"))
+            .await
+    };
+    let snapshot_frontier = upstream_frontier().await?;
 
     // A random workload over both tables. Each transaction touches distinct
     // keys and deletes only rows that exist, so it produces a record.
@@ -1383,24 +1204,20 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
         anyhow::Ok(commits)
     };
 
-    // Snapshot and stream, dropping the reader twice while the workload runs.
+    // Snapshot, then stream, dropping the reader twice while the workload
+    // runs, each time 12 seconds of upstream time after it opened.
     let restarts = async {
-        let mut driver = Driver::new(tables.clone(), snapshot_frontier);
-        let reader = open(&connector, &db, "mz_stream", &tables).await?;
-        driver.snapshot(reader.as_ref()).await?;
+        let mut driver = new_driver(&connector, &db, "mz_stream", &tables, snapshot_frontier)?;
+        run(&mut driver, Until::Frontier(snapshot_frontier)).await?;
         assert_eq!(
-            driver_state(&driver, &ids),
+            driver_state(&driver, &tables, &oracle_tables, snapshot_frontier),
             snapshot(&db.client, &oracle_tables, prev(snapshot_frontier)).await?,
             "snapshot at {snapshot_frontier:?}"
         );
         let mut resumed_at = Vec::new();
         for _ in 0..2 {
-            let reader = open(&connector, &db, "mz_stream", &tables).await?;
-            let stream = driver.stream(reader.as_ref(), None);
-            if let Ok(result) = tokio::time::timeout(Duration::from_secs(12), stream).await {
-                bail!("the stream stopped on its own: {result:?}");
-            }
-            resumed_at.push(driver.frontier);
+            let stop = Offset(upstream_frontier().await?.0 + 12_000_000);
+            resumed_at.push(run(&mut driver, Until::Frontier(stop)).await?.frontier);
         }
         anyhow::Ok((driver, resumed_at))
     };
@@ -1408,32 +1225,36 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
     let commits = commits?;
     let (mut driver, resumed_at) = restarted?;
     let end = next(*commits.last().context("no commits")?);
-    let reader = open(&connector, &db, "mz_stream", &tables).await?;
-    driver.stream(reader.as_ref(), Some(end)).await?;
-    assert!(driver.frontier >= end);
+    run(&mut driver, Until::Frontier(end)).await?;
 
     // Exactly once: every commit applied once, and the result equals the
     // upstream at the end.
     let expected: BTreeSet<Offset> = commits.iter().copied().collect();
-    let applied: BTreeSet<Offset> = driver.log.keys().copied().collect();
+    let applied: BTreeSet<Offset> = tables
+        .iter()
+        .flat_map(|t| driver.log(t.id).into_keys())
+        .filter(|offset| *offset != Offset(0))
+        .collect();
     assert_eq!(applied, expected, "missing or extra transactions");
-    let at_end = prev(driver.frontier);
+    let frontier = driver.frontier();
     assert_eq!(
-        driver_state(&driver, &ids),
-        snapshot(&db.client, &oracle_tables, at_end).await?
+        driver_state(&driver, &tables, &oracle_tables, frontier),
+        snapshot(&db.client, &oracle_tables, prev(frontier)).await?
     );
 
     // Deterministic: one uninterrupted read of the same history yields the
     // same changes at the same offsets.
-    let mut replay = Driver::new(tables.clone(), snapshot_frontier);
-    let reader = open(&CONNECTOR, &db, "mz_stream", &tables).await?;
-    replay.stream(reader.as_ref(), Some(end)).await?;
-    let truncate = |log: &BTreeMap<Offset, Vec<Change>>| {
-        log.range(..end)
-            .map(|(o, c)| (*o, c.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(truncate(&driver.log), truncate(&replay.log));
+    let mut replay = new_driver(&CONNECTOR, &db, "mz_stream", &tables, snapshot_frontier)?;
+    run(&mut replay, Until::Frontier(end)).await?;
+    for table in &tables {
+        let truncate = |driver: &Driver<'_>| {
+            let log = driver.log(table.id);
+            log.range(..end)
+                .map(|(o, e)| (*o, e.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(truncate(&driver), truncate(&replay), "{}", table.reference);
+    }
     eprintln!(
         "applied {} transactions, resumed at {resumed_at:?}, ended at {end:?}",
         applied.len()
@@ -1492,9 +1313,8 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     let frontier = connector
         .upstream_frontier(&PermissiveContext, &db.connection(), &source("mz_stream"))
         .await?;
-    let mut driver = Driver::new(tables.clone(), frontier);
-    let reader = open(&connector, &db, "mz_stream", &tables).await?;
-    driver.snapshot(reader.as_ref()).await?;
+    let mut driver = new_driver(&connector, &db, "mz_stream", &tables, frontier)?;
+    run(&mut driver, Until::Frontier(frontier)).await?;
 
     // An added column is declared and ignored.
     db.ddl(&["ALTER TABLE t ADD COLUMN c STRING(MAX)"]).await?;
@@ -1503,9 +1323,9 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
             "INSERT INTO t (id, a, b, c) VALUES (1, 'x', 2, 'new')",
         ]))
         .await?;
-    driver.stream(reader.as_ref(), Some(next(added))).await?;
+    run(&mut driver, Until::Frontier(next(added))).await?;
     assert_eq!(
-        driver.contents[&t].values().cloned().collect::<Vec<_>>(),
+        driver.contents(t),
         vec![Row(vec![
             Value::Int64(1),
             Value::Text("x".into()),
@@ -1516,24 +1336,16 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     // Dropping an ingested column is the table's definite error, which the
     // adapter derives from the declared columns.
     db.ddl(&["ALTER TABLE t DROP COLUMN b"]).await?;
-    db.exec(&s(&["UPDATE t SET a = 'y' WHERE id = 1"])).await?;
-    let err = driver.stream(reader.as_ref(), None).await.unwrap_err();
+    let updated = db.exec(&s(&["UPDATE t SET a = 'y' WHERE id = 1"])).await?;
+    run(&mut driver, Until::Frontier(next(updated))).await?;
+    let err = driver.error(t).context("dropping column b made no error")?;
     assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
     assert_eq!(err.scope(), ErrorScope::Table(t), "{err}");
 
     // A dropped table leaves no record. Revalidation reports it as the
     // table's definite error.
-    let rest: Vec<_> = tables.iter().filter(|r| r.id != t).cloned().collect();
-    let mut driver = Driver::new(rest.clone(), driver.frontier);
-    let reader = open(&connector, &db, "mz_stream", &rest).await?;
     db.ddl(&["DROP TABLE gone"]).await?;
-    let err = tokio::time::timeout(
-        Duration::from_secs(30),
-        driver.stream(reader.as_ref(), None),
-    )
-    .await?
-    .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
+    let err = definite(driver.run(Until::Frontier(Offset(u64::MAX))).await)?;
     assert_eq!(err.scope(), ErrorScope::Table(gone), "{err}");
     assert!(
         err.hint().is_some_and(|h| h.contains("Drop the table")),
@@ -1541,17 +1353,14 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     );
 
     // A dropped change stream is the source's definite error.
-    let rest: Vec<_> = rest.into_iter().filter(|r| r.id != gone).collect();
-    let mut driver = Driver::new(rest.clone(), driver.frontier);
-    let reader = open(&connector, &db, "mz_stream", &rest).await?;
     let drop_stream = async {
         tokio::time::sleep(Duration::from_secs(2)).await;
         db.ddl(&["DROP CHANGE STREAM mz_stream"]).await
     };
-    let (result, dropped) = tokio::join!(driver.stream(reader.as_ref(), None), drop_stream);
+    let (result, dropped) =
+        tokio::join!(driver.run(Until::Frontier(Offset(u64::MAX))), drop_stream);
     dropped?;
-    let err = result.unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
+    let err = definite(result)?;
     assert_eq!(err.scope(), ErrorScope::Source, "{err}");
     assert!(err.hint().is_some(), "{err}");
     Ok(())

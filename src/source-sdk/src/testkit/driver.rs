@@ -124,6 +124,8 @@ pub enum RunError {
     RetriesExhausted(Vec<ConnectorError>),
 }
 
+impl std::error::Error for RunError {}
+
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -170,7 +172,8 @@ pub enum Event {
 
 /// Drives one connector over a set of tables, as one source.
 ///
-/// Readers receive a [`PermissiveContext`].
+/// Readers receive a [`PermissiveContext`]. Every other reader receives its tables in reverse
+/// order, because a reader must not rely on the order of [`OpenRequest::tables`].
 pub struct Driver<'a> {
     connector: &'a dyn SourceConnector,
     context: Arc<dyn ConnectorContext>,
@@ -178,6 +181,8 @@ pub struct Driver<'a> {
     source: Config,
     options: DriverOptions,
     core: Arc<Mutex<Core>>,
+    /// Calls to [`SourceConnector::open`] so far.
+    opened: usize,
 }
 
 impl<'a> Driver<'a> {
@@ -207,6 +212,7 @@ impl<'a> Driver<'a> {
             source: with_defaults(info.options(OptionScope::Source), source),
             options,
             core: Arc::new(Mutex::new(core)),
+            opened: 0,
         }
     }
 
@@ -294,8 +300,8 @@ impl<'a> Driver<'a> {
         lock(&self.core).trace.clone()
     }
 
-    /// `table`'s committed changes, as their net effect per offset.
-    pub(crate) fn log(&self, table: TableId) -> BTreeMap<Offset, Effect> {
+    /// `table`'s committed changes, as their net effect per offset. The snapshot is at offset 0.
+    pub fn log(&self, table: TableId) -> BTreeMap<Offset, Effect> {
         lock(&self.core).table(table).log.clone()
     }
 
@@ -390,11 +396,16 @@ impl<'a> Driver<'a> {
                 .copied()
                 .min()
                 .expect("live is not empty");
+            let mut tables: Vec<ReaderTable> = live.iter().map(|t| t.desc.clone()).collect();
+            if self.opened % 2 == 1 {
+                tables.reverse();
+            }
+            self.opened += 1;
             let request = OpenRequest {
                 context: Arc::clone(&self.context),
                 connection: self.connection.clone(),
                 source: self.source.clone(),
-                tables: live.iter().map(|t| t.desc.clone()).collect(),
+                tables,
             };
             (request, requested, from, thresholds)
         };
@@ -803,9 +814,9 @@ impl TableState {
     }
 }
 
-/// The net effect of one offset's changes on a table.
+/// The net effect of one offset's changes on a table, in its ingested columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Effect {
+pub enum Effect {
     /// Per key, the row it ends with, or `None` if deleted. The last change per key wins.
     Upsert(BTreeMap<OrderedValues, Option<OrderedValues>>),
     /// Per row, the nonzero change in count.
