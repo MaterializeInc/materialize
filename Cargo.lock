@@ -8441,6 +8441,7 @@ dependencies = [
  "hex",
  "insta",
  "itertools 0.15.0",
+ "itoa",
  "mz-alloc-default",
  "mz-bench-util",
  "mz-build-tools",
