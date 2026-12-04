@@ -40,10 +40,8 @@ from materialize_source_sdk.writers import (
     SnapshotWriter,
 )
 
-VERSIONS = (1, 2)
-"""The protocol revisions this server speaks. It serves every call the same
-way under both, since a revision 1 peer ignores revision 2 fields and never
-calls revision 2 methods."""
+VERSION = 1
+"""The protocol revision this server speaks."""
 
 VERSION_HEADER = "materialize-protocol-version"
 
@@ -103,10 +101,10 @@ class _Guard:
                 await context.abort(
                     grpc.StatusCode.UNAUTHENTICATED, "missing or wrong token"
                 )
-        if versioned and metadata.get(VERSION_HEADER) not in map(str, VERSIONS):
+        if versioned and metadata.get(VERSION_HEADER) != str(VERSION):
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
-                f"this server speaks protocol versions {VERSIONS} only, "
+                f"this server speaks protocol version {VERSION} only, "
                 "so negotiate with Info first",
             )
 
@@ -120,11 +118,9 @@ class _Servicer(pb_grpc.SourceConnectorServicer):
 
     async def Info(self, request, context):
         await self._guard.check(context, versioned=False)
-        supported = [
-            v for v in VERSIONS if request.min_version <= v <= request.max_version
-        ]
+        supported = request.min_version <= VERSION <= request.max_version
         return pb.InfoResponse(
-            version=max(supported, default=0),
+            version=VERSION if supported else 0,
             info=info_to_proto(self._connector.info()),
         )
 

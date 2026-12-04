@@ -147,7 +147,8 @@ impl SourceConnector for GrpcConnector {
         cx: &dyn ConnectorContext,
         connection: &Config,
     ) -> Result<(), ConnectorError> {
-        let remote = Remote::connect(cx, connection).await?.negotiate().await?;
+        let remote = Remote::connect(cx, connection).await?;
+        remote.negotiate().await?;
         let request = proto::CheckConnectionRequest {};
         let response = remote
             .unary("CheckConnection", request, |mut c, r| async move {
@@ -163,7 +164,8 @@ impl SourceConnector for GrpcConnector {
         connection: &Config,
         source: &Config,
     ) -> Result<Discovery, ConnectorError> {
-        let remote = Remote::connect(cx, connection).await?.negotiate().await?;
+        let remote = Remote::connect(cx, connection).await?;
+        remote.negotiate().await?;
         let request = proto::DiscoverRequest {
             config_json: config_json(source)?,
         };
@@ -182,7 +184,8 @@ impl SourceConnector for GrpcConnector {
         connection: &Config,
         source: &Config,
     ) -> Result<Offset, ConnectorError> {
-        let remote = Remote::connect(cx, connection).await?.negotiate().await?;
+        let remote = Remote::connect(cx, connection).await?;
+        remote.negotiate().await?;
         let request = proto::UpstreamFrontierRequest {
             config_json: config_json(source)?,
         };
@@ -201,7 +204,7 @@ impl SourceConnector for GrpcConnector {
         let remote = Remote::connect(&*request.context, &request.connection)
             .await
             .map_err(retryable)?;
-        let remote = remote.negotiate().await?;
+        remote.negotiate().await?;
         let reader = proto::Reader {
             config_json: config_json(&request.source).map_err(retryable)?,
             tables: request
@@ -303,8 +306,6 @@ struct Remote {
     url: String,
     client: SourceConnectorClient<Channel>,
     authorization: Option<AsciiMetadataValue>,
-    /// The negotiated protocol revision, or 0 before [`Remote::negotiate`].
-    version: u32,
 }
 
 impl Remote {
@@ -353,31 +354,27 @@ impl Remote {
             url: url.to_string(),
             client,
             authorization,
-            version: 0,
         })
     }
 
-    /// Agrees on a protocol revision with the server.
-    async fn negotiate(mut self) -> Result<Remote, ConnectorError> {
+    /// Checks that the server speaks [`proto::VERSION`].
+    async fn negotiate(&self) -> Result<(), ConnectorError> {
         let request = proto::InfoRequest {
-            min_version: proto::MIN_VERSION,
-            max_version: proto::MAX_VERSION,
+            min_version: proto::VERSION,
+            max_version: proto::VERSION,
         };
         let response = self
             .unary("Info", request, |mut c, r| async move { c.info(r).await })
             .await?;
-        if !(proto::MIN_VERSION..=proto::MAX_VERSION).contains(&response.version) {
+        if response.version != proto::VERSION {
             return Err(ConnectorError::transient(format!(
-                "the connector server at {} speaks none of the protocol revisions {} to {} of \
-                 materialize.source.v1",
+                "the connector server at {} does not speak revision {} of materialize.source.v1",
                 self.url,
-                proto::MIN_VERSION,
-                proto::MAX_VERSION
+                proto::VERSION,
             ))
             .with_hint("Upgrade the connector server, or point URL at a compatible one."));
         }
-        self.version = response.version;
-        Ok(self)
+        Ok(())
     }
 
     fn request<T>(&self, message: T, timeout: Option<Duration>) -> Request<T> {
@@ -389,9 +386,7 @@ impl Remote {
         if let Some(authorization) = &self.authorization {
             metadata.insert("authorization", authorization.clone());
         }
-        if self.version > 0 {
-            metadata.insert(proto::VERSION_HEADER, MetadataValue::from(self.version));
-        }
+        metadata.insert(proto::VERSION_HEADER, MetadataValue::from(proto::VERSION));
         request
     }
 
@@ -608,9 +603,6 @@ impl SourceReader for GrpcReader {
     }
 
     async fn revalidate(&self) -> Result<(), ConnectorError> {
-        if self.remote.version < 2 {
-            return Ok(());
-        }
         let request = proto::RevalidateRequest {
             reader: Some(self.reader.clone()),
         };
@@ -656,7 +648,6 @@ impl SourceReader for GrpcReader {
                 }
                 Event::Progress(progress) => out.progress(Offset(progress.frontier)).await?,
                 Event::Heartbeat(_) => {}
-                Event::End(_) if remote.version < 2 => return Ok(StreamEnd::UpstreamClosed),
                 Event::End(end) => {
                     return match proto::StreamEndReason::try_from(end.reason) {
                         Ok(proto::StreamEndReason::UpstreamClosed) => Ok(StreamEnd::UpstreamClosed),

@@ -20,8 +20,7 @@ syntax = "proto3";
 // Within `v1`, additive revisions are negotiated: Materialize calls `Info` with the range of
 // revisions it supports, the server answers with the one it will speak, and Materialize sends that
 // revision in the `materialize-protocol-version` request header of every later call. This file is
-// revision 2. Elements marked "Revision 2" are new in it: a revision 1 peer ignores their fields
-// and never calls their RPCs.
+// revision 1.
 //
 // Options. The bridge's connection options configure the transport and stay in Materialize. The
 // server receives the source's `CONFIG` option, unchanged, as `config_json`, which is empty when
@@ -80,7 +79,6 @@ service SourceConnector {
   // `SourceReader::upstream_frontier`, polled on a timer while the reader runs.
   rpc ReaderFrontier(ReaderFrontierRequest) returns (ReaderFrontierResponse);
   // `SourceReader::revalidate`, called after `Open` and then on a timer while the reader runs.
-  // Revision 2.
   rpc Revalidate(RevalidateRequest) returns (RevalidateResponse);
   // `SourceReader::snapshot`. Each event is one `SnapshotWriter` call, and `end` is the method
   // returning `Ok`.
@@ -110,7 +108,6 @@ message ConnectorInfo {
   string name = 1;
   string version = 2;
   bool read_only_safe = 3;
-  // Revision 2. Under revision 1, Materialize assumes true.
   bool prefers_single_replica = 4;
 }
 
@@ -128,20 +125,18 @@ message DiscoverResponse {
   // When set, the call failed and the other fields are unset.
   Error error = 1;
   repeated TableDesc tables = 2;
-  // Revision 2.
   repeated ExcludedColumn excluded_columns = 3;
-  // Revision 2.
   repeated UnavailableTable unavailable = 4;
 }
 
-// `ExcludedColumn`. Revision 2.
+// `ExcludedColumn`.
 message ExcludedColumn {
   TableRef table = 1;
   string column = 2;
   string reason = 3;
 }
 
-// `UnavailableTable`. Revision 2.
+// `UnavailableTable`.
 message UnavailableTable {
   TableRef reference = 1;
   string reason = 2;
@@ -182,12 +177,10 @@ message ReaderFrontierResponse {
   uint64 frontier = 2;
 }
 
-// Revision 2.
 message RevalidateRequest {
   Reader reader = 1;
 }
 
-// Revision 2.
 message RevalidateResponse {
   Error error = 1;
 }
@@ -264,11 +257,9 @@ message Progress {
   uint64 frontier = 1;
 }
 
-// `StreamEnd`. Under revision 1 it has no reason and means that the upstream closed. Under
-// revision 2, Materialize treats an unspecified or unknown reason as an internal error, so that a
+// `StreamEnd`. Materialize treats an unspecified or unknown reason as an internal error, so that a
 // server cannot close a source by accident.
 message StreamEnd {
-  // Revision 2.
   StreamEndReason reason = 1;
 }
 
@@ -311,7 +302,6 @@ enum ErrorKind {
   ERROR_KIND_UNSPECIFIED = 0;
   ERROR_KIND_TRANSIENT = 1;
   ERROR_KIND_DEFINITE = 2;
-  // Revision 2. A revision 1 Materialize treats it as transient.
   ERROR_KIND_INTERNAL = 3;
 }
 
@@ -398,7 +388,7 @@ message ReaderTable {
   repeated Column columns = 3;
   ChangeShape shape = 4;
   Details details = 5;
-  // `ReaderTable::ingested`. Revision 2.
+  // `ReaderTable::ingested`.
   repeated string ingested = 6;
 }
 

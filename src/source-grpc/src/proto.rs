@@ -42,9 +42,8 @@ mod generated {
 
 pub use generated::*;
 
-/// The protocol revisions of package `v1` this crate speaks, inclusive.
-pub const MIN_VERSION: u32 = 1;
-pub const MAX_VERSION: u32 = 2;
+/// The protocol revision of package `v1` this crate speaks.
+pub const VERSION: u32 = 1;
 
 /// The request header that carries the negotiated revision.
 pub const VERSION_HEADER: &str = "materialize-protocol-version";

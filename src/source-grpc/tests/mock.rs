@@ -8,8 +8,8 @@
 // by the Apache License, Version 2.0.
 
 //! The bridge is transparent: the testkit's mock connector, served over gRPC by a small Rust
-//! server, passes the conformance suite through [`CONNECTOR`] as it does in process, under both
-//! protocol revisions, and a mock that breaks the contract is still caught on the Materialize side.
+//! server, passes the conformance suite through [`CONNECTOR`] as it does in process, and a mock
+//! that breaks the contract is still caught on the Materialize side.
 
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -51,8 +51,6 @@ const EVENTS: usize = 16;
 /// reader per call, since every call carries the full reader.
 struct Served {
     connector: Arc<dyn SourceConnector>,
-    /// The protocol revision the server speaks.
-    version: u32,
     /// Ends streams without a reason, as a server that forgets to set one would.
     reasonless_end: bool,
 }
@@ -61,7 +59,6 @@ impl Served {
     fn new(connector: impl SourceConnector) -> Self {
         Served {
             connector: Arc::new(connector),
-            version: 2,
             reasonless_end: false,
         }
     }
@@ -232,8 +229,8 @@ impl Service for Served {
         request: Request<proto::InfoRequest>,
     ) -> Result<Response<proto::InfoResponse>, Status> {
         let request = request.into_inner();
-        let version = if (request.min_version..=request.max_version).contains(&self.version) {
-            self.version
+        let version = if (request.min_version..=request.max_version).contains(&proto::VERSION) {
+            proto::VERSION
         } else {
             0
         };
@@ -317,9 +314,6 @@ impl Service for Served {
         &self,
         request: Request<proto::RevalidateRequest>,
     ) -> Result<Response<proto::RevalidateResponse>, Status> {
-        if self.version < 2 {
-            return Err(Status::unimplemented("revision 1 has no Revalidate"));
-        }
         let request = reader(request.into_inner().reader)?;
         let result = match self.open_reader(request).await {
             Ok(reader) => reader.revalidate().await,
@@ -505,16 +499,12 @@ fn serve(served: Served) -> (Config, impl Future<Output = ()>) {
 }
 
 /// Runs the conformance suite through the bridge against a mock served on a local port.
-async fn check(upstream: MockUpstream, fault: Option<Fault>, version: u32) -> Report {
+async fn check(upstream: MockUpstream, fault: Option<Fault>) -> Report {
     let mut mock = MockConnector::new(upstream.clone());
     if let Some(fault) = fault {
         mock = mock.with_fault(fault);
     }
-    let served = Served {
-        version,
-        ..Served::new(mock)
-    };
-    let (connection, server) = serve(served);
+    let (connection, server) = serve(Served::new(mock));
     let (source, mut upstream) = (Config::new(), upstream);
     let suite = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream);
     tokio::select! {
@@ -533,11 +523,9 @@ fn mock_upstream() -> MockUpstream {
 
 #[tokio::test] // allow(test-attribute)
 async fn mock_passes_through_the_bridge() {
-    for version in [1, 2] {
-        let report = check(mock_upstream(), None, version).await;
-        println!("revision {version}: {report}");
-        report.assert_passed_requiring(&Check::ALL);
-    }
+    let report = check(mock_upstream(), None).await;
+    println!("{report}");
+    report.assert_passed_requiring(&Check::ALL);
 }
 
 /// The bridge forwards what a server sends without fixing it, so Materialize's writers still
@@ -586,7 +574,7 @@ async fn check_fault(fault: Fault) -> Report {
     let all = tables();
     upstream.add_table(all[0].clone());
     upstream.add_table(all[2].clone());
-    check(upstream, Some(fault), 2).await
+    check(upstream, Some(fault)).await
 }
 
 /// A connector over an upstream that has already closed, with one empty table.
@@ -720,14 +708,8 @@ async fn run_closed(served: Served) -> Result<bool, RunError> {
 }
 
 #[tokio::test] // allow(test-attribute)
-async fn stream_ends_need_a_reason_from_revision_2() {
+async fn stream_ends_need_a_reason() {
     assert!(run_closed(Served::new(Closed)).await.expect("closed"));
-    let revision_1 = Served {
-        version: 1,
-        reasonless_end: true,
-        ..Served::new(Closed)
-    };
-    assert!(run_closed(revision_1).await.expect("closed"));
     let reasonless = Served {
         reasonless_end: true,
         ..Served::new(Closed)
