@@ -58,6 +58,39 @@ INSERT INTO Other (id, v) VALUES (2, 'b')
 > SELECT status FROM mz_internal.mz_source_statuses WHERE name = 'retention_src'
 running
 
+# The error ends the table for good. Its shard is closed, so a reader started
+# later leaves the table out. One that streamed it again would do so on top of
+# no snapshot.
+> SELECT name, write_frontier IS NULL
+  FROM mz_internal.mz_frontiers
+  JOIN mz_tables ON id = object_id
+  WHERE name IN ('old', 'other')
+old true
+other false
+
+> ALTER CLUSTER retention_cluster SET (REPLICATION FACTOR 0)
+
+$ spanner-execute name=spanner
+INSERT INTO Old (id, v) VALUES (2, 'b')
+INSERT INTO Other (id, v) VALUES (3, 'c')
+
+> ALTER CLUSTER retention_cluster SET (REPLICATION FACTOR 1)
+
+> SELECT * FROM other
+1 a
+2 b
+3 c
+
+! SELECT * FROM old
+contains:cannot read the snapshot of table Old
+
+> SELECT name, write_frontier IS NULL
+  FROM mz_internal.mz_frontiers
+  JOIN mz_tables ON id = object_id
+  WHERE name IN ('old', 'other')
+old true
+other false
+
 # Leave no failed sources behind for the composition's final health check.
 > DROP SOURCE retention_src CASCADE
 > DROP CLUSTER retention_cluster
