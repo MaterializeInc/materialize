@@ -26,6 +26,17 @@
 //! are registered before their parent's query ends, so the global frontier
 //! G, the minimum F_p over running partitions, never jumps ahead.
 //!
+//! Records at or past G cannot be released, so partitions are read at most
+//! [`ChangeStreamOptions::read_ahead`] past it. A data record beyond that
+//! parks its partition: the query is cancelled and the record dropped, and
+//! once G catches up the partition is queried again from that record's
+//! commit timestamp. This relies on the order the frontier already relies on:
+//! a partition returns its records in commit timestamp order, so it has
+//! returned every record before the dropped one and none after it. Parked
+//! queries are cancelled rather than left unread, because an unread stream
+//! holds HTTP/2 flow control window that the partitions still being read
+//! share.
+//!
 //! Records are buffered by `(commit timestamp, server_transaction_id)`. A
 //! transaction with commit timestamp below G has all of its records, which
 //! is checked against `number_of_records_in_transaction`. Ready transactions
@@ -50,7 +61,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use futures::stream::{self, SelectAll, Stream, StreamExt};
+use futures::stream::{self, AbortHandle, SelectAll, Stream, StreamExt};
 use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::model;
 use google_cloud_spanner::result::ResultSet;
@@ -75,11 +86,17 @@ pub struct ChangeStreamOptions {
     /// stale [`Event::Progress`] gets when nothing is written. Spanner
     /// accepts 100ms to 300s.
     pub heartbeat: Duration,
+    /// How far, in commit time, partitions are read past the global
+    /// frontier. Buffered change records are those committed within this
+    /// window. A partition that gets further ahead has its query reopened
+    /// once the frontier catches up, so a smaller window costs more queries.
+    pub read_ahead: Duration,
 }
 
 impl ChangeStreamOptions {
     pub const DEFAULT: ChangeStreamOptions = ChangeStreamOptions {
         heartbeat: Duration::from_secs(1),
+        read_ahead: Duration::from_secs(10),
     };
 }
 
@@ -115,6 +132,8 @@ pub enum Event {
 pub struct ChangeStreamReader {
     client: SpannerClient,
     ctx: Arc<Context>,
+    /// [`ChangeStreamOptions::read_ahead`] in microseconds.
+    read_ahead: u64,
 }
 
 /// What partition queries need to decode records.
@@ -167,10 +186,12 @@ impl ChangeStreamReader {
                     options.heartbeat
                 ))
             })?;
+        let read_ahead = u64::try_from(options.read_ahead.as_micros()).unwrap_or(u64::MAX);
         let ctx = Context::new(stream, client.dialect(), tables, heartbeat_millis);
         Ok(ChangeStreamReader {
             client,
             ctx: Arc::new(ctx),
+            read_ahead,
         })
     }
 
@@ -194,7 +215,7 @@ impl ChangeStreamReader {
         end: Option<Offset>,
         events: mpsc::Sender<Event>,
     ) -> Result<(), Error> {
-        run_partitions(&self.ctx, start, end, events, MAX_BATCH, |token, start| {
+        let open = |token, start| {
             partition_stream(
                 self.client.db().clone(),
                 Arc::clone(&self.ctx),
@@ -202,7 +223,16 @@ impl ChangeStreamReader {
                 start,
                 end,
             )
-        })
+        };
+        run_partitions(
+            &self.ctx,
+            start,
+            end,
+            events,
+            MAX_BATCH,
+            self.read_ahead,
+            open,
+        )
         .await
     }
 
@@ -230,8 +260,9 @@ impl ChangeStreamReader {
 pub(crate) const MAX_BATCH: usize = 64;
 
 /// [`ChangeStreamReader::run`] over the partition queries that `open` starts
-/// from a token and a start offset. Messages that are already waiting are
-/// handled together, up to `max_batch` of them, before transactions are
+/// from a token and a start offset, reading at most `read_ahead`
+/// microseconds past the global frontier. Messages that are already waiting
+/// are handled together, up to `max_batch` of them, before transactions are
 /// released, so a backlog costs one release and one progress report per
 /// batch instead of per message.
 pub(crate) async fn run_partitions(
@@ -240,24 +271,44 @@ pub(crate) async fn run_partitions(
     end: Option<Offset>,
     events: mpsc::Sender<Event>,
     max_batch: usize,
+    read_ahead: u64,
     mut open: impl FnMut(Option<Arc<str>>, Offset) -> PartitionStream,
 ) -> Result<(), Error> {
     if end.is_some_and(|end| end <= start) {
         return Ok(());
     }
     let mut partitions = SelectAll::new();
-    // Running partitions and their frontiers. `None` is the initial
+    // Every partition, running or parked, by token. `None` is the initial
     // partition-token-NULL query.
-    let mut live: BTreeMap<Option<Arc<str>>, Offset> = BTreeMap::new();
+    let mut live: BTreeMap<Option<Arc<str>>, Partition> = BTreeMap::new();
+    // Parked partitions by the offset they are reopened at.
+    let mut parked: BTreeSet<(Offset, Option<Arc<str>>)> = BTreeSet::new();
     let mut started: BTreeSet<Arc<str>> = BTreeSet::new();
     let mut pending = Pending::default();
     let mut reported = start;
+    let mut global = start;
     let mut declared: Vec<Vec<Column>> = ctx.tables.iter().map(|t| t.columns.clone()).collect();
 
-    live.insert(None, start);
-    partitions.push(open(None, start));
+    live.insert(None, Partition::parked(start));
+    parked.insert((start, None));
 
     loop {
+        // Reopening at half the window gives a query time to start before the
+        // frontier reaches it. The partition at the global frontier is always
+        // reopened, so some query is always running.
+        let reopen = Offset(global.0.saturating_add(read_ahead / 2));
+        while let Some(first) = parked.first()
+            && first.0 <= reopen
+        {
+            let (at, token) = parked.pop_first().expect("not empty");
+            let (query, handle) = stream::abortable(open(token.clone(), at));
+            partitions.push(query);
+            live.get_mut(&token)
+                .expect("parked partitions are live")
+                .query = Some(handle);
+        }
+        let limit = Offset(global.0.saturating_add(read_ahead));
+
         let mut msg = partitions.next().await;
         let mut handled = 0;
         let failure = loop {
@@ -265,6 +316,13 @@ pub(crate) async fn run_partitions(
                 Some(Msg::Records(token, records)) => {
                     for record in records {
                         match record {
+                            Record::Data(data) if data.commit_ts > limit => {
+                                let p = live.get_mut(&token).expect("running partitions are live");
+                                p.frontier = p.frontier.max(data.commit_ts);
+                                p.query.take().expect("running").abort();
+                                parked.insert((p.frontier, token));
+                                break;
+                            }
                             Record::Data(data) => {
                                 advance(&mut live, &token, data.commit_ts);
                                 pending.add(data);
@@ -285,8 +343,9 @@ pub(crate) async fn run_partitions(
                                             stream = %ctx.stream, start = %CommitTs(start),
                                             token = %child, "starting change stream partition"
                                         );
-                                        live.insert(Some(Arc::clone(&child)), start);
-                                        partitions.push(open(Some(child), start));
+                                        let child = Some(child);
+                                        live.insert(child.clone(), Partition::parked(start));
+                                        parked.insert((start, child));
                                     }
                                 }
                             }
@@ -299,9 +358,13 @@ pub(crate) async fn run_partitions(
                 // Release what the messages before it made ready first, as
                 // handling messages one at a time would have.
                 Some(Msg::Failed(err)) => break Some(err),
-                // Every stream ends with `Finished` or `Failed`, so no
-                // streams are left only once every partition is removed.
+                // Every running stream ends with `Finished` or `Failed`, or
+                // is parked.
                 None if live.is_empty() => break None,
+                // Only parked partitions are left, and the next batch reopens
+                // the one at the global frontier. A batch never starts
+                // without a running query.
+                None if handled > 0 && !parked.is_empty() => break None,
                 None => {
                     return Err(Error::Protocol(
                         "partition queries ended while partitions were live".into(),
@@ -318,9 +381,9 @@ pub(crate) async fn run_partitions(
             }
         };
 
-        let frontier = match (live.values().min(), end) {
-            (Some(f), Some(end)) => (*f).min(end),
-            (Some(f), None) => *f,
+        let frontier = match (live.values().map(|p| p.frontier).min(), end) {
+            (Some(f), Some(end)) => f.min(end),
+            (Some(f), None) => f,
             (None, Some(end)) => end,
             (None, None) => {
                 return Err(Error::Protocol(
@@ -328,6 +391,7 @@ pub(crate) async fn run_partitions(
                 ));
             }
         };
+        global = frontier;
         if frontier > reported {
             for (offset, released) in pending.release(frontier)? {
                 let mut out = Vec::with_capacity(released.len() + 1);
@@ -387,9 +451,26 @@ fn redeclare(declared: &[Column], record: &[Column]) -> Option<Vec<Column>> {
     Some(columns)
 }
 
-fn advance(live: &mut BTreeMap<Option<Arc<str>>, Offset>, token: &Option<Arc<str>>, to: Offset) {
-    if let Some(frontier) = live.get_mut(token) {
-        *frontier = (*frontier).max(to);
+/// A partition that has not ended.
+struct Partition {
+    frontier: Offset,
+    /// Cancels the running query. `None` while parked, until the query is
+    /// reopened at `frontier`.
+    query: Option<AbortHandle>,
+}
+
+impl Partition {
+    fn parked(frontier: Offset) -> Partition {
+        Partition {
+            frontier,
+            query: None,
+        }
+    }
+}
+
+fn advance(live: &mut BTreeMap<Option<Arc<str>>, Partition>, token: &Option<Arc<str>>, to: Offset) {
+    if let Some(p) = live.get_mut(token) {
+        p.frontier = p.frontier.max(to);
     }
 }
 
@@ -987,6 +1068,7 @@ mod tests {
             Some(Offset(150)),
             tx,
             max_batch,
+            u64::MAX,
             open,
         ));
         let mut events = Vec::new();
@@ -1041,5 +1123,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs the reader loop over a root partition that hands off to a dense
+    /// partition, with a one-change transaction every µs from 1000 to 20999,
+    /// and a sparse one, with one every 10µs. Every message holds one record.
+    /// A query opened at `start` returns the partition's records at or after
+    /// it, as Spanner does. Returns the events, how many queries were opened,
+    /// and the most change records buffered at once.
+    fn run_skewed(read_ahead: u64) -> (Vec<Event>, usize, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ctx = Context::new("cs", Dialect::GoogleSql, vec![table()], 1000);
+        let columns: Arc<[Column]> = table().columns.into();
+        let records = move |token: &str| -> Vec<Record> {
+            let step = if token == "dense" { 1 } else { 10 };
+            let id = if token == "dense" { 1 } else { 2 };
+            (1000..21000)
+                .step_by(step)
+                .map(|ts| data(ts, &format!("{token}{ts}"), 0, 1, id, &columns))
+                .collect()
+        };
+        // Records the reader kept, counted when it asks for the next message:
+        // it never polls a parked partition's query again. And changes the
+        // consumer received.
+        let kept = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(AtomicUsize::new(0));
+        let max_buffered = Arc::new(AtomicUsize::new(0));
+        let mut opened = 0;
+        let open = |token: Option<Arc<str>>, start: Offset| -> PartitionStream {
+            opened += 1;
+            let Some(token) = token else {
+                let children = Record::ChildPartitions {
+                    start: Offset(1000),
+                    tokens: vec![Arc::from("dense"), Arc::from("sparse")],
+                };
+                return Box::pin(stream::iter([
+                    Msg::Records(None, vec![children]),
+                    Msg::Finished(None),
+                ]));
+            };
+            let mut msgs: Vec<Msg> = records(&token)
+                .into_iter()
+                .filter(|r| matches!(r, Record::Data(d) if d.commit_ts >= start))
+                .map(|r| Msg::Records(Some(Arc::clone(&token)), vec![r]))
+                .collect();
+            msgs.push(Msg::Records(
+                Some(Arc::clone(&token)),
+                vec![Record::Heartbeat(Offset(21000))],
+            ));
+            msgs.push(Msg::Finished(Some(token)));
+            let (kept, received, max_buffered) = (
+                Arc::clone(&kept),
+                Arc::clone(&received),
+                Arc::clone(&max_buffered),
+            );
+            let mut last_was_data = false;
+            Box::pin(stream::iter(msgs).map(move |msg| {
+                if last_was_data {
+                    let buffered =
+                        kept.fetch_add(1, Ordering::Relaxed) + 1 - received.load(Ordering::Relaxed);
+                    max_buffered.fetch_max(buffered, Ordering::Relaxed);
+                }
+                last_was_data =
+                    matches!(&msg, Msg::Records(_, r) if matches!(r[..], [Record::Data(_)]));
+                msg
+            }))
+        };
+        // A channel of one sends each event only once the one before it was
+        // received, so `received` lags the reader by at most one event.
+        let (tx, mut rx) = mpsc::channel(1);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let read = run_partitions(
+            &ctx,
+            Offset(1000),
+            Some(Offset(21001)),
+            tx,
+            MAX_BATCH,
+            read_ahead,
+            open,
+        );
+        let write = async {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if let Event::Transaction { changes, .. } = &event {
+                    received.fetch_add(changes.len(), Ordering::Relaxed);
+                }
+                events.push(event);
+            }
+            events
+        };
+        let (result, events) = runtime.block_on(futures::future::join(read, write));
+        result.unwrap();
+        (events, opened, max_buffered.load(Ordering::Relaxed))
+    }
+
+    #[test] // allow(test-attribute)
+    fn parking_bounds_buffered_records_without_changing_output() {
+        let transactions = |events: &[Event]| -> Vec<Event> {
+            events
+                .iter()
+                .filter(|e| !matches!(e, Event::Progress(_)))
+                .cloned()
+                .collect()
+        };
+        let (unbounded, unbounded_opened, unbounded_max) = run_skewed(u64::MAX);
+        let (bounded, bounded_opened, bounded_max) = run_skewed(100);
+
+        // Reading both partitions evenly gets the sparse one far ahead.
+        assert_eq!(unbounded_opened, 3);
+        assert!(unbounded_max > 1000, "{unbounded_max}");
+        // A 100µs window holds about 100 dense and 10 sparse records, and the
+        // reader counts at most one record per partition late.
+        assert!(bounded_opened > 3, "{bounded_opened}");
+        assert!(bounded_max <= 100 + 10 + 2, "{bounded_max}");
+
+        let expected: Vec<u64> = (1000..21000).collect();
+        let offsets: Vec<u64> = transactions(&bounded)
+            .iter()
+            .map(|e| match e {
+                Event::Transaction { offset, .. } => offset.0,
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(offsets, expected);
+        assert_eq!(transactions(&bounded), transactions(&unbounded));
+        assert_eq!(bounded.last(), Some(&Event::Progress(Offset(21001))));
+        assert_eq!(unbounded.last(), bounded.last());
     }
 }

@@ -369,6 +369,7 @@ async fn collect(
 fn options() -> ChangeStreamOptions {
     ChangeStreamOptions {
         heartbeat: Duration::from_millis(500),
+        ..ChangeStreamOptions::DEFAULT
     }
 }
 
@@ -410,9 +411,21 @@ async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
     .await?;
     let last = db.exec(&s(&["UPDATE t1 SET b = 31 WHERE id = 3"])).await?;
 
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), options())?;
-    let (result, collected) = collect(&reader, next(t), Some(next(last)), None).await;
-    result?;
+    // A read-ahead of 1µs parks the partition at every record past the
+    // frontier, so every record is read by a reopened query.
+    let mut runs = vec![];
+    for read_ahead in [options().read_ahead, Duration::from_micros(1)] {
+        let options = ChangeStreamOptions {
+            read_ahead,
+            ..options()
+        };
+        let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), options)?;
+        let (result, collected) = collect(&reader, next(t), Some(next(last)), None).await;
+        result?;
+        runs.push(collected);
+    }
+    let collected = runs.remove(0);
+    assert_eq!(runs[0].transactions, collected.transactions);
     assert_eq!(collected.last_progress(), Some(next(last)));
     assert_eq!(collected.transactions.len(), 4);
     let deletes: Vec<_> = collected
@@ -1465,6 +1478,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
 
     let connector = SpannerConnector::with_options(ChangeStreamOptions {
         heartbeat: Duration::from_millis(200),
+        ..ChangeStreamOptions::DEFAULT
     });
     let ids = [1, 2, 3];
     let tables = reader_tables(&connector, &db, "mz_stream", &ids).await?;

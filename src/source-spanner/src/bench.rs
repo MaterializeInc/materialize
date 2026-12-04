@@ -35,7 +35,9 @@ use mz_source_sdk::types::Row;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc;
 
-use crate::change_stream::{Context, Event, MAX_BATCH, Msg, PartitionStream, run_partitions};
+use crate::change_stream::{
+    ChangeStreamOptions, Context, Event, MAX_BATCH, Msg, PartitionStream, run_partitions,
+};
 use crate::client::Dialect;
 use crate::record::RowParser;
 use crate::snapshot::RowDecoder;
@@ -600,8 +602,17 @@ fn bench_change_stream() {
                             )
                         };
                         let (tx, mut rx) = mpsc::channel(64);
-                        let read =
-                            run_partitions(&ctx, Offset(BASE), Some(end), tx, max_batch, open);
+                        let read_ahead = ChangeStreamOptions::DEFAULT.read_ahead.as_micros();
+                        let read_ahead = u64::try_from(read_ahead).expect("fits");
+                        let read = run_partitions(
+                            &ctx,
+                            Offset(BASE),
+                            Some(end),
+                            tx,
+                            max_batch,
+                            read_ahead,
+                            open,
+                        );
                         let write = async {
                             let mut out = Vec::new();
                             while let Some(event) = rx.recv().await {
