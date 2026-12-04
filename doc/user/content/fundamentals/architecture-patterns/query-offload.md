@@ -16,9 +16,11 @@ agent that retrieves context before it acts. Every read recomputes the result,
 and the writes that run the business slow down.
 
 **Query offload** moves those reads to Materialize. Materialize reads the
-primary's change stream, keeps the result of each query current as writes
-arrive, and serves it from memory. A read becomes an index lookup, and the
-primary goes back to doing writes.
+primary's change stream and keeps the results of each query fresh, updating
+them incrementally as writes arrive instead of recomputing them on every read.
+An index holds the results in memory, so a read becomes a point lookup that
+typically returns in under 10 ms. The app gets fresh results without a cache to
+invalidate, and the primary goes back to doing writes.
 
 This page walks through the pattern using a project-tracking app whose
 workspace page lists every project with its task and comment counts.
@@ -58,9 +60,6 @@ Offload a query when:
 - It joins or aggregates several tables, so it is expensive to compute.
 - It runs far more often than the data it reads changes.
 - It filters on a key, such as a workspace, customer, or order ID.
-
-Keep writes, and reads that must see a write the same session just made, on
-the primary. See [Consistency](#consistency).
 
 ## Architecture
 
@@ -192,11 +191,7 @@ page never mixes old and new data. See
 
 Results trail the primary by the time it takes to ingest a change. In the
 reference repo, a new comment appears in Materialize 1 to 2 seconds after
-Postgres commits it. If a request must see a write it just made, read that
-request from the primary, or use
-[real-time recency](/serve-results/isolation-level/#real-time-recency) (in
-private preview), which waits until Materialize has ingested everything the
-source had committed when the query arrived.
+Postgres commits it.
 
 ## Production considerations
 
