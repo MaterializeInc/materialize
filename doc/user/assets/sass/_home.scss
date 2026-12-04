@@ -1,0 +1,296 @@
+/* Docs home page: agent prompt box and cards. */
+
+.agent-prompt {
+    @include card;
+    overflow: hidden;
+    margin: var(--milli) 0;
+
+    &__header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: var(--nano) var(--milli);
+        padding: 0 var(--milli);
+        border-bottom: 1px solid var(--divider-light);
+        background: var(--card);
+    }
+
+    &__label {
+        padding: var(--milli) 0 rem(1.8);
+        border-bottom: 2px solid var(--brand);
+        margin-bottom: -1px;
+        font-size: var(--base);
+        color: var(--important);
+    }
+
+    &__copy {
+        display: inline-flex;
+        align-items: center;
+        gap: var(--pico);
+        flex-shrink: 0;
+        border: none;
+        border-radius: 999px;
+        padding: rem(0.9) rem(1.8);
+        background: var(--brand);
+        color: var(--white);
+        font: inherit;
+        font-size: var(--sm);
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.15s ease;
+
+        &:hover,
+        &:focus-visible {
+            background: var(--purple-dark);
+        }
+
+        &.copied {
+            background: #{$success};
+            color: var(--black);
+        }
+    }
+
+    &__panel pre {
+        margin: 0;
+        border: none;
+        border-radius: 0;
+        background: var(--card-light);
+        padding: var(--milli);
+        font-size: var(--sm);
+        white-space: pre-wrap;
+        word-break: break-word;
+
+        code {
+            background: none;
+            padding: 0;
+        }
+
+        a {
+            color: var(--link);
+        }
+    }
+
+}
+
+.cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(rem(26), 1fr));
+    gap: var(--micro);
+    margin: var(--milli) 0 var(--x-small);
+}
+
+.card {
+    @include card;
+    display: flex;
+    flex-direction: column;
+    gap: var(--pico);
+    padding: var(--milli);
+    text-decoration: none;
+    color: var(--body);
+
+    &--link {
+        transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+
+    &--link:hover,
+    &--link:focus {
+        border-color: var(--brand);
+        transform: translateY(-1px);
+        text-decoration: none;
+        color: var(--body);
+    }
+
+    &__title {
+        color: var(--important);
+        font-weight: 600;
+        font-size: var(--base);
+    }
+
+    &__body {
+        font-size: var(--sm);
+        line-height: 1.5;
+
+        p {
+            margin: 0;
+        }
+    }
+}
+
+.content.content--home {
+    flex: 4;
+    max-width: 1120px;
+}
+
+// Proof panels use two type sizes: --sm for metadata and --base for the rest.
+// The "after" figure stands out by weight and colour alone.
+
+.proof {
+    margin: var(--micro) 0 var(--small);
+
+    &__text {
+        max-width: 72ch;
+
+        p:first-child {
+            margin-top: 0;
+        }
+    }
+
+    &__panel {
+        @include card;
+        box-shadow: none;
+        background: color-mix(in srgb, var(--brand) 5%, var(--card-light));
+        padding: var(--milli) var(--x-small) var(--x-small);
+        margin-top: var(--milli);
+        font-size: var(--base);
+        color: var(--important);
+
+        @media (max-width: 600px) {
+            padding: var(--milli);
+        }
+    }
+
+    &__customer {
+        font-weight: 600;
+        margin-bottom: var(--nano);
+    }
+
+    // Wide screens: the comparison on the left, the quote and link on the
+    // right. Narrower screens stack them.
+    &__body {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: var(--milli);
+
+        @media (min-width: 1200px) {
+            grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+            gap: var(--x-small);
+        }
+    }
+
+    &__link,
+    &__link:hover,
+    &__colhead,
+    &__quote figcaption {
+        font-size: var(--sm);
+    }
+
+    &__link,
+    &__link:hover {
+        font-weight: 500;
+        white-space: nowrap;
+        color: var(--link);
+    }
+
+    // Every row, in every panel, uses the same column template, so labels,
+    // before values, arrows and figures line up down the page.
+    &__row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 10.5rem 2rem 9.5rem;
+        align-items: baseline;
+        padding: var(--nano) 0;
+        border-top: 1px solid var(--divider-light);
+
+        &--head {
+            border-top: none;
+            padding: var(--nano) 0 var(--pico);
+        }
+    }
+
+    &__colhead {
+        color: var(--sub);
+
+        &--after {
+            color: var(--link);
+            font-weight: 600;
+        }
+    }
+
+    &__before,
+    &__arrow {
+        color: var(--sub);
+        white-space: nowrap;
+    }
+
+    &__after {
+        font-weight: 600;
+        color: var(--link);
+        white-space: nowrap;
+    }
+
+    // Phones: each metric stacks as its label, "before ->", then the figure.
+    @media (max-width: 600px) {
+        &__row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            column-gap: var(--pico);
+            padding: var(--micro) 0 var(--nano);
+
+            &--head {
+                display: none;
+            }
+        }
+
+        &__label {
+            flex-basis: 100%;
+        }
+
+        &__before,
+        &__arrow {
+            color: var(--sub);
+        }
+
+
+    }
+
+    &__quote {
+        margin: 0;
+        padding-top: var(--milli);
+        border-top: 1px solid var(--divider-light);
+
+        @media (min-width: 1200px) {
+            padding: var(--nano) 0 0 var(--x-small);
+            border-top: none;
+            border-left: 1px solid var(--divider-light);
+        }
+
+        blockquote {
+            margin: 0;
+            padding: 0;
+            border: none;
+            background: none;
+            max-width: 68ch;
+            font-size: var(--base);
+            line-height: 1.55;
+            color: var(--important);
+
+            &::before {
+                content: "\201C";
+            }
+
+            &::after {
+                content: "\201D";
+            }
+        }
+
+        figcaption {
+            margin-top: var(--pico);
+            color: var(--sub);
+        }
+
+        .proof__link {
+            display: inline-block;
+            margin-top: var(--micro);
+        }
+    }
+
+    .visually-hidden {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+    }
+}

@@ -1,0 +1,15 @@
+{{- /* Skill output: the explanation, then the customer proof as Markdown */ -}}
+{{- $p := index site.Data.homepage.proof (.Get "name") -}}
+{{ .Inner | strings.TrimSpace }}
+
+**{{ $p.customer }}**
+
+| Metric | Before | With Materialize |
+| --- | --- | --- |
+{{- range $p.stats }}
+| {{ .label }} | {{ .before }} | {{ .after }} |
+{{- end }}
+
+> "{{ $p.quote }}" ({{ $p.attribution }})
+
+[Read the {{ $p.customer }} story]({{ $p.url }})
