@@ -677,12 +677,16 @@ impl Core {
         }
     }
 
-    /// Records a writer call that its checker judged.
+    /// Records a writer call that its checker judged. Every call after a violation fails with it,
+    /// in case the connector swallowed it.
     fn accept(
         &mut self,
         checked: Result<(), Violation>,
         event: Event,
     ) -> Result<(), ConnectorError> {
+        if let Some(violation) = &self.violation {
+            return Err(violation.clone().into());
+        }
         if let Err(violation) = checked {
             self.violation.get_or_insert_with(|| violation.clone());
             return Err(violation.into());
@@ -1013,7 +1017,7 @@ struct SnapshotSink {
 }
 
 impl SnapshotSink {
-    fn returned(&mut self) -> Result<(), ConnectorError> {
+    fn returned(&self) -> Result<(), ConnectorError> {
         let checked = self.checker.returned();
         let mut core = lock(&self.core);
         if let Err(violation) = checked {

@@ -12,9 +12,9 @@
 //! Materialize's adapter and the reference driver of the conformance kit both run every writer
 //! call through these checkers, so the rules have one implementation. A [`SnapshotChecker`] follows
 //! one [`SourceReader::snapshot`](crate::SourceReader::snapshot) call and a [`ChangeChecker`] one
-//! [`SourceReader::stream`](crate::SourceReader::stream) call. After the first [`Violation`] a
-//! checker fails every later call with the same violation, so a connector that ignores the error
-//! cannot make progress.
+//! [`SourceReader::stream`](crate::SourceReader::stream) call. A checker does not remember a
+//! [`Violation`]: its caller must fail every call after the first one, so a connector that ignores
+//! the error cannot make progress.
 //!
 //! Rows are checked against the schema the connector declared last for their table, which starts as
 //! the columns of [`ReaderTable::desc`]. Mapping declared columns onto ingested ones is a separate step,
@@ -469,20 +469,6 @@ fn unknown_table(table: TableId, offset: Option<Offset>, what: &str) -> Violatio
     violation
 }
 
-fn poisoned(slot: &Option<Violation>) -> Result<(), Violation> {
-    match slot {
-        Some(violation) => Err(violation.clone()),
-        None => Ok(()),
-    }
-}
-
-fn record(slot: &mut Option<Violation>, result: Result<(), Violation>) -> Result<(), Violation> {
-    if let Err(violation) = &result {
-        *slot = Some(violation.clone());
-    }
-    result
-}
-
 /// Checks the calls of one [`SourceReader::snapshot`](crate::SourceReader::snapshot) against the
 /// [`SnapshotWriter`](crate::SnapshotWriter) protocol.
 ///
@@ -493,7 +479,6 @@ fn record(slot: &mut Option<Violation>, result: Result<(), Violation>) -> Result
 #[derive(Debug)]
 pub struct SnapshotChecker {
     tables: BTreeMap<TableId, SnapshotState>,
-    violation: Option<Violation>,
 }
 
 #[derive(Debug)]
@@ -528,10 +513,7 @@ impl SnapshotChecker {
                 },
             );
         }
-        SnapshotChecker {
-            tables: states,
-            violation: None,
-        }
+        SnapshotChecker { tables: states }
     }
 
     /// The frontier `table`'s snapshot started at, once it has.
@@ -542,60 +524,14 @@ impl SnapshotChecker {
         }
     }
 
+    /// Whether `table`'s snapshot finished.
+    pub fn finished(&self, table: TableId) -> bool {
+        self.tables
+            .get(&table)
+            .is_some_and(|state| state.phase == Phase::Finished)
+    }
+
     pub fn start(&mut self, table: TableId, frontier: Offset) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = self.check_start(table, frontier);
-        record(&mut self.violation, result)
-    }
-
-    pub fn schema(&mut self, table: TableId, columns: &[Column]) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = self.started(table, "schema").and_then(|state| {
-            state
-                .table
-                .declare(columns)
-                .map_err(|(rule, detail)| state.table.violation(rule, None, detail))
-        });
-        record(&mut self.violation, result)
-    }
-
-    pub fn rows(&mut self, table: TableId, rows: &[Row]) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = self.started(table, "rows").and_then(|state| {
-            for row in rows {
-                state
-                    .table
-                    .check_row(row)
-                    .map_err(|(rule, detail)| state.table.violation(rule, None, detail))?;
-            }
-            Ok(())
-        });
-        record(&mut self.violation, result)
-    }
-
-    pub fn finish(&mut self, table: TableId) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = self.started(table, "finish").map(|state| {
-            state.phase = Phase::Finished;
-        });
-        record(&mut self.violation, result)
-    }
-
-    /// Checks that every requested table finished. Call it when `snapshot` returns `Ok`.
-    pub fn returned(&mut self) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = match self.tables.values().find(|s| s.phase != Phase::Finished) {
-            Some(state) => Err(state.table.violation(
-                Rule::SnapshotUnfinished,
-                None,
-                "snapshot returned before finishing the table",
-            )),
-            None => Ok(()),
-        };
-        record(&mut self.violation, result)
-    }
-
-    fn check_start(&mut self, table: TableId, frontier: Offset) -> Result<(), Violation> {
         let state = self
             .tables
             .get_mut(&table)
@@ -617,6 +553,42 @@ impl SnapshotChecker {
         }
         state.phase = Phase::Started(frontier);
         Ok(())
+    }
+
+    pub fn schema(&mut self, table: TableId, columns: &[Column]) -> Result<(), Violation> {
+        let state = self.started(table, "schema")?;
+        state
+            .table
+            .declare(columns)
+            .map_err(|(rule, detail)| state.table.violation(rule, None, detail))
+    }
+
+    pub fn rows(&mut self, table: TableId, rows: &[Row]) -> Result<(), Violation> {
+        let state = self.started(table, "rows")?;
+        for row in rows {
+            state
+                .table
+                .check_row(row)
+                .map_err(|(rule, detail)| state.table.violation(rule, None, detail))?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, table: TableId) -> Result<(), Violation> {
+        self.started(table, "finish")?.phase = Phase::Finished;
+        Ok(())
+    }
+
+    /// Checks that every requested table finished. Call it when `snapshot` returns `Ok`.
+    pub fn returned(&self) -> Result<(), Violation> {
+        match self.tables.values().find(|s| s.phase != Phase::Finished) {
+            Some(state) => Err(state.table.violation(
+                Rule::SnapshotUnfinished,
+                None,
+                "snapshot returned before finishing the table",
+            )),
+            None => Ok(()),
+        }
     }
 
     fn started(&mut self, table: TableId, call: &str) -> Result<&mut SnapshotState, Violation> {
@@ -647,7 +619,6 @@ pub struct ChangeChecker {
     tables: BTreeMap<TableId, Table>,
     progress: Offset,
     last_offset: Option<Offset>,
-    violation: Option<Violation>,
 }
 
 impl ChangeChecker {
@@ -657,7 +628,6 @@ impl ChangeChecker {
             tables: tables.iter().map(|t| (t.id, Table::new(t))).collect(),
             progress: from,
             last_offset: None,
-            violation: None,
         }
     }
 
@@ -669,39 +639,28 @@ impl ChangeChecker {
     }
 
     pub fn schema(&mut self, table: TableId, columns: &[Column]) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = match self.tables.get_mut(&table) {
+        match self.tables.get_mut(&table) {
             Some(state) => state
                 .declare(columns)
                 .map_err(|(rule, detail)| state.violation(rule, None, detail)),
             None => Err(unknown_table(table, None, "a table of this reader")),
-        };
-        record(&mut self.violation, result)
-    }
-
-    pub fn changes(&mut self, offset: Offset, changes: &[Change]) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = self.check_changes(offset, changes);
-        record(&mut self.violation, result)
+        }
     }
 
     pub fn progress(&mut self, frontier: Offset) -> Result<(), Violation> {
-        poisoned(&self.violation)?;
-        let result = if frontier < self.progress {
-            Err(Violation::new(
+        if frontier < self.progress {
+            return Err(Violation::new(
                 Rule::ProgressDecreased,
                 None,
                 None,
                 format!("progress to {frontier} after progress to {}", self.progress),
-            ))
-        } else {
-            self.progress = frontier;
-            Ok(())
-        };
-        record(&mut self.violation, result)
+            ));
+        }
+        self.progress = frontier;
+        Ok(())
     }
 
-    fn check_changes(&mut self, offset: Offset, changes: &[Change]) -> Result<(), Violation> {
+    pub fn changes(&mut self, offset: Offset, changes: &[Change]) -> Result<(), Violation> {
         let first = changes
             .first()
             .and_then(|c| self.tables.get(&c.table))

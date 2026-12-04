@@ -122,6 +122,8 @@ struct Scripted {
     revalidations: Arc<AtomicUsize>,
     /// Fails the `revalidate` call with this index across readers, counting from 0.
     revalidate_fails: Option<(usize, ConnectorError)>,
+    /// Ignores the errors writer calls return and runs the next step.
+    swallows_errors: bool,
 }
 
 impl Scripted {
@@ -144,6 +146,7 @@ impl Scripted {
             committed: Arc::new(Mutex::new(vec![])),
             revalidations: Arc::new(AtomicUsize::new(0)),
             revalidate_fails: None,
+            swallows_errors: false,
         }
     }
 }
@@ -190,6 +193,7 @@ impl SourceConnector for Scripted {
             committed: Arc::clone(&self.committed),
             revalidations: Arc::clone(&self.revalidations),
             revalidate_fails: self.revalidate_fails.clone(),
+            swallows_errors: self.swallows_errors,
         }))
     }
 }
@@ -200,6 +204,7 @@ struct ScriptedReader {
     committed: Arc<Mutex<Vec<Offset>>>,
     revalidations: Arc<AtomicUsize>,
     revalidate_fails: Option<(usize, ConnectorError)>,
+    swallows_errors: bool,
 }
 
 #[async_trait]
@@ -222,13 +227,16 @@ impl SourceReader for ScriptedReader {
         out: &mut dyn SnapshotWriter,
     ) -> Result<(), ConnectorError> {
         for step in self.snapshot.clone() {
-            match step {
-                Step::Start(t, f) => out.start(TableId(t), Offset(f)).await?,
-                Step::Rows(t, rows) => out.rows(TableId(t), rows).await?,
-                Step::Finish(t) => out.finish(TableId(t)).await?,
-                Step::Schema(t, columns) => out.schema(TableId(t), columns).await?,
+            let result = match step {
+                Step::Start(t, f) => out.start(TableId(t), Offset(f)).await,
+                Step::Rows(t, rows) => out.rows(TableId(t), rows).await,
+                Step::Finish(t) => out.finish(TableId(t)).await,
+                Step::Schema(t, columns) => out.schema(TableId(t), columns).await,
                 Step::Fail(error) => return Err(error),
                 step => panic!("{step:?} is not a snapshot step"),
+            };
+            if !self.swallows_errors {
+                result?;
             }
         }
         Ok(())
@@ -240,8 +248,8 @@ impl SourceReader for ScriptedReader {
         out: &mut dyn ChangeWriter,
     ) -> Result<StreamEnd, ConnectorError> {
         for step in self.stream.clone() {
-            match step {
-                Step::Schema(t, columns) => out.schema(TableId(t), columns).await?,
+            let result = match step {
+                Step::Schema(t, columns) => out.schema(TableId(t), columns).await,
                 Step::Changes(offset, changes) => {
                     let changes = changes
                         .into_iter()
@@ -250,12 +258,15 @@ impl SourceReader for ScriptedReader {
                             kind,
                         })
                         .collect();
-                    out.changes(Offset(offset), changes).await?
+                    out.changes(Offset(offset), changes).await
                 }
-                Step::Progress(f) => out.progress(Offset(f)).await?,
+                Step::Progress(f) => out.progress(Offset(f)).await,
                 Step::Fail(error) => return Err(error),
                 Step::Close => return Ok(StreamEnd::UpstreamClosed),
                 step => panic!("{step:?} is not a stream step"),
+            };
+            if !self.swallows_errors {
+                result?;
             }
         }
         std::future::pending().await
@@ -408,6 +419,32 @@ async fn retraction_before_insertion_within_an_offset_consolidates() {
     let mut driver = driver(&connector, &tables, Offset(10));
     driver.run(Until::Frontier(Offset(30))).await.unwrap();
     assert_eq!(driver.contents(TableId(0)), vec![row(2, "b")]);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn swallowed_violations_fail_every_later_call() {
+    let tables = vec![upsert_table("t")];
+    let mut connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![
+            Step::Changes(0, vec![(0, ChangeKind::Upsert(row(1, "a")))]),
+            Step::Changes(20, vec![(0, ChangeKind::Upsert(row(2, "b")))]),
+            Step::Progress(30),
+        ],
+    );
+    connector.swallows_errors = true;
+    let mut driver = driver(&connector, &tables, Offset(10));
+    let violation = violation(driver.run(Until::Frontier(Offset(30))).await);
+    assert_eq!(violation.rule, Rule::OffsetZero);
+    assert!(
+        !driver
+            .trace()
+            .iter()
+            .any(|e| matches!(e, Event::Changes(..) | Event::Progress(_))),
+        "{:?}",
+        driver.trace()
+    );
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)

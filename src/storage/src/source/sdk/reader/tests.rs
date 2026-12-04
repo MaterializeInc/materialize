@@ -621,6 +621,113 @@ async fn oversized_offset_stalls_the_source() {
     );
 }
 
+/// A connector whose reader ignores the errors its writers return and keeps calling them, then
+/// returns `Ok`. Its snapshot sends a row one column short, and its stream starts at offset 0.
+#[derive(Debug)]
+struct Swallowing {
+    /// Lends its info, which no test here depends on.
+    mock: MockConnector,
+}
+
+#[async_trait]
+impl SourceConnector for Swallowing {
+    fn info(&self) -> &ConnectorInfo {
+        self.mock.info()
+    }
+
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        Err(ConnectorError::transient("not used"))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        Ok(Offset(3))
+    }
+
+    async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        Ok(Box::new(SwallowingReader))
+    }
+}
+
+struct SwallowingReader;
+
+#[async_trait]
+impl SourceReader for SwallowingReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Ok(Offset(3))
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        let SnapshotTable { table, frontier } = tables[0];
+        let _ = out.start(table, frontier).await;
+        let _ = out.rows(table, vec![SdkRow(vec![Value::Int64(1)])]).await;
+        let _ = out.finish(table).await;
+        Ok(())
+    }
+
+    async fn stream(
+        &self,
+        _: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
+        let change = |id| Change {
+            table: TableId(0),
+            kind: ChangeKind::Upsert(SdkRow(vec![Value::Int64(id), Value::Text("a".into())])),
+        };
+        let _ = out.changes(Offset(0), vec![change(1)]).await;
+        let _ = out.changes(Offset(2), vec![change(2)]).await;
+        let _ = out.progress(Offset(3)).await;
+        Ok(StreamEnd::UpstreamClosed)
+    }
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn swallowed_violations_fail_every_later_call() {
+    for snapshot in [true, false] {
+        let connector = Swallowing {
+            mock: MockConnector::new(MockUpstream::new()),
+        };
+        let tables = vec![plan(0, upsert_table(), Offset(1), snapshot)];
+        let mut harness =
+            Harness::start_with(Box::new(connector), Events::channel(1), 1 << 30, tables);
+
+        let events = harness.until(|e| matches!(e, Event::Failed(_))).await;
+        assert!(
+            matches!(events.last(), Some(Event::Failed(SdkError::Bug(_)))),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::SnapshotDone { .. })),
+            "{events:?}"
+        );
+        assert_eq!(updates(&events), vec![], "{events:?}");
+    }
+}
+
 /// A connector whose reader's first `failures` probes fail transiently, and whose snapshot of its
 /// one table finishes only after those failures.
 #[derive(Debug)]

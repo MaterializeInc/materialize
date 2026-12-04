@@ -420,10 +420,10 @@ impl Reader {
 
         let mut started_snapshots = vec![];
         for table in self.tables.iter_mut() {
-            match snapshot_out.tables.get(&table.id()) {
-                Some(state) if state.finished => table.snapshot = None,
-                Some(state) if state.started => started_snapshots.push(table.output),
-                _ => {}
+            if snapshot_out.checker.finished(table.id()) {
+                table.snapshot = None;
+            } else if snapshot_out.checker.started_at(table.id()).is_some() {
+                started_snapshots.push(table.output);
             }
         }
         Outcome {
@@ -481,9 +481,9 @@ async fn snapshot(
         return Ok(());
     }
     let result = catch_connector_panic(connector, reader.snapshot(requests, &mut *out)).await;
-    // A violation the connector swallowed still stalls the source.
-    if let Some(violation) = out.violation.take() {
-        return Err(violation);
+    // An error the connector swallowed still stops the snapshot.
+    if let Some(error) = out.error.take() {
+        return Err(error);
     }
     result?;
     out.checker.returned().map_err(ConnectorError::from)
@@ -592,15 +592,13 @@ struct SnapshotOut<'a> {
     checker: SnapshotChecker,
     tables: BTreeMap<TableId, SnapshotState>,
     events: &'a Events,
-    /// The first contract violation, which fails every later call.
-    violation: Option<ConnectorError>,
+    /// The first error a call raised, which fails every later call.
+    error: Option<ConnectorError>,
 }
 
 struct SnapshotState {
     output: usize,
     converter: Converter,
-    started: bool,
-    finished: bool,
 }
 
 impl<'a> SnapshotOut<'a> {
@@ -612,8 +610,6 @@ impl<'a> SnapshotOut<'a> {
                 let state = SnapshotState {
                     output: t.output,
                     converter: t.converter.clone(),
-                    started: false,
-                    finished: false,
                 };
                 (t.id(), state)
             })
@@ -622,12 +618,20 @@ impl<'a> SnapshotOut<'a> {
             checker,
             tables,
             events,
-            violation: None,
+            error: None,
         }
     }
 
     fn fail(&mut self, error: impl Into<ConnectorError>) -> ConnectorError {
-        self.violation.get_or_insert_with(|| error.into()).clone()
+        self.error.get_or_insert_with(|| error.into()).clone()
+    }
+
+    /// Fails if an earlier call failed, in case the connector swallowed that error.
+    fn check_failed(&self) -> Result<(), ConnectorError> {
+        match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     /// The state of a table the checker accepted, which is always a requested one.
@@ -641,15 +645,16 @@ impl<'a> SnapshotOut<'a> {
 #[async_trait]
 impl SnapshotWriter for SnapshotOut<'_> {
     async fn start(&mut self, table: TableId, frontier: Offset) -> Result<(), ConnectorError> {
+        self.check_failed()?;
         if let Err(violation) = self.checker.start(table, frontier) {
             return Err(self.fail(violation));
         }
-        self.state(table).started = true;
         self.events.running();
         Ok(())
     }
 
     async fn schema(&mut self, table: TableId, columns: Vec<Column>) -> Result<(), ConnectorError> {
+        self.check_failed()?;
         if let Err(violation) = self.checker.schema(table, &columns) {
             return Err(self.fail(violation));
         }
@@ -662,6 +667,7 @@ impl SnapshotWriter for SnapshotOut<'_> {
     }
 
     async fn rows(&mut self, table: TableId, rows: Vec<SdkRow>) -> Result<(), ConnectorError> {
+        self.check_failed()?;
         if let Err(violation) = self.checker.rows(table, &rows) {
             return Err(self.fail(violation));
         }
@@ -693,12 +699,12 @@ impl SnapshotWriter for SnapshotOut<'_> {
     }
 
     async fn finish(&mut self, table: TableId) -> Result<(), ConnectorError> {
+        self.check_failed()?;
         if let Err(violation) = self.checker.finish(table) {
             return Err(self.fail(violation));
         }
         let events = self.events;
         let state = self.state(table);
-        state.finished = true;
         if !events.is_sealed(state.output) {
             events.send(Event::SnapshotDone {
                 output: state.output,

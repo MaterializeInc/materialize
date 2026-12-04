@@ -500,21 +500,6 @@ fn offsets_and_progress() {
 }
 
 #[test] // allow(test-attribute)
-fn checkers_stay_failed() {
-    let mut checker = ChangeChecker::new(&tables(), Offset(10));
-    let first = checker.changes(Offset(0), &[upsert(1)]).unwrap_err();
-    assert_eq!(
-        checker.changes(Offset(12), &[upsert(1)]),
-        Err(first.clone())
-    );
-    assert_eq!(checker.progress(Offset(20)), Err(first));
-
-    let mut checker = snapshot();
-    let first = checker.finish(TableId(0)).unwrap_err();
-    assert_eq!(checker.start(TableId(0), Offset(10)), Err(first));
-}
-
-#[test] // allow(test-attribute)
 fn violations_become_internal_errors() {
     let mut checker = ChangeChecker::new(&tables(), Offset(10));
     let violation = checker.changes(Offset(0), &[upsert(1)]).unwrap_err();
