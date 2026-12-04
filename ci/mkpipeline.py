@@ -288,6 +288,20 @@ def enable_nightly_for_changed_tests(
             env["CI_PRIORITY"] = str(priority)
 
 
+def use_internal_pipelines(pipeline: Any) -> None:
+    """Point the trigger steps at the `-internal` pipelines, since the others
+    check out the public repository, which lacks the internal commits."""
+    for step in steps(pipeline):
+        if "trigger" not in step:
+            continue
+        # Deploy pipelines publish publicly, for example the Console to Vercel,
+        # the website, and packages to PyPI and npm.
+        if step["trigger"].startswith("deploy"):
+            step["skip"] = "Not deployed from the internal repository"
+        else:
+            step["trigger"] += "-internal"
+
+
 def annotate(style: str, context: str, markdown: str) -> None:
     """Post a Buildkite annotation. Best-effort: a failure here must not break
     pipeline generation."""
@@ -387,6 +401,9 @@ so it is executed.""",
             if step.get("id") == "deploy-malware-scan":
                 step["skip"] = True
 
+    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
+        use_internal_pipelines(pipeline)
+
     lto = (
         pipeline.get("env", {}).get("CI_LTO", 0) == 1
         or bool(os.environ["BUILDKITE_TAG"])
@@ -452,8 +469,6 @@ so it is executed.""",
         and not args.coverage
         and args.sanitizer == Sanitizer.none
         and not {"ci-no-build", "ci-no-test", "ci-no-nightly"} & pr_labels
-        # The trigger targets this repository's Nightly pipeline.
-        and git.get_github_repo().lower() == git.DEFAULT_GITHUB_REPO.lower()
     ):
         nightly_selection = nightly_steps_with_changed_tests()
     if nightly_selection:
