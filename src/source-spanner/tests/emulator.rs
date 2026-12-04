@@ -7,7 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Tests against the Spanner emulator.
+//! Tests against the Spanner emulator, through the SDK traits as Materialize
+//! drives the connector.
 //!
 //! Set `SPANNER_EMULATOR_HOST` to the emulator's gRPC `host:port`. Its REST
 //! gateway, used to create instances and databases, is
@@ -19,9 +20,9 @@
 // Miri does not support the network calls these tests make.
 #![cfg(not(miri))]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -31,21 +32,18 @@ use google_cloud_spanner::client::{DatabaseClient, Spanner};
 use google_cloud_spanner::statement::Statement;
 use mz_source_sdk::catalog::{ChangeShape, Column, TableDesc, TableRef};
 use mz_source_sdk::config::{Config, ConfigValue};
-use mz_source_sdk::reader::{ChangeKind, TableId};
+use mz_source_sdk::reader::{Change, ChangeKind, ChangeWriter, TableId};
 use mz_source_sdk::testkit::conformance::{self, Check};
-use mz_source_sdk::testkit::driver::{Driver, DriverOptions, RunError, RunReport, Until};
+use mz_source_sdk::testkit::driver::{Driver, DriverOptions, Event, RunError, RunReport, Until};
 use mz_source_sdk::testkit::{Mutation, PermissiveContext, Upstream, UpstreamError};
 use mz_source_sdk::types::{DataType, Date, Key, Row, Timestamp, Value};
 use mz_source_sdk::validate;
 use mz_source_sdk::{
-    ConnectorError, ErrorKind, ErrorScope, Offset, OptionScope, ReaderTable, SourceConnector,
+    ConnectorError, ErrorKind, ErrorScope, Offset, OpenRequest, OptionScope, ReaderTable,
+    SourceConnector,
 };
-use mz_source_spanner::{
-    Auth, CONNECTOR, ChangeStreamOptions, ChangeStreamReader, ConnectionConfig, Dialect, Error,
-    Event, SpannerClient, SpannerConnector, TableSchema,
-};
+use mz_source_spanner::{CONNECTOR, ChangeStreamOptions, SpannerConnector};
 use serde_json::json;
-use tokio::sync::mpsc;
 
 const PROJECT: &str = "test-project";
 // NOTE: The emulator caps an instance at 100 databases and the tests never drop theirs, so a
@@ -68,9 +66,11 @@ fn next(offset: Offset) -> Offset {
     Offset(offset.0 + 1)
 }
 
-/// The last offset below frontier `frontier`.
-fn prev(frontier: Offset) -> Offset {
-    Offset(frontier.0 - 1)
+/// The SQL dialect of a test database.
+#[derive(Clone, Copy)]
+enum Dialect {
+    GoogleSql,
+    PostgreSql,
 }
 
 struct Emulator {
@@ -105,7 +105,6 @@ fn emulator() -> Option<Emulator> {
 struct TestDb {
     emulator: Emulator,
     name: String,
-    client: SpannerClient,
     writer: DatabaseClient,
 }
 
@@ -176,15 +175,6 @@ impl Emulator {
             .await?;
         self.wait(op).await.context("creating the database")?;
 
-        let client = SpannerClient::connect(&ConnectionConfig {
-            project: PROJECT.into(),
-            instance: instance_id().into(),
-            database: name.clone(),
-            auth: Auth::Emulator {
-                host: self.grpc.clone(),
-            },
-        })
-        .await?;
         let spanner = Spanner::builder()
             .with_endpoint(format!("http://{}", self.grpc))
             .with_credentials(anonymous::Builder::new().build())
@@ -197,7 +187,6 @@ impl Emulator {
         let db = TestDb {
             emulator: self,
             name,
-            client,
             writer,
         };
         db.ddl(ddl).await?;
@@ -247,763 +236,6 @@ impl TestDb {
         Ok(Offset(u64::try_from(micros)?))
     }
 
-    async fn tables(&self, names: &[&str]) -> anyhow::Result<Vec<TableSchema>> {
-        let all = self.client.list_tables().await?;
-        names
-            .iter()
-            .map(|n| {
-                all.iter()
-                    .find(|t| t.schema.reference[1] == *n)
-                    .map(|t| t.schema.clone())
-                    .with_context(|| format!("table {n} not found"))
-            })
-            .collect()
-    }
-}
-
-fn s(statements: &[&str]) -> Vec<String> {
-    statements.iter().map(|s| s.to_string()).collect()
-}
-
-/// Ingested state: (table index, formatted key) -> row.
-type State = BTreeMap<(usize, String), Vec<Value>>;
-
-fn key_of(table: &TableSchema, change: &ChangeKind) -> String {
-    match change {
-        ChangeKind::Upsert(Row(row)) => format!(
-            "{:?}",
-            table.key.iter().map(|&i| &row[i]).collect::<Vec<_>>()
-        ),
-        ChangeKind::Delete(Key(key)) => format!("{:?}", key.iter().collect::<Vec<_>>()),
-        other => panic!("unexpected change {other:?}"),
-    }
-}
-
-fn apply(state: &mut State, tables: &[TableSchema], changes: &[(usize, ChangeKind)]) {
-    for (t, change) in changes {
-        let key = (*t, key_of(&tables[*t], change));
-        match change {
-            ChangeKind::Upsert(row) => {
-                state.insert(key, row.0.clone());
-            }
-            _ => {
-                state.remove(&key);
-            }
-        }
-    }
-}
-
-async fn snapshot(
-    client: &SpannerClient,
-    tables: &[TableSchema],
-    at: Offset,
-) -> anyhow::Result<State> {
-    let mut state = State::new();
-    for partition in client.plan_snapshot(tables, at).await? {
-        let table = &tables[partition.table_idx];
-        let mut rows = client.read_snapshot_partition(&partition, table).await?;
-        while let Some(row) = rows.next().await {
-            let change = ChangeKind::Upsert(row?);
-            apply(&mut state, tables, &[(partition.table_idx, change)]);
-        }
-    }
-    Ok(state)
-}
-
-/// What a reader emitted before it stopped.
-#[derive(Default)]
-struct Collected {
-    transactions: Vec<(Offset, Vec<(usize, ChangeKind)>)>,
-    schemas: Vec<(usize, Vec<Column>)>,
-    progress: Vec<Offset>,
-}
-
-impl Collected {
-    fn last_progress(&self) -> Option<Offset> {
-        self.progress.last().copied()
-    }
-
-    /// Transactions below the last progress offset: what a restart from
-    /// that offset would not read again.
-    fn durable(&self) -> Vec<(Offset, Vec<(usize, ChangeKind)>)> {
-        let Some(f) = self.last_progress() else {
-            return Vec::new();
-        };
-        self.transactions
-            .iter()
-            .filter(|(o, _)| *o < f)
-            .cloned()
-            .collect()
-    }
-}
-
-/// Runs `reader` and collects events until it returns, or until `stop_after`
-/// elapses.
-async fn collect(
-    reader: &ChangeStreamReader,
-    start: Offset,
-    end: Option<Offset>,
-    stop_after: Option<Duration>,
-) -> (Result<(), Error>, Collected) {
-    let (tx, mut rx) = mpsc::channel(1024);
-    let deadline = stop_after.map(|d| Instant::now() + d);
-    let run = reader.run(start, end, tx);
-    let consume = async move {
-        let mut out = Collected::default();
-        while let Some(event) = rx.recv().await {
-            match event {
-                Event::Transaction { offset, changes } => {
-                    if let Some(last) = out.transactions.last() {
-                        assert!(offset > last.0, "transaction offsets must increase");
-                    }
-                    if let Some(p) = out.last_progress() {
-                        assert!(offset >= p, "transaction {offset} below progress {p}");
-                    }
-                    out.transactions.push((offset, changes));
-                }
-                Event::Schema { table, columns } => out.schemas.push((table, columns)),
-                Event::Progress(p) => {
-                    if let Some(last) = out.last_progress() {
-                        assert!(p > last, "progress must increase");
-                    }
-                    out.progress.push(p);
-                }
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                break;
-            }
-        }
-        out
-    };
-    tokio::join!(run, consume)
-}
-
-fn options() -> ChangeStreamOptions {
-    ChangeStreamOptions {
-        heartbeat: Duration::from_millis(500),
-        ..ChangeStreamOptions::DEFAULT
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
-    let Some(emulator) = emulator() else {
-        return Ok(());
-    };
-    let db = emulator
-        .database(
-            Dialect::GoogleSql,
-            &[
-                "CREATE TABLE t1 (id INT64 NOT NULL, a STRING(MAX), b INT64) PRIMARY KEY (id)",
-                "CREATE TABLE t2 (k STRING(MAX) NOT NULL, v FLOAT64) PRIMARY KEY (k)",
-                "CREATE CHANGE STREAM cs FOR t1, t2 OPTIONS (value_capture_type = 'NEW_ROW')",
-            ],
-        )
-        .await?;
-    let tables = db.tables(&["t1", "t2"]).await?;
-    db.client.discover_tables("cs").await?;
-
-    db.exec(&s(&[
-        "INSERT INTO t1 (id, a, b) VALUES (1, 'one', 10), (2, 'two', 20), (3, 'three', 30)",
-        "INSERT INTO t2 (k, v) VALUES ('x', 1.5), ('y', 2.5)",
-    ]))
-    .await?;
-    let t = db.client.current_timestamp().await?;
-    let mut state = snapshot(&db.client, &tables, t).await?;
-    assert_eq!(state.len(), 5);
-
-    db.exec(&s(&["UPDATE t1 SET a = 'ONE' WHERE id = 1"]))
-        .await?;
-    let delete_ts = db.exec(&s(&["DELETE FROM t1 WHERE id = 2"])).await?;
-    db.exec(&s(&[
-        "INSERT INTO t1 (id, a, b) VALUES (4, 'four', NULL)",
-        "UPDATE t2 SET v = -0.25 WHERE k = 'x'",
-        "DELETE FROM t2 WHERE k = 'y'",
-    ]))
-    .await?;
-    let last = db.exec(&s(&["UPDATE t1 SET b = 31 WHERE id = 3"])).await?;
-
-    // A read-ahead of 1µs parks the partition at every record past the
-    // frontier, so every record is read by a reopened query.
-    let mut runs = vec![];
-    for read_ahead in [options().read_ahead, Duration::from_micros(1)] {
-        let options = ChangeStreamOptions {
-            read_ahead,
-            ..options()
-        };
-        let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), options)?;
-        let (result, collected) = collect(&reader, next(t), Some(next(last)), None).await;
-        result?;
-        runs.push(collected);
-    }
-    let collected = runs.remove(0);
-    assert_eq!(runs[0].transactions, collected.transactions);
-    assert_eq!(collected.last_progress(), Some(next(last)));
-    assert_eq!(collected.transactions.len(), 4);
-    let deletes: Vec<_> = collected
-        .transactions
-        .iter()
-        .filter(|(o, _)| *o == delete_ts)
-        .flat_map(|(_, c)| c.clone())
-        .collect();
-    assert_eq!(
-        deletes,
-        vec![(0, ChangeKind::Delete(Key(vec![Value::Int64(2)])))]
-    );
-    for (_, changes) in &collected.transactions {
-        apply(&mut state, &tables, changes);
-    }
-
-    let expected = snapshot(&db.client, &tables, last).await?;
-    assert_eq!(state, expected);
-    assert_eq!(
-        expected.get(&(0, format!("{:?}", vec![&Value::Int64(4)]))),
-        Some(&vec![
-            Value::Int64(4),
-            Value::Text("four".into()),
-            Value::Null
-        ])
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn multi_table_transactions_are_atomic() -> anyhow::Result<()> {
-    let Some(emulator) = emulator() else {
-        return Ok(());
-    };
-    let db = emulator
-        .database(
-            Dialect::GoogleSql,
-            &[
-                "CREATE TABLE t1 (id INT64 NOT NULL, a STRING(MAX)) PRIMARY KEY (id)",
-                "CREATE TABLE t2 (id INT64 NOT NULL, a STRING(MAX)) PRIMARY KEY (id)",
-                "CREATE TABLE untracked (id INT64 NOT NULL) PRIMARY KEY (id)",
-                "CREATE CHANGE STREAM cs FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')",
-            ],
-        )
-        .await?;
-    // `untracked` is in the stream but not ingested. Its records still count
-    // towards number_of_records_in_transaction.
-    let tables = db.tables(&["t1", "t2"]).await?;
-    let start = db.client.current_timestamp().await?;
-    let commit = db
-        .exec(&s(&[
-            "INSERT INTO t1 (id, a) VALUES (1, 'first'), (2, 'x')",
-            "INSERT INTO t2 (id, a) VALUES (1, 'other table')",
-            "INSERT INTO untracked (id) VALUES (1)",
-            "UPDATE t1 SET a = 'second' WHERE id = 1",
-            "UPDATE t1 SET a = 'third' WHERE id = 1",
-        ]))
-        .await?;
-    let insert_then_delete = db
-        .exec(&s(&[
-            "INSERT INTO t2 (id, a) VALUES (2, 'gone')",
-            "DELETE FROM t1 WHERE id = 2",
-            "DELETE FROM t2 WHERE id = 2",
-        ]))
-        .await?;
-
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables, options())?;
-    let end = next(insert_then_delete);
-    let (result, mut collected) = collect(&reader, start, Some(end), None).await;
-    result?;
-    // Changes apply in record order, which is the stream's choice.
-    for (_, changes) in &mut collected.transactions {
-        changes.sort_by_key(|(table, kind)| (*table, format!("{kind:?}")));
-    }
-    let row = |id, a: &str| ChangeKind::Upsert(Row(vec![Value::Int64(id), Value::Text(a.into())]));
-    assert_eq!(
-        collected.transactions,
-        vec![
-            (
-                commit,
-                vec![
-                    (0, row(1, "third")),
-                    (0, row(2, "x")),
-                    (1, row(1, "other table"))
-                ]
-            ),
-            // The insert and delete of t2 row 2 in one transaction leave no
-            // record at all.
-            (
-                insert_then_delete,
-                vec![(0, ChangeKind::Delete(Key(vec![Value::Int64(2)])))]
-            ),
-        ]
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn all_types_round_trip_through_snapshot_and_stream() -> anyhow::Result<()> {
-    let Some(emulator) = emulator() else {
-        return Ok(());
-    };
-    let db = emulator
-        .database(
-            Dialect::GoogleSql,
-            &[
-                "CREATE TABLE types (
-                    id INT64 NOT NULL, b BOOL, i INT64, f32 FLOAT32, f64 FLOAT64, n NUMERIC,
-                    s STRING(MAX), s10 STRING(10), byt BYTES(MAX), d DATE, ts TIMESTAMP,
-                    j JSON, u UUID, arr_i ARRAY<INT64>, arr_s ARRAY<STRING(MAX)>,
-                    arr_f ARRAY<FLOAT64>, arr_n ARRAY<NUMERIC>, arr_d ARRAY<DATE>,
-                    arr_ts ARRAY<TIMESTAMP>, arr_b ARRAY<BYTES(MAX)>, arr_j ARRAY<JSON>,
-                    gen INT64 AS (id * 2) STORED
-                ) PRIMARY KEY (id)",
-                "CREATE CHANGE STREAM cs FOR types OPTIONS (value_capture_type = 'NEW_ROW')",
-            ],
-        )
-        .await?;
-    let discovered = db.client.list_tables().await?;
-    let types = discovered
-        .iter()
-        .find(|t| t.schema.reference[1] == "types")
-        .context("types table")?;
-    assert_eq!(
-        types
-            .excluded_columns
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["gen"]
-    );
-    let tables = vec![types.schema.clone()];
-
-    let start = db.client.current_timestamp().await?;
-    let insert = db
-        .exec(&s(&[
-            "INSERT INTO types (id, b, i, f32, f64, n, s, s10, byt, d, ts, j, u, arr_i, arr_s,
-                arr_f, arr_n, arr_d, arr_ts, arr_b, arr_j) VALUES (
-                1, true, 9007199254740993, CAST(1.5 AS FLOAT32), -2.75e-300,
-                NUMERIC '12345678901234567890123456789.123456789', 'héllo \"q\" 🦀', 'short',
-                b'\\x00\\xffabc', DATE '2024-02-29', TIMESTAMP '2024-01-01T00:00:00.123456789Z',
-                JSON '{\"b\": 1, \"a\": [1, 2.5, null, \"x\"]}',
-                CAST('123e4567-e89b-12d3-a456-426614174000' AS UUID), [1, -2, 3], ['a', ''],
-                [0.5, -0.0], [NUMERIC '-1.5'], [DATE '0001-01-01', DATE '9999-12-31'],
-                [TIMESTAMP '1970-01-01T00:00:00Z'], [b'', b'z'], [JSON '{\"k\": true}'])",
-            "INSERT INTO types (id) VALUES (2)",
-            "INSERT INTO types (id, i, f64, s, arr_i) VALUES
-                (3, -9223372036854775808, 1.7976931348623157e308, '', [])",
-        ]))
-        .await?;
-    let update = db
-        .exec(&s(&[
-            "UPDATE types SET s = 'updated', d = NULL WHERE id = 1",
-        ]))
-        .await?;
-
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), options())?;
-    let (result, collected) = collect(&reader, start, Some(next(update)), None).await;
-    result?;
-    assert_eq!(collected.transactions.len(), 2);
-
-    // Each transaction's rows must equal a snapshot read at its commit timestamp.
-    for (offset, changes) in &collected.transactions {
-        let mut streamed = State::new();
-        apply(&mut streamed, &tables, changes);
-        let snap = snapshot(&db.client, &tables, *offset).await?;
-        for (key, row) in &streamed {
-            assert_eq!(Some(row), snap.get(key), "row {key:?} at {offset}");
-        }
-        if *offset == insert {
-            assert_eq!(streamed.len(), 3);
-        }
-    }
-    let snap = snapshot(&db.client, &tables, update).await?;
-    let row1 = snap
-        .get(&(0, format!("{:?}", vec![&Value::Int64(1)])))
-        .context("row 1")?;
-    let col = |name: &str| {
-        tables[0]
-            .columns
-            .iter()
-            .position(|c| c.name == name)
-            .unwrap()
-    };
-    assert_eq!(row1[col("i")], Value::Int64(9007199254740993));
-    assert_eq!(
-        row1[col("ts")],
-        Value::TimestampTz(Timestamp {
-            seconds: 1704067200,
-            nanos: 123456789
-        })
-    );
-    assert_eq!(
-        row1[col("byt")],
-        Value::Bytes(vec![0, 0xff, b'a', b'b', b'c'])
-    );
-    assert_eq!(
-        row1[col("u")],
-        Value::Uuid([
-            0x12, 0x3e, 0x45, 0x67, 0xe8, 0x9b, 0x12, 0xd3, 0xa4, 0x56, 0x42, 0x66, 0x14, 0x17,
-            0x40, 0x00
-        ])
-    );
-    assert_eq!(
-        row1[col("arr_d")],
-        Value::Array(vec![
-            Value::Date(Date { days: -719162 }),
-            Value::Date(Date { days: 2932896 })
-        ])
-    );
-    assert_eq!(row1[col("d")], Value::Null);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn resume_from_progress_under_partition_churn() -> anyhow::Result<()> {
-    let Some(emulator) = emulator() else {
-        return Ok(());
-    };
-    let db = emulator
-        .database(
-            Dialect::GoogleSql,
-            &[
-                "CREATE TABLE ta (id INT64 NOT NULL, a STRING(MAX), n INT64) PRIMARY KEY (id)",
-                "CREATE TABLE tb (id INT64 NOT NULL, a STRING(MAX), n INT64) PRIMARY KEY (id)",
-                "CREATE CHANGE STREAM cs FOR ta, tb OPTIONS (value_capture_type = 'NEW_ROW')",
-            ],
-        )
-        .await?;
-    let tables = db.tables(&["ta", "tb"]).await?;
-    let start = db.client.current_timestamp().await?;
-
-    // A random workload of multi-table upserts and deletes. Each transaction
-    // touches distinct keys and deletes only rows that exist, so every
-    // transaction produces at least one record.
-    let workload = async {
-        let mut rng = 0x2545_f491_4f6c_dd1d_u64;
-        let mut next = move |n: u64| {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng % n
-        };
-        let mut present: BTreeSet<(usize, u64)> = BTreeSet::new();
-        let mut commits = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(50);
-        let mut i = 0;
-        while Instant::now() < deadline {
-            let mut touched = BTreeSet::new();
-            let mut statements = Vec::new();
-            for _ in 0..=next(3) {
-                let table = usize::try_from(next(2)).unwrap();
-                let id = next(20);
-                if !touched.insert((table, id)) {
-                    continue;
-                }
-                let name = ["ta", "tb"][table];
-                if present.contains(&(table, id)) && next(4) == 0 {
-                    statements.push(format!("DELETE FROM {name} WHERE id = {id}"));
-                    present.remove(&(table, id));
-                } else {
-                    statements.push(format!(
-                        "INSERT OR UPDATE INTO {name} (id, a, n) VALUES ({id}, 'v{i}', {i})"
-                    ));
-                    present.insert((table, id));
-                }
-            }
-            commits.push(db.exec(&statements).await?);
-            i += 1;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        anyhow::Ok(commits)
-    };
-
-    // The first reader stops after 25 seconds, mid-workload.
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), options())?;
-    let first = collect(&reader, start, None, Some(Duration::from_secs(25)));
-    let (commits, (result, first)) = tokio::join!(workload, first);
-    let commits = commits?;
-    result?;
-    let resume = first
-        .last_progress()
-        .context("first reader made no progress")?;
-
-    // The second reader resumes from the first one's last progress.
-    let end = next(*commits.last().context("no commits")?);
-    let (result, second) = collect(&reader, resume, Some(end), None).await;
-    result?;
-
-    let mut released: Vec<_> = first.durable();
-    released.extend(second.transactions.iter().cloned());
-    let offsets: Vec<Offset> = released.iter().map(|(o, _)| *o).collect();
-    let unique: BTreeSet<Offset> = offsets.iter().copied().collect();
-    assert_eq!(unique.len(), offsets.len(), "duplicate transactions");
-    let expected: BTreeSet<Offset> = commits.iter().copied().collect();
-    assert_eq!(unique, expected, "missing or extra transactions");
-    assert!(offsets.windows(2).all(|w| w[0] < w[1]), "out of order");
-
-    let mut state = State::new();
-    for (_, changes) in &released {
-        apply(&mut state, &tables, changes);
-    }
-    assert_eq!(state, snapshot(&db.client, &tables, prev(end)).await?);
-    eprintln!(
-        "released {} transactions over {} commits, resumed at {resume}",
-        released.len(),
-        commits.len()
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn discovery_follows_the_stream_and_rejects_bad_options() -> anyhow::Result<()> {
-    let Some(emulator) = emulator() else {
-        return Ok(());
-    };
-    let db = emulator
-        .database(
-            Dialect::GoogleSql,
-            &[
-                "CREATE TABLE t (id INT64 NOT NULL, a STRING(MAX), b INT64) PRIMARY KEY (id)",
-                "CREATE TABLE other (id INT64 NOT NULL) PRIMARY KEY (id)",
-                "CREATE TABLE t2 (id INT64 NOT NULL, a STRING(MAX), b INT64) PRIMARY KEY (id)",
-                "CREATE CHANGE STREAM cs_default FOR t",
-                "CREATE CHANGE STREAM cs_ok FOR t OPTIONS (value_capture_type = 'NEW_ROW', \
-                 retention_period = '36h')",
-                "CREATE CHANGE STREAM cs_cols FOR t(a) OPTIONS (value_capture_type = 'NEW_ROW')",
-                // The emulator allows three streams per table.
-                "CREATE CHANGE STREAM cs_mutable FOR t2 OPTIONS (value_capture_type = 'NEW_ROW', \
-                 partition_mode = 'MUTABLE_KEY_RANGE', exclude_delete = true)",
-            ],
-        )
-        .await?;
-    let names = |tables: &[mz_source_spanner::DiscoveredTable]| {
-        tables
-            .iter()
-            .map(|t| {
-                let columns: Vec<_> = t.schema.columns.iter().map(|c| c.name.clone()).collect();
-                (t.schema.table_name().to_string(), columns)
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let info = db.client.change_stream("cs_ok").await?;
-    assert_eq!(info.value_capture_type, "NEW_ROW");
-    assert_eq!(info.retention, Some(Duration::from_secs(36 * 3600)));
-    // Only tracked tables are discovered, and the others say why not.
-    let discovered = db.client.discover_tables("cs_ok").await?;
-    assert_eq!(
-        names(&discovered.tables),
-        vec![("t".to_string(), vec!["id".into(), "a".into(), "b".into()])]
-    );
-    let untracked = &discovered.unavailable[0];
-    assert_eq!(untracked.reason, "change stream cs_ok does not track it");
-    assert!(
-        untracked
-            .hint
-            .as_ref()
-            .is_some_and(|h| h.contains("ALTER CHANGE STREAM cs_ok SET FOR")),
-        "{untracked:?}"
-    );
-
-    // Only tracked columns, plus the key, are discovered.
-    let discovered = db.client.discover_tables("cs_cols").await?;
-    assert_eq!(
-        names(&discovered.tables),
-        vec![("t".to_string(), vec!["id".into(), "a".into()])]
-    );
-    let excluded = &discovered.tables[0].excluded_columns[0];
-    assert_eq!(excluded.name, "b");
-    assert_eq!(excluded.reason, "change stream cs_cols does not track it");
-
-    let err = db.client.discover_tables("cs_default").await.unwrap_err();
-    assert!(!err.is_transient());
-    assert_eq!(
-        err.to_string(),
-        "change stream cs_default uses OLD_AND_NEW_VALUES; Materialize requires NEW_ROW"
-    );
-    let Error::InvalidChangeStream { fixes, .. } = &err else {
-        panic!("unexpected error {err}");
-    };
-    assert_eq!(
-        fixes,
-        &["ALTER CHANGE STREAM cs_default SET OPTIONS (value_capture_type = 'NEW_ROW')"]
-    );
-
-    // NOTE: the emulator lists only string options in
-    // information_schema.change_stream_options, so exclude_delete goes
-    // unnoticed here.
-    let err = db.client.discover_tables("cs_mutable").await.unwrap_err();
-    let Error::InvalidChangeStream { problems, .. } = &err else {
-        panic!("unexpected error {err}");
-    };
-    assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(problems[0].contains("MUTABLE_KEY_RANGE"), "{err}");
-    // A reader also rejects the stream's record format on its own. The
-    // emulator rejects unbounded reads of these streams, hence the end.
-    let t2 = db.tables(&["t2"]).await?;
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs_mutable", t2, options())?;
-    let start = db.client.current_timestamp().await?;
-    let (result, _) = collect(&reader, start, Some(next(start)), None).await;
-    assert!(
-        matches!(&result, Err(Error::InvalidChangeStream { problems, .. }) if problems[0].contains("MUTABLE_KEY_RANGE")),
-        "{result:?}"
-    );
-
-    let err = db.client.discover_tables("nope").await.unwrap_err();
-    assert!(matches!(err, Error::ChangeStreamNotFound(_)), "{err}");
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn schema_changes_and_definite_stream_errors() -> anyhow::Result<()> {
-    let Some(emulator) = emulator() else {
-        return Ok(());
-    };
-    let db = emulator
-        .database(
-            Dialect::GoogleSql,
-            &[
-                "CREATE TABLE t (id INT64 NOT NULL, a STRING(MAX), b INT64) PRIMARY KEY (id)",
-                "CREATE TABLE u (id INT64 NOT NULL) PRIMARY KEY (id)",
-                "CREATE CHANGE STREAM cs FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')",
-            ],
-        )
-        .await?;
-    let tables = db.tables(&["t", "u"]).await?;
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables.clone(), options())?;
-
-    // Before the stream existed.
-    let (result, _) = collect(&reader, Offset(1_000_000), None, None).await;
-    assert!(
-        matches!(result, Err(Error::StartOutsideRetention { .. })),
-        "{result:?}"
-    );
-
-    // Added and dropped columns change the rows' columns, which the reader
-    // declares before the first row in the new shape.
-    let start = db.client.current_timestamp().await?;
-    db.ddl(&["ALTER TABLE t ADD COLUMN c BYTES(MAX)"]).await?;
-    let added = db
-        .exec(&s(&[
-            "INSERT INTO t (id, a, b, c) VALUES (1, 'x', 2, b'z')",
-        ]))
-        .await?;
-    db.ddl(&["ALTER TABLE t DROP COLUMN b"]).await?;
-    let dropped = db.exec(&s(&["UPDATE t SET a = 'y' WHERE id = 1"])).await?;
-    let (result, collected) = collect(&reader, start, Some(next(dropped)), None).await;
-    result?;
-    let names = |columns: &[Column]| columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-    assert_eq!(
-        collected
-            .schemas
-            .iter()
-            .map(|(t, columns)| (*t, names(columns)))
-            .collect::<Vec<_>>(),
-        vec![
-            (0, vec!["id".into(), "a".into(), "b".into(), "c".into()]),
-            (0, vec!["id".into(), "a".into(), "c".into()]),
-        ]
-    );
-    // NOT NULL carries over for known columns.
-    assert!(!collected.schemas[0].1[0].nullable);
-    assert_eq!(
-        collected.transactions,
-        vec![
-            (
-                added,
-                vec![(
-                    0,
-                    ChangeKind::Upsert(Row(vec![
-                        Value::Int64(1),
-                        Value::Text("x".into()),
-                        Value::Int64(2),
-                        Value::Bytes(b"z".to_vec()),
-                    ]))
-                )]
-            ),
-            (
-                dropped,
-                vec![(
-                    0,
-                    ChangeKind::Upsert(Row(vec![
-                        Value::Int64(1),
-                        Value::Text("y".into()),
-                        Value::Bytes(b"z".to_vec()),
-                    ]))
-                )]
-            ),
-        ]
-    );
-
-    // A dropped table leaves no record. Revalidation notices.
-    db.ddl(&["DROP TABLE u"]).await?;
-    let result = reader.revalidate().await;
-    assert!(
-        matches!(&result, Err(Error::TableUnavailable { table: 1, detail, .. }) if detail == "was dropped"),
-        "{result:?}"
-    );
-
-    // A stream dropped while being read.
-    let tables = db.tables(&["t"]).await?;
-    let reader = ChangeStreamReader::new(db.client.clone(), "cs", tables, options())?;
-    let start = db.client.current_timestamp().await?;
-    let drop_stream = async {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        db.ddl(&["DROP CHANGE STREAM cs"]).await
-    };
-    let ((result, _), dropped) = tokio::join!(collect(&reader, start, None, None), drop_stream);
-    dropped?;
-    assert!(
-        matches!(result, Err(Error::ChangeStreamNotFound(_))),
-        "{result:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
-async fn postgres_dialect_round_trip() -> anyhow::Result<()> {
-    let Some(emulator) = emulator() else {
-        return Ok(());
-    };
-    let db = emulator
-        .database(
-            Dialect::PostgreSql,
-            &[
-                "CREATE TABLE pt (id bigint NOT NULL PRIMARY KEY, b boolean, f8 double precision, \
-                 n numeric, s varchar, byt bytea, d date, ts timestamptz, j jsonb, arr bigint[])",
-                "CREATE CHANGE STREAM pcs FOR pt WITH (value_capture_type = 'NEW_ROW')",
-            ],
-        )
-        .await?;
-    assert_eq!(db.client.dialect(), Dialect::PostgreSql);
-    let tables = db.tables(&["pt"]).await?;
-    assert_eq!(tables[0].reference, vec!["public".to_string(), "pt".into()]);
-    db.client.discover_tables("pcs").await?;
-
-    db.exec(&s(&["INSERT INTO pt (id, s) VALUES (1, 'before')"]))
-        .await?;
-    let t = db.client.current_timestamp().await?;
-    let mut state = snapshot(&db.client, &tables, t).await?;
-    db.exec(&s(&[
-        "INSERT INTO pt (id, b, f8, n, s, byt, d, ts, j, arr) VALUES (2, true, 1.25, \
-         123456789012345678901234567890123456789012.0000000001, 'héllo', '\\x00ff'::bytea, \
-         '2024-02-29', '2024-01-01T00:00:00.123456Z', '{\"b\": 1, \"a\": [1, 2.5]}', \
-         ARRAY[1, 2, 3])",
-        "UPDATE pt SET s = 'after' WHERE id = 1",
-    ]))
-    .await?;
-    let last = db.exec(&s(&["DELETE FROM pt WHERE id = 1"])).await?;
-
-    let reader = ChangeStreamReader::new(db.client.clone(), "pcs", tables.clone(), options())?;
-    let (result, collected) = collect(&reader, next(t), Some(next(last)), None).await;
-    result?;
-    assert_eq!(collected.transactions.len(), 2);
-    for (_, changes) in &collected.transactions {
-        apply(&mut state, &tables, changes);
-    }
-    assert_eq!(state, snapshot(&db.client, &tables, last).await?);
-    assert_eq!(state.len(), 1);
-    Ok(())
-}
-
-// The connector, driven through the SDK traits as Materialize drives it.
-
-impl TestDb {
     fn connection(&self) -> Config {
         let mut config = Config::new();
         config.insert("PROJECT", ConfigValue::Text(PROJECT.into()));
@@ -1017,10 +249,28 @@ impl TestDb {
     }
 }
 
+fn s(statements: &[&str]) -> Vec<String> {
+    statements.iter().map(|s| s.to_string()).collect()
+}
+
 fn source(stream: &str) -> Config {
     let mut config = Config::new();
     config.insert("CHANGE STREAM", ConfigValue::Text(stream.into()));
     config
+}
+
+fn options() -> ChangeStreamOptions {
+    ChangeStreamOptions {
+        heartbeat: Duration::from_millis(500),
+        ..ChangeStreamOptions::DEFAULT
+    }
+}
+
+async fn upstream_frontier(db: &TestDb, stream: &str) -> anyhow::Result<Offset> {
+    let frontier = CONNECTOR
+        .upstream_frontier(&PermissiveContext, &db.connection(), &source(stream))
+        .await?;
+    Ok(frontier)
 }
 
 /// Discovers the source's tables, checks the result against the contract,
@@ -1098,26 +348,445 @@ fn definite(result: Result<RunReport, RunError>) -> anyhow::Result<ConnectorErro
     }
 }
 
-/// The driver's contents at `frontier` in the shape of [`snapshot`]'s state,
-/// with tables numbered in `tables` order.
-fn driver_state(
-    driver: &Driver<'_>,
+/// Each of `tables`' contents in `driver` at `frontier`.
+fn contents_at(driver: &Driver<'_>, tables: &[ReaderTable], frontier: Offset) -> Vec<Vec<Row>> {
+    tables
+        .iter()
+        .map(|t| {
+            driver
+                .contents_at(t.id, frontier)
+                .expect("the driver committed the frontier")
+        })
+        .collect()
+}
+
+/// Each of `tables`' contents at `frontier`, as a snapshot reads them.
+async fn snapshot(
+    db: &TestDb,
+    stream: &str,
     tables: &[ReaderTable],
-    schemas: &[TableSchema],
     frontier: Offset,
-) -> State {
-    let mut state = State::new();
-    for (i, table) in tables.iter().enumerate() {
-        let rows = driver
-            .contents_at(table.id, frontier)
-            .expect("the driver committed the frontier");
-        let changes: Vec<_> = rows
-            .into_iter()
-            .map(|row| (i, ChangeKind::Upsert(row)))
-            .collect();
-        apply(&mut state, schemas, &changes);
+) -> anyhow::Result<Vec<Vec<Row>>> {
+    let mut driver = new_driver(&CONNECTOR, db, stream, tables, frontier)?;
+    run(&mut driver, Until::Frontier(frontier)).await?;
+    Ok(contents_at(&driver, tables, frontier))
+}
+
+/// The offset and number of changes of every `changes` call `driver` accepted.
+fn changes(driver: &Driver<'_>) -> Vec<(Offset, usize)> {
+    driver
+        .trace()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Changes(offset, n) => Some((offset, n)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A [`ChangeWriter`] that drops everything.
+struct Discard;
+
+#[async_trait]
+impl ChangeWriter for Discard {
+    async fn schema(&mut self, _: TableId, _: Vec<Column>) -> Result<(), ConnectorError> {
+        Ok(())
     }
-    state
+
+    async fn changes(&mut self, _: Offset, _: Vec<Change>) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn progress(&mut self, _: Offset) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    let db = emulator
+        .database(
+            Dialect::GoogleSql,
+            &[
+                "CREATE TABLE t1 (id INT64 NOT NULL, a STRING(MAX), b INT64) PRIMARY KEY (id)",
+                "CREATE TABLE t2 (k STRING(MAX) NOT NULL, v FLOAT64) PRIMARY KEY (k)",
+                "CREATE CHANGE STREAM cs FOR t1, t2 OPTIONS (value_capture_type = 'NEW_ROW')",
+            ],
+        )
+        .await?;
+    let tables = reader_tables(&CONNECTOR, &db, "cs", &[1, 2]).await?;
+
+    db.exec(&s(&[
+        "INSERT INTO t1 (id, a, b) VALUES (1, 'one', 10), (2, 'two', 20), (3, 'three', 30)",
+        "INSERT INTO t2 (k, v) VALUES ('x', 1.5), ('y', 2.5)",
+    ]))
+    .await?;
+    let snapshot_frontier = upstream_frontier(&db, "cs").await?;
+
+    let update = db
+        .exec(&s(&["UPDATE t1 SET a = 'ONE' WHERE id = 1"]))
+        .await?;
+    let delete = db.exec(&s(&["DELETE FROM t1 WHERE id = 2"])).await?;
+    let mixed = db
+        .exec(&s(&[
+            "INSERT INTO t1 (id, a, b) VALUES (4, 'four', NULL)",
+            "UPDATE t2 SET v = -0.25 WHERE k = 'x'",
+            "DELETE FROM t2 WHERE k = 'y'",
+        ]))
+        .await?;
+    let last = db.exec(&s(&["UPDATE t1 SET b = 31 WHERE id = 3"])).await?;
+    let end = next(last);
+    let expected = snapshot(&db, "cs", &tables, end).await?;
+    assert!(
+        expected[0].contains(&Row(vec![
+            Value::Int64(4),
+            Value::Text("four".into()),
+            Value::Null
+        ])),
+        "{expected:?}"
+    );
+
+    // A read-ahead of 1µs parks the partition at every record past the
+    // frontier, so every record is read by a reopened query.
+    let mut logs = vec![];
+    for read_ahead in [options().read_ahead, Duration::from_micros(1)] {
+        let connector = SpannerConnector::with_options(ChangeStreamOptions {
+            read_ahead,
+            ..options()
+        });
+        let mut driver = new_driver(&connector, &db, "cs", &tables, snapshot_frontier)?;
+        run(&mut driver, Until::Frontier(end)).await?;
+        let snapshot_sizes: Vec<_> = contents_at(&driver, &tables, snapshot_frontier)
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(snapshot_sizes, [3, 2]);
+        assert_eq!(
+            changes(&driver),
+            [(update, 1), (delete, 1), (mixed, 3), (last, 1)]
+        );
+        assert_eq!(contents_at(&driver, &tables, end), expected);
+        logs.push(tables.iter().map(|t| driver.log(t.id)).collect::<Vec<_>>());
+    }
+    assert_eq!(logs[0], logs[1]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn multi_table_transactions_are_atomic() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    let db = emulator
+        .database(
+            Dialect::GoogleSql,
+            &[
+                "CREATE TABLE t1 (id INT64 NOT NULL, a STRING(MAX)) PRIMARY KEY (id)",
+                "CREATE TABLE t2 (id INT64 NOT NULL, a STRING(MAX)) PRIMARY KEY (id)",
+                "CREATE TABLE untracked (id INT64 NOT NULL) PRIMARY KEY (id)",
+                "CREATE CHANGE STREAM cs FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')",
+            ],
+        )
+        .await?;
+    // `untracked` is in the stream but not ingested. Its records still count
+    // towards number_of_records_in_transaction.
+    let mut tables = reader_tables(&CONNECTOR, &db, "cs", &[1, 2, 3]).await?;
+    tables.retain(|t| t.desc.reference != TableRef(vec!["untracked".into()]));
+    let start = upstream_frontier(&db, "cs").await?;
+    let commit = db
+        .exec(&s(&[
+            "INSERT INTO t1 (id, a) VALUES (1, 'first'), (2, 'x')",
+            "INSERT INTO t2 (id, a) VALUES (1, 'other table')",
+            "INSERT INTO untracked (id) VALUES (1)",
+            "UPDATE t1 SET a = 'second' WHERE id = 1",
+            "UPDATE t1 SET a = 'third' WHERE id = 1",
+        ]))
+        .await?;
+    let insert_then_delete = db
+        .exec(&s(&[
+            "INSERT INTO t2 (id, a) VALUES (2, 'gone')",
+            "DELETE FROM t1 WHERE id = 2",
+            "DELETE FROM t2 WHERE id = 2",
+        ]))
+        .await?;
+
+    let connector = SpannerConnector::with_options(options());
+    let mut driver = new_driver(&connector, &db, "cs", &tables, start)?;
+    let end = next(insert_then_delete);
+    run(&mut driver, Until::Frontier(end)).await?;
+    // Each transaction is one `changes` call. The insert and delete of t2
+    // row 2 in one transaction leave no change at all.
+    assert_eq!(changes(&driver), [(commit, 3), (insert_then_delete, 1)]);
+    let row = |id, a: &str| Row(vec![Value::Int64(id), Value::Text(a.into())]);
+    assert_eq!(
+        contents_at(&driver, &tables, next(commit)),
+        [
+            vec![row(1, "third"), row(2, "x")],
+            vec![row(1, "other table")]
+        ]
+    );
+    assert_eq!(
+        contents_at(&driver, &tables, end),
+        [vec![row(1, "third")], vec![row(1, "other table")]]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn all_types_round_trip_through_snapshot_and_stream() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    let db = emulator
+        .database(
+            Dialect::GoogleSql,
+            &[
+                "CREATE TABLE types (
+                    id INT64 NOT NULL, b BOOL, i INT64, f32 FLOAT32, f64 FLOAT64, n NUMERIC,
+                    s STRING(MAX), s10 STRING(10), byt BYTES(MAX), d DATE, ts TIMESTAMP,
+                    j JSON, u UUID, arr_i ARRAY<INT64>, arr_s ARRAY<STRING(MAX)>,
+                    arr_f ARRAY<FLOAT64>, arr_n ARRAY<NUMERIC>, arr_d ARRAY<DATE>,
+                    arr_ts ARRAY<TIMESTAMP>, arr_b ARRAY<BYTES(MAX)>, arr_j ARRAY<JSON>,
+                    gen INT64 AS (id * 2) STORED
+                ) PRIMARY KEY (id)",
+                "CREATE CHANGE STREAM cs FOR types OPTIONS (value_capture_type = 'NEW_ROW')",
+            ],
+        )
+        .await?;
+    let discovery = CONNECTOR
+        .discover(&PermissiveContext, &db.connection(), &source("cs"))
+        .await?;
+    let excluded: Vec<_> = discovery
+        .excluded_columns
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    assert_eq!(excluded, ["gen"]);
+    let tables = reader_tables(&CONNECTOR, &db, "cs", &[1]).await?;
+
+    let start = upstream_frontier(&db, "cs").await?;
+    let insert = db
+        .exec(&s(&[
+            "INSERT INTO types (id, b, i, f32, f64, n, s, s10, byt, d, ts, j, u, arr_i, arr_s,
+                arr_f, arr_n, arr_d, arr_ts, arr_b, arr_j) VALUES (
+                1, true, 9007199254740993, CAST(1.5 AS FLOAT32), -2.75e-300,
+                NUMERIC '12345678901234567890123456789.123456789', 'héllo \"q\" 🦀', 'short',
+                b'\\x00\\xffabc', DATE '2024-02-29', TIMESTAMP '2024-01-01T00:00:00.123456789Z',
+                JSON '{\"b\": 1, \"a\": [1, 2.5, null, \"x\"]}',
+                CAST('123e4567-e89b-12d3-a456-426614174000' AS UUID), [1, -2, 3], ['a', ''],
+                [0.5, -0.0], [NUMERIC '-1.5'], [DATE '0001-01-01', DATE '9999-12-31'],
+                [TIMESTAMP '1970-01-01T00:00:00Z'], [b'', b'z'], [JSON '{\"k\": true}'])",
+            "INSERT INTO types (id) VALUES (2)",
+            "INSERT INTO types (id, i, f64, s, arr_i) VALUES
+                (3, -9223372036854775808, 1.7976931348623157e308, '', [])",
+        ]))
+        .await?;
+    let update = db
+        .exec(&s(&[
+            "UPDATE types SET s = 'updated', d = NULL WHERE id = 1",
+        ]))
+        .await?;
+
+    let connector = SpannerConnector::with_options(options());
+    let mut driver = new_driver(&connector, &db, "cs", &tables, start)?;
+    run(&mut driver, Until::Frontier(next(update))).await?;
+    assert_eq!(changes(&driver), [(insert, 3), (update, 1)]);
+    // Change records and snapshots encode values differently, and must
+    // decode to the same rows.
+    for offset in [insert, update] {
+        assert_eq!(
+            contents_at(&driver, &tables, next(offset)),
+            snapshot(&db, "cs", &tables, next(offset)).await?,
+            "at {offset}"
+        );
+    }
+    let rows = contents_at(&driver, &tables, next(update)).remove(0);
+    let row1 = &rows
+        .iter()
+        .find(|r| r.0[0] == Value::Int64(1))
+        .context("row 1")?
+        .0;
+    let col = |name: &str| {
+        tables[0]
+            .desc
+            .columns
+            .iter()
+            .position(|c| c.name == name)
+            .unwrap()
+    };
+    assert_eq!(row1[col("i")], Value::Int64(9007199254740993));
+    assert_eq!(
+        row1[col("ts")],
+        Value::TimestampTz(Timestamp {
+            seconds: 1704067200,
+            nanos: 123456789
+        })
+    );
+    assert_eq!(
+        row1[col("byt")],
+        Value::Bytes(vec![0, 0xff, b'a', b'b', b'c'])
+    );
+    assert_eq!(
+        row1[col("u")],
+        Value::Uuid([
+            0x12, 0x3e, 0x45, 0x67, 0xe8, 0x9b, 0x12, 0xd3, 0xa4, 0x56, 0x42, 0x66, 0x14, 0x17,
+            0x40, 0x00
+        ])
+    );
+    assert_eq!(
+        row1[col("arr_d")],
+        Value::Array(vec![
+            Value::Date(Date { days: -719162 }),
+            Value::Date(Date { days: 2932896 })
+        ])
+    );
+    assert_eq!(row1[col("d")], Value::Null);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn discovery_follows_the_stream_and_rejects_bad_options() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    let db = emulator
+        .database(
+            Dialect::GoogleSql,
+            &[
+                "CREATE TABLE t (id INT64 NOT NULL, a STRING(MAX), b INT64) PRIMARY KEY (id)",
+                "CREATE TABLE other (id INT64 NOT NULL) PRIMARY KEY (id)",
+                "CREATE TABLE t2 (id INT64 NOT NULL, a STRING(MAX), b INT64) PRIMARY KEY (id)",
+                "CREATE CHANGE STREAM cs_default FOR t",
+                "CREATE CHANGE STREAM cs_ok FOR t OPTIONS (value_capture_type = 'NEW_ROW', \
+                 retention_period = '36h')",
+                "CREATE CHANGE STREAM cs_cols FOR t(a) OPTIONS (value_capture_type = 'NEW_ROW')",
+                // The emulator allows three streams per table.
+                "CREATE CHANGE STREAM cs_mutable FOR t2 OPTIONS (value_capture_type = 'NEW_ROW', \
+                 partition_mode = 'MUTABLE_KEY_RANGE', exclude_delete = true)",
+            ],
+        )
+        .await?;
+    let discover = async |stream: &str| {
+        CONNECTOR
+            .discover(&PermissiveContext, &db.connection(), &source(stream))
+            .await
+    };
+    let names = |tables: &[TableDesc]| {
+        tables
+            .iter()
+            .map(|t| {
+                let columns: Vec<_> = t.columns.iter().map(|c| c.name.clone()).collect();
+                (t.reference.to_string(), columns)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Only tracked tables are discovered, and the others say why not.
+    let discovery = discover("cs_ok").await?;
+    assert_eq!(
+        names(&discovery.tables),
+        vec![("t".to_string(), vec!["id".into(), "a".into(), "b".into()])]
+    );
+    let untracked = &discovery.unavailable[0];
+    assert_eq!(untracked.reason, "change stream cs_ok does not track it");
+    assert!(
+        untracked
+            .hint
+            .as_ref()
+            .is_some_and(|h| h.contains("ALTER CHANGE STREAM cs_ok SET FOR")),
+        "{untracked:?}"
+    );
+
+    // Only tracked columns, plus the key, are discovered.
+    let discovery = discover("cs_cols").await?;
+    assert_eq!(
+        names(&discovery.tables),
+        vec![("t".to_string(), vec!["id".into(), "a".into()])]
+    );
+    let excluded = &discovery.excluded_columns[0];
+    assert_eq!(excluded.column, "b");
+    assert_eq!(excluded.reason, "change stream cs_cols does not track it");
+
+    let err = discover("cs_default").await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Definite);
+    assert_eq!(
+        err.message(),
+        "change stream cs_default uses OLD_AND_NEW_VALUES; Materialize requires NEW_ROW"
+    );
+    assert_eq!(
+        err.hint(),
+        Some(
+            "Fix the stream with: \
+             ALTER CHANGE STREAM cs_default SET OPTIONS (value_capture_type = 'NEW_ROW')"
+        )
+    );
+
+    // NOTE: the emulator lists only string options in
+    // information_schema.change_stream_options, so exclude_delete goes
+    // unnoticed here.
+    let err = discover("cs_mutable").await.unwrap_err();
+    assert_eq!(
+        err.message(),
+        "change stream cs_mutable uses partition_mode MUTABLE_KEY_RANGE, which is not supported"
+    );
+
+    let err = discover("nope").await.unwrap_err();
+    assert_eq!(err.message(), "change stream nope does not exist");
+    assert!(
+        err.hint()
+            .is_some_and(|h| h.contains("information_schema.change_streams")),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn postgres_dialect_round_trip() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    let db = emulator
+        .database(
+            Dialect::PostgreSql,
+            &[
+                "CREATE TABLE pt (id bigint NOT NULL PRIMARY KEY, b boolean, f8 double precision, \
+                 n numeric, s varchar, byt bytea, d date, ts timestamptz, j jsonb, arr bigint[])",
+                "CREATE CHANGE STREAM pcs FOR pt WITH (value_capture_type = 'NEW_ROW')",
+            ],
+        )
+        .await?;
+    let tables = reader_tables(&CONNECTOR, &db, "pcs", &[1]).await?;
+    assert_eq!(
+        tables[0].desc.reference,
+        TableRef(vec!["public".into(), "pt".into()])
+    );
+
+    db.exec(&s(&["INSERT INTO pt (id, s) VALUES (1, 'before')"]))
+        .await?;
+    let snapshot_frontier = upstream_frontier(&db, "pcs").await?;
+    let insert = db
+        .exec(&s(&[
+            "INSERT INTO pt (id, b, f8, n, s, byt, d, ts, j, arr) VALUES (2, true, 1.25, \
+             123456789012345678901234567890123456789012.0000000001, 'héllo', '\\x00ff'::bytea, \
+             '2024-02-29', '2024-01-01T00:00:00.123456Z', '{\"b\": 1, \"a\": [1, 2.5]}', \
+             ARRAY[1, 2, 3])",
+            "UPDATE pt SET s = 'after' WHERE id = 1",
+        ]))
+        .await?;
+    let last = db.exec(&s(&["DELETE FROM pt WHERE id = 1"])).await?;
+
+    let connector = SpannerConnector::with_options(options());
+    let mut driver = new_driver(&connector, &db, "pcs", &tables, snapshot_frontier)?;
+    let end = next(last);
+    run(&mut driver, Until::Frontier(end)).await?;
+    assert_eq!(changes(&driver), [(insert, 2), (last, 1)]);
+    let contents = contents_at(&driver, &tables, end);
+    assert_eq!(contents, snapshot(&db, "pcs", &tables, end).await?);
+    assert_eq!(contents[0].len(), 1);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
@@ -1148,7 +817,6 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
             TableRef(vec!["Singers".into()])
         ]
     );
-    let oracle_tables = db.tables(&["Albums", "Singers"]).await?;
 
     db.exec(&s(&[
         "INSERT INTO Singers (id, name, u, ts, tags) VALUES (1, 'seed', \
@@ -1157,12 +825,7 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
         "INSERT INTO Albums (singer, album, title) VALUES (1, 1, 'first')",
     ]))
     .await?;
-    let upstream_frontier = async || {
-        connector
-            .upstream_frontier(&PermissiveContext, &db.connection(), &source("mz_stream"))
-            .await
-    };
-    let snapshot_frontier = upstream_frontier().await?;
+    let snapshot_frontier = upstream_frontier(&db, "mz_stream").await?;
 
     // A random workload over both tables. Each transaction touches distinct
     // keys and deletes only rows that exist, so it produces a record.
@@ -1222,13 +885,13 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
         let mut driver = new_driver(&connector, &db, "mz_stream", &tables, snapshot_frontier)?;
         run(&mut driver, Until::Frontier(snapshot_frontier)).await?;
         assert_eq!(
-            driver_state(&driver, &tables, &oracle_tables, snapshot_frontier),
-            snapshot(&db.client, &oracle_tables, prev(snapshot_frontier)).await?,
+            contents_at(&driver, &tables, snapshot_frontier),
+            snapshot(&db, "mz_stream", &tables, snapshot_frontier).await?,
             "snapshot at {snapshot_frontier:?}"
         );
         let mut resumed_at = Vec::new();
         for _ in 0..2 {
-            let stop = Offset(upstream_frontier().await?.0 + 12_000_000);
+            let stop = Offset(upstream_frontier(&db, "mz_stream").await?.0 + 12_000_000);
             resumed_at.push(run(&mut driver, Until::Frontier(stop)).await?.frontier);
         }
         anyhow::Ok((driver, resumed_at))
@@ -1250,8 +913,8 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
     assert_eq!(applied, expected, "missing or extra transactions");
     let frontier = driver.frontier();
     assert_eq!(
-        driver_state(&driver, &tables, &oracle_tables, frontier),
-        snapshot(&db.client, &oracle_tables, prev(frontier)).await?
+        contents_at(&driver, &tables, frontier),
+        snapshot(&db, "mz_stream", &tables, frontier).await?
     );
 
     // Deterministic: one uninterrupted read of the same history yields the
@@ -1292,32 +955,9 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
                 "CREATE TABLE u (id INT64 NOT NULL) PRIMARY KEY (id)",
                 "CREATE TABLE gone (id INT64 NOT NULL) PRIMARY KEY (id)",
                 "CREATE CHANGE STREAM mz_stream FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')",
-                "CREATE CHANGE STREAM old_values FOR t",
             ],
         )
         .await?;
-    // A misconfigured stream fails discovery with the fix in the hint.
-    let err = CONNECTOR
-        .discover(&PermissiveContext, &db.connection(), &source("old_values"))
-        .await
-        .unwrap_err();
-    assert!(err.message().contains("uses OLD_AND_NEW_VALUES"), "{err}");
-    assert!(
-        err.hint().is_some_and(|h| h.contains(
-            "ALTER CHANGE STREAM old_values SET OPTIONS (value_capture_type = 'NEW_ROW')"
-        )),
-        "{err}"
-    );
-    let err = CONNECTOR
-        .discover(&PermissiveContext, &db.connection(), &source("missing"))
-        .await
-        .unwrap_err();
-    assert!(
-        err.hint()
-            .is_some_and(|h| h.contains("information_schema.change_streams")),
-        "{err}"
-    );
-
     let connector = SpannerConnector::with_options(ChangeStreamOptions {
         heartbeat: Duration::from_millis(200),
         ..ChangeStreamOptions::DEFAULT
@@ -1330,9 +970,27 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
         .collect();
     assert_eq!(names, vec!["gone", "t", "u"]);
     let (gone, t) = (TableId(1), TableId(2));
-    let frontier = connector
-        .upstream_frontier(&PermissiveContext, &db.connection(), &source("mz_stream"))
+
+    // Reading from before the change stream existed is the source's definite
+    // error.
+    let reader = connector
+        .open(OpenRequest {
+            context: Arc::new(PermissiveContext),
+            connection: db.connection(),
+            source: source("mz_stream"),
+            tables: tables.clone(),
+        })
         .await?;
+    let err = reader
+        .stream(Offset(1_000_000), &mut Discard)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
+    assert_eq!(err.scope(), ErrorScope::Source, "{err}");
+    assert!(err.message().contains("retention period"), "{err}");
+    drop(reader);
+
+    let frontier = upstream_frontier(&db, "mz_stream").await?;
     let mut driver = new_driver(&connector, &db, "mz_stream", &tables, frontier)?;
     run(&mut driver, Until::Frontier(frontier)).await?;
 
@@ -1361,12 +1019,38 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     let err = driver.error(t).context("dropping column b made no error")?;
     assert_eq!(err.kind(), ErrorKind::Definite, "{err}");
     assert_eq!(err.scope(), ErrorScope::Table(t), "{err}");
+    // Both column changes were declared, with the key's NOT NULL carried
+    // over.
+    let declared: Vec<Vec<_>> = driver
+        .trace()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Schema(table, columns) if table == t => {
+                Some(columns.into_iter().map(|c| (c.name, c.nullable)).collect())
+            }
+            _ => None,
+        })
+        .collect();
+    let column = |name: &str, nullable| (name.to_string(), nullable);
+    assert_eq!(
+        declared,
+        [
+            vec![
+                column("id", false),
+                column("a", true),
+                column("b", true),
+                column("c", true)
+            ],
+            vec![column("id", false), column("a", true), column("c", true)],
+        ]
+    );
 
     // A dropped table leaves no record. Revalidation reports it as the
     // table's definite error.
     db.ddl(&["DROP TABLE gone"]).await?;
     let err = definite(driver.run(Until::Frontier(Offset(u64::MAX))).await)?;
     assert_eq!(err.scope(), ErrorScope::Table(gone), "{err}");
+    assert!(err.message().contains("was dropped"), "{err}");
     assert!(
         err.hint().is_some_and(|h| h.contains("Drop the table")),
         "{err}"
@@ -1382,7 +1066,11 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     dropped?;
     let err = definite(result)?;
     assert_eq!(err.scope(), ErrorScope::Source, "{err}");
-    assert!(err.hint().is_some(), "{err}");
+    assert!(
+        err.hint()
+            .is_some_and(|h| h.contains("Recreate change stream mz_stream")),
+        "{err}"
+    );
     Ok(())
 }
 
@@ -1391,6 +1079,7 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
 /// An emulator database as the kit's upstream.
 struct SpannerUpstream<'a> {
     db: &'a TestDb,
+    stream: &'a str,
 }
 
 /// One mutation as DML: run `first`, then `if_absent` if `first` touched no row.
@@ -1407,7 +1096,18 @@ impl Upstream for SpannerUpstream<'_> {
     }
 
     async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String> {
-        self.read(table).await.map_err(|e| format!("{e:#}"))
+        let table = ReaderTable {
+            id: TableId(1),
+            ingested: table.columns.iter().map(|c| c.name.clone()).collect(),
+            desc: table.clone(),
+            options: Config::new(),
+        };
+        let read = async {
+            let frontier = upstream_frontier(self.db, self.stream).await?;
+            snapshot(self.db, self.stream, &[table], frontier).await
+        };
+        let mut tables = read.await.map_err(|e| format!("{e:#}"))?;
+        Ok(tables.remove(0))
     }
 
     async fn add_column(&mut self, table: &TableRef, column: &Column) -> Result<(), UpstreamError> {
@@ -1445,34 +1145,6 @@ impl SpannerUpstream<'_> {
             .ddl(&[&statement])
             .await
             .map_err(|e| format!("{e:#}"))
-    }
-
-    async fn read(&self, table: &TableDesc) -> anyhow::Result<Vec<Row>> {
-        let ChangeShape::Upsert { key } = &table.shape else {
-            bail!("{} is not an upsert table", table.reference);
-        };
-        let mut reference = table.reference.0.clone();
-        if reference.len() == 1 {
-            reference.insert(0, String::new());
-        }
-        let schema = TableSchema {
-            reference,
-            columns: table.columns.clone(),
-            key: key.clone(),
-        };
-        let client = &self.db.client;
-        let at = client.current_timestamp().await?;
-        let mut rows = vec![];
-        for partition in client
-            .plan_snapshot(std::slice::from_ref(&schema), at)
-            .await?
-        {
-            let mut part = client.read_snapshot_partition(&partition, &schema).await?;
-            while let Some(row) = part.next().await {
-                rows.push(row?);
-            }
-        }
-        Ok(rows)
     }
 }
 
@@ -1665,7 +1337,10 @@ async fn conformance_suite() -> anyhow::Result<()> {
             ],
         )
         .await?;
-    let mut upstream = SpannerUpstream { db: &db };
+    let mut upstream = SpannerUpstream {
+        db: &db,
+        stream: "mz_stream",
+    };
     let report = conformance::run_all(
         &CONNECTOR,
         &db.connection(),
