@@ -4,21 +4,24 @@
 
 [<img src="https://github.com/MaterializeInc/materialize/assets/23521087/39270ecb-7ac4-4829-b98b-c5b5699a16b8" width=35%>](https://materialize.com)
 
-Materialize is a real-time data integration platform that creates and continually updates consistent views of transactional data from across your organization. Its SQL interface democratizes the ability to serve and access live data. Materialize can be deployed anywhere your infrastructure runs.
+Materialize is the live context layer for agents and apps. Use SQL to turn operational data into business objects that agents can understand, like a customer, an order, or a shipment. Materialize keeps them up to date so agents always act on fresh, trustworthy context.
 
-Use Materialize to do things like deliver fresh context for AI/RAG pipelines, power operational dashboards, and create more dynamic customer experiences without building time-consuming custom data pipelines.
+Enterprises including Notion, Bilt Rewards, General Mills, Mercari and Crane Worldwide Logistics use Materialize to handle:
 
-
-The three most common patterns for adopting Materialize are the following:
-
-- Query Offload (CQRS) - Scale complex read queries more efficiently than a read replica, and without the headaches of cache invalidation.
-- Integration Hub (ODS) - Extract, load, and incrementally transform data from multiple sources. Create live views of your data that can be queried directly or pushed downstream.
-- Operational Data Mesh (ODM) - Use SQL to create and deliver real-time, strongly consistent data products to streamline coordination across services and domains.
-
+- **Live business objects for context layers**: Turn the data siloed across your microservices into business objects that agents and apps can use, kept up to date as the data changes.
+- **Proactive agents**: Define business events in SQL. Materialize pushes each one the moment it happens, so agents wake up when the business needs them instead of polling.
+- **Vector search pipelines**: Keep search and vector indexes current as operational data changes, without rebuilding them.
+- **Query offload**: Move the heavy, joined queries that agents and apps run off the databases that run your business.
 
 ## Get started
 
-Ready to try out Materialize? You can [sign up](https://materialize.com/register/) for a free cloud trial or [download](https://materialize.com/download/) our community edition, which is free forever for deployments using less than 24 GiB of memory and 48 GiB of disk!
+Paste this prompt into your coding agent. It installs the Materialize agent skills, starts the Materialize Emulator locally, and builds a live demo on simulated data shaped like yours.
+
+```
+Set me up with Materialize. Fetch https://materialize.com/docs/prompts/agent-setup.md and follow it.
+```
+
+To set it up yourself, [sign up](https://materialize.com/register/) for a free Materialize Cloud trial, or [download](https://materialize.com/download/) Materialize Self-Managed under the free Community License, for deployments up to 24 GiB of memory and 48 GiB of disk.
 
 Have questions? We'd love to hear from you:
   * [Join our Slack](https://materialize.com/s/chat)
