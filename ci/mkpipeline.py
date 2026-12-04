@@ -22,10 +22,12 @@ pipeline.template.yml and the docstring on `trim_tests_pipeline` below.
 """
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import os
 import re
+import subprocess
 import sys
 import threading
 import traceback
@@ -349,7 +351,24 @@ so it is executed.""",
 
     if not args.dry_run:
         # Before any step that installs or builds the dependencies it checks.
-        spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
+        scan, log = "ci/lint-malicious-deps.sh", "lint-malicious-deps.log"
+        result = subprocess.run([scan], stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(result.stderr)
+        status = result.returncode
+        flagged = re.findall(r"^malicious package: .*", result.stderr, re.M)
+        # Records findings for the CI ledger. Exit status 1 is a completed scan
+        # with findings. ci-annotate-errors imports ci-builder's PyPI packages,
+        # so it runs only when the scan cleared them. add_build_job asserts
+        # STEP_START_TIMESTAMP_WITH_TZ.
+        if status == 1 and flagged and not any(" PyPI " in f for f in flagged):
+            Path(log).write_text(result.stderr)
+            env = dict(os.environ, STEP_START_TIMESTAMP_WITH_TZ=str(datetime.now(UTC)))
+            flags = [f"--test-cmd={scan}", f"--test-result={status}", log]
+            # It makes network requests without timeouts.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(["bin/ci-annotate-errors", *flags], env=env, timeout=300)
+        if status:
+            return status
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
