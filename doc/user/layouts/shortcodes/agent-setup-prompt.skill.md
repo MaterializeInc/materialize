@@ -1,5 +1,5 @@
 {{- /* Skill output: render the agent prompt as a code block */ -}}
-{{- $url := printf "%s%s" (partial "site-origin.html" .) ("prompts/agent-setup.md" | relURL) -}}
+{{- $p := partial "agent-prompt.html" . -}}
 ```text
-Set me up with Materialize. Fetch {{ $url }} and follow it.
+{{ $p.task }} Fetch {{ $p.url }} and follow it.{{ with $p.then }} {{ . }}{{ end }}
 ```

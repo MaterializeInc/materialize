@@ -1,11 +1,18 @@
 {{- /*
-  The home page's "copy prompt" box. The prompt points the agent at
-  static/prompts/agent-setup.md, so the setup steps live in one file.
+  A "copy prompt" box that points a coding agent at a Markdown file to follow,
+  so the instructions live in that file, not in the prompt.
+
+  Parameters (all optional):
+    task  the sentence before "Fetch <url>". Defaults to the home page's.
+    then  a sentence after "and follow it."
+    self  "true" points at this page's Markdown rendition instead of
+          static/prompts/agent-setup.md.
 
   Usage:
     {{< agent-setup-prompt >}}
+    {{< agent-setup-prompt self="true" task="Build X." then="Ask me Y." >}}
 */ -}}
-{{- $url := printf "%s%s" (partial "site-origin.html" .) ("prompts/agent-setup.md" | relURL) -}}
+{{- $p := partial "agent-prompt.html" . -}}
 <div class="agent-prompt">
   <div class="agent-prompt__header">
     <span class="agent-prompt__label">Agent prompt</span>
@@ -15,7 +22,7 @@
     </button>
   </div>
   <div class="agent-prompt__panel">
-    <pre><code>Set me up with Materialize. Fetch <a href="{{ $url }}">{{ $url }}</a> and follow it.</code></pre>
+    <pre><code>{{ $p.task }} Fetch <a href="{{ $p.url }}">{{ $p.url }}</a> and follow it.{{ with $p.then }} {{ . }}{{ end }}</code></pre>
   </div>
 </div>
 <script>
