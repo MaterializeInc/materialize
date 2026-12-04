@@ -66,18 +66,17 @@ use mz_server_core::{
     Connection, ConnectionStream, ListenerHandle, ReloadTrigger, ReloadingSslContext,
     ReloadingTlsConfig, ServeConfig, ServeDyncfg, TlsCertConfig, TlsMode, listen,
 };
-use openssl::error::ErrorStack;
-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use prometheus::{Histogram, HistogramVec, IntCounterVec, IntGaugeVec};
 use proxy_header::{ProxiedAddress, ProxyHeader};
+use rustls::pki_types::ServerName;
 use semver::Version;
 use tokio::io::{self, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_metrics::TaskMetrics;
-use tokio_openssl::SslStream;
 use tokio_postgres::error::SqlState;
+use tokio_rustls::TlsConnector;
 use tower::Service;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -322,14 +321,7 @@ impl BalancerService {
             None => (None, None),
         };
 
-        // Built once and shared by every upstream connection, since building a connector loads
-        // and parses the system CA bundle.
-        let internal_tls = self
-            .cfg
-            .internal_tls
-            .then(internal_tls_connector)
-            .transpose()
-            .context("building internal TLS connector")?;
+        let internal_tls = self.cfg.internal_tls.then(internal_tls_connector);
 
         let metrics = ServerMetricsConfig::register_into(&self.cfg.metrics_registry);
         let limiter = ConnectionLimiter::new(&self.cfg.metrics_registry, self.configs.clone());
@@ -516,11 +508,9 @@ impl mz_server_core::Server for InternalHttpServer {
 }
 
 /// Builds the connector for TLS to environmentd.
-fn internal_tls_connector() -> Result<SslConnector, ErrorStack> {
-    let mut builder = SslConnector::builder(SslMethod::tls())?;
+fn internal_tls_connector() -> TlsConnector {
     // environmentd doesn't yet have a cert we trust, so for now disable verification.
-    builder.set_verify(SslVerifyMode::NONE);
-    Ok(builder.build())
+    TlsConnector::from(mz_tls_util::make_unverified_rustls_config())
 }
 
 /// Wraps an IntGauge and automatically `inc`s on init and `drop`s on drop. Callers should not call
@@ -1111,7 +1101,7 @@ struct PgwireBalancer {
     /// Read for [`PRE_RESOLVED_TIMEOUT`] at connection time.
     configs: ConfigSet,
     tls: Option<ReloadingTlsConfig>,
-    internal_tls: Option<SslConnector>,
+    internal_tls: Option<TlsConnector>,
     cancellation_resolver: Arc<CancellationResolver>,
     resolver: Arc<BalancerResolver>,
     metrics: ServerMetrics,
@@ -1339,7 +1329,7 @@ impl PgwireBalancer {
         mut conn: FramedConn<A>,
         resolved: ResolvedAddr,
         params: BTreeMap<String, String>,
-        internal_tls: Option<&SslConnector>,
+        internal_tls: Option<&TlsConnector>,
         metrics: &ServerMetrics,
         fault: &ConnectionFault,
         accepted: Instant,
@@ -1418,7 +1408,7 @@ impl PgwireBalancer {
         envd_addr: SocketAddr,
         password: Option<String>,
         params: BTreeMap<String, String>,
-        internal_tls: Option<&SslConnector>,
+        internal_tls: Option<&TlsConnector>,
         metrics: &ServerMetrics,
     ) -> Result<Conn<netio::Stream>, anyhow::Error>
     where
@@ -1439,13 +1429,11 @@ impl PgwireBalancer {
             let nread =
                 netio::read_exact_or_eof(&mut mz_stream, &mut maybe_ssl_request_response).await?;
             if nread == 1 && maybe_ssl_request_response == [ACCEPT_SSL_ENCRYPTION] {
-                // do a TLS handshake. A bare IP sends no SNI. rustls servers abort the
-                // handshake on an "ip:port" SNI, since it is not a valid DNS name.
-                let mut ssl = internal_tls
-                    .configure()?
-                    .into_ssl(&envd_addr.ip().to_string())?;
-                ssl.set_connect_state();
-                Conn::Ssl(TlsStream::Openssl(SslStream::new(ssl, mz_stream)?))
+                // An IP server name sends no SNI.
+                let server_name = ServerName::from(envd_addr.ip());
+                Conn::Ssl(TlsStream::Client(
+                    internal_tls.connect(server_name, mz_stream).await?,
+                ))
             } else {
                 Conn::Unencrypted(mz_stream)
             }
@@ -1785,7 +1773,7 @@ struct HttpsBalancer {
     metrics: Arc<ServerMetrics>,
     limiter: Arc<ConnectionLimiter>,
     configs: ConfigSet,
-    internal_tls: Option<SslConnector>,
+    internal_tls: Option<TlsConnector>,
 }
 
 impl HttpsBalancer {
@@ -2002,12 +1990,10 @@ impl mz_server_core::Server for HttpsBalancer {
                     }
 
                     let mz_stream = if let Some(internal_tls) = &internal_tls {
-                        // do a TLS handshake
-                        let mut ssl = internal_tls
-                            .configure()?
-                            .into_ssl(&resolved.addr.ip().to_string())?;
-                        ssl.set_connect_state();
-                        Conn::Ssl(TlsStream::Openssl(SslStream::new(ssl, mz_stream)?))
+                        let server_name = ServerName::from(resolved.addr.ip());
+                        Conn::Ssl(TlsStream::Client(
+                            internal_tls.connect(server_name, mz_stream).await?,
+                        ))
                     } else {
                         Conn::Unencrypted(mz_stream)
                     };

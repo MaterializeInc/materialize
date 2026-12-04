@@ -34,20 +34,20 @@ mz-http-util = { path = "../http-util" }
 mz-orchestrator-tracing = { path = "../orchestrator-tracing" }
 mz-ore = { path = "../ore", default-features = false, features = ["id_gen"]}
 mz-server-core = { path = "../server-core" }
+mz-tls-util = { path = "../tls-util" }
 mz-tracing = { path = "../tracing" }
 mz-pgwire-common = { path = "../pgwire-common" }
 num_cpus.workspace = true
-openssl.workspace = true
 prometheus.workspace = true
 proxy-header.workspace = true
 rustls.workspace = true
 semver.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-openssl.workspace = true
 tokio-postgres.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tokio-metrics.workspace = true
+tokio-rustls.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -57,6 +57,7 @@ uuid.workspace = true
 chrono.workspace = true
 mz-environmentd = { path = "../environmentd", default-features = false, features = ["test"] }
 mz-frontegg-mock = { path = "../frontegg-mock" }
+openssl.workspace = true
 postgres.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
