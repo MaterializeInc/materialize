@@ -71,9 +71,9 @@ pub(super) type Batches = Vec<(usize, Vec<Update>)>;
 /// What the reader task tells the operator, in order.
 #[derive(Debug)]
 pub(super) enum Event {
-    /// Updates at their export's snapshot time or at complete offsets, then, if `frontier` is set,
-    /// the news that every change below it has been sent. A stream offset's updates to every
-    /// export arrive in one event, with the frontier that completes them.
+    /// Updates, all at their export's snapshot time or all at one complete offset, then, if
+    /// `frontier` is set, the news that every change below it has been sent. A stream offset's
+    /// updates to every export arrive in one event, with the frontier that completes them.
     Data {
         batches: Batches,
         frontier: Option<MzOffset>,
@@ -121,10 +121,11 @@ impl Events {
         (events, rx)
     }
 
-    /// Sends `batches` and `frontier` as one event, waiting while the operator is too far behind.
+    /// Sends `batches`, whose updates have a [`FuelSize`] of `bytes`, and `frontier` as one event,
+    /// waiting while the operator is too far behind.
     ///
     /// Cancelling the returned future sends nothing, so a stream offset is never split.
-    async fn data(&self, mut batches: Batches, frontier: Option<MzOffset>) {
+    async fn data(&self, mut batches: Batches, bytes: usize, frontier: Option<MzOffset>) {
         batches.retain(|(_, updates)| !updates.is_empty());
         let permit = if batches.is_empty() {
             if frontier.is_none() {
@@ -132,11 +133,6 @@ impl Events {
             }
             None
         } else {
-            let bytes: usize = batches
-                .iter()
-                .flat_map(|(_, updates)| updates)
-                .map(FuelSize::fuel_size)
-                .sum();
             let permits = u32::try_from(bytes.clamp(1, MAX_IN_FLIGHT_BYTES)).expect("bounded");
             // Under `tokio_unstable`, the async acquire opens tracing spans, which took about a
             // third of this function in the reader benchmark at one change per offset. Free
@@ -686,6 +682,7 @@ impl SnapshotWriter for SnapshotOut<'_> {
         }
         let output = state.output;
         let mut updates = Vec::with_capacity(rows.len());
+        let mut bytes = 0;
         for row in &rows {
             let message = if state.converter.is_upsert() {
                 state.converter.upsert(row).map(Ok)
@@ -693,11 +690,15 @@ impl SnapshotWriter for SnapshotOut<'_> {
                 state.converter.differential(row)
             };
             match message {
-                Ok(message) => updates.push((message, MzOffset::from(0), Diff::ONE)),
+                Ok(message) => {
+                    let update = (message, MzOffset::from(0), Diff::ONE);
+                    bytes += update.fuel_size();
+                    updates.push(update);
+                }
                 Err(error) => return Err(self.fail(error)),
             }
         }
-        events.data(vec![(output, updates)], None).await;
+        events.data(vec![(output, updates)], bytes, None).await;
         Ok(())
     }
 
@@ -730,8 +731,10 @@ struct ChangeOut<'a> {
     /// The position in its export's updates of each buffered `Upsert` change, by export and key,
     /// for exports with more than [`MAX_SCANNED_UPSERTS`] of them.
     upsert_positions: HashMap<(usize, Row), usize>,
-    /// The size of the buffered changes and of their index.
+    /// The size of the buffered updates.
     buffered_bytes: usize,
+    /// The size of `upsert_positions`.
+    index_bytes: usize,
     max_offset_bytes: usize,
     /// Every change below this frontier has been sent.
     sent: Offset,
@@ -775,6 +778,7 @@ impl<'a> ChangeOut<'a> {
             buffered: Batches::new(),
             upsert_positions: HashMap::new(),
             buffered_bytes: 0,
+            index_bytes: 0,
             max_offset_bytes,
             sent: from,
             error: None,
@@ -797,32 +801,35 @@ impl<'a> ChangeOut<'a> {
     /// Sends every offset the checker reports complete and the new frontier, as one event.
     async fn advance(&mut self) {
         let frontier = self.checker.frontier();
-        let batches = match self.pending {
+        let (batches, bytes) = match self.pending {
             Some(pending) if pending < frontier => self.take_pending(),
-            _ => vec![],
+            _ => (vec![], 0),
         };
         let advanced = (self.sent < frontier).then(|| MzOffset::from(frontier.0));
-        self.events.data(batches, advanced).await;
+        self.events.data(batches, bytes, advanced).await;
         self.sent = std::cmp::max(self.sent, frontier);
     }
 
-    /// Takes the buffered changes, all at the pending offset.
-    fn take_pending(&mut self) -> Batches {
+    /// Takes the buffered updates, all at the pending offset, and their size.
+    fn take_pending(&mut self) -> (Batches, usize) {
         self.pending = None;
-        self.buffered_bytes = 0;
+        self.index_bytes = 0;
         let indexed = self.upsert_positions.len();
         self.upsert_positions.clear();
         // Keeps an allocation sized for offsets like this one, but not one sized by a huge offset
         // for every small offset after it.
         self.upsert_positions.shrink_to(indexed);
-        std::mem::take(&mut self.buffered)
+        (
+            std::mem::take(&mut self.buffered),
+            std::mem::take(&mut self.buffered_bytes),
+        )
     }
 
     /// Sends the changes of the last offset, which the end of the stream completes.
     async fn end(&mut self) {
         if self.pending.is_some() {
-            let batches = self.take_pending();
-            self.events.data(batches, None).await;
+            let (batches, bytes) = self.take_pending();
+            self.events.data(batches, bytes, None).await;
         }
     }
 
@@ -863,7 +870,6 @@ impl<'a> ChangeOut<'a> {
             };
             let updates = &mut self.buffered[index].1;
             if let Some(message) = upsert {
-                self.buffered_bytes += message.fuel_size();
                 let position = if updates.len() <= MAX_SCANNED_UPSERTS {
                     let found = updates
                         .iter()
@@ -876,7 +882,7 @@ impl<'a> ChangeOut<'a> {
                             ),
                         });
                         for (position, key) in keys.chain([&message.key]).enumerate() {
-                            self.buffered_bytes += index_entry_bytes(key);
+                            self.index_bytes += index_entry_bytes(key);
                             self.upsert_positions
                                 .insert((output, key.clone()), position);
                         }
@@ -886,17 +892,18 @@ impl<'a> ChangeOut<'a> {
                     match self.upsert_positions.entry((output, message.key.clone())) {
                         Entry::Occupied(position) => Some(*position.get()),
                         Entry::Vacant(position) => {
-                            self.buffered_bytes += index_entry_bytes(&position.key().1);
+                            self.index_bytes += index_entry_bytes(&position.key().1);
                             position.insert(updates.len());
                             None
                         }
                     }
                 };
                 let update = (Ok(message), time, Diff::ONE);
+                self.buffered_bytes += update.fuel_size();
                 match position {
                     Some(position) => {
                         let replaced = std::mem::replace(&mut updates[position], update);
-                        self.buffered_bytes -= replaced.0.fuel_size();
+                        self.buffered_bytes -= replaced.fuel_size();
                     }
                     None => updates.push(update),
                 }
@@ -906,7 +913,7 @@ impl<'a> ChangeOut<'a> {
                 updates.push(update);
             }
         }
-        if self.buffered_bytes > self.max_offset_bytes {
+        if self.buffered_bytes + self.index_bytes > self.max_offset_bytes {
             let name = STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES.name();
             return Err(ConnectorError::transient(format!(
                 "the changes at offset {} exceed {} bytes, the limit {name} sets",

@@ -511,10 +511,11 @@ impl Operator<'_> {
         if self.data_caps[output].is_empty() {
             return;
         }
-        let snapshot_rows = updates
-            .iter()
-            .filter(|(_, time, _)| *time == MzOffset::minimum())
-            .count();
+        // Every update of a batch has one time, and only snapshot rows are at the minimum.
+        let snapshot_rows = match updates.first() {
+            Some((_, time, _)) if *time == MzOffset::minimum() => updates.len(),
+            _ => 0,
+        };
         for update in updates {
             self.data_outputs
                 .give(output, &self.data_caps[output][0], update)
