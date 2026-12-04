@@ -28,12 +28,7 @@ shipment exceptions.
 
 Copy this prompt into your coding agent.
 
-```text
-Build a proactive agent on Materialize. Fetch
-https://materialize.com/docs/markdown-docs/fundamentals/architecture-patterns/proactive-agents/index.md
-and follow it. Start by asking me which source systems I use and which
-business exceptions the agent should respond to.
-```
+{{< agent-setup-prompt self="true" task="Build a proactive agent on Materialize." then="Start by asking me which source systems I use and which business exceptions the agent should respond to." >}}
 
 {{< /tab >}}
 {{< tab "Reference repo" >}}
@@ -41,8 +36,8 @@ business exceptions the agent should respond to.
 Run the complete example locally with Docker. It lives in the `proactive-agents`
 directory of the
 [Materialize reference architectures](https://github.com/MaterializeInc/materialize-reference-architectures)
-repository, and includes Postgres, Redpanda, the Materialize Emulator, a
-shipment simulator, the agent, and a dashboard at `http://localhost:8080`.
+repository, and includes Postgres, Kafka, the Materialize Emulator, a shipment
+simulator, the agent, and a dashboard at `http://localhost:8080`.
 
 ```bash
 git clone https://github.com/MaterializeInc/materialize-reference-architectures
@@ -55,20 +50,11 @@ docker compose up --build
 
 ## Architecture
 
-```
- system of record              Materialize                        Kafka            agent
-┌──────────────┐  CDC   ┌───────────────────────────┐   sink   ┌──────────┐  consume  ┌─────────┐
-│  Postgres    │──────► │ shipment_context (index)  │          │ shipment-│ ────────► │ decide  │
-│  shipments   │        │ shipment_exceptions (MV)  │ ───────► │exceptions│           │         │
-│  customers   │        └─────────────▲─────────────┘          └──────────┘           └────┬────┘
-│  carriers    │                      └────── read context AS OF AT LEAST <ts> ────────────┤
-└──────▲───────┘                                                                           │
-       └──────────────────────────────── act: write to the system of record ──────────────┘
-```
+![Proactive agents architecture: Postgres tables flow through CDC into Materialize sources, views, a materialized view, and an index. A Kafka sink pushes exceptions to a topic. The agent consumes the topic, reads context from the index, and writes its action back to Postgres.](/images/proactive_agents_architecture.svg)
 
 1. Materialize ingests your operational data with change data capture.
-1. Views model the context an agent needs, and a materialized view defines the
-   exceptions that should wake the agent up.
+1. A view models the context an agent needs, and an index keeps it in memory.
+   A materialized view defines the exceptions that should wake the agent up.
 1. A Kafka sink emits a message when an exception opens and a tombstone when it
    clears.
 1. The agent reads the full context from Materialize, decides, and acts in the
@@ -179,7 +165,7 @@ the change. See [Kafka sink headers](/sql/create-sink/kafka/#headers).
 For each message, the agent:
 
 1. Reads the `materialize-timestamp` header.
-1. Reads the context with `AS OF AT LEAST` that timestamp.
+1. Reads the context `AS OF` that timestamp.
 1. Decides on an action, with an LLM or with rules.
 1. Writes the action to the system of record.
 
@@ -188,15 +174,15 @@ SELECT c.*
 FROM shipment_exceptions e
 JOIN shipment_context c USING (shipment_id)
 WHERE e.shipment_id = $1 AND e.exception_type = $2
-AS OF AT LEAST <materialize-timestamp>;
+AS OF <materialize-timestamp>;
 ```
 
-`AS OF AT LEAST` is required for correctness. A sink can emit a change at a
-timestamp later than the one Materialize picks for a query issued right after
-it, even under [strict serializable](/serve-results/isolation-level/)
-isolation. A query without it can miss the exception the message announced.
-`AS OF AT LEAST` waits until Materialize has caught up to the message's
-timestamp, and allows a later one if the exact time has been compacted.
+`AS OF` is required for correctness. A sink can emit a change at a timestamp
+later than the one Materialize picks for a query issued right after it, even
+under [strict serializable](/serve-results/isolation-level/) isolation. A query
+without `AS OF` can miss the exception the message announced. If Materialize
+has already compacted the timestamp, for example after the agent was paused,
+the query fails, and you can rerun it without `AS OF`.
 
 Joining with `shipment_exceptions` also skips exceptions that have already
 cleared, for example when the consumer replays messages after a restart.

@@ -8,6 +8,8 @@ menu:
 
 {{< warn-if-unreleased "v26.52" >}}
 
+{{< private-preview />}}
+
 `jq` applies a [jq program](https://jqlang.org/manual/) to a
 [`jsonb`](/sql/types/jsonb/) value and returns the result as `jsonb`. Use it to
 write per-row logic, such as sorting, filtering, or deduplicating a list, that

@@ -1,0 +1,17 @@
+{{- /*
+  Returns the parts of an agent-setup-prompt shortcode's prompt as a dict of
+  task, url, and then, so the HTML and Markdown renditions agree. See the
+  shortcode for the parameters.
+
+  Usage:
+    {{ $p := partial "agent-prompt.html" . }}
+*/ -}}
+{{- $url := printf "%s%s" (partial "site-origin.html" .) ("prompts/agent-setup.md" | relURL) -}}
+{{- if eq (.Get "self") "true" -}}
+  {{- $url = partial "markdown-url.html" (dict "page" .Page "absolute" true) -}}
+{{- end -}}
+{{- return dict
+  "task" (.Get "task" | default "Set me up with Materialize.")
+  "url" $url
+  "then" (.Get "then")
+-}}
