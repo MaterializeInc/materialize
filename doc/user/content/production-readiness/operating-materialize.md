@@ -37,7 +37,8 @@ your applications depend on), define:
 - **The metric.** Usually freshness, measured as a percentile such as p99 or
   p99.9. For sinks, it may be the delay before data lands downstream. For
   serving clusters, it may also be query latency.
-- **The target.** For example, "p99.9 freshness under 10 seconds."
+- **The target.** For example, "p99.9 freshness under 10 seconds, measured
+  over the last 24 hours."
 - **The outage threshold.** How far past the target, for how long, counts as an
   outage rather than a degradation.
 
@@ -85,12 +86,15 @@ on production clusters, and put limits on the queries that do.
   holds the indexes they need. A query that can't use an index scans its
   inputs, which can use a lot of CPU and memory on a busy cluster. See
   [Optimization](/transform-data/optimization/).
-- **Set timeouts per role.** Set `statement_timeout` and
-  `idle_in_transaction_session_timeout` on application, BI, and ad hoc roles
-  with `ALTER ROLE`, so a runaway query or a stuck client can't hold resources
-  for hours. Role settings apply even if a client forgets to set them.
+- **Attach a query policy to production clusters.** A
+  [query policy](/clusters/query-policies/) {{< private-preview-inline />}}
+  rejects ad hoc queries that would build temporary dataflows or read from
+  object storage on a cluster that serves an application, before they run.
 - **Keep transactions short.** Long-running transactions hold back cleanup on
-  the clusters they read from, which increases memory use over time.
+  the clusters they read from, which increases memory use over time. Set
+  `idle_in_transaction_session_timeout` on application, BI, and ad hoc roles
+  with `ALTER ROLE`, so a stuck client can't hold a transaction open for
+  hours. Role settings apply even if a client forgets to set them.
 - **Break up large operations.** Large `DELETE` or `INSERT` statements and
   queries that return very large results can overwhelm a cluster. Run them in
   smaller batches.
@@ -109,15 +113,15 @@ on production clusters, and put limits on the queries that do.
   `mz_internal.mz_recent_activity_log` rather than the raw statement-history
   tables, which are much more expensive to query.
 - **Give tools and AI agents their own role.** Monitoring tools, BI tools, and
-  AI agents that query Materialize should have their own role, their own
-  cluster where possible, and a `statement_timeout`. Review what they run, the
-  same way you would review a new application.
+  AI agents that query Materialize should have their own role, and their own
+  cluster where possible, with a query policy attached. Review what they run,
+  the same way you would review a new application.
 - **Be careful with diagnostics on a busy cluster.** `EXPLAIN ANALYZE` and
   introspection queries use the same resources as your production work. If a
   cluster is already saturated, check utilization first, or reproduce the
   problem on a separate cluster.
 
-## 3. Isolate production and change it safely
+## 3. Isolate your production environment and change it safely
 
 Problems can follow any change: a new view, a resize, a deploy, a new tool, or
 an upgrade. Keep production separate from everything else, and treat changes to
@@ -140,10 +144,13 @@ it the way you treat changes to any other production database.
 
 ### Changes
 
+- **Don't create objects on production clusters by hand.** Deploy through
+  [dbt](/developer-tools/dbt/) or [mz-deploy](/developer-tools/mz-deploy/),
+  which keep your objects in version control and stage changes for you.
 - **Test every new view in staging first**, with realistic data, and check its
   memory, CPU, and freshness impact before it reaches production.
 - **Use blue/green deploys** for schema changes to production clusters, so you
-  can validate before cutting over. See
+  can validate before cutting over. mz-deploy manages this for you. See
   [Updating materialized views](/transform-data/updating-materialized-views/).
 - **Keep CI out of production.** CI pipelines that create and drop many
   objects, run bulk DDL, or load large files put heavy load on the catalog. Run
@@ -152,8 +159,8 @@ it the way you treat changes to any other production database.
   short-lived connections. See
   [Connection pooling](/serve-results/connection-pooling/).
 - **Keep a change log.** When something breaks, the first question is "what
-  changed?" A record of recent deploys, resizes, new tools, and upstream
-  changes saves a lot of time.
+  changed?" Deploying through dbt or mz-deploy gives you this history for
+  objects. Keep a record of resizes, new tools, and upstream changes too.
 - **Plan around upgrades.** Know when upgrades happen in your deployment, avoid
   scheduling risky changes at the same time, and make sure production clusters
   are sized for hydration (section 4).
@@ -170,7 +177,7 @@ to measure peak usage, choose a size, and reduce the memory your workload
 needs, see [Size clusters for hydration](/clusters/sizing/) and
 [Optimize hydration requirements](/clusters/optimize-hydration-requirements/).
 
-## 5. Upstream systems and sinks
+## 5. Upstream sources and downstream sinks
 
 Materialize is only as healthy as the systems it reads from and writes to. The
 teams that own those systems need to know Materialize depends on them, and
@@ -196,9 +203,10 @@ and store them securely.
 
 ### Sinks
 
-- **Give sinks enough capacity.** A sink that regularly falls behind can block
-  other operations on its cluster, such as blue/green deploys. Size its cluster
-  with headroom, the same as any other production cluster.
+- **Give sink clusters enough capacity.** A sink that regularly falls behind
+  can block other operations on the Materialize cluster that hosts it, such as
+  blue/green deploys. Size that cluster with headroom, the same as any other
+  production cluster.
 - **Keep downstream systems compatible.** Outages, permission changes, or
   schema changes in the destination can put a sink into a retry loop.
   Coordinate changes with the destination's owners.
@@ -210,7 +218,7 @@ your Materialize owners before any failover test, major upgrade, or schema
 change. For source-specific requirements, see [Ingest data](/ingest-data/) and
 its troubleshooting pages.
 
-## 6. Monitor the database
+## 6. Monitor Materialize
 
 Your team should find out about a production problem before your users do. Use
 the Materialize [monitoring and alerting](/observability/) docs as your

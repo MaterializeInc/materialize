@@ -147,7 +147,7 @@ Small configuration mistakes and untested upgrades can cause problems.
 
 ## 6. Monitor the deployment
 
-[Operating Materialize in production](/production-readiness/operating-materialize/#6-monitor-the-database)
+[Operating Materialize in production](/production-readiness/operating-materialize/#6-monitor-materialize)
 covers what to watch inside the database. On self-managed, you also need to
 collect the data and watch the platform underneath. See
 [Self-managed observability](/observability/self-managed/).

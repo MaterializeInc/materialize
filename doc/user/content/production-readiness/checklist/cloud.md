@@ -10,9 +10,9 @@ menu:
 ---
 
 Work through this checklist with your team before go-live, and again whenever
-your setup changes. Each item points to the guide section that explains it. If
-you run Materialize yourself, use the
-[self-managed checklist](/production-readiness/checklist/self-managed/)
+your setup changes. Each heading links to the guide section that explains it.
+If you run Materialize yourself, use the
+[Self-Managed checklist](/production-readiness/checklist/self-managed/)
 instead.
 
 To track this checklist in your own repository, wiki, or issue tracker, use
@@ -25,7 +25,7 @@ To track this checklist in your own repository, wiki, or issue tracker, use
 - [ ] Your region is connected to a monitoring tool such as
       [Datadog](/observability/cloud/datadog/) or
       [Grafana](/observability/cloud/grafana/)
-      ([Operating Materialize in production, section 6](/production-readiness/operating-materialize/#6-monitor-the-database))
+      ([Operating Materialize in production, section 6](/production-readiness/operating-materialize/#6-monitor-materialize))
 - [ ] Your team is subscribed to the
       [Materialize status page](https://status.materialize.com/)
 - [ ] Your team knows when the weekly maintenance window is, avoids risky

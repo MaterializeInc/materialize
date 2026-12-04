@@ -1,7 +1,7 @@
 ## Every deployment
 
 These responsibilities apply to the database itself, whether you use
-Materialize Cloud or run Materialize yourself. For how to put them into
+Materialize Cloud or run Materialize Self-Managed yourself. For how to put them into
 practice, see
 [Operating Materialize in production](/production-readiness/operating-materialize/).
 
