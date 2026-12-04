@@ -45,6 +45,7 @@ differential-dataflow.workspace = true
 enum-kinds.workspace = true
 hex.workspace = true
 itertools.workspace = true
+itoa.workspace = true
 mz-ore = { path = "../ore", features = [
     "bytes",
     "id_gen",
