@@ -169,3 +169,46 @@ fn keyword_identifier_roundtrip_audit() {
         failures.join("\n")
     );
 }
+
+/// A keyword the parser reads as a built-in type after `CREATE CONNECTION ... TO` or
+/// `CREATE SOURCE ... FROM` cannot name a source connector. The registry rejects connector names
+/// in `BUILTIN_CONNECTION_TYPE_KEYWORDS`, so a new built-in type keyword must join that list.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // slow: every keyword in two positions
+fn builtin_connection_type_keywords_audit() {
+    use std::collections::BTreeSet;
+
+    use mz_sql_parser::ast::{
+        BUILTIN_CONNECTION_TYPE_KEYWORDS, CreateConnectionType, CreateSourceConnection, Statement,
+    };
+
+    let names_connector = |sql: String, name: &str| match parse_statements(&sql) {
+        Ok(statements) => match &statements[0].ast {
+            Statement::CreateConnection(stmt) => {
+                matches!(&stmt.connection_type, CreateConnectionType::Sdk(c) if c.as_str() == name)
+            }
+            Statement::CreateSource(stmt) => matches!(
+                &stmt.connection,
+                CreateSourceConnection::Sdk { connector, .. } if connector.as_str() == name
+            ),
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    let mut builtin = BTreeSet::new();
+    for keyword in KEYWORDS.values() {
+        let word = keyword.as_str();
+        let name = word.to_lowercase();
+        let in_connection =
+            names_connector(format!("CREATE CONNECTION c TO {word} (A = 1)"), &name);
+        let in_source = names_connector(format!("CREATE SOURCE s FROM {word} CONNECTION c"), &name);
+        if !in_connection || !in_source {
+            builtin.insert(word);
+        }
+    }
+    let listed = BUILTIN_CONNECTION_TYPE_KEYWORDS
+        .iter()
+        .map(|keyword| keyword.as_str())
+        .collect();
+    assert_eq!(builtin, listed);
+}

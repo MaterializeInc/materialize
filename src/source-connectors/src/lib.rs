@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 
 use mz_source_sdk::{OptionScope, SourceConnector};
+use mz_sql_parser::ast::{BUILTIN_CONNECTION_TYPE_KEYWORDS, Ident};
 
 static CONNECTORS: &[&dyn SourceConnector] =
     &[&mz_source_grpc::CONNECTOR, &mz_source_spanner::CONNECTOR];
@@ -31,22 +32,6 @@ pub fn connectors() -> &'static [&'static dyn SourceConnector] {
 pub fn install() {
     mz_source_sdk::registry::install(CONNECTORS);
 }
-
-/// SQL keywords that already name a connection or source type. A connector with one of these
-/// names would make `CREATE CONNECTION ... TO <name>` ambiguous.
-const RESERVED_CONNECTOR_NAMES: &[&str] = &[
-    "aws",
-    "gcp",
-    "kafka",
-    "confluent",
-    "postgres",
-    "ssh",
-    "sql",
-    "mysql",
-    "iceberg",
-    "load",
-    "webhook",
-];
 
 /// Option names that Materialize itself interprets in SDK source statements.
 const RESERVED_OPTION_NAMES: &[&str] = &["DETAILS", "TEXT COLUMNS", "EXCLUDE COLUMNS"];
@@ -75,7 +60,8 @@ pub fn validate(connectors: &[&dyn SourceConnector]) -> Result<(), String> {
         if !names.insert(info.name.as_str()) {
             return Err(format!("duplicate connector name {}", info.name));
         }
-        if RESERVED_CONNECTOR_NAMES.contains(&info.name.as_str()) {
+        let keyword = Ident::new_unchecked(info.name.as_str()).as_keyword();
+        if keyword.is_some_and(|keyword| BUILTIN_CONNECTION_TYPE_KEYWORDS.contains(&keyword)) {
             return Err(format!(
                 "connector name {} is a reserved keyword",
                 info.name

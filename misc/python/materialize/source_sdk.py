@@ -24,13 +24,15 @@ from materialize.cargo import Crate, Workspace
 SDK_CRATE = "mz-source-sdk"
 REGISTRY_CRATE = "mz-source-connectors"
 REGISTRY_LIB = Path("src/source-connectors/src/lib.rs")
+BUILTIN_TYPE_KEYWORDS_SOURCE = Path("src/sql-parser/src/ast/defs/ddl.rs")
 TESTKIT_FEATURE = "testkit"
 # Build scripts locate protoc through this crate, as `deny.toml` requires. It
 # never reaches a connector's runtime code.
 BUILD_TOOLS_CRATE = "mz-build-tools"
 
-_RESERVED_NAMES_RE = re.compile(
-    r"const RESERVED_CONNECTOR_NAMES: &\[&str\]\s*=\s*&\[(.*?)\];", re.DOTALL
+_BUILTIN_TYPE_KEYWORDS_RE = re.compile(
+    r"const BUILTIN_CONNECTION_TYPE_KEYWORDS: &\[Keyword\]\s*=\s*&\[(.*?)\];",
+    re.DOTALL,
 )
 _REGISTRY_RE = re.compile(
     r"(static CONNECTORS: &\[&dyn SourceConnector\]\s*=\s*&\[)(.*?)(\];)",
@@ -47,11 +49,15 @@ def _registry_source(root: Path) -> str:
 
 
 def reserved_connector_names(root: Path) -> list[str]:
-    """The names a connector may not take, as the registry enforces them."""
-    match = _RESERVED_NAMES_RE.search(_registry_source(root))
+    """The names a connector may not take: the keywords the parser reads as a
+    built-in connection or source type, which the registry also rejects."""
+    source = (root / BUILTIN_TYPE_KEYWORDS_SOURCE).read_text()
+    match = _BUILTIN_TYPE_KEYWORDS_RE.search(source)
     if match is None:
-        raise ValueError(f"{REGISTRY_LIB}: RESERVED_CONNECTOR_NAMES not found")
-    return re.findall(r'"([^"]+)"', match.group(1))
+        raise ValueError(
+            f"{BUILTIN_TYPE_KEYWORDS_SOURCE}: BUILTIN_CONNECTION_TYPE_KEYWORDS not found"
+        )
+    return [keyword.lower() for keyword in re.findall(r"\b[A-Z]+\b", match.group(1))]
 
 
 def registered_connectors(root: Path) -> list[str]:

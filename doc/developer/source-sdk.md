@@ -67,9 +67,9 @@ snapshot history window before starting.
 - One line each in the root `members` and `default-members`, in
   `src/source-connectors/Cargo.toml`, and in `CONNECTORS` in `src/source-connectors/src/lib.rs`.
 
-It refuses names that are not lowercase identifiers, names in `RESERVED_CONNECTOR_NAMES` (`kafka`,
-`postgres` and the other built-in connection types), registered names and existing directories,
-and then writes nothing. Unwritten methods return a transient "not implemented" error, so the
+It refuses names that are not lowercase identifiers, names in `BUILTIN_CONNECTION_TYPE_KEYWORDS`
+(`kafka`, `postgres` and the other built-in connection types), registered names and existing
+directories, and then writes nothing. Unwritten methods return a transient "not implemented" error, so the
 conformance test fails at `discovery` until step 5. Underscores in the name become hyphens in
 paths and crate names (`sql_server` gives `src/source-sql-server`).
 

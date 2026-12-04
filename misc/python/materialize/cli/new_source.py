@@ -136,7 +136,7 @@ def scaffold(root: Path, name: str, display: str) -> list[Path]:
     if name in source_sdk.reserved_connector_names(root):
         raise ScaffoldError(
             f"{name!r} is an existing connection or source type keyword, which "
-            f"{source_sdk.REGISTRY_LIB} reserves"
+            f"{source_sdk.BUILTIN_TYPE_KEYWORDS_SOURCE} reserves"
         )
 
     kebab = name.replace("_", "-")

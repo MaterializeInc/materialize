@@ -8742,6 +8742,7 @@ dependencies = [
  "mz-source-grpc",
  "mz-source-sdk",
  "mz-source-spanner",
+ "mz-sql-parser",
  "mz-storage-types",
  "serde_json",
 ]

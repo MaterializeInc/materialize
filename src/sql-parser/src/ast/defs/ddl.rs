@@ -1145,7 +1145,9 @@ impl AstDisplay for CreateConnectionType {
 impl_display!(CreateConnectionType);
 
 /// The keywords that the parser reads as a built-in connection or source type after `TO` or
-/// `FROM`. A source connector with one of these names is unreachable from SQL.
+/// `FROM`. A source connector with one of these names would be unreachable from SQL, so the
+/// connector registry rejects them. The `builtin_connection_type_keywords_audit` test keeps the
+/// list in step with the parser.
 pub const BUILTIN_CONNECTION_TYPE_KEYWORDS: &[Keyword] = &[
     AWS, CONFLUENT, GCP, ICEBERG, KAFKA, LOAD, MYSQL, POSTGRES, SQL, SSH, WEBHOOK,
 ];
