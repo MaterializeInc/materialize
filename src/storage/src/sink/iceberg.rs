@@ -1400,6 +1400,10 @@ fn mint_batch_descriptions<'scope>(
                 return Ok(());
             }
 
+            fail::fail_point!("iceberg_sink_creation_error", |_| Err(anyhow::anyhow!(
+                "synthetic error"
+            )));
+
             let table_ident = TableIdent::new(
                 NamespaceIdent::new(connection.namespace.clone()),
                 connection.table.clone(),
