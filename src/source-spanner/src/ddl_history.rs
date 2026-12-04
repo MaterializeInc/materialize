@@ -30,7 +30,7 @@ use crate::error::Error;
 pub(crate) struct Watch {
     /// Each table's `[schema, table]` reference, with the offset it was
     /// discovered at, which is below its snapshot frontier.
-    pub since: BTreeMap<Vec<String>, Offset>,
+    pub(crate) since: BTreeMap<Vec<String>, Offset>,
     warned: AtomicBool,
 }
 
@@ -83,8 +83,8 @@ fn unreadable_history_hint(error: &Error) -> &'static str {
 /// A committed schema change statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DdlStatement {
-    pub statement: String,
-    pub committed: Offset,
+    pub(crate) statement: String,
+    pub(crate) committed: Offset,
 }
 
 /// The first statement in `history` committed after `since` that dropped

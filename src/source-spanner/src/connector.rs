@@ -282,7 +282,7 @@ struct TableDetails {
     /// `"public"`.
     schema: String,
     table: String,
-    /// [`Discovered::at`](crate::Discovered::at). Planning pins the snapshot
+    /// [`Discovered::at`](crate::discover::Discovered::at). Planning pins the snapshot
     /// frontier after discovery (`src/sql/src/pure.rs`), so a drop of the
     /// table committed after this offset replaced the table Materialize
     /// ingests. Details written before this field existed lack it, and their
@@ -553,11 +553,7 @@ impl SpannerReader {
         at: Offset,
         out: &mut dyn SnapshotWriter,
     ) -> Result<(), SnapshotFailure> {
-        for partition in self
-            .client
-            .plan_snapshot(std::slice::from_ref(table), at)
-            .await?
-        {
+        for partition in self.client.plan_snapshot(table, at).await? {
             let mut rows = self
                 .client
                 .read_snapshot_partition(&partition, table)

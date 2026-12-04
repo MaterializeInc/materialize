@@ -41,16 +41,16 @@ const DDL_HISTORY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where and how to connect.
 #[derive(Clone, Debug)]
-pub struct ConnectionConfig {
-    pub project: String,
-    pub instance: String,
-    pub database: String,
-    pub auth: Auth,
+pub(crate) struct ConnectionConfig {
+    pub(crate) project: String,
+    pub(crate) instance: String,
+    pub(crate) database: String,
+    pub(crate) auth: Auth,
 }
 
 /// How to authenticate.
 #[derive(Clone)]
-pub enum Auth {
+pub(crate) enum Auth {
     /// A service account key file, as JSON text.
     ServiceAccountJson(String),
     /// A Spanner emulator at `host:port`, without TLS or authentication.
@@ -134,7 +134,7 @@ async fn service_account_credentials(key: &str) -> Result<Credentials, Error> {
 /// The SQL dialect of a database. Serialized as Spanner's
 /// `database_dialect` option value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Dialect {
+pub(crate) enum Dialect {
     #[serde(rename = "GOOGLE_STANDARD_SQL")]
     GoogleSql,
     #[serde(rename = "POSTGRESQL")]
@@ -169,7 +169,7 @@ impl Dialect {
 
 /// A connection to one Spanner database. Cheap to clone.
 #[derive(Clone, Debug)]
-pub struct SpannerClient {
+pub(crate) struct SpannerClient {
     db: DatabaseClient,
     dialect: Dialect,
     database: Arc<str>,
@@ -195,7 +195,7 @@ impl std::fmt::Debug for Admin {
 
 impl SpannerClient {
     /// Connects and detects the database dialect.
-    pub async fn connect(config: &ConnectionConfig) -> Result<SpannerClient, Error> {
+    pub(crate) async fn connect(config: &ConnectionConfig) -> Result<SpannerClient, Error> {
         // NOTE: Both branches pin the endpoint. Without one, the client
         // connects to the emulator named by SPANNER_EMULATOR_HOST whenever
         // that variable is set in the process environment.
@@ -253,19 +253,14 @@ impl SpannerClient {
         Ok(client)
     }
 
-    pub fn dialect(&self) -> Dialect {
+    pub(crate) fn dialect(&self) -> Dialect {
         self.dialect
-    }
-
-    /// The database path, `projects/<p>/instances/<i>/databases/<d>`.
-    pub fn database(&self) -> &str {
-        &self.database
     }
 
     /// A server-chosen timestamp T such that every transaction with commit
     /// timestamp <= T has committed. A snapshot read at T is complete, and T
     /// plus one microsecond is an upstream frontier.
-    pub async fn current_timestamp(&self) -> Result<Offset, Error> {
+    pub(crate) async fn current_timestamp(&self) -> Result<Offset, Error> {
         let tx = self
             .db
             .read_only_transaction()

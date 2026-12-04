@@ -82,7 +82,7 @@ use crate::types::{CommitTs, TableSchema, offset_to_timestamp};
 #[derive(Clone, Debug)]
 pub struct ChangeStreamOptions {
     /// How often an idle partition reports a heartbeat. This bounds how
-    /// stale [`Event::Progress`] gets when nothing is written. Spanner
+    /// stale the reported progress gets when nothing is written. Spanner
     /// accepts 100ms to 300s.
     pub heartbeat: Duration,
     /// How far, in commit time, partitions are read past the global
@@ -108,7 +108,7 @@ impl Default for ChangeStreamOptions {
 /// Output of [`ChangeStreamReader::run`]. Tables are named by their index in
 /// the reader's table list.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Event {
+pub(crate) enum Event {
     /// The table's tracked columns changed: rows of later changes to it
     /// follow `columns`, until the next `Schema` event for it. Rows start out
     /// in the order of [`TableSchema::columns`]. Nullability is carried over
@@ -130,7 +130,7 @@ pub enum Event {
 
 /// Reads one change stream for a fixed set of tables.
 #[derive(Clone, Debug)]
-pub struct ChangeStreamReader {
+pub(crate) struct ChangeStreamReader {
     client: SpannerClient,
     ctx: Arc<Context>,
     /// [`ChangeStreamOptions::read_ahead`] in microseconds.
@@ -171,7 +171,7 @@ impl Context {
 }
 
 impl ChangeStreamReader {
-    pub fn new(
+    pub(crate) fn new(
         client: SpannerClient,
         stream: &str,
         tables: Vec<TableSchema>,
@@ -196,7 +196,7 @@ impl ChangeStreamReader {
         })
     }
 
-    pub fn tables(&self) -> &[TableSchema] {
+    pub(crate) fn tables(&self) -> &[TableSchema] {
         &self.ctx.tables
     }
 
@@ -210,7 +210,7 @@ impl ChangeStreamReader {
     ///
     /// Dropped and untracked tables leave no trace in the stream, so only
     /// [`ChangeStreamReader::revalidate`] reports them.
-    pub async fn run(
+    pub(crate) async fn run(
         &self,
         start: Offset,
         end: Option<Offset>,
@@ -241,7 +241,7 @@ impl ChangeStreamReader {
     /// carries full new rows, and that every table still exists and is
     /// tracked. A transient failure of the check is logged and ignored,
     /// since the stream itself is unaffected.
-    pub async fn revalidate(&self) -> Result<(), Error> {
+    pub(crate) async fn revalidate(&self) -> Result<(), Error> {
         let result = self
             .client
             .revalidate(&self.ctx.stream, &self.ctx.tables)

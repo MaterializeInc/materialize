@@ -32,49 +32,49 @@ const SYSTEM_SCHEMAS: &str =
 
 /// A user table and the columns that cannot be ingested.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiscoveredTable {
-    pub schema: TableSchema,
-    pub excluded_columns: Vec<ExcludedColumn>,
+pub(crate) struct DiscoveredTable {
+    pub(crate) schema: TableSchema,
+    pub(crate) excluded_columns: Vec<ExcludedColumn>,
 }
 
 /// A column left out of a [`DiscoveredTable`]'s schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExcludedColumn {
-    pub name: String,
-    pub reason: String,
+pub(crate) struct ExcludedColumn {
+    pub(crate) name: String,
+    pub(crate) reason: String,
 }
 
 /// A user table that cannot be ingested.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnavailableTable {
+pub(crate) struct UnavailableTable {
     /// `[schema, table]`, as in [`TableSchema::reference`].
-    pub reference: Vec<String>,
-    pub reason: String,
-    pub hint: Option<String>,
+    pub(crate) reference: Vec<String>,
+    pub(crate) reason: String,
+    pub(crate) hint: Option<String>,
 }
 
 /// The user tables of a database, split by whether they can be ingested.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Discovered {
-    pub tables: Vec<DiscoveredTable>,
-    pub unavailable: Vec<UnavailableTable>,
+pub(crate) struct Discovered {
+    pub(crate) tables: Vec<DiscoveredTable>,
+    pub(crate) unavailable: Vec<UnavailableTable>,
     /// From [`SpannerClient::discover_tables`]: an offset at or after its
     /// schema reads, which a snapshot frontier read later is above.
-    pub at: Option<Offset>,
+    pub(crate) at: Option<Offset>,
 }
 
 /// A validated change stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChangeStreamInfo {
-    pub name: String,
-    pub value_capture_type: String,
+struct ChangeStreamInfo {
+    name: String,
+    value_capture_type: String,
     /// The stream's `retention_period`. `None` when the option is unset and
     /// the server default applies.
-    pub retention: Option<Duration>,
+    retention: Option<Duration>,
     /// The tables the stream tracks, by `(schema, table)`, or `None` for
     /// `FOR ALL`. A table maps to its tracked columns, or to `None` when the
     /// stream tracks all of them. Key columns are always tracked.
-    pub tracked: Option<BTreeMap<(String, String), Option<BTreeSet<String>>>>,
+    tracked: Option<BTreeMap<(String, String), Option<BTreeSet<String>>>>,
 }
 
 impl ChangeStreamInfo {
@@ -129,11 +129,6 @@ impl ChangeStreamInfo {
 }
 
 impl SpannerClient {
-    /// Lists user tables with their ingestible columns and primary keys.
-    pub async fn list_tables(&self) -> Result<Vec<DiscoveredTable>, Error> {
-        Ok(self.catalog_tables().await?.tables)
-    }
-
     /// Lists user tables with their ingestible columns and primary keys.
     ///
     /// Generated columns that are not part of the key are excluded, because
@@ -274,7 +269,7 @@ impl SpannerClient {
     /// The discovered columns of a table are exactly those its change records
     /// list, which is what lets the reader treat a record with other columns
     /// as a schema change.
-    pub async fn discover_tables(&self, stream: &str) -> Result<Discovered, Error> {
+    pub(crate) async fn discover_tables(&self, stream: &str) -> Result<Discovered, Error> {
         let info = self.change_stream(stream).await?;
         // A zero-width read checks read permissions and the record format,
         // neither of which the catalog shows.
@@ -333,7 +328,7 @@ impl SpannerClient {
 
     /// Reads `stream`'s settings and checks that it carries full new rows of
     /// every change.
-    pub async fn change_stream(&self, stream: &str) -> Result<ChangeStreamInfo, Error> {
+    async fn change_stream(&self, stream: &str) -> Result<ChangeStreamInfo, Error> {
         change_stream::check_identifier(stream)?;
         let p1 = self.dialect().param(1);
         let streams = self
@@ -564,7 +559,7 @@ impl SpannerClient {
     /// Why `table` can no longer be read with its columns, if it cannot: it
     /// was dropped, or one of its columns was dropped or changed type.
     pub(crate) async fn table_problem(&self, table: &TableSchema) -> Result<Option<String>, Error> {
-        let tables = self.list_tables().await?;
+        let tables = self.catalog_tables().await?.tables;
         let Some(now) = tables
             .iter()
             .find(|t| t.schema.reference == table.reference)

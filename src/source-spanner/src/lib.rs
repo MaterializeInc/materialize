@@ -16,12 +16,12 @@
 //! commit timestamp order along with a progress frontier.
 //!
 //! Ingestion, in order:
-//! 1. [`SpannerClient::connect`] and [`SpannerClient::discover_tables`].
-//! 2. Pick T with [`SpannerClient::current_timestamp`], plan a snapshot at T
-//!    with [`SpannerClient::plan_snapshot`], and read every partition with
-//!    [`SpannerClient::read_snapshot_partition`]. All rows are as of T.
-//! 3. [`ChangeStreamReader::run`] from T + 1µs. Durably record the latest
-//!    [`Event::Progress`] offset and resume from it after any error.
+//! 1. `SpannerClient::connect` and `SpannerClient::discover_tables`.
+//! 2. Pick T with `SpannerClient::current_timestamp`, plan a snapshot at T
+//!    with `SpannerClient::plan_snapshot`, and read every partition with
+//!    `SpannerClient::read_snapshot_partition`. All rows are as of T.
+//! 3. `ChangeStreamReader::run` from T + 1µs. Durably record the latest
+//!    `Event::Progress` offset and resume from it after any error.
 //!
 //! Offsets are commit timestamps in microseconds since the Unix epoch, so the
 //! SDK's frontier F maps to a snapshot read at F - 1µs and a change stream
@@ -53,12 +53,5 @@ mod record;
 mod snapshot;
 mod types;
 
-pub use crate::change_stream::{ChangeStreamOptions, ChangeStreamReader, Event};
-pub use crate::client::{Auth, ConnectionConfig, Dialect, SpannerClient};
+pub use crate::change_stream::ChangeStreamOptions;
 pub use crate::connector::{CONNECTOR, SpannerConnector};
-pub use crate::discover::{
-    ChangeStreamInfo, Discovered, DiscoveredTable, ExcludedColumn, UnavailableTable,
-};
-pub use crate::error::Error;
-pub use crate::snapshot::{SnapshotPartition, SnapshotRows};
-pub use crate::types::TableSchema;

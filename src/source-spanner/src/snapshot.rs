@@ -10,11 +10,10 @@
 //! Consistent snapshots at an exact commit timestamp.
 //!
 //! [`SpannerClient::plan_snapshot`] opens one batch read-only transaction at
-//! T and splits a `SELECT` of each table into partitions. Partitions are
-//! serializable, so they can be read on other workers, and every partition
-//! sees the database exactly as of T: all commits with timestamp <= T and
-//! none after. Reading the change stream from T + 1µs then continues without
-//! gaps or overlap.
+//! T and splits a `SELECT` of a table into partitions. Every partition sees
+//! the database exactly as of T: all commits with timestamp <= T and none
+//! after. Reading the change stream from T + 1µs then continues without gaps
+//! or overlap.
 //!
 //! Reads at T fail once T is older than the database's
 //! `version_retention_period` (default one hour). A snapshot that takes
@@ -28,27 +27,19 @@ use google_cloud_spanner::transaction::TimestampBound;
 use google_cloud_spanner::value::Value as SpannerValue;
 use mz_source_sdk::Offset;
 use mz_source_sdk::types::{DataType, Row, Value};
-use serde::{Deserialize, Serialize};
 
 use crate::client::SpannerClient;
 use crate::error::Error;
 use crate::types::{CommitTs, TableSchema, decode, offset_to_timestamp};
 
-/// One independently readable piece of a snapshot.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SnapshotPartition {
-    /// Index of the table in the slice given to [`SpannerClient::plan_snapshot`].
-    pub table_idx: usize,
-    partition: Partition,
-}
-
 impl SpannerClient {
-    /// Plans a snapshot of `tables` as of `at`.
-    pub async fn plan_snapshot(
+    /// Plans a snapshot of `table` as of `at`, as independently readable
+    /// partitions.
+    pub(crate) async fn plan_snapshot(
         &self,
-        tables: &[TableSchema],
+        table: &TableSchema,
         at: Offset,
-    ) -> Result<Vec<SnapshotPartition>, Error> {
+    ) -> Result<Vec<Partition>, Error> {
         let tx = self
             .db()
             .batch_read_only_transaction()
@@ -56,37 +47,28 @@ impl SpannerClient {
             .build()
             .await
             .map_err(|e| Error::spanner(format!("starting a snapshot at {}", CommitTs(at)), e))?;
-        let mut out = Vec::new();
-        for (table_idx, table) in tables.iter().enumerate() {
-            let partitions = tx
-                .partition_query(
-                    Statement::builder(self.select_sql(table)).build(),
-                    PartitionOptions::default(),
-                )
-                .await
-                .map_err(|e| {
-                    Error::spanner(
-                        format!("partitioning the snapshot of {}", table.qualified_name()),
-                        e,
-                    )
-                })?;
-            out.extend(partitions.into_iter().map(|partition| SnapshotPartition {
-                table_idx,
-                partition,
-            }));
-        }
-        Ok(out)
+        tx.partition_query(
+            Statement::builder(self.select_sql(table)).build(),
+            PartitionOptions::default(),
+        )
+        .await
+        .map_err(|e| {
+            Error::spanner(
+                format!("partitioning the snapshot of {}", table.qualified_name()),
+                e,
+            )
+        })
     }
 
     /// Starts reading one partition. `table` is the schema the partition was
     /// planned with.
-    pub async fn read_snapshot_partition(
+    pub(crate) async fn read_snapshot_partition(
         &self,
-        partition: &SnapshotPartition,
+        partition: &Partition,
         table: &TableSchema,
     ) -> Result<SnapshotRows, Error> {
         let decoder = RowDecoder::new(table);
-        let rs = partition.partition.execute(self.db()).await.map_err(|e| {
+        let rs = partition.execute(self.db()).await.map_err(|e| {
             Error::spanner(format!("reading the snapshot of {}", decoder.table_name), e)
         })?;
         Ok(SnapshotRows { rs, decoder })
@@ -111,15 +93,15 @@ impl SpannerClient {
     }
 }
 
-/// The rows of one [`SnapshotPartition`], streamed from the server.
-pub struct SnapshotRows {
+/// The rows of one snapshot partition, streamed from the server.
+pub(crate) struct SnapshotRows {
     rs: ResultSet,
     decoder: RowDecoder,
 }
 
 impl SnapshotRows {
     /// The next row, in [`TableSchema::columns`] order, or `None` at the end.
-    pub async fn next(&mut self) -> Option<Result<Row, Error>> {
+    pub(crate) async fn next(&mut self) -> Option<Result<Row, Error>> {
         match self.rs.next().await? {
             Ok(row) => Some(self.decoder.decode(row.into_values())),
             Err(e) => Some(Err(Error::spanner(

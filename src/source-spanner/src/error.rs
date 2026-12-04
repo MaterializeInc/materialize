@@ -19,7 +19,7 @@ use crate::types::CommitTs;
 /// [`Error::is_transient`] separates errors worth retrying (from the last
 /// emitted progress offset) from definite ones that retrying cannot fix.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub(crate) enum Error {
     /// A Spanner RPC failed.
     #[error("{context}: {source}")]
     Spanner {
@@ -78,7 +78,7 @@ pub enum Error {
 
 impl Error {
     /// Whether retrying (from the last emitted progress offset) can succeed.
-    pub fn is_transient(&self) -> bool {
+    pub(crate) fn is_transient(&self) -> bool {
         matches!(
             self,
             Error::Spanner {

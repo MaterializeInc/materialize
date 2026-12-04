@@ -82,21 +82,21 @@ impl fmt::Display for CommitTs {
 
 /// A table to ingest.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableSchema {
+pub(crate) struct TableSchema {
     /// `[schema, table]`. The default schema is `""` in GoogleSQL databases
     /// and `"public"` in PostgreSQL dialect databases.
-    pub reference: Vec<String>,
-    pub columns: Vec<Column>,
+    pub(crate) reference: Vec<String>,
+    pub(crate) columns: Vec<Column>,
     /// Indices into `columns` of the primary key, in key order.
-    pub key: Vec<usize>,
+    pub(crate) key: Vec<usize>,
 }
 
 impl TableSchema {
-    pub fn schema_name(&self) -> &str {
+    pub(crate) fn schema_name(&self) -> &str {
         self.reference.first().map(String::as_str).unwrap_or("")
     }
 
-    pub fn table_name(&self) -> &str {
+    pub(crate) fn table_name(&self) -> &str {
         self.reference.get(1).map(String::as_str).unwrap_or("")
     }
 
