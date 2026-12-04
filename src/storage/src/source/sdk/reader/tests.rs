@@ -133,7 +133,7 @@ impl Harness {
         let (probes_tx, probes) = watch::channel(None);
         let (committed_tx, committed) = watch::channel(None);
         let (read_only_tx, read_only) = watch::channel(false);
-        let args = ReaderArgs {
+        let reader = Reader {
             connector,
             context: Arc::new(PermissiveContext),
             connection: Config::new(),
@@ -148,7 +148,7 @@ impl Harness {
             read_only,
             events,
         };
-        let task = mz_ore::task::spawn(|| "sdk_reader_test", run(args)).abort_on_drop();
+        let task = mz_ore::task::spawn(|| "sdk_reader_test", reader.run()).abort_on_drop();
         Harness {
             events: rx,
             probes,

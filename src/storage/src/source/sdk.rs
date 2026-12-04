@@ -54,7 +54,7 @@ use crate::source::types::{
 };
 use crate::source::{RawSourceCreationConfig, SourceMessage};
 
-use self::reader::{Event, Events, ReaderArgs, TablePlan};
+use self::reader::{Event, Events, Reader, TablePlan};
 
 mod convert;
 mod reader;
@@ -233,7 +233,6 @@ impl SourceRender for SdkSourceConnection {
                 let (probe_tx, mut probe_rx) = watch::channel(None);
                 let (committed_tx, committed_rx) = watch::channel(None);
                 let stream_from = tables.iter().map(|t| t.threshold).min();
-                let task_events = events.clone();
                 let resolve = resolve_args(config.config.connection_context.clone(), self, tables);
                 let timestamp_interval = config.timestamp_interval;
                 let max_offset_bytes =
@@ -247,7 +246,7 @@ impl SourceRender for SdkSourceConnection {
                     async move {
                         match resolve.await {
                             Ok((connection, source, tables)) => {
-                                let args = ReaderArgs {
+                                let reader = Reader {
                                     connector,
                                     context,
                                     connection,
@@ -260,19 +259,15 @@ impl SourceRender for SdkSourceConnection {
                                     probes: probe_tx,
                                     committed: committed_rx,
                                     read_only,
-                                    events: task_events,
+                                    events,
                                 };
-                                reader::run(args).await
+                                reader.run().await
                             }
-                            Err(error) => {
-                                task_events.send(Event::Failed(SdkError::Transient(error)))
-                            }
+                            Err(error) => events.send(Event::Failed(SdkError::Transient(error))),
                         }
                     }
                 })
                 .abort_on_drop();
-                // The channel closes only when the task is gone.
-                drop(events);
 
                 let mut operator = Operator {
                     exports,

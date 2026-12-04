@@ -94,15 +94,14 @@ pub(super) enum Event {
 pub(super) type Envelope = (Event, Option<OwnedSemaphorePermit>);
 
 /// The sending side of the event channel, shared by every writer of the task.
-#[derive(Clone)]
 pub(super) struct Events {
     tx: mpsc::UnboundedSender<Envelope>,
     in_flight: Arc<Semaphore>,
-    running: Arc<AtomicBool>,
-    sealed: Arc<Mutex<BTreeSet<usize>>>,
+    running: AtomicBool,
+    sealed: Mutex<BTreeSet<usize>>,
     /// Whether `sealed` is not empty, which spares the per-change check the lock until an export
     /// is sealed.
-    any_sealed: Arc<AtomicBool>,
+    any_sealed: AtomicBool,
 }
 
 impl Events {
@@ -111,9 +110,9 @@ impl Events {
         let events = Events {
             tx,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_BYTES)),
-            running: Arc::new(AtomicBool::new(false)),
-            sealed: Arc::new(Mutex::new(BTreeSet::new())),
-            any_sealed: Arc::new(AtomicBool::new(false)),
+            running: AtomicBool::new(false),
+            sealed: Mutex::new(BTreeSet::new()),
+            any_sealed: AtomicBool::new(false),
         };
         (events, rx)
     }
@@ -208,8 +207,8 @@ impl TablePlan {
     }
 }
 
-/// Everything the reader task needs.
-pub(super) struct ReaderArgs {
+/// The reader task: what it reads, where it reports, and the tables it still serves.
+pub(super) struct Reader {
     pub connector: &'static dyn SourceConnector,
     pub context: Arc<dyn ConnectorContext>,
     pub connection: Config,
@@ -228,122 +227,190 @@ pub(super) struct ReaderArgs {
     pub events: Events,
 }
 
-/// Runs the reader until the upstream ends or an error needs a restart, and reports the outcome
-/// as the last event.
-pub(super) async fn run(args: ReaderArgs) {
-    let events = args.events.clone();
-    match run_sessions(args).await {
-        Ok(()) => events.send(Event::Ended),
-        Err(error) => events.send(Event::Failed(error)),
+impl Reader {
+    /// Runs the reader until the upstream ends or an error needs a restart, and reports the
+    /// outcome as the last event.
+    pub async fn run(mut self) {
+        let event = match self.run_sessions().await {
+            Ok(()) => Event::Ended,
+            Err(error) => Event::Failed(error),
+        };
+        self.events.send(event);
     }
-}
 
-/// Opens readers until the stream ends.
-///
-/// A definite error seals the tables it names and opens a new reader for the rest, which resumes
-/// from the sent frontier. If a snapshot was in flight, its rows cannot be withdrawn, so the
-/// error restarts the dataflow instead.
-async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
-    let ReaderArgs {
-        connector,
-        context,
-        connection,
-        source,
-        mut tables,
-        timestamp_interval,
-        max_offset_bytes,
-        revalidate_interval,
-        now,
-        probes,
-        mut committed,
-        read_only,
-        events,
-    } = args;
-    for table in &tables {
-        if let Err(error) = Converter::new(table.id(), &table.details) {
-            let error = ConnectorError::definite(error.to_string()).with_hint(
-                error
-                    .hint()
-                    .unwrap_or_else(|| "Recreate the table.".to_string()),
-            );
-            events.seal(table.output, MzOffset::from(table.threshold.0), &error);
+    /// Opens readers until the stream ends.
+    ///
+    /// A definite error seals the tables it names and opens a new reader for the rest, which
+    /// resumes from the sent frontier. If a snapshot was in flight, its rows cannot be withdrawn,
+    /// so the error restarts the dataflow instead.
+    async fn run_sessions(&mut self) -> Result<(), SdkError> {
+        for table in &self.tables {
+            if let Err(error) = Converter::new(table.id(), &table.details) {
+                let error = ConnectorError::definite(error.to_string()).with_hint(
+                    error
+                        .hint()
+                        .unwrap_or_else(|| "Recreate the table.".to_string()),
+                );
+                self.events
+                    .seal(table.output, MzOffset::from(table.threshold.0), &error);
+            }
         }
-    }
 
-    // Every change below this frontier has been sent, once a reader has streamed.
-    let mut frontier: Option<Offset> = None;
-    let ticker = || Ticker::new(move || timestamp_interval, now.clone());
-    loop {
-        tables.retain(|table| !events.is_sealed(table.output));
-        let Some(least_threshold) = tables.iter().map(|t| t.threshold).min() else {
-            return probe_upstream(
-                connector,
-                &*context,
-                &connection,
-                &source,
-                ticker(),
-                &probes,
-                &events,
-            )
-            .await;
-        };
-        let from = frontier.map_or(least_threshold, |f| f.max(least_threshold));
+        // Every change below this frontier has been sent, once a reader has streamed.
+        let mut frontier: Option<Offset> = None;
+        loop {
+            let events = &self.events;
+            self.tables.retain(|table| !events.is_sealed(table.output));
+            let Some(least_threshold) = self.tables.iter().map(|t| t.threshold).min() else {
+                return self.probe_upstream().await;
+            };
+            let from = frontier.map_or(least_threshold, |f| f.max(least_threshold));
 
-        let session = Session {
-            connector,
-            events: &events,
-            max_offset_bytes,
-            revalidate_interval,
-        };
-        let outcome = session
-            .run(
-                OpenRequest {
-                    context: Arc::clone(&context),
-                    connection: connection.clone(),
-                    source: source.clone(),
-                    tables: tables.iter().map(reader_table).collect(),
+            let outcome = self.session(from).await;
+            frontier = Some(outcome.frontier);
+            let error = match outcome.result {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            match error.kind() {
+                ErrorKind::Transient => return Err(SdkError::Transient(error)),
+                ErrorKind::Internal => return Err(SdkError::Bug(error)),
+                ErrorKind::Definite => {}
+            }
+            let sealed: Vec<usize> = match error.scope() {
+                ErrorScope::Source => self.tables.iter().map(|t| t.output).collect(),
+                ErrorScope::Table(id) => match self.tables.iter().find(|t| t.id() == id) {
+                    Some(table) => vec![table.output],
+                    None => {
+                        return Err(SdkError::Bug(ConnectorError::internal(format!(
+                            "definite error for unknown {id:?}: {error}"
+                        ))));
+                    }
                 },
-                &mut tables,
-                from,
-                ticker(),
-                &probes,
-                &mut committed,
-                &read_only,
+            };
+            let at = MzOffset::from(outcome.frontier.0);
+            for output in sealed {
+                self.events.seal(output, at, &error);
+            }
+            let interrupted = outcome
+                .started_snapshots
+                .iter()
+                .any(|output| !self.events.is_sealed(*output));
+            if interrupted {
+                return Err(SdkError::Transient(ConnectorError::transient(format!(
+                    "restarting a snapshot interrupted by a definite error: {error}"
+                ))));
+            }
+        }
+    }
+
+    fn ticker(&self) -> Ticker<impl Fn() -> Duration + use<>> {
+        let interval = self.timestamp_interval;
+        Ticker::new(move || interval, self.now.clone())
+    }
+
+    /// Probes the upstream through the connector while the source has no tables, so no reader is
+    /// open.
+    async fn probe_upstream(&self) -> Result<(), SdkError> {
+        let connector = self.connector;
+        let mut ticker = self.ticker();
+        loop {
+            let probe_ts = ticker.tick().await;
+            let frontier = catch_connector_panic(
+                connector,
+                connector.upstream_frontier(&*self.context, &self.connection, &self.source),
             )
-            .await;
-        frontier = Some(outcome.frontier);
-        let error = match outcome.result {
-            Ok(()) => return Ok(()),
-            Err(error) => error,
-        };
-        match error.kind() {
-            ErrorKind::Transient => return Err(SdkError::Transient(error)),
-            ErrorKind::Internal => return Err(SdkError::Bug(error)),
-            ErrorKind::Definite => {}
+            .await
+            .map_err(|error| match error.kind() {
+                ErrorKind::Internal => SdkError::Bug(error),
+                // With no tables there is nothing a definite error could end.
+                ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
+            })?;
+            self.events.running();
+            send_probe(&self.probes, probe_ts, frontier);
         }
-        let sealed: Vec<usize> = match error.scope() {
-            ErrorScope::Source => tables.iter().map(|t| t.output).collect(),
-            ErrorScope::Table(id) => match tables.iter().find(|t| t.id() == id) {
-                Some(table) => vec![table.output],
-                None => {
-                    return Err(SdkError::Bug(ConnectorError::internal(format!(
-                        "definite error for unknown {id:?}: {error}"
-                    ))));
-                }
-            },
+    }
+
+    /// Runs one reader over the remaining tables, from `open` until it ends or fails, streaming
+    /// from `from`.
+    async fn session(&mut self, from: Offset) -> Outcome {
+        let connector = self.connector;
+        let reader_tables: Vec<_> = self.tables.iter().map(reader_table).collect();
+        let failed = |error: ConnectorError| Outcome {
+            result: Err(error),
+            frontier: from,
+            started_snapshots: vec![],
         };
-        let at = MzOffset::from(outcome.frontier.0);
-        for output in sealed {
-            events.seal(output, at, &error);
+        if let Err(violation) = validate::reader_tables(&reader_tables) {
+            return failed(violation.into());
         }
-        let interrupted = outcome
-            .started_snapshots
+        let request = OpenRequest {
+            context: Arc::clone(&self.context),
+            connection: self.connection.clone(),
+            source: self.source.clone(),
+            tables: reader_tables.clone(),
+        };
+        let reader = match catch_connector_panic(connector, connector.open(request)).await {
+            Ok(reader) => reader,
+            Err(error) => return failed(error),
+        };
+        // An upstream change made while no reader was open, such as a dropped table, must fail
+        // this reader before it reads, or the stream could pass the change unnoticed.
+        if let Err(error) = catch_connector_panic(connector, reader.revalidate()).await {
+            return failed(error);
+        }
+
+        let requests: Vec<_> = self
+            .tables
             .iter()
-            .any(|output| !events.is_sealed(*output));
-        if interrupted {
-            return Err(SdkError::Transient(ConnectorError::transient(format!(
-                "restarting a snapshot interrupted by a definite error: {error}"
-            ))));
+            .filter_map(|t| {
+                t.snapshot.map(|frontier| SnapshotTable {
+                    table: t.id(),
+                    frontier,
+                })
+            })
+            .collect();
+        // NOTE: The distinct-key check holds every key of an `Upsert` snapshot in memory, which
+        // does not scale to production tables. The conformance kit enforces the rule instead.
+        let checker = SnapshotChecker::new(&reader_tables, &requests).skip_key_check();
+        let mut snapshot_out = SnapshotOut::new(checker, &self.tables, &self.events);
+        let mut change_out = ChangeOut::new(
+            &reader_tables,
+            from,
+            &self.tables,
+            &self.events,
+            self.max_offset_bytes,
+        );
+
+        let result = {
+            let snapshot = snapshot(connector, &*reader, &requests, &mut snapshot_out);
+            let stream = stream(connector, &*reader, from, &mut change_out);
+            tokio::select! {
+                result = futures::future::try_join(snapshot, stream) => result.map(|_| ()),
+                result = probe_reader(connector, &*reader, self.ticker(), &self.probes) => {
+                    result.map(|never| match never {})
+                }
+                result = acknowledge(connector, &*reader, &mut self.committed, &self.read_only) => {
+                    result.map(|never| match never {})
+                }
+                result = revalidate(connector, &*reader, self.revalidate_interval) => {
+                    result.map(|never| match never {})
+                }
+            }
+        };
+
+        let mut started_snapshots = vec![];
+        for table in self.tables.iter_mut() {
+            match snapshot_out.tables.get(&table.id()) {
+                Some(state) if state.finished => table.snapshot = None,
+                Some(state) if state.started => started_snapshots.push(table.output),
+                _ => {}
+            }
+        }
+        Outcome {
+            result,
+            frontier: change_out.sent,
+            started_snapshots,
         }
     }
 }
@@ -367,34 +434,6 @@ fn reader_table(table: &TablePlan) -> ReaderTable {
     }
 }
 
-/// Probes the upstream through the connector while the source has no tables, so no reader is
-/// open.
-async fn probe_upstream(
-    connector: &'static dyn SourceConnector,
-    context: &dyn ConnectorContext,
-    connection: &Config,
-    source: &Config,
-    mut ticker: Ticker<impl Fn() -> Duration>,
-    probes: &watch::Sender<Option<Probe<MzOffset>>>,
-    events: &Events,
-) -> Result<(), SdkError> {
-    loop {
-        let probe_ts = ticker.tick().await;
-        let frontier = catch_connector_panic(
-            connector,
-            connector.upstream_frontier(context, connection, source),
-        )
-        .await
-        .map_err(|error| match error.kind() {
-            ErrorKind::Internal => SdkError::Bug(error),
-            // With no tables there is nothing a definite error could end.
-            ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
-        })?;
-        events.running();
-        send_probe(probes, probe_ts, frontier);
-    }
-}
-
 fn send_probe(
     probes: &watch::Sender<Option<Probe<MzOffset>>>,
     probe_ts: mz_repr::Timestamp,
@@ -414,100 +453,6 @@ struct Outcome {
     frontier: Offset,
     /// The exports whose snapshot started but did not finish.
     started_snapshots: Vec<usize>,
-}
-
-/// One reader, from `open` until it ends or fails.
-struct Session<'a> {
-    connector: &'static dyn SourceConnector,
-    events: &'a Events,
-    max_offset_bytes: usize,
-    revalidate_interval: Duration,
-}
-
-impl Session<'_> {
-    #[allow(clippy::too_many_arguments)]
-    async fn run(
-        &self,
-        request: OpenRequest,
-        tables: &mut [TablePlan],
-        from: Offset,
-        ticker: Ticker<impl Fn() -> Duration>,
-        probes: &watch::Sender<Option<Probe<MzOffset>>>,
-        committed: &mut watch::Receiver<Option<MzOffset>>,
-        read_only: &watch::Receiver<bool>,
-    ) -> Outcome {
-        let connector = self.connector;
-        let reader_tables = request.tables.clone();
-        let failed = |error: ConnectorError| Outcome {
-            result: Err(error),
-            frontier: from,
-            started_snapshots: vec![],
-        };
-        if let Err(violation) = validate::reader_tables(&reader_tables) {
-            return failed(violation.into());
-        }
-        let reader = match catch_connector_panic(connector, connector.open(request)).await {
-            Ok(reader) => reader,
-            Err(error) => return failed(error),
-        };
-        // An upstream change made while no reader was open, such as a dropped table, must fail
-        // this reader before it reads, or the stream could pass the change unnoticed.
-        if let Err(error) = catch_connector_panic(connector, reader.revalidate()).await {
-            return failed(error);
-        }
-
-        let requests: Vec<_> = tables
-            .iter()
-            .filter_map(|t| {
-                t.snapshot.map(|frontier| SnapshotTable {
-                    table: t.id(),
-                    frontier,
-                })
-            })
-            .collect();
-        // NOTE: The distinct-key check holds every key of an `Upsert` snapshot in memory, which
-        // does not scale to production tables. The conformance kit enforces the rule instead.
-        let checker = SnapshotChecker::new(&reader_tables, &requests).skip_key_check();
-        let mut snapshot_out = SnapshotOut::new(checker, tables, self.events);
-        let mut change_out = ChangeOut::new(
-            &reader_tables,
-            from,
-            tables,
-            self.events,
-            self.max_offset_bytes,
-        );
-
-        let result = {
-            let snapshot = snapshot(connector, &*reader, &requests, &mut snapshot_out);
-            let stream = stream(connector, &*reader, from, &mut change_out);
-            tokio::select! {
-                result = futures::future::try_join(snapshot, stream) => result.map(|_| ()),
-                result = probe_reader(connector, &*reader, ticker, probes) => {
-                    result.map(|never| match never {})
-                }
-                result = acknowledge(connector, &*reader, committed, read_only) => {
-                    result.map(|never| match never {})
-                }
-                result = revalidate(connector, &*reader, self.revalidate_interval) => {
-                    result.map(|never| match never {})
-                }
-            }
-        };
-
-        let mut started_snapshots = vec![];
-        for table in tables.iter_mut() {
-            match snapshot_out.tables.get(&table.id()) {
-                Some(state) if state.finished => table.snapshot = None,
-                Some(state) if state.started => started_snapshots.push(table.output),
-                _ => {}
-            }
-        }
-        Outcome {
-            result,
-            frontier: change_out.sent,
-            started_snapshots,
-        }
-    }
 }
 
 async fn snapshot(
