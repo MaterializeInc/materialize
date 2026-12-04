@@ -37,13 +37,13 @@ pub(crate) struct DiscoveredTable {
 }
 
 /// The user tables of a database, split by whether they can be ingested.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Discovered {
     pub(crate) tables: Vec<DiscoveredTable>,
     pub(crate) unavailable: Vec<UnavailableTable>,
     /// From [`SpannerClient::discover_tables`]: an offset at or after its
     /// schema reads, which a snapshot frontier read later is above.
-    pub(crate) at: Option<Offset>,
+    pub(crate) at: Offset,
 }
 
 /// A validated change stream.
@@ -112,8 +112,8 @@ impl SpannerClient {
     ///
     /// Generated columns that are not part of the key are excluded, because
     /// change streams do not carry them. Tables whose key has an unsupported
-    /// type are unavailable.
-    async fn catalog_tables(&self) -> Result<Discovered, Error> {
+    /// type are unavailable, and returned second.
+    async fn catalog_tables(&self) -> Result<(Vec<DiscoveredTable>, Vec<UnavailableTable>), Error> {
         let tables = self.table_names().await?;
         let columns = self
             .catalog_query(
@@ -151,7 +151,7 @@ impl SpannerClient {
                 .push((k.i64(3), k.str(2).to_string()));
         }
 
-        let mut out = Discovered::default();
+        let (mut available, mut unavailable) = (Vec::new(), Vec::new());
         for id in tables {
             let mut cols = columns_by_table.remove(&id).unwrap_or_default();
             cols.sort_by_key(|c| c.i64(3));
@@ -198,7 +198,7 @@ impl SpannerClient {
                 }
             }
             if let Some((column, ty)) = unsupported_key {
-                out.unavailable.push(UnavailableTable {
+                unavailable.push(UnavailableTable {
                     reference: table.schema.table_ref(),
                     reason: format!(
                         "its primary key column {column} has type {ty}, which is not supported"
@@ -218,9 +218,9 @@ impl SpannerClient {
                     })?;
                 table.schema.key.push(idx);
             }
-            out.tables.push(table);
+            available.push(table);
         }
-        Ok(out)
+        Ok((available, unavailable))
     }
 
     /// The `(schema, table)` of every user table, sorted.
@@ -256,13 +256,13 @@ impl SpannerClient {
         let now = self.current_timestamp().await?;
         change_stream::probe(self, stream, now).await?;
 
-        let catalog = self.catalog_tables().await?;
+        let (tables, unavailable) = self.catalog_tables().await?;
         let mut out = Discovered {
             tables: Vec::new(),
-            unavailable: catalog.unavailable,
-            at: Some(self.current_timestamp().await?),
+            unavailable,
+            at: self.current_timestamp().await?,
         };
-        for mut table in catalog.tables {
+        for mut table in tables {
             let (schema, name) = (table.schema.schema_name(), table.schema.table_name());
             if !info.tracks_table(schema, name) {
                 out.unavailable.push(UnavailableTable {
@@ -545,7 +545,7 @@ impl SpannerClient {
     /// Why `table` can no longer be read with its columns, if it cannot: it
     /// was dropped, or one of its columns was dropped or changed type.
     pub(crate) async fn table_problem(&self, table: &TableSchema) -> Result<Option<String>, Error> {
-        let tables = self.catalog_tables().await?.tables;
+        let (tables, _) = self.catalog_tables().await?;
         let Some(now) = tables
             .iter()
             .find(|t| t.schema.reference == table.reference)

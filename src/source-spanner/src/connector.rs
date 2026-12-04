@@ -216,7 +216,7 @@ impl SourceConnector for SpannerConnector {
     ) -> Result<Offset, ConnectorError> {
         let client = connect(connection).await?;
         let now = client.current_timestamp().await.map_err(ddl_error)?;
-        Ok(Offset(now.0 + 1))
+        Ok(now.next())
     }
 
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
@@ -241,14 +241,8 @@ impl SourceConnector for SpannerConnector {
         let mut schemas = Vec::with_capacity(tables.len());
         let mut discovered_at = BTreeMap::new();
         for table in &tables {
-            let schema = table_schema(client.dialect(), table)?;
-            if let Ok(TableDetails {
-                discovered_at: Some(at),
-                ..
-            }) = TableDetails::decode(&table.desc.details)
-            {
-                discovered_at.insert(schema.reference.clone(), Offset(at));
-            }
+            let (schema, at) = table_schema(client.dialect(), table)?;
+            discovered_at.insert(schema.reference.clone(), at);
             schemas.push(ingested_schema(&schema, &table.ingested));
         }
         let client = client.watching(Watch::new(discovered_at));
@@ -276,10 +270,8 @@ struct TableDetails {
     /// [`Discovered::at`](crate::discover::Discovered::at). Planning pins the snapshot
     /// frontier after discovery (`src/sql/src/pure.rs`), so a drop of the
     /// table committed after this offset replaced the table Materialize
-    /// ingests. Details written before this field existed lack it, and their
-    /// tables are not checked for replacement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    discovered_at: Option<u64>,
+    /// ingests.
+    discovered_at: u64,
 }
 
 impl TableDetails {
@@ -298,12 +290,12 @@ impl TableDetails {
     }
 }
 
-fn table_desc(dialect: Dialect, schema: TableSchema, discovered_at: Option<Offset>) -> TableDesc {
+fn table_desc(dialect: Dialect, schema: TableSchema, discovered_at: Offset) -> TableDesc {
     let details = TableDetails {
         dialect,
         schema: schema.schema_name().to_string(),
         table: schema.table_name().to_string(),
-        discovered_at: discovered_at.map(|at| at.0),
+        discovered_at: discovered_at.0,
     };
     TableDesc {
         reference: schema.table_ref(),
@@ -313,7 +305,11 @@ fn table_desc(dialect: Dialect, schema: TableSchema, discovered_at: Option<Offse
     }
 }
 
-fn table_schema(dialect: Dialect, table: &ReaderTable) -> Result<TableSchema, ConnectorError> {
+/// The schema of `table` and the offset it was discovered at.
+fn table_schema(
+    dialect: Dialect,
+    table: &ReaderTable,
+) -> Result<(TableSchema, Offset), ConnectorError> {
     let details = TableDetails::decode(&table.desc.details).map_err(|e| {
         // A newer connector version wrote these details. Upgrading again
         // recovers, so this must not become a definite error.
@@ -350,11 +346,12 @@ fn table_schema(dialect: Dialect, table: &ReaderTable) -> Result<TableSchema, Co
             ..column.clone()
         })
         .collect();
-    Ok(TableSchema {
+    let schema = TableSchema {
         reference: vec![details.schema, details.table],
         columns,
         key: key.clone(),
-    })
+    };
+    Ok((schema, Offset(details.discovered_at)))
 }
 
 /// `schema` restricted to the columns in `ingested` and the key, which
@@ -627,7 +624,7 @@ impl SourceReader for SpannerReader {
             .current_timestamp()
             .await
             .map_err(|e| reader_error(e, &self.ids))?;
-        Ok(Offset(now.0 + 1))
+        Ok(now.next())
     }
 
     async fn revalidate(&self) -> Result<(), ConnectorError> {
@@ -828,24 +825,18 @@ mod tests {
             columns: vec![column("a"), column("id")],
             key: vec![1],
         };
-        let desc = table_desc(Dialect::GoogleSql, discovered(""), Some(Offset(5)));
+        let desc = table_desc(Dialect::GoogleSql, discovered(""), Offset(5));
         assert_eq!(desc.reference, TableRef(vec!["Singers".into()]));
         let details = TableDetails::decode(&desc.details).unwrap();
-        assert_eq!(details.discovered_at, Some(5));
-        // Details written before `discovered_at` existed still decode.
-        let legacy = Details {
-            version: 1,
-            bytes: br#"{"dialect":"GOOGLE_STANDARD_SQL","schema":"","table":"Singers"}"#.to_vec(),
-        };
-        assert_eq!(TableDetails::decode(&legacy).unwrap().discovered_at, None);
+        assert_eq!(details.discovered_at, 5);
         assert_eq!(desc.shape, ChangeShape::Upsert { key: vec![1] });
-        let named = table_desc(Dialect::PostgreSql, discovered("music"), None);
+        let named = table_desc(Dialect::PostgreSql, discovered("music"), Offset(5));
         assert_eq!(
             named.reference,
             TableRef(vec!["music".into(), "Singers".into()])
         );
         assert_eq!(
-            table_desc(Dialect::PostgreSql, discovered("public"), None).reference,
+            table_desc(Dialect::PostgreSql, discovered("public"), Offset(5)).reference,
             TableRef(vec!["public".into(), "Singers".into()])
         );
 
@@ -855,7 +846,8 @@ mod tests {
             desc,
             options: Config::new(),
         };
-        let schema = table_schema(Dialect::PostgreSql, &reader_table(named.clone())).unwrap();
+        let (schema, at) = table_schema(Dialect::PostgreSql, &reader_table(named.clone())).unwrap();
+        assert_eq!(at, Offset(5));
         let mut expected = discovered("music");
         for column in &mut expected.columns {
             column.nullable = true;

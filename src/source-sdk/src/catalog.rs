@@ -24,10 +24,8 @@ pub struct Discovery {
     /// Every upstream table the source can ingest.
     pub tables: Vec<TableDesc>,
     /// Upstream columns of `tables` that their descriptions leave out.
-    #[serde(default)]
     pub excluded_columns: Vec<ExcludedColumn>,
     /// Upstream tables the source cannot ingest.
-    #[serde(default)]
     pub unavailable: Vec<UnavailableTable>,
 }
 
