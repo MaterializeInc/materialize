@@ -41,12 +41,20 @@ impl Upstream for {{camel}}Upstream {
 // Connector crates cannot depend on `mz-ore`, so `#[mz_ore::test]` is not available.
 #[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn conformance_suite() {
-    // An unreachable upstream fails the suite instead of skipping it, so CI cannot pass without
-    // running it.
-    let host = std::env::var("{{NAME}}_HOST").unwrap_or_else(|_| "localhost".into());
+    // Without the upstream's address the test skips, except in CI, which must run the suite.
+    let Ok(host) = std::env::var("{{NAME}}_HOST") else {
+        let ci = std::env::var("CI").is_ok_and(|v| !["", "0", "false"].contains(&v.as_str()));
+        assert!(
+            !ci,
+            "{{NAME}}_HOST is not set, but CI must run the conformance suite"
+        );
+        eprintln!("{{NAME}}_HOST is not set; skipping the conformance suite");
+        return;
+    };
     // TODO: create the tables `Upstream` asks for, in a database or namespace of this test's own.
     let mut connection = Config::new();
-    connection.insert("HOST", ConfigValue::Text(host));
+    connection.insert("DATABASE", ConfigValue::Text("TODO".into()));
+    connection.insert("EMULATOR HOST", ConfigValue::Text(host));
     let source = Config::new();
     let mut upstream = {{camel}}Upstream;
     let report = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream).await;

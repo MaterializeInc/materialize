@@ -14,6 +14,6 @@
 
 $ set-max-tries max-tries=1
 
-> CREATE CONNECTION gate_check TO {{NAME}} (HOST = 'localhost:1') WITH (VALIDATE = false)
+> CREATE CONNECTION gate_check TO {{NAME}} (DATABASE = 'test', EMULATOR HOST = 'localhost:1') WITH (VALIDATE = false)
 
 > DROP CONNECTION gate_check

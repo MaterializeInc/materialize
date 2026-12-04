@@ -18,7 +18,9 @@ An upstream fits v1 when all of these hold:
 - [ ] The change feed resumes from any position within its retention.
 - [ ] Tables have a key and changes carry the full new row (`Upsert`), or changes carry full
       before and after images (`Differential`).
-- [ ] The endpoint is public. v1 has no SSH tunnels or PrivateLink.
+- [ ] The endpoint is public and fixed by the connector, as for a cloud service that is addressed
+      by project or account. v1 has no SSH tunnels or PrivateLink, and it cannot take a host, port
+      or URL from the user outside unsafe mode (see step 4).
 
 By shape, from the design's source classification:
 
@@ -44,8 +46,8 @@ snapshot history window before starting.
 | 2 | `bin/new-source <name> --display-name <Name>` | `cargo check -p mz-source-<name> --all-targets` passes |
 | 3 | Test upstream: `Upstream` in `tests/conformance.rs` | The suite reaches the connector against an emulator or container |
 | 4 | Options | Each `validate_config` rule has a case in `10-connection-validation.td`, and `REWRITE=1 cargo test -p mz-source-connectors` pinned the specs |
-| 5 | `check_connection`, `discover`, `upstream_frontier` | Checks `discovery` and `workload` pass |
-| 6 | `open`, `snapshot` | Check `snapshot` passes |
+| 5 | `check_connection`, `discover`, `SourceConnector::upstream_frontier` | Checks `discovery` and `workload` pass |
+| 6 | `open`, `SourceReader::upstream_frontier`, `snapshot` | Check `snapshot` passes, after the run times out waiting for the `stream` stub |
 | 7 | `stream` | `snapshot_and_stream`, `upstream_frontier`, `atomicity`, `determinism`, `resume` pass |
 | 8 | Error classification | `transient_errors`, `upstream_faults`, `drop_table` pass |
 | 9 | Schema changes | `add_column`, `drop_column` pass, and `ties` if offsets can collide |
@@ -71,8 +73,9 @@ snapshot history window before starting.
 It refuses names that are not lowercase identifiers, names in `BUILTIN_CONNECTION_TYPE_KEYWORDS`
 (`kafka`, `postgres` and the other built-in connection types), registered names and existing
 directories, and then writes nothing. Unwritten methods return a transient "not implemented" error, so the
-conformance test fails at `discovery` until step 5. Underscores in the name become hyphens in
-paths and crate names (`sql_server` gives `src/source-sql-server`).
+conformance test fails at `discovery` until step 5. The `stream` stub waits instead, because an
+error from it would end the reader while its snapshot runs. Underscores in the name become hyphens
+in paths and crate names (`sql_server` gives `src/source-sql-server`).
 
 ### 3. Test upstream
 
@@ -82,23 +85,28 @@ Write the harness first. Every later step is then test-driven.
   database or namespace of the test's own. Cover every type the connector maps, and a composite
   key.
 - `apply` writes one upstream transaction. The docs of `Upstream` list the values the suite
-  writes, which `apply` must encode. `read_table` is the suite's ground truth, so it must not
-  reuse the connector's decoding. The kit compares it with the mutations it applied.
+  writes, which `apply` must encode. `read_table` is the suite's ground truth. The kit compares
+  it with the mutations it applied, so a decoding bug it shares with the connector still fails.
 - Implement the optional hooks (`apply_tied`, `add_column`, `drop_column`, `drop_table`,
   `fail_reads`). Without one, its check is skipped. List the checks your upstream cannot support
   in `Report::assert_passed_except`, so that any other skip fails the test.
 - Pass options as a user writes them. The suite resolves them as planning does, with
   `testkit::resolve_config`: it applies defaults, rejects unknown, mistyped and missing required
   options, and runs `validate_config` with empty secrets.
-- Read the upstream's address from an environment variable with a local default, as the
-  scaffold does. Fail when it is unreachable, rather than skip, so CI cannot pass without running
-  the suite.
+- Read the upstream's address from an environment variable, as the scaffold does. Without it
+  the test skips locally and fails when `CI` is set, so CI cannot pass without running the suite.
 
 ### 4. Options
 
 - Names are uppercase words, such as `EMULATOR HOST`. `DETAILS`, `TEXT COLUMNS` and
   `EXCLUDE COLUMNS` are reserved.
-- Credentials are `OptionType::Secret`. Test endpoints are `.unsafe_only()`.
+- Credentials are `OptionType::Secret`.
+- An option whose name contains `ADDRESS`, `BROKER`, `ENDPOINT`, `HOST`, `PORT`, `SERVER`, `URI`
+  or `URL` (or a plural) must be `.unsafe_only()`, and a registry test fails otherwise.
+  Materialize cannot yet vet an endpoint a user supplies, so only test endpoints are options, and
+  the connector derives its production endpoint from the others. Do not rename an option to get
+  around the rule. A connector that needs a user-supplied endpoint needs an endpoint option type
+  first, which v1 does not have.
 - Stored statements are re-planned at every boot: add options only as optional or with a default,
   and never remove or retype one.
 - `validate_config` checks rules across options, with no I/O. Secret options are present but empty
@@ -173,6 +181,8 @@ Write the harness first. Every later step is then test-driven.
 - `Config::get` errors are already `internal`: planning validated the options, so a failure is a
   mismatch between a spec and the connector's getter. Return them unchanged.
 - The message says what is wrong, and the hint says what to do, such as the statement to run.
+  Attach the underlying error with `with_cause`. Users see it after the detail, and the kit
+  prints detail, causes and hint with every failure.
 
 ### 9. Schema changes
 
@@ -189,8 +199,10 @@ Write the harness first. Every later step is then test-driven.
 - Add the upstream as an mzcompose service in `misc/python/materialize/mzcompose/services/`
   (Spanner: `spanner_emulator.py`), with the image pinned by digest and a renovate comment. Fill in
   `UPSTREAM`, `UPSTREAM_ADDRESS` and the `TODO` steps in the generated files.
-- Drive upstream writes from `mzcompose.py` where possible. A testdrive action
-  (`src/testdrive/src/action/<name>.rs`, as Spanner did) edits shared code.
+- The generated `.td` files write to the upstream mid-file. Use a testdrive action that speaks
+  the upstream's protocol where one exists (`postgres-execute`, `mysql-execute`,
+  `sql-server-execute`, `http-request`), or split the file and write from `mzcompose.py`. A new
+  action (`src/testdrive/src/action/<name>.rs`, as Spanner did) edits shared code.
 - List what the emulator cannot reproduce, and cover it with a nightly run against the real
   service, with credentials from the environment as `test/gcp` does.
 
@@ -221,7 +233,7 @@ Write the harness first. Every later step is then test-driven.
 |---|---|---|
 | `bin/lint-cargo --lint source-connectors` | `bin/lint` (`check-cargo.sh`) | A connector or the SDK depending on a workspace crate other than `mz-source-sdk` (any section, including target-specific). Connectors may use `mz-build-tools` in `[build-dependencies]` to find `protoc`. `testkit` outside `[dev-dependencies]`. Dev features beyond `testkit`. No test calling `conformance::run_all` or `run`. A registered connector without a crate |
 | `bin/new-source` | scaffolding | Invalid, reserved and taken names |
-| `ConnectorInfo::validate`, `mz_source_connectors::validate` | `cargo test -p mz-source-connectors` | Invalid names, duplicate or reserved options, a required option with a default, a default of the wrong type, duplicate or keyword connector names |
+| `ConnectorInfo::validate`, `mz_source_connectors::validate` | `cargo test -p mz-source-connectors` | Invalid names, duplicate or reserved options, a required option with a default, a default of the wrong type, an endpoint option that is not unsafe-only, duplicate or keyword connector names |
 | Golden files, generated option docs | `cargo test -p mz-source-connectors` | Removed, retyped or newly required options, changed type mappings and `DETAILS` encodings, option docs that differ from the specs |
 | `mz_source_sdk::validate` | the adapter at runtime, and the kit | Offset 0, decreasing offsets or progress, changes below progress, unknown tables, change kinds the shape does not accept, row and key arity and types, nulls in non-nullable columns, snapshot order and frontier, ingested columns out of order or without the key |
 | Conformance kit | `cargo test -p mz-source-<name>` | Options planning rejects, wrong snapshots, duplicate snapshot keys, gaps, duplicates, torn transactions, nondeterminism, broken resume and retry, a stream that closes a live upstream, tie order, schema-change and dropped-table handling, a `read_table` that disagrees with the applied mutations, required checks that were skipped |
@@ -240,7 +252,7 @@ is needed.
 - [ ] The upstream meets every v1 requirement.
 - [ ] `bin/lint-cargo --lint source-connectors` passes. New external dependencies follow the
       `mz-dependencies` skill, and `Cargo.lock` gains packages but changes no versions.
-- [ ] No option was removed or retyped. Secrets use `Secret`, test endpoints are `unsafe_only`.
+- [ ] No option was removed or retyped. Secrets use `Secret`, endpoint options are `unsafe_only`.
 - [ ] `discover` rejects unsupported upstream settings with hints, and explains every table and
       column it leaves out.
 - [ ] Every host the user supplies goes through `check_address`. No work outlives the reader.
@@ -254,7 +266,7 @@ is needed.
 - [ ] `revalidate` reports changes the feed does not show, scoped to the table.
 - [ ] No endpoint or credential is read from the environment.
 - [ ] Every conformance check passes, `assert_passed_except` lists only checks the upstream cannot
-      support, each with a written reason, and `read_table` does not use the connector's code.
+      support, each with a written reason.
 - [ ] CI runs the conformance suite and the composition. Emulator gaps have a nightly run against
       the real service.
 - [ ] User docs exist and include the generated option reference. `enabled_source_connectors`
@@ -274,5 +286,5 @@ is needed.
 | `ConnectorInfo` owns `String`s and `Vec`s | Build it once in a `LazyLock`, as the scaffold does |
 | Each connector wrote its own total order on `Value` and frontier arithmetic | Use `Value::total_cmp`, `order::OrderedValues`, `Offset::next` and `Offset::prev` |
 | Connectors coalesced each offset themselves | Not needed: per `ChangeWriter`, the last change per key at an offset wins. Order deterministically |
-| `read_table` reused the connector's decoding, so shared bugs passed | Read with separate code. The kit now compares `read_table` with the applied mutations |
-| Env-gated tests skip silently, so a suite CI never runs looks green | Start the upstream in `ci/test/cargo-test/mzcompose.py`, export its address, and fail instead of skipping when `CI` is set, as the Spanner suite does |
+| `read_table` reused the connector's decoding, so shared bugs passed | The kit compares `read_table` with the applied mutations, which catches them |
+| Env-gated tests skip silently, so a suite CI never runs looks green | Start the upstream in `ci/test/cargo-test/mzcompose.py`, export its address, and fail instead of skipping when `CI` is set, as the scaffold and the Spanner suite do |

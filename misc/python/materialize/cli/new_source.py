@@ -227,7 +227,8 @@ registered the crate in Cargo.toml and src/source-connectors.
 
 Next:
   cargo check -p mz-source-{kebab} --all-targets
-  cargo test -p mz-source-{kebab} --test conformance   # fails until the connector works
+  {args.name.upper()}_HOST=<host:port> cargo test -p mz-source-{kebab} --test conformance
+      # fails until the connector works, and skips locally without the address
   bin/lint-cargo --lint source-connectors
 Once the option specs are written, pin them and generate their user docs:
   REWRITE=1 cargo test -p mz-source-connectors

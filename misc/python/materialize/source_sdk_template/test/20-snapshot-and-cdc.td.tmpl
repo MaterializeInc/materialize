@@ -12,7 +12,7 @@
 # TODO: upstream, create table t (id integer primary key, v text) and insert
 # (1, 'one') and (2, 'two').
 
-> CREATE CONNECTION {{name}}_conn TO {{NAME}} (HOST = '${arg.{{name}}-host}')
+> CREATE CONNECTION {{name}}_conn TO {{NAME}} (DATABASE = 'test', EMULATOR HOST = '${arg.{{name}}-host}')
 
 > CREATE SOURCE {{name}}_src FROM {{NAME}} CONNECTION {{name}}_conn
 

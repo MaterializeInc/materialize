@@ -20,7 +20,7 @@ ALTER SYSTEM SET enable_logical_compaction_window = true
 #   ledger (seq integer primary key, from_id integer, to_id integer, amount integer)
 #   counter (id integer primary key, n integer), one row (0, 0)
 
-> CREATE CONNECTION {{name}}_conn TO {{NAME}} (HOST = '${arg.{{name}}-host}')
+> CREATE CONNECTION {{name}}_conn TO {{NAME}} (DATABASE = 'test', EMULATOR HOST = '${arg.{{name}}-host}')
 
 > CREATE SOURCE {{name}}_src IN CLUSTER ${arg.cluster} FROM {{NAME}} CONNECTION {{name}}_conn
 
