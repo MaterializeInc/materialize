@@ -24,8 +24,19 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 *Released to Materialize Cloud: 2026-12-03* <br>
 *Released to Materialize Self-Managed: 2026-12-04* <br>
 
+### Better freshness when adding tables to PostgreSQL and MySQL sources {#v26.53-add-table-freshness}
+
+Better freshness when adding tables to [PostgreSQL](#v26.47-postgres-add-table-freshness) and [MySQL](#v26.51-mysql-add-table-freshness) sources is now generally available on Materialize Cloud. It will be available on Materialize Self-Managed next week.
+
+When you add a table to a PostgreSQL or MySQL source, with `CREATE TABLE ... FROM SOURCE`, Materialize can now snapshot the new table while reading the replication stream or binlog. This means that existing tables continue making progress during the snapshot. Previously, if you added a new table, progress on existing tables would be halted until the new table's snapshot finished.
+
+The snapshot and the replication stream now run at the same time on the same replica. On a single-worker replica (`25cc` or `50cc`), existing tables still fall behind during the snapshot. Before adding a table, use a source cluster size of `100cc` or larger, or temporarily resize it up for the snapshot.
+
 ### The `jq` function {#v26.53-jq-function}
-[`jq`](/sql/functions/jq/) applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`, so per-row logic such as sorting, filtering, or deduplicating a list can be written without subqueries. The function is now enabled by default in Materialize Self-Managed; in Materialize Cloud it stays off by default and is granted per account, so [contact our team](https://materialize.com/support/) to request it. jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view.
+
+{{< private-preview />}}
+
+[`jq`](/sql/functions/jq/) applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`, so per-row logic such as sorting, filtering, or deduplicating a list can be written without subqueries. jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view.
 
 ### Improvements {#v26.53-improvements}
 - **Faster `COPY FROM STDIN` for CSV**: `COPY FROM STDIN` decodes each wire frame in one copy and scans a whole CSV row per call instead of returning after every input byte, which loaded 1 GiB of CSV with 1 KiB rows 3.3 times faster, in 3.2 seconds instead of 10.7.
@@ -40,6 +51,10 @@ both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for deta
 
 ### Agent Skills {#v26.53-agent-skills}
 - **mz-debug-freshness and mz-optimize-memory**: Both skills now ask before running `EXPLAIN ANALYZE` and `mz_introspection` reads against a production replica, because those reads run as dataflows on the replica they read and can push the lag of its objects higher for a while, or risk a memory kill near the memory limit.
+
+### Guides {#v26.53-guides}
+- [Write functions with jq](/transform-data/user-defined-functions/jq/)
+- [VS Code extension](/developer-tools/vs-code/)
 
 ### Bug Fixes {#v26.53-bug-fixes}
 - Fixed renaming a view or materialized view being rejected when the destination name appears in the view's own query even though the name was free, and fixed a rename rewriting the input names stored in that query, which left `SHOW CREATE VIEW` displaying an input under the wrong name.
