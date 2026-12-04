@@ -11,7 +11,7 @@ import babel from "@rolldown/plugin-babel";
 import { sentryVitePlugin } from "@sentry/vite-plugin";
 import react from "@vitejs/plugin-react";
 import browserslistToEsbuild from "browserslist-to-esbuild";
-import { defineConfig } from "vite";
+import { defineConfig, ProxyOptions } from "vite";
 import { analyzer } from "vite-bundle-analyzer";
 import { createHtmlPlugin } from "vite-plugin-html";
 import svgr from "vite-plugin-svgr";
@@ -23,6 +23,15 @@ import { svgrTemplate } from "./svgrTemplate";
 const isProd = process.env.NODE_ENV === "production";
 const consoleDeploymentMode = process.env.CONSOLE_DEPLOYMENT_MODE ?? "mz-cloud";
 const seperateSourceMaps = Boolean(process.env.SOURCE_MAPS);
+
+/**
+ * The MCP endpoints reject requests whose Origin is not on environmentd's
+ * allowlist, and the dev server's origin is not. A request through the dev
+ * proxy is same-origin as far as the browser is concerned, so drop the header.
+ */
+const dropOriginHeader: NonNullable<ProxyOptions["configure"]> = (proxy) => {
+  proxy.on("proxyReq", (proxyReq) => proxyReq.removeHeader("origin"));
+};
 
 function requireEnv(name: string | string[]) {
   if (typeof name === "string") {
@@ -176,6 +185,12 @@ export default defineConfig({
     proxy:
       process.env.DEV_SERVER_WITH_TLS_PROXY === "true"
         ? {
+            // Listed before "/api/" because the first match wins.
+            "/api/mcp/": {
+              target: `https://127.0.0.1:${devServerProxyPort}`,
+              secure: false,
+              configure: dropOriginHeader,
+            },
             "/api/": {
               target: `https://127.0.0.1:${devServerProxyPort}`,
               secure: false,
@@ -192,6 +207,11 @@ export default defineConfig({
             },
           }
         : {
+            // Listed before "/api/" because the first match wins.
+            "/api/mcp/": {
+              target: `http://127.0.0.1:${devServerProxyPort}`,
+              configure: dropOriginHeader,
+            },
             "/api/": {
               target: `http://127.0.0.1:${devServerProxyPort}`,
             },

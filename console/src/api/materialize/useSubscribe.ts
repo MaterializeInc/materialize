@@ -91,6 +91,11 @@ export function useSubscribe<T extends object, R = SubscribeRow<T>>(
     target: subscribe,
     subscribe,
     request,
+    // Without this, each reconnect falls back to the default session
+    // variables and the subscribe runs on the wrong cluster.
+    getSessionVariables: () => ({
+      cluster: options.clusterName,
+    }),
   });
 
   const { data, error, snapshotComplete, resubscribing } =

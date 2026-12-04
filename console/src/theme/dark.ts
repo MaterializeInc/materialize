@@ -42,7 +42,6 @@ const base: BasePalette = {
     primary: colors.gray[900],
     secondary: colors.gray[800],
     tertiary: colors.gray[700],
-    shellTutorial: "#18181B",
     error: "#562525",
     info: "#2F324C",
     warn: "#354E04",

@@ -22,7 +22,6 @@ import { useCancelQuery } from "~/queries/cancelQuery";
 import { exhaustiveGuard } from "~/util";
 import { FocusableElement } from "~/utils/focusableElement";
 
-import { TUTORIAL_WIDTH } from "./constants";
 import { Audio } from "./EasterEgg";
 import { clearListItemHeights } from "./heightByListItem";
 import HistorySearchModal from "./HistorySearchModal";
@@ -44,7 +43,6 @@ import {
   historyItemAtom,
   shellStateAtom,
 } from "./store/shell";
-import Tutorial from "./Tutorial";
 import { useShellVirtualizedList } from "./useShellVirtualizedList";
 import useShellWebsocket, { shellWsEmitterEvents } from "./useShellWebsocket";
 
@@ -296,11 +294,11 @@ const Shell = () => {
   return (
     <Grid
       templateAreas={`
-      "header header"
-      "shell tutorial"
+      "header"
+      "shell"
       `}
       gridTemplateRows="auto minmax(0,1fr)"
-      gridTemplateColumns={`minmax(0,1fr) ${shellState.tutorialVisible ? TUTORIAL_WIDTH : 0}`}
+      gridTemplateColumns="minmax(0,1fr)"
       width="100%"
       data-testid="shell"
     >
@@ -336,13 +334,6 @@ const Shell = () => {
           right="3"
         />
       </GridItem>
-      {shellState.tutorialVisible && (
-        <Tutorial
-          runCommand={(command) =>
-            runCommand(command, { trackingMethod: "tutorial" })
-          }
-        />
-      )}
       <HistorySearchModal
         isOpen={isHistoryOpen}
         onClose={onHistoryClose}

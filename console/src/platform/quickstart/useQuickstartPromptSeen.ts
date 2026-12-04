@@ -10,7 +10,14 @@
 import { useAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 
-const welcomeDialogSeenAtom = atomWithStorage(
+/**
+ * Whether this browser has already been offered the quickstart.
+ *
+ * The storage key predates the quickstart: it belonged to the welcome dialog
+ * the quickstart replaced. It is kept so that people who dismissed that
+ * dialog are not prompted again.
+ */
+const quickstartPromptSeenAtom = atomWithStorage(
   "welcomeDialogSeen",
   false,
   undefined,
@@ -19,6 +26,6 @@ const welcomeDialogSeenAtom = atomWithStorage(
   },
 );
 
-export const useWelcomeDialog = () => {
-  return useAtom(welcomeDialogSeenAtom);
+export const useQuickstartPromptSeen = () => {
+  return useAtom(quickstartPromptSeenAtom);
 };

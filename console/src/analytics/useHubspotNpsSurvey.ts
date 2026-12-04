@@ -10,9 +10,9 @@
 import { useEffect, useState } from "react";
 
 import { useCurrentOrganization } from "~/api/auth";
-import { useWelcomeDialog } from "~/components/WelcomeDialog/useWelcomeDialog";
 import { User } from "~/external-library-wrappers/frontegg";
 import { useFlags } from "~/hooks/useFlags";
+import { useQuickstartPromptSeen } from "~/platform/quickstart/useQuickstartPromptSeen";
 
 const HUBSPOT_SCRIPT_SRC = "//js.hs-scripts.com/23399445.js";
 
@@ -24,7 +24,7 @@ const useHubspotNpsSurvey = ({ user }: { user: User }) => {
   const internalNpsOverride =
     flags["nps-survey-internal-testing-3190"] === true;
 
-  const [welcomeDialogSeen] = useWelcomeDialog();
+  const [quickstartPromptSeen] = useQuickstartPromptSeen();
 
   const [isHubspotTrackingCodeLoaded, setIsHubspotTrackingCodeLoaded] =
     useState(false);
@@ -49,7 +49,7 @@ const useHubspotNpsSurvey = ({ user }: { user: User }) => {
       user &&
       (isPayingCustomer || internalNpsOverride) &&
       organization?.blocked === false &&
-      welcomeDialogSeen
+      quickstartPromptSeen
     ) {
       // window._hsq is the global object the hubspot tracking code uses as its event queue. We can initialize and prefill it before we load the script.
       // This is useful because we can't tell when the Hubspot script is fully loaded.
@@ -74,7 +74,7 @@ const useHubspotNpsSurvey = ({ user }: { user: User }) => {
     organization,
     user,
     isHubspotTrackingCodeLoaded,
-    welcomeDialogSeen,
+    quickstartPromptSeen,
   ]);
 };
 

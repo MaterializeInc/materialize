@@ -255,7 +255,7 @@ for (const region of REGIONS) {
     await expect(page.getByTestId("shell")).toBeVisible();
 
     // Close welcome dialog
-    await page.getByTestId("welcome-dialog-close-button").click();
+    await page.getByTestId("quickstart-close-button").click();
 
     await testPlatformEnvironment(page, request, password);
 

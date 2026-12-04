@@ -30,6 +30,7 @@ import { MaterializeLogo } from "~/components/MaterializeLogo";
 import { AppConfigSwitch } from "~/config/AppConfigSwitch";
 import EnvironmentSelectField from "~/layouts/EnvironmentSelect";
 import ProfileDropdown from "~/layouts/ProfileDropdown";
+import { QuickstartNavItem } from "~/platform/quickstart/QuickstartNavItem";
 import { CloseIcon } from "~/svg/CloseIcon";
 import { HamburgerIcon } from "~/svg/HamburgerIcon";
 import { MaterializeTheme } from "~/theme";
@@ -244,6 +245,9 @@ export const NavBar = ({ isCollapsed, accountOnly }: NavBarProps) => {
             </Box>
           )}
           {!accountOnly && <CreateObjectButton isCollapsed={isCollapsed} />}
+          {!accountOnly && !isMobile && (
+            <QuickstartNavItem isCollapsed={isCollapsed} />
+          )}
           <AppConfigSwitch
             cloudConfigElement={({ runtimeConfig }) => (
               <CloudNavMenu

@@ -15,8 +15,6 @@ export const COMMAND_RESULT_MAX_SIZE_BYTES = "1000000"; // When running a query,
 
 export const NAVBAR_HEIGHT_PX = 64;
 
-export const TUTORIAL_WIDTH = "600px";
-
 export const CONNECTION_LOST_NOTICE_MESSAGE =
   "The connection was interrupted. Some session state may have been lost.";
 

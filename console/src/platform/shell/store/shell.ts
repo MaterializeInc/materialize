@@ -19,7 +19,6 @@ import {
   ExtendedRequestItem,
   Notice,
 } from "~/api/materialize/types";
-import storageAvailable from "~/utils/storageAvailable";
 
 import { clearListItemHeights } from "../heightByListItem";
 import { createHistoryId, HistoryId } from "../historyId";
@@ -28,8 +27,6 @@ import { PlanInsights } from "../plan-insights/PlanInsightsNotice";
 
 export type { HistoryId } from "../historyId";
 
-export const SHELL_SIDEBAR_VISIBLE = "mz-shell-sidebar-visible";
-
 export type SessionParameters = Partial<{
   cluster: string;
   search_path: string;
@@ -37,11 +34,9 @@ export type SessionParameters = Partial<{
 }>;
 
 type ShellState = {
-  tutorialVisible: boolean;
   crtEnabled: boolean;
   webSocketState: WebSocketFsmState["value"] | null;
   sessionParameters: SessionParameters;
-  currentTutorialStep: number;
   connectionId: string | null;
   currentPlanInsights: {
     historyId: HistoryId;
@@ -50,11 +45,9 @@ type ShellState = {
 };
 
 const initialShellState = {
-  tutorialVisible: getStoredSidebarVisibility(),
   crtEnabled: false,
   webSocketState: null,
   sessionParameters: {},
-  currentTutorialStep: 0,
   connectionId: null,
   currentPlanInsights: null,
 };
@@ -167,24 +160,6 @@ export const historyItemAtom = atomFamily<
   ),
 );
 
-function getStoredSidebarVisibility(): boolean {
-  let visible = true;
-  if (storageAvailable("localStorage")) {
-    const stored = window.localStorage.getItem(SHELL_SIDEBAR_VISIBLE);
-    if (stored) {
-      visible = JSON.parse(stored);
-    } else {
-      setStoredSidebarVisibility(visible);
-    }
-  }
-  return visible;
-}
-
-export function setStoredSidebarVisibility(visible: boolean) {
-  if (storageAvailable("localStorage")) {
-    window.localStorage.setItem(SHELL_SIDEBAR_VISIBLE, JSON.stringify(visible));
-  }
-}
 /**
  *
  * A SUBSCRIBE command's output consists of an array of row where each

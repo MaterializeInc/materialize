@@ -7,7 +7,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { CloseIcon } from "@chakra-ui/icons";
 import {
   Button,
   GridItem,
@@ -27,6 +26,7 @@ import {
 } from "~/api/materialize";
 import { SUBSCRIBE_ERROR_CODE } from "~/api/materialize/SubscribeManager";
 import SchemaSelect, { SchemaOption } from "~/components/SchemaSelect";
+import { useOpenQuickstart } from "~/platform/quickstart/store";
 import { useAllClusters } from "~/store/allClusters";
 import { useAllSchemas } from "~/store/allSchemas";
 import BookOpenIcon from "~/svg/BookOpenIcon";
@@ -34,7 +34,7 @@ import { MaterializeTheme } from "~/theme";
 
 import ClusterDropdown from "./ClusterDropdown";
 import { NAVBAR_HEIGHT_PX } from "./constants";
-import { setStoredSidebarVisibility, shellStateAtom } from "./store/shell";
+import { shellStateAtom } from "./store/shell";
 import { getSelectedSchemaOption } from "./utils";
 
 function createSchemaOptionSelectionCommand(
@@ -62,7 +62,7 @@ const ShellHeader = ({
   runCommand: (command: string) => void;
 }) => {
   const { colors, shadows } = useTheme<MaterializeTheme>();
-  const [shellState, setShellState] = useAtom(shellStateAtom);
+  const [shellState] = useAtom(shellStateAtom);
   const {
     sessionParameters: { database, search_path: searchPath, cluster },
   } = shellState;
@@ -152,10 +152,7 @@ const ShellHeader = ({
     runCommand(command);
   };
 
-  const setTutorialVisibility = (tutorialVisible: boolean) => {
-    setShellState((prevState) => ({ ...prevState, tutorialVisible }));
-    setStoredSidebarVisibility(tutorialVisible);
-  };
+  const openQuickstart = useOpenQuickstart();
 
   return (
     <GridItem area="header" display="flex">
@@ -194,28 +191,17 @@ const ShellHeader = ({
           <Button
             flexShrink="0"
             variant="secondary"
-            aria-label="Tutorial button"
-            title={
-              shellState.tutorialVisible
-                ? "Close Quickstart"
-                : "Open Quickstart"
-            }
-            leftIcon={
-              shellState.tutorialVisible ? (
-                <CloseIcon height="3" width="3" />
-              ) : (
-                <BookOpenIcon />
-              )
-            }
+            title="Open Quickstart"
+            leftIcon={<BookOpenIcon />}
             borderRadius="3xl"
             size="sm"
             _focus={{
               border: `1px solid ${colors.accent.brightPurple}`,
               boxShadow: shadows.input.focus,
             }}
-            onClick={() => setTutorialVisibility(!shellState.tutorialVisible)}
+            onClick={openQuickstart}
           >
-            {shellState.tutorialVisible ? "Close Quickstart" : "Quickstart"}
+            Quickstart
           </Button>
         </HStack>
         {!isClustersError &&

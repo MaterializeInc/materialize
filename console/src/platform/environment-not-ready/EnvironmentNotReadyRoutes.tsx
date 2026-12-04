@@ -94,10 +94,10 @@ const RegionReadyToast = () => {
 
 export const EnvironmentNotReadyRoutes = ({ user }: { user: User }) => {
   return (
-    // The welcome dialog is suppressed here because this flow has its own
+    // The quickstart is left out here because this flow has its own
     // region-ready affordances (the toast and the tutorial's "Open console"
-    // button), which the dialog would cover.
-    <BaseLayout hideWelcomeDialog accountOnlyNav>
+    // button), which it would cover. It opens once the user reaches the console.
+    <BaseLayout hideQuickstart accountOnlyNav>
       <RegionReadyToast />
       <SentryRoutes>
         <Route path="enable-region" element={<EnableRegion user={user} />} />
