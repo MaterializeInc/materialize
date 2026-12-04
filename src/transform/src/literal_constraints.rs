@@ -476,6 +476,18 @@ impl LiteralConstraints {
         if or_args.len() == 0 {
             return Ok(false);
         }
+        // Inverts all casts, so that `e = 5` and `e::bigint = 0` constrain the same expression,
+        // unless one of them is impossible.
+        let invert_all_casts = |e: &MirScalarExpr| {
+            let mut e = e.invert_casts_on_expr_eq_literal();
+            loop {
+                let inverted = e.invert_casts_on_expr_eq_literal();
+                if inverted == e {
+                    return e;
+                }
+                e = inverted;
+            }
+        };
         let mut to_remove = Vec::new();
         let mut changed = false;
         or_args.iter_mut().enumerate().for_each(|(i, or_arg)| {
@@ -486,15 +498,14 @@ impl LiteralConstraints {
             {
                 if and_args
                     .iter()
-                    .any(|e| e.impossible_literal_equality_because_types())
+                    .any(|e| invert_all_casts(e).impossible_literal_equality_because_types())
                 {
                     changed = true;
                     to_remove.push(i);
                 } else {
-                    and_args.sort_by_key(|e: &MirScalarExpr| e.invert_casts_on_expr_eq_literal());
+                    and_args.sort_by_key(invert_all_casts);
                     let and_args_before_dedup = and_args.clone();
-                    and_args
-                        .dedup_by_key(|e: &mut MirScalarExpr| e.invert_casts_on_expr_eq_literal());
+                    and_args.dedup_by_key(|e| invert_all_casts(e));
                     if *and_args != and_args_before_dedup {
                         changed = true;
                     }
@@ -504,7 +515,7 @@ impl LiteralConstraints {
                     // whole or_arg is a contradiction, because it's something like `a = 5 AND a = 8`.
                     let mut literal_constrained_exprs = and_args
                         .iter()
-                        .filter_map(|and_arg| and_arg.any_expr_eq_literal());
+                        .filter_map(|and_arg| invert_all_casts(and_arg).any_expr_eq_literal());
                     if !literal_constrained_exprs.all_unique() {
                         changed = true;
                         to_remove.push(i);
