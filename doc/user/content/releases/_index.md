@@ -20,6 +20,46 @@ Starting with the v26.1.0 release, Materialize releases on a weekly schedule for
 both Cloud and Self-Managed. See [Release schedule](/releases/schedule) for details.
 {{</ note >}}
 
+## v26.54.0
+*Released to Materialize Cloud: 2026-12-10* <br>
+*Released to Materialize Self-Managed: 2026-12-11* <br>
+
+### Additional CA certificates for Self-Managed deployments {#v26.54-additional-ca-certificates-for-self-managed-deployments}
+
+The `Materialize` resource now takes an `additionalTrustBundle` field, which points at a ConfigMap or Secret key holding PEM CA certificates. `environmentd` and `clusterd` trust those certificates in addition to the ones in their image, so a Self-Managed deployment can make outbound TLS connections to services whose certificates come from a private or self-signed authority. This unblocks OIDC against an identity provider with a private CA, and applies to the schema registry, AWS, MySQL, SQL Server, and PostgreSQL connections as well.
+
+### Improvements {#v26.54-improvements}
+- **Faster WebSocket result streaming**: Rows from `SELECT` and `SUBSCRIBE` over the WebSocket API are now sent once per batch rather than once per row, which in a local benchmark streamed 1 million narrow rows in 0.27 seconds instead of 4.9 seconds.
+- **Lower CPU per query**: A result's final rows are now sent in the same network write as its completion response, which cut `balancerd` CPU use per query by 25-30%; a client using the extended query protocol that needs a small result before issuing its next command should send `Flush`, as PostgreSQL documents.
+- **Faster upsert rehydration**: Upsert sources rehydrate about 20% faster, by avoiding a copy of every record's value.
+- **Lower memory per connection**: Each SQL connection now uses about 180 KiB less memory.
+- **Lower memory during compaction**: Each compaction is now bounded to 512 MiB of memory by default, down from 1 GiB, so many concurrent compactions are less likely to push `environmentd` past its memory limit.
+- **Iceberg sinks stall instead of restarting on unrecoverable errors**: An Iceberg sink that hits an error no restart can clear, such as being fenced off by a newer sink version or finding a schema it cannot merge, now stalls once and reports that error instead of restarting every few seconds.
+- **Paced Kafka reconnects**: Kafka clients now wait out their reconnect backoff before retrying any broker connection, including ones refused or closed during the TLS handshake, which stops reconnect storms against an unavailable broker but can delay recovery after an outage by up to `reconnect.backoff.max.ms`.
+- **Environment metrics from the operator**: The Materialize operator now publishes `mz_environment_info` and `mz_environment_active_generation`, one series per environment, naming the environment and the deployment generation serving it, and keeps reporting them while `environmentd` is down.
+- **Graceful operator shutdown**: On `SIGTERM` the Materialize operator now finishes its in-flight reconciliations and releases its leader lease, so a standby takes over immediately instead of waiting for the lease to expire.
+- **Stronger default certificate keys**: Operator-managed certificates now default to ECDSA P-384 instead of P-256 or Ed25519, taking effect as cert-manager renews each certificate, and an explicit `privateKeyAlgorithm` or `privateKeySize` still wins.
+- **AES-256 preferred on TLS connections**: The SQL, HTTP, and `balancerd` TLS listeners now choose AES-256-GCM whenever the client offers it, without adding or removing any cipher suite, so every client that connected before still connects.
+
+### Agent Skills {#v26.54-agent-skills}
+- **mz-optimize-memory**: The skill now states the conditions under which each rewrite it proposes is exact, gives the exact alternative where one exists, and requires a declared or derived key or the user's confirmation, rather than a probe of today's data, before relying on a uniqueness, `NOT NULL`, or functional-dependency property.
+
+### Bug Fixes {#v26.54-bug-fixes}
+- Fixed a query optimization that could drop rows matching an `IS NULL` filter applied to a `CASE` expression.
+- Fixed unbounded memory growth in statements using `RETURNING`, which could eventually exhaust `environmentd` memory.
+- Fixed a panic when a sink was restarted after being dropped.
+- Fixed a crash when describing a statement that evaluated an unsafe function, such as `EXECUTE p(mz_unsafe.mz_panic('x'))`.
+- Fixed a coordinator panic when `CREATE SECRET` used the name of a builtin object in a system schema.
+- Fixed a panic when creating cluster replicas with a tracing header containing non-ASCII characters.
+- Fixed a soft panic when a multi-statement query containing more than one DDL statement followed an unsynchronized `Parse` in the extended query protocol.
+- Fixed a webhook source `CHECK` clause accepting a `SECRET` that named a table or view, which then panicked at the next restart.
+- `CREATE TABLE` now reports a SQL error for a column name that duplicates one from an earlier version of the table, instead of building the schema.
+- Fixed a long-running read, such as a `SUBSCRIBE`, failing when garbage collection removed data the read still needed; a snapshot stream now holds its lease for as long as the stream is open, and a read that does lose its lease now restarts cleanly instead of panicking.
+- `ALTER CONNECTION` now rejects direct edits to a generated SSH tunnel public key, which could otherwise leave Materialize advertising a public key with no matching private key; `ROTATE KEYS` remains the supported way to change key material.
+- Fixed `mz-deploy` dropping an SSH tunnel connection's public keys on every re-apply, which made Materialize show public keys matching none of its private keys.
+- The `query_system_catalog` MCP tool now binds every object name in a statement, including in `SHOW` and `EXPLAIN`, to a system catalog object, so it can no longer reach user objects; use the `query` tool for those.
+- Fixed the Materialize Emulator refusing to start after a crash shortly after its first start, which could leave its environment ID file empty.
+
 ## v26.52.0
 *Scheduled for release to Materialize Cloud: 2026-12-03* <br>
 *Released to Materialize Self-Managed: 2026-11-24* <br>
