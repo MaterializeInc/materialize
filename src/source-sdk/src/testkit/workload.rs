@@ -17,11 +17,11 @@
 use std::collections::BTreeMap;
 
 use crate::catalog::{ChangeShape, Column, TableDesc, TableRef};
+use crate::order::OrderedValues;
 use crate::reader::ChangeKind;
 use crate::testkit::Mutation;
 use crate::testkit::rng::Rng;
 use crate::types::{DataType, Date, Interval, Key, Row, Time, Timestamp, Value};
-use crate::validate::Values;
 
 pub(crate) struct Workload {
     tables: Vec<TableDesc>,
@@ -83,7 +83,7 @@ impl Workload {
             let k = rng.below(self.key_space);
             match &table.shape {
                 ChangeShape::Upsert { key } => {
-                    let key_values = Values(key_of(table, k));
+                    let key_values = OrderedValues(key_of(table, k));
                     let exists = rows.iter().any(|r| project(r, key) == key_values);
                     if (exists && rng.one_in(3)) || (!exists && rng.one_in(10)) {
                         push(ChangeKind::Delete(Key(key_values.0)), rows);
@@ -95,7 +95,7 @@ impl Workload {
                     }
                 }
                 ChangeShape::Differential { key: Some(key) } => {
-                    let key_values = Values(key_of(table, k));
+                    let key_values = OrderedValues(key_of(table, k));
                     match rows.iter().find(|r| project(r, key) == key_values).cloned() {
                         Some(old) => {
                             push(ChangeKind::Retract(old), rows);
@@ -172,7 +172,7 @@ impl Workload {
         match &table.shape {
             ChangeShape::Upsert { .. } => push(ChangeKind::Upsert(row(table, k, rng))),
             ChangeShape::Differential { key } => {
-                let key_values = Values(key_of(table, k));
+                let key_values = OrderedValues(key_of(table, k));
                 let old = key.as_ref().and_then(|key| {
                     truth
                         .get(&table.reference)?
@@ -192,9 +192,9 @@ impl Workload {
 /// The sorted contents of `descs` after `txn`, given their contents `truth`.
 pub(crate) fn applied(
     descs: &[TableDesc],
-    truth: Vec<Vec<Values>>,
+    truth: Vec<Vec<OrderedValues>>,
     txn: &[Mutation],
-) -> Vec<Vec<Values>> {
+) -> Vec<Vec<OrderedValues>> {
     let mut tables: Vec<Vec<Row>> = truth
         .into_iter()
         .map(|rows| rows.into_iter().map(|v| Row(v.0)).collect())
@@ -210,7 +210,8 @@ pub(crate) fn applied(
     tables
         .into_iter()
         .map(|rows| {
-            let mut rows: Vec<Values> = rows.into_iter().map(|r| Values(r.0)).collect();
+            let mut rows: Vec<OrderedValues> =
+                rows.into_iter().map(|r| OrderedValues(r.0)).collect();
             rows.sort();
             rows
         })
@@ -231,8 +232,8 @@ fn key_of(table: &TableDesc, k: u64) -> Vec<Value> {
         .collect()
 }
 
-fn project(row: &Row, key: &[usize]) -> Values {
-    Values(key.iter().map(|&i| row.0[i].clone()).collect())
+fn project(row: &Row, key: &[usize]) -> OrderedValues {
+    OrderedValues(key.iter().map(|&i| row.0[i].clone()).collect())
 }
 
 fn row(table: &TableDesc, k: u64, rng: &mut Rng) -> Row {
@@ -253,7 +254,7 @@ fn row(table: &TableDesc, k: u64, rng: &mut Rng) -> Row {
 
 /// Mirrors the mutation on the transaction's working copy of a table.
 fn apply(table: &TableDesc, rows: &mut Vec<Row>, kind: &ChangeKind) {
-    let position = |rows: &[Row], target: &Values, columns: &[usize]| {
+    let position = |rows: &[Row], target: &OrderedValues, columns: &[usize]| {
         rows.iter().position(|r| &project(r, columns) == target)
     };
     match (&table.shape, kind) {
@@ -264,7 +265,7 @@ fn apply(table: &TableDesc, rows: &mut Vec<Row>, kind: &ChangeKind) {
             rows.push(row.clone());
         }
         (ChangeShape::Upsert { key }, ChangeKind::Delete(values)) => {
-            if let Some(i) = position(rows, &Values(values.0.clone()), key) {
+            if let Some(i) = position(rows, &OrderedValues(values.0.clone()), key) {
                 rows.remove(i);
             }
         }

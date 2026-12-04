@@ -31,6 +31,7 @@ use crate::connector::{OpenRequest, SourceConnector};
 use crate::context::ConnectorContext;
 use crate::error::ConnectorError;
 use crate::offset::Offset;
+use crate::order::OrderedValues;
 use crate::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
     TableId,
@@ -39,7 +40,6 @@ use crate::spec::{Capabilities, ConnectorInfo, SnapshotMode};
 use crate::testkit::driver::{Contents, Effect};
 use crate::testkit::{Mutation, Upstream, UpstreamError};
 use crate::types::{Key, Row, Value};
-use crate::validate::Values;
 
 /// The gap between the offsets of consecutive log entries.
 const STRIDE: u64 = 10;
@@ -238,10 +238,10 @@ impl MockState {
             return None;
         }
         let live = schema.live();
-        let mut rows: Vec<Values> = contents
+        let mut rows: Vec<OrderedValues> = contents
             .rows()
             .iter()
-            .map(|row| Values(schema.project(row, &live).expect("live columns").0))
+            .map(|row| OrderedValues(schema.project(row, &live).expect("live columns").0))
             .collect();
         rows.sort();
         Some((live, rows.into_iter().map(|v| Row(v.0)).collect()))

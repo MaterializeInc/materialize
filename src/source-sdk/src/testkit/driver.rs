@@ -38,6 +38,7 @@ use crate::connector::{OpenRequest, ReaderTable, SourceConnector};
 use crate::context::ConnectorContext;
 use crate::error::{ConnectorError, ErrorKind, ErrorScope};
 use crate::offset::Offset;
+use crate::order::OrderedValues;
 use crate::reader::{
     Change, ChangeKind, ChangeWriter, SnapshotTable, SnapshotWriter, SourceReader, StreamEnd,
     TableId,
@@ -47,7 +48,7 @@ use crate::testkit::PermissiveContext;
 use crate::testkit::faults::FaultPlan;
 use crate::testkit::options::with_defaults;
 use crate::types::Row;
-use crate::validate::{self, ChangeChecker, Projection, Rule, SnapshotChecker, Values, Violation};
+use crate::validate::{self, ChangeChecker, Projection, Rule, SnapshotChecker, Violation};
 
 /// How a [`Driver`] runs.
 #[derive(Debug)]
@@ -836,9 +837,9 @@ fn negate(change: &ChangeKind) -> ChangeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Effect {
     /// Per key, the row it ends with, or `None` if deleted. The last change per key wins.
-    Upsert(BTreeMap<Values, Option<Values>>),
+    Upsert(BTreeMap<OrderedValues, Option<OrderedValues>>),
     /// Per row, the nonzero change in count.
-    Differential(BTreeMap<Values, i64>),
+    Differential(BTreeMap<OrderedValues, i64>),
 }
 
 impl Effect {
@@ -849,11 +850,12 @@ impl Effect {
                 for change in changes {
                     match change {
                         ChangeKind::Upsert(row) => {
-                            let key = Values(key.iter().map(|&i| row.0[i].clone()).collect());
-                            rows.insert(key, Some(Values(row.0)));
+                            let key =
+                                OrderedValues(key.iter().map(|&i| row.0[i].clone()).collect());
+                            rows.insert(key, Some(OrderedValues(row.0)));
                         }
                         ChangeKind::Delete(key) => {
-                            rows.insert(Values(key.0), None);
+                            rows.insert(OrderedValues(key.0), None);
                         }
                         ChangeKind::Insert(_) | ChangeKind::Retract(_) => {
                             unreachable!("checked by ChangeChecker")
@@ -872,7 +874,7 @@ impl Effect {
                             unreachable!("checked by ChangeChecker")
                         }
                     };
-                    *counts.entry(Values(row.0)).or_insert(0) += diff;
+                    *counts.entry(OrderedValues(row.0)).or_insert(0) += diff;
                 }
                 counts.retain(|_, count| *count != 0);
                 Effect::Differential(counts)
@@ -891,8 +893,8 @@ impl Effect {
 /// A table's contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Contents {
-    Upsert(BTreeMap<Values, Values>),
-    Differential(BTreeMap<Values, i64>),
+    Upsert(BTreeMap<OrderedValues, OrderedValues>),
+    Differential(BTreeMap<OrderedValues, i64>),
 }
 
 impl Contents {
@@ -904,7 +906,7 @@ impl Contents {
     }
 
     /// Applies `effect`, failing with a row whose count went negative.
-    pub(crate) fn apply(&mut self, effect: &Effect) -> Result<(), Values> {
+    pub(crate) fn apply(&mut self, effect: &Effect) -> Result<(), OrderedValues> {
         match (self, effect) {
             (Contents::Upsert(rows), Effect::Upsert(changes)) => {
                 for (key, row) in changes {
@@ -932,8 +934,8 @@ impl Contents {
     }
 
     /// The rows, sorted, with `Differential` rows repeated by their count.
-    pub(crate) fn sorted(&self) -> Vec<Values> {
-        let mut rows: Vec<Values> = match self {
+    pub(crate) fn sorted(&self) -> Vec<OrderedValues> {
+        let mut rows: Vec<OrderedValues> = match self {
             Contents::Upsert(rows) => rows.values().cloned().collect(),
             Contents::Differential(counts) => counts
                 .iter()

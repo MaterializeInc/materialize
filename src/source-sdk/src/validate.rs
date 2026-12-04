@@ -27,13 +27,10 @@ use crate::catalog::{ChangeShape, Column, Discovery, TableRef};
 use crate::connector::ReaderTable;
 use crate::error::ConnectorError;
 use crate::offset::Offset;
+use crate::order::OrderedValues;
 use crate::reader::{Change, ChangeKind, SnapshotTable, TableId};
 use crate::spec::SnapshotMode;
 use crate::types::{DataType, Key, Row, Value};
-
-mod order;
-
-pub(crate) use order::Values;
 
 /// A contract rule that connector output broke.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -461,9 +458,9 @@ impl Table {
     }
 
     /// The key of an `Upsert` row that passed [`Table::check_row`].
-    fn key_of(&self, row: &Row) -> Option<Values> {
+    fn key_of(&self, row: &Row) -> Option<OrderedValues> {
         let positions = self.key_positions.as_ref()?;
-        Some(Values(
+        Some(OrderedValues(
             positions.iter().map(|&p| row.0[p].clone()).collect(),
         ))
     }
@@ -523,7 +520,7 @@ struct SnapshotState {
     table: Table,
     requested: Offset,
     phase: Phase,
-    keys: BTreeSet<Values>,
+    keys: BTreeSet<OrderedValues>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

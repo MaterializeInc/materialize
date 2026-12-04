@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::catalog::{ChangeShape, Column, TableDesc, TableRef};
 use crate::error::ErrorScope;
 use crate::offset::Offset;
+use crate::order::OrderedValues;
 use crate::testkit::conformance::{
     Check, Failure, Outcome, Report, RestartPoint, Suite, closed_failure, desc, diff_rows,
     read_all, sample, transact,
@@ -29,7 +30,6 @@ use crate::testkit::rng::Rng;
 use crate::testkit::workload::Workload;
 use crate::testkit::{Upstream, UpstreamError};
 use crate::types::{DataType, Row};
-use crate::validate::Values;
 
 /// Random transactions each check writes after changing the upstream.
 const TRANSACTIONS: usize = 4;
@@ -108,7 +108,7 @@ struct Live<'s, 'a> {
     /// definite error.
     descs: Vec<Option<TableDesc>>,
     /// Each table's contents in its ingested columns, as of `upper`.
-    truth: Vec<Vec<Values>>,
+    truth: Vec<Vec<OrderedValues>>,
     /// The frontier the first reader last caught up to.
     upper: Offset,
     rng: Rng,
@@ -257,7 +257,7 @@ impl Live<'_, '_> {
 
     /// Checks that table `i`, and only it, has a definite error, and kept the contents it had when
     /// the upstream changed, `before`.
-    fn expect_table_error(&self, i: usize, what: &str, before: &[Values]) -> Outcome {
+    fn expect_table_error(&self, i: usize, what: &str, before: &[OrderedValues]) -> Outcome {
         let table = &self.suite.tables[i];
         let failure = |message: String| {
             Outcome::Failed(Failure {
@@ -280,11 +280,11 @@ impl Live<'_, '_> {
             }
             Some(_) => {}
         }
-        let mut contents: Vec<Values> = self
+        let mut contents: Vec<OrderedValues> = self
             .baseline
             .contents(table.id)
             .into_iter()
-            .map(|r| Values(r.0))
+            .map(|r| OrderedValues(r.0))
             .collect();
         contents.sort();
         if let Some(diff) = diff_rows(before, &contents) {

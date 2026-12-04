@@ -30,6 +30,7 @@ use crate::config::Config;
 use crate::connector::{ReaderTable, SourceConnector};
 use crate::error::ErrorScope;
 use crate::offset::Offset;
+use crate::order::OrderedValues;
 use crate::reader::{ChangeKind, TableId};
 use crate::spec::OptionScope;
 use crate::testkit::driver::{
@@ -40,7 +41,7 @@ use crate::testkit::rng::Rng;
 use crate::testkit::workload::{self, Workload};
 use crate::testkit::{Mutation, PermissiveContext, Upstream, resolve_config};
 use crate::types::{Key, Row, Value};
-use crate::validate::{self, Rule, Values};
+use crate::validate::{self, Rule};
 
 mod changes;
 
@@ -457,7 +458,7 @@ async fn discover(
 /// and after each later transaction.
 struct History {
     pin: Offset,
-    states: Vec<Vec<Vec<Values>>>,
+    states: Vec<Vec<Vec<OrderedValues>>>,
 }
 
 fn desc(table: &ReaderTable) -> TableDesc {
@@ -472,14 +473,14 @@ fn desc(table: &ReaderTable) -> TableDesc {
 async fn read_all(
     upstream: &mut dyn Upstream,
     descs: &[TableDesc],
-) -> Result<Vec<Vec<Values>>, Failure> {
+) -> Result<Vec<Vec<OrderedValues>>, Failure> {
     let mut all = Vec::with_capacity(descs.len());
     for desc in descs {
         let rows = upstream
             .read_table(desc)
             .await
             .map_err(|e| Failure::new(format!("reading {} failed: {e}", desc.reference)))?;
-        let mut rows: Vec<Values> = rows.into_iter().map(|r| Values(r.0)).collect();
+        let mut rows: Vec<OrderedValues> = rows.into_iter().map(|r| OrderedValues(r.0)).collect();
         rows.sort();
         all.push(rows);
     }
@@ -520,8 +521,8 @@ async fn transact(
     workload: &Workload,
     descs: &[TableDesc],
     rng: &mut Rng,
-    truth: Vec<Vec<Values>>,
-) -> Result<Vec<Vec<Values>>, Failure> {
+    truth: Vec<Vec<OrderedValues>>,
+) -> Result<Vec<Vec<OrderedValues>>, Failure> {
     if workload.is_empty() {
         return Ok(truth);
     }
@@ -548,16 +549,17 @@ async fn transact(
 /// compare by value, since upstreams may normalize their text.
 fn check_read_back(
     descs: &[TableDesc],
-    truth: Vec<Vec<Values>>,
+    truth: Vec<Vec<OrderedValues>>,
     txn: &[Mutation],
-    read: &[Vec<Values>],
+    read: &[Vec<OrderedValues>],
 ) -> Result<(), Failure> {
     let row = |values: &[Value]| values.iter().map(normalize).collect::<Vec<_>>();
-    let rows = |tables: &[Vec<Values>]| -> Vec<Vec<Values>> {
+    let rows = |tables: &[Vec<OrderedValues>]| -> Vec<Vec<OrderedValues>> {
         tables
             .iter()
             .map(|rows| {
-                let mut rows: Vec<Values> = rows.iter().map(|r| Values(row(&r.0))).collect();
+                let mut rows: Vec<OrderedValues> =
+                    rows.iter().map(|r| OrderedValues(row(&r.0))).collect();
                 rows.sort();
                 rows
             })
@@ -582,9 +584,11 @@ fn check_read_back(
         if wrote == got {
             continue;
         }
-        let column_values = |rows: &[Values], j: usize| {
-            let mut values: Vec<Values> =
-                rows.iter().map(|r| Values(vec![r.0[j].clone()])).collect();
+        let column_values = |rows: &[OrderedValues], j: usize| {
+            let mut values: Vec<OrderedValues> = rows
+                .iter()
+                .map(|r| OrderedValues(vec![r.0[j].clone()]))
+                .collect();
             values.sort();
             values
         };
@@ -861,7 +865,8 @@ impl<'a> Suite<'a> {
         let table = &self.tables[index];
         let pin = self.history.pin;
         let mut contents = driver.state_at(table.id, pin)?;
-        let states: Vec<&Vec<Values>> = self.history.states.iter().map(|s| &s[index]).collect();
+        let states: Vec<&Vec<OrderedValues>> =
+            self.history.states.iter().map(|s| &s[index]).collect();
         let mut j = 0;
         for (offset, effect) in driver.log(table.id).range(pin.max(Offset(1))..upper) {
             let _ = contents.apply(effect);
@@ -895,7 +900,7 @@ impl<'a> Suite<'a> {
                     let _ = contents[i].apply(effect);
                 }
             }
-            let now: Vec<Vec<Values>> = contents.iter().map(Contents::sorted).collect();
+            let now: Vec<Vec<OrderedValues>> = contents.iter().map(Contents::sorted).collect();
             if let Some(k) = (j..states.len()).find(|&k| states[k] == now) {
                 j = k;
                 continue;
@@ -1039,7 +1044,7 @@ fn sample<T: Copy>(items: &[T], n: usize) -> Vec<T> {
 }
 
 /// Describes the first difference between two sorted multisets of rows.
-fn diff_rows(expected: &[Values], actual: &[Values]) -> Option<String> {
+fn diff_rows(expected: &[OrderedValues], actual: &[OrderedValues]) -> Option<String> {
     let mut missing = vec![];
     let mut unexpected = vec![];
     let (mut i, mut j) = (0, 0);
@@ -1067,7 +1072,7 @@ fn diff_rows(expected: &[Values], actual: &[Values]) -> Option<String> {
     if missing.is_empty() && unexpected.is_empty() {
         return None;
     }
-    let show = |rows: &[&Values]| {
+    let show = |rows: &[&OrderedValues]| {
         let shown: Vec<_> = rows.iter().take(3).map(|r| format!("{:?}", r.0)).collect();
         let more = rows.len().saturating_sub(3);
         let more = if more > 0 {
@@ -1088,7 +1093,7 @@ fn diff_rows(expected: &[Values], actual: &[Values]) -> Option<String> {
 
 /// Describes the first entry where two offsets' effects differ.
 fn describe(expected: Option<&Effect>, actual: Option<&Effect>) -> String {
-    let entries = |effect: Option<&Effect>| -> BTreeMap<Values, String> {
+    let entries = |effect: Option<&Effect>| -> BTreeMap<OrderedValues, String> {
         match effect {
             None => BTreeMap::new(),
             Some(Effect::Upsert(rows)) => rows
