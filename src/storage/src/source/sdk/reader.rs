@@ -28,6 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use mz_ore::collections::HashMap;
 use mz_ore::now::NowFn;
 use mz_repr::{Diff, Row};
@@ -411,17 +414,18 @@ impl Reader {
         let result = {
             let snapshot = snapshot(connector, &*reader, &requests, &mut snapshot_out);
             let stream = stream(connector, &*reader, from, &mut change_out);
+            // In one set, the loops are polled only when woken, not on every wakeup of the data
+            // path.
+            let mut loops: FuturesUnordered<BoxFuture<'_, Result<Infallible, ConnectorError>>> = [
+                probe_reader(connector, &*reader, self.ticker(), &self.probes).boxed(),
+                acknowledge(connector, &*reader, &mut self.committed, &self.read_only).boxed(),
+                revalidate(connector, &*reader, self.revalidate_interval).boxed(),
+            ]
+            .into_iter()
+            .collect();
             tokio::select! {
                 result = futures::future::try_join(snapshot, stream) => result.map(|_| ()),
-                result = probe_reader(connector, &*reader, self.ticker(), &self.probes) => {
-                    result.map(|never| match never {})
-                }
-                result = acknowledge(connector, &*reader, &mut self.committed, &self.read_only) => {
-                    result.map(|never| match never {})
-                }
-                result = revalidate(connector, &*reader, self.revalidate_interval) => {
-                    result.map(|never| match never {})
-                }
+                Some(result) = loops.next() => result.map(|never| match never {}),
             }
         };
 
