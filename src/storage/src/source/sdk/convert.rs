@@ -247,7 +247,7 @@ fn pack_key<'a>(
 
 /// A value that the writer checks should have rejected, which only a contract violation explains.
 fn mismatch(reference: &TableRef, column: &OutputColumn, value: &Value) -> ConnectorError {
-    ConnectorError::contract_violation(format!(
+    ConnectorError::internal(format!(
         "table {reference}, column {}: {value:?} is not a value of type {:?}",
         column.name, column.upstream_type
     ))
@@ -489,6 +489,6 @@ mod tests {
                 Value::Null,
             ]))
             .unwrap_err();
-        assert_eq!(err.kind(), mz_source_sdk::ErrorKind::ContractViolation);
+        assert_eq!(err.kind(), mz_source_sdk::ErrorKind::Internal);
     }
 }

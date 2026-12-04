@@ -131,8 +131,8 @@ pub struct SnapshotTable {
 /// `Upsert` table have distinct keys.
 ///
 /// Materialize checks each call against this protocol and the rest of the contract where it can,
-/// and fails the call with [`ErrorKind::ContractViolation`](crate::ErrorKind::ContractViolation).
-/// The connector must then stop and return that error.
+/// and fails the call with an [internal](crate::ErrorKind::Internal) error that names the broken
+/// rule. The connector must then stop and return that error.
 #[async_trait]
 pub trait SnapshotWriter: Send {
     /// Begins `table`'s snapshot, taken at `frontier`.
@@ -165,9 +165,9 @@ pub trait SnapshotWriter: Send {
 /// larger than the `storage_source_sdk_max_offset_bytes` system parameter stalls the source until
 /// the parameter is raised.
 ///
-/// Materialize checks each call against this contract and fails it with
-/// [`ErrorKind::ContractViolation`](crate::ErrorKind::ContractViolation). The connector must then
-/// stop and return that error.
+/// Materialize checks each call against this contract and fails it with an
+/// [internal](crate::ErrorKind::Internal) error that names the broken rule. The connector must
+/// then stop and return that error.
 #[async_trait]
 pub trait ChangeWriter: Send {
     /// Declares the columns of `table`'s following rows.

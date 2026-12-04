@@ -397,19 +397,6 @@ async fn retraction_before_insertion_within_an_offset_consolidates() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
-async fn connectors_cannot_raise_violations() {
-    let tables = vec![upsert_table("t")];
-    let connector = Scripted::new(
-        tables.clone(),
-        empty_snapshot(1),
-        vec![Step::Fail(ConnectorError::contract_violation("made up"))],
-    );
-    let mut driver = driver(&connector, &tables, Offset(10));
-    let violation = violation(driver.run(Until::Frontier(Offset(30))).await);
-    assert_eq!(violation.rule, Rule::UnraisedViolation);
-}
-
-#[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn snapshot_must_finish_every_table() {
     let tables = vec![upsert_table("t")];
     let connector = Scripted::new(tables.clone(), vec![Step::Start(0, 10)], vec![]);

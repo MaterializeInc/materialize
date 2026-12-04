@@ -415,8 +415,9 @@ v1.
 #### Error model
 
 `ConnectorError { kind, scope, message, detail, hint, cause }`, with `kind` one of `Transient`,
-`Definite`, `Internal` or `ContractViolation`, and `scope` either `Source` or `Table(id)`. The
-message says what is wrong, and the hint says what to do.
+`Definite` or `Internal`, and `scope` either `Source` or `Table(id)`. The message says what is
+wrong, and the hint says what to do. A contract violation that the adapter's writers detect is an
+`Internal` error whose message names the broken rule.
 
 | Category | Raised by | Materialize does | User sees |
 |---|---|---|---|

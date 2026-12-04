@@ -746,12 +746,11 @@ pub fn changes(changes: Vec<Change>) -> Result<Vec<SdkChange>, DecodeError> {
 }
 
 impl From<&ConnectorError> for Error {
-    /// A remote cannot declare a contract violation, so one becomes transient.
     fn from(error: &ConnectorError) -> Self {
         let kind = match error.kind() {
             SdkErrorKind::Definite => ErrorKind::Definite,
             SdkErrorKind::Internal => ErrorKind::Internal,
-            SdkErrorKind::Transient | SdkErrorKind::ContractViolation => ErrorKind::Transient,
+            SdkErrorKind::Transient => ErrorKind::Transient,
         };
         Error {
             kind: kind.into(),

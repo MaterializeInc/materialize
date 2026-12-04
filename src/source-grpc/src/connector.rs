@@ -518,7 +518,7 @@ impl Remote {
     /// A message the SDK's types cannot represent. The server broke the protocol, which only a
     /// new server release fixes, so this stalls the source like any contract violation.
     fn malformed(&self, what: &str, error: DecodeError) -> ConnectorError {
-        ConnectorError::contract_violation(format!(
+        ConnectorError::internal(format!(
             "the connector server at {} sent a malformed {what} message: {error}",
             self.url
         ))
@@ -564,7 +564,7 @@ impl GrpcReader {
         let error = ConnectorError::from(error);
         match error.scope() {
             ErrorScope::Table(table) if !self.tables.contains(&table) => {
-                ConnectorError::contract_violation(format!(
+                ConnectorError::internal(format!(
                     "the connector server at {} reported an error for unknown {table:?}: {error}",
                     self.remote.url
                 ))
@@ -818,7 +818,5 @@ mod tests {
         assert_eq!(internal.kind(), ErrorKind::Internal);
         let internal = proto::Error::from(&ConnectorError::internal("bug"));
         assert_eq!(internal.kind(), proto::ErrorKind::Internal);
-        let violation = proto::Error::from(&ConnectorError::contract_violation("bad"));
-        assert_eq!(violation.kind(), proto::ErrorKind::Transient);
     }
 }

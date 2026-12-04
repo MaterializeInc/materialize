@@ -353,8 +353,7 @@ impl<'a> Driver<'a> {
                             return Err(RunError::Definite(error));
                         }
                         ErrorKind::Internal => return Err(RunError::Internal(error)),
-                        // `failed` turned contract violations into `SessionEnd::Violation`.
-                        ErrorKind::Transient | ErrorKind::ContractViolation => {}
+                        ErrorKind::Transient => {}
                     }
                     report.transient_errors.push(error);
                     if report.transient_errors.len() > self.options.max_retries {
@@ -553,14 +552,6 @@ fn failed(core: &Mutex<Core>, error: ConnectorError) -> SessionEnd {
     let violation = lock(core).violation.clone();
     if let Some(violation) = violation {
         return SessionEnd::Violation(violation);
-    }
-    if error.kind() == ErrorKind::ContractViolation {
-        return SessionEnd::Violation(Violation::new(
-            Rule::UnraisedViolation,
-            None,
-            None,
-            format!("the connector returned a contract violation no writer raised: {error}"),
-        ));
     }
     SessionEnd::Error(error)
 }

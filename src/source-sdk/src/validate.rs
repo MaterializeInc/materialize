@@ -93,9 +93,6 @@ pub enum Rule {
     /// A `Differential` table's count went negative. Only the reference driver checks it, because
     /// it needs the table's contents.
     NegativeCount,
-    /// The connector returned [`ErrorKind::ContractViolation`](crate::ErrorKind::ContractViolation)
-    /// that no writer raised. Only the reference driver checks it.
-    UnraisedViolation,
 }
 
 /// The longest table reference part or column name, in bytes: the length limit of a Materialize
@@ -146,7 +143,7 @@ impl fmt::Display for Violation {
 
 impl From<Violation> for ConnectorError {
     fn from(violation: Violation) -> Self {
-        ConnectorError::contract_violation(violation.to_string())
+        ConnectorError::internal(violation.to_string())
     }
 }
 

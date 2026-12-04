@@ -160,7 +160,7 @@ Write the harness first. Every later step is then test-driven.
 | Decode failure or protocol surprise (a connector bug) | `internal` | source |
 | Dropped table or ingested column, table removed from the feed | `definite` | `.for_table(id)` |
 | Resume point past retention, dropped feed, unsupported setting appeared | `definite` | source |
-| A writer call failed with `ContractViolation` | return it unchanged | |
+| A writer call failed | return its error unchanged | |
 
 - A definite error is permanent data, so it must follow deterministically from upstream history.
 - An `internal` error or a contract violation stalls the source with a status that names a

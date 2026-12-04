@@ -270,7 +270,7 @@ pub(crate) fn finish_options(
             connector.validate_config(scope, &config)
         }))
         .map_err(|panic| {
-            ConnectorError::contract_violation(format!(
+            ConnectorError::internal(format!(
                 "connector {} {} panicked: {panic}",
                 info.name, info.version
             ))

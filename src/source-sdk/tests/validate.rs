@@ -554,13 +554,13 @@ fn checkers_stay_failed() {
 }
 
 #[test] // allow(test-attribute)
-fn violations_become_contract_violation_errors() {
+fn violations_become_internal_errors() {
     let mut checker = ChangeChecker::new(&tables(), Offset(10));
     let violation = checker.changes(Offset(0), &[upsert(1)]).unwrap_err();
     assert!(violation.message.contains("table users"), "{violation}");
     assert!(violation.message.contains("offset 0"), "{violation}");
     let error = ConnectorError::from(violation);
-    assert_eq!(error.kind(), ErrorKind::ContractViolation);
+    assert_eq!(error.kind(), ErrorKind::Internal);
     assert!(error.message().contains("OffsetZero"), "{error}");
 }
 

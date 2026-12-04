@@ -318,9 +318,7 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
         };
         match error.kind() {
             ErrorKind::Transient => return Err(SdkError::Transient(error)),
-            ErrorKind::Internal | ErrorKind::ContractViolation => {
-                return Err(SdkError::Bug(error));
-            }
+            ErrorKind::Internal => return Err(SdkError::Bug(error)),
             ErrorKind::Definite => {}
         }
         let sealed: Vec<usize> = match error.scope() {
@@ -328,7 +326,7 @@ async fn run_sessions(args: ReaderArgs) -> Result<(), SdkError> {
             ErrorScope::Table(id) => match tables.iter().find(|t| t.id() == id) {
                 Some(table) => vec![table.output],
                 None => {
-                    return Err(SdkError::Bug(ConnectorError::contract_violation(format!(
+                    return Err(SdkError::Bug(ConnectorError::internal(format!(
                         "definite error for unknown {id:?}: {error}"
                     ))));
                 }
@@ -388,7 +386,7 @@ async fn probe_upstream(
         )
         .await
         .map_err(|error| match error.kind() {
-            ErrorKind::Internal | ErrorKind::ContractViolation => SdkError::Bug(error),
+            ErrorKind::Internal => SdkError::Bug(error),
             // With no tables there is nothing a definite error could end.
             ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
         })?;
@@ -618,14 +616,7 @@ async fn acknowledge(
             match catch_connector_panic(connector, reader.committed(Offset(frontier.offset))).await
             {
                 Ok(()) => acknowledged = Some(frontier),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::Internal | ErrorKind::ContractViolation
-                    ) =>
-                {
-                    return Err(error);
-                }
+                Err(error) if error.kind() == ErrorKind::Internal => return Err(error),
                 // Acknowledgements are best effort, and the next frontier retries.
                 Err(error) => tracing::warn!(%error, %frontier, "acknowledging failed"),
             }
