@@ -312,6 +312,11 @@ impl StorageController for Controller {
         self.reconcile_dangling_statistics();
         self.initialized = true;
 
+        // The warm task's fetchers keep the shard state it loaded cached. Bootstrap registers
+        // collections over several `create_collections_for_bootstrap` calls, one per dependency
+        // layer, so dropping the task any earlier makes later layers load that state again.
+        drop(self.persist_warm_task.take());
+
         for instance in self.instances.values_mut() {
             instance.send(StorageCommand::InitializationComplete);
         }
@@ -862,10 +867,6 @@ impl StorageController for Controller {
                 migrated_storage_collections,
             )
             .await?;
-
-        // At this point we're connected to all the collection shards in persist. Our warming task
-        // is no longer useful, so abort it if it's still running.
-        drop(self.persist_warm_task.take());
 
         // Validate first, to avoid corrupting state.
         // 1. create a dropped identifier, or
@@ -4220,4 +4221,198 @@ fn swap_updates(
         update.extend(replace_with.iter().map(|time| (*time, -1)));
     }
     update
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroI64;
+
+    use mz_build_info::DUMMY_BUILD_INFO;
+    use mz_ore::now::SYSTEM_TIME;
+    use mz_persist_client::cfg::PersistConfig;
+    use mz_persist_client::rpc::PubSubClientConnection;
+    use mz_repr::SqlScalarType;
+    use mz_secrets::InMemorySecretsController;
+    use mz_storage_client::storage_collections::StorageCollectionsImpl;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct TestStorageTxn {
+        collection_metadata: BTreeMap<GlobalId, ShardId>,
+        txn_wal_shard: ShardId,
+    }
+
+    impl StorageTxn for TestStorageTxn {
+        fn get_collection_metadata(&self) -> BTreeMap<GlobalId, ShardId> {
+            self.collection_metadata.clone()
+        }
+
+        fn insert_collection_metadata(
+            &mut self,
+            _: BTreeMap<GlobalId, ShardId>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        fn delete_collection_metadata(
+            &mut self,
+            _: BTreeSet<GlobalId>,
+        ) -> Vec<(GlobalId, ShardId)> {
+            unimplemented!()
+        }
+
+        fn get_unfinalized_shards(&self) -> BTreeSet<ShardId> {
+            BTreeSet::new()
+        }
+
+        fn insert_unfinalized_shards(&mut self, _: BTreeSet<ShardId>) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        fn remove_unfinalized_shards(&mut self, _: BTreeSet<ShardId>) {
+            unimplemented!()
+        }
+
+        fn get_txn_wal_shard(&self) -> Option<ShardId> {
+            Some(self.txn_wal_shard)
+        }
+
+        fn write_txn_wal_shard(&mut self, _: ShardId) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+    }
+
+    /// Returns a read-write controller over in-memory persist that knows a shard for each of
+    /// `ids`, as the catalog's collection metadata would.
+    async fn test_controller(
+        registry: &MetricsRegistry,
+        ids: impl IntoIterator<Item = GlobalId>,
+    ) -> (Controller, StorageMetadata) {
+        let persist_clients = Arc::new(PersistClientCache::new(
+            PersistConfig::new_for_tests(),
+            registry,
+            |_, _| PubSubClientConnection::noop(),
+        ));
+        let persist_location = PersistLocation::new_in_mem();
+        let txn = TestStorageTxn {
+            collection_metadata: ids.into_iter().map(|id| (id, ShardId::new())).collect(),
+            txn_wal_shard: ShardId::new(),
+        };
+        let connection_context =
+            ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new()));
+        let txns_metrics = Arc::new(TxnMetrics::new(registry));
+        let read_only = false;
+
+        let storage_collections = StorageCollectionsImpl::new(
+            persist_location.clone(),
+            Arc::clone(&persist_clients),
+            registry,
+            SYSTEM_TIME.clone(),
+            Arc::clone(&txns_metrics),
+            NonZeroI64::new(1).expect("nonzero"),
+            read_only,
+            connection_context.clone(),
+            &txn,
+        )
+        .await;
+        let controller = Controller::new(
+            &DUMMY_BUILD_INFO,
+            persist_location,
+            persist_clients,
+            SYSTEM_TIME.clone(),
+            WallclockLagFn::new(SYSTEM_TIME.clone()),
+            txns_metrics,
+            read_only,
+            registry,
+            ControllerMetrics::new(registry),
+            connection_context,
+            &txn,
+            Arc::new(storage_collections),
+        )
+        .await;
+        let storage_metadata = StorageMetadata {
+            collection_metadata: txn.collection_metadata,
+            unfinalized_shards: BTreeSet::new(),
+        };
+        (controller, storage_metadata)
+    }
+
+    fn shard_mapping_description() -> CollectionDescription {
+        CollectionDescription {
+            desc: RelationDesc::builder()
+                .with_column("object_id", SqlScalarType::String.nullable(false))
+                .with_column("shard_id", SqlScalarType::String.nullable(true))
+                .finish(),
+            data_source: DataSource::Introspection(IntrospectionType::ShardMapping),
+            since: None,
+            timeline: None,
+            primary: None,
+        }
+    }
+
+    fn persist_cmds_started(registry: &MetricsRegistry, cmd: &str) -> f64 {
+        registry
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "mz_persist_cmd_started_count")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == "cmd" && label.value() == cmd)
+            })
+            .map(|metric| metric.get_counter().value())
+            .sum()
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: integer-to-pointer casts and `ptr::from_exposed_addr`
+    async fn bootstrap_layers_reuse_warmed_shard_state() {
+        let registry = MetricsRegistry::new();
+        let shard_mapping = GlobalId::System(1);
+        let first_layer = GlobalId::User(1);
+        let second_layer = GlobalId::User(2);
+        let (mut controller, storage_metadata) =
+            test_controller(&registry, [shard_mapping, first_layer, second_layer]).await;
+
+        while !controller
+            .persist_warm_task
+            .as_ref()
+            .expect("warm task runs until initialization completes")
+            .is_finished()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state_loads = persist_cmds_started(&registry, "init_state");
+
+        let layers = [
+            vec![
+                (shard_mapping, shard_mapping_description()),
+                (
+                    first_layer,
+                    CollectionDescription::for_other(RelationDesc::empty(), None),
+                ),
+            ],
+            vec![(
+                second_layer,
+                CollectionDescription::for_other(RelationDesc::empty(), None),
+            )],
+        ];
+        for layer in layers {
+            controller
+                .create_collections_for_bootstrap(&storage_metadata, None, layer, &BTreeSet::new())
+                .await
+                .expect("collections are valid");
+        }
+        assert_eq!(
+            persist_cmds_started(&registry, "init_state"),
+            state_loads,
+            "bootstrap reloaded shard state that the warm task had loaded"
+        );
+
+        controller.initialization_complete();
+        assert_none!(controller.persist_warm_task);
+    }
 }
