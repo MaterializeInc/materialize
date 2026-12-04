@@ -3121,6 +3121,40 @@ mod tests {
         .await;
     }
 
+    /// Disabling a connector must not break objects that already use it, so re-planning a stored
+    /// statement skips the connector gate.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
+    async fn test_replanning_stored_sdk_connection_skips_connector_gate() {
+        use mz_source_sdk::SourceConnector;
+        use mz_source_sdk::testkit::mock::{MockConnector, MockUpstream};
+
+        use crate::catalog::state::CatalogState;
+
+        let connector: &'static dyn SourceConnector =
+            Box::leak(Box::new(MockConnector::new(MockUpstream::new())));
+        mz_source_sdk::registry::install(Box::leak(Box::new([connector])));
+
+        Catalog::with_debug(|mut catalog| async move {
+            let sql = "CREATE CONNECTION materialize.public.c TO mock ()";
+            let conn_catalog = catalog.for_system_session();
+            let error = CatalogState::parse_plan(sql, Some(&PlanContext::zero()), &conn_catalog)
+                .expect_err("the gate is off by default");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the mock source connector is not available"),
+                "{error}"
+            );
+            CatalogState::parse_plan(sql, None, &conn_catalog).expect("boot re-plans");
+            catalog
+                .deserialize_plan_with_enable_for_item_parsing(sql, false)
+                .expect("re-planning with a plan context skips the gate");
+            catalog.expire().await;
+        })
+        .await;
+    }
+
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] //  unsupported operation: can't call foreign function `TLS_client_method` on OS `linux`
     async fn test_table_defs_keys_with_nullable_columns_are_nulls_not_distinct() {

@@ -1441,7 +1441,9 @@ impl CatalogState {
         force_if_exists_skip: bool,
     ) -> Result<(Plan, ResolvedIds), AdapterError> {
         self.with_enable_for_item_parsing(|state| {
-            let pcx = PlanContext::zero().with_ignore_if_exists_errors(force_if_exists_skip);
+            let pcx = PlanContext::zero()
+                .with_ignore_if_exists_errors(force_if_exists_skip)
+                .with_replanning(true);
             let pcx = Some(&pcx);
             let session_catalog = state.for_system_session();
 

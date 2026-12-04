@@ -95,13 +95,13 @@ pub(crate) enum Origin {
 }
 
 impl Origin {
-    /// Classifies by the plan context, which is absent exactly when re-planning a stored
-    /// statement, as at boot or after `ALTER CONNECTION` rewrites one.
+    /// Classifies by the plan context. The catalog re-plans a stored statement without one, as
+    /// at boot or after `ALTER CONNECTION` rewrites it, or with one marked
+    /// [`replanning`](crate::plan::PlanContext::replanning).
     pub(crate) fn of(scx: &StatementContext) -> Self {
-        if scx.pcx.is_some() {
-            Origin::New
-        } else {
-            Origin::Stored
+        match scx.pcx {
+            Some(pcx) if !pcx.replanning => Origin::New,
+            _ => Origin::Stored,
         }
     }
 }
