@@ -476,6 +476,50 @@ async fn snapshot_then_stream_reproduces_final_state() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn a_snapshot_of_many_tables_reads_every_row_of_each() -> anyhow::Result<()> {
+    let Some(emulator) = emulator() else {
+        return Ok(());
+    };
+    // More tables than a snapshot reads at once, and one with more rows than
+    // a batch holds.
+    const TABLES: usize = 20;
+    const BIG: usize = 2500;
+    let mut ddl: Vec<_> = (0..TABLES)
+        .map(|i| format!("CREATE TABLE t{i:02} (id INT64 NOT NULL, a INT64) PRIMARY KEY (id)"))
+        .collect();
+    ddl.push("CREATE CHANGE STREAM cs FOR ALL OPTIONS (value_capture_type = 'NEW_ROW')".into());
+    let ddl: Vec<_> = ddl.iter().map(String::as_str).collect();
+    let db = emulator.database(Dialect::GoogleSql, &ddl).await?;
+    let ids: Vec<_> = (1..=TABLES).map(|i| u32::try_from(i).unwrap()).collect();
+    let tables = reader_tables(&CONNECTOR, &db, "cs", &ids).await?;
+
+    let rows = |i: usize| if i == 0 { BIG } else { i };
+    let inserts: Vec<_> = (0..TABLES)
+        .map(|i| {
+            format!(
+                "INSERT INTO t{i:02} (id, a) SELECT n, {i} FROM UNNEST(GENERATE_ARRAY(1, {})) AS n",
+                rows(i)
+            )
+        })
+        .collect();
+    let end = next(db.exec(&inserts).await?);
+
+    let contents = snapshot(&db, "cs", &tables, end).await?;
+    for (i, contents) in contents.iter().enumerate() {
+        let expected: Vec<_> = (1..=rows(i))
+            .map(|n| {
+                Row(vec![
+                    Value::Int64(i64::try_from(n).unwrap()),
+                    Value::Int64(i64::try_from(i).unwrap()),
+                ])
+            })
+            .collect();
+        assert_eq!(contents, &expected, "table t{i:02}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
 async fn multi_table_transactions_are_atomic() -> anyhow::Result<()> {
     let Some(emulator) = emulator() else {
         return Ok(());

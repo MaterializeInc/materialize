@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
+use futures::stream::{self, TryStreamExt};
 use google_cloud_gax::error::rpc::Code;
 use mz_source_sdk::catalog::{ChangeShape, Column, Details, Discovery, TableDesc};
 use mz_source_sdk::config::{Config, Secret};
@@ -20,12 +21,13 @@ use mz_source_sdk::reader::{
     Change, ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd, TableId,
 };
 use mz_source_sdk::spec::OptionType;
+use mz_source_sdk::types::Row;
 use mz_source_sdk::{
     Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, ErrorKind, Offset, OpenRequest,
     OptionScope, OptionSpec, ReaderTable, SourceConnector, SourceReader,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::change_stream::{self, ChangeStreamOptions, ChangeStreamReader, Event};
 use crate::client::{Auth, ConnectionConfig, Dialect, SpannerClient};
@@ -42,6 +44,9 @@ const CHANGE_STREAM: &str = "CHANGE STREAM";
 
 /// Rows per [`SnapshotWriter::rows`] call.
 const SNAPSHOT_BATCH: usize = 1024;
+/// Upstream calls one snapshot has in flight, across all of its tables. It
+/// bounds the read load on the database and the batches held in memory.
+const SNAPSHOT_CONCURRENCY: usize = 8;
 /// Events buffered between the change stream reader and the writer.
 const EVENT_BUFFER: usize = 64;
 
@@ -504,22 +509,11 @@ struct SpannerReader {
     ids: Vec<TableId>,
 }
 
-/// Why reading a table's snapshot failed.
-enum SnapshotFailure {
-    Upstream(Error),
-    Writer(ConnectorError),
-}
-
-impl From<Error> for SnapshotFailure {
-    fn from(err: Error) -> Self {
-        SnapshotFailure::Upstream(err)
-    }
-}
-
-impl From<ConnectorError> for SnapshotFailure {
-    fn from(err: ConnectorError) -> Self {
-        SnapshotFailure::Writer(err)
-    }
+/// What the readers of a snapshot hand to its writer.
+enum SnapshotEvent {
+    Rows(TableId, Vec<Row>),
+    /// Every row of the table was sent.
+    Finished(TableId),
 }
 
 impl SpannerReader {
@@ -530,30 +524,48 @@ impl SpannerReader {
         })
     }
 
-    /// Writes the rows of `table` as of `at`.
+    /// Sends the rows of `table` as of `request.frontier`, then that the table
+    /// is finished. Every upstream call holds one of `slots`.
     async fn read_table(
         &self,
-        id: TableId,
+        request: &SnapshotTable,
         table: &TableSchema,
-        at: Offset,
-        out: &mut dyn SnapshotWriter,
-    ) -> Result<(), SnapshotFailure> {
-        for partition in self.client.plan_snapshot(table, at).await? {
-            let mut rows = self
-                .client
-                .read_snapshot_partition(&partition, table)
-                .await?;
-            let mut batch = Vec::with_capacity(SNAPSHOT_BATCH);
-            while let Some(row) = rows.next().await {
-                batch.push(row?);
-                if batch.len() == SNAPSHOT_BATCH {
-                    out.rows(id, std::mem::take(&mut batch)).await?;
+        slots: &Semaphore,
+        tx: &mpsc::Sender<SnapshotEvent>,
+    ) -> Result<(), Error> {
+        // The snapshot at frontier F holds every commit before F, which is
+        // what a read at F - 1µs sees.
+        let partitions = match request.frontier.prev() {
+            Some(at) => {
+                let _slot = slots.acquire().await.expect("never closed");
+                self.client.plan_snapshot(table, at).await?
+            }
+            None => Vec::new(),
+        };
+        // A send fails only after the writer failed, and `snapshot` returns
+        // that failure.
+        stream::iter(partitions.iter().map(Ok))
+            .try_for_each_concurrent(None, |partition| async move {
+                let _slot = slots.acquire().await.expect("never closed");
+                let mut rows = self
+                    .client
+                    .read_snapshot_partition(partition, table)
+                    .await?;
+                let mut batch = Vec::with_capacity(SNAPSHOT_BATCH);
+                while let Some(row) = rows.next().await {
+                    batch.push(row?);
+                    if batch.len() == SNAPSHOT_BATCH {
+                        let rows = std::mem::take(&mut batch);
+                        let _ = tx.send(SnapshotEvent::Rows(request.table, rows)).await;
+                    }
                 }
-            }
-            if !batch.is_empty() {
-                out.rows(id, batch).await?;
-            }
-        }
+                if !batch.is_empty() {
+                    let _ = tx.send(SnapshotEvent::Rows(request.table, batch)).await;
+                }
+                Ok(())
+            })
+            .await?;
+        let _ = tx.send(SnapshotEvent::Finished(request.table)).await;
         Ok(())
     }
 
@@ -630,24 +642,38 @@ impl SourceReader for SpannerReader {
         tables: &[SnapshotTable],
         out: &mut dyn SnapshotWriter,
     ) -> Result<(), ConnectorError> {
+        let mut requests = Vec::with_capacity(tables.len());
         for request in tables {
-            let idx = self.table(request.table)?;
-            let table = &self.reader.tables()[idx];
+            let table = &self.reader.tables()[self.table(request.table)?];
             out.start(request.table, request.frontier).await?;
             out.schema(request.table, table.columns.clone()).await?;
-            // The snapshot at frontier F holds every commit before F, which is
-            // what a read at F - 1µs sees.
-            if let Some(at) = request.frontier.0.checked_sub(1) {
-                match self.read_table(request.table, table, Offset(at), out).await {
-                    Ok(()) => {}
-                    Err(SnapshotFailure::Writer(e)) => return Err(e),
-                    Err(SnapshotFailure::Upstream(e)) => {
-                        return Err(self.snapshot_error(e, request.table, table).await);
+            requests.push((request, table));
+        }
+        // One batch per reader waits for the writer.
+        let (tx, mut rx) = mpsc::channel(SNAPSHOT_CONCURRENCY);
+        // `read` owns `tx`, so `write` ends once every table is read.
+        let read = async move {
+            let slots = Semaphore::new(SNAPSHOT_CONCURRENCY);
+            let (slots, tx) = (&slots, &tx);
+            stream::iter(requests.into_iter().map(Ok))
+                .try_for_each_concurrent(None, |(request, table)| async move {
+                    match self.read_table(request, table, slots, tx).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(self.snapshot_error(e, request.table, table).await),
                     }
+                })
+                .await
+        };
+        let write = async {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    SnapshotEvent::Rows(table, rows) => out.rows(table, rows).await?,
+                    SnapshotEvent::Finished(table) => out.finish(table).await?,
                 }
             }
-            out.finish(request.table).await?;
-        }
+            Ok(())
+        };
+        futures::future::try_join(read, write).await?;
         Ok(())
     }
 
