@@ -521,19 +521,22 @@ impl ConnectionOptionExtracted {
             }
             CreateConnectionType::Ssh => {
                 let key_algorithm = match self.key_algorithm {
-                    Some(algorithm) => {
-                        scx.require_feature_flag(&vars::ENABLE_SSH_KEY_ALGORITHM)?;
-                        algorithm
-                            .parse::<SshKeyAlgorithm>()
-                            .map_err(|e| sql_err!("invalid CONNECTION: {e}"))?
-                    }
+                    Some(algorithm) => algorithm
+                        .parse::<SshKeyAlgorithm>()
+                        .map_err(|e| sql_err!("invalid CONNECTION: {e}"))?,
                     None if scx.is_feature_flag_enabled(&vars::ENABLE_SSH_KEY_ALGORITHM) => {
                         SshKeyAlgorithm::EcdsaP384
                     }
                     None => SshKeyAlgorithm::Ed25519,
                 };
-                // Existing connections replan with their public keys, so the
-                // algorithm only applies to newly generated keys.
+                // A stored definition carries its public keys, so replanning it
+                // generates no keys. Checking the flag only for new P-384 keys
+                // keeps ALTER CONNECTION and explicit `ssh-ed25519` working
+                // while the flag is off.
+                let generates_keys = self.public_key1.is_none() || self.public_key2.is_none();
+                if generates_keys && key_algorithm == SshKeyAlgorithm::EcdsaP384 {
+                    scx.require_feature_flag(&vars::ENABLE_SSH_KEY_ALGORITHM)?;
+                }
                 let ensure_key = |public_key| match public_key {
                     Some(public_key) => Ok::<_, anyhow::Error>(SshKey::PublicOnly(public_key)),
                     None => {

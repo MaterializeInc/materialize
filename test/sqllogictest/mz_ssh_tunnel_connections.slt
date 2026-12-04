@@ -85,7 +85,10 @@ CREATE CONNECTION sc_bad TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY A
 statement error cannot ALTER SSH TUNNEL option KEY ALGORITHM
 ALTER CONNECTION sc_ed SET (KEY ALGORITHM = 'ecdsa-sha2-nistp384')
 
-# With the flag off, new connections fall back to Ed25519 and the option is rejected.
+statement ok
+CREATE CONNECTION sc_p384 TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ecdsa-sha2-nistp384')
+
+# With the flag off, new connections fall back to Ed25519, and only new P-384 keys are refused.
 simple conn=mz_system,user=mz_system
 ALTER SYSTEM SET enable_ssh_key_algorithm = false
 ----
@@ -94,16 +97,28 @@ COMPLETE 0
 statement ok
 CREATE CONNECTION sc_off TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz')
 
-query T
-SELECT public_key_1 LIKE 'ssh-ed25519 %'
+statement ok
+CREATE CONNECTION sc_off_ed TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ssh-ed25519')
+
+query TT
+SELECT c.name, public_key_1 LIKE 'ssh-ed25519 %'
 FROM mz_ssh_tunnel_connections stc
 JOIN mz_connections c USING (id)
-WHERE c.name = 'sc_off'
+WHERE c.name IN ('sc_off', 'sc_off_ed')
+ORDER BY c.name
 ----
-true
+sc_off  true
+sc_off_ed  true
 
-statement error the KEY ALGORITHM option is not available
-CREATE CONNECTION sc_off2 TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ssh-ed25519')
+statement error ECDSA P-384 key generation for new SSH tunnel connections is not available
+CREATE CONNECTION sc_off_p384 TO SSH TUNNEL (HOST 'ssh.example.com', USER 'mz', KEY ALGORITHM 'ecdsa-sha2-nistp384')
+
+# Altering replans the stored definition, which generates no keys.
+statement ok
+ALTER CONNECTION sc_ed SET (HOST 'ssh2.example.com') WITH (VALIDATE = false)
+
+statement ok
+ALTER CONNECTION sc_p384 SET (HOST 'ssh2.example.com') WITH (VALIDATE = false)
 
 simple conn=mz_system,user=mz_system
 ALTER SYSTEM RESET enable_ssh_key_algorithm
@@ -114,7 +129,13 @@ statement ok
 DROP CONNECTION sc_ed
 
 statement ok
+DROP CONNECTION sc_p384
+
+statement ok
 DROP CONNECTION sc_off
+
+statement ok
+DROP CONNECTION sc_off_ed
 
 # --- Non-ssh connections are excluded -----------------------------------------
 
