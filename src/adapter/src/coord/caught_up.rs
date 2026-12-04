@@ -377,7 +377,7 @@ impl StabilityGate {
             let observation = observe_stability(&replica_health, now, stability_period_ms);
             if let Some(reason) = observation.blocked_by {
                 all_ready = false;
-                tracing::info!(
+                tracing::debug!(
                     %cluster_id,
                     ?reason,
                     replicas = ?health,
@@ -1105,7 +1105,7 @@ impl CaughtUpCheck {
                 // investigate why environments are cutting over but then a lot
                 // of compute collections are _not_ in fact hydrated on
                 // clusters.
-                tracing::info!(
+                tracing::debug!(
                     %id,
                     ?readiness,
                     ?write_frontier,
