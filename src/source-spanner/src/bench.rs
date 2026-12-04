@@ -581,24 +581,21 @@ fn bench_change_stream() {
                                     tokens: tokens.collect(),
                                 };
                                 return Box::pin(stream::iter([
-                                    Msg::Records(None, vec![children]),
-                                    Msg::Finished(None),
+                                    Msg::Records(vec![children]),
+                                    Msg::Finished,
                                 ]));
                             };
                             let k: usize = token.parse().expect("a partition number");
                             let rows = parts[k].take().expect("each partition starts once");
                             let mut parser = RowParser::new(Arc::clone(&ctx));
                             let ty = Arc::clone(&ty);
-                            let done = Msg::Finished(Some(Arc::clone(&token)));
                             Box::pin(
                                 stream::iter(rows)
                                     .map(move |row| match parser.parse(&row, Some(&ty)) {
-                                        Ok(records) => {
-                                            Msg::Records(Some(Arc::clone(&token)), records)
-                                        }
+                                        Ok(records) => Msg::Records(records),
                                         Err(e) => Msg::Failed(e),
                                     })
-                                    .chain(stream::iter([done])),
+                                    .chain(stream::iter([Msg::Finished])),
                             )
                         };
                         let (tx, mut rx) = mpsc::channel(64);

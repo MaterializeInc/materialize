@@ -279,19 +279,22 @@ pub(crate) async fn run_partitions(
         return Ok(());
     }
     let mut partitions = SelectAll::new();
-    // Every partition, running or parked, by token. `None` is the initial
-    // partition-token-NULL query.
-    let mut live: BTreeMap<Option<Arc<str>>, Partition> = BTreeMap::new();
+    // Every partition, running or parked, by slot. Queries tag their
+    // messages with it.
+    let mut live: BTreeMap<usize, Partition> = BTreeMap::new();
+    let mut next_slot = 0;
     // Parked partitions by the offset they are reopened at.
-    let mut parked: BTreeSet<(Offset, Option<Arc<str>>)> = BTreeSet::new();
-    let mut started: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut parked: BTreeSet<(Offset, usize)> = BTreeSet::new();
+    // The start of every child partition that a parent may still report.
+    let mut started: BTreeMap<Arc<str>, Offset> = BTreeMap::new();
     let mut pending = Pending::default();
     let mut reported = start;
     let mut global = start;
     let mut declared: Vec<Vec<Column>> = ctx.tables.iter().map(|t| t.columns.clone()).collect();
 
-    live.insert(None, Partition::parked(start));
-    parked.insert((start, None));
+    live.insert(next_slot, Partition::parked(None, start));
+    parked.insert((start, next_slot));
+    next_slot += 1;
 
     loop {
         // Reopening at half the window gives a query time to start before the
@@ -301,12 +304,11 @@ pub(crate) async fn run_partitions(
         while let Some(first) = parked.first()
             && first.0 <= reopen
         {
-            let (at, token) = parked.pop_first().expect("not empty");
-            let (query, handle) = stream::abortable(open(token.clone(), at));
-            partitions.push(query);
-            live.get_mut(&token)
-                .expect("parked partitions are live")
-                .query = Some(handle);
+            let (at, slot) = parked.pop_first().expect("not empty");
+            let p = live.get_mut(&slot).expect("parked partitions are live");
+            let (query, handle) = stream::abortable(open(p.token.clone(), at));
+            partitions.push(query.map(move |msg| (slot, msg)));
+            p.query = Some(handle);
         }
         let limit = Offset(global.0.saturating_add(read_ahead));
 
@@ -314,51 +316,53 @@ pub(crate) async fn run_partitions(
         let mut handled = 0;
         let failure = loop {
             match msg {
-                Some(Msg::Records(token, records)) => {
+                Some((slot, Msg::Records(records))) => {
                     for record in records {
                         match record {
                             Record::Data(data) if data.commit_ts > limit => {
-                                let p = live.get_mut(&token).expect("running partitions are live");
+                                let p = live.get_mut(&slot).expect("running partitions are live");
                                 p.frontier = p.frontier.max(data.commit_ts);
                                 p.query.take().expect("running").abort();
-                                parked.insert((p.frontier, token));
+                                parked.insert((p.frontier, slot));
                                 break;
                             }
                             Record::Data(data) => {
-                                advance(&mut live, &token, data.commit_ts);
+                                advance(&mut live, slot, data.commit_ts);
                                 pending.add(data);
                             }
                             Record::Heartbeat(ts) => {
-                                advance(&mut live, &token, Offset(ts.0 + 1));
+                                advance(&mut live, slot, Offset(ts.0 + 1));
                             }
                             Record::ChildPartitions { start, tokens } => {
-                                advance(&mut live, &token, start);
+                                advance(&mut live, slot, start);
                                 // A child starting at or after `end` has
                                 // nothing to read.
                                 if end.is_some_and(|end| start >= end) {
                                     continue;
                                 }
                                 for child in tokens {
-                                    if started.insert(Arc::clone(&child)) {
-                                        tracing::debug!(
-                                            stream = %ctx.stream, start = %CommitTs(start),
-                                            token = %child, "starting change stream partition"
-                                        );
-                                        let child = Some(child);
-                                        live.insert(child.clone(), Partition::parked(start));
-                                        parked.insert((start, child));
+                                    if started.contains_key(&child) {
+                                        continue;
                                     }
+                                    tracing::debug!(
+                                        stream = %ctx.stream, start = %CommitTs(start),
+                                        token = %child, "starting change stream partition"
+                                    );
+                                    started.insert(Arc::clone(&child), start);
+                                    live.insert(next_slot, Partition::parked(Some(child), start));
+                                    parked.insert((start, next_slot));
+                                    next_slot += 1;
                                 }
                             }
                         }
                     }
                 }
-                Some(Msg::Finished(token)) => {
-                    live.remove(&token);
+                Some((slot, Msg::Finished)) => {
+                    live.remove(&slot);
                 }
                 // Release what the messages before it made ready first, as
                 // handling messages one at a time would have.
-                Some(Msg::Failed(err)) => break Some(err),
+                Some((_, Msg::Failed(err))) => break Some(err),
                 // Every running stream ends with `Finished` or `Failed`, or
                 // is parked.
                 None if live.is_empty() => break None,
@@ -393,6 +397,9 @@ pub(crate) async fn run_partitions(
             }
         };
         global = frontier;
+        // A parent that has yet to report a child starting at S is at or
+        // before S, so once the frontier passes S no parent reports it again.
+        started.retain(|_, start| *start >= frontier);
         if frontier > reported {
             for (offset, records) in pending.release(frontier)? {
                 let mut changes = Vec::new();
@@ -471,6 +478,8 @@ fn redeclare(declared: &[Column], record: &[Column]) -> Option<Vec<Column>> {
 
 /// A partition that has not ended.
 struct Partition {
+    /// `None` for the initial query.
+    token: Option<Arc<str>>,
     frontier: Offset,
     /// Cancels the running query. `None` while parked, until the query is
     /// reopened at `frontier`.
@@ -478,16 +487,17 @@ struct Partition {
 }
 
 impl Partition {
-    fn parked(frontier: Offset) -> Partition {
+    fn parked(token: Option<Arc<str>>, frontier: Offset) -> Partition {
         Partition {
+            token,
             frontier,
             query: None,
         }
     }
 }
 
-fn advance(live: &mut BTreeMap<Option<Arc<str>>, Partition>, token: &Option<Arc<str>>, to: Offset) {
-    if let Some(p) = live.get_mut(token) {
+fn advance(live: &mut BTreeMap<usize, Partition>, slot: usize, to: Offset) {
+    if let Some(p) = live.get_mut(&slot) {
         p.frontier = p.frontier.max(to);
     }
 }
@@ -600,8 +610,8 @@ fn read_statement(
 }
 
 pub(crate) enum Msg {
-    Records(Option<Arc<str>>, Vec<Record>),
-    Finished(Option<Arc<str>>),
+    Records(Vec<Record>),
+    Finished,
     Failed(Error),
 }
 
@@ -635,7 +645,7 @@ pub(crate) struct DataRecord {
 pub(crate) type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
 
 enum PartitionState {
-    Start(DatabaseClient),
+    Start(DatabaseClient, Option<Arc<str>>),
     Reading(ResultSet, Option<model::Type>, RowParser),
     Done,
 }
@@ -649,16 +659,15 @@ fn partition_stream(
     start: Offset,
     end: Option<Offset>,
 ) -> PartitionStream {
-    let state = PartitionState::Start(db);
+    let state = PartitionState::Start(db, token);
     Box::pin(stream::unfold(state, move |state| {
         let ctx = Arc::clone(&ctx);
-        let token = token.clone();
         async move {
             let failed = |e| Some((Msg::Failed(e), PartitionState::Done));
             let (mut rs, mut ty, mut parser) = match state {
                 PartitionState::Done => return None,
                 PartitionState::Reading(rs, ty, parser) => (rs, ty, parser),
-                PartitionState::Start(db) => {
+                PartitionState::Start(db, token) => {
                     let stmt = read_statement(
                         ctx.dialect,
                         &ctx.stream,
@@ -678,7 +687,7 @@ fn partition_stream(
                 }
             };
             match rs.next().await {
-                None => Some((Msg::Finished(token), PartitionState::Done)),
+                None => Some((Msg::Finished, PartitionState::Done)),
                 Some(Err(e)) => failed(Error::change_stream(&ctx.stream, start, e)),
                 Some(Ok(row)) => {
                     if ty.is_none() {
@@ -694,7 +703,7 @@ fn partition_stream(
                     }
                     match parser.parse(row.raw_values(), ty.as_ref()) {
                         Ok(records) => Some((
-                            Msg::Records(token, records),
+                            Msg::Records(records),
                             PartitionState::Reading(rs, ty, parser),
                         )),
                         Err(e) => failed(e),
@@ -967,53 +976,35 @@ mod tests {
         out.insert(
             None,
             vec![
-                Msg::Records(None, vec![children(100, &["a", "b"])]),
-                Msg::Finished(None),
+                Msg::Records(vec![children(100, &["a", "b"])]),
+                Msg::Finished,
             ],
         );
         let mut a = vec![];
         for ts in 100..110 {
-            a.push(Msg::Records(
-                token("a"),
-                vec![data(ts, "a", 0, 1, 1, &narrow)],
-            ));
-            a.push(Msg::Records(
-                token("a"),
-                vec![Record::Heartbeat(Offset(ts))],
-            ));
+            a.push(Msg::Records(vec![data(ts, "a", 0, 1, 1, &narrow)]));
+            a.push(Msg::Records(vec![Record::Heartbeat(Offset(ts))]));
         }
-        a.push(Msg::Records(token("a"), vec![children(110, &["c"])]));
-        a.push(Msg::Finished(token("a")));
+        a.push(Msg::Records(vec![children(110, &["c"])]));
+        a.push(Msg::Finished);
         out.insert(token("a"), a);
         let mut b = vec![];
         for ts in (100..130).step_by(3) {
             let columns = if ts < 115 { &narrow_again } else { &wide };
-            b.push(Msg::Records(
-                token("b"),
-                vec![
-                    data(ts, "x", 0, if ts < 112 { 1 } else { 2 }, 2, columns),
-                    data(ts, "y", 0, 1, 1, columns),
-                ],
-            ));
+            b.push(Msg::Records(vec![
+                data(ts, "x", 0, if ts < 112 { 1 } else { 2 }, 2, columns),
+                data(ts, "y", 0, 1, 1, columns),
+            ]));
         }
-        b.push(Msg::Records(
-            token("b"),
-            vec![Record::Heartbeat(Offset(140))],
-        ));
-        b.push(Msg::Finished(token("b")));
+        b.push(Msg::Records(vec![Record::Heartbeat(Offset(140))]));
+        b.push(Msg::Finished);
         out.insert(token("b"), b);
         let mut c = vec![];
         for ts in (112..130).step_by(3) {
-            c.push(Msg::Records(
-                token("c"),
-                vec![data(ts, "x", 1, 2, 3, &narrow)],
-            ));
+            c.push(Msg::Records(vec![data(ts, "x", 1, 2, 3, &narrow)]));
         }
-        c.push(Msg::Records(
-            token("c"),
-            vec![Record::Heartbeat(Offset(140))],
-        ));
-        c.push(Msg::Finished(token("c")));
+        c.push(Msg::Records(vec![Record::Heartbeat(Offset(140))]));
+        c.push(Msg::Finished);
         out.insert(token("c"), c);
         out
     }
@@ -1130,21 +1121,15 @@ mod tests {
                     start: Offset(1000),
                     tokens: vec![Arc::from("dense"), Arc::from("sparse")],
                 };
-                return Box::pin(stream::iter([
-                    Msg::Records(None, vec![children]),
-                    Msg::Finished(None),
-                ]));
+                return Box::pin(stream::iter([Msg::Records(vec![children]), Msg::Finished]));
             };
             let mut msgs: Vec<Msg> = records(&token)
                 .into_iter()
                 .filter(|r| matches!(r, Record::Data(d) if d.commit_ts >= start))
-                .map(|r| Msg::Records(Some(Arc::clone(&token)), vec![r]))
+                .map(|r| Msg::Records(vec![r]))
                 .collect();
-            msgs.push(Msg::Records(
-                Some(Arc::clone(&token)),
-                vec![Record::Heartbeat(Offset(21000))],
-            ));
-            msgs.push(Msg::Finished(Some(token)));
+            msgs.push(Msg::Records(vec![Record::Heartbeat(Offset(21000))]));
+            msgs.push(Msg::Finished);
             let (kept, received, max_buffered) = (
                 Arc::clone(&kept),
                 Arc::clone(&received),
@@ -1158,7 +1143,7 @@ mod tests {
                     max_buffered.fetch_max(buffered, Ordering::Relaxed);
                 }
                 last_was_data =
-                    matches!(&msg, Msg::Records(_, r) if matches!(r[..], [Record::Data(_)]));
+                    matches!(&msg, Msg::Records(r) if matches!(r[..], [Record::Data(_)]));
                 msg
             }))
         };
@@ -1224,5 +1209,53 @@ mod tests {
         assert_eq!(transactions(&bounded), transactions(&unbounded));
         assert_eq!(bounded.last(), Some(&Event::Progress(Offset(21001))));
         assert_eq!(unbounded.last(), bounded.last());
+    }
+
+    #[test] // allow(test-attribute)
+    fn a_merged_child_starts_once() {
+        // `a` and `b` merge into `m` at 105. `b` reports it many batches
+        // after `a` does.
+        let columns: Arc<[Column]> = table().columns.into();
+        let children = |tokens: &[&str], start| {
+            Msg::Records(vec![Record::ChildPartitions {
+                start: Offset(start),
+                tokens: tokens.iter().map(|t| Arc::from(*t)).collect(),
+            }])
+        };
+        let heartbeat = |ts| Msg::Records(vec![Record::Heartbeat(Offset(ts))]);
+        let mut parts: BTreeMap<Option<Arc<str>>, Vec<Msg>> = BTreeMap::new();
+        parts.insert(None, vec![children(&["a", "b"], 100), Msg::Finished]);
+        parts.insert(
+            Some(Arc::from("a")),
+            vec![children(&["m"], 105), Msg::Finished],
+        );
+        let mut b: Vec<Msg> = (0..10).map(|_| heartbeat(101)).collect();
+        b.extend([children(&["m"], 105), Msg::Finished]);
+        parts.insert(Some(Arc::from("b")), b);
+        parts.insert(
+            Some(Arc::from("m")),
+            vec![
+                Msg::Records(vec![data(105, "t", 0, 1, 1, &columns)]),
+                heartbeat(200),
+                Msg::Finished,
+            ],
+        );
+        let ctx = Context::new("cs", Dialect::GoogleSql, vec![table()], 1000);
+        let open = |token: Option<Arc<str>>, _start| -> PartitionStream {
+            Box::pin(stream::iter(parts.remove(&token).expect("started once")))
+        };
+        let (tx, mut rx) = mpsc::channel(1024);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let read = run_partitions(&ctx, Offset(100), Some(Offset(150)), tx, 1, u64::MAX, open);
+        runtime.block_on(read).unwrap();
+        let mut offsets = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Event::Transaction { offset, .. } = event {
+                offsets.push(offset);
+            }
+        }
+        assert_eq!(offsets, [Offset(105)]);
     }
 }
