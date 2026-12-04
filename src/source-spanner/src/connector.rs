@@ -267,8 +267,8 @@ struct TableDetails {
     /// was recreated.
     dialect: Dialect,
     /// `""` for the default schema of a GoogleSQL database, which the
-    /// table's [`TableRef`] leaves out. PostgreSQL dialect databases name it
-    /// `"public"`.
+    /// table's [`TableRef`](mz_source_sdk::catalog::TableRef) leaves out.
+    /// PostgreSQL dialect databases name it `"public"`.
     schema: String,
     table: String,
     /// [`Discovered::at`](crate::discover::Discovered::at). Planning pins the snapshot
