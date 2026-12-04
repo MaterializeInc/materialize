@@ -228,9 +228,15 @@ impl RowParser {
         let mut layout = if is_delete {
             None
         } else {
-            let columns = raw.column_types.columns()?;
             let slot = &mut layouts[table_idx];
-            if !slot.as_ref().is_some_and(|l| l.matches(&columns)) {
+            let unchanged = match slot {
+                Some(layout) => raw.column_types.with_columns(|c| layout.matches(c))?,
+                None => false,
+            };
+            if !unchanged {
+                let columns = raw
+                    .column_types
+                    .with_columns(|c| c.collect::<Result<Vec<_>, _>>())?;
                 *slot = Some(Layout::new(table, &columns)?);
             }
             slot.as_mut()
@@ -350,29 +356,29 @@ struct RawMod<'a> {
     new_values: Option<JsonText<'a>>,
 }
 
+/// The listed columns, read one at a time.
+type Columns<'s, 'a> = &'s mut dyn Iterator<Item = Result<RawColumn<'a>, Error>>;
+
 impl<'a> Lists<'a, JsonColumn<'a>> {
-    fn columns(self) -> Result<Vec<RawColumn<'a>>, Error> {
+    /// Calls `f` with the listed columns.
+    fn with_columns<R>(&self, f: impl FnOnce(Columns<'_, 'a>) -> R) -> R {
         match self {
-            Lists::Proto(value, field, p) => Ok(proto_items(value, field)
-                .map(|c| RawColumn {
+            Lists::Proto(value, field, p) => f(&mut proto_items(*value, *field).map(|c| {
+                Ok(RawColumn {
                     name: proto_str(c, p.column[0]),
                     ty: proto_json(c, p.column[1]),
                     position: proto_u64(c, p.column[2]),
                     is_key: proto_field(c, p.column[3]).and_then(|k| k.as_bool()) == Some(true),
                 })
-                .collect()),
-            Lists::Json(list) => list
-                .into_iter()
-                .flatten()
-                .map(|c| {
-                    Ok(RawColumn {
-                        name: c.name.0,
-                        ty: c.ty.map(JsonText::from_raw).transpose()?,
-                        position: json_u64(c.ordinal_position),
-                        is_key: c.is_primary_key.is_some_and(|k| k.get() == "true"),
-                    })
+            })),
+            Lists::Json(list) => f(&mut list.iter().flat_map(|l| l.0.iter()).map(|c| {
+                Ok(RawColumn {
+                    name: c.name.0.clone(),
+                    ty: c.ty.map(JsonText::from_raw).transpose()?,
+                    position: json_u64(c.ordinal_position),
+                    is_key: c.is_primary_key.is_some_and(|k| k.get() == "true"),
                 })
-                .collect(),
+            })),
         }
     }
 }
@@ -515,8 +521,17 @@ impl Layout {
         })
     }
 
-    fn matches(&self, raw: &[RawColumn]) -> bool {
-        self.raw.len() == raw.len() && (0..raw.len()).all(|i| self.raw[i] == raw[i])
+    /// Whether `columns` are the ones this was built from. Fails if a
+    /// column up to the first difference fails to read.
+    fn matches(&self, columns: Columns) -> Result<bool, Error> {
+        let mut n = 0;
+        for column in columns {
+            if self.raw.get(n) != Some(&column?) {
+                return Ok(false);
+            }
+            n += 1;
+        }
+        Ok(n == self.raw.len())
     }
 }
 
@@ -961,7 +976,16 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::
 
 /// PostgreSQL encodes INT64 fields as numbers.
 fn json_u64(raw: Option<&RawValue>) -> Option<u64> {
-    let v: JsonValue = serde_json::from_str(raw?.get()).ok()?;
+    let text = raw?.get();
+    // Digits, or digits in a string, parse without a `serde_json::Value`.
+    let digits = text
+        .strip_prefix('"')
+        .and_then(|t| t.strip_suffix('"'))
+        .unwrap_or(text);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return digits.parse().ok();
+    }
+    let v: JsonValue = serde_json::from_str(text).ok()?;
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
@@ -1402,5 +1426,33 @@ mod tests {
         }
         assert!(read(&mut plan, &mut slots, r#"{"a": "1""#).is_err());
         assert!(read(&mut plan, &mut slots, r#"{} {}"#).is_err());
+    }
+
+    #[test] // allow(test-attribute)
+    fn json_integers_read_as_a_json_value_would() {
+        let tree = |text: &str| -> Option<u64> {
+            let v: JsonValue = serde_json::from_str(text).ok()?;
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        };
+        for text in [
+            "0",
+            "7",
+            "\"007\"",
+            "\"\"",
+            "-1",
+            "1.0",
+            "1e2",
+            "18446744073709551615",
+            "18446744073709551616",
+            "\"18446744073709551616\"",
+            "\" 1\"",
+            "\"\\u0031\"",
+            "null",
+            "true",
+        ] {
+            let raw = RawValue::from_string(text.into()).unwrap();
+            assert_eq!(json_u64(Some(&raw)), tree(text), "{text}");
+        }
     }
 }
