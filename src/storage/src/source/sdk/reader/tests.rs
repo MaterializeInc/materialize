@@ -728,6 +728,121 @@ async fn swallowed_violations_fail_every_later_call() {
     }
 }
 
+/// A connector whose stream gives up on a `progress` call that waits for the operator, then frees
+/// the operator's byte bound and reports progress again.
+#[derive(Debug)]
+struct CancelsProgress {
+    /// Lends its info, which no test here depends on.
+    mock: MockConnector,
+    /// The share of the byte bound that makes the first `progress` wait.
+    held: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
+#[async_trait]
+impl SourceConnector for CancelsProgress {
+    fn info(&self) -> &ConnectorInfo {
+        self.mock.info()
+    }
+
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        Err(ConnectorError::transient("not used"))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        Ok(Offset(AT.0 + 2))
+    }
+
+    async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        Ok(Box::new(CancelsProgressReader {
+            held: Arc::clone(&self.held),
+        }))
+    }
+}
+
+struct CancelsProgressReader {
+    held: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+}
+
+#[async_trait]
+impl SourceReader for CancelsProgressReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Ok(Offset(AT.0 + 2))
+    }
+
+    async fn snapshot(
+        &self,
+        _: &[SnapshotTable],
+        _: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn stream(
+        &self,
+        _: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
+        let change = Change {
+            table: TableId(0),
+            kind: ChangeKind::Insert(SdkRow(vec![Value::Int64(7)])),
+        };
+        out.changes(AT, vec![change]).await?;
+        let waited = Duration::from_millis(100);
+        let first = tokio::time::timeout(waited, out.progress(Offset(AT.0 + 1))).await;
+        if first.is_ok() {
+            return Err(ConnectorError::internal(
+                "the first progress call did not wait",
+            ));
+        }
+        drop(self.held.lock().expect("not poisoned").take());
+        out.progress(Offset(AT.0 + 2)).await?;
+        std::future::pending().await
+    }
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // too slow
+async fn a_dropped_progress_call_keeps_the_buffered_offset() {
+    let (events, rx) = Events::channel(1);
+    let held = Arc::clone(&events.in_flight)
+        .acquire_many_owned(u32::try_from(MAX_IN_FLIGHT_BYTES).unwrap())
+        .await
+        .unwrap();
+    let connector = CancelsProgress {
+        mock: MockConnector::new(MockUpstream::new()),
+        held: Arc::new(Mutex::new(Some(held))),
+    };
+    let tables = vec![plan(0, differential_table(), Offset(1), false)];
+    let mut harness = Harness::start_with(Box::new(connector), (events, rx), 1 << 30, tables);
+
+    let events = harness
+        .until(|e| matches!(e, Event::Data { frontier: Some(f), .. } if f.offset > AT.0))
+        .await;
+    assert_eq!(
+        updates(&events),
+        vec![(0, format!("{:?}", vec![Datum::Int64(7)]), AT.0, 1)],
+        "{events:?}"
+    );
+}
+
 /// A connector whose reader's first `failures` probes fail transiently, and whose snapshot of its
 /// one table finishes only after those failures.
 #[derive(Debug)]

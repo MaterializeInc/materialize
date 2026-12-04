@@ -119,32 +119,42 @@ impl Events {
         (events, rx)
     }
 
-    /// Sends `batches`, whose updates have a [`FuelSize`] of `bytes`, and `frontier` as one event,
-    /// waiting while the operator is too far behind.
+    /// Waits while the operator is too far behind, then returns the share of the byte bound for
+    /// updates with a [`FuelSize`] of `bytes`, or `None` for no updates.
     ///
-    /// Cancelling the returned future sends nothing, so a stream offset is never split.
-    async fn data(&self, mut batches: Batches, bytes: usize, frontier: Option<MzOffset>) {
-        batches.retain(|(_, updates)| !updates.is_empty());
-        let permit = if batches.is_empty() {
-            if frontier.is_none() {
-                return;
-            }
-            None
-        } else {
-            let permits = u32::try_from(bytes.clamp(1, MAX_IN_FLIGHT_BYTES)).expect("bounded");
-            // Under `tokio_unstable`, the async acquire opens tracing spans, which took about a
-            // third of this function in the reader benchmark at one change per offset. Free
-            // permits are never owed to a waiter, so trying first takes nothing the async acquire
-            // would not.
-            let permit = match Arc::clone(&self.in_flight).try_acquire_many_owned(permits) {
-                Ok(permit) => permit,
-                Err(_) => Arc::clone(&self.in_flight)
-                    .acquire_many_owned(permits)
-                    .await
-                    .expect("the semaphore is never closed"),
-            };
-            Some(permit)
+    /// NOTE: The connector may drop a writer call that waits here. A writer must therefore
+    /// reserve before it takes updates out of its own state, or a dropped call loses them.
+    async fn reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        if bytes == 0 {
+            return None;
+        }
+        let permits = u32::try_from(bytes.min(MAX_IN_FLIGHT_BYTES)).expect("bounded");
+        // Under `tokio_unstable`, the async acquire opens tracing spans, which took about a
+        // third of this function in the reader benchmark at one change per offset. Free
+        // permits are never owed to a waiter, so trying first takes nothing the async acquire
+        // would not.
+        let permit = match Arc::clone(&self.in_flight).try_acquire_many_owned(permits) {
+            Ok(permit) => permit,
+            Err(_) => Arc::clone(&self.in_flight)
+                .acquire_many_owned(permits)
+                .await
+                .expect("the semaphore is never closed"),
         };
+        Some(permit)
+    }
+
+    /// Sends `batches`, which hold `permit`, and `frontier` as one event, so a stream offset is
+    /// never split.
+    fn data(
+        &self,
+        mut batches: Batches,
+        permit: Option<OwnedSemaphorePermit>,
+        frontier: Option<MzOffset>,
+    ) {
+        batches.retain(|(_, updates)| !updates.is_empty());
+        if batches.is_empty() && frontier.is_none() {
+            return;
+        }
         // A closed channel means the operator is gone and the task is about to be aborted.
         let _ = self.tx.send((Event::Data { batches, frontier }, permit));
     }
@@ -694,7 +704,8 @@ impl SnapshotWriter for SnapshotOut<'_> {
                 Err(error) => return Err(self.fail(error)),
             }
         }
-        events.data(vec![(output, updates)], bytes, None).await;
+        let permit = events.reserve(bytes).await;
+        events.data(vec![(output, updates)], permit, None);
         Ok(())
     }
 
@@ -797,35 +808,35 @@ impl<'a> ChangeOut<'a> {
     /// Sends every offset the checker reports complete and the new frontier, as one event.
     async fn advance(&mut self) {
         let frontier = self.checker.frontier();
-        let (batches, bytes) = match self.pending {
-            Some(pending) if pending < frontier => self.take_pending(),
-            _ => (vec![], 0),
+        let batches = match self.pending {
+            Some(pending) if pending < frontier => self.take_pending().await,
+            _ => (vec![], None),
         };
         let advanced = (self.sent < frontier).then(|| MzOffset::from(frontier.0));
-        self.events.data(batches, bytes, advanced).await;
+        self.events.data(batches.0, batches.1, advanced);
         self.sent = std::cmp::max(self.sent, frontier);
     }
 
-    /// Takes the buffered updates, all at the pending offset, and their size.
-    fn take_pending(&mut self) -> (Batches, usize) {
+    /// Takes the buffered updates, all at the pending offset, with their share of the byte bound.
+    /// Dropping the returned future leaves them buffered.
+    async fn take_pending(&mut self) -> (Batches, Option<OwnedSemaphorePermit>) {
+        let permit = self.events.reserve(self.buffered_bytes).await;
         self.pending = None;
+        self.buffered_bytes = 0;
         self.index_bytes = 0;
         let indexed = self.upsert_positions.len();
         self.upsert_positions.clear();
         // Keeps an allocation sized for offsets like this one, but not one sized by a huge offset
         // for every small offset after it.
         self.upsert_positions.shrink_to(indexed);
-        (
-            std::mem::take(&mut self.buffered),
-            std::mem::take(&mut self.buffered_bytes),
-        )
+        (std::mem::take(&mut self.buffered), permit)
     }
 
     /// Sends the changes of the last offset, which the end of the stream completes.
     async fn end(&mut self) {
         if self.pending.is_some() {
-            let (batches, bytes) = self.take_pending();
-            self.events.data(batches, bytes, None).await;
+            let (batches, permit) = self.take_pending().await;
+            self.events.data(batches, permit, None);
         }
     }
 
