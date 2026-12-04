@@ -144,6 +144,6 @@ pub use introspection::DependentSink;
 pub use models::{
     ApplyState, Cluster, ClusterConfig, ClusterReplica, ConflictRecord, DeploymentDetails,
     DeploymentHistoryEntry, DeploymentKind, DeploymentMetadata, DeploymentMode,
-    DeploymentObjectRecord, ObjectGrant, ObjectState, PendingStatement, ProductionClusterRecord,
+    DeploymentObjectRecord, ObjectGrant, PendingStatement, ProductionClusterRecord,
     ReplacementMvRecord, SchemaDeploymentRecord, StagingDeployment,
 };

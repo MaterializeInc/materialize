@@ -11,7 +11,7 @@
 
 use crate::cli::CliError;
 use crate::cli::executor::DeploymentExecutor;
-use crate::client::{Client, ObjectGrant, ObjectState};
+use crate::client::{Client, ObjectGrant};
 use crate::info;
 use crate::project::ir::object_id::ObjectId;
 use mz_sql_parser::ast::{
@@ -185,30 +185,50 @@ pub async fn reconcile_named_object(
     execute_revocations(executor, &revocations, kind.label(), &name).await
 }
 
-/// Reconcile grants for a single object against `live`, its state in the
-/// catalog: apply desired grants, revoke stale ones.
+/// Reconcile grants for a single object: apply desired grants, revoke stale ones.
 ///
-/// Revocations are the set difference (current - desired - default privileges).
+/// Three-step algorithm:
+/// 1. Apply all desired GRANTs idempotently (GRANT is a no-op if already present).
+/// 2. Query the live grant state and default-privilege grants from the catalog.
+/// 3. Compute the set difference (current - desired - protected) and REVOKE stale grants.
 pub async fn reconcile(
+    client: &Client,
     executor: &DeploymentExecutor<'_>,
     obj_id: &ObjectId,
     grants: &[GrantPrivilegesStatement<Raw>],
     kind: &GrantObjectKind,
-    live: &ObjectState,
 ) -> Result<(), CliError> {
-    // Every GRANT runs, even one that `live` shows as held: an apply that
-    // overlaps this one can revoke it after `live` was read.
     for grant in grants {
         executor.execute_sql(grant).await?;
     }
-    let protected: BTreeSet<_> = live
-        .default_privileges
+    let current = client
+        .introspection()
+        .get_database_object_grants(
+            kind.catalog_table(),
+            obj_id.expect_database(),
+            obj_id.schema(),
+            obj_id.object(),
+        )
+        .await
+        .map_err(CliError::Connection)?;
+    let default_privs = client
+        .introspection()
+        .get_default_privilege_grants_for_database_object(
+            kind.catalog_table(),
+            obj_id.expect_database(),
+            obj_id.schema(),
+            obj_id.object(),
+            kind.object_type_str(),
+        )
+        .await
+        .map_err(CliError::Connection)?;
+    let protected: BTreeSet<_> = default_privs
         .iter()
         .map(|g| (g.grantee.to_lowercase(), g.privilege_type.to_uppercase()))
         .collect();
     let desired = desired_grants(grants, kind.all_privileges());
     let target = kind.grant_target(obj_id);
-    let revocations = stale_grant_revocations(&live.grants, &desired, &protected, &target);
+    let revocations = stale_grant_revocations(&current, &desired, &protected, &target);
     execute_revocations(executor, &revocations, kind.label(), obj_id).await
 }
 

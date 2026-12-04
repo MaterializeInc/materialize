@@ -12,50 +12,36 @@
 use crate::cli::CliError;
 use crate::cli::commands::grants;
 use crate::cli::executor::DeploymentExecutor;
-use crate::client::{Client, ObjectState};
+use crate::client::Client;
 use crate::project::ir::compiled;
 use crate::project::ir::object_id::ObjectId;
 use mz_sql_parser::ast::{CommentObjectType, CommentStatement, Raw};
-use std::collections::{BTreeMap, BTreeSet};
-
-/// Read the grants of the `objects` of `kind`, and the comments their
-/// comment statements set.
-///
-/// Callers pass every object of a phase, not only those
-/// `check_catalog_objects_exist` found: it compares quoted names, so an
-/// existing object whose name needs quoting takes the creation path.
-pub async fn live_states(
-    client: &Client,
-    objects: &[(ObjectId, &compiled::DatabaseObject)],
-    kind: &grants::GrantObjectKind,
-) -> Result<BTreeMap<ObjectId, ObjectState>, CliError> {
-    let targets = objects
-        .iter()
-        .map(|(obj_id, typed_obj)| {
-            let columns: BTreeSet<_> = typed_obj.comments.iter().map(comment_column).collect();
-            (obj_id.clone(), columns)
-        })
-        .collect();
-    client
-        .introspection()
-        .get_database_object_states(kind.catalog_table(), kind.object_type_str(), &targets)
-        .await
-        .map_err(CliError::Connection)
-}
+use std::collections::BTreeMap;
 
 /// Reconcile grants and comments for one database object, executing only the
-/// statements that change `live`, its state in the catalog (`None` if it has
-/// no grants or comments, or does not exist yet).
+/// comment statements that change a comment in the catalog.
 pub async fn reconcile_grants_and_comments(
-    live: Option<&ObjectState>,
+    client: &Client,
     executor: &DeploymentExecutor<'_>,
     obj_id: &ObjectId,
     typed_obj: &compiled::DatabaseObject,
     grant_kind: &grants::GrantObjectKind,
 ) -> Result<(), CliError> {
-    let live = live.cloned().unwrap_or_default();
-    grants::reconcile(executor, obj_id, &typed_obj.grants, grant_kind, &live).await?;
-    for comment in changed_comments(live.comments, &typed_obj.comments) {
+    grants::reconcile(client, executor, obj_id, &typed_obj.grants, grant_kind).await?;
+    if typed_obj.comments.is_empty() {
+        return Ok(());
+    }
+    let live = client
+        .introspection()
+        .get_database_object_comments(
+            grant_kind.catalog_table(),
+            obj_id.expect_database(),
+            obj_id.schema(),
+            obj_id.object(),
+        )
+        .await
+        .map_err(CliError::Connection)?;
+    for comment in changed_comments(live, &typed_obj.comments) {
         executor.execute_sql(comment).await?;
     }
     Ok(())
@@ -69,11 +55,15 @@ fn changed_comments(
 ) -> Vec<&CommentStatement<Raw>> {
     let mut changed = Vec::new();
     for comment in comments {
-        let column = comment_column(comment);
-        // A column comment removal always runs, so that the server still
-        // rejects an unknown column.
-        let removes_column_comment = column.is_some() && comment.comment.is_none();
-        if removes_column_comment || live.get(&column) != comment.comment.as_ref() {
+        // Project validation only admits comments on the object itself and on
+        // its columns.
+        let column = match &comment.object {
+            CommentObjectType::Column { name } => Some(name.column.as_str().to_string()),
+            _ => None,
+        };
+        // A removal always runs, so that the server still rejects an unknown
+        // column, or an object of another type under the declared name.
+        if comment.comment.is_none() || live.get(&column) != comment.comment.as_ref() {
             match &comment.comment {
                 Some(text) => live.insert(column, text.clone()),
                 None => live.remove(&column),
@@ -82,16 +72,6 @@ fn changed_comments(
         }
     }
     changed
-}
-
-/// The column `comment` targets, `None` for the object itself.
-fn comment_column(comment: &CommentStatement<Raw>) -> Option<String> {
-    // Project validation only admits comments on the object itself and on its
-    // columns.
-    match &comment.object {
-        CommentObjectType::Column { name } => Some(name.column.as_str().to_string()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -138,7 +118,7 @@ mod tests {
                     "COMMENT ON COLUMN db.s.t.c2 IS NULL",
                 ]
             ),
-            vec![0, 2]
+            vec![0, 1, 2]
         );
         assert_eq!(
             changed(

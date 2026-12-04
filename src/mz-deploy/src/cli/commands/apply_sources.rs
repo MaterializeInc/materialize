@@ -57,7 +57,6 @@ pub async fn plan(
         .check_catalog_objects_exist(&target_ids, GRANT_KIND.catalog_table())
         .await
         .map_err(CliError::Connection)?;
-    let live = apply_objects::live_states(client, &target_objects, &GRANT_KIND).await?;
 
     let schemas: BTreeSet<_> = target_objects
         .iter()
@@ -80,7 +79,7 @@ pub async fn plan(
 
         let action = if existing.contains(&obj_id) {
             apply_objects::reconcile_grants_and_comments(
-                live.get(&obj_id),
+                client,
                 executor,
                 &obj_id,
                 typed_obj,
@@ -94,7 +93,7 @@ pub async fn plan(
                 executor.execute_sql(index).await?;
             }
             apply_objects::reconcile_grants_and_comments(
-                live.get(&obj_id),
+                client,
                 executor,
                 &obj_id,
                 typed_obj,

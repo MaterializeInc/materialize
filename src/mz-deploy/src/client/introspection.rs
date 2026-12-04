@@ -16,7 +16,7 @@
 
 use crate::client::connection::{Client, IntrospectionClient};
 use crate::client::errors::ConnectionError;
-use crate::client::models::{Cluster, ClusterConfig, ClusterReplica, ObjectGrant, ObjectState};
+use crate::client::models::{Cluster, ClusterConfig, ClusterReplica, ObjectGrant};
 use crate::client::sql_placeholders;
 use crate::client::staging_suffix_like_pattern;
 use crate::client::{parse_create_cluster, quote_identifier};
@@ -959,123 +959,84 @@ pub(super) async fn get_network_policy_grants(
     get_named_object_grants(client, "mz_network_policies", name).await
 }
 
-/// Objects per catalog query of [`get_database_object_states`]. A query fails
-/// when its result exceeds the session's `max_query_result_size`.
-const OBJECT_STATES_BATCH_SIZE: usize = 100;
-
-/// Get the grants and comments of the database objects (tables, sources,
-/// secrets, connections) in `objects`.
+/// Get privilege grants on a database object (table, source, secret, connection).
 ///
-/// `catalog_table` is the system catalog table name (e.g., `"mz_tables"`), and
-/// `object_type` the object type used in `mz_default_privileges`. Each object
-/// maps to the comments to read: `None` for the comment on the object itself,
-/// a column name for that column's comment. Objects without grants or read
-/// comments are absent from the result.
-pub(super) async fn get_database_object_states(
+/// `catalog_table` is the system catalog table name (e.g., `"mz_tables"`, `"mz_secrets"`).
+pub(super) async fn get_database_object_grants(
     client: &Client,
     catalog_table: &str,
-    object_type: &str,
-    objects: &BTreeMap<ObjectId, BTreeSet<Option<String>>>,
-) -> Result<BTreeMap<ObjectId, ObjectState>, ConnectionError> {
-    // The targets travel as one JSON text parameter, so the statement size
-    // does not grow with the number of objects and columns. Materialize rejects
-    // array parameters ("input of array types is not implemented"). Rows name
-    // their object by its 1-based position in `batch`. Concatenated names are
-    // ambiguous: `"app.qa".public.t` and `app."qa.public".t` both concatenate
-    // to `app.qa.public.t`.
+    database: &str,
+    schema: &str,
+    name: &str,
+) -> Result<Vec<ObjectGrant>, ConnectionError> {
     let query = format!(
         r#"
-        WITH target AS (
-            SELECT
-                idx,
-                value->>'database' AS database_name,
-                value->>'schema' AS schema_name,
-                value->>'name' AS object_name,
-                value->'comment_columns' AS comment_columns
-            FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY AS t(value, idx)
-        ),
-        obj AS (
-            SELECT
-                target.idx, target.comment_columns,
-                t.id, t.owner_id, t.privileges, t.schema_id, s.database_id
-            FROM target
-            JOIN mz_databases d ON d.name = target.database_name
-            JOIN mz_schemas s ON s.database_id = d.id AND s.name = target.schema_name
-            JOIN {catalog_table} t ON t.schema_id = s.id AND t.name = target.object_name
-        ),
-        privilege AS (
-            SELECT idx, owner_id, mz_internal.mz_aclexplode(privileges).* FROM obj
+        -- Locate the object by its fully-qualified name (database.schema.object)
+        -- using a 3-table join chain: catalog_table -> mz_schemas -> mz_databases.
+        -- Then explode the ACL bitmap into individual privilege rows.
+        WITH privilege AS (
+            SELECT mz_internal.mz_aclexplode(t.privileges).*, t.owner_id
+            FROM {} t
+            JOIN mz_schemas s ON t.schema_id = s.id
+            JOIN mz_databases d ON s.database_id = d.id
+            WHERE d.name = $1 AND s.name = $2 AND t.name = $3
         )
-        SELECT p.idx, 'grant' AS kind, r.name AS key, p.privilege_type AS value
-        FROM privilege p
-        JOIN mz_roles r ON p.grantee = r.id
-        WHERE r.name NOT IN ('none', 'mz_system', 'mz_support')
+        SELECT
+            grantee.name AS grantee,
+            p.privilege_type
+        FROM privilege AS p
+        JOIN mz_roles AS grantee ON p.grantee = grantee.id
+        WHERE grantee.name NOT IN ('none', 'mz_system', 'mz_support')
           AND p.grantee != p.owner_id
-        UNION ALL
-        -- Grants that ALTER DEFAULT PRIVILEGES rules confer on the object: the
-        -- rules for its owner or PUBLIC ('p'), global or scoped to its database
-        -- and schema.
-        SELECT o.idx, 'default', r.name, dp_priv.privilege_type
-        FROM obj o
-        JOIN mz_default_privileges dp
-            ON (dp.role_id = o.owner_id OR dp.role_id = 'p')
-            AND (dp.database_id IS NULL OR dp.database_id = o.database_id)
-            AND (dp.schema_id IS NULL OR dp.schema_id = o.schema_id)
-        CROSS JOIN LATERAL unnest(
-            mz_internal.mz_format_privileges(dp.privileges)
-        ) AS dp_priv(privilege_type)
-        JOIN mz_roles r ON dp.grantee = r.id
-        WHERE dp.object_type = '{object_type}'
-          AND r.name NOT IN ('none', 'mz_system', 'mz_support')
-        UNION ALL
-        SELECT o.idx, 'comment', ct.column_name, c.comment
-        FROM obj o
-        -- A JSON null stands for the comment on the object itself.
-        CROSS JOIN LATERAL jsonb_array_elements_text(o.comment_columns) AS ct(column_name)
+        "#,
+        catalog_table
+    );
+
+    let rows = client.query(&query, &[&database, &schema, &name]).await?;
+
+    Ok(rows
+        .iter()
+        .map(|row| ObjectGrant {
+            grantee: row.get("grantee"),
+            privilege_type: row.get("privilege_type"),
+        })
+        .collect())
+}
+
+/// Get the comments of a database object (table, source, secret, connection)
+/// by column name, `None` for the comment on the object itself. Empty if the
+/// object does not exist.
+///
+/// `catalog_table` is the system catalog table name (e.g., `"mz_tables"`, `"mz_secrets"`).
+pub(super) async fn get_database_object_comments(
+    client: &Client,
+    catalog_table: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+) -> Result<BTreeMap<Option<String>, String>, ConnectionError> {
+    let query = format!(
+        r#"
+        SELECT col.name AS column_name, c.comment
+        FROM {catalog_table} t
+        JOIN mz_schemas s ON t.schema_id = s.id
+        JOIN mz_databases d ON s.database_id = d.id
         -- Roles, clusters, databases and schemas draw IDs from their own
         -- allocators, so their comments can carry an item's ID.
-        JOIN mz_internal.mz_comments c ON c.id = o.id
+        JOIN mz_internal.mz_comments c ON c.id = t.id
             AND c.object_type IN ('table', 'source', 'secret', 'connection')
         -- object_sub_id is the column position of a column comment, NULL otherwise.
         LEFT JOIN mz_columns col ON col.id = c.id AND col.position = c.object_sub_id
-        WHERE col.name IS NOT DISTINCT FROM ct.column_name
+        WHERE d.name = $1 AND s.name = $2 AND t.name = $3
         "#
     );
 
-    let mut states: BTreeMap<ObjectId, ObjectState> = BTreeMap::new();
-    let objects: Vec<_> = objects.iter().collect();
-    for batch in objects.chunks(OBJECT_STATES_BATCH_SIZE) {
-        let targets: Vec<_> = batch
-            .iter()
-            .map(|(obj, columns)| {
-                serde_json::json!({
-                    "database": obj.expect_database(),
-                    "schema": obj.schema(),
-                    "name": obj.object(),
-                    "comment_columns": columns,
-                })
-            })
-            .collect();
-        let targets = serde_json::Value::Array(targets).to_string();
+    let rows = client.query(&query, &[&database, &schema, &name]).await?;
 
-        for row in client.query(&query, &[&targets]).await? {
-            let idx: i64 = row.get("idx");
-            let obj = batch[usize::try_from(idx - 1).expect("1-based index")].0;
-            let state = states.entry(obj.clone()).or_default();
-            let grant = || ObjectGrant {
-                grantee: row.get("key"),
-                privilege_type: row.get("value"),
-            };
-            match row.get::<_, &str>("kind") {
-                "grant" => state.grants.push(grant()),
-                "default" => state.default_privileges.push(grant()),
-                _ => {
-                    state.comments.insert(row.get("key"), row.get("value"));
-                }
-            }
-        }
-    }
-    Ok(states)
+    Ok(rows
+        .iter()
+        .map(|row| (row.get("column_name"), row.get("comment")))
+        .collect())
 }
 
 /// Get default privilege grants for a named infrastructure object (cluster, network policy).
@@ -1141,6 +1102,63 @@ pub(super) async fn get_default_privilege_grants_for_network_policy(
     name: &str,
 ) -> Result<Vec<ObjectGrant>, ConnectionError> {
     get_default_privilege_grants_for_named_object(client, "mz_network_policies", name, "type").await
+}
+
+/// Get default privilege grants for a database object (table, source, secret, connection).
+///
+/// Queries `mz_default_privileges` to find grants that would be auto-applied
+/// to the given object based on its owner, database, schema, and any PUBLIC
+/// default privileges. These grants should be protected from revocation.
+pub(super) async fn get_default_privilege_grants_for_database_object(
+    client: &Client,
+    catalog_table: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+    object_type: &str,
+) -> Result<Vec<ObjectGrant>, ConnectionError> {
+    let query = format!(
+        r#"
+        -- Query default privileges from ALTER DEFAULT PRIVILEGES rules
+        -- for a schema-qualified database object.
+        SELECT
+            grantee_role.name AS grantee,
+            dp_priv.privilege_type
+        FROM mz_default_privileges dp
+        -- Expand the privilege bitmap into individual privilege type strings.
+        CROSS JOIN LATERAL unnest(
+            mz_internal.mz_format_privileges(dp.privileges)
+        ) AS dp_priv(privilege_type)
+        -- Locate the object by FQN to determine its owner, database, and schema.
+        JOIN {} obj ON obj.name = $3
+        JOIN mz_schemas s ON obj.schema_id = s.id
+        JOIN mz_databases d ON s.database_id = d.id
+        JOIN mz_roles AS grantee_role ON dp.grantee = grantee_role.id
+        WHERE d.name = $1 AND s.name = $2
+          AND dp.object_type = $4
+          -- Match rules targeting the object's owner, or PUBLIC ('p') rules.
+          AND (dp.role_id = obj.owner_id OR dp.role_id = 'p')
+          -- Match both global rules (database_id IS NULL) and rules scoped to
+          -- this specific database. Global rules apply to all databases.
+          AND (dp.database_id IS NULL OR dp.database_id = d.id)
+          -- Same for schema: global or scoped to this specific schema.
+          AND (dp.schema_id IS NULL OR dp.schema_id = s.id)
+          AND grantee_role.name NOT IN ('none', 'mz_system', 'mz_support')
+        "#,
+        catalog_table
+    );
+
+    let rows = client
+        .query(&query, &[&database, &schema, &name, &object_type])
+        .await?;
+
+    Ok(rows
+        .iter()
+        .map(|row| ObjectGrant {
+            grantee: row.get("grantee"),
+            privilege_type: row.get("privilege_type"),
+        })
+        .collect())
 }
 
 /// Get the `CREATE CONNECTION` SQL for an existing connection.
@@ -1394,14 +1412,26 @@ impl IntrospectionClient<'_> {
         get_network_policy_grants(self.client, name).await
     }
 
-    /// Get the grants and comments of database objects.
-    pub async fn get_database_object_states(
+    /// Get privilege grants on a database object.
+    pub async fn get_database_object_grants(
         &self,
         catalog_table: &str,
-        object_type: &str,
-        objects: &BTreeMap<ObjectId, BTreeSet<Option<String>>>,
-    ) -> Result<BTreeMap<ObjectId, ObjectState>, ConnectionError> {
-        get_database_object_states(self.client, catalog_table, object_type, objects).await
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<Vec<ObjectGrant>, ConnectionError> {
+        get_database_object_grants(self.client, catalog_table, database, schema, name).await
+    }
+
+    /// Get the comments of a database object.
+    pub async fn get_database_object_comments(
+        &self,
+        catalog_table: &str,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<BTreeMap<Option<String>, String>, ConnectionError> {
+        get_database_object_comments(self.client, catalog_table, database, schema, name).await
     }
 
     /// Get the `CREATE CONNECTION` SQL for an existing connection.
@@ -1428,5 +1458,25 @@ impl IntrospectionClient<'_> {
         name: &str,
     ) -> Result<Vec<ObjectGrant>, ConnectionError> {
         get_default_privilege_grants_for_network_policy(self.client, name).await
+    }
+
+    /// Get default privilege grants for a database object.
+    pub async fn get_default_privilege_grants_for_database_object(
+        &self,
+        catalog_table: &str,
+        database: &str,
+        schema: &str,
+        name: &str,
+        object_type: &str,
+    ) -> Result<Vec<ObjectGrant>, ConnectionError> {
+        get_default_privilege_grants_for_database_object(
+            self.client,
+            catalog_table,
+            database,
+            schema,
+            name,
+            object_type,
+        )
+        .await
     }
 }
