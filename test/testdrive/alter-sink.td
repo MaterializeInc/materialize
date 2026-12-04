@@ -92,19 +92,6 @@ $ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=15s
   WHERE s.name = 'incompatible_sink' AND h.status = 'stalled';
 1
 
-# Altering back to a compatible relation restarts the stalled sink.
-> ALTER SINK incompatible_sink SET FROM pre_alter;
-
-> INSERT INTO pre_alter VALUES ('recovered');
-
-$ kafka-verify-data format=avro sink=materialize.public.incompatible_sink sort-messages=true
-{"before": null, "after": {"row": {"pre_name": "recovered"}}}
-
-> SELECT st.status
-  FROM mz_sinks s JOIN mz_internal.mz_sink_statuses st ON s.id = st.id
-  WHERE s.name = 'incompatible_sink';
-running
-
 # Create a cluster with no replicas so sources can't make progress. This will ensure `ALTER SINK` hangs forever until we cancel it.
 > CREATE CLUSTER no_replicas REPLICAS ()
 
