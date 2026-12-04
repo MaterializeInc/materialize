@@ -11,8 +11,8 @@
 
 The loop:
 1. Consume an exception event from the Kafka topic Materialize sinks to.
-2. Read the shipment's context from Materialize as of at least the event's
-   timestamp, so the context is never older than the event.
+2. Read the shipment's context from Materialize as of the event's timestamp,
+   so the context is never older than the event.
 3. Decide on an action, with Claude when ANTHROPIC_API_KEY is set and with
    fixed rules otherwise.
 4. Act in the system of record (Postgres). Materialize sees the change through
@@ -60,22 +60,24 @@ def mz_timestamp(msg: Message) -> int:
 def read_context(
     mz: psycopg.Connection, shipment_id: int, exception_type: str, ts: int
 ) -> dict[str, Any] | None:
-    """Returns the shipment context if the exception is still open at or after ts.
+    """Returns the shipment context if the exception is open at ts.
 
-    A query without AS OF AT LEAST can pick a timestamp earlier than the event
-    and miss the exception the event announced.
+    A query without AS OF can pick a timestamp earlier than the event and miss
+    the exception the event announced.
+    """
+    query = """
+        SELECT c.*
+        FROM shipment_exceptions e
+        JOIN shipment_context c USING (shipment_id)
+        WHERE e.shipment_id = %s AND e.exception_type = %s
     """
     with mz.cursor(row_factory=dict_row) as cur:
-        cur.execute(
-            f"""
-            SELECT c.*
-            FROM shipment_exceptions e
-            JOIN shipment_context c USING (shipment_id)
-            WHERE e.shipment_id = %s AND e.exception_type = %s
-            AS OF AT LEAST {int(ts)}
-            """,
-            (shipment_id, exception_type),
-        )
+        try:
+            cur.execute(f"{query} AS OF {int(ts)}", (shipment_id, exception_type))
+        except psycopg.errors.DataException:
+            # Materialize has compacted ts, for example after the agent was
+            # paused. Every timestamp it can still serve is later than ts.
+            cur.execute(query, (shipment_id, exception_type))
         return cur.fetchone()
 
 

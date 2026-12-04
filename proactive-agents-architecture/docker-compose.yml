@@ -15,7 +15,7 @@ x-app: &app
   environment:
     PG_URL: postgresql://postgres:postgres@postgres:5432/logistics
     MZ_URL: postgresql://materialize@materialized:6875/materialize
-    KAFKA_BROKER: redpanda:9092
+    KAFKA_BROKER: kafka:9092
     ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
 
 services:
@@ -33,14 +33,14 @@ services:
       interval: 2s
       retries: 30
 
-  redpanda:
+  kafka:
     image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
     command:
       - redpanda start
       - --mode dev-container
       - --smp 1
       - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --advertise-kafka-addr internal://kafka:9092,external://localhost:19092
     ports: ["19092:19092"]
     healthcheck:
       test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy"]
@@ -66,7 +66,7 @@ services:
       - ./materialize/setup.sql:/setup.sql:ro
     depends_on:
       postgres: { condition: service_healthy }
-      redpanda: { condition: service_healthy }
+      kafka: { condition: service_healthy }
       materialized: { condition: service_healthy }
 
   simulator:

@@ -46,7 +46,7 @@ docker compose up --build
 ```
 Postgres ──CDC──► Materialize ──sink──► Kafka ──► agent ──write──► Postgres
                        ▲                            │
-                       └── read context AS OF AT LEAST <materialize-timestamp>
+                       └── read context AS OF <materialize-timestamp>
 ```
 
 | Path | What it does |

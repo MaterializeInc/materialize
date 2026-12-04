@@ -107,7 +107,7 @@ WHERE status = 'in_transit' AND mz_now() >= last_scan_at + INTERVAL '90 seconds'
 -- message with a value, and a resolved exception is a tombstone.
 
 CREATE CONNECTION IF NOT EXISTS kafka_conn TO KAFKA (
-    BROKER 'redpanda:9092',
+    BROKER 'kafka:9092',
     SECURITY PROTOCOL PLAINTEXT
 );
 
