@@ -126,8 +126,8 @@ Write the harness first. Every later step is then test-driven.
   `check_address` and connect to the addresses it returns, so Materialize's network policy
   applies.
 - `Capabilities::new()` sets every flag false. Set `read_only_safe()` only if `open` and the
-  reader leave the upstream unchanged, and `prefers_single_replica()` when every replica of a
-  cluster reading the upstream would cost too much.
+  reader leave the upstream unchanged. Materialize runs one reader per source, on one replica of
+  its cluster.
 - Prefer `ChangeShape::Upsert { key }`. Use `Differential` only with full before images: every
   retraction must match an earlier insert, or the table goes negative.
 - `Details` carries a version. Keep decoding every version ever written.
@@ -255,7 +255,6 @@ is needed.
 - [ ] `discover` rejects unsupported upstream settings with hints, and explains every table and
       column it leaves out.
 - [ ] Every host the user supplies goes through `check_address`. No work outlives the reader.
-      `prefers_single_replica` is set if extra readers cost too much.
 - [ ] Frontier arithmetic happens only at the connector's edge. No change at `Offset(0)`.
 - [ ] One upstream transaction per offset, in a deterministic order.
 - [ ] `stream` returns `Ok(StreamEnd::UpstreamClosed)` only if the upstream can never change

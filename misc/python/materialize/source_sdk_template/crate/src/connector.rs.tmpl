@@ -39,8 +39,7 @@ fn connector_info() -> ConnectorInfo {
         name: "{{name}}".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         description: "TODO: one line for the documentation.".into(),
-        // TODO: add `.read_only_safe()` and `.prefers_single_replica()` once their documentation
-        // holds for this connector.
+        // TODO: add `.read_only_safe()` once its documentation holds for this connector.
         capabilities: Capabilities::new(),
         connection_options: vec![
             OptionSpec::new(DATABASE, OptionType::Text, "TODO: describe the option for users.")

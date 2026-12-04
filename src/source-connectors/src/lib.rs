@@ -107,9 +107,7 @@ mod tests {
             name: name.into(),
             version: "0".into(),
             description: String::new(),
-            capabilities: Capabilities::new()
-                .read_only_safe()
-                .prefers_single_replica(),
+            capabilities: Capabilities::new().read_only_safe(),
             connection_options: vec![],
             source_options,
         })

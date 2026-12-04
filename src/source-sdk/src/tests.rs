@@ -22,9 +22,7 @@ fn info(options: Vec<OptionSpec>) -> ConnectorInfo {
         name: "test_connector".into(),
         version: "1".into(),
         description: "test".into(),
-        capabilities: Capabilities::new()
-            .read_only_safe()
-            .prefers_single_replica(),
+        capabilities: Capabilities::new().read_only_safe(),
         connection_options: options,
         source_options: vec![],
     }

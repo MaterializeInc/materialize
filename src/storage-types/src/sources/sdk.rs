@@ -110,8 +110,10 @@ impl<C: ConnectionAccess> SourceConnection for SdkSourceConnection<C> {
     }
 
     fn prefers_single_replica(&self) -> bool {
-        mz_source_sdk::registry::connector(&self.connector)
-            .is_none_or(|connector| connector.info().capabilities.prefers_single_replica)
+        // NOTE: Replicas must write the same data, and two readers of one SDK source would not. A
+        // definite error from a timed `revalidate` ends a table at the frontier that reader's
+        // stream has reached, which differs between replicas.
+        true
     }
 }
 

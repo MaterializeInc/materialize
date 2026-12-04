@@ -136,9 +136,7 @@ impl Scripted {
                 name: "scripted".into(),
                 version: "1".into(),
                 description: "replays a script".into(),
-                capabilities: Capabilities::new()
-                    .read_only_safe()
-                    .prefers_single_replica(),
+                capabilities: Capabilities::new().read_only_safe(),
                 connection_options: vec![],
                 source_options: vec![],
             },

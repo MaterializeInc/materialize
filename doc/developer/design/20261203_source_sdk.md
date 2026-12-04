@@ -177,7 +177,7 @@ pub trait ConnectorContext: Debug + Send + Sync {
 }
 ```
 
-- `info` returns name, version, capabilities (`read_only_safe`, `prefers_single_replica`) and
+- `info` returns name, version, capabilities (`read_only_safe`) and
   option specs for the connection and source scopes. `Capabilities` is `#[non_exhaustive]`
   and built with `Capabilities::new()`, every flag false, and setters, so that v2 can add the
   snapshot mode without breaking connectors.
@@ -467,7 +467,6 @@ these footguns. v1 fixes all of them before anything is persisted in production.
 | `ErrorKind::Internal` | Decode failures and protocol surprises had to be reported as transient, which hid connector bugs behind retries (W2) |
 | `revalidate`, called by the adapter | Each connector wrote its own drift-polling loop, and the kit's `drop_table` check passed only because a restarted reader checked its tables (W3, kit round 2 item 20) |
 | `ReaderTable::ingested`, `Discovery::excluded_columns` and `unavailable` | Readers fetched excluded columns, and `CREATE TABLE` on an untracked table said only "not found" (W4, round 2 item 15) |
-| `prefers_single_replica` | Every SDK source ran on one replica, whether or not extra readers were costly (W6) |
 | `ConnectorContext` | Connectors could not apply Materialize's network policy, so the gRPC prototype's `URL` bypassed it (control-plane review major 2) |
 | Documented: errors outside `snapshot` and `stream`, order within an offset, the offset memory bound | Behavior the adapter already had, but the docs did not state (storage friction 13, 14, 16, W9) |
 | Testkit: `Upstream` is not `Send`, `read_table` is checked against the workload, `assert_passed_except` | Upstream clients with non-`Send` futures needed a thread per call, a shared decoding bug passed both sides, and skipped checks passed silently (W11, W12) |
@@ -515,7 +514,12 @@ Connector authors never see any of this. It is written once in `mz-storage`.
   `snapshot_records_staged` counted, every gauge set on every worker, generic metrics labeled by
   connector name.
 - **Side effects.** `committed()` from `ResumeUppers::source`, never in read-only mode.
-  `supports_read_only` from `read_only_safe`, and `prefers_single_replica` from the capability.
+  `supports_read_only` from `read_only_safe`.
+- **One replica.** Every SDK source reports `prefers_single_replica`, so a multi-replica cluster
+  runs it on one replica. Replicas must write the same data, and a definite error from a timed
+  `revalidate` ends a table at the frontier that reader's stream has reached, which differs
+  between replicas. Readers on every replica need that error placed at an offset the upstream
+  decides.
 - **Revalidation.** `revalidate` after `open` and on the `storage_source_sdk_revalidate_interval`
   timer.
 
@@ -657,8 +661,7 @@ The protocol makes these choices:
 
 The remote's options are opaque to Materialize in the prototype. The remote receives the source's
 `CONFIG` JSON unchanged and declares no options of its own. Planning sees only the `grpc` entry's
-capabilities, which set `prefers_single_replica` and not `read_only_safe`, whatever the remote
-reports in `Info`.
+capabilities, which do not set `read_only_safe`, whatever the remote reports in `Info`.
 
 Guard rails in the prototype:
 
@@ -722,8 +725,7 @@ streams. It would reuse this crate's type system and error model, but not the re
 4. **Gating and tiers.** As above.
 5. **Resource limits.** The bounded channel caps bytes in flight per reader. Batch sizes are
    bounded. The per-offset upsert buffer is exported as a metric, with a high-water log line, and
-   its bound is the largest upstream transaction. One reader per source, on one replica unless the
-   connector clears `prefers_single_replica`.
+   its bound is the largest upstream transaction. One reader per source, on one replica.
 6. **Panic isolation.** `ore_catch_unwind` around connector futures.
 
 ### Limitations of v1
@@ -759,7 +761,7 @@ The engine (client, exact-timestamp snapshot, change-stream partitions and front
 |---|---|
 | Connection options | `PROJECT`, `INSTANCE`, `DATABASE` (required text), `CREDENTIALS` (secret holding a service-account key JSON), `EMULATOR HOST` (text, unsafe only). `validate_config`: exactly one of `CREDENTIALS` and `EMULATOR HOST`. Planned: `GCP CONNECTION` once `Connection`-typed options exist, and `DATABASE ROLE` for fine-grained access control |
 | Source options | `CHANGE STREAM` (required text) |
-| Capabilities | `read_only_safe`, `prefers_single_replica` (each replica would repeat snapshot reads and change stream queries) |
+| Capabilities | `read_only_safe` |
 | Offset | commit timestamp in microseconds since the Unix epoch. Never 0. Fits `u64` |
 | Atomic unit | one transaction, or several transactions with the same commit timestamp |
 | `upstream_frontier` | strong `SELECT CURRENT_TIMESTAMP()` plus 1µs. Server time only: the emulator VM clock ran about 70 ms behind the host |

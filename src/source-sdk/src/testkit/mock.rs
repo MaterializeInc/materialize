@@ -555,9 +555,7 @@ impl MockConnector {
                 name: "mock".into(),
                 version: "1".into(),
                 description: "An in-memory connector for tests.".into(),
-                capabilities: Capabilities::new()
-                    .read_only_safe()
-                    .prefers_single_replica(),
+                capabilities: Capabilities::new().read_only_safe(),
                 connection_options: vec![],
                 source_options: vec![],
             },

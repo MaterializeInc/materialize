@@ -78,11 +78,7 @@ fn connector_info() -> ConnectorInfo {
         name: "spanner".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         description: "Google Cloud Spanner tables, through a change stream.".into(),
-        capabilities: Capabilities::new()
-            .read_only_safe()
-            // Every replica would run its own snapshot reads and change
-            // stream queries, multiplying upstream load and cost.
-            .prefers_single_replica(),
+        capabilities: Capabilities::new().read_only_safe(),
         connection_options: vec![
             OptionSpec::new(
                 PROJECT,

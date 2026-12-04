@@ -38,9 +38,7 @@ impl Panicking {
             name: "panicking".into(),
             version: "1".into(),
             description: String::new(),
-            capabilities: Capabilities::new()
-                .read_only_safe()
-                .prefers_single_replica(),
+            capabilities: Capabilities::new().read_only_safe(),
             connection_options: vec![],
             source_options: vec![],
         })
