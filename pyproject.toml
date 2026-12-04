@@ -64,9 +64,6 @@ exclude = [
   "**/.terraform",
   # Rust build artifacts are not subject to our static analysis.
   "target/",
-  # A standalone package whose dependencies (grpcio, protobuf, generated stubs)
-  # are not in the repo venv.
-  "misc/source-sdk-python",
 ]
 
 [tool.ty.terminal]

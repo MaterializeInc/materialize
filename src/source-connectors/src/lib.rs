@@ -19,8 +19,7 @@ use std::collections::BTreeSet;
 use mz_source_sdk::SourceConnector;
 use mz_sql_parser::ast::{BUILTIN_CONNECTION_TYPE_KEYWORDS, Ident};
 
-static CONNECTORS: &[&dyn SourceConnector] =
-    &[&mz_source_grpc::CONNECTOR, &mz_source_spanner::CONNECTOR];
+static CONNECTORS: &[&dyn SourceConnector] = &[&mz_source_spanner::CONNECTOR];
 
 /// Every connector.
 pub fn connectors() -> &'static [&'static dyn SourceConnector] {

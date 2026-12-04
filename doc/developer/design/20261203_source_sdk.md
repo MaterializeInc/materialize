@@ -77,7 +77,7 @@ Building it on an SDK pays the generic cost once and makes the next connector ch
 ## Out of Scope
 
 - Porting existing native sources to the SDK.
-- Shipping the out-of-process transport. A prototype proves the design but is unsafe-mode only.
+- The out-of-process transport. A prototype proved the design and is kept out of tree.
 - The push ingest API (mentioned, not designed).
 - Parallel readers and partitioned offsets (v2, sketched).
 - SSH tunnels and PrivateLink for SDK connectors.
@@ -468,7 +468,7 @@ these footguns. v1 fixes all of them before anything is persisted in production.
 | `revalidate`, called by the adapter | Each connector wrote its own drift-polling loop, and the kit's `drop_table` check passed only because a restarted reader checked its tables (W3, kit round 2 item 20) |
 | `ReaderTable::ingested`, `Discovery::excluded_columns` and `unavailable` | Readers fetched excluded columns, and `CREATE TABLE` on an untracked table said only "not found" (W4, round 2 item 15) |
 | `prefers_single_replica` | Every SDK source ran on one replica, whether or not extra readers were costly (W6) |
-| `ConnectorContext` | Connectors could not apply Materialize's network policy, so the gRPC bridge's `URL` bypassed it (control-plane review major 2) |
+| `ConnectorContext` | Connectors could not apply Materialize's network policy, so the gRPC prototype's `URL` bypassed it (control-plane review major 2) |
 | Documented: errors outside `snapshot` and `stream`, order within an offset, the offset memory bound | Behavior the adapter already had, but the docs did not state (storage friction 13, 14, 16, W9) |
 | Testkit: `Upstream` is not `Send`, `read_table` is checked against the workload, `assert_passed_except` | Upstream clients with non-`Send` futures needed a thread per call, a shared decoding bug passed both sides, and skipped checks passed silently (W11, W12) |
 | Timestamps truncate | Rounding turned Spanner's maximum timestamp into year 10000 and could cross second, day and year boundaries |
@@ -482,7 +482,8 @@ v1 also leaves out what nothing uses yet. Each can return in v2 without breaking
 | `ErrorKind::ContractViolation` | Every consumer handled it as `Internal`, and the writers detect violations from their own state, not from the kind a connector returns |
 | `Connection`-typed options, list values, table-scope options | Planning can use none of them. A value is a literal or `SECRET <name>`, and `OptionType` and `ConfigValue` are `#[non_exhaustive]` so v2 can add types |
 
-The gRPC protocol carries v1 as its only revision, since no server speaks an older one.
+The prototype's gRPC protocol carries v1 as its only revision, since no server speaks an older
+one.
 
 ### What the adapter owns
 
@@ -600,15 +601,15 @@ The tier lives in the registry entry, not in connector code.
 reader on its own task as described above.
 
 **v2, out of process.** A versioned gRPC protocol maps the traits one to one, so a connector
-can run in any language and in its own process. A prototype exists, and the conformance suite
-passes through it.
+can run in any language and in its own process. A prototype was built, and the conformance suite
+passed through it. It is kept out of tree until out-of-process connectors are scheduled, and the
+rest of this section records its design.
 
-- `src/source-grpc/proto/materialize/source/v1/source.proto` defines package
-  `materialize.source.v1`. Each async method is a unary RPC, and each writer is a server stream
-  with one event per writer call. The file's comments own the protocol's rules.
-- `mz-source-grpc` is the bridge: an ordinary `SourceConnector`, registered as `grpc`, that calls
-  a remote server. The adapter drives and validates it like any in-process connector.
-- `misc/source-sdk-python` is a Python SDK. An author subclasses `Connector` and `Reader`, writes
+- The protocol is package `materialize.source.v1`. Each async method is a unary RPC, and each
+  writer is a server stream with one event per writer call.
+- The bridge is an ordinary `SourceConnector`, registered as `grpc`, that calls a remote server.
+  The adapter drives and validates it like any in-process connector.
+- A Python SDK sits on the protocol. An author subclasses `Connector` and `Reader`, writes
   through `SnapshotWriter` and `ChangeWriter`, and calls `serve`. A connector receives the
   source's `CONFIG` parsed from JSON. The writers check only what encoding needs, and Materialize
   checks the contract as for any connector.
@@ -731,7 +732,7 @@ streams. It would reuse this crate's type system and error model, but not the re
 - `ExactAt` only. `AtCurrent` is designed, and adding it changes only `Capabilities` and the
   adapter.
 - Total-order offsets only. No partitioned offsets or opaque cursors.
-- First-party, in-process connectors only. The gRPC bridge is a prototype behind unsafe mode.
+- First-party, in-process connectors only.
 - No `Connection`-typed options, so a connector cannot yet reuse an existing
   `CREATE CONNECTION ... TO GCP` (or AWS) object. No table-scope options either.
 - Public endpoints only: no SSH tunnels or PrivateLink.
