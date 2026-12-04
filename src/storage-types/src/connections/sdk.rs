@@ -102,7 +102,7 @@ impl AlterCompatible for SdkConnection {
 pub fn lookup_connector(
     name: &str,
 ) -> Result<&'static dyn SourceConnector, SdkConnectionValidationError> {
-    mz_source_connectors::connector(name)
+    mz_source_sdk::registry::connector(name)
         .ok_or_else(|| SdkConnectionValidationError::UnknownConnector(name.to_string()))
 }
 

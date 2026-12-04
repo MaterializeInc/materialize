@@ -43,7 +43,7 @@ pub static SDK_PROGRESS_DESC: LazyLock<RelationDesc> = LazyLock::new(|| {
         .finish()
 });
 
-/// A source read by a connector from the `mz-source-connectors` registry.
+/// A source read by a connector from the [`mz_source_sdk::registry`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SdkSourceConnection<C: ConnectionAccess = InlinedConnection> {
     /// The connector's registry name, equal to the connection's.
@@ -77,7 +77,7 @@ impl<R: ConnectionResolver> IntoInlineConnection<SdkSourceConnection, R>
 
 impl<C: ConnectionAccess> SourceConnection for SdkSourceConnection<C> {
     fn name(&self) -> &'static str {
-        match mz_source_connectors::connector(&self.connector) {
+        match mz_source_sdk::registry::connector(&self.connector) {
             Some(connector) => connector.info().name.as_str(),
             None => "sdk",
         }
@@ -105,12 +105,12 @@ impl<C: ConnectionAccess> SourceConnection for SdkSourceConnection<C> {
     }
 
     fn supports_read_only(&self) -> bool {
-        mz_source_connectors::connector(&self.connector)
+        mz_source_sdk::registry::connector(&self.connector)
             .is_some_and(|connector| connector.info().capabilities.read_only_safe)
     }
 
     fn prefers_single_replica(&self) -> bool {
-        mz_source_connectors::connector(&self.connector)
+        mz_source_sdk::registry::connector(&self.connector)
             .is_none_or(|connector| connector.info().capabilities.prefers_single_replica)
     }
 }

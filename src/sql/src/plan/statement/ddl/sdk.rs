@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Planning for connectors from the `mz-source-connectors` registry.
+//! Planning for connectors from the [`mz_source_sdk::registry`].
 //!
 //! The parser cannot know a connector's options, so it accepts any option name and value. This
 //! module checks them against the connector's [`OptionSpec`]s.
@@ -21,6 +21,7 @@ use mz_ore::error::ErrorExt;
 use mz_repr::SqlScalarType;
 use mz_repr::adt::interval::Interval;
 use mz_source_sdk::config::{Config, ConfigValue, Secret};
+use mz_source_sdk::registry;
 use mz_source_sdk::spec::OptionType;
 use mz_source_sdk::{ConnectorError, OptionScope, OptionSpec, SourceConnector};
 use mz_sql_parser::ast::{SdkOption, SdkOptionName, Value, WithOptionValue};
@@ -34,8 +35,8 @@ use crate::session::vars::{ENABLED_SOURCE_CONNECTORS, Var};
 
 /// Returns the registered connector named `name`.
 pub(crate) fn lookup_connector(name: &str) -> Result<&'static dyn SourceConnector, PlanError> {
-    mz_source_connectors::connector(name).ok_or_else(|| {
-        let connectors = mz_source_connectors::connectors();
+    registry::connector(name).ok_or_else(|| {
+        let connectors = registry::connectors();
         let hint = match connectors
             .iter()
             .find(|connector| connector.info().name.eq_ignore_ascii_case(name))
@@ -371,21 +372,100 @@ pub(crate) fn connector_error(connector: &dyn SourceConnector, error: ConnectorE
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use async_trait::async_trait;
     use mz_ore::collections::CollectionExt;
     use mz_repr::CatalogItemId;
     use mz_repr::adt::numeric::NumericMaxScale;
+    use mz_source_sdk::catalog::Discovery;
+    use mz_source_sdk::{
+        Capabilities, ConnectorContext, ConnectorInfo, Offset, OpenRequest, SourceReader,
+    };
     use mz_sql_parser::ast::Statement;
     use mz_sql_parser::ast::display::AstDisplay;
 
     use super::*;
 
-    fn spanner() -> &'static dyn SourceConnector {
-        lookup_connector("spanner").unwrap()
+    /// A connector whose connections need exactly one of `TOKEN` and the unsafe-only `HOST`.
+    struct Fake(ConnectorInfo);
+
+    #[async_trait]
+    impl SourceConnector for Fake {
+        fn info(&self) -> &ConnectorInfo {
+            &self.0
+        }
+        fn validate_config(
+            &self,
+            scope: OptionScope,
+            config: &Config,
+        ) -> Result<(), ConnectorError> {
+            let set = |name: &str| config.iter().any(|(n, _)| n == name);
+            match (scope, set("TOKEN"), set("HOST")) {
+                (OptionScope::Connection, true, true) => Err(ConnectorError::definite(
+                    "TOKEN and HOST cannot both be set",
+                )),
+                (OptionScope::Connection, false, false) => Err(ConnectorError::definite(
+                    "one of TOKEN and HOST must be set",
+                )),
+                _ => Ok(()),
+            }
+        }
+        async fn check_connection(
+            &self,
+            _: &dyn ConnectorContext,
+            _: &Config,
+        ) -> Result<(), ConnectorError> {
+            Ok(())
+        }
+        async fn discover(
+            &self,
+            _: &dyn ConnectorContext,
+            _: &Config,
+            _: &Config,
+        ) -> Result<Discovery, ConnectorError> {
+            Ok(Discovery::default())
+        }
+        async fn upstream_frontier(
+            &self,
+            _: &dyn ConnectorContext,
+            _: &Config,
+            _: &Config,
+        ) -> Result<Offset, ConnectorError> {
+            Ok(Offset(1))
+        }
+        async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+            Err(ConnectorError::definite("not implemented"))
+        }
+    }
+
+    static CONNECTORS: LazyLock<&'static [&'static dyn SourceConnector]> = LazyLock::new(|| {
+        let fake = Fake(ConnectorInfo {
+            name: "fake".into(),
+            version: "0".into(),
+            description: String::new(),
+            capabilities: Capabilities::new(),
+            connection_options: vec![
+                OptionSpec::new("DATABASE", OptionType::Text, "").required(),
+                OptionSpec::new("REGION", OptionType::Text, "").required(),
+                OptionSpec::new("TOKEN", OptionType::Secret, ""),
+                OptionSpec::new("HOST", OptionType::Text, "").unsafe_only(),
+            ],
+            source_options: vec![OptionSpec::new("STREAM", OptionType::Text, "").required()],
+            table_options: vec![],
+        });
+        let fake: &'static dyn SourceConnector = Box::leak(Box::new(fake));
+        Box::leak(Box::new([fake]))
+    });
+
+    fn fake() -> &'static dyn SourceConnector {
+        registry::install(*CONNECTORS);
+        lookup_connector("fake").unwrap()
     }
 
     fn connection_options(auth: &[(&str, SdkOptionValue)]) -> SdkOptions {
         let mut options = SdkOptions::new();
-        for name in ["PROJECT", "INSTANCE", "DATABASE"] {
+        for name in ["DATABASE", "REGION"] {
             options.insert(name.into(), SdkOptionValue::Text("x".into()));
         }
         for (name, value) in auth {
@@ -400,12 +480,10 @@ mod tests {
 
     #[mz_ore::test]
     fn validate_config_sees_secrets_as_present() {
-        let options = connection_options(&[(
-            "CREDENTIALS",
-            SdkOptionValue::Secret(CatalogItemId::User(1)),
-        )]);
+        let options =
+            connection_options(&[("TOKEN", SdkOptionValue::Secret(CatalogItemId::User(1)))]);
         let finished = finish_options(
-            spanner(),
+            fake(),
             OptionScope::Connection,
             Origin::New,
             options.clone(),
@@ -416,26 +494,20 @@ mod tests {
     #[mz_ore::test]
     fn validate_config_runs_only_for_new_statements() {
         let options = connection_options(&[
-            (
-                "CREDENTIALS",
-                SdkOptionValue::Secret(CatalogItemId::User(1)),
-            ),
-            (
-                "EMULATOR HOST",
-                SdkOptionValue::Text("localhost:9010".into()),
-            ),
+            ("TOKEN", SdkOptionValue::Secret(CatalogItemId::User(1))),
+            ("HOST", SdkOptionValue::Text("localhost:9010".into())),
         ]);
         assert_eq!(
             message(finish_options(
-                spanner(),
+                fake(),
                 OptionScope::Connection,
                 Origin::New,
-                options.clone(),
+                options.clone()
             )),
-            "spanner: CREDENTIALS and EMULATOR HOST cannot both be set"
+            "fake: TOKEN and HOST cannot both be set"
         );
         let finished = finish_options(
-            spanner(),
+            fake(),
             OptionScope::Connection,
             Origin::Stored,
             options.clone(),
@@ -443,68 +515,57 @@ mod tests {
         assert_eq!(finished.unwrap(), options);
     }
 
-    /// These options reach arbitrary hosts or turn off TLS, and the `grpc` connector cannot be
-    /// created without its `URL`.
     #[mz_ore::test]
-    fn endpoint_options_need_unsafe_mode_in_new_statements() {
-        let grpc = lookup_connector("grpc").unwrap();
-        for (connector, name) in [
-            (spanner(), "EMULATOR HOST"),
-            (grpc, "URL"),
-            (grpc, "INSECURE"),
-        ] {
-            let name = SdkOptionName::new(name).unwrap();
-            let spec = spec(connector, OptionScope::Connection, &name).unwrap();
-            let error = check_unsafe_only(spec, Origin::New, false).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("option {name} is only available in unsafe mode")
-            );
-            check_unsafe_only(spec, Origin::New, true).unwrap();
-            // Re-planning at boot must not break an object created in unsafe mode.
-            check_unsafe_only(spec, Origin::Stored, false).unwrap();
-        }
-        let name = SdkOptionName::new("CREDENTIALS").unwrap();
-        let credentials = spec(spanner(), OptionScope::Connection, &name).unwrap();
-        check_unsafe_only(credentials, Origin::New, false).unwrap();
+    fn unsafe_only_options_need_unsafe_mode_in_new_statements() {
+        let name = SdkOptionName::new("HOST").unwrap();
+        let host = spec(fake(), OptionScope::Connection, &name).unwrap();
+        let error = check_unsafe_only(host, Origin::New, false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "option HOST is only available in unsafe mode"
+        );
+        check_unsafe_only(host, Origin::New, true).unwrap();
+        // Re-planning at boot must not break an object created in unsafe mode.
+        check_unsafe_only(host, Origin::Stored, false).unwrap();
+        let name = SdkOptionName::new("TOKEN").unwrap();
+        let token = spec(fake(), OptionScope::Connection, &name).unwrap();
+        check_unsafe_only(token, Origin::New, false).unwrap();
     }
 
     #[mz_ore::test]
     fn missing_required_options_are_listed() {
-        let options = SdkOptions::from([("PROJECT".into(), SdkOptionValue::Text("x".into()))]);
+        let options = SdkOptions::from([("TOKEN".into(), SdkOptionValue::Text("x".into()))]);
         assert_eq!(
             message(finish_options(
-                spanner(),
+                fake(),
                 OptionScope::Connection,
                 Origin::Stored,
-                options,
+                options
             )),
-            "spanner connections require options INSTANCE, DATABASE"
+            "fake connections require options DATABASE, REGION"
         );
         assert_eq!(
             message(finish_options(
-                spanner(),
+                fake(),
                 OptionScope::Source,
                 Origin::New,
-                SdkOptions::new(),
+                SdkOptions::new()
             )),
-            "spanner sources require option CHANGE STREAM"
+            "fake sources require option STREAM"
         );
     }
 
     #[mz_ore::test]
     fn unknown_options_list_the_valid_ones() {
         let name = SdkOptionName::new("REGION").unwrap();
-        let err = spec(spanner(), OptionScope::Source, &name).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "spanner sources do not support option REGION"
-        );
-        assert_eq!(err.hint().as_deref(), Some("Valid options: CHANGE STREAM."));
+        let err = spec(fake(), OptionScope::Source, &name).unwrap_err();
+        assert_eq!(err.to_string(), "fake sources do not support option REGION");
+        assert_eq!(err.hint().as_deref(), Some("Valid options: STREAM."));
     }
 
     #[mz_ore::test]
     fn unknown_connectors_hint_at_the_registered_ones() {
+        fake();
         let hint = |name| {
             lookup_connector(name)
                 .map(|_| ())
@@ -512,8 +573,8 @@ mod tests {
                 .hint()
                 .unwrap()
         };
-        assert!(hint("Spanner").starts_with("Connector names are lowercase: spanner."));
-        assert!(hint("kafak").contains("spanner"));
+        assert!(hint("Fake").starts_with("Connector names are lowercase: fake."));
+        assert!(hint("fkae").contains("fake"));
     }
 
     #[mz_ore::test]

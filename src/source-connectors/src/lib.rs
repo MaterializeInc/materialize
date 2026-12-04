@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! The registry of source connectors that Materialize can run.
+//! The source connectors that Materialize can run.
 //!
 //! The list is static and explicit so that `environmentd`, which plans sources, and `clusterd`,
 //! which renders them, always link the same connectors. A connector cannot be removed while
@@ -21,17 +21,15 @@ use mz_source_sdk::{OptionScope, SourceConnector};
 static CONNECTORS: &[&dyn SourceConnector] =
     &[&mz_source_grpc::CONNECTOR, &mz_source_spanner::CONNECTOR];
 
-/// Every registered connector.
+/// Every connector.
 pub fn connectors() -> &'static [&'static dyn SourceConnector] {
     CONNECTORS
 }
 
-/// The registered connector named `name`, if any.
-pub fn connector(name: &str) -> Option<&'static dyn SourceConnector> {
-    CONNECTORS
-        .iter()
-        .copied()
-        .find(|connector| connector.info().name == name)
+/// Installs every connector in the [`mz_source_sdk::registry`]. Every binary that plans, validates
+/// or runs sources calls it at startup.
+pub fn install() {
+    mz_source_sdk::registry::install(CONNECTORS);
 }
 
 /// SQL keywords that already name a connection or source type. A connector with one of these
@@ -183,10 +181,12 @@ mod tests {
     #[mz_ore::test]
     fn registry_is_valid() {
         validate(connectors()).expect("registered connectors are valid");
+        install();
+        install();
         for connector in connectors() {
             let name = &connector.info().name;
             assert!(
-                super::connector(name).is_some(),
+                mz_source_sdk::registry::connector(name).is_some(),
                 "lookup by name finds {name}"
             );
         }

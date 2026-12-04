@@ -321,6 +321,10 @@ async fn main() {
     // idempotent, so ignore the result.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    // The catalog consistency check re-plans every stored statement, including those of SDK
+    // sources.
+    mz_source_connectors::install();
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from(args.log_filter))
         .with_writer(io::stdout)

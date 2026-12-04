@@ -53,7 +53,6 @@ mz-proto = { path = "../proto" }
 mz-repr = { path = "../repr" }
 mz-rocksdb-types = { path = "../rocksdb-types" }
 mz-secrets = { path = "../secrets" }
-mz-source-connectors = { path = "../source-connectors" }
 mz-source-sdk = { path = "../source-sdk" }
 mz-ssh-util = { path = "../ssh-util" }
 mz-sql-parser = { path = "../sql-parser" }

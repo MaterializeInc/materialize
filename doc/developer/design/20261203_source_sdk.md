@@ -541,26 +541,29 @@ source.
 - **Catalog.** `mz_sources.type` and `mz_connections.type` are the connector name
   (`src/catalog-decode/src/create_sql.rs:312-320`). One generic builtin view of SDK table
   references replaces per-source views, so connectors add no builtins or OIDs.
-- **Dependencies.** `mz-sql` and `mz-storage-types` depend on `mz-source-sdk` only. The registry
-  reaches the planner through the catalog the adapter already passes in, and reaches the storage
-  worker at startup. Only the binaries depend on `mz-source-connectors`, so editing a connector
-  never recompiles `mz-sql`.
+- **Dependencies.** `mz-sql` and `mz-storage-types` depend on `mz-source-sdk` only and look
+  connectors up in its process-wide registry, which every binary that plans or runs sources fills
+  at startup. Only the binaries depend on `mz-source-connectors`, so editing a connector never
+  recompiles `mz-sql`. `ci/test/lint-deps.toml` enforces it.
 
 ### Registry
 
 ```rust
 // src/source-connectors/src/lib.rs
-pub fn all_connectors() -> Vec<&'static dyn SourceConnector> {
-    vec![&mz_source_spanner::CONNECTOR]
+static CONNECTORS: &[&dyn SourceConnector] = &[&mz_source_spanner::CONNECTOR];
+
+pub fn install() {
+    mz_source_sdk::registry::install(CONNECTORS);
 }
 ```
 
 An explicit static list in the `mz_dyncfgs::all_dyncfgs` style. `inventory` or `ctor` would risk a
 connector being linked into one binary but not the other (`src/dyncfgs/src/lib.rs:20-26`), and
-environmentd plans what clusterd renders. Both binaries build a name-indexed registry at startup
-and run `ConnectorInfo::validate` plus Materialize-level checks: unique names, no keyword
-collisions, no reserved option names (`DETAILS`, `TEXT COLUMNS`, `EXCLUDE COLUMNS`), no `AtCurrent`
-connector with `Upsert` tables. A unit test runs the same checks in CI. A connector cannot be
+environmentd plans what clusterd renders. Each binary installs the list in
+`mz_source_sdk::registry` at startup. A lookup before that panics, because an empty registry would
+report every stored object's connector as unknown. A unit test runs `ConnectorInfo::validate` plus
+Materialize-level checks: unique names, no keyword collisions, no reserved option names
+(`DETAILS`, `TEXT COLUMNS`, `EXCLUDE COLUMNS`), no `AtCurrent` connector with `Upsert` tables. A connector cannot be
 removed while catalog objects use it, because boot re-plans them. It is kept as a stub that plans
 but refuses to open.
 
