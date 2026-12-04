@@ -2108,7 +2108,7 @@ feature_flags!(
     },
     {
         name: enable_ssh_key_algorithm,
-        desc: "ECDSA P-384 keys for new SSH tunnel connections, and the KEY ALGORITHM option",
+        desc: "ECDSA P-384 key generation for new SSH tunnel connections",
         default: true,
         enable_for_item_parsing: true,
     },

@@ -1727,7 +1727,7 @@
       "name": "enable_ssh_key_algorithm",
       "typeName": "boolean",
       "default": "on",
-      "description": "Whether ECDSA P-384 keys for new SSH tunnel connections, and the KEY ALGORITHM option is allowed (Materialize).",
+      "description": "Whether ECDSA P-384 key generation for new SSH tunnel connections is allowed (Materialize).",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": false
