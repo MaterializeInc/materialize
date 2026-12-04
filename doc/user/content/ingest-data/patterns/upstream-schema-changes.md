@@ -309,9 +309,6 @@ replicating and ignores the new column. Migrate whenever convenient.
 
    {{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
-   For other source types, the snapshot blocks ingestion for the existing
-   tables of the same source.
-
    {{< /note >}}
 
 1. Create a replacement materialized view over the new table. The expression is
