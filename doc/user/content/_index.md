@@ -15,10 +15,6 @@ aliases:
 
 ## Build a live context layer in minutes
 
-Paste this prompt into your coding agent. It installs the Materialize agent
-skills, starts the Materialize Emulator locally, and builds a live demo on
-simulated data shaped like yours.
-
 {{< agent-setup-prompt >}}
 
 ## Use cases
