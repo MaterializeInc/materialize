@@ -531,18 +531,16 @@ pub(crate) async fn probe(client: &SpannerClient, stream: &str, at: Offset) -> R
         .map_err(|e| Error::change_stream(stream, at, e))?;
     while let Some(row) = rs.next().await {
         row.map_err(|e| Error::change_stream(stream, at, e))?;
-        check_record_type(client.dialect(), stream, &rs)?;
+        let ty = rs.metadata().column_types().first();
+        check_record_type(client.dialect(), stream, ty)?;
     }
     Ok(())
 }
 
-fn check_record_type(dialect: Dialect, stream: &str, rs: &ResultSet) -> Result<(), Error> {
-    let is_proto = rs
-        .metadata()
-        .column_types()
-        .first()
-        .is_some_and(|t| t.code() == google_cloud_spanner::types::TypeCode::Proto);
-    if is_proto {
+/// Rejects the proto records of MUTABLE_KEY_RANGE streams. `ty` is the type
+/// of a change stream query's first column.
+fn check_record_type(dialect: Dialect, stream: &str, ty: Option<&Type>) -> Result<(), Error> {
+    if ty.is_some_and(|t| t.code() == types::TypeCode::Proto) {
         return Err(Error::InvalidChangeStream {
             stream: stream.to_string(),
             problems: vec![format!(
@@ -691,15 +689,11 @@ fn partition_stream(
                 Some(Err(e)) => failed(Error::change_stream(&ctx.stream, start, e)),
                 Some(Ok(row)) => {
                     if ty.is_none() {
-                        if let Err(e) = check_record_type(ctx.dialect, &ctx.stream, &rs) {
+                        let first = rs.metadata().column_types().first();
+                        if let Err(e) = check_record_type(ctx.dialect, &ctx.stream, first) {
                             return failed(e);
                         }
-                        ty = rs
-                            .metadata()
-                            .column_types()
-                            .first()
-                            .cloned()
-                            .map(Into::into);
+                        ty = first.cloned().map(Into::into);
                     }
                     match parser.parse(row.raw_values(), ty.as_ref()) {
                         Ok(records) => Some((
@@ -895,6 +889,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test] // allow(test-attribute)
+    fn mutable_key_range_records_are_rejected() {
+        let check = |ty: Type| check_record_type(Dialect::GoogleSql, "cs", Some(&ty));
+        check(types::json()).unwrap();
+        let err = check(types::proto("google.spanner.v1.ChangeStreamRecord")).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidChangeStream { problems, .. } if problems[0].contains("MUTABLE_KEY_RANGE")),
+            "{err}"
+        );
     }
 
     #[test] // allow(test-attribute)
