@@ -635,7 +635,7 @@ pub(crate) struct DataRecord {
 pub(crate) type PartitionStream = Pin<Box<dyn Stream<Item = Msg> + Send>>;
 
 enum PartitionState {
-    Start,
+    Start(DatabaseClient),
     Reading(ResultSet, Option<model::Type>, RowParser),
     Done,
 }
@@ -649,17 +649,16 @@ fn partition_stream(
     start: Offset,
     end: Option<Offset>,
 ) -> PartitionStream {
-    let state = PartitionState::Start;
+    let state = PartitionState::Start(db);
     Box::pin(stream::unfold(state, move |state| {
         let ctx = Arc::clone(&ctx);
-        let db = db.clone();
         let token = token.clone();
         async move {
             let failed = |e| Some((Msg::Failed(e), PartitionState::Done));
             let (mut rs, mut ty, mut parser) = match state {
                 PartitionState::Done => return None,
                 PartitionState::Reading(rs, ty, parser) => (rs, ty, parser),
-                PartitionState::Start => {
+                PartitionState::Start(db) => {
                     let stmt = read_statement(
                         ctx.dialect,
                         &ctx.stream,
