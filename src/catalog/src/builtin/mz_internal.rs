@@ -7156,14 +7156,6 @@ WHERE op.privilege_type = 'SELECT'
     ontology: None,
 });
 
-/// Full data product details with JSON Schema for MCP agents.
-///
-/// Extends `mz_mcp_data_products` with column types, index keys (when
-/// available), and column comments, formatted as a JSON Schema object.
-/// Used by the `get_data_product_details` MCP tool. Lists materialized
-/// views and indexed views; non-indexed regular views are excluded to
-/// avoid triggering full recompute on query. Comments are optional
-/// enrichment.
 /// A SQL `CASE` mapping a column to its JSON Schema type and comment, given the
 /// aliases of its `mz_columns` row and `mz_comments` row. Shared by
 /// `mz_mcp_data_product_details` and `mz_mcp_data_product_reads`, so the agent
@@ -7223,6 +7215,14 @@ fn mcp_column_json_schema_sql(col: &str, comment: &str) -> String {
     )
 }
 
+/// Full data product details with JSON Schema for MCP agents.
+///
+/// Extends `mz_mcp_data_products` with column types, index keys (when
+/// available), and column comments, formatted as a JSON Schema object.
+/// Used by the `get_data_product_details` MCP tool. Lists materialized
+/// views and indexed views; non-indexed regular views are excluded to
+/// avoid triggering full recompute on query. Comments are optional
+/// enrichment.
 pub static MZ_MCP_DATA_PRODUCT_DETAILS: LazyLock<BuiltinView> = LazyLock::new(|| {
     BuiltinView {
     name: "mz_mcp_data_product_details",
