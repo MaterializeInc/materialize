@@ -32,11 +32,13 @@ When you add a table to a PostgreSQL or MySQL source, with `CREATE TABLE ... FRO
 
 The snapshot and the replication stream now run at the same time on the same replica. On a single-worker replica (`25cc` or `50cc`), existing tables still fall behind during the snapshot. Before adding a table, use a source cluster size of `100cc` or larger, or temporarily resize it up for the snapshot.
 
-### The `jq` function {#v26.53-jq-function}
+### Write user-defined functions using `jq()` {#v26.53-jq-function}
 
 {{< private-preview />}}
 
-[`jq`](/sql/functions/jq/) applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`, so per-row logic such as sorting, filtering, or deduplicating a list can be written without subqueries. jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view.
+You can now write user-defined functions with [`jq`](/sql/functions/jq/), which applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`. In SQL, per-row logic such as sorting, filtering, or deduplicating a list means unnesting the list, aggregating it back, and joining it to the original row, which keeps several arrangements in memory. `jq` does the same work in a single step with no extra state, which can significantly reduce memory usage. In real-world usage, replacing a recursive SQL implementation with `jq` cut memory usage from 44.75 GB to 5.87 GB, an 87% reduction.
+
+jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view. To get started, see [Write functions with jq](/transform-data/user-defined-functions/jq/).
 
 ### Improvements {#v26.53-improvements}
 - **Faster `COPY FROM STDIN` for CSV**: `COPY FROM STDIN` decodes each wire frame in one copy and scans a whole CSV row per call instead of returning after every input byte, which loaded 1 GiB of CSV with 1 KiB rows 3.3 times faster, in 3.2 seconds instead of 10.7.
