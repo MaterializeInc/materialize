@@ -323,6 +323,9 @@ fn check_name(what: &str, name: &str) -> Result<(), Failure> {
     Err((Rule::InvalidName, format!("{what} {name:?} {problem}")))
 }
 
+// NOTE: Left as a call per value, checking the benchmark's wide rows took 44 ns per row against
+// 28 ns in the `optimized` profile, which builds without LTO.
+#[inline(always)]
 fn check_value(column: &Column, value: &Value) -> Result<(), Failure> {
     if matches!(value, Value::Null) {
         if !column.nullable {
