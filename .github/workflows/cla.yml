@@ -104,6 +104,7 @@ jobs:
               'materialize-bot',
               'materialize-bot-monitoring',
               'renovate[bot]',
+              'materialize-renovate[bot]',
             ]);
             // A required status check in the main branch ruleset.
             const CHECK_NAME = 'cla-assistant';
