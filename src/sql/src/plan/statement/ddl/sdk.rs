@@ -254,20 +254,25 @@ pub(crate) fn finish_options(
                 })?;
                 options.insert(spec.name.clone(), default);
             }
-            None if spec.required => missing.push(spec.name.as_str()),
+            None if spec.required => missing.push(spec),
             None => {}
         }
     }
     if !missing.is_empty() {
+        let described = missing
+            .iter()
+            .filter(|spec| !spec.description.is_empty())
+            .map(|spec| format!("{}: {}", spec.name, spec.description))
+            .join("\n");
         return Err(PlanError::SourceConnector {
             message: format!(
                 "{} {} require option{} {}",
                 info.name,
                 scope_noun(scope),
                 if missing.len() == 1 { "" } else { "s" },
-                missing.join(", ")
+                missing.iter().map(|spec| spec.name.as_str()).join(", ")
             ),
-            detail: None,
+            detail: (!described.is_empty()).then_some(described),
             hint: None,
         });
     }
@@ -417,7 +422,7 @@ mod tests {
             description: String::new(),
             capabilities: Capabilities::new(),
             connection_options: vec![
-                OptionSpec::new("DATABASE", OptionType::Text, "").required(),
+                OptionSpec::new("DATABASE", OptionType::Text, "The database to read.").required(),
                 OptionSpec::new("REGION", OptionType::Text, "").required(),
                 OptionSpec::new("TOKEN", OptionType::Secret, ""),
                 OptionSpec::new("HOST", OptionType::Text, "").unsafe_only(),
@@ -506,14 +511,15 @@ mod tests {
     #[mz_ore::test]
     fn missing_required_options_are_listed() {
         let options = SdkOptions::from([("TOKEN".into(), SdkOptionValue::Text("x".into()))]);
+        let err =
+            finish_options(fake(), OptionScope::Connection, Origin::Stored, options).unwrap_err();
         assert_eq!(
-            message(finish_options(
-                fake(),
-                OptionScope::Connection,
-                Origin::Stored,
-                options
-            )),
+            err.to_string(),
             "fake connections require options DATABASE, REGION"
+        );
+        assert_eq!(
+            err.detail().as_deref(),
+            Some("DATABASE: The database to read.")
         );
         assert_eq!(
             message(finish_options(
