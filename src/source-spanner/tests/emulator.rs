@@ -1031,11 +1031,8 @@ async fn reader_tables(
     for (i, desc) in tables.into_iter().enumerate() {
         out.push(ReaderTable {
             id: TableId(ids[i]),
-            reference: desc.reference,
             ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
-            columns: desc.columns,
-            shape: desc.shape,
-            details: desc.details,
+            desc,
             options: Config::new(),
         });
     }
@@ -1128,7 +1125,7 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
     let connector = SpannerConnector::with_options(options());
     let ids = [20, 10];
     let tables = reader_tables(&connector, &db, "mz_stream", &ids).await?;
-    let references: Vec<_> = tables.iter().map(|t| t.reference.clone()).collect();
+    let references: Vec<_> = tables.iter().map(|t| t.desc.reference.clone()).collect();
     assert_eq!(
         references,
         vec![
@@ -1253,7 +1250,12 @@ async fn connector_is_exactly_once_and_deterministic_across_restarts() -> anyhow
                 .map(|(o, e)| (*o, e.clone()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(truncate(&driver), truncate(&replay), "{}", table.reference);
+        assert_eq!(
+            truncate(&driver),
+            truncate(&replay),
+            "{}",
+            table.desc.reference
+        );
     }
     eprintln!(
         "applied {} transactions, resumed at {resumed_at:?}, ended at {end:?}",
@@ -1307,7 +1309,10 @@ async fn connector_reports_schema_changes_and_definite_errors() -> anyhow::Resul
     });
     let ids = [1, 2, 3];
     let tables = reader_tables(&connector, &db, "mz_stream", &ids).await?;
-    let names: Vec<_> = tables.iter().map(|t| t.reference.to_string()).collect();
+    let names: Vec<_> = tables
+        .iter()
+        .map(|t| t.desc.reference.to_string())
+        .collect();
     assert_eq!(names, vec!["gone", "t", "u"]);
     let (gone, t) = (TableId(1), TableId(2));
     let frontier = connector

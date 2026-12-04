@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::catalog::{ChangeShape, Column, Details, Discovery, TableRef};
+use crate::catalog::{Discovery, TableDesc};
 use crate::config::Config;
 use crate::context::ConnectorContext;
 use crate::error::ConnectorError;
@@ -95,21 +95,19 @@ pub struct OpenRequest {
     pub tables: Vec<ReaderTable>,
 }
 
-/// A table a reader serves, as discovered when the table was created.
+/// A table a reader serves.
 #[derive(Clone, Debug)]
 pub struct ReaderTable {
     /// Names the table in writer calls.
     pub id: TableId,
-    pub reference: TableRef,
-    /// The table's initial row schema. See [`ChangeWriter::schema`](crate::ChangeWriter::schema).
-    pub columns: Vec<Column>,
-    /// The names of the columns Materialize ingests, in the order of `columns`: all of them
+    /// The table as discovered when it was created. Its columns are the table's initial row
+    /// schema, see [`ChangeWriter::schema`](crate::ChangeWriter::schema).
+    pub desc: TableDesc,
+    /// The names of the columns Materialize ingests, in the order of `desc.columns`: all of them
     /// except those the user excluded with `EXCLUDE COLUMNS`, which never include a key column.
     ///
     /// A reader may leave the other columns out of its rows, after declaring the narrower schema.
     /// Otherwise Materialize ignores their values.
     pub ingested: Vec<String>,
-    pub shape: ChangeShape,
-    pub details: Details,
     pub options: Config,
 }

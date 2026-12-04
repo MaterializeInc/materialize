@@ -226,7 +226,7 @@ impl<'a> Driver<'a> {
         snapshot_frontier: Offset,
     ) -> Result<(), Violation> {
         let mut core = lock(&self.core);
-        let mut all: Vec<_> = core.tables.values().map(|t| t.desc.clone()).collect();
+        let mut all: Vec<_> = core.tables.values().map(|t| t.table.clone()).collect();
         all.push(table.clone());
         validate::reader_tables(&all)?;
         core.tables
@@ -385,20 +385,20 @@ impl<'a> Driver<'a> {
                 .iter()
                 .filter(|t| t.frontier == Offset(0))
                 .map(|t| SnapshotTable {
-                    table: t.desc.id,
+                    table: t.table.id,
                     frontier: t.snapshot_frontier,
                 })
                 .collect();
             let thresholds: BTreeMap<TableId, Offset> = live
                 .iter()
-                .map(|t| (t.desc.id, t.resume_frontier()))
+                .map(|t| (t.table.id, t.resume_frontier()))
                 .collect();
             let from = thresholds
                 .values()
                 .copied()
                 .min()
                 .expect("live is not empty");
-            let mut tables: Vec<ReaderTable> = live.iter().map(|t| t.desc.clone()).collect();
+            let mut tables: Vec<ReaderTable> = live.iter().map(|t| t.table.clone()).collect();
             if self.opened % 2 == 1 {
                 tables.reverse();
             }
@@ -729,8 +729,8 @@ impl Core {
 
 /// One table: its committed state, plus what the current reader has sent but not committed.
 struct TableState {
-    desc: ReaderTable,
-    /// `desc.shape` over the ingested columns, the columns of the table's contents.
+    table: ReaderTable,
+    /// `table.desc.shape` over the ingested columns, the columns of the table's contents.
     shape: ChangeShape,
     snapshot_frontier: Offset,
     frontier: Offset,
@@ -750,15 +750,16 @@ struct SnapshotProgress {
 }
 
 impl TableState {
-    fn new(desc: ReaderTable, snapshot_frontier: Offset) -> Self {
+    fn new(table: ReaderTable, snapshot_frontier: Offset) -> Self {
         let position = |index: &usize| {
-            let name = &desc.columns[*index].name;
-            desc.ingested
+            let name = &table.desc.columns[*index].name;
+            table
+                .ingested
                 .iter()
                 .position(|n| n == name)
                 .expect("validate::reader_tables checks that key columns are ingested")
         };
-        let shape = match &desc.shape {
+        let shape = match &table.desc.shape {
             ChangeShape::Upsert { key } => ChangeShape::Upsert {
                 key: key.iter().map(position).collect(),
             },
@@ -769,7 +770,7 @@ impl TableState {
         TableState {
             contents: Contents::new(&shape),
             shape,
-            desc,
+            table,
             snapshot_frontier,
             frontier: Offset(0),
             log: BTreeMap::new(),
@@ -804,7 +805,7 @@ impl TableState {
                     if let Some(duplicate) = keys.replace(values) {
                         return Err(Violation::new(
                             Rule::DuplicateKey,
-                            Some((self.desc.id, &self.desc.reference)),
+                            Some((self.table.id, &self.table.desc.reference)),
                             None,
                             format!("key {:?} appears twice in the snapshot", duplicate.0),
                         ));
@@ -819,7 +820,7 @@ impl TableState {
             if let Err(row) = self.contents.apply(&effect) {
                 return Err(Violation::new(
                     Rule::NegativeCount,
-                    Some((self.desc.id, &self.desc.reference)),
+                    Some((self.table.id, &self.table.desc.reference)),
                     Some(offset),
                     format!("row {:?} has a negative count", row.0),
                 ));
@@ -968,13 +969,14 @@ impl Schemas {
         };
         for table in tables {
             let ingested = table
+                .desc
                 .columns
                 .iter()
                 .filter(|c| table.ingested.contains(&c.name))
                 .cloned()
                 .collect();
             schemas.ingested.insert(table.id, ingested);
-            schemas.declare(table.id, &table.columns);
+            schemas.declare(table.id, &table.desc.columns);
         }
         schemas
     }
@@ -1056,7 +1058,10 @@ impl SnapshotWriter for SnapshotSink {
         let mut core = lock(&self.core);
         core.accept(checked, Event::Rows(table, rows.len()))?;
         if core.table(table).error.is_none() {
-            let upsert = matches!(core.table(table).desc.shape, ChangeShape::Upsert { .. });
+            let upsert = matches!(
+                core.table(table).table.desc.shape,
+                ChangeShape::Upsert { .. }
+            );
             let mut projected = Vec::with_capacity(rows.len());
             for row in rows {
                 let change = if upsert {

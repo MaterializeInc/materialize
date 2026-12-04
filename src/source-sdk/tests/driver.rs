@@ -57,11 +57,8 @@ fn desc(name: &str, columns: Vec<Column>, shape: ChangeShape) -> TableDesc {
 fn reader_table(id: u32, desc: &TableDesc) -> ReaderTable {
     ReaderTable {
         id: TableId(id),
-        reference: desc.reference.clone(),
         ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
-        columns: desc.columns.clone(),
-        shape: desc.shape.clone(),
-        details: desc.details.clone(),
+        desc: desc.clone(),
         options: Config::new(),
     }
 }

@@ -704,14 +704,10 @@ async fn run_closed(served: Served) -> Result<bool, RunError> {
             Config::new(),
             DriverOptions::default(),
         );
-        let desc = closed_table();
         let table = ReaderTable {
             id: TableId(0),
-            reference: desc.reference,
+            desc: closed_table(),
             ingested: vec!["id".into()],
-            columns: desc.columns,
-            shape: desc.shape,
-            details: desc.details,
             options: Config::new(),
         };
         driver.add_table(table, Offset(1)).expect("valid table");

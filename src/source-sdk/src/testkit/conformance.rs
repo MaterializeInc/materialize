@@ -418,13 +418,10 @@ async fn discover(
                 .is_none_or(|wanted| wanted.contains(&t.reference))
         })
         .enumerate()
-        .map(|(i, t)| ReaderTable {
+        .map(|(i, desc)| ReaderTable {
             id: TableId(u32::try_from(i).expect("fewer than 2^32 tables")),
-            reference: t.reference,
-            ingested: t.columns.iter().map(|c| c.name.clone()).collect(),
-            columns: t.columns,
-            shape: t.shape,
-            details: t.details,
+            ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
+            desc,
             options: table_options.clone(),
         })
         .collect();
@@ -442,15 +439,6 @@ async fn discover(
 struct History {
     pin: Offset,
     states: Vec<Vec<Vec<OrderedValues>>>,
-}
-
-fn desc(table: &ReaderTable) -> TableDesc {
-    TableDesc {
-        reference: table.reference.clone(),
-        columns: table.columns.clone(),
-        shape: table.shape.clone(),
-        details: table.details.clone(),
-    }
 }
 
 async fn read_all(
@@ -478,7 +466,7 @@ async fn run_workload(
     tables: &[ReaderTable],
     options: &Options,
 ) -> Result<History, Failure> {
-    let descs: Vec<TableDesc> = tables.iter().map(desc).collect();
+    let descs: Vec<TableDesc> = tables.iter().map(|t| t.desc.clone()).collect();
     let workload = Workload::new(&descs, options.key_space, options.max_mutations);
     let mut rng = Rng::new(options.seed);
     let mut truth = read_all(upstream, &descs).await?;
@@ -669,7 +657,7 @@ impl<'a> Suite<'a> {
         self.tables
             .iter()
             .find(|t| t.id == table)
-            .map(|t| t.reference.clone())
+            .map(|t| t.desc.reference.clone())
             .expect("suite table")
     }
 
@@ -792,20 +780,20 @@ impl<'a> Suite<'a> {
                 return Outcome::Failed(match result {
                     Err(failure) => failure.clone(),
                     Ok(_) => Failure {
-                        table: Some(table.reference.clone()),
+                        table: Some(table.desc.reference.clone()),
                         ..Failure::new(format!(
                             "table {}: the snapshot never committed",
-                            table.reference
+                            table.desc.reference
                         ))
                     },
                 });
             };
             if let Some(diff) = diff_rows(&self.history.states[0][i], &contents.sorted()) {
                 return Outcome::Failed(Failure {
-                    table: Some(table.reference.clone()),
+                    table: Some(table.desc.reference.clone()),
                     ..Failure::new(format!(
                         "table {}: snapshot at frontier {pin} differs from the upstream: {diff}",
-                        table.reference
+                        table.desc.reference
                     ))
                 });
             }
@@ -825,11 +813,11 @@ impl<'a> Suite<'a> {
             let offset = self.first_divergence(driver, i, upper);
             let at = offset.map_or(String::new(), |o| format!(", first wrong at offset {o}"));
             return Outcome::Failed(Failure {
-                table: Some(table.reference.clone()),
+                table: Some(table.desc.reference.clone()),
                 offset,
                 ..Failure::new(format!(
                     "table {}: contents at frontier {upper} differ from the upstream{at}: {diff}",
-                    table.reference
+                    table.desc.reference
                 ))
             });
         }
@@ -885,7 +873,7 @@ impl<'a> Suite<'a> {
             let index = (0..now.len())
                 .find(|&i| now[i] != states[next][i])
                 .unwrap_or(0);
-            let table = self.tables[index].reference.clone();
+            let table = self.tables[index].desc.reference.clone();
             return Outcome::Failed(Failure {
                 table: Some(table.clone()),
                 offset: Some(offset),
@@ -975,11 +963,11 @@ impl<'a> Suite<'a> {
                 continue;
             }
             first = Some(Failure {
-                table: Some(table.reference.clone()),
+                table: Some(table.desc.reference.clone()),
                 offset: Some(offset),
                 ..Failure::new(format!(
                     "{what}: table {}, offset {offset}: {}",
-                    table.reference,
+                    table.desc.reference,
                     describe(x.get(&offset), y.get(&offset))
                 ))
             });

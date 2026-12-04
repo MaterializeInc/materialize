@@ -17,7 +17,7 @@
 //! cannot make progress.
 //!
 //! Rows are checked against the schema the connector declared last for their table, which starts as
-//! [`ReaderTable::columns`]. Mapping declared columns onto ingested ones is a separate step,
+//! the columns of [`ReaderTable::desc`]. Mapping declared columns onto ingested ones is a separate step,
 //! [`Projection`], because a mismatch there is a definite error for the table, not a violation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -202,8 +202,9 @@ pub fn discovery(discovery: &Discovery) -> Result<(), Violation> {
 pub fn reader_tables(tables: &[ReaderTable]) -> Result<(), Violation> {
     let mut ids = BTreeSet::new();
     for table in tables {
-        let at = Some((table.id, &table.reference));
-        check_table(&table.reference, &table.columns, &table.shape)
+        let desc = &table.desc;
+        let at = Some((table.id, &desc.reference));
+        check_table(&desc.reference, &desc.columns, &desc.shape)
             .and_then(|()| check_ingested(table))
             .map_err(|(rule, detail)| Violation::new(rule, at, None, detail))?;
         if !ids.insert(table.id) {
@@ -257,7 +258,8 @@ fn check_reference(reference: &TableRef) -> Result<(), Failure> {
 }
 
 fn check_ingested(table: &ReaderTable) -> Result<(), Failure> {
-    let mut columns = table.columns.iter();
+    let desc = &table.desc;
+    let mut columns = desc.columns.iter();
     for name in &table.ingested {
         // Consuming `columns` up to the match also rejects repeats and out-of-order names.
         if !columns.any(|c| c.name == *name) {
@@ -265,21 +267,21 @@ fn check_ingested(table: &ReaderTable) -> Result<(), Failure> {
                 Rule::InvalidIngested,
                 format!(
                     "{}: ingested column {name} is not a column, or is out of order",
-                    table.reference
+                    desc.reference
                 ),
             ));
         }
     }
-    let key = match &table.shape {
+    let key = match &desc.shape {
         ChangeShape::Upsert { key } => Some(key),
         ChangeShape::Differential { key } => key.as_ref(),
     };
     for &index in key.into_iter().flatten() {
-        let name = &table.columns[index].name;
+        let name = &desc.columns[index].name;
         if !table.ingested.contains(name) {
             return Err((
                 Rule::InvalidIngested,
-                format!("{}: key column {name} is not ingested", table.reference),
+                format!("{}: key column {name} is not ingested", desc.reference),
             ));
         }
     }
@@ -373,22 +375,23 @@ struct Table {
 
 impl Table {
     fn new(table: &ReaderTable) -> Self {
-        let key = match &table.shape {
+        let desc = &table.desc;
+        let key = match &desc.shape {
             ChangeShape::Upsert { key } => key
                 .iter()
-                .filter_map(|&i| table.columns.get(i).cloned())
+                .filter_map(|&i| desc.columns.get(i).cloned())
                 .collect(),
             ChangeShape::Differential { .. } => vec![],
         };
         let mut this = Table {
             id: table.id,
-            reference: table.reference.clone(),
-            shape: table.shape.clone(),
+            reference: desc.reference.clone(),
+            shape: desc.shape.clone(),
             key,
             declared: vec![],
             key_positions: None,
         };
-        this.set_declared(table.columns.clone());
+        this.set_declared(desc.columns.clone());
         this
     }
 
@@ -863,11 +866,13 @@ mod tests {
     fn declared_schemas_follow_the_name_rule() {
         let reader_table = ReaderTable {
             id: TableId(0),
-            reference: TableRef(vec!["t".into()]),
-            columns: vec![],
+            desc: TableDesc {
+                reference: TableRef(vec!["t".into()]),
+                columns: vec![],
+                shape: ChangeShape::Differential { key: None },
+                details: Details::default(),
+            },
             ingested: vec![],
-            shape: ChangeShape::Differential { key: None },
-            details: Details::default(),
             options: Config::new(),
         };
         let mut checker = ChangeChecker::new(&[reader_table], Offset(1));

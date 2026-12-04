@@ -22,8 +22,8 @@ use crate::error::ErrorScope;
 use crate::offset::Offset;
 use crate::order::OrderedValues;
 use crate::testkit::conformance::{
-    Check, Failure, Outcome, Report, RestartPoint, Suite, closed_failure, desc, diff_rows,
-    read_all, sample, transact,
+    Check, Failure, Outcome, Report, RestartPoint, Suite, closed_failure, diff_rows, read_all,
+    sample, transact,
 };
 use crate::testkit::driver::{Driver, RunError, Until};
 use crate::testkit::rng::Rng;
@@ -55,7 +55,7 @@ impl<'a> Suite<'a> {
             suite: self,
             upstream,
             baseline,
-            descs: self.tables.iter().map(|t| Some(desc(t))).collect(),
+            descs: self.tables.iter().map(|t| Some(t.desc.clone())).collect(),
             truth: self
                 .history
                 .states
@@ -177,8 +177,8 @@ impl Live<'_, '_> {
     /// Reads the contents of the live tables in their ingested columns.
     async fn read_truth(&mut self) -> Result<(), Failure> {
         for i in self.live() {
-            let ingested = desc(&self.suite.tables[i]);
-            let rows = read_all(&mut *self.upstream, std::slice::from_ref(&ingested)).await?;
+            let ingested = &self.suite.tables[i].desc;
+            let rows = read_all(&mut *self.upstream, std::slice::from_ref(ingested)).await?;
             self.truth[i] = rows.into_iter().next().expect("one table");
         }
         Ok(())
@@ -216,28 +216,28 @@ impl Live<'_, '_> {
             let table = &self.suite.tables[i];
             if let Some(error) = self.baseline.error(table.id) {
                 return Outcome::Failed(Failure {
-                    table: Some(table.reference.clone()),
+                    table: Some(table.desc.reference.clone()),
                     ..Failure::new(format!(
                         "table {} has an unexpected definite error: {error}",
-                        table.reference
+                        table.desc.reference
                     ))
                 });
             }
             let Some(contents) = self.baseline.state_at(table.id, self.upper) else {
                 return Outcome::Failed(Failure {
-                    table: Some(table.reference.clone()),
+                    table: Some(table.desc.reference.clone()),
                     ..Failure::new(format!(
                         "table {} did not reach frontier {}",
-                        table.reference, self.upper
+                        table.desc.reference, self.upper
                     ))
                 });
             };
             if let Some(diff) = diff_rows(&self.truth[i], &contents.sorted()) {
                 return Outcome::Failed(Failure {
-                    table: Some(table.reference.clone()),
+                    table: Some(table.desc.reference.clone()),
                     ..Failure::new(format!(
                         "table {}: contents at frontier {} differ from the upstream: {diff}",
-                        table.reference, self.upper
+                        table.desc.reference, self.upper
                     ))
                 });
             }
@@ -251,7 +251,7 @@ impl Live<'_, '_> {
         let table = &self.suite.tables[i];
         let failure = |message: String| {
             Outcome::Failed(Failure {
-                table: Some(table.reference.clone()),
+                table: Some(table.desc.reference.clone()),
                 ..Failure::new(message)
             })
         };
@@ -259,13 +259,13 @@ impl Live<'_, '_> {
             None => {
                 return failure(format!(
                     "{what} made no definite error for table {}",
-                    table.reference
+                    table.desc.reference
                 ));
             }
             Some(error) if error.scope() != ErrorScope::Table(table.id) => {
                 return failure(format!(
                     "{what} made a definite error for the whole source, not for table {}: {error}",
-                    table.reference
+                    table.desc.reference
                 ));
             }
             Some(_) => {}
@@ -280,7 +280,7 @@ impl Live<'_, '_> {
         if let Some(diff) = diff_rows(before, &contents) {
             return failure(format!(
                 "table {} lost or gained rows before its error: {diff}",
-                table.reference
+                table.desc.reference
             ));
         }
         self.compare_truth()
@@ -438,11 +438,12 @@ impl Live<'_, '_> {
     async fn drop_column(&mut self) -> Result<Checked, Failure> {
         let target = self.live().into_iter().find_map(|i| {
             let table = &self.suite.tables[i];
-            let key = match &table.shape {
+            let key = match &table.desc.shape {
                 ChangeShape::Upsert { key } => key.clone(),
                 ChangeShape::Differential { key } => key.clone().unwrap_or_default(),
             };
             let (_, column) = table
+                .desc
                 .columns
                 .iter()
                 .enumerate()
@@ -455,7 +456,7 @@ impl Live<'_, '_> {
                 None,
             ));
         };
-        let reference = self.suite.tables[i].reference.clone();
+        let reference = self.suite.tables[i].desc.reference.clone();
         if let Err(error) = self.upstream.drop_column(&reference, &name).await {
             return Ok(unsupported("dropping columns", error));
         }
@@ -500,7 +501,7 @@ impl Live<'_, '_> {
                 None,
             ));
         };
-        let reference = self.suite.tables[i].reference.clone();
+        let reference = self.suite.tables[i].desc.reference.clone();
         if let Err(error) = self.upstream.drop_table(&reference).await {
             return Ok(unsupported("dropping tables", error));
         }

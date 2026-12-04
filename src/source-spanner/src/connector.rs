@@ -252,7 +252,7 @@ impl SourceConnector for SpannerConnector {
             if let Ok(TableDetails {
                 discovered_at: Some(at),
                 ..
-            }) = TableDetails::decode(&table.details)
+            }) = TableDetails::decode(&table.desc.details)
             {
                 discovered_at.insert(schema.reference.clone(), Offset(at));
             }
@@ -335,12 +335,12 @@ fn table_desc(dialect: Dialect, schema: TableSchema, discovered_at: Option<Offse
 }
 
 fn table_schema(dialect: Dialect, table: &ReaderTable) -> Result<TableSchema, ConnectorError> {
-    let details = TableDetails::decode(&table.details).map_err(|e| {
+    let details = TableDetails::decode(&table.desc.details).map_err(|e| {
         // A newer connector version wrote these details. Upgrading again
         // recovers, so this must not become a definite error.
         ConnectorError::transient(format!(
             "cannot decode the details of {}: {e}",
-            table.reference
+            table.desc.reference
         ))
     })?;
     if details.dialect != dialect {
@@ -351,15 +351,15 @@ fn table_schema(dialect: Dialect, table: &ReaderTable) -> Result<TableSchema, Co
         .for_table(table.id)
         .with_hint("The database was recreated. Recreate the table in Materialize."));
     }
-    let ChangeShape::Upsert { key } = &table.shape else {
+    let ChangeShape::Upsert { key } = &table.desc.shape else {
         return Err(ConnectorError::internal(format!(
             "table {} has shape {:?}, but Spanner tables are always upserts",
-            table.reference, table.shape
+            table.desc.reference, table.desc.shape
         )));
     };
     Ok(TableSchema {
         reference: vec![details.schema, details.table],
-        columns: table.columns.clone(),
+        columns: table.desc.columns.clone(),
         key: key.clone(),
     })
 }
@@ -843,11 +843,8 @@ mod tests {
 
         let reader_table = |desc: TableDesc| ReaderTable {
             id: TableId(7),
-            reference: desc.reference,
             ingested: desc.columns.iter().map(|c| c.name.clone()).collect(),
-            columns: desc.columns,
-            shape: desc.shape,
-            details: desc.details,
+            desc,
             options: Config::new(),
         };
         let schema = table_schema(Dialect::PostgreSql, &reader_table(named.clone())).unwrap();

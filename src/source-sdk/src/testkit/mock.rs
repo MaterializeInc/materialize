@@ -624,7 +624,7 @@ impl SourceConnector for MockConnector {
             tables: request
                 .tables
                 .iter()
-                .map(|t| (t.reference.clone(), (t.id, t.columns.clone())))
+                .map(|t| (t.desc.reference.clone(), (t.id, t.desc.columns.clone())))
                 .collect(),
             fault: self.fault,
             index: self.readers.fetch_add(1, Ordering::SeqCst),

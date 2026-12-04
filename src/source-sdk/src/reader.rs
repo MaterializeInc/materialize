@@ -168,7 +168,8 @@ pub trait SnapshotWriter: Send {
 pub trait ChangeWriter: Send {
     /// Declares the columns of `table`'s following rows.
     ///
-    /// A table's rows start out in the order of [`ReaderTable::columns`](crate::ReaderTable).
+    /// A table's rows start out in the order of the columns of
+    /// [`ReaderTable::desc`](crate::ReaderTable::desc).
     /// When the upstream schema changes, the connector declares the new columns before sending
     /// rows in the new shape. Materialize matches declared columns to the columns it ingests by
     /// name: extra columns are ignored, and a missing ingested column or a changed type becomes a

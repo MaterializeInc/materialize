@@ -37,20 +37,24 @@ fn tables() -> Vec<ReaderTable> {
     vec![
         ReaderTable {
             id: TableId(0),
-            reference: TableRef(vec!["users".into()]),
+            desc: TableDesc {
+                reference: TableRef(vec!["users".into()]),
+                columns: columns.clone(),
+                shape: ChangeShape::Upsert { key: vec![0] },
+                details: Details::default(),
+            },
             ingested: vec!["id".into(), "name".into()],
-            columns: columns.clone(),
-            shape: ChangeShape::Upsert { key: vec![0] },
-            details: Details::default(),
             options: Config::new(),
         },
         ReaderTable {
             id: TableId(1),
-            reference: TableRef(vec!["events".into()]),
+            desc: TableDesc {
+                reference: TableRef(vec!["events".into()]),
+                columns,
+                shape: ChangeShape::Differential { key: None },
+                details: Details::default(),
+            },
             ingested: vec!["id".into(), "name".into()],
-            columns,
-            shape: ChangeShape::Differential { key: None },
-            details: Details::default(),
             options: Config::new(),
         },
     ]

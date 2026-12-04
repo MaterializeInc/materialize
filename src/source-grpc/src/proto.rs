@@ -341,10 +341,10 @@ impl From<&SdkReaderTable> for ReaderTable {
     fn from(table: &SdkReaderTable) -> Self {
         ReaderTable {
             id: table.id.0,
-            reference: Some((&table.reference).into()),
-            columns: table.columns.iter().map(Column::from).collect(),
-            shape: Some((&table.shape).into()),
-            details: Some((&table.details).into()),
+            reference: Some((&table.desc.reference).into()),
+            columns: table.desc.columns.iter().map(Column::from).collect(),
+            shape: Some((&table.desc.shape).into()),
+            details: Some((&table.desc.details).into()),
             ingested: table.ingested.clone(),
         }
     }
@@ -361,11 +361,8 @@ impl TryFrom<ReaderTable> for SdkReaderTable {
         })?;
         Ok(SdkReaderTable {
             id: TableId(table.id),
-            reference: desc.reference,
+            desc,
             ingested: table.ingested,
-            columns: desc.columns,
-            shape: desc.shape,
-            details: desc.details,
             options: SdkConfig::new(),
         })
     }

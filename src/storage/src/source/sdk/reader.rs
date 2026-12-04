@@ -439,16 +439,13 @@ fn reader_table(table: &TablePlan) -> ReaderTable {
     let excluded = &table.details.exclude_columns;
     ReaderTable {
         id: table.id(),
-        reference: desc.reference.clone(),
         ingested: desc
             .columns
             .iter()
             .filter(|c| !excluded.contains(&c.name))
             .map(|c| c.name.clone())
             .collect(),
-        columns: desc.columns.clone(),
-        shape: desc.shape.clone(),
-        details: desc.details.clone(),
+        desc: desc.clone(),
         options: table.options.clone(),
     }
 }

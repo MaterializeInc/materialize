@@ -57,8 +57,8 @@ pub struct UnavailableTable {
 /// One upstream table.
 ///
 /// When a user creates a Materialize table from it, Materialize records this description in the
-/// catalog. It never changes afterwards, and the reader receives it back as a
-/// [`ReaderTable`](crate::ReaderTable).
+/// catalog. It never changes afterwards, and the reader receives it back in
+/// [`ReaderTable::desc`](crate::ReaderTable::desc).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableDesc {
     pub reference: TableRef,
