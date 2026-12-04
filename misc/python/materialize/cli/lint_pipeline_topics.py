@@ -74,6 +74,11 @@ EXTRA_STEP_TOPICS = {
     "gcp-real": {"iceberg"},
 }
 
+# Steps whose flags start none of the composition's services.
+STEP_TOPICS_OVERRIDE: dict[str, set[str]] = {
+    "cargo-test-tls-external": set(),
+}
+
 
 def pipeline_steps(pipeline: Any) -> Any:
     for step in pipeline["steps"]:
@@ -169,10 +174,11 @@ def check_template(template: str, derived_topics: dict[str, set[str]]) -> list[s
             # nothing to derive topics from, all their topics are judgment.
             continue
 
-        expected = (
+        expected = STEP_TOPICS_OVERRIDE.get(
+            step.get("id"),
             derived_topics[composition]
             | step_args_topics(step)
-            | EXTRA_STEP_TOPICS.get(step.get("id"), set())
+            | EXTRA_STEP_TOPICS.get(step.get("id"), set()),
         )
         if declared_set & (AUTO_TOPICS | ARGS_TOPICS) != expected:
             want = sorted(expected | (declared_set & MANUAL_TOPICS))

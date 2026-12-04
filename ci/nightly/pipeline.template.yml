@@ -199,8 +199,6 @@ steps:
     sanitizer: skip
 
   - id: cargo-test-tls-external
-    # The composition declares these services, but --tls-external starts none.
-    topics: [kafka, mysql, postgres]
     label: ":rust: TLS validation against public CAs"
     depends_on: []
     timeout_in_minutes: 45
