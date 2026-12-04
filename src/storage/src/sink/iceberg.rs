@@ -1221,7 +1221,9 @@ async fn load_or_create_table(
 fn retrieve_upper_from_snapshots(
     snapshots: &mut [Arc<Snapshot>],
 ) -> Result<Option<(Antichain<Timestamp>, GlobalId, u64)>, StallingError> {
-    fn invalid<E: Into<anyhow::Error>>(property: &'static str) -> impl FnOnce(E) -> StallingError {
+    fn invalid_property<E: Into<anyhow::Error>>(
+        property: &'static str,
+    ) -> impl FnOnce(E) -> StallingError {
         move |source| StallingError::InvalidSnapshotProperty {
             property,
             source: source.into(),
@@ -1238,16 +1240,16 @@ fn retrieve_upper_from_snapshots(
             props.get("mz-sink-version"),
         ) {
             let frontier: Vec<Timestamp> =
-                serde_json::from_str(frontier_json).map_err(invalid("mz-frontier"))?;
+                serde_json::from_str(frontier_json).map_err(invalid_property("mz-frontier"))?;
             let frontier = Antichain::from_iter(frontier);
 
             let sink_id = sink_id_str
                 .parse::<GlobalId>()
-                .map_err(invalid("mz-sink-id"))?;
+                .map_err(invalid_property("mz-sink-id"))?;
 
             let sink_version = sink_version_str
                 .parse::<u64>()
-                .map_err(invalid("mz-sink-version"))?;
+                .map_err(invalid_property("mz-sink-version"))?;
 
             return Ok(Some((frontier, sink_id, sink_version)));
         }
