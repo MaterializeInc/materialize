@@ -22,6 +22,8 @@ The loop:
 import importlib
 import json
 import os
+import signal
+import sys
 from typing import Any
 
 import psycopg
@@ -229,21 +231,28 @@ def main() -> None:
     )
     consumer.subscribe([EXCEPTIONS_TOPIC])
     print("agent listening for exceptions", flush=True)
-    while True:
-        # Keep polling while paused, or the broker evicts the consumer from its
-        # group after max.poll.interval.ms.
-        if agent_enabled(pg):
-            consumer.resume(consumer.assignment())
-        else:
-            consumer.pause(consumer.assignment())
-        msg = consumer.poll(1.0)
-        if msg is None:
-            continue
-        if msg.error():
-            print(f"kafka error: {msg.error()}", flush=True)
-            continue
-        handle(msg, mz, pg)
-        consumer.commit(message=msg, asynchronous=False)
+    # Docker stops containers with SIGTERM. Closing the consumer leaves the
+    # group at once, so a restarted agent is not blocked for the 45s session
+    # timeout while the broker waits for the old member.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    try:
+        while True:
+            # Keep polling while paused, or the broker evicts the consumer from its
+            # group after max.poll.interval.ms.
+            if agent_enabled(pg):
+                consumer.resume(consumer.assignment())
+            else:
+                consumer.pause(consumer.assignment())
+            msg = consumer.poll(1.0)
+            if msg is None:
+                continue
+            if msg.error():
+                print(f"kafka error: {msg.error()}", flush=True)
+                continue
+            handle(msg, mz, pg)
+            consumer.commit(message=msg, asynchronous=False)
+    finally:
+        consumer.close()
 
 
 if __name__ == "__main__":

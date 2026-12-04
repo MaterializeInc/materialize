@@ -19,6 +19,8 @@ docker compose up --build
 Open the dashboard at <http://localhost:8080>. Within a minute you see
 shipments in transit, exceptions opening, and the agent acting on them.
 
+![The dashboard: shipments in transit, open exceptions, and the actions the agent took](ui-screenshot.png)
+
 To have Claude make decisions instead of fixed rules, set an API key first:
 
 ```bash
