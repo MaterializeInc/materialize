@@ -32,10 +32,8 @@ mz-pgwire-common = { path = "../pgwire-common" }
 mz-repr = { path = "../repr" }
 mz-server-core = { path = "../server-core" }
 mz-sql = { path = "../sql" }
-openssl.workspace = true
 postgres.workspace = true
 tokio.workspace = true
-tokio-openssl.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tokio-metrics.workspace = true
 tracing.workspace = true

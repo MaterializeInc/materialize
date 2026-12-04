@@ -67,7 +67,7 @@ use mz_server_core::{
     ReloadingTlsConfig, ServeConfig, ServeDyncfg, TlsCertConfig, TlsMode, listen,
 };
 use openssl::error::ErrorStack;
-use openssl::ssl::{NameType, Ssl, SslConnector, SslMethod, SslVerifyMode};
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
 use prometheus::{Histogram, HistogramVec, IntCounterVec, IntGaugeVec};
 use proxy_header::{ProxiedAddress, ProxyHeader};
 use semver::Version;
@@ -1233,15 +1233,14 @@ impl PgwireBalancer {
                 Some(FrontendStartupMessage::SslRequest) => match (conn, &tls) {
                     (Conn::Unencrypted(mut conn), Some(tls)) => {
                         conn.write_all(&[ACCEPT_SSL_ENCRYPTION]).await?;
-                        let mut ssl_stream = Ssl::new(&tls.context.get())
-                            .and_then(|ssl| SslStream::new(ssl, conn))
-                            .inspect_err(|_| fault.server())?;
-                        if let Err(e) = Pin::new(&mut ssl_stream).accept().await {
-                            metrics.tls_handshake_failures().inc();
-                            let _ = ssl_stream.get_mut().shutdown().await;
-                            return Err(e.into());
+                        match tls.context.accept(conn).await {
+                            Ok(tls_stream) => Conn::Ssl(TlsStream::Server(tls_stream)),
+                            Err((e, mut conn)) => {
+                                metrics.tls_handshake_failures().inc();
+                                let _ = conn.shutdown().await;
+                                return Err(e.into());
+                            }
                         }
-                        Conn::Ssl(TlsStream::Openssl(ssl_stream))
                     }
                     (mut conn, _) => {
                         conn.write_all(&[REJECT_ENCRYPTION]).await?;
@@ -1807,24 +1806,23 @@ impl HttpsBalancer {
         let (client_stream, servername): (Box<dyn ClientStream>, Option<String>) = match tls_context
         {
             Some(tls_context) => {
-                let mut ssl_stream = Ssl::new(&tls_context.get())
-                    .and_then(|ssl| SslStream::new(ssl, conn))
-                    .inspect_err(|_| fault.server())?;
-                if let Err(e) = Pin::new(&mut ssl_stream).accept().await {
-                    metrics.tls_handshake_failures().inc();
-                    let _ = ssl_stream.get_mut().shutdown().await;
-                    return Err(e.into());
-                }
-                let servername: Option<String> =
-                    ssl_stream.ssl().servername(NameType::HOST_NAME).map(|sn| {
-                        match sn.split_once('.') {
-                            Some((left, _right)) => left,
-                            None => sn,
-                        }
-                        .into()
-                    });
+                let tls_stream = match tls_context.accept(conn).await {
+                    Ok(tls_stream) => tls_stream,
+                    Err((e, mut conn)) => {
+                        metrics.tls_handshake_failures().inc();
+                        let _ = conn.shutdown().await;
+                        return Err(e.into());
+                    }
+                };
+                let servername: Option<String> = tls_stream.get_ref().1.server_name().map(|sn| {
+                    match sn.split_once('.') {
+                        Some((left, _right)) => left,
+                        None => sn,
+                    }
+                    .into()
+                });
                 debug!("Found sni servername: {servername:?} (https)");
-                (Box::new(ssl_stream), servername)
+                (Box::new(tls_stream), servername)
             }
             _ => (Box::new(conn), None),
         };
