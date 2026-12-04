@@ -11,9 +11,17 @@ from materialize.output_consistency.common import probability
 from materialize.output_consistency.common.configuration import (
     ConsistencyTestConfiguration,
 )
+from materialize.output_consistency.data_type.data_type_category import DataTypeCategory
 from materialize.output_consistency.data_value.data_column import DataColumn
+from materialize.output_consistency.execution.evaluation_strategy import (
+    INDEXED_CASTS,
+    supports_index_lookups,
+)
 from materialize.output_consistency.execution.value_storage_layout import (
     ValueStorageLayout,
+)
+from materialize.output_consistency.expression.constant_expression import (
+    ConstantExpression,
 )
 from materialize.output_consistency.expression.expression import Expression
 from materialize.output_consistency.expression.expression_with_args import (
@@ -32,10 +40,19 @@ from materialize.output_consistency.input_data.constants.constant_expressions im
     TRUE_EXPRESSION,
 )
 from materialize.output_consistency.input_data.operations.boolean_operations_provider import (
+    AND_OPERATION,
     NOT_OPERATION,
+    OR_OPERATION,
 )
 from materialize.output_consistency.input_data.operations.generic_operations_provider import (
+    CAST_OPERATION,
     IS_NULL_OPERATION,
+)
+from materialize.output_consistency.input_data.operations.set_operations_provider import (
+    create_in_operation,
+)
+from materialize.output_consistency.input_data.special.data_type_enum_param import (
+    TypeEnumConstant,
 )
 from materialize.output_consistency.input_data.test_input_data import (
     ConsistencyTestInputData,
@@ -173,14 +190,22 @@ class QueryGenerator:
     def add_random_where_condition_to_query(
         self, query: QueryTemplate, test_summary: ConsistencyTestSummary
     ) -> None:
-        if not self.randomized_picker.random_boolean(
+        where_expression: Expression | None
+        if (
+            query.storage_layout == ValueStorageLayout.VERTICAL
+            and self.randomized_picker.random_boolean(
+                probability.GENERATE_LOOKUP_WHERE_EXPRESSION
+            )
+        ):
+            where_expression = self._generate_lookup_expression()
+        elif self.randomized_picker.random_boolean(
             probability.GENERATE_WHERE_EXPRESSION
         ):
+            where_expression = self.expression_generator.generate_boolean_expression(
+                False, query.storage_layout
+            )
+        else:
             return
-
-        where_expression = self.expression_generator.generate_boolean_expression(
-            False, query.storage_layout
-        )
 
         if where_expression is None:
             return
@@ -196,6 +221,74 @@ class QueryGenerator:
             self._assign_random_sources(
                 query.get_all_data_sources(), [query.where_expression]
             )
+
+    def _generate_lookup_expression(self) -> Expression:
+        """Generates an equality, IN, extra cast, or OR of ANDs on an expression that `IndexLookupEvaluation` indexes"""
+        # Columns of types with casts are indexed only on the casts.
+        on_cast = self.randomized_picker.random_boolean(probability.LOOKUP_ON_CAST)
+        type_with_values = self.randomized_picker.random_type_with_values(
+            [
+                type_with_values
+                for type_with_values in self.input_data.types_input.all_data_types_with_values
+                if supports_index_lookups(type_with_values.data_type)
+                and (type_with_values.data_type.type_name in INDEXED_CASTS) == on_cast
+            ]
+        )
+
+        def cast(arg: Expression, type_names: list[str]) -> tuple[Expression, str]:
+            type_name = type_names[
+                self.randomized_picker.random_number(0, len(type_names) - 1)
+            ]
+            type_constant = TypeEnumConstant(type_name, DataTypeCategory.NUMERIC, set())
+            return ExpressionWithArgs(CAST_OPERATION, [arg, type_constant]), type_name
+
+        # A comparison with NULL is never true, so it would only filter out every row. Single-line query formatting
+        # replaces newlines, which would change the key.
+        values = [
+            value
+            for value in type_with_values.raw_values
+            if not value.is_null_value and "\n" not in value.value
+        ]
+
+        def literal() -> Expression:
+            value = self.randomized_picker.random_value(values)
+            return ConstantExpression(
+                value.value, value.data_type, characteristics=value.own_characteristics
+            )
+
+        def equals(arg: Expression) -> Expression:
+            return self.expression_generator.generate_equals_expression(arg, literal())
+
+        column = type_with_values.create_unassigned_vertical_storage_column()
+        # Every occurrence must read the same table to constrain the same index.
+        column.recursively_mark_as_shared()
+        key: Expression = column
+        key_type_name = column.data_type.type_name
+        if on_cast:
+            key, key_type_name = cast(column, INDEXED_CASTS[key_type_name])
+
+        key_with_extra_cast = key
+        if key_type_name in INDEXED_CASTS:
+            key_with_extra_cast, _ = cast(key, INDEXED_CASTS[key_type_name])
+
+        shape = self.randomized_picker.random_number(1, 4)
+        if shape == 1:
+            return equals(key)
+        if shape == 2:
+            return ExpressionWithArgs(
+                create_in_operation(2), [key, literal(), literal()]
+            )
+        if shape == 3:
+            return equals(key_with_extra_cast)
+        return ExpressionWithArgs(
+            OR_OPERATION,
+            [
+                ExpressionWithArgs(
+                    AND_OPERATION, [equals(key), equals(key_with_extra_cast)]
+                ),
+                equals(key),
+            ],
+        )
 
     def _create_multi_column_queries(
         self,

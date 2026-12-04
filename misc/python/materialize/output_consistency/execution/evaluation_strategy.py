@@ -8,6 +8,8 @@
 # by the Apache License, Version 2.0.
 from enum import Enum
 
+from materialize.output_consistency.data_type.data_type import DataType
+from materialize.output_consistency.data_type.data_type_category import DataTypeCategory
 from materialize.output_consistency.data_type.data_type_with_values import (
     DataTypeWithValues,
 )
@@ -47,6 +49,22 @@ class EvaluationStrategyKey(Enum):
     POSTGRES = 4
     MZ_DATAFLOW_RENDERING_OTHER_DB = 5
     MZ_CONSTANT_FOLDING_OTHER_DB = 6
+    MZ_INDEX_LOOKUP = 7
+
+
+# Widening casts by type name. They cannot fail, so indexes on them hold no errors.
+INDEXED_CASTS: dict[str, list[str]] = {
+    "INT2": ["INT4", "INT8"],
+    "INT4": ["INT8"],
+    "UINT2": ["UINT4", "UINT8"],
+    "UINT4": ["UINT8"],
+    "REAL": ["DOUBLE"],
+}
+
+
+def supports_index_lookups(data_type: DataType) -> bool:
+    # Materialize has no equality on maps.
+    return data_type.category != DataTypeCategory.MAP
 
 
 class EvaluationStrategy:
@@ -320,6 +338,68 @@ class DataFlowRenderingEvaluation(EvaluationStrategy):
         for value_row in value_rows:
             statements.append(f"INSERT INTO {db_object_name} VALUES ({value_row});")
 
+        return statements
+
+
+class IndexLookupEvaluation(DataFlowRenderingEvaluation):
+    """Indexes the tables so that queries run as fast-path peeks and filters on indexed expressions as lookups"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.identifier = EvaluationStrategyKey.MZ_INDEX_LOOKUP
+        self.name = "Index lookup"
+        self.object_name_base = "t_idx"
+        self.simple_db_object_name = "index_lookup"
+
+    def generate_source_for_storage_layout(
+        self,
+        types_input: ConsistencyTestTypesInput,
+        storage_layout: ValueStorageLayout,
+        row_selection: DataRowSelection,
+        table_column_selection: TableColumnByNameSelection,
+        data_source: DataSource,
+        override_base_name: str | None = None,
+    ) -> list[str]:
+        statements = super().generate_source_for_storage_layout(
+            types_input,
+            storage_layout,
+            row_selection,
+            table_column_selection,
+            data_source,
+            override_base_name,
+        )
+        db_object_name = self.get_db_object_name(
+            storage_layout, data_source, override_base_name=override_base_name
+        )
+
+        if storage_layout == ValueStorageLayout.HORIZONTAL:
+            statements.append(f"CREATE DEFAULT INDEX ON {db_object_name};")
+        else:
+            for type_with_values in types_input.all_data_types_with_values:
+                data_type = type_with_values.data_type
+                column = type_with_values.create_assigned_vertical_storage_column(
+                    data_source
+                )
+                if not supports_index_lookups(data_type) or not (
+                    table_column_selection.is_included(
+                        column.get_source_column_identifier()
+                    )
+                ):
+                    continue
+
+                # A filter on a cast also matches an index on the bare column, and `LiteralConstraints` prefers that
+                # index (see `max_by_key` in `detect_literal_constraints`), so indexes on the casts would go unused.
+                keys = [
+                    f"CAST({column.column_name} AS {cast_type_name})"
+                    for cast_type_name in INDEXED_CASTS.get(data_type.type_name, [])
+                ] or [column.column_name]
+                for key in keys:
+                    statements.append(f"CREATE INDEX ON {db_object_name} ({key});")
+
+        # NOTE: A new index can start at a timestamp before the latest inserts, and the test's SERIALIZABLE
+        # transactions may then read it there and miss rows. This read uses the session's default strict serializable
+        # isolation, so it waits until an index of the table has caught up.
+        statements.append(f"SELECT count(*) FROM {db_object_name};")
         return statements
 
 

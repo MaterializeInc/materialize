@@ -17,6 +17,7 @@ from materialize.output_consistency.common.configuration import (
 from materialize.output_consistency.execution.evaluation_strategy import (
     DataFlowRenderingEvaluation,
     EvaluationStrategy,
+    IndexLookupEvaluation,
 )
 from materialize.output_consistency.execution.query_output_mode import QueryOutputMode
 from materialize.output_consistency.execution.sql_executors import SqlExecutors
@@ -98,6 +99,7 @@ class PostgresConsistencyTest(OutputConsistencyTest):
             mz_evaluation_strategy,
             # Postgres
             PgEvaluation(),
+            IndexLookupEvaluation(),
         ]
 
     def create_input_data(self) -> ConsistencyTestInputData:

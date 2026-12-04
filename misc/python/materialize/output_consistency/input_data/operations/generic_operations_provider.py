@@ -98,14 +98,13 @@ GENERIC_OPERATION_TYPES.append(
         DynamicReturnTypeSpec(param_index_to_take_type=0),
     )
 )
-GENERIC_OPERATION_TYPES.append(
-    DbOperation(
-        "CAST ($ AS $)",
-        [
-            AnyOperationParam(),
-            TypeEnumConstantOperationParam(must_be_pg_compatible=True),
-        ],
-        DynamicReturnTypeSpec(param_index_to_take_type=1),
-        tags={TAG_CASTING},
-    )
+CAST_OPERATION = DbOperation(
+    "CAST ($ AS $)",
+    [
+        AnyOperationParam(),
+        TypeEnumConstantOperationParam(must_be_pg_compatible=True),
+    ],
+    DynamicReturnTypeSpec(param_index_to_take_type=1),
+    tags={TAG_CASTING},
 )
+GENERIC_OPERATION_TYPES.append(CAST_OPERATION)

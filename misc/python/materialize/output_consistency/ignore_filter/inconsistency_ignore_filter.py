@@ -10,6 +10,9 @@
 
 from __future__ import annotations
 
+from materialize.output_consistency.execution.evaluation_strategy import (
+    EvaluationStrategyKey,
+)
 from materialize.output_consistency.execution.query_output_mode import QueryOutputMode
 from materialize.output_consistency.expression.expression import Expression
 from materialize.output_consistency.expression.expression_characteristics import (
@@ -21,6 +24,7 @@ from materialize.output_consistency.expression.expression_with_args import (
 from materialize.output_consistency.ignore_filter.ignore_verdict import (
     IgnoreVerdict,
     NoIgnore,
+    YesIgnore,
 )
 from materialize.output_consistency.operation.operation import (
     DbFunction,
@@ -153,6 +157,37 @@ class PostExecutionInconsistencyIgnoreFilterBase:
     def shall_ignore_error(self, error: ValidationError) -> IgnoreVerdict:
         query_template = error.query_execution.query_template
         contains_aggregation = query_template.contains_aggregations
+
+        if EvaluationStrategyKey.MZ_INDEX_LOOKUP in error.get_details_by_strategy_key():
+            # The other strategy is dataflow rendering in the same database, so the known differences to constant
+            # folding or Postgres do not apply. Only rows that one plan skips, through a lookup, a LIMIT, or a
+            # different join plan, can change which rows fail to evaluate.
+            only_row_evaluation_errors = all(
+                details.sql_error is None
+                or (
+                    details.sql_error.startswith("Evaluation error")
+                    and not details.sql_error.startswith(
+                        "Evaluation error: internal error"
+                    )
+                )
+                for details in [error.details1, error.details2]
+            )
+            if (
+                error.error_type
+                in {
+                    ValidationErrorType.SUCCESS_MISMATCH,
+                    ValidationErrorType.ERROR_MISMATCH,
+                }
+                and only_row_evaluation_errors
+                and (
+                    query_template.has_where_condition()
+                    or query_template.has_row_selection()
+                    or query_template.has_limit()
+                    or query_template.uses_join()
+                )
+            ):
+                return YesIgnore("SQL-795: evaluation order")
+            return NoIgnore()
 
         if error.error_type == ValidationErrorType.SUCCESS_MISMATCH:
             return self._shall_ignore_success_mismatch(

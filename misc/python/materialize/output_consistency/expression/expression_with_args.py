@@ -68,19 +68,17 @@ class ExpressionWithArgs(Expression):
     def to_sql(
         self, sql_adjuster: SqlDialectAdjuster, include_alias: bool, is_root_level: bool
     ) -> str:
-        sql: str = self.pattern
-
-        for arg in self.args:
-            sql = sql.replace(
-                EXPRESSION_PLACEHOLDER,
-                arg.to_sql(sql_adjuster, include_alias, False),
-                1,
-            )
-
         if len(self.args) != self.pattern.count(EXPRESSION_PLACEHOLDER):
             raise RuntimeError(
                 f"Not enough arguments to fill all placeholders in pattern {self.pattern}"
             )
+
+        # Replacing placeholders one by one would also replace a placeholder character inside an earlier argument,
+        # such as a string literal.
+        pattern_parts = self.pattern.split(EXPRESSION_PLACEHOLDER)
+        sql: str = pattern_parts[0]
+        for arg, pattern_part in zip(self.args, pattern_parts[1:]):
+            sql += arg.to_sql(sql_adjuster, include_alias, False) + pattern_part
 
         if (
             is_root_level

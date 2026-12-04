@@ -61,8 +61,15 @@ class ResultComparator:
 
         self.validate_outcomes_metadata(query_execution, validation_outcome)
 
-        if not validation_outcome.verdict().succeeded():
+        if validation_outcome.has_errors():
             # do not continue with value comparison if metadata differs
+            return validation_outcome
+
+        if query_execution.outcomes[0].successful:
+            # An outcome that failed with an ignored mismatch must not stop comparing the others.
+            self.validate_outcomes_data(query_execution, validation_outcome)
+
+        if not validation_outcome.verdict().succeeded():
             return validation_outcome
 
         # this statement must not be before the metadata validation (otherwise successful of the outcomes may differ)
@@ -71,7 +78,6 @@ class ResultComparator:
         )
 
         if validation_outcome.query_execution_succeeded_in_all_strategies:
-            self.validate_outcomes_data(query_execution, validation_outcome)
             if query_execution.query_output_mode in {
                 QueryOutputMode.EXPLAIN,
                 QueryOutputMode.EXPLAIN_PHYSICAL,
@@ -278,17 +284,21 @@ class ResultComparator:
         query_execution: QueryExecution,
         validation_outcome: ValidationOutcome,
     ) -> None:
-        # each outcome is known to have the same number of rows
         # each row is supposed to have the same number of columns
 
         outcomes = query_execution.outcomes
         result1 = cast(QueryResult, outcomes[0])
 
         if len(result1.result_rows) == 0:
-            # this is a valid case; all outcomes have the same number of rows
+            # this is a valid case
             return
 
         for index in range(1, len(outcomes)):
+            # A failure or a different row count was already recorded as a mismatch, which must have been ignored.
+            if not outcomes[index].successful or len(
+                cast(QueryResult, outcomes[index]).result_rows
+            ) != len(result1.result_rows):
+                continue
             other_result = cast(QueryResult, outcomes[index])
 
             if query_execution.query_output_mode in {

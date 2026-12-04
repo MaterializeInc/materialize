@@ -22,6 +22,7 @@ from materialize.output_consistency.execution.evaluation_strategy import (
     ConstantFoldingEvaluation,
     DataFlowRenderingEvaluation,
     EvaluationStrategy,
+    IndexLookupEvaluation,
 )
 from materialize.output_consistency.execution.query_output_mode import QueryOutputMode
 from materialize.output_consistency.execution.sql_executor import (
@@ -314,6 +315,7 @@ class OutputConsistencyTest:
         return [
             DataFlowRenderingEvaluation(),
             ConstantFoldingEvaluation(),
+            IndexLookupEvaluation(),
         ]
 
 
