@@ -1,0 +1,89 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+name: proactive-agents
+
+x-app: &app
+  build: ./app
+  restart: unless-stopped
+  environment:
+    PG_URL: postgresql://postgres:postgres@postgres:5432/logistics
+    MZ_URL: postgresql://materialize@materialized:6875/materialize
+    KAFKA_BROKER: redpanda:9092
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+services:
+  postgres:
+    image: postgres:16
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: logistics
+    ports: ["5432:5432"]
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "logistics"]
+      interval: 2s
+      retries: 30
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda start
+      - --mode dev-container
+      - --smp 1
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy"]
+      interval: 2s
+      retries: 30
+
+  materialized:
+    image: materialize/materialized:latest
+    ports: ["6875:6875", "6874:6874"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "localhost:6878/api/readyz"]
+      interval: 2s
+      retries: 60
+
+  setup:
+    <<: *app
+    restart: "no"
+    command: ["python", "setup_mz.py"]
+    environment:
+      MZ_URL: postgresql://materialize@materialized:6875/materialize
+      SETUP_SQL: /setup.sql
+    volumes:
+      - ./materialize/setup.sql:/setup.sql:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+      materialized: { condition: service_healthy }
+
+  simulator:
+    <<: *app
+    command: ["python", "simulator.py"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
+  agent:
+    <<: *app
+    command: ["python", "agent.py"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
+  ui:
+    <<: *app
+    command: ["python", "ui.py"]
+    ports: ["8080:8080"]
+    depends_on:
+      setup: { condition: service_completed_successfully }

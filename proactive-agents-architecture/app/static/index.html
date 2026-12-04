@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exception agent</title>
+<style>
+  :root { --bg: #f7f7f9; --card: #fff; --ink: #1d1d27; --muted: #6b6b7b; --line: #e4e4ea;
+          --accent: #472f85; --late: #c27c0e; --cold: #1d6fb8; --scan: #8a3ffc; --ok: #1f8a4c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+           padding: 16px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  main { padding: 16px 24px; display: grid; gap: 16px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+  .stat, .panel { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; }
+  .stat b { display: block; font-size: 28px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); }
+  .cols { display: grid; grid-template-columns: 1fr 1.4fr; gap: 16px; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; color: #fff; font-size: 12px; }
+  .late { background: var(--late); } .cold_chain_breach { background: var(--cold); } .missed_scan { background: var(--scan); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.paused { background: #b3261e; color: #fff; border-color: #b3261e; }
+  .muted { color: var(--muted); }
+  .empty { color: var(--ok); padding: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Shipment exception agent</h1>
+  <div class="controls">
+    <button onclick="inject('late')">Delay a shipment</button>
+    <button onclick="inject('cold_chain_breach')">Break the cold chain</button>
+    <button onclick="inject('missed_scan')">Take a tracker offline</button>
+    <button id="toggle" class="primary" onclick="toggleAgent()">Pause agent</button>
+  </div>
+</header>
+<main>
+  <section class="stats">
+    <div class="stat"><b id="in_transit">-</b><span>Shipments in transit</span></div>
+    <div class="stat"><b id="open_exceptions">-</b><span>Open exceptions</span></div>
+    <div class="stat"><b id="actions_taken">-</b><span>Agent actions</span></div>
+    <div class="stat"><b id="avg_reaction_seconds">-</b><span>Avg seconds, exception to action</span></div>
+  </section>
+  <section class="cols">
+    <div class="panel">
+      <h2>Open exceptions</h2>
+      <table><thead><tr><th>Exception</th><th>Shipment</th><th>Customer</th><th>Carrier</th></tr></thead>
+      <tbody id="exceptions"></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Agent actions</h2>
+      <table><thead><tr><th>Exception</th><th>Shipment</th><th>Action</th><th>Seconds</th></tr></thead>
+      <tbody id="actions"></tbody></table>
+    </div>
+  </section>
+  <p class="muted">Missed scans appear 90 seconds after a tracker goes offline. Pause the agent to watch exceptions pile up, then resume it.</p>
+</main>
+<script>
+let agentEnabled = true;
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const tag = t => `<span class="tag ${esc(t)}">${esc(t.replaceAll("_", " "))}</span>`;
+
+async function refresh() {
+  try {
+    const s = await (await fetch("/api/state")).json();
+    for (const [k, v] of Object.entries(s.stats)) document.getElementById(k).textContent = v ?? "-";
+    document.getElementById("exceptions").innerHTML = s.exceptions.length
+      ? s.exceptions.map(e => `<tr><td>${tag(e.exception_type)}</td><td>#${e.shipment_id}<br><span class="muted">${esc(e.origin)} to ${esc(e.destination)}</span></td><td>${esc(e.customer_name)}<br><span class="muted">${esc(e.customer_tier)}</span></td><td>${esc(e.carrier_name)}</td></tr>`).join("")
+      : `<tr><td colspan="4" class="empty">No open exceptions.</td></tr>`;
+    document.getElementById("actions").innerHTML = s.actions.map(a =>
+      `<tr><td>${tag(a.exception_type)}</td><td>#${a.shipment_id}</td><td><b>${esc(a.action)}</b> <span class="muted">(${esc(a.decided_by)})</span><br><span class="muted">${esc(a.rationale)}</span></td><td>${esc(a.reaction_seconds)}</td></tr>`).join("");
+    agentEnabled = s.agent_enabled;
+    const b = document.getElementById("toggle");
+    b.textContent = agentEnabled ? "Pause agent" : "Resume agent";
+    b.className = agentEnabled ? "primary" : "paused";
+  } catch (e) { console.error(e); }
+}
+async function inject(type) { await fetch(`/api/inject?type=${type}`, {method: "POST"}); refresh(); }
+async function toggleAgent() { await fetch(`/api/agent?enabled=${!agentEnabled}`, {method: "POST"}); refresh(); }
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

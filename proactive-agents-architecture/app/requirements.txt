@@ -1,0 +1,3 @@
+psycopg[binary]==3.3.9
+confluent-kafka==2.16.2
+anthropic==2.17.0
