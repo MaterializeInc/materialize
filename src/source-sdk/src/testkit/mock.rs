@@ -533,6 +533,8 @@ pub enum Fault {
     TransientAsDefinite,
     /// Returns [`StreamEnd::UpstreamClosed`] once the stream has caught up with the upstream.
     CloseWhenCaughtUp,
+    /// Refuses to open a reader without tables.
+    NeedsTables,
 }
 
 /// A connector over a [`MockUpstream`].
@@ -619,6 +621,15 @@ impl SourceConnector for MockConnector {
     }
 
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        if self.fault == Some(Fault::NeedsTables) && request.tables.is_empty() {
+            return Err(ConnectorError::internal("a reader needs a table"));
+        }
+        // A reader without tables sends no changes, so [`Fault::Nondeterministic`] does not
+        // count it.
+        let index = match request.tables.is_empty() {
+            true => 0,
+            false => self.readers.fetch_add(1, Ordering::SeqCst),
+        };
         Ok(Box::new(MockReader {
             upstream: self.upstream.clone(),
             tables: request
@@ -627,7 +638,7 @@ impl SourceConnector for MockConnector {
                 .map(|t| (t.desc.reference.clone(), (t.id, t.desc.columns.clone())))
                 .collect(),
             fault: self.fault,
-            index: self.readers.fetch_add(1, Ordering::SeqCst),
+            index,
             first_from: Arc::clone(&self.first_from),
         }))
     }

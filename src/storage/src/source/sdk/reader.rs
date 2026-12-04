@@ -292,7 +292,7 @@ impl Reader {
             let events = &self.events;
             self.tables.retain(|table| !events.is_sealed(table.output));
             let Some(least_threshold) = self.tables.iter().map(|t| t.threshold).min() else {
-                return self.probe_upstream().await;
+                return Err(self.probe_upstream().await);
             };
             let from = frontier.map_or(least_threshold, |f| f.max(least_threshold));
 
@@ -348,25 +348,29 @@ impl Reader {
         Ticker::new(move || interval, self.now.clone())
     }
 
-    /// Probes the upstream through the connector while the source has no tables, so no reader is
-    /// open.
-    async fn probe_upstream(&self) -> Result<(), SdkError> {
+    /// Probes the upstream while the source has no tables, through a reader of none, until that
+    /// fails.
+    async fn probe_upstream(&self) -> SdkError {
         let connector = self.connector;
-        let mut ticker = self.ticker();
-        loop {
-            let probe_ts = ticker.tick().await;
-            let frontier = catch_connector_panic(
-                connector,
-                connector.upstream_frontier(&*self.context, &self.connection, &self.source),
-            )
-            .await
-            .map_err(|error| match error.kind() {
-                ErrorKind::Internal => SdkError::Bug(error),
-                // With no tables there is nothing a definite error could end.
-                ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
-            })?;
+        let request = OpenRequest {
+            context: Arc::clone(&self.context),
+            connection: self.connection.clone(),
+            source: self.source.clone(),
+            tables: vec![],
+        };
+        let probe = async {
+            let reader = catch_connector_panic(connector, connector.open(request)).await?;
             self.events.running();
-            send_probe(&self.probes, probe_ts, frontier);
+            probe_reader(connector, &*reader, self.ticker(), &self.probes).await
+        };
+        let error = match probe.await {
+            Ok(never) => match never {},
+            Err(error) => error,
+        };
+        match error.kind() {
+            ErrorKind::Internal => SdkError::Bug(error),
+            // With no tables there is nothing a definite error could end.
+            ErrorKind::Transient | ErrorKind::Definite => SdkError::Transient(error),
         }
     }
 

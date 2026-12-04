@@ -26,8 +26,7 @@ use crate::spec::{ConnectorInfo, OptionScope};
 /// [`check_connection`](Self::check_connection) and [`discover`](Self::discover) run in
 /// `environmentd` on behalf of a user's DDL statement, and their errors are reported to that user,
 /// so [`ErrorKind`](crate::ErrorKind) and [`ErrorScope`](crate::ErrorScope) do not matter there.
-/// [`upstream_frontier`](Self::upstream_frontier) runs there too, and also in a cluster replica
-/// while a source has no tables, where every error stalls the source until a retry succeeds.
+/// [`upstream_frontier`](Self::upstream_frontier) runs there too.
 /// [`open`](Self::open) runs in a cluster replica, where Materialize handles its errors as
 /// [`SourceReader`] describes.
 #[async_trait]
@@ -81,6 +80,10 @@ pub trait SourceConnector: Send + Sync + 'static {
     ) -> Result<Offset, ConnectorError>;
 
     /// Opens a reader for `request.tables`.
+    ///
+    /// A source without tables is opened with none. Materialize then only polls the reader's
+    /// [`upstream_frontier`](SourceReader::upstream_frontier), and retries a definite error like
+    /// a transient one, because there is no table to end.
     async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError>;
 }
 

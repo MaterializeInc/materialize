@@ -134,6 +134,8 @@ Write the harness first. Every later step is then test-driven.
   changes `>= from`, and `progress(P)` promises no later change `< P`. Convert only at the
   connector's edge, with `Offset::prev` and `Offset::next` (Spanner reads its snapshot at
   `F - 1µs`).
+- `open` may receive no tables. A source without tables keeps such a reader open and only polls
+  its `upstream_frontier`, which the `upstream_frontier` check covers.
 - `Offset(0)` is reserved for snapshot data.
 - One upstream transaction per offset. If positions collide, merge everything at one position into
   one offset and send it in a deterministic order: the last change per key wins.

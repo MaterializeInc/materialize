@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 use mz_ore::now::SYSTEM_TIME;
 use mz_repr::Datum;
@@ -354,26 +355,103 @@ async fn revalidation_seals_only_the_dropped_table() {
     assert_eq!(updates(&events), vec![(0, upsert_shown(2, "b"), at.0, 1)]);
 }
 
+/// A connector that counts its readers and only reports the upstream frontier through them,
+/// one offset further with every call.
+#[derive(Debug)]
+struct ProbesThroughReaders {
+    /// Lends its info, which no test here depends on.
+    mock: MockConnector,
+    opened: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl SourceConnector for ProbesThroughReaders {
+    fn info(&self) -> &ConnectorInfo {
+        self.mock.info()
+    }
+
+    async fn check_connection(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
+    async fn discover(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        Err(ConnectorError::transient("not used"))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        _: &dyn ConnectorContext,
+        _: &Config,
+        _: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        Err(ConnectorError::internal("probed without a reader"))
+    }
+
+    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        if !request.tables.is_empty() {
+            return Err(ConnectorError::internal("opened with tables"));
+        }
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(ProbeReader {
+            probed: AtomicU64::new(0),
+        }))
+    }
+}
+
+struct ProbeReader {
+    probed: AtomicU64,
+}
+
+#[async_trait]
+impl SourceReader for ProbeReader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Ok(Offset(self.probed.fetch_add(1, Ordering::SeqCst)))
+    }
+
+    async fn snapshot(
+        &self,
+        _: &[SnapshotTable],
+        _: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        Err(ConnectorError::internal("snapshot without tables"))
+    }
+
+    async fn stream(
+        &self,
+        _: Offset,
+        _: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
+        Err(ConnectorError::internal("stream without tables"))
+    }
+}
+
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
-async fn no_tables_probe_the_connector() {
-    let upstream = MockUpstream::new();
-    upstream.add_table(upsert_table());
-    let at = upstream.commit(&[upsert(1, "a")]).unwrap();
-    let mut harness = Harness::start(&upstream, None, vec![]);
+async fn a_source_without_tables_probes_through_one_reader() {
+    let opened = Arc::new(AtomicU64::new(0));
+    let connector = ProbesThroughReaders {
+        mock: MockConnector::new(MockUpstream::new()),
+        opened: Arc::clone(&opened),
+    };
+    let mut harness = Harness::start_with(Box::new(connector), Events::channel(0), 1 << 30, vec![]);
 
     harness.until(|e| matches!(e, Event::Running)).await;
-    let probe = harness
+    let third = Antichain::from_elem(MzOffset::from(2));
+    harness
         .probes
-        .wait_for(Option::is_some)
+        .wait_for(|probe| probe.as_ref().is_some_and(|p| p.upstream_frontier == third))
         .await
-        .expect("the task is running")
-        .clone()
-        .expect("a probe");
-    assert_eq!(
-        probe.upstream_frontier,
-        Antichain::from_elem(MzOffset::from(at.0 + 1))
-    );
+        .expect("the task is running");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
 }
 
 /// The offset at which [`FlushInterrupted`] changes both of its differential tables.

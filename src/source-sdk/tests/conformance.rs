@@ -379,6 +379,14 @@ async fn catches_stalled_progress() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn catches_readers_that_need_tables() {
+    let report = check(all_tables(), Some(Fault::NeedsTables)).await;
+    assert!(passed(&report, Check::SnapshotAndStream), "{report}");
+    let failure = failed(&report, Check::UpstreamFrontier);
+    assert!(failure.message.contains("without tables"), "{report}");
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn catches_resume_gaps() {
     let report = check(all_tables(), Some(Fault::ResumeGap)).await;
     assert!(passed(&report, Check::SnapshotAndStream), "{report}");

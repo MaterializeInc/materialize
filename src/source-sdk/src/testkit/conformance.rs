@@ -23,11 +23,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::catalog::{TableDesc, TableRef};
 use crate::config::Config;
-use crate::connector::{ReaderTable, SourceConnector};
+use crate::connector::{OpenRequest, ReaderTable, SourceConnector};
 use crate::error::ErrorScope;
 use crate::offset::Offset;
 use crate::order::OrderedValues;
@@ -94,7 +95,8 @@ pub enum Check {
     Snapshot,
     /// Snapshot plus stream equals the ground truth after the workload.
     SnapshotAndStream,
-    /// Progress reaches the reader's upstream frontier.
+    /// Progress reaches the reader's upstream frontier, and a reader opened without tables
+    /// reports one.
     UpstreamFrontier,
     /// Every frontier exposes the state after some whole transaction, never part of one.
     Atomicity,
@@ -694,6 +696,26 @@ impl<'a> Suite<'a> {
         }
     }
 
+    /// Probes the upstream frontier as Materialize does for a source without tables.
+    async fn probe_without_tables(&self) -> Result<(), Failure> {
+        let request = OpenRequest {
+            context: Arc::new(PermissiveContext),
+            connection: self.connection.clone(),
+            source: self.source.clone(),
+            tables: vec![],
+        };
+        let reader =
+            self.connector.open(request).await.map_err(|e| {
+                Failure::new(format!("opening a reader without tables failed: {e}"))
+            })?;
+        reader.upstream_frontier().await.map_err(|e| {
+            Failure::new(format!(
+                "upstream_frontier of a reader without tables failed: {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
     async fn check(&self, report: &mut Report, upstream: &mut dyn Upstream) {
         let mut baseline = self.driver(None);
         let result = self.run(&mut baseline, Until::UpstreamFrontier).await;
@@ -725,8 +747,14 @@ impl<'a> Suite<'a> {
             self.check_contents(&baseline, upper),
             None,
         );
-        let note = format!("reached upstream frontier {upper}");
-        report.push(Check::UpstreamFrontier, Outcome::Passed, Some(note));
+        let (outcome, note) = match self.probe_without_tables().await {
+            Ok(()) => (
+                Outcome::Passed,
+                Some(format!("reached upstream frontier {upper}")),
+            ),
+            Err(failure) => (Outcome::Failed(failure), None),
+        };
+        report.push(Check::UpstreamFrontier, outcome, note);
         report.push(
             Check::Atomicity,
             self.check_atomicity(&baseline, upper),

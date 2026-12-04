@@ -432,8 +432,8 @@ wrong, and the hint says what to do. A contract violation that the adapter's wri
 
 Errors from `open`, `revalidate` and the reader's `upstream_frontier` are handled like stream
 errors. Errors from `committed` are logged and the next frontier retries, except internal errors
-and contract violations, which halt. With no tables, the connector's `upstream_frontier` is the
-probe, and any error other than a bug is transient, since there is nothing to seal.
+and contract violations, which halt. With no tables, a reader opened with none is the probe, and
+any error other than a bug is transient, since there is nothing to seal.
 
 Transient errors never enter the data. Every `Err` in a source data collection is definite and
 permanent (`src/storage/src/source/source_reader_pipeline.rs:357-391`), so classification is the
