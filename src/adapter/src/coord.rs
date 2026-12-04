@@ -3281,26 +3281,40 @@ impl Coordinator {
         //
         // To avoid violating frontier invariants, we need to bump their sinces to times greater
         // than all of their upstream storage inputs. To know the since of a storage input, it has
-        // to be registered with the storage controller first. Thus we register collections in
-        // layers: Each iteration registers the collections whose dependencies are all already
+        // to be registered with the storage controller first. Thus we register builtin collections
+        // in layers: Each iteration registers the collections whose dependencies are all already
         // registered.
-        let mut pending: BTreeMap<_, _> = collections.into_iter().collect();
+        //
+        // User collections get no derived since, and `StorageCollections::
+        // create_collections_for_bootstrap` orders the collections of one call so that each comes
+        // after its storage dependencies. So all user collections are registered in one call after
+        // the builtin layers, and a deep chain of user collections adds no sequential round of
+        // persist operations per level.
+        let storage_gids: BTreeSet<_> = collections.iter().map(|(gid, _)| *gid).collect();
+        let (mut pending, user_collections): (BTreeMap<_, _>, BTreeMap<_, _>) = collections
+            .into_iter()
+            .partition(|(gid, _)| gid.is_system());
 
-        // Precompute storage-collection dependencies for each collection.
+        // Precompute storage-collection dependencies for each builtin collection.
         let transitive_dep_gids: BTreeMap<_, _> = pending
             .keys()
             .map(|gid| {
                 let entry = self.catalog.get_entry_by_global_id(gid);
                 let item_id = entry.id();
                 let deps = self.catalog.state().transitive_uses(item_id);
-                let dep_gids: BTreeSet<_> = deps
+                let mut dep_gids: BTreeSet<_> = deps
                     // Ignore self-dependencies. For example, `transitive_uses` includes the input ID,
                     // and CTs can depend on themselves.
                     .filter(|dep_id| *dep_id != item_id)
                     .map(|dep_id| self.catalog.get_entry(&dep_id).latest_global_id())
                     // Ignore dependencies on objects that are not storage collections.
-                    .filter(|dep_gid| pending.contains_key(dep_gid))
+                    .filter(|dep_gid| storage_gids.contains(dep_gid))
                     .collect();
+                soft_assert_or_log!(
+                    dep_gids.iter().all(|dep_gid| dep_gid.is_system()),
+                    "builtin collection {gid} depends on user collections: {dep_gids:?}",
+                );
+                dep_gids.retain(|dep_gid| dep_gid.is_system());
                 (*gid, dep_gids)
             })
             .collect();
@@ -3325,7 +3339,7 @@ impl Coordinator {
             // Bump sinces of builtin collections.
             for (gid, collection) in &mut ready {
                 // Don't silently overwrite an explicitly specified `since`.
-                if !gid.is_system() || collection.since.is_some() {
+                if collection.since.is_some() {
                     continue;
                 }
 
@@ -3360,6 +3374,20 @@ impl Coordinator {
                     storage_metadata,
                     Some(register_ts),
                     ready,
+                    &migrated_storage_collections,
+                )
+                .await
+                .unwrap_or_terminate("cannot fail to create collections");
+        }
+
+        if !user_collections.is_empty() {
+            created_gids.extend(user_collections.iter().map(|(gid, _collection)| *gid));
+            self.controller
+                .storage
+                .create_collections_for_bootstrap(
+                    storage_metadata,
+                    Some(register_ts),
+                    user_collections.into_iter().collect(),
                     &migrated_storage_collections,
                 )
                 .await
