@@ -356,7 +356,7 @@ darling = "0.24.1"
 data-encoding = "2.3.2"
 datadriven = "0.9.0"
 deadpool = { version = "0.13.1", default-features = false, features = ["managed"] }
-deadpool-postgres = "0.14.2"
+deadpool-postgres = "0.15.0"
 dec = "0.4.9"
 derivative = "2.2.0"
 differential-dataflow = "0.26.0"
