@@ -542,7 +542,11 @@ impl<'a> Writer<'a> {
                 self.epoch
             );
         }
+        // Failpoints on either side of the commit, where a crash leaves the
+        // window undone or leaves the progress shard behind the target.
+        fail::fail_point!("pg_sink_before_commit");
         batch_execute(self.client, sql!("COMMIT")).await?;
+        fail::fail_point!("pg_sink_after_commit");
 
         self.in_transaction = false;
         Ok(std::mem::take(&mut self.staged))
