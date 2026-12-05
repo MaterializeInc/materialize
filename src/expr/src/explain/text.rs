@@ -1299,6 +1299,19 @@ impl HumanizeDisplay for MirScalarExpr {
                 e.child(row).fmt(f)
             }
             CallUnmaterializable(func) => write!(f, "{}()", func),
+            CallUnary {
+                func: crate::UnaryFunc::TableFuncAgg(agg),
+                expr,
+            } => {
+                let aggregate = AggregateExpr {
+                    func: agg.aggregate.clone(),
+                    expr: agg.expr.clone(),
+                    distinct: agg.distinct,
+                };
+                let aggregate = e.mode.expr(&aggregate, None);
+                agg.fmt_with(f, aggregate, |x| e.mode.expr(x, None))?;
+                write!(f, "({})", e.child::<MirScalarExpr>(&**expr))
+            }
             CallUnary { func, expr } => {
                 if let crate::UnaryFunc::Not(_) = *func {
                     if let CallUnary { func, expr } = expr.as_ref() {

@@ -4111,6 +4111,25 @@ impl TableFunc {
         }
     }
 
+    /// Whether the function emits at most one row per element of its
+    /// arguments, each with a positive diff. Only such functions evaluate
+    /// inside [`TableFuncAgg`](crate::func::TableFuncAgg), which holds one
+    /// call's whole output in memory.
+    pub fn is_bounded_by_input(&self) -> bool {
+        match self {
+            TableFunc::JsonbEach
+            | TableFunc::JsonbEachStringify
+            | TableFunc::JsonbObjectKeys
+            | TableFunc::JsonbArrayElements
+            | TableFunc::JsonbArrayElementsStringify
+            | TableFunc::UnnestArray { .. }
+            | TableFunc::UnnestList { .. }
+            | TableFunc::UnnestMap { .. } => true,
+            TableFunc::WithOrdinality(WithOrdinality { inner }) => inner.is_bounded_by_input(),
+            _ => false,
+        }
+    }
+
     pub fn empty_on_null_input(&self) -> bool {
         match self {
             TableFunc::AclExplode

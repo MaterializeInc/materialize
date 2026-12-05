@@ -3709,6 +3709,39 @@
       }
     }
   },
+  "TableFuncAgg": {
+    "NEWTYPESTRUCT": {
+      "TYPENAME": "TableFuncAggParts"
+    }
+  },
+  "TableFuncAggParts": {
+    "STRUCT": {
+      "aggregate": {
+        "TYPENAME": "AggregateFunc"
+      },
+      "args": {
+        "SEQ": {
+          "TYPENAME": "LirScalarExpr"
+        }
+      },
+      "captures": "U64",
+      "distinct": "BOOL",
+      "expr": {
+        "TYPENAME": "LirScalarExpr"
+      },
+      "predicates": {
+        "SEQ": {
+          "TYPENAME": "LirScalarExpr"
+        }
+      },
+      "return_ty": {
+        "TYPENAME": "SqlColumnType"
+      },
+      "table_func": {
+        "TYPENAME": "TableFunc"
+      }
+    }
+  },
   "Tan": "UNITSTRUCT",
   "Tanh": "UNITSTRUCT",
   "TextConcatBinary": "UNITSTRUCT",
@@ -5420,6 +5453,11 @@
       "StepMzTimestamp": {
         "NEWTYPE": {
           "TYPENAME": "StepMzTimestamp"
+        }
+      },
+      "TableFuncAgg": {
+        "NEWTYPE": {
+          "TYPENAME": "TableFuncAgg"
         }
       },
       "Tan": {

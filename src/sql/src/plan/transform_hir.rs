@@ -16,10 +16,11 @@ use std::{iter, mem};
 use itertools::Itertools;
 use mz_expr::WindowFrame;
 use mz_expr::func::variadic::RecordCreate;
+use mz_expr::func::{TableFuncAgg, TableFuncAggParts};
 use mz_expr::visit::{Visit, VisitChildren};
 use mz_expr::{ColumnOrder, UnaryFunc, VariadicFunc};
 use mz_ore::stack::{RecursionLimitError, maybe_grow};
-use mz_repr::{ColumnName, SqlColumnType, SqlRelationType, SqlScalarType};
+use mz_repr::{ColumnName, ReprColumnType, SqlColumnType, SqlRelationType, SqlScalarType};
 
 use crate::plan::hir::{
     AbstractExpr, AggregateFunc, AggregateWindowExpr, ColumnRef, HirRelationExpr, HirScalarExpr,
@@ -470,11 +471,11 @@ fn from_less_existence_predicate(sub: &HirRelationExpr) -> Option<HirScalarExpr>
 
 /// Returns `expr` with every reference to the current scope (a [`ColumnRef`]
 /// with `level == 0`) replaced by its value from `env`. Returns `None` if `expr`
-/// cannot be soundly lifted into the outer scope, or references a column absent
-/// from `env`.
+/// cannot be soundly evaluated outside the current scope, or references a
+/// column absent from `env`.
 fn resolve_local_columns(expr: &HirScalarExpr, env: &[HirScalarExpr]) -> Option<HirScalarExpr> {
-    // Every scalar in the FROM-less body is substituted into the outer scope, so
-    // reject any that cannot be evaluated equivalently there. The match is
+    // Every scalar is evaluated outside the current scope, so reject any that
+    // cannot be evaluated equivalently there. The match is
     // exhaustive on purpose: a new `HirScalarExpr` variant must be classified here
     // rather than silently treated as liftable.
     let mut unliftable = false;
@@ -515,6 +516,343 @@ fn resolve_local_columns(expr: &HirScalarExpr, env: &[HirScalarExpr]) -> Option<
         }
     });
     ok.then_some(expr)
+}
+
+/// Replaces scalar subqueries that aggregate the output of a table function
+/// applied to the outer row with a [`TableFuncAgg`] call on that row.
+///
+/// The subqueries have the shape
+///
+/// ```text
+/// (SELECT f(agg1(e1), agg2(e2), ...) FROM table_func(<outer exprs>) WHERE p1 AND p2 AND ...)
+/// ```
+///
+/// which in HIR is a `Map`/`Project` chain over a `Reduce` with an empty key
+/// over a `Filter`/`Map`/`Project` chain over a `CallTable`. All rows of such
+/// a subquery derive from one outer row, so its value is a function of that
+/// row. Decorrelation does not see this. It computes the subquery for the
+/// distinct values of the referenced outer columns with a `FlatMap` and a
+/// `Reduce`, and joins the result back on those columns.
+///
+/// A `Reduce` with an empty key yields exactly one row, so the rewritten
+/// expression needs no guard for an empty or a multi-row subquery. Only
+/// subqueries in the scalars of `Map` and `Filter` are rewritten.
+pub fn fuse_table_func_aggregates(
+    expr: &mut HirRelationExpr,
+    context: &crate::plan::lowering::Context,
+) -> Result<(), RecursionLimitError> {
+    // As in `try_simplify_quantified_comparisons`, `walk_relation` recomputes
+    // `input.typ()` at every level, which is quadratic in the depth of the
+    // relation tree.
+    if !relation_contains_subquery(expr) {
+        return Ok(());
+    }
+
+    fn walk_relation(
+        expr: &mut HirRelationExpr,
+        outers: &[SqlRelationType],
+        config: crate::plan::lowering::Config,
+    ) -> Result<(), RecursionLimitError> {
+        maybe_grow(|| {
+            match expr {
+                HirRelationExpr::Map { scalars, input } => {
+                    walk_relation(input, outers, config)?;
+                    let mut outers = outers.to_vec();
+                    outers.insert(0, input.typ(&outers, &NO_PARAMS));
+                    for scalar in scalars {
+                        walk_scalar(scalar, &outers, config)?;
+                        let (inner, outers) = outers
+                            .split_first_mut()
+                            .expect("outers known to have at least one element");
+                        let scalar_type = scalar.typ(outers, inner, &NO_PARAMS);
+                        inner.column_types.push(scalar_type);
+                    }
+                }
+                HirRelationExpr::Filter { predicates, input } => {
+                    walk_relation(input, outers, config)?;
+                    let mut outers = outers.to_vec();
+                    outers.insert(0, input.typ(&outers, &NO_PARAMS));
+                    for predicate in predicates {
+                        walk_scalar(predicate, &outers, config)?;
+                    }
+                }
+                HirRelationExpr::Join { left, right, .. } => {
+                    walk_relation(left, outers, config)?;
+                    let left_type = left.typ(outers, &NO_PARAMS);
+                    let mut outers = outers.to_vec();
+                    outers.insert(0, left_type);
+                    walk_relation(right, &outers, config)?;
+                }
+                expr => {
+                    #[allow(deprecated)]
+                    expr.visit1_mut(0, &mut |expr, _| -> Result<(), RecursionLimitError> {
+                        walk_relation(expr, outers, config)
+                    })?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn walk_scalar(
+        expr: &mut HirScalarExpr,
+        outers: &[SqlRelationType],
+        config: crate::plan::lowering::Config,
+    ) -> Result<(), RecursionLimitError> {
+        expr.try_visit_mut_pre(&mut |e| {
+            match e {
+                HirScalarExpr::Exists(input, _name) => walk_relation(input, outers, config)?,
+                HirScalarExpr::Select(input, _name) => {
+                    walk_relation(input, outers, config)?;
+                    if let Some(fused) = table_func_aggregate(input, outers, config) {
+                        *e = fused;
+                    }
+                }
+                _ => (),
+            }
+            Ok(())
+        })
+    }
+
+    walk_relation(expr, &[], *context.config)
+}
+
+/// Whether `expr` has more than 1000 nodes. Inlining a `Map` whose scalar
+/// refers to an earlier column twice doubles the expression, so a chain of
+/// them grows exponentially.
+fn too_large(expr: &HirScalarExpr) -> bool {
+    let mut nodes = 0;
+    expr.visit_post(&mut |_| nodes += 1);
+    nodes > 1000
+}
+
+/// If `sub` is a subquery of the shape [`fuse_table_func_aggregates`]
+/// describes, returns its value as an expression in the frame of the
+/// enclosing relation. `outers` are the types of the scopes enclosing `sub`.
+fn table_func_aggregate(
+    sub: &HirRelationExpr,
+    outers: &[SqlRelationType],
+    config: crate::plan::lowering::Config,
+) -> Option<HirScalarExpr> {
+    // Record both chains top to bottom. They are replayed bottom to top.
+    let mut post = Vec::new();
+    let mut cur = sub;
+    let (reduce, reduce_input, aggregates) = loop {
+        match cur {
+            HirRelationExpr::Map { input, .. } | HirRelationExpr::Project { input, .. } => {
+                post.push(cur);
+                cur = input.as_ref();
+            }
+            HirRelationExpr::Reduce {
+                input,
+                group_key,
+                aggregates,
+                expected_group_size: _,
+            } if group_key.is_empty() => break (cur, input.as_ref(), aggregates),
+            _ => return None,
+        }
+    };
+    let funcs: Vec<_> = aggregates
+        .iter()
+        .map(|a| a.func.clone().into_expr())
+        .collect();
+    if !funcs.iter().all(TableFuncAgg::supports) {
+        return None;
+    }
+    let mut pre = Vec::new();
+    let mut cur = reduce_input;
+    let (table_func, args) = loop {
+        match cur {
+            HirRelationExpr::Filter { input, .. }
+            | HirRelationExpr::Map { input, .. }
+            | HirRelationExpr::Project { input, .. } => {
+                pre.push(cur);
+                cur = input.as_ref();
+            }
+            HirRelationExpr::CallTable { func, exprs } if func.is_bounded_by_input() => {
+                break (func, exprs);
+            }
+            _ => return None,
+        }
+    };
+
+    // Express the predicates and the aggregated expressions over the output
+    // columns of the table function.
+    let mut env: Vec<_> = (0..table_func.output_arity())
+        .map(HirScalarExpr::column)
+        .collect();
+    let mut predicates = Vec::new();
+    for node in pre.iter().rev() {
+        match node {
+            HirRelationExpr::Filter { predicates: ps, .. } => {
+                for predicate in ps {
+                    predicates.push(resolve_local_columns(predicate, &env)?);
+                }
+            }
+            HirRelationExpr::Map { scalars, .. } => {
+                for scalar in scalars {
+                    let resolved = resolve_local_columns(scalar, &env)?;
+                    if too_large(&resolved) {
+                        return None;
+                    }
+                    env.push(resolved);
+                }
+            }
+            HirRelationExpr::Project { outputs, .. } => {
+                env = outputs
+                    .iter()
+                    .map(|i| env.get(*i).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+            }
+            _ => unreachable!("chain only contains Filter, Map, and Project nodes"),
+        }
+    }
+    let inputs = aggregates
+        .iter()
+        .map(|aggregate| resolve_local_columns(&aggregate.expr, &env))
+        .collect::<Option<Vec<_>>>()?;
+
+    // The outer columns the nested expressions refer to. `TableFuncAgg`
+    // receives them as its argument.
+    let mut captures: Vec<ColumnRef> = Vec::new();
+    for e in args.iter().chain(&predicates).chain(&inputs) {
+        e.visit_post(&mut |e| {
+            if let HirScalarExpr::Column(col, _name) = e {
+                if col.level > 0 && !captures.contains(col) {
+                    captures.push(*col);
+                }
+            }
+        });
+    }
+    // An uncorrelated subquery is evaluated once, by a constant dataflow.
+    if captures.is_empty() {
+        return None;
+    }
+
+    // Closes `e` over the captured columns followed by the table function's
+    // output columns, lowers it and reduces it in that frame.
+    let frame_types = captures
+        .iter()
+        .map(|c| outers.get(c.level - 1)?.column_types.get(c.column))
+        .chain(table_func.output_sql_type().column_types.iter().map(Some))
+        .map(|t| t.map(ReprColumnType::from))
+        .collect::<Option<Vec<_>>>()?;
+    let close = |e: &HirScalarExpr| {
+        let mut e = e.clone();
+        e.visit_mut_post(&mut |e| {
+            if let HirScalarExpr::Column(col, _name) = e {
+                *col = if col.level > 0 {
+                    let capture = captures.iter().position(|c| *c == *col);
+                    ColumnRef {
+                        level: 0,
+                        column: capture.expect("collected above"),
+                    }
+                } else {
+                    ColumnRef {
+                        level: 0,
+                        column: captures.len() + col.column,
+                    }
+                };
+            }
+        });
+        // Fails on a subquery left in a nested expression. No later pass looks
+        // into `TableFuncAgg`, so an unmaterializable call there would never be
+        // replaced by its value, and constant folding would evaluate `jq`.
+        let mut e = e.lower_uncorrelated(config).ok()?;
+        e.reduce(&frame_types);
+        (!e.contains_unfoldable()).then_some(e)
+    };
+    let args = args.iter().map(close).collect::<Option<Vec<_>>>()?;
+    let predicates = predicates.iter().map(close).collect::<Option<Vec<_>>>()?;
+    let inputs = inputs.iter().map(close).collect::<Option<Vec<_>>>()?;
+
+    let captured = captures
+        .iter()
+        .map(|col| HirScalarExpr::unnamed_column(*col))
+        .collect::<Vec<_>>();
+    let captured = if let [captured] = &captured[..] {
+        captured.clone()
+    } else {
+        HirScalarExpr::call_variadic(
+            RecordCreate {
+                // The record never surfaces, so its field names do not matter.
+                field_names: iter::repeat(ColumnName::from(""))
+                    .take(captured.len())
+                    .collect(),
+            },
+            captured,
+        )
+    };
+
+    // One `TableFuncAgg` per aggregate, still in the subquery's frame.
+    let return_types = reduce.typ(outers, &NO_PARAMS).column_types;
+    let mut env: Vec<_> = aggregates
+        .iter()
+        .zip_eq(funcs)
+        .zip_eq(inputs)
+        .zip_eq(return_types)
+        .map(|(((aggregate, func), input), mut return_ty)| {
+            // `eval` returns the default on empty input.
+            return_ty.nullable |= func.default().is_null();
+            captured
+                .clone()
+                .call_unary(UnaryFunc::TableFuncAgg(TableFuncAgg::new(
+                    TableFuncAggParts {
+                        table_func: table_func.clone(),
+                        captures: captures.len(),
+                        args: args.clone(),
+                        predicates: predicates.clone(),
+                        aggregate: func,
+                        distinct: aggregate.distinct,
+                        expr: input,
+                        return_ty,
+                    },
+                )))
+        })
+        .collect();
+    for node in post.iter().rev() {
+        match node {
+            HirRelationExpr::Map { scalars, .. } => {
+                for scalar in scalars {
+                    let resolved = resolve_local_columns(scalar, &env)?;
+                    if too_large(&resolved) {
+                        return None;
+                    }
+                    env.push(resolved);
+                }
+            }
+            HirRelationExpr::Project { outputs, .. } => {
+                env = outputs
+                    .iter()
+                    .map(|i| env.get(*i).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+            }
+            _ => unreachable!("chain only contains Map and Project nodes"),
+        }
+    }
+    let [mut value] = <[HirScalarExpr; 1]>::try_from(env).ok()?;
+
+    // Lift the value out of the subquery: references to the enclosing scopes
+    // move down one level. `resolve_local_columns` replaced every reference
+    // to the subquery's own columns.
+    value.visit_mut_post(&mut |e| {
+        if let HirScalarExpr::Column(col, _name) = e {
+            col.level -= 1;
+        }
+    });
+    // Without a `TableFuncAgg` call left, nothing would evaluate the table
+    // function and the predicates, or report their errors.
+    let mut fused = false;
+    value.visit_post(&mut |e| {
+        fused |= matches!(
+            e,
+            HirScalarExpr::CallUnary {
+                func: UnaryFunc::TableFuncAgg(_),
+                ..
+            }
+        );
+    });
+    fused.then_some(value)
 }
 
 /// Returns whether `expr` contains any subquery (`HirScalarExpr::Exists` or

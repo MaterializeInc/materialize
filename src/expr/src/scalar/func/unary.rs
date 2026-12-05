@@ -424,6 +424,7 @@ derive_unary!(
     CastInt2VectorToString,
     CastRangeToString,
     TryCast(E),
+    TableFuncAgg(E),
     CeilFloat32,
     CeilFloat64,
     CeilNumeric,

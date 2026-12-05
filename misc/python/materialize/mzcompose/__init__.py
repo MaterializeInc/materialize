@@ -417,6 +417,11 @@ def get_variable_system_parameters(
             ["true", "false"],
         ),
         VariableSystemParameter(
+            "enable_fuse_table_func_aggregates",
+            "true",
+            ["true", "false"],
+        ),
+        VariableSystemParameter(
             "enable_compute_sync_mv_sink",
             "true",
             ["true", "false"],

@@ -27,6 +27,8 @@ use mz_repr::explain::ScalarOps;
 use mz_repr::{Datum, ReprColumnType, ReprScalarType, Row, RowArena, StableRow};
 use serde::{Deserialize, Serialize};
 
+use crate::plan::reduce::LirAggregateExpr;
+
 /// Scalar expressions, as appear in MFPs.
 /// This is the stable, low-level, LIR definition of scalr expressions.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -452,8 +454,8 @@ impl Interpretable for LirScalarExpr {
                 interpreter.literal(&value, col_type)
             }
             CallUnary { func, expr } => {
-                // The interpreter inspects MIR funcs. Only the cast funcs
-                // carry an expression payload, and `map_expr` converts it.
+                // The interpreter inspects MIR funcs. `map_expr` converts
+                // expression payloads.
                 let expr = expr.interpret(interpreter);
                 interpreter.unary(&func.map_expr(), expr)
             }
@@ -605,6 +607,19 @@ impl mz_expr::explain::HumanizeDisplay for LirScalarExpr {
             Literal(row, _) => {
                 // Delegate to the `HumanizedExpr<'a, _>` implementation.
                 e.child(row).fmt(f)
+            }
+            CallUnary {
+                func: UnaryFunc::TableFuncAgg(agg),
+                expr,
+            } => {
+                let aggregate = LirAggregateExpr {
+                    func: agg.aggregate.clone(),
+                    expr: agg.expr.clone(),
+                    distinct: agg.distinct,
+                };
+                let aggregate = e.mode.expr(&aggregate, None);
+                agg.fmt_with(f, aggregate, |x| e.mode.expr(x, None))?;
+                write!(f, "({})", e.child::<LirScalarExpr>(&**expr))
             }
             CallUnary { func, expr } => {
                 if let UnaryFunc::Not(_) = *func {

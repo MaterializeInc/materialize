@@ -1175,6 +1175,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_fuse_table_func_aggregates",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Whether Allow the optimizer to evaluate a scalar subquery that aggregates the output of a table function over the outer row as a scalar expression, during HIR-to-MIR lowering. is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "enable_hydration_burst",
       "typeName": "boolean",
       "default": "on",

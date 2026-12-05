@@ -1020,3 +1020,312 @@ SELECT * FROM t
 ----
 2 2
 3 3
+
+# Scalar subqueries that aggregate a table function over the outer row
+# evaluate as `table_func_agg` calls, with the results of the unfused plan.
+statement ok
+CREATE TABLE tfa (id int, data jsonb)
+
+statement ok
+INSERT INTO tfa VALUES
+  (1, NULL),
+  (2, '{"items": []}'),
+  (3, '{"items": "x"}'),
+  (4, '{"items": [1, null, {"p": null}, {"p": 1.5, "q": 9}], "tags": ["b", null, "a", "b"]}'),
+  (5, '{"items": [{"p": 2, "q": 7}, {"p": 3, "q": 7}, {"p": 0.5, "q": 1}]}'),
+  (6, '{"items": [{"p": 5e30}, {"p": 1.000000001}, {"p": -5e30}]}')
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_fuse_table_func_aggregates TO false;
+----
+COMPLETE 0
+
+statement ok
+CREATE VIEW tfa_off AS
+SELECT
+  id,
+  (SELECT sum((e->>'p')::numeric) FROM jsonb_array_elements(data->'items') e) AS s,
+  (SELECT count(*) FROM jsonb_array_elements(data->'items') e WHERE (e->>'q')::int > id) AS c,
+  (SELECT jsonb_agg(e->'p' ORDER BY o) FROM jsonb_array_elements(data->'items') WITH ORDINALITY AS x(e, o)) AS a,
+  (SELECT array_agg(DISTINCT t ORDER BY t) FROM jsonb_array_elements_text(data->'tags') t WHERE t IS NOT NULL) AS d,
+  (SELECT avg((e->>'p')::numeric) FROM jsonb_array_elements(data->'items') e) AS av,
+  (SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_each(data) AS x(k, v) WHERE jsonb_typeof(v) = 'array') AS k,
+  (SELECT jsonb_object_agg(e->>'q', e->'p') FROM jsonb_array_elements(data->'items') e WHERE e ? 'q') AS o,
+  (SELECT max(x) FROM unnest(ARRAY[id, 7 - id]) x) AS m,
+  ARRAY(SELECT jsonb_array_elements_text(data->'tags')) AS r,
+  (7 = ANY(SELECT (e->>'q')::int FROM jsonb_array_elements(data->'items') e))::text AS y,
+  (SELECT sum((SELECT count(*) FROM jsonb_object_keys(e))) FROM jsonb_array_elements(data->'items') e WHERE jsonb_typeof(e) = 'object') AS n,
+  (SELECT (SELECT count(*) FROM jsonb_array_elements(t2.data->'items') e WHERE (e->>'q')::int > tfa.id) FROM tfa t2 WHERE t2.id = tfa.id) AS l,
+  (SELECT min(k) FROM jsonb_each_text(data) AS x(k, v)) AS mn,
+  (SELECT count(DISTINCT x) FROM unnest(LIST[id % 2, 1, 1]) x) AS cd,
+  (SELECT sum(x) FROM unnest(ARRAY[id, 2]) x) AS si,
+  (0 < ALL(SELECT (e->>'q')::int FROM jsonb_array_elements(data->'items') e))::text AS al
+FROM tfa
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_fuse_table_func_aggregates TO true;
+----
+COMPLETE 0
+
+statement ok
+CREATE MATERIALIZED VIEW tfa_on AS
+SELECT
+  id,
+  (SELECT sum((e->>'p')::numeric) FROM jsonb_array_elements(data->'items') e) AS s,
+  (SELECT count(*) FROM jsonb_array_elements(data->'items') e WHERE (e->>'q')::int > id) AS c,
+  (SELECT jsonb_agg(e->'p' ORDER BY o) FROM jsonb_array_elements(data->'items') WITH ORDINALITY AS x(e, o)) AS a,
+  (SELECT array_agg(DISTINCT t ORDER BY t) FROM jsonb_array_elements_text(data->'tags') t WHERE t IS NOT NULL) AS d,
+  (SELECT avg((e->>'p')::numeric) FROM jsonb_array_elements(data->'items') e) AS av,
+  (SELECT string_agg(k, ',' ORDER BY k) FROM jsonb_each(data) AS x(k, v) WHERE jsonb_typeof(v) = 'array') AS k,
+  (SELECT jsonb_object_agg(e->>'q', e->'p') FROM jsonb_array_elements(data->'items') e WHERE e ? 'q') AS o,
+  (SELECT max(x) FROM unnest(ARRAY[id, 7 - id]) x) AS m,
+  ARRAY(SELECT jsonb_array_elements_text(data->'tags')) AS r,
+  (7 = ANY(SELECT (e->>'q')::int FROM jsonb_array_elements(data->'items') e))::text AS y,
+  (SELECT sum((SELECT count(*) FROM jsonb_object_keys(e))) FROM jsonb_array_elements(data->'items') e WHERE jsonb_typeof(e) = 'object') AS n,
+  (SELECT (SELECT count(*) FROM jsonb_array_elements(t2.data->'items') e WHERE (e->>'q')::int > tfa.id) FROM tfa t2 WHERE t2.id = tfa.id) AS l,
+  (SELECT min(k) FROM jsonb_each_text(data) AS x(k, v)) AS mn,
+  (SELECT count(DISTINCT x) FROM unnest(LIST[id % 2, 1, 1]) x) AS cd,
+  (SELECT sum(x) FROM unnest(ARRAY[id, 2]) x) AS si,
+  (0 < ALL(SELECT (e->>'q')::int FROM jsonb_array_elements(data->'items') e))::text AS al
+FROM tfa
+
+query IRITTRTTITTRITIIT
+SELECT * FROM tfa_on ORDER BY id
+----
+1  NULL  0  NULL  NULL  NULL  NULL  NULL  6  {}  false  NULL  0  NULL  1  3  true
+2  NULL  0  NULL  NULL  NULL  items  NULL  5  {}  false  NULL  0  items  2  4  true
+3  NULL  0  NULL  NULL  NULL  NULL  NULL  4  {}  false  NULL  0  items  1  5  true
+4  1.5  1  [null,null,null,1.5]  {a,b}  1.5  items,tags  {"9":1.5}  4  {a,b,b,NULL}  NULL  3  1  items  2  6  NULL
+5  5.5  2  [2,3,0.5]  NULL  1.83333333333333333333333333333333333333  items  {"1":0.5,"7":3}  5  {}  true  6  2  items  1  7  true
+6  1.000000001  0  [5000000000000000000000000000000,1.000000001,-5000000000000000000000000000000]  NULL  0.333333333666666666666666666666666666667  items  NULL  6  {}  NULL  3  0  items  2  8  NULL
+
+query I
+SELECT count(*) FROM (
+  (SELECT * FROM tfa_off EXCEPT ALL SELECT * FROM tfa_on)
+  UNION ALL
+  (SELECT * FROM tfa_on EXCEPT ALL SELECT * FROM tfa_off)
+)
+----
+0
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR MATERIALIZED VIEW tfa_on
+----
+materialize.public.tfa_on:
+  With
+    cte l0 =
+      Distinct project=[#0{data}]
+        Project (#1{data})
+          ReadStorage materialize.public.tfa
+    cte l1 =
+      Filter ("object" = jsonb_typeof(#1{value}))
+        FlatMap jsonb_array_elements((#0{data} -> "items"))
+          Get l0
+    cte l2 =
+      Distinct project=[#0]
+        Project (#1)
+          Get l1
+    cte l3 =
+      Reduce group_by=[#0] aggregates=[count(*)]
+        Project (#0)
+          FlatMap jsonb_object_keys(#0{value})
+            Get l2
+    cte l4 =
+      Union
+        Get l3
+        Map (0)
+          Union
+            Negate
+              Project (#0)
+                Get l3
+            Get l2
+    cte l5 =
+      Reduce group_by=[#0{data}] aggregates=[sum(#1{count})]
+        Project (#0{data}, #3{count})
+          Join on=(#1 = #2) type=differential
+            ArrangeBy keys=[[#1]]
+              Get l1
+            ArrangeBy keys=[[#0]]
+              Union
+                Get l4
+                Map (null)
+                  Union
+                    Negate
+                      Project (#0)
+                        Get l4
+                    Get l2
+    cte l6 =
+      Union
+        Get l5
+        Map (null)
+          Union
+            Negate
+              Project (#0{data})
+                Get l5
+            Get l0
+    cte l7 =
+      Distinct project=[#0{id}]
+        Project (#0{id})
+          ReadStorage materialize.public.tfa
+    cte l8 =
+      Project (#0{id}, #3)
+        Map (table_func_agg[count(*) over jsonb_array_elements((#0{data} -> "items")) where (text_to_integer((#2 ->> "q")) > #1{id})](row(#2{data}, #0{id})))
+          Join on=(#0{id} = #1{id}) type=differential
+            ArrangeBy keys=[[#0{id}]]
+              Get l7
+            ArrangeBy keys=[[#0{id}]]
+              Filter (#0{id}) IS NOT NULL
+                ReadStorage materialize.public.tfa
+    cte l9 =
+      Union
+        Get l8
+        Project (#0{id}, #2)
+          FlatMap guard_subquery_size(#1{count})
+            Reduce group_by=[#0{id}] aggregates=[count(*)]
+              Project (#0{id})
+                Get l8
+  Return
+    Project (#0{id}, #6..=#15, #3{sum_count}, #5, #16..=#19)
+      Map (table_func_agg[sum(text_to_numeric((#1 ->> "p"))) over jsonb_array_elements((#0{data} -> "items"))](#1{data}), table_func_agg[count(*) over jsonb_array_elements((#0{data} -> "items")) where (text_to_integer((#2 ->> "q")) > #1{id})](row(#1{data}, #0{id})), table_func_agg[jsonb_agg[order_by=[#0 asc nulls_last]](row(coalesce(jsonbable_to_jsonb((#1 -> "p")), json_null), #2)) over jsonb_array_elements[with_ordinality]((#0{data} -> "items"))](#1{data}), table_func_agg[array_agg[order_by=[#0 asc nulls_last]](distinct row(array[#1], #1)) over jsonb_array_elements_text((#0{data} -> "tags")) where (#1) IS NOT NULL](#1{data}), (#6 / bigint_to_numeric(case when (0 = table_func_agg[count(text_to_numeric((#1 ->> "p"))) over jsonb_array_elements((#0{data} -> "items"))](#1{data})) then null else table_func_agg[count(text_to_numeric((#1 ->> "p"))) over jsonb_array_elements((#0{data} -> "items"))](#1{data}) end)), table_func_agg[string_agg[order_by=[#0 asc nulls_last]](row(row(#1, ","), #1)) over jsonb_each(#0{data}) where ("array" = jsonb_typeof(#2))](#1{data}), table_func_agg[jsonb_object_agg[order_by=[]](row(row((#1 ->> "q"), coalesce(jsonbable_to_jsonb((#1 -> "p")), json_null)))) over jsonb_array_elements((#0{data} -> "items")) where (#1 ? "q")](#1{data}), table_func_agg[max(#1) over unnest_array(array[#0{id}, (7 - #0{id})])](#0{id}), (table_func_agg[array_agg[order_by=[]](row(array[#1])) over jsonb_array_elements_text((#0{data} -> "tags"))](#1{data}) || {}), boolean_to_text(table_func_agg[any((7 = text_to_integer((#1 ->> "q")))) over jsonb_array_elements((#0{data} -> "items"))](#1{data})), table_func_agg[min(#1) over jsonb_each_text(#0{data})](#1{data}), table_func_agg[count(distinct #1) over unnest_list(list[(#0{id} % 2), 1, 1])](#0{id}), table_func_agg[sum(#1) over unnest_array(array[#0{id}, 2])](#0{id}), boolean_to_text(table_func_agg[all((0 < text_to_integer((#1 ->> "q")))) over jsonb_array_elements((#0{data} -> "items"))](#1{data})))
+        Join on=(#0{id} = #4{id} AND #1{data} = #2{data}) type=delta
+          ArrangeBy keys=[[#0{id}], [#1{data}]]
+            ReadStorage materialize.public.tfa
+          ArrangeBy keys=[[#0{data}]]
+            Union
+              Get l6
+              Map (null)
+                Union
+                  Negate
+                    Project (#0{data})
+                      Get l6
+                  Get l0
+          ArrangeBy keys=[[#0{id}]]
+            Union
+              Get l9
+              Map (null)
+                Union
+                  Negate
+                    Distinct project=[#0{id}]
+                      Project (#0{id})
+                        Get l9
+                  Get l7
+
+Source materialize.public.tfa
+
+Target cluster: quickstart
+
+EOF
+
+query I
+SELECT id FROM tfa WHERE (SELECT count(*) FROM jsonb_array_elements(data->'items')) > 2 ORDER BY id
+----
+4
+5
+6
+
+query error division by zero
+SELECT (SELECT sum((e->>'q')::int / 0) FROM jsonb_array_elements(data->'items') e) FROM tfa
+
+# Fused calls over constants fold.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT (SELECT sum(x) FROM unnest(v.a) x) FROM (VALUES (ARRAY[1,2]), (ARRAY[3])) v(a)
+----
+Explained Query (fast path):
+  Constant
+    - ((3) x 2)
+
+Target cluster: quickstart
+
+EOF
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_jq TO true;
+----
+COMPLETE 0
+
+# Unfused: float sums accumulate differently in the dataflow, and constant
+# folding must not reach `jq`.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT
+  (SELECT sum((e->>'p')::float8) FROM jsonb_array_elements(data->'items') e),
+  (SELECT count(*) FROM jsonb_array_elements(data->'items') e WHERE jq(e, '.') IS NOT NULL)
+FROM tfa
+----
+Explained Query:
+  With
+    cte l0 =
+      Project (#1{data})
+        ReadStorage materialize.public.tfa
+    cte l1 =
+      Distinct project=[#0{data}]
+        Get l0
+    cte l2 =
+      FlatMap jsonb_array_elements((#0{data} -> "items"))
+        Get l1
+    cte l3 =
+      Reduce group_by=[#0{data}] aggregates=[sum(text_to_double((#1{value} ->> "p")))]
+        Get l2
+    cte l4 =
+      Union
+        Get l3
+        Map (null)
+          Union
+            Negate
+              Project (#0{data})
+                Get l3
+            Get l1
+    cte l5 =
+      Reduce group_by=[#0{data}] aggregates=[count(*)]
+        Project (#0{data})
+          Filter (jq["."](#1{value})) IS NOT NULL
+            Get l2
+    cte l6 =
+      Union
+        Get l5
+        Map (0)
+          Union
+            Negate
+              Project (#0{data})
+                Get l5
+            Get l1
+  Return
+    Project (#2{sum}, #4{count})
+      Join on=(#0{data} = #1{data} = #3{data}) type=delta
+        ArrangeBy keys=[[#0{data}]]
+          Get l0
+        ArrangeBy keys=[[#0{data}]]
+          Union
+            Get l4
+            Map (null)
+              Union
+                Negate
+                  Project (#0{data})
+                    Get l4
+                Get l1
+        ArrangeBy keys=[[#0{data}]]
+          Union
+            Get l6
+            Map (null)
+              Union
+                Negate
+                  Project (#0{data})
+                    Get l6
+                Get l1
+
+Source materialize.public.tfa
+
+Target cluster: quickstart
+
+EOF
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET enable_jq;
+----
+COMPLETE 0
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET enable_fuse_table_func_aggregates;
+----
+COMPLETE 0

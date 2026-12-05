@@ -146,6 +146,7 @@ func_name! {
     <E> CastStringToMap<E> => "cast_string_to_map",
     <E> CastStringToRange<E> => "cast_string_to_range",
     variadic::ErrorIfNull => "error_if_null",
+    <E> TableFuncAgg<E> => "table_func_agg",
     <E> TryCast<E> => "try_cast",
     variadic::And => "and",
     variadic::Coalesce => "coalesce",
