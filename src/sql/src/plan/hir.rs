@@ -776,10 +776,12 @@ impl ValueWindowFunc {
     pub fn output_sql_type(&self, input_type: SqlColumnType) -> SqlColumnType {
         match self {
             ValueWindowFunc::Lag | ValueWindowFunc::Lead => {
-                // The input is a (value, offset, default) record, so extract the type of the first arg
-                input_type.scalar_type.unwrap_record_element_type()[0]
-                    .clone()
-                    .nullable(true)
+                // The input is a (value, offset, default) record.
+                let args = input_type.scalar_type.unwrap_record_element_column_type();
+                mz_expr::AggregateFunc::lag_lead_result_type(
+                    args[0],
+                    &ReprColumnType::from(args[2]),
+                )
             }
             ValueWindowFunc::FirstValue | ValueWindowFunc::LastValue => {
                 input_type.scalar_type.nullable(true)
@@ -807,15 +809,18 @@ impl ValueWindowFunc {
     ) -> mz_expr::AggregateFunc {
         match self {
             // Lag and Lead are fundamentally the same function, just with opposite directions
+            // (`constant_args` is filled in by lowering, see `HirScalarExpr::hoist_constant_window_args`)
             ValueWindowFunc::Lag => mz_expr::AggregateFunc::LagLead {
                 order_by,
                 lag_lead: mz_expr::LagLeadType::Lag,
                 ignore_nulls,
+                constant_args: None,
             },
             ValueWindowFunc::Lead => mz_expr::AggregateFunc::LagLead {
                 order_by,
                 lag_lead: mz_expr::LagLeadType::Lead,
                 ignore_nulls,
+                constant_args: None,
             },
             ValueWindowFunc::FirstValue => mz_expr::AggregateFunc::FirstValue {
                 order_by,
