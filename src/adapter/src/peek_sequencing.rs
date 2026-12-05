@@ -17,6 +17,7 @@ use futures::StreamExt;
 use http::Uri;
 use itertools::Itertools;
 use maplit::btreemap;
+use mz_adapter_types::dyncfgs::{ENABLE_PLAN_CACHE, PLAN_CACHE_MAX_ENTRIES};
 use mz_catalog::memory::objects::Cluster;
 use mz_compute_types::ComputeInstanceId;
 use mz_controller_types::{ClusterId, ReplicaId};
@@ -53,7 +54,7 @@ use timely::progress::Antichain;
 use tracing::{Span, debug, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::catalog::{Catalog, CatalogState};
+use crate::catalog::{Catalog, CatalogState, ConnCatalog};
 use crate::command::{CatalogSnapshot, Command};
 use crate::coord;
 use crate::coord::peek::{FastPathPlan, PeekPlan, PeekResponseUnary};
@@ -68,6 +69,7 @@ use crate::optimize::dataflows::{
 };
 use crate::optimize::peek;
 use crate::peek_client::{ExecutionLogging, PeekCancelSafety, TakeOver};
+use crate::plan_cache::{OptimizedPlan, PlanCacheEntry, PlanCacheKey, PlannedStatement};
 use crate::session::{Session, TransactionOps, TransactionStatus};
 use crate::statement_logging::StatementLifecycleEvent;
 use crate::{
@@ -313,6 +315,42 @@ impl PeekClient {
         Ok(rows)
     }
 
+    /// Returns the key under which the plan cache files `stmt`, or `None` if this execution
+    /// must neither read nor fill the cache.
+    fn plan_cache_key(
+        &self,
+        session: &Session,
+        catalog: &Catalog,
+        conn_catalog: &ConnCatalog,
+        stmt: &Arc<Statement<Raw>>,
+        params: &Params,
+    ) -> Option<PlanCacheKey> {
+        if !ENABLE_PLAN_CACHE.get(catalog.system_config().dyncfgs()) {
+            return None;
+        }
+        let vars = session.vars();
+        let bypass = !matches!(&**stmt, Statement::Select(_))
+            // Planning reads the transaction's own catalog state.
+            || session.transaction().catalog_state().is_some()
+            // A name may resolve to one of the connection's temporary objects.
+            || catalog.state().has_temporary_namespace(session.conn_id())
+            // These settings change how the optimizer runs.
+            || vars.emit_plan_insights_notice()
+            || vars.enable_session_cardinality_estimates();
+        if bypass {
+            self.metrics()
+                .plan_cache
+                .with_label_values(&["bypass"])
+                .inc();
+            return None;
+        }
+        Some(conn_catalog.plan_cache_key(
+            Arc::clone(stmt),
+            params.expected_types.clone(),
+            session.transaction().cluster(),
+        ))
+    }
+
     /// This is encapsulated in an inner function so that the outer function can still do statement
     /// logging after the `?` returns of the inner function.
     ///
@@ -340,19 +378,43 @@ impl PeekClient {
         // # From handle_execute_inner
 
         let conn_catalog = catalog.for_session(session);
-        // (`resolved_ids` should be derivable from `stmt`. If `stmt` is later transformed to
-        // remove/add IDs, then `resolved_ids` should be updated to also remove/add those IDs.)
-        let (stmt, resolved_ids) = mz_sql::names::resolve(&conn_catalog, (*stmt).clone())?;
 
-        // EXPLAIN ANALYZE lowers to a SELECT over introspection, but diagnostics
-        // must remain available when query policies reject ordinary SELECTs.
-        let explain_analyze = matches!(
-            stmt,
-            Statement::ExplainAnalyzeObject(_) | Statement::ExplainAnalyzeCluster(_)
-        );
-        let pcx = session.pcx();
-        let (plan, sql_impl_ids) =
-            mz_sql::plan::plan(Some(pcx), &conn_catalog, stmt, &params, &resolved_ids)?;
+        let plan_cache_key = self.plan_cache_key(session, &catalog, &conn_catalog, &stmt, &params);
+        let cached = plan_cache_key
+            .as_ref()
+            .and_then(|key| catalog.plan_cache().get(key));
+
+        let (planned, explain_analyze) = match &cached {
+            // Only plain SELECTs are cached.
+            Some(entry) => (Arc::clone(&entry.planned), false),
+            None => {
+                // (`resolved_ids` should be derivable from `stmt`. If `stmt` is later transformed
+                // to remove/add IDs, then `resolved_ids` should be updated to also remove/add
+                // those IDs.)
+                let (stmt, resolved_ids) = mz_sql::names::resolve(&conn_catalog, (*stmt).clone())?;
+
+                // EXPLAIN ANALYZE lowers to a SELECT over introspection, but diagnostics
+                // must remain available when query policies reject ordinary SELECTs.
+                let explain_analyze = matches!(
+                    stmt,
+                    Statement::ExplainAnalyzeObject(_) | Statement::ExplainAnalyzeCluster(_)
+                );
+                let pcx = session.pcx();
+                let (plan, sql_impl_ids) =
+                    mz_sql::plan::plan(Some(pcx), &conn_catalog, stmt, &params, &resolved_ids)?;
+                let planned = PlannedStatement {
+                    plan,
+                    resolved_ids,
+                    sql_impl_ids,
+                };
+                (Arc::new(planned), explain_analyze)
+            }
+        };
+        let PlannedStatement {
+            plan,
+            resolved_ids,
+            sql_impl_ids,
+        } = &*planned;
 
         /// What do we do with the result of the select?
         enum QueryPlan<'a> {
@@ -1077,126 +1139,157 @@ impl PeekClient {
             }
         };
 
-        let stats = statistics_oracle(
-            session,
-            &source_ids,
-            &determination.timestamp_context.antichain(),
-            true,
-            catalog.system_config(),
-            &*self.storage_collections,
-        )
-        .await
-        .unwrap_or_else(|_| Box::new(EmptyStatisticsOracle));
-
-        // Generate data structures that can be moved to another task where we will perform possibly
-        // expensive optimizations.
-        let timestamp_context = determination.timestamp_context.clone();
-        let subscribe_as_of = determination.subscribe_as_of();
-        let session_meta = session.meta();
-        let now = catalog.config().now.clone();
-        let target_cluster_name = target_cluster_name.clone();
-        let needs_plan_insights = explain_ctx.needs_plan_insights();
-        let determination_for_pushdown = if matches!(explain_ctx, ExplainContext::Pushdown) {
-            // This is a hairy data structure, so avoid this clone if we are not in
-            // EXPLAIN FILTER PUSHDOWN.
-            Some(determination.clone())
-        } else {
-            None
+        // The cached plan of a statement that has no parameters and ran as a fast path.
+        let cached_fast_path = match &cached {
+            Some(entry) if entry.cluster_id == target_cluster_id => match &entry.optimized {
+                OptimizedPlan::FastPath { plan, df_meta, typ } => {
+                    Some((plan.clone(), df_meta.clone(), typ.clone()))
+                }
+            },
+            _ => None,
         };
+        let plan_cache_hit = cached_fast_path.is_some();
 
-        let span = Span::current();
+        let optimization_result =
+            'optimization: {
+                if let (Some((plan, df_meta, typ)), OptimizerInput::Select(select_plan)) =
+                    (cached_fast_path, &query_plan)
+                {
+                    break 'optimization Execution::Peek {
+                        global_lir_plan: optimize::peek::GlobalLirPlan::from_fast_path(
+                            plan, df_meta, typ,
+                        ),
+                        optimization_finished_at: (catalog.config().now)(),
+                        plan_insights_optimizer_trace: None,
+                        finishing: select_plan.finishing.clone(),
+                        copy_to: select_plan.copy_to.clone(),
+                        insights_ctx: None,
+                    };
+                }
 
-        // Prepare data for plan insights if needed
-        let catalog_for_insights = if needs_plan_insights {
-            Some(Arc::clone(&catalog))
-        } else {
-            None
-        };
-        let mut compute_instances = BTreeMap::new();
-        if needs_plan_insights {
-            for user_cluster in catalog.user_clusters() {
-                let snapshot = ComputeInstanceSnapshot::new_without_collections(user_cluster.id);
-                compute_instances.insert(user_cluster.name.clone(), snapshot);
-            }
-        }
-
-        let source_ids_for_closure = source_ids.clone();
-
-        let optimization_future: JoinHandle<Result<_, AdapterError>> = match query_plan {
-            OptimizerInput::CopyTo(select_plan, mut copy_to_ctx) => {
-                let raw_expr = select_plan.source.clone();
-
-                // COPY TO path: calculate output_batch_count and create copy_to optimizer
-                let worker_counts = cluster.replicas().map(|r| {
-                    let loc = &r.config.location;
-                    loc.workers().unwrap_or_else(|| loc.num_processes())
-                });
-                let max_worker_count = match worker_counts.max() {
-                    Some(count) => u64::cast_from(count),
-                    None => {
-                        return Err(AdapterError::NoClusterReplicasAvailable {
-                            name: cluster.name.clone(),
-                            is_managed: cluster.is_managed(),
-                        });
-                    }
-                };
-                copy_to_ctx.output_batch_count = Some(max_worker_count);
-
-                let mut optimizer = optimize::copy_to::Optimizer::new(
-                    Arc::clone(&catalog),
-                    compute_instance_snapshot,
-                    view_id,
-                    copy_to_ctx,
-                    optimizer_config,
-                    self.optimizer_metrics.clone(),
-                );
-
-                mz_ore::task::spawn_blocking(
-                    || "optimize copy-to",
-                    move || {
-                        span.in_scope(|| {
-                            let _dispatch_guard = explain_ctx.dispatch_guard();
-
-                            // COPY TO path: HIR ⇒ local MIR ⇒ resolve ⇒ global LIR.
-                            let global_lir_plan = optimize::optimize_oneshot(
-                                &mut optimizer,
-                                raw_expr.clone(),
-                                |local_mir_plan| {
-                                    local_mir_plan.resolve(
-                                        timestamp_context.clone(),
-                                        &session_meta,
-                                        stats,
-                                    )
-                                },
-                            )?;
-                            Ok(Execution::CopyToS3 {
-                                global_lir_plan,
-                                source_ids: source_ids_for_closure,
-                            })
-                        })
-                    },
+                let stats = statistics_oracle(
+                    session,
+                    &source_ids,
+                    &determination.timestamp_context.antichain(),
+                    true,
+                    catalog.system_config(),
+                    &*self.storage_collections,
                 )
-            }
-            OptimizerInput::Select(select_plan) => {
-                let select_plan = select_plan.clone();
-                let raw_expr = select_plan.source.clone();
+                .await
+                .unwrap_or_else(|_| Box::new(EmptyStatisticsOracle));
 
-                // SELECT/EXPLAIN path: create peek optimizer
-                let mut optimizer = optimize::peek::Optimizer::new(
-                    Arc::clone(&catalog),
-                    compute_instance_snapshot,
-                    select_plan.finishing.clone(),
-                    view_id,
-                    index_id,
-                    optimizer_config,
-                    self.optimizer_metrics.clone(),
-                );
+                // Generate data structures that can be moved to another task where we will perform possibly
+                // expensive optimizations.
+                let timestamp_context = determination.timestamp_context.clone();
+                let subscribe_as_of = determination.subscribe_as_of();
+                let session_meta = session.meta();
+                let now = catalog.config().now.clone();
+                let target_cluster_name = target_cluster_name.clone();
+                let needs_plan_insights = explain_ctx.needs_plan_insights();
+                let determination_for_pushdown = if matches!(explain_ctx, ExplainContext::Pushdown)
+                {
+                    // This is a hairy data structure, so avoid this clone if we are not in
+                    // EXPLAIN FILTER PUSHDOWN.
+                    Some(determination.clone())
+                } else {
+                    None
+                };
 
-                mz_ore::task::spawn_blocking(
-                    || "optimize peek",
-                    move || {
-                        fail::fail_point!("peek_before_optimize");
-                        span.in_scope(|| {
+                let span = Span::current();
+
+                // Prepare data for plan insights if needed
+                let catalog_for_insights = if needs_plan_insights {
+                    Some(Arc::clone(&catalog))
+                } else {
+                    None
+                };
+                let mut compute_instances = BTreeMap::new();
+                if needs_plan_insights {
+                    for user_cluster in catalog.user_clusters() {
+                        let snapshot =
+                            ComputeInstanceSnapshot::new_without_collections(user_cluster.id);
+                        compute_instances.insert(user_cluster.name.clone(), snapshot);
+                    }
+                }
+
+                let source_ids_for_closure = source_ids.clone();
+
+                let optimization_future: JoinHandle<Result<_, AdapterError>> =
+                    match query_plan {
+                        OptimizerInput::CopyTo(select_plan, mut copy_to_ctx) => {
+                            let raw_expr = select_plan.source.clone();
+
+                            // COPY TO path: calculate output_batch_count and create copy_to optimizer
+                            let worker_counts = cluster.replicas().map(|r| {
+                                let loc = &r.config.location;
+                                loc.workers().unwrap_or_else(|| loc.num_processes())
+                            });
+                            let max_worker_count = match worker_counts.max() {
+                                Some(count) => u64::cast_from(count),
+                                None => {
+                                    return Err(AdapterError::NoClusterReplicasAvailable {
+                                        name: cluster.name.clone(),
+                                        is_managed: cluster.is_managed(),
+                                    });
+                                }
+                            };
+                            copy_to_ctx.output_batch_count = Some(max_worker_count);
+
+                            let mut optimizer = optimize::copy_to::Optimizer::new(
+                                Arc::clone(&catalog),
+                                compute_instance_snapshot,
+                                view_id,
+                                copy_to_ctx,
+                                optimizer_config,
+                                self.optimizer_metrics.clone(),
+                            );
+
+                            mz_ore::task::spawn_blocking(
+                                || "optimize copy-to",
+                                move || {
+                                    span.in_scope(|| {
+                                        let _dispatch_guard = explain_ctx.dispatch_guard();
+
+                                        // COPY TO path: HIR ⇒ local MIR ⇒ resolve ⇒ global LIR.
+                                        let global_lir_plan = optimize::optimize_oneshot(
+                                            &mut optimizer,
+                                            raw_expr.clone(),
+                                            |local_mir_plan| {
+                                                local_mir_plan.resolve(
+                                                    timestamp_context.clone(),
+                                                    &session_meta,
+                                                    stats,
+                                                )
+                                            },
+                                        )?;
+                                        Ok(Execution::CopyToS3 {
+                                            global_lir_plan,
+                                            source_ids: source_ids_for_closure,
+                                        })
+                                    })
+                                },
+                            )
+                        }
+                        OptimizerInput::Select(select_plan) => {
+                            let select_plan = select_plan.clone();
+                            let raw_expr = select_plan.source.clone();
+
+                            // SELECT/EXPLAIN path: create peek optimizer
+                            let mut optimizer = optimize::peek::Optimizer::new(
+                                Arc::clone(&catalog),
+                                compute_instance_snapshot,
+                                select_plan.finishing.clone(),
+                                view_id,
+                                index_id,
+                                optimizer_config,
+                                self.optimizer_metrics.clone(),
+                            );
+
+                            mz_ore::task::spawn_blocking(
+                                || "optimize peek",
+                                move || {
+                                    fail::fail_point!("peek_before_optimize");
+                                    span.in_scope(|| {
                             let _dispatch_guard = explain_ctx.dispatch_guard();
 
                             // SELECT/EXPLAIN path: HIR ⇒ local MIR ⇒ resolve ⇒
@@ -1356,28 +1449,28 @@ impl PeekClient {
                                 }
                             }
                         })
-                    },
-                )
-            }
-            OptimizerInput::Subscribe(plan) => {
-                let plan = plan.clone();
-                let catalog: Arc<Catalog> = Arc::clone(&catalog);
-                let debug_name = format!("subscribe-{}", index_id);
-                let mut optimizer = optimize::subscribe::Optimizer::new(
-                    catalog,
-                    compute_instance_snapshot.clone(),
-                    view_id,
-                    index_id,
-                    plan.with_snapshot,
-                    plan.up_to,
-                    debug_name,
-                    optimizer_config,
-                    self.optimizer_metrics.clone(),
-                );
-                mz_ore::task::spawn_blocking(
-                    || "optimize subscribe",
-                    move || {
-                        span.in_scope(|| {
+                                },
+                            )
+                        }
+                        OptimizerInput::Subscribe(plan) => {
+                            let plan = plan.clone();
+                            let catalog: Arc<Catalog> = Arc::clone(&catalog);
+                            let debug_name = format!("subscribe-{}", index_id);
+                            let mut optimizer = optimize::subscribe::Optimizer::new(
+                                catalog,
+                                compute_instance_snapshot.clone(),
+                                view_id,
+                                index_id,
+                                plan.with_snapshot,
+                                plan.up_to,
+                                debug_name,
+                                optimizer_config,
+                                self.optimizer_metrics.clone(),
+                            );
+                            mz_ore::task::spawn_blocking(
+                                || "optimize subscribe",
+                                move || {
+                                    span.in_scope(|| {
                             let _dispatch_guard = explain_ctx.dispatch_guard();
 
                             let global_mir_plan = optimizer.catch_unwind_optimize(plan.clone())?;
@@ -1428,39 +1521,40 @@ impl PeekClient {
                                 optimization_finished_at,
                             })
                         })
-                    },
-                )
-            }
-        };
+                                },
+                            )
+                        }
+                    };
 
-        let mut optimization_timeout = *session.vars().statement_timeout();
-        // Timeout of 0 is equivalent to "off", meaning we will wait "forever."
-        if optimization_timeout == Duration::ZERO {
-            optimization_timeout = Duration::MAX;
-        }
-        // Note: spawn_blocking tasks cannot be cancelled, so on timeout, or when the caller drops
-        // this future because the client canceled or went away, we stop waiting but the
-        // optimization task continues running in the background until completion. See
-        // https://github.com/MaterializeInc/database-issues/issues/8644 for properly cancelling
-        // optimizer runs.
-        let optimization_wait =
-            tokio::time::timeout(optimization_timeout, optimization_future).await;
-        let optimization_result = match optimization_wait {
-            Ok(Ok(result)) => result,
-            Ok(Err(AdapterError::Optimizer(err))) => {
-                return Err(AdapterError::Internal(format!(
-                    "internal error in optimizer: {}",
-                    err
-                )));
-            }
-            Ok(Err(err)) => {
-                return Err(err);
-            }
-            Err(_elapsed) => {
-                warn!("optimize peek timed out after {:?}", optimization_timeout);
-                return Err(AdapterError::StatementTimeout);
-            }
-        };
+                let mut optimization_timeout = *session.vars().statement_timeout();
+                // Timeout of 0 is equivalent to "off", meaning we will wait "forever."
+                if optimization_timeout == Duration::ZERO {
+                    optimization_timeout = Duration::MAX;
+                }
+                // Note: spawn_blocking tasks cannot be cancelled, so on timeout, or when the caller drops
+                // this future because the client canceled or went away, we stop waiting but the
+                // optimization task continues running in the background until completion. See
+                // https://github.com/MaterializeInc/database-issues/issues/8644 for properly cancelling
+                // optimizer runs.
+                let optimization_wait =
+                    tokio::time::timeout(optimization_timeout, optimization_future).await;
+                match optimization_wait {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(AdapterError::Optimizer(err))) => {
+                        return Err(AdapterError::Internal(format!(
+                            "internal error in optimizer: {}",
+                            err
+                        )));
+                    }
+                    Ok(Err(err)) => {
+                        return Err(err);
+                    }
+                    Err(_elapsed) => {
+                        warn!("optimize peek timed out after {:?}", optimization_timeout);
+                        return Err(AdapterError::StatementTimeout);
+                    }
+                }
+            };
 
         // Log optimization finished
         if let Some(logging_id) = logging.id() {
@@ -1561,6 +1655,42 @@ impl PeekClient {
                 // The typ here was generated from the HIR SQL type and simply stored in LIR.
                 let (peek_plan, df_meta, typ) = global_lir_plan.unapply();
 
+                if let Some(key) = plan_cache_key.filter(|_| cached.is_none()) {
+                    // Nothing about the plan depends on this execution if the statement has no
+                    // parameters and no unmaterializable calls.
+                    let fast_path = match (&planned.plan, &peek_plan) {
+                        (Plan::Select(select_plan), PeekPlan::FastPath(fast_path))
+                            if params.expected_types.is_empty()
+                                && select_plan.copy_to.is_none()
+                                && !select_plan.source.contains_unmaterializable() =>
+                        {
+                            Some(fast_path)
+                        }
+                        _ => None,
+                    };
+                    let result = match fast_path {
+                        Some(fast_path) => {
+                            let entry = PlanCacheEntry {
+                                planned: Arc::clone(&planned),
+                                cluster_id: target_cluster_id,
+                                optimized: OptimizedPlan::FastPath {
+                                    plan: fast_path.clone(),
+                                    df_meta: df_meta.clone(),
+                                    typ: typ.clone(),
+                                },
+                            };
+                            let capacity =
+                                PLAN_CACHE_MAX_ENTRIES.get(catalog.system_config().dyncfgs());
+                            catalog.plan_cache().insert(key, entry, capacity);
+                            "miss"
+                        }
+                        None => "uncacheable",
+                    };
+                    self.metrics().plan_cache.with_label_values(&[result]).inc();
+                } else if plan_cache_hit {
+                    self.metrics().plan_cache.with_label_values(&["hit"]).inc();
+                }
+
                 if !explain_analyze {
                     crate::query_policy::check_query_policies(
                         &catalog,
@@ -1570,11 +1700,14 @@ impl PeekClient {
                     )?;
                 }
 
-                coord::sequencer::emit_optimizer_notices(
-                    &*catalog,
-                    session,
-                    &df_meta.optimizer_notices,
-                );
+                // The execution that planned the statement has sent its notices.
+                if !plan_cache_hit {
+                    coord::sequencer::emit_optimizer_notices(
+                        &*catalog,
+                        session,
+                        &df_meta.optimizer_notices,
+                    );
+                }
 
                 // Generate plan insights notice if needed
                 if let Some(trace) = plan_insights_optimizer_trace {

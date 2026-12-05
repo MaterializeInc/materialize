@@ -157,6 +157,11 @@ impl CoordinatorClient {
 }
 
 impl PeekClient {
+    /// The adapter's metrics.
+    pub(crate) fn metrics(&self) -> &Metrics {
+        self.coordinator_client.metrics()
+    }
+
     pub(crate) fn connection_peeks(&self) -> &Arc<ConnectionPeeks> {
         &self.connection_peeks
     }

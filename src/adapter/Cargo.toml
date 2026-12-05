@@ -31,6 +31,7 @@ imbl.workspace = true
 http.workspace = true
 ipnet.workspace = true
 itertools.workspace = true
+lru.workspace = true
 launchdarkly-server-sdk.workspace = true
 launchdarkly-sdk-transport.workspace = true
 maplit.workspace = true

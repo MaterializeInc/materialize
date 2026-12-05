@@ -445,6 +445,19 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
 }
 
 impl GlobalLirPlan {
+    /// Wraps a fast-path plan that an earlier optimization of the same statement produced.
+    pub(crate) fn from_fast_path(
+        plan: crate::coord::peek::FastPathPlan,
+        df_meta: DataflowMetainfo,
+        typ: SqlRelationType,
+    ) -> Self {
+        Self {
+            peek_plan: PeekPlan::FastPath(plan),
+            df_meta,
+            typ,
+        }
+    }
+
     /// Returns a reference to the peek plan.
     pub fn peek_plan(&self) -> &PeekPlan {
         &self.peek_plan

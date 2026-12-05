@@ -87,6 +87,7 @@ use crate::catalog::{
 use crate::config::{ScopedParameters, ScopedParametersScope};
 use crate::coord::ConnMeta;
 use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
+use crate::plan_cache::PlanCache;
 use crate::util::ResultExt;
 
 /// A manually injected audit event.
@@ -918,6 +919,8 @@ impl Catalog {
             self.shared_transient_revision
                 .store(self.transient_revision, atomic::Ordering::SeqCst);
             self.state = new_state;
+            // Cached plans were made against the previous state.
+            self.plan_cache = Arc::new(PlanCache::new());
         }
     }
 

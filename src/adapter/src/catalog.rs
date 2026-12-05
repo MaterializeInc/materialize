@@ -83,7 +83,7 @@ use mz_sql::rbac;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::user::{MZ_SYSTEM_ROLE_ID, SUPPORT_USER, SYSTEM_USER};
 use mz_sql::session::vars::SystemVars;
-use mz_sql_parser::ast::QualifiedReplica;
+use mz_sql_parser::ast::{QualifiedReplica, Raw, Statement};
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::connections::inline::{ConnectionResolver, InlinedConnection};
 use mz_transform::dataflow::DataflowMetainfo;
@@ -106,6 +106,7 @@ use crate::command::CatalogDump;
 use crate::coord::TargetCluster;
 #[cfg(test)]
 use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
+use crate::plan_cache::{PlanCache, PlanCacheKey};
 use crate::session::{Portal, PreparedStatement, Session};
 use crate::util::ResultExt;
 use crate::{AdapterError, AdapterNotice, ExecuteResponse};
@@ -164,6 +165,9 @@ pub struct Catalog {
     /// session that has observed any evidence of a catalog change is
     /// guaranteed to see the corresponding bump.
     shared_transient_revision: Arc<AtomicU64>,
+    /// The plans cached for this version of the catalog. Clones with the same
+    /// `transient_revision` share it, and a new revision starts with an empty one.
+    plan_cache: Arc<PlanCache>,
 }
 
 /// A handle for advancing the durable catalog upper off the coordinator loop.
@@ -192,11 +196,17 @@ impl Clone for Catalog {
             storage: Arc::clone(&self.storage),
             transient_revision: self.transient_revision,
             shared_transient_revision: Arc::clone(&self.shared_transient_revision),
+            plan_cache: Arc::clone(&self.plan_cache),
         }
     }
 }
 
 impl Catalog {
+    /// The plans cached for this version of the catalog.
+    pub fn plan_cache(&self) -> &PlanCache {
+        &self.plan_cache
+    }
+
     /// Set the optimized plan for the item identified by `id`.
     ///
     /// # Panics
@@ -297,6 +307,26 @@ pub struct ConnCatalog<'a> {
 impl ConnCatalog<'_> {
     pub fn conn_id(&self) -> &ConnectionId {
         &self.conn_id
+    }
+
+    /// The key under which the plan cache files `stmt`: the statement, its parameter types, and
+    /// everything planning reads from this session.
+    pub(crate) fn plan_cache_key(
+        &self,
+        stmt: Arc<Statement<Raw>>,
+        param_types: Vec<SqlScalarType>,
+        transaction_cluster: Option<ClusterId>,
+    ) -> PlanCacheKey {
+        PlanCacheKey {
+            stmt,
+            param_types,
+            database: self.database.clone(),
+            search_path: self.search_path.clone(),
+            role_id: self.role_id.clone(),
+            session_cluster: self.cluster.clone(),
+            transaction_cluster,
+            restrict_to_user_objects: self.restrict_to_user_objects,
+        }
     }
 
     pub fn state(&self) -> &CatalogState {

@@ -75,6 +75,7 @@ pub struct Metrics {
     pub pgwire_ensure_transaction_seconds: HistogramVec,
     pub catalog_snapshot_seconds: HistogramVec,
     pub catalog_snapshot_cache: IntCounterVec,
+    pub plan_cache: IntCounterVec,
     pub catalog_arc_strong_count: UIntGauge,
     pub catalog_arc_weak_count: UIntGauge,
     pub pgwire_recv_scheduling_delay_ms: HistogramVec,
@@ -293,6 +294,13 @@ impl Metrics {
                 help: "Hits and misses of the session-side catalog snapshot cache. A miss \
                        costs a Coordinator round-trip.",
                 var_labels: ["context", "result"],
+            )),
+            plan_cache: registry.register(metric!(
+                name: "mz_plan_cache_lookups_total",
+                help: "Executions of SELECT statements by what the plan cache did for them: \
+                       hit, miss (planned and stored), uncacheable (planned, nothing stored), \
+                       or bypass (the cache was not consulted).",
+                var_labels: ["result"],
             )),
             catalog_arc_strong_count: registry.register(metric!(
                 name: "mz_catalog_arc_strong_count",

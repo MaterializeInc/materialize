@@ -226,6 +226,20 @@ pub const PERSIST_FAST_PATH_ORDER: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+pub const ENABLE_PLAN_CACHE: Config<bool> = Config::new(
+    "enable_plan_cache",
+    false,
+    "Whether to cache the plans of repeated SELECT statements that run as fast-path peeks.",
+    ParameterScope::Environment,
+);
+
+pub const PLAN_CACHE_MAX_ENTRIES: Config<usize> = Config::new(
+    "plan_cache_max_entries",
+    10_000,
+    "The maximum number of statements whose plans the plan cache keeps.",
+    ParameterScope::Environment,
+);
+
 /// Whether to enforce that S3 Tables connections are in the same region as the Materialize
 /// environment.
 pub const ENABLE_S3_TABLES_REGION_CHECK: Config<bool> = Config::new(
@@ -579,6 +593,8 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&OIDC_GROUP_CLAIM)
         .add(&OIDC_GROUP_ROLE_SYNC_STRICT)
         .add(&PERSIST_FAST_PATH_ORDER)
+        .add(&ENABLE_PLAN_CACHE)
+        .add(&PLAN_CACHE_MAX_ENTRIES)
         .add(&ENABLE_S3_TABLES_REGION_CHECK)
         .add(&ENABLE_MCP_AGENT)
         .add(&ENABLE_MCP_AGENT_QUERY_TOOL)

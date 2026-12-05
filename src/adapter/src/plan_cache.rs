@@ -1,0 +1,128 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! A cache of the plans of repeated `SELECT` statements.
+//!
+//! A [`PlanCache`] belongs to one version of the catalog: the catalog installs an empty cache
+//! whenever a catalog transaction changes its state. An entry therefore only ever serves
+//! executions that plan against the catalog state the entry was planned against. What planning
+//! reads from the session is part of the [`PlanCacheKey`], so that sessions with the same
+//! planning context share entries.
+
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
+
+use lru::LruCache;
+use mz_controller_types::ClusterId;
+use mz_repr::role_id::RoleId;
+use mz_repr::{SqlRelationType, SqlScalarType};
+use mz_sql::names::{DatabaseId, ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier};
+use mz_sql::plan::Plan;
+use mz_sql_parser::ast::{Raw, Statement};
+use mz_transform::dataflow::DataflowMetainfo;
+
+use crate::coord::peek::FastPathPlan;
+
+/// The number of entries a cache keeps when its configured size is zero or unset.
+const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).expect("non-zero");
+
+/// Everything that determines the plan of a statement, apart from the catalog state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlanCacheKey {
+    /// The statement as parsed. Two texts with the same parse tree share an entry.
+    pub stmt: Arc<Statement<Raw>>,
+    /// The types of the statement's parameters.
+    pub param_types: Vec<SqlScalarType>,
+    /// The session's current database.
+    pub database: Option<DatabaseId>,
+    /// The session's search path, resolved to schemas.
+    pub search_path: Vec<(ResolvedDatabaseSpecifier, SchemaSpecifier)>,
+    /// The session's current role.
+    pub role_id: RoleId,
+    /// The value of the session's `cluster` variable.
+    pub session_cluster: String,
+    /// The cluster the session's transaction is pinned to, if any.
+    pub transaction_cluster: Option<ClusterId>,
+    /// The value of the session's `restrict_to_user_objects` variable.
+    pub restrict_to_user_objects: bool,
+}
+
+/// The result of planning a statement, up to and including HIR.
+#[derive(Debug)]
+pub struct PlannedStatement {
+    pub plan: Plan,
+    pub resolved_ids: ResolvedIds,
+    pub sql_impl_ids: ResolvedIds,
+}
+
+/// What the cache knows about a statement.
+#[derive(Debug)]
+pub struct PlanCacheEntry {
+    /// The planned statement. It contains no parameter values.
+    pub planned: Arc<PlannedStatement>,
+    /// The cluster the statement was optimized for.
+    pub cluster_id: ClusterId,
+    /// How far the cached plan goes.
+    pub optimized: OptimizedPlan,
+}
+
+/// The part of a cached plan that the optimizer produced.
+#[derive(Debug)]
+pub enum OptimizedPlan {
+    /// The statement has no parameters and no unmaterializable calls, and it runs as a fast
+    /// path. Nothing about its plan depends on the execution, so the whole plan is cached.
+    FastPath {
+        plan: FastPathPlan,
+        df_meta: DataflowMetainfo,
+        typ: SqlRelationType,
+    },
+}
+
+/// A bounded cache of plans, valid for one version of the catalog.
+pub struct PlanCache {
+    entries: Mutex<LruCache<PlanCacheKey, Arc<PlanCacheEntry>>>,
+}
+
+impl PlanCache {
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(LruCache::new(DEFAULT_CAPACITY)),
+        }
+    }
+
+    /// Returns the entry for `key`, if there is one.
+    pub fn get(&self, key: &PlanCacheKey) -> Option<Arc<PlanCacheEntry>> {
+        let mut entries = self.entries.lock().expect("lock poisoned");
+        entries.get(key).map(Arc::clone)
+    }
+
+    /// Stores `entry` under `key`, keeping at most `capacity` entries.
+    pub fn insert(&self, key: PlanCacheKey, entry: PlanCacheEntry, capacity: usize) {
+        let capacity = NonZeroUsize::new(capacity).unwrap_or(DEFAULT_CAPACITY);
+        let mut entries = self.entries.lock().expect("lock poisoned");
+        if entries.cap() != capacity {
+            entries.resize(capacity);
+        }
+        entries.put(key, Arc::new(entry));
+    }
+
+    /// The number of entries.
+    pub fn len(&self) -> usize {
+        self.entries.lock().expect("lock poisoned").len()
+    }
+}
+
+impl fmt::Debug for PlanCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlanCache")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}

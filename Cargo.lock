@@ -6303,6 +6303,7 @@ dependencies = [
  "itertools 0.15.0",
  "launchdarkly-sdk-transport",
  "launchdarkly-server-sdk",
+ "lru 0.19.2",
  "maplit",
  "mz-adapter-types",
  "mz-alloc-default",

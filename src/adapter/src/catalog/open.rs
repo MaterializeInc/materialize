@@ -71,6 +71,7 @@ use crate::AdapterError;
 use crate::catalog::migrate::{self, get_migration_version, set_migration_version};
 use crate::catalog::state::LocalExpressionCache;
 use crate::catalog::{BuiltinTableUpdate, Catalog, CatalogState, Config, is_reserved_name};
+use crate::plan_cache::PlanCache;
 
 pub struct InitializeStateResult {
     /// An initialized [`CatalogState`].
@@ -620,6 +621,7 @@ impl Catalog {
                 expr_cache_handle,
                 transient_revision: 1,
                 shared_transient_revision: Arc::new(AtomicU64::new(1)),
+                plan_cache: Arc::new(PlanCache::new()),
                 storage: Arc::new(tokio::sync::Mutex::new(storage)),
             };
 
