@@ -118,6 +118,7 @@ pub use lowering::Config as HirToMirConfig;
 pub use notice::PlanNotice;
 pub use query::{
     ExprContext, QueryContext, QueryLifetime, is_supported_collation, scalar_type_from_catalog,
+    tumble_table_factors,
 };
 pub use scope::Scope;
 pub use side_effecting_func::{SideEffectingFunc, is_side_effecting_func_name};
