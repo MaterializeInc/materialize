@@ -570,7 +570,8 @@ impl<'ast> VisitMut<'ast, Aug> for FuncRewriter<'_> {
                     }
 
                     item.relation = TableFactor::Derived {
-                        lateral: false,
+                        // Functions in FROM are implicitly lateral.
+                        lateral: true,
                         subquery: Box::new(Query {
                             ctes: mz_sql_parser::ast::CteBlock::Simple(vec![]),
                             body: mz_sql_parser::ast::SetExpr::Select(Box::new(select)),
