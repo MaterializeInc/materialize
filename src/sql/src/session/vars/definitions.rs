@@ -2201,6 +2201,12 @@ feature_flags!(
         enable_for_item_parsing: true,
     },
     {
+        name: enable_postgres_sink,
+        desc: "CREATE SINK INTO POSTGRES",
+        default: false,
+        enable_for_item_parsing: true,
+    },
+    {
         name: enable_load_generator_counter,
         desc: "Create a LOAD GENERATOR COUNTER",
         default: false,
