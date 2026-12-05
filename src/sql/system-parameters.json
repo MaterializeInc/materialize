@@ -4163,7 +4163,7 @@
       "name": "storage_rocksdb_cleanup_tries",
       "typeName": "unsigned integer",
       "default": "5",
-      "description": "How many times to try to cleanup old RocksDB DB's on disk before giving up.",
+      "description": "How many times to try to cleanup old RocksDB DB's on disk before giving up. Values below 1 are treated as 1.",
       "scope": "replica",
       "userVisible": false,
       "dyncfg": true
