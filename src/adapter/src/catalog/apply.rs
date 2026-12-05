@@ -2794,12 +2794,12 @@ impl ApplyState {
             Self::Items(updates)
                 if plan_items_in_parallel
                     && retractions.items.is_empty()
-                    && updates.iter().all(|update| {
-                        update.diff == StateDiff::Addition
-                            && matches!(
-                                &update.kind,
-                                StateUpdateKind::Item(item) if item.ephemeral_owner_session.is_none()
-                            )
+                    && updates.iter().all(|update| match &update.kind {
+                        StateUpdateKind::Item(item) => {
+                            update.diff == StateDiff::Addition
+                                && item.ephemeral_owner_session.is_none()
+                        }
+                        _ => false,
                     }) =>
             {
                 let restore = Arc::clone(&state.system_configuration);
