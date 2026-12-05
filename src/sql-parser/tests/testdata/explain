@@ -468,3 +468,59 @@ EXPLAIN OPTIMIZER TRACE FOR SUBSCRIBE t
 EXPLAIN OPTIMIZER TRACE FOR SUBSCRIBE t
 =>
 ExplainPlan(ExplainPlanStatement { stage: Some(Trace), with_options: [], format: None, explainee: Subscribe(SubscribeStatement { relation: Name(Name(UnresolvedItemName([Ident("t")]))), options: [], as_of: None, up_to: None, output: Diffs }, false) })
+
+parse-statement
+EXPLAIN EXECUTE q (1, 'a')
+----
+EXPLAIN EXECUTE q (1, 'a')
+=>
+ExplainPlan(ExplainPlanStatement { stage: None, with_options: [], format: None, explainee: Execute(ExecuteStatement { name: Ident("q"), params: [Value(Number("1")), Value(String("a"))] }, false) })
+
+parse-statement
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR EXECUTE q
+----
+EXPLAIN OPTIMIZED PLAN WITH (HUMANIZED EXPRESSIONS) AS VERBOSE TEXT FOR EXECUTE q
+=>
+ExplainPlan(ExplainPlanStatement { stage: Some(GlobalPlan), with_options: [ExplainPlanOption { name: HumanizedExpressions, value: None }], format: Some(VerboseText), explainee: Execute(ExecuteStatement { name: Ident("q"), params: [] }, false) })
+
+parse-statement
+EXPLAIN BROKEN EXECUTE q (1)
+----
+EXPLAIN BROKEN EXECUTE q (1)
+=>
+ExplainPlan(ExplainPlanStatement { stage: None, with_options: [], format: None, explainee: Execute(ExecuteStatement { name: Ident("q"), params: [Value(Number("1"))] }, true) })
+
+parse-statement
+EXPLAIN EXECUTE UNIT TEST t FOR v EXPECTED (x int4) AS (SELECT 1)
+----
+error: cannot EXPLAIN this EXECUTE statement
+EXPLAIN EXECUTE UNIT TEST t FOR v EXPECTED (x int4) AS (SELECT 1)
+        ^
+
+parse-statement
+EXPLAIN PREPARE p AS SELECT $1
+----
+EXPLAIN PREPARE p AS SELECT $1
+=>
+ExplainPlan(ExplainPlanStatement { stage: None, with_options: [], format: None, explainee: Prepare(PrepareStatement { name: Ident("p"), param_types: [], stmt: Select(SelectStatement { query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Parameter(1), alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None }), sql: "SELECT $1" }, false) })
+
+parse-statement
+EXPLAIN RAW PLAN FOR PREPARE p (int, unknown) AS SELECT $1, $2
+----
+EXPLAIN RAW PLAN FOR PREPARE p (int4, unknown) AS SELECT $1, $2
+=>
+ExplainPlan(ExplainPlanStatement { stage: Some(RawPlan), with_options: [], format: None, explainee: Prepare(PrepareStatement { name: Ident("p"), param_types: [Some(Other { name: Name(UnresolvedItemName([Ident("int4")])), typ_mod: [] }), None], stmt: Select(SelectStatement { query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Parameter(1), alias: None }, Expr { expr: Parameter(2), alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None }), sql: "SELECT $1, $2" }, false) })
+
+parse-statement
+EXPLAIN PREPARE p AS EXPLAIN SELECT 1
+----
+error: unpreparable statement
+EXPLAIN PREPARE p AS EXPLAIN SELECT 1
+                     ^
+
+parse-statement
+EXPLAIN FILTER PUSHDOWN FOR EXECUTE q (1)
+----
+EXPLAIN FILTER PUSHDOWN FOR EXECUTE q (1)
+=>
+ExplainPushdown(ExplainPushdownStatement { explainee: Execute(ExecuteStatement { name: Ident("q"), params: [Value(Number("1"))] }, false) })

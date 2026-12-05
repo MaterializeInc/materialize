@@ -44,9 +44,9 @@ use mz_storage_types::sinks::{
 use crate::ast::display::{AstDisplay, escaped_string_literal};
 use crate::ast::{
     AstInfo, CopyDirection, CopyOption, CopyOptionName, CopyRelation, CopyStatement, CopyTarget,
-    DeleteStatement, ExplainPlanStatement, ExplainStage, Explainee, Ident, InsertStatement, Query,
-    SelectStatement, SubscribeOption, SubscribeOptionName, SubscribeRelation, SubscribeStatement,
-    UpdateStatement,
+    DeleteStatement, ExplainPlanStatement, ExplainStage, Explainee, Ident, InsertStatement,
+    PrepareStatement, Query, SelectStatement, SubscribeOption, SubscribeOptionName,
+    SubscribeRelation, SubscribeStatement, UpdateStatement,
 };
 use crate::catalog::CatalogItemType;
 use crate::names::{Aug, ResolvedItemName};
@@ -875,9 +875,81 @@ fn plan_explainee(
             };
             crate::plan::Explainee::Statement(ExplaineeStatement::Subscribe { broken, plan })
         }
+        Explainee::Execute(stmt, broken) => {
+            let Plan::Execute(plan::ExecutePlan { name, params }) =
+                super::scl::plan_execute(scx, *stmt)?
+            else {
+                sql_bail!("expected ExecutePlan");
+            };
+            crate::plan::Explainee::Statement(ExplaineeStatement::Execute {
+                broken,
+                name,
+                params,
+            })
+        }
+        Explainee::Prepare(stmt, broken) => plan_explainee_prepare(scx, *stmt, broken)?,
     };
 
     Ok(explainee)
+}
+
+/// Plans `EXPLAIN PREPARE`: the statement is planned as the plan cache plans a statement with
+/// parameters, see [`plan_select_with_parameters`].
+fn plan_explainee_prepare(
+    scx: &StatementContext,
+    PrepareStatement {
+        name: _,
+        param_types,
+        stmt,
+        sql: _,
+    }: PrepareStatement<Aug>,
+    broken: bool,
+) -> Result<plan::Explainee, PlanError> {
+    // As in PREPARE, the modifiers of a declared type are ignored.
+    let declared_types = param_types
+        .iter()
+        .map(|ty| {
+            ty.as_ref()
+                .map(|ty| Ok(query::scalar_type_from_sql(scx, ty)?.without_modifiers()))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, PlanError>>()?;
+    let (stmt, resolved_ids) = crate::names::resolve(scx.catalog, *stmt)?;
+    if !matches!(stmt, mz_sql_parser::ast::Statement::Select(_)) {
+        bail_unsupported!("EXPLAIN PREPARE for a statement other than SELECT");
+    }
+    // Infers the types that the declaration leaves open, as PREPARE does.
+    let desc = super::describe(
+        scx.pcx()?,
+        scx.catalog,
+        stmt.clone(),
+        &declared_types,
+        &resolved_ids,
+    )?;
+    let Some((Plan::Select(plan), finishing, _)) = super::plan_select_with_parameters(
+        scx.pcx,
+        scx.catalog,
+        stmt,
+        &desc.param_types,
+        &resolved_ids,
+    )?
+    else {
+        bail_unsupported!(
+            "EXPLAIN PREPARE for a statement that every execution plans with its parameter values"
+        );
+    };
+    let Some(relation_desc) = desc.relation_desc else {
+        sql_bail!("expected a SELECT to describe its result");
+    };
+    Ok(plan::Explainee::Statement(
+        plan::ExplaineeStatement::Prepare {
+            broken,
+            plan,
+            finishing,
+            desc: relation_desc,
+            param_types: desc.param_types,
+        },
+    ))
 }
 
 pub fn plan_explain_plan(
@@ -985,6 +1057,12 @@ pub fn plan_explain_pushdown(
     params: &Params,
 ) -> Result<Plan, PlanError> {
     scx.require_feature_flag(&vars::ENABLE_EXPLAIN_PUSHDOWN)?;
+    if matches!(
+        statement.explainee,
+        Explainee::Execute(..) | Explainee::Prepare(..)
+    ) {
+        bail_unsupported!("EXPLAIN FILTER PUSHDOWN for EXECUTE or PREPARE");
+    }
     let explainee = plan_explainee(scx, statement.explainee, params)?;
     Ok(Plan::ExplainPushdown(ExplainPushdownPlan { explainee }))
 }

@@ -412,7 +412,7 @@ impl OptimizerTrace {
     fn collect_global_plan(&self) -> Option<DataflowDescription<OptimizedMirRelationExpr>> {
         self.0
             .downcast_ref::<PlanTrace<DataflowDescription<OptimizedMirRelationExpr>>>()
-            .and_then(|trace| trace.find(NamedPlan::Global.path()))
+            .and_then(|trace| find_last(trace, NamedPlan::Global.path()))
             .map(|entry| entry.plan)
     }
 
@@ -420,7 +420,7 @@ impl OptimizerTrace {
     fn collect_fast_path_plan(&self) -> Option<FastPathPlan> {
         self.0
             .downcast_ref::<PlanTrace<FastPathPlan>>()
-            .and_then(|trace| trace.find(NamedPlan::FastPath.path()))
+            .and_then(|trace| find_last(trace, NamedPlan::FastPath.path()))
             .map(|entry| entry.plan)
     }
 
@@ -521,12 +521,23 @@ pub struct DispatchGuard<'a> {
 pub struct TraceEntries<T>(pub Vec<TraceEntry<T>>);
 
 impl<T> TraceEntries<T> {
-    // Removes the first (and by assumption the only) trace that matches the
-    // given path from the collected trace.
+    // Removes the last trace that matches the given path from the collected
+    // trace, see `find_last`.
     pub fn remove(&mut self, path: &'static str) -> Option<TraceEntry<T>> {
-        let index = self.0.iter().position(|entry| entry.path == path);
+        let index = self.0.iter().rposition(|entry| entry.path == path);
         index.map(|index| self.0.remove(index))
     }
+}
+
+/// Returns the last entry of `trace` at `path`. A path is traced more than once when an
+/// optimization starts over, for example when a peek is optimized again with the global optimizer
+/// or with its parameter values written in, and the last run gives the plan that is used.
+fn find_last<T: Clone + 'static>(trace: &PlanTrace<T>, path: &str) -> Option<TraceEntry<T>> {
+    trace
+        .collect_as_vec()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.path == path)
 }
 
 /// Get the [`UsedIndexes`] corresponding to the given `plan_path`.
@@ -544,7 +555,7 @@ fn used_indexes_for(trace: &PlanTrace<UsedIndexes>, plan_path: &str) -> UsedInde
     };
     // Find the `TraceEntry` wrapping the `UsedIndexes` instance.
     let entry = match path {
-        Some(path) => trace.find(path.path()),
+        Some(path) => find_last(trace, path.path()),
         None => None,
     };
     // Either return the `UsedIndexes` wrapped by the found entry or a

@@ -2036,7 +2036,9 @@ impl Coordinator {
                     self.explain_create_index(ctx, plan).await;
                 }
                 stmt @ (plan::ExplaineeStatement::Select { .. }
-                | plan::ExplaineeStatement::Subscribe { .. }) => {
+                | plan::ExplaineeStatement::Subscribe { .. }
+                | plan::ExplaineeStatement::Execute { .. }
+                | plan::ExplaineeStatement::Prepare { .. }) => {
                     let msg = format!(
                         "EXPLAIN of a {} reached the coordinator despite frontend routing",
                         plan::ExplaineeStatementKind::from(stmt)

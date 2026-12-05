@@ -9441,6 +9441,23 @@ impl<'a> Parser<'a> {
                     _ => panic!("Unexpected statement type return after parsing"),
                 };
                 Explainee::Subscribe(Box::new(stmt), broken)
+            } else if self.peek_keyword(EXECUTE) {
+                // Parse: `BROKEN? EXECUTE name [(param, ...)]`
+                let pos = self.peek_pos();
+                let _ = self.parse_keyword(EXECUTE); // consume EXECUTE token
+                let stmt = match self.parse_execute()? {
+                    Statement::Execute(stmt) => stmt,
+                    _ => return parser_err!(self, pos, "cannot EXPLAIN this EXECUTE statement"),
+                };
+                Explainee::Execute(Box::new(stmt), broken)
+            } else if self.peek_keyword(PREPARE) {
+                // Parse: `BROKEN? PREPARE name [(type, ...)] AS statement`
+                let _ = self.parse_keyword(PREPARE); // consume PREPARE token
+                let stmt = match self.parse_prepare().map_err(|e| e.error)? {
+                    Statement::Prepare(stmt) => stmt,
+                    _ => panic!("Unexpected statement type return after parsing"),
+                };
+                Explainee::Prepare(Box::new(stmt), broken)
             } else {
                 // Parse: `BROKEN? query`
                 let query = self.parse_select_statement()?;

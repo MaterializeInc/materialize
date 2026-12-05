@@ -18,8 +18,7 @@ use http::Uri;
 use itertools::Itertools;
 use maplit::btreemap;
 use mz_adapter_types::dyncfgs::{
-    ENABLE_PLAN_CACHE, PLAN_CACHE_LOOKUP_TEMPLATES, PLAN_CACHE_MAX_ENTRIES,
-    PLAN_CACHE_SERVE_SLOW_PATH,
+    PLAN_CACHE_LOOKUP_TEMPLATES, PLAN_CACHE_MAX_ENTRIES, PLAN_CACHE_SERVE_SLOW_PATH,
 };
 use mz_catalog::memory::objects::Cluster;
 use mz_compute_types::ComputeInstanceId;
@@ -72,13 +71,18 @@ use crate::optimize::dataflows::{
 };
 use crate::optimize::peek;
 use crate::peek_client::{ExecutionLogging, PeekCancelSafety, TakeOver};
-use crate::plan_cache::{PlanCache, PlanCacheEntry, PlanCacheKey, PlannedStatement};
+use crate::plan_cache::{
+    PlanCache, PlanCacheBypass, PlanCacheEntry, PlanCacheKey, PlanCacheUpdate, PlannedStatement,
+    final_plan_uncacheable,
+};
 use crate::session::{Session, TransactionOps, TransactionStatus};
 use crate::statement_logging::StatementLifecycleEvent;
 use crate::{
     AdapterError, AdapterNotice, CollectionIdBundle, ExecuteResponse, PeekClient, ReadHolds,
     TimelineContext, TimestampContext, TimestampProvider, optimize,
 };
+
+mod explain_prepared;
 
 impl PeekClient {
     /// Attempt to sequence a peek from the session task.
@@ -156,7 +160,9 @@ impl PeekClient {
                     // do.
                     match &explain_stmt.explainee {
                         mz_sql_parser::ast::Explainee::Select(..)
-                        | mz_sql_parser::ast::Explainee::Subscribe(..) => {}
+                        | mz_sql_parser::ast::Explainee::Subscribe(..)
+                        | mz_sql_parser::ast::Explainee::Execute(..)
+                        | mz_sql_parser::ast::Explainee::Prepare(..) => {}
                         _ => {
                             debug!(
                                 "Bailing out from try_peek, because EXPLAIN is not for a SELECT or SUBSCRIBE"
@@ -327,27 +333,17 @@ impl PeekClient {
         stmt: &Arc<Statement<Raw>>,
         params: &Params,
     ) -> Option<PlanCacheKey> {
-        if !ENABLE_PLAN_CACHE.get(catalog.system_config().dyncfgs()) {
-            return None;
+        match PlanCache::key_for_execution(catalog, session, stmt, params) {
+            Ok(key) => Some(key),
+            Err(PlanCacheBypass::Disabled) => None,
+            Err(_) => {
+                self.metrics()
+                    .plan_cache
+                    .with_label_values(&["bypass"])
+                    .inc();
+                None
+            }
         }
-        let vars = session.vars();
-        // These settings change how the optimizer runs. And an `EXECUTE` argument of another type
-        // than its parameter needs a cast that only binding the value into the HIR inserts.
-        let key = if vars.emit_plan_insights_notice()
-            || vars.enable_session_cardinality_estimates()
-            || params.execute_types != params.expected_types
-        {
-            None
-        } else {
-            PlanCache::key_for(catalog, session, stmt, &params.expected_types)
-        };
-        if key.is_none() {
-            self.metrics()
-                .plan_cache
-                .with_label_values(&["bypass"])
-                .inc();
-        }
-        key
     }
 
     /// This is encapsulated in an inner function so that the outer function can still do statement
@@ -374,14 +370,39 @@ impl PeekClient {
             }
         };
 
+        // `EXPLAIN ... FOR EXECUTE` continues as the execution of the prepared statement.
+        let is_explain_execute = matches!(
+            &*stmt,
+            Statement::ExplainPlan(mz_sql_parser::ast::ExplainPlanStatement {
+                explainee: mz_sql_parser::ast::Explainee::Execute(..),
+                ..
+            })
+        );
+        let (stmt, params, explain_execute) = if is_explain_execute {
+            let (stmt, params, explain) = Self::unroll_explain_execute(session, &catalog, &stmt)?;
+            (stmt, params, Some(explain))
+        } else {
+            (stmt, params, None)
+        };
+
         // # From handle_execute_inner
 
         let conn_catalog = catalog.for_session(session);
 
-        let plan_cache_key = self.plan_cache_key(session, &catalog, &stmt, &params);
-        let cached = plan_cache_key
-            .as_ref()
-            .and_then(|key| catalog.plan_cache().get(key));
+        let (plan_cache_key, plan_cache_bypass) = match &explain_execute {
+            Some(explain) => match explain.plan_cache_key(&catalog, session, &stmt, &params) {
+                Ok(key) => (Some(key), None),
+                Err(bypass) => (None, Some(bypass)),
+            },
+            None => (self.plan_cache_key(session, &catalog, &stmt, &params), None),
+        };
+        let cached = plan_cache_key.as_ref().and_then(|key| {
+            if explain_execute.is_some() {
+                catalog.plan_cache().peek(key)
+            } else {
+                catalog.plan_cache().get(key)
+            }
+        });
         // A statement that the cache has declined is planned as if there were no cache.
         let declined = matches!(cached.as_deref(), Some(PlanCacheEntry::Declined));
         if declined {
@@ -459,6 +480,14 @@ impl PeekClient {
             resolved_ids,
             sql_impl_ids,
         } = &*planned;
+        let explained_plan;
+        let plan = match &explain_execute {
+            Some(explain) => {
+                explained_plan = explain.explain_plan(plan)?;
+                &explained_plan
+            }
+            None => plan,
+        };
 
         /// What do we do with the result of the select?
         enum QueryPlan<'a> {
@@ -648,6 +677,15 @@ impl PeekClient {
                     QueryPlan::ExplainTimestamp(explain_timestamp_plan),
                     ExplainContext::Timestamp,
                 )
+            }
+            Plan::ExplainPlan(plan::ExplainPlanPlan {
+                explainee: Explainee::Statement(ExplaineeStatement::Prepare { .. }),
+                ..
+            }) => {
+                return self
+                    .explain_prepare(session, &catalog, &stmt, plan, resolved_ids, sql_impl_ids)
+                    .await
+                    .map(Some);
             }
             Plan::ExplainPlan(plan::ExplainPlanPlan {
                 stage,
@@ -1224,6 +1262,11 @@ impl PeekClient {
         };
         let served_by_template = cached_fast_path.is_some()
             && matches!(cached.as_deref(), Some(PlanCacheEntry::Local { .. }));
+        if let Some(explain) = &explain_execute
+            && plan_cache_hit
+        {
+            explain.check_stage_on_hit(cached_fast_path.is_some())?;
+        }
 
         /// What the optimizer of a `SELECT` starts from.
         enum LocalPlanInput {
@@ -1267,6 +1310,25 @@ impl PeekClient {
                 if let (Some((plan, df_meta, typ)), OptimizerInput::Select(select_plan)) =
                     (cached_fast_path, &query_plan)
                 {
+                    if let ExplainContext::Plan(explain_ctx) = explain_ctx {
+                        let optimizer = optimize::peek::Optimizer::new(
+                            Arc::clone(&catalog),
+                            compute_instance_snapshot,
+                            select_plan.finishing.clone(),
+                            view_id,
+                            index_id,
+                            optimizer_config,
+                            self.optimizer_metrics.clone(),
+                        );
+                        break 'optimization explain_prepared::explain_cached_final_plan(
+                            optimizer,
+                            explain_ctx,
+                            &select_plan.source,
+                            &plan,
+                            df_meta,
+                            &typ,
+                        );
+                    }
                     break 'optimization Execution::Peek {
                         local_mir_plan: None,
                         lookup_template: None,
@@ -1417,6 +1479,17 @@ impl PeekClient {
                             let mut new_local_plan = None;
                             let mut new_lookup_template = None;
                             let mut plan_cache_declined = false;
+                            if let (
+                                ExplainContext::Plan(_),
+                                LocalPlanInput::Parameterized {
+                                    cached: Some(cached),
+                                    ..
+                                },
+                            ) = (&explain_ctx, &local_plan_input)
+                            {
+                                // An EXPLAIN shows the cached plans that the execution uses.
+                                optimizer.trace_cached_plans(&raw_expr, Some(&**cached), None);
+                            }
                             let global_lir_plan_result = match local_plan_input {
                                 LocalPlanInput::Hir => optimize::optimize_oneshot(
                                     &mut optimizer,
@@ -1521,6 +1594,7 @@ impl PeekClient {
                                             explain_ctx,
                                             optimizer,
                                             insights_ctx: None,
+                                            facts: Default::default(),
                                         })
                                     } else {
                                         Err(err)
@@ -1540,13 +1614,18 @@ impl PeekClient {
                                     ))
                                 }
                                 ExplainContext::Plan(explain_ctx) => {
-                                    let (_, df_meta, _) = global_lir_plan.unapply();
+                                    let (peek_plan, df_meta, _) = global_lir_plan.unapply();
                                     let insights_ctx = create_insights_ctx(&optimizer, false);
                                     Ok(Execution::ExplainPlan {
                                         df_meta,
                                         explain_ctx,
                                         optimizer,
                                         insights_ctx,
+                                        facts: explain_prepared::OptimizationFacts {
+                                            declined: plan_cache_declined,
+                                            made_local_plan: new_local_plan.is_some(),
+                                            fast_path: matches!(peek_plan, PeekPlan::FastPath(_)),
+                                        },
                                     })
                                 }
                                 ExplainContext::None => Ok(Execution::Peek {
@@ -1729,8 +1808,9 @@ impl PeekClient {
                 explain_ctx,
                 optimizer,
                 insights_ctx,
+                facts,
             } => {
-                let rows = explain_plan_inner(
+                let mut rows = explain_plan_inner(
                     session,
                     &catalog,
                     df_meta,
@@ -1739,6 +1819,30 @@ impl PeekClient {
                     insights_ctx,
                 )
                 .await?;
+                if let Some(explain) = &explain_execute {
+                    // What the execution would do with the cache, decided as in the
+                    // `Execution::Peek` arm below.
+                    let uncacheable = final_plan_uncacheable(
+                        &planned.plan,
+                        facts.fast_path,
+                        &params.expected_types,
+                    );
+                    let update = PlanCacheUpdate::decide(
+                        declined_now || facts.declined,
+                        cached.is_some(),
+                        parameterized_finishing.is_some() && facts.made_local_plan,
+                        uncacheable.is_none(),
+                    );
+                    let line = explain_prepared::plan_cache_line_for_execute(
+                        plan_cache_bypass,
+                        declined,
+                        cached.as_deref(),
+                        plan_cache_hit,
+                        update,
+                        uncacheable,
+                    );
+                    rows = explain.footer(rows, line);
+                }
 
                 Ok(Some(ExecuteResponse::SendingRowsImmediate {
                     rows: Box::new(rows.into_row_iter()),
@@ -1813,53 +1917,58 @@ impl PeekClient {
 
                 if let Some(key) = plan_cache_key {
                     let dyncfgs = catalog.system_config().dyncfgs();
-                    let new_entry = if declined_now || plan_cache_declined {
-                        // This execution was planned with its values written in, and so will
-                        // the next ones be.
-                        Some(PlanCacheEntry::Declined)
-                    } else if cached.is_some() {
-                        None
-                    } else if let (Some(finishing), Some(local_mir_plan)) =
-                        (parameterized_finishing, local_mir_plan)
-                    {
-                        Some(PlanCacheEntry::Local {
-                            planned: Arc::clone(&planned),
-                            cluster_id: target_cluster_id,
-                            finishing,
-                            local_mir_plan: Arc::new(local_mir_plan),
-                            lookup: lookup_template,
-                        })
-                    } else if let (Plan::Select(select_plan), PeekPlan::FastPath(fast_path)) =
-                        (&planned.plan, &peek_plan)
-                        && params.expected_types.is_empty()
-                        && select_plan.copy_to.is_none()
-                        && !execution_specific
-                    {
-                        // Nothing about the plan depends on this execution if the statement has
-                        // no parameters, and neither it nor a view it reads calls an
-                        // unmaterializable function.
-                        Some(PlanCacheEntry::FastPath {
-                            planned: Arc::clone(&planned),
-                            cluster_id: target_cluster_id,
-                            plan: fast_path.clone(),
-                            df_meta: df_meta.clone(),
-                            typ: typ.clone(),
-                        })
-                    } else {
-                        None
-                    };
-                    let result = match (&new_entry, plan_cache_hit) {
-                        (Some(PlanCacheEntry::Declined), _) => "declined",
-                        (Some(_), _) => "miss",
-                        (None, true) if served_by_template => "template",
-                        (None, true) => "hit",
-                        (None, false) => "uncacheable",
-                    };
+                    let update = PlanCacheUpdate::decide(
+                        declined_now || plan_cache_declined,
+                        cached.is_some(),
+                        parameterized_finishing.is_some() && local_mir_plan.is_some(),
+                        // A view that the statement reads may call an unmaterializable function,
+                        // which only the optimizer sees.
+                        !execution_specific
+                            && final_plan_uncacheable(
+                                &planned.plan,
+                                matches!(peek_plan, PeekPlan::FastPath(_)),
+                                &params.expected_types,
+                            )
+                            .is_none(),
+                    );
+                    let new_entry =
+                        match (update, parameterized_finishing, local_mir_plan, &peek_plan) {
+                            (PlanCacheUpdate::Decline, ..) => Some(PlanCacheEntry::Declined),
+                            (
+                                PlanCacheUpdate::StoreLocalPlan,
+                                Some(finishing),
+                                Some(local_mir_plan),
+                                _,
+                            ) => Some(PlanCacheEntry::Local {
+                                planned: Arc::clone(&planned),
+                                cluster_id: target_cluster_id,
+                                finishing,
+                                local_mir_plan: Arc::new(local_mir_plan),
+                                lookup: lookup_template,
+                            }),
+                            (PlanCacheUpdate::StoreFinalPlan, _, _, PeekPlan::FastPath(plan)) => {
+                                Some(PlanCacheEntry::FastPath {
+                                    planned: Arc::clone(&planned),
+                                    cluster_id: target_cluster_id,
+                                    plan: plan.clone(),
+                                    df_meta: df_meta.clone(),
+                                    typ: typ.clone(),
+                                })
+                            }
+                            _ => None,
+                        };
                     if let Some(entry) = new_entry {
                         let capacity = PLAN_CACHE_MAX_ENTRIES.get(dyncfgs);
                         catalog.plan_cache().insert(key, entry, capacity);
                     }
-                    self.metrics().plan_cache.with_label_values(&[result]).inc();
+                    self.metrics()
+                        .plan_cache
+                        .with_label_values(&[if served_by_template {
+                            "template"
+                        } else {
+                            update.metric_label(plan_cache_hit)
+                        }])
+                        .inc();
                 }
 
                 if !explain_analyze {
@@ -2405,6 +2514,8 @@ enum Execution {
         explain_ctx: ExplainPlanContext,
         optimizer: optimize::peek::Optimizer,
         insights_ctx: Option<Box<PlanInsightsContext>>,
+        /// What an `EXPLAIN EXECUTE` says about the plan cache needs these.
+        facts: explain_prepared::OptimizationFacts,
     },
     ExplainSubscribe {
         df_meta: DataflowMetainfo,

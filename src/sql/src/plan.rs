@@ -1158,6 +1158,25 @@ pub enum ExplaineeStatement {
         broken: bool,
         plan: plan::SubscribePlan,
     },
+    /// The object to be explained is the execution of the prepared statement `name` with the
+    /// parameter values `params`.
+    Execute {
+        /// Broken flag (see [`ExplaineeStatement::broken()`]).
+        broken: bool,
+        name: String,
+        params: Params,
+    },
+    /// The object to be explained is the preparation of a SELECT statement with parameters of
+    /// the types `param_types`. As for [`statement::plan_select_with_parameters`], `plan` keeps
+    /// the parameters, and `finishing` holds the limit and the offset that `plan` lacks.
+    Prepare {
+        /// Broken flag (see [`ExplaineeStatement::broken()`]).
+        broken: bool,
+        plan: plan::SelectPlan,
+        finishing: statement::ParameterizedFinishing,
+        desc: RelationDesc,
+        param_types: Vec<SqlScalarType>,
+    },
 }
 
 impl ExplaineeStatement {
@@ -1168,6 +1187,9 @@ impl ExplaineeStatement {
             Self::CreateMaterializedView { plan, .. } => plan.materialized_view.expr.depends_on(),
             Self::CreateIndex { plan, .. } => btreeset! {plan.index.on},
             Self::Subscribe { plan, .. } => plan.from.depends_on(),
+            // What the prepared statement reads is known once it is looked up in the session.
+            Self::Execute { .. } => BTreeSet::new(),
+            Self::Prepare { plan, .. } => plan.source.depends_on(),
         }
     }
 
@@ -1188,6 +1210,8 @@ impl ExplaineeStatement {
             Self::CreateMaterializedView { broken, .. } => *broken,
             Self::CreateIndex { broken, .. } => *broken,
             Self::Subscribe { broken, .. } => *broken,
+            Self::Execute { broken, .. } => *broken,
+            Self::Prepare { broken, .. } => *broken,
         }
     }
 }
@@ -1203,6 +1227,9 @@ impl ExplaineeStatementKind {
             // SUBSCRIBE doesn't support RAW, DECORRELATED, or LOCAL stages because
             // it takes MIR directly rather than going through HIR lowering.
             Self::Subscribe => ![RawPlan, DecorrelatedPlan, LocalPlan].contains(stage),
+            Self::Execute => true,
+            // The optimized plans depend on the parameter values.
+            Self::Prepare => [RawPlan, DecorrelatedPlan, LocalPlan, Trace].contains(stage),
         }
     }
 }
@@ -1215,6 +1242,8 @@ impl std::fmt::Display for ExplaineeStatementKind {
             Self::CreateMaterializedView => write!(f, "CREATE MATERIALIZED VIEW"),
             Self::CreateIndex => write!(f, "CREATE INDEX"),
             Self::Subscribe => write!(f, "SUBSCRIBE"),
+            Self::Execute => write!(f, "EXECUTE"),
+            Self::Prepare => write!(f, "PREPARE"),
         }
     }
 }

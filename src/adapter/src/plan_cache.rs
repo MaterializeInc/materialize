@@ -24,7 +24,7 @@ use mz_controller_types::ClusterId;
 use mz_repr::role_id::RoleId;
 use mz_repr::{SqlRelationType, SqlScalarType};
 use mz_sql::names::{DatabaseId, ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier};
-use mz_sql::plan::{ParameterizedFinishing, Plan, StatementDesc};
+use mz_sql::plan::{ParameterizedFinishing, Params, Plan, StatementDesc};
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_transform::dataflow::DataflowMetainfo;
@@ -112,6 +112,116 @@ impl fmt::Debug for PlanCacheEntry {
     }
 }
 
+/// Why an execution neither reads nor fills the plan cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanCacheBypass {
+    Disabled,
+    NotSelect,
+    DdlTransaction,
+    TemporaryObjects,
+    /// A session variable, named here, that changes how the optimizer runs is on.
+    SessionSetting(&'static str),
+    ArgumentCast,
+    /// The options of an `EXPLAIN` change how the statement is optimized. Executions have no
+    /// such options, so the cache holds no plan for them.
+    ExplainOptions,
+}
+
+impl fmt::Display for PlanCacheBypass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanCacheBypass::Disabled => write!(f, "enable_plan_cache is off"),
+            PlanCacheBypass::NotSelect => write!(f, "only SELECT statements are cached"),
+            PlanCacheBypass::DdlTransaction => write!(f, "the transaction contains DDL"),
+            PlanCacheBypass::TemporaryObjects => write!(f, "the session has temporary objects"),
+            PlanCacheBypass::SessionSetting(name) => write!(f, "{name} is on"),
+            PlanCacheBypass::ArgumentCast => {
+                write!(f, "an EXECUTE argument needs a cast to its parameter type")
+            }
+            PlanCacheBypass::ExplainOptions => {
+                write!(
+                    f,
+                    "the EXPLAIN options change how the statement is optimized"
+                )
+            }
+        }
+    }
+}
+
+/// What an execution that has a key does to the cache once its statement is optimized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanCacheUpdate {
+    /// Store [`PlanCacheEntry::Declined`].
+    Decline,
+    /// Store the local plan with parameters that the execution made.
+    StoreLocalPlan,
+    /// Store the execution's final plan.
+    StoreFinalPlan,
+    Keep,
+}
+
+impl PlanCacheUpdate {
+    /// `declined` is whether the execution was planned with its values written in after its plan
+    /// without them could not be used, `had_entry` whether the cache had an entry for the key,
+    /// `made_local_plan` whether the execution made a local plan with parameters, and
+    /// `final_plan_cacheable` whether [`final_plan_uncacheable`] has no objection.
+    pub fn decide(
+        declined: bool,
+        had_entry: bool,
+        made_local_plan: bool,
+        final_plan_cacheable: bool,
+    ) -> Self {
+        if declined {
+            // This execution was planned with its values written in, and so will the next ones be.
+            PlanCacheUpdate::Decline
+        } else if had_entry {
+            PlanCacheUpdate::Keep
+        } else if made_local_plan {
+            PlanCacheUpdate::StoreLocalPlan
+        } else if final_plan_cacheable {
+            PlanCacheUpdate::StoreFinalPlan
+        } else {
+            PlanCacheUpdate::Keep
+        }
+    }
+
+    /// The label under which the plan cache metric counts the execution. `hit` is whether the
+    /// execution used an entry.
+    pub fn metric_label(self, hit: bool) -> &'static str {
+        match (self, hit) {
+            (PlanCacheUpdate::Decline, _) => "declined",
+            (PlanCacheUpdate::StoreLocalPlan | PlanCacheUpdate::StoreFinalPlan, _) => "miss",
+            (PlanCacheUpdate::Keep, true) => "hit",
+            (PlanCacheUpdate::Keep, false) => "uncacheable",
+        }
+    }
+}
+
+/// Why the final plan of an execution of `plan` cannot be cached, if it cannot. `fast_path` is
+/// whether the final plan is a fast path, and `param_types` are the statement's parameter types.
+pub fn final_plan_uncacheable(
+    plan: &Plan,
+    fast_path: bool,
+    param_types: &[SqlScalarType],
+) -> Option<&'static str> {
+    let Plan::Select(select_plan) = plan else {
+        return Some("only SELECT statements are cached");
+    };
+    if !fast_path {
+        Some("the plan is not a fast path")
+    } else if !param_types.is_empty() {
+        Some("the statement has parameters")
+    } else if select_plan.copy_to.is_some() {
+        Some("COPY TO is not cached")
+    } else if select_plan.source.contains_unmaterializable() {
+        // Nothing about the plan depends on the execution if the statement has no parameters and
+        // no unmaterializable calls.
+        Some("the statement calls a function whose value depends on the execution")
+    } else {
+        None
+    }
+}
+
 /// A bounded cache of plans and statement descriptions, valid for one version of the catalog.
 pub struct PlanCache {
     entries: Mutex<LruCache<PlanCacheKey, Arc<PlanCacheEntry>>>,
@@ -134,21 +244,64 @@ impl PlanCache {
         stmt: &Arc<Statement<Raw>>,
         param_types: &[SqlScalarType],
     ) -> Option<PlanCacheKey> {
+        Self::check_key(catalog, session, stmt, param_types).ok()
+    }
+
+    /// Like [`Self::key_for`], but says why there is no key.
+    pub fn check_key(
+        catalog: &Catalog,
+        session: &Session,
+        stmt: &Arc<Statement<Raw>>,
+        param_types: &[SqlScalarType],
+    ) -> Result<PlanCacheKey, PlanCacheBypass> {
         if !mz_adapter_types::dyncfgs::ENABLE_PLAN_CACHE.get(catalog.system_config().dyncfgs()) {
-            return None;
+            return Err(PlanCacheBypass::Disabled);
         }
-        let cacheable = matches!(&**stmt, Statement::Select(_))
-            // Planning reads the transaction's own catalog state.
-            && session.transaction().catalog_state().is_none()
-            // A name may resolve to one of the connection's temporary objects.
-            && !catalog.state().has_temporary_namespace(session.conn_id());
-        cacheable.then(|| {
-            catalog.for_session(session).plan_cache_key(
-                session,
-                Arc::clone(stmt),
-                param_types.to_vec(),
-            )
-        })
+        if !matches!(&**stmt, Statement::Select(_)) {
+            return Err(PlanCacheBypass::NotSelect);
+        }
+        // Planning reads the transaction's own catalog state.
+        if session.transaction().catalog_state().is_some() {
+            return Err(PlanCacheBypass::DdlTransaction);
+        }
+        // A name may resolve to one of the connection's temporary objects.
+        if catalog.state().has_temporary_namespace(session.conn_id()) {
+            return Err(PlanCacheBypass::TemporaryObjects);
+        }
+        Ok(catalog.for_session(session).plan_cache_key(
+            session,
+            Arc::clone(stmt),
+            param_types.to_vec(),
+        ))
+    }
+
+    /// Returns the key under which an execution of `stmt` with `params` reads and fills the
+    /// cache, or why it does neither.
+    pub fn key_for_execution(
+        catalog: &Catalog,
+        session: &Session,
+        stmt: &Arc<Statement<Raw>>,
+        params: &Params,
+    ) -> Result<PlanCacheKey, PlanCacheBypass> {
+        if !mz_adapter_types::dyncfgs::ENABLE_PLAN_CACHE.get(catalog.system_config().dyncfgs()) {
+            return Err(PlanCacheBypass::Disabled);
+        }
+        let vars = session.vars();
+        // These settings change how the optimizer runs.
+        if vars.emit_plan_insights_notice() {
+            return Err(PlanCacheBypass::SessionSetting("emit_plan_insights_notice"));
+        }
+        if vars.enable_session_cardinality_estimates() {
+            return Err(PlanCacheBypass::SessionSetting(
+                "enable_session_cardinality_estimates",
+            ));
+        }
+        // An `EXECUTE` argument of another type than its parameter needs a cast that only binding
+        // the value into the HIR inserts.
+        if params.execute_types != params.expected_types {
+            return Err(PlanCacheBypass::ArgumentCast);
+        }
+        Self::check_key(catalog, session, stmt, &params.expected_types)
     }
 
     /// Returns the description of the statement filed under `key`, if the cache has it.
@@ -171,6 +324,12 @@ impl PlanCache {
     pub fn get(&self, key: &PlanCacheKey) -> Option<Arc<PlanCacheEntry>> {
         let mut entries = self.entries.lock().expect("lock poisoned");
         entries.get(key).map(Arc::clone)
+    }
+
+    /// Returns the entry for `key`, if there is one, without making it the most recently used.
+    pub fn peek(&self, key: &PlanCacheKey) -> Option<Arc<PlanCacheEntry>> {
+        let entries = self.entries.lock().expect("lock poisoned");
+        entries.peek(key).map(Arc::clone)
     }
 
     /// Stores `entry` under `key`, keeping at most `capacity` entries.

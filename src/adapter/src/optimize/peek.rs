@@ -189,13 +189,10 @@ impl Optimizer {
     > {
         let new_local_mir_plan = match local_mir_plan {
             Some(_) => None,
-            None => {
-                let plan = self.catch_unwind_optimize(raw_expr.clone())?;
-                if plan.may_differ_from_plan_with_values(&raw_expr.parameters()?) {
-                    return Ok(None);
-                }
-                Some(plan)
-            }
+            None => match self.local_plan_with_parameters(raw_expr)? {
+                Some(plan) => Some(plan),
+                None => return Ok(None),
+            },
         };
         let Some(local_mir_plan) = local_mir_plan.or(new_local_mir_plan.as_ref()) else {
             return Err(OptimizerError::Internal("no local plan".into()));
@@ -241,6 +238,65 @@ impl Optimizer {
             new_local_mir_plan,
             new_lookup_template,
         )))
+    }
+
+    /// Runs the local stage on `raw_expr` with its parameters, of the types `param_types`, kept
+    /// in the plan, as an execution does that has no cached plan for the statement. Returns
+    /// `None` if the result cannot be used, see [`Self::optimize_with_parameters`].
+    pub(crate) fn optimize_local_with_parameters(
+        &mut self,
+        raw_expr: &HirRelationExpr,
+        param_types: &[SqlScalarType],
+    ) -> Result<Option<LocalMirPlan>, OptimizerError> {
+        self.param_types = param_types
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (i + 1, ty.clone()))
+            .collect();
+        let plan = self.local_plan_with_parameters(raw_expr);
+        self.param_types.clear();
+        plan
+    }
+
+    /// [`Self::optimize_local_with_parameters`] with the parameter types in `self.param_types`.
+    fn local_plan_with_parameters(
+        &mut self,
+        raw_expr: &HirRelationExpr,
+    ) -> Result<Option<LocalMirPlan>, OptimizerError> {
+        let plan = self.catch_unwind_optimize(raw_expr.clone())?;
+        if plan.may_differ_from_plan_with_values(&raw_expr.parameters()?) {
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+
+    /// Traces, for an EXPLAIN, the plans of a cache entry that an execution uses instead of
+    /// optimizing: `raw_expr` as the raw plan, and the local plan or the final plan.
+    pub(crate) fn trace_cached_plans(
+        &self,
+        raw_expr: &HirRelationExpr,
+        local_mir_plan: Option<&LocalMirPlan>,
+        final_plan: Option<(&FastPathPlan, &SqlRelationType)>,
+    ) {
+        // The spans give the traced plans the paths that optimizing them gives.
+        debug_span!(target: "optimizer", "optimize").in_scope(|| {
+            trace_plan!(at: "raw", raw_expr);
+            if let Some(local_mir_plan) = local_mir_plan {
+                trace_plan!(at: "local", &local_mir_plan.expr);
+            }
+            if let Some((plan, typ)) = final_plan {
+                debug_span!(target: "optimizer", "fast_path").in_scope(|| {
+                    let finishing = if !self.finishing.is_trivial(typ.arity()) {
+                        Some(&self.finishing)
+                    } else {
+                        None
+                    };
+                    trace_plan(&plan.used_indexes(finishing));
+                });
+                trace_plan!(at: "fast_path", plan);
+                trace_plan(plan);
+            }
+        });
     }
 
     /// Builds the dataflow of a peek from the local plan `expr` and optimizes it: with the

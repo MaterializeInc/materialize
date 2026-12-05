@@ -1,0 +1,474 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# EXPLAIN EXECUTE and EXPLAIN PREPARE, with the plan cache on and off.
+#
+# The plan cache is emptied by every catalog transaction. Between a statement that fills an entry
+# and the EXPLAIN that reports it, this file therefore runs no DDL and no plain SELECT in a
+# `query` block (with --auto-index-selects, the runner creates and drops a view for those).
+
+mode cockroach
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_plan_cache = true
+----
+COMPLETE 0
+
+statement ok
+CREATE TABLE t (k int, v text)
+
+statement ok
+INSERT INTO t SELECT g, 'value-' || g FROM generate_series(1, 10) g
+
+statement ok
+CREATE INDEX t_k ON t (k)
+
+# EXPLAIN PREPARE: the plan with the parameters kept, before any access method is chosen.
+
+query T multiline
+EXPLAIN PREPARE lookup AS SELECT v FROM t WHERE k = $1
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: the first execution caches this plan if the plan for its values is a fast path, and later executions put their values into it
+
+EOF
+
+query T multiline
+EXPLAIN PREPARE lookup (bigint) AS SELECT v FROM t WHERE k = $1
+----
+Project (#1)
+  Filter ($1 = integer_to_bigint(#0{k}))
+    Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: the first execution caches this plan if the plan for its values is a fast path, and later executions put their values into it
+
+EOF
+
+query T multiline
+EXPLAIN RAW PLAN FOR PREPARE lookup AS SELECT v FROM t WHERE k = $1
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: the first execution caches this plan if the plan for its values is a fast path, and later executions put their values into it
+
+EOF
+
+query T multiline
+EXPLAIN PREPARE first_rows AS SELECT k FROM t ORDER BY k LIMIT $1
+----
+Finish order_by=[#0 asc nulls_last] output=[#0]
+  Project (#0)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Limit and offset: taken from the parameter values at execution
+Plan cache: the first execution caches this plan if the plan for its values is a fast path, and later executions put their values into it
+
+EOF
+
+query T multiline
+EXPLAIN PREPARE first_three AS SELECT k FROM t ORDER BY k LIMIT 3
+----
+Finish order_by=[#0 asc nulls_last] limit=3 output=[#0]
+  Project (#0)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: the first execution caches its final plan if that is a fast path
+
+EOF
+
+# Optimization drops the parameter, so the cache declines the statement.
+
+query T multiline
+EXPLAIN PREPARE fallback AS SELECT coalesce(5, $1::int) FROM t WHERE k = 1
+----
+Project (#2)
+  Map (5)
+    Filter (#0{k} = 1)
+      Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: declined, because the plan with parameters could differ from a plan with the values written in, so every execution plans the statement with its values
+
+EOF
+
+query error cannot EXPLAIN OPTIMIZED PLAN FOR PREPARE
+EXPLAIN OPTIMIZED PLAN FOR PREPARE lookup AS SELECT v FROM t WHERE k = $1
+
+query error EXPLAIN PREPARE for a statement other than SELECT not yet supported
+EXPLAIN PREPARE ins AS INSERT INTO t VALUES ($1, 'x')
+
+# EXPLAIN PREPARE does not prepare anything.
+
+statement error unknown prepared statement
+EXECUTE lookup(5)
+
+# EXPLAIN EXECUTE of a lookup by one parameter. Before the first execution, the execution would
+# miss. EXPLAIN only reads the cache, so the second EXPLAIN still reports a miss.
+
+statement ok
+PREPARE lookup AS SELECT v FROM t WHERE k = $1
+
+query T multiline
+EXPLAIN EXECUTE lookup(5)
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (5)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: miss, so the execution caches the plan with parameters
+
+EOF
+
+query T multiline
+EXPLAIN EXECUTE lookup(5)
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (5)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: miss, so the execution caches the plan with parameters
+
+EOF
+
+query T
+EXECUTE lookup(5)
+----
+value-5
+
+query T multiline
+EXPLAIN EXECUTE lookup(6)
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (6)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: hit, so the execution puts the values into the cached plan with parameters
+
+EOF
+
+query T multiline
+EXPLAIN LOCALLY OPTIMIZED PLAN FOR EXECUTE lookup(6)
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Plan cache: hit, so the execution puts the values into the cached plan with parameters
+
+EOF
+
+query T multiline
+EXPLAIN RAW PLAN FOR EXECUTE lookup(6)
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Plan cache: hit, so the execution puts the values into the cached plan with parameters
+
+EOF
+
+query error cannot EXPLAIN DECORRELATED PLAN FOR EXECUTE of this statement
+EXPLAIN DECORRELATED PLAN FOR EXECUTE lookup(6)
+
+query T
+EXECUTE lookup(6)
+----
+value-6
+
+# The cache does not serve an argument that needs a cast, nor EXPLAIN options that change
+# optimization.
+
+query T multiline
+EXPLAIN EXECUTE lookup(7::bigint)
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (7)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: not used, because an EXECUTE argument needs a cast to its parameter type
+
+EOF
+
+query T multiline
+EXPLAIN WITH (no fast path) EXECUTE lookup(7)
+----
+Explained Query:
+  →Differential Join %1[#0] » %0:t[#0{k}]
+    →Arranged materialize.public.t
+    →Arrange (#0)
+      →Constant (1 row)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: not used, because the EXPLAIN options change how the statement is optimized
+
+EOF
+
+# A statement that is not a fast path is declined: planned with its values written in.
+
+statement ok
+PREPARE count_above AS SELECT count(*) FROM t WHERE k > $1
+
+query T multiline
+EXPLAIN EXECUTE count_above(3)
+----
+Explained Query:
+  →With
+    cte l0 =
+      →Accumulable GroupAggregate
+        Simple aggregates: count(*)
+        →Fused with Child Map/Filter/Project
+          Project: ()
+          Filter: (#0{k} > 3)
+            →Arranged materialize.public.t
+              Key: (#0{k})
+  →Return
+    →Union
+      →Unarranged Raw Stream
+        →Arranged l0
+      →Map/Filter/Project
+        Project: #0
+        Map: 0
+          →Consolidating Union
+            →Negate Diffs
+              →Fused with Child Map/Filter/Project
+                Project: ()
+                  →Arranged l0
+                    Key: ()
+            →Constant (1 row)
+
+Used Indexes:
+  - materialize.public.t_k (*** full scan ***)
+
+Target cluster: quickstart
+Plan cache: miss, and the execution declines the statement and plans it with the values written in
+
+EOF
+
+query I
+EXECUTE count_above(3)
+----
+7
+
+query T multiline
+EXPLAIN EXECUTE count_above(4)
+----
+Explained Query:
+  →With
+    cte l0 =
+      →Accumulable GroupAggregate
+        Simple aggregates: count(*)
+        →Fused with Child Map/Filter/Project
+          Project: ()
+          Filter: (#0{k} > 4)
+            →Arranged materialize.public.t
+              Key: (#0{k})
+  →Return
+    →Union
+      →Unarranged Raw Stream
+        →Arranged l0
+      →Map/Filter/Project
+        Project: #0
+        Map: 0
+          →Consolidating Union
+            →Negate Diffs
+              →Fused with Child Map/Filter/Project
+                Project: ()
+                  →Arranged l0
+                    Key: ()
+            →Constant (1 row)
+
+Used Indexes:
+  - materialize.public.t_k (*** full scan ***)
+
+Target cluster: quickstart
+Plan cache: declined, so the execution plans the statement with the values written in
+
+EOF
+
+# A statement without parameters: its final plan is cached.
+
+statement ok
+PREPARE five AS SELECT v FROM t WHERE k = 5
+
+query T multiline
+EXPLAIN EXECUTE five
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (5)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: miss, so the execution caches the plan
+
+EOF
+
+query T
+EXECUTE five
+----
+value-5
+
+query T multiline
+EXPLAIN EXECUTE five
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (5)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: hit, so the execution uses the cached plan
+
+EOF
+
+query error cannot EXPLAIN LOCALLY OPTIMIZED PLAN FOR EXECUTE of this statement
+EXPLAIN LOCALLY OPTIMIZED PLAN FOR EXECUTE five
+
+# Errors.
+
+statement ok
+PREPARE ins AS INSERT INTO t VALUES ($1, 'x')
+
+query error EXPLAIN EXECUTE of prepared statements other than SELECT are not supported
+EXPLAIN EXECUTE ins(11)
+
+query error unknown prepared statement
+EXPLAIN EXECUTE missing(1)
+
+query error EXPLAIN FILTER PUSHDOWN for EXECUTE or PREPARE not yet supported
+EXPLAIN FILTER PUSHDOWN FOR EXECUTE lookup(5)
+
+# A session with a temporary object does not use the cache.
+
+statement ok
+CREATE TEMPORARY TABLE tmp (a int)
+
+query T multiline
+EXPLAIN EXECUTE lookup(5)
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (5)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: not used, because the session has temporary objects
+
+EOF
+
+query T multiline
+EXPLAIN PREPARE lookup AS SELECT v FROM t WHERE k = $1
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: not used, because the session has temporary objects, so every execution plans the statement with its values
+
+EOF
+
+statement ok
+DROP TABLE tmp
+
+# With the plan cache off, both statements describe planning with the values at every execution.
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_plan_cache = false
+----
+COMPLETE 0
+
+query T multiline
+EXPLAIN EXECUTE lookup(5)
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1
+    →Index Lookup on materialize.public.t (using materialize.public.t_k)
+      Lookup values: (5)
+
+Used Indexes:
+  - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: not used, because enable_plan_cache is off
+
+EOF
+
+query T multiline
+EXPLAIN PREPARE lookup AS SELECT v FROM t WHERE k = $1
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: not used, because enable_plan_cache is off, so every execution plans the statement with its values
+
+EOF

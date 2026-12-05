@@ -72,6 +72,14 @@ pub fn auto_run_on_catalog_server<'a, 's, 'p>(
             explainee: Explainee::Statement(ExplaineeStatement::Subscribe { plan, .. }),
             ..
         }) => inspect_subscribe(plan),
+        // Planned for the cluster that executing the prepared statement would use.
+        Plan::ExplainPlan(ExplainPlanPlan {
+            explainee: Explainee::Statement(ExplaineeStatement::Prepare { plan, .. }),
+            ..
+        }) => (
+            plan.source.depends_on(),
+            plan.source.could_run_expensive_function(),
+        ),
         Plan::ExplainTimestamp(ExplainTimestampPlan { raw_plan, .. }) => (
             raw_plan.depends_on(),
             raw_plan.could_run_expensive_function(),
@@ -119,7 +127,9 @@ pub fn auto_run_on_catalog_server<'a, 's, 'p>(
                     // adds a new variant (e.g., for `Plan::Execute`).
                     ExplaineeStatement::CreateView { .. }
                     | ExplaineeStatement::CreateMaterializedView { .. }
-                    | ExplaineeStatement::CreateIndex { .. },
+                    | ExplaineeStatement::CreateIndex { .. }
+                    // Routed as the prepared statement, once it is looked up.
+                    | ExplaineeStatement::Execute { .. },
                 ),
             ..
         })

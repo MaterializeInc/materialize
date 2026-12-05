@@ -4368,7 +4368,11 @@ pub struct ExplainPlanStatement<T: AstInfo> {
 
 impl<T: AstInfo> ExplainPlanStatement<T> {
     pub fn stage(&self) -> ExplainStage {
-        self.stage.unwrap_or(ExplainStage::PhysicalPlan)
+        self.stage.unwrap_or(match self.explainee {
+            // Preparation ends with the locally optimized plan.
+            Explainee::Prepare(..) => ExplainStage::LocalPlan,
+            _ => ExplainStage::PhysicalPlan,
+        })
     }
 
     pub fn format(&self) -> ExplainFormat {
@@ -5304,6 +5308,10 @@ pub enum Explainee<T: AstInfo> {
     CreateMaterializedView(Box<CreateMaterializedViewStatement<T>>, bool),
     CreateIndex(Box<CreateIndexStatement<T>>, bool),
     Subscribe(Box<SubscribeStatement<T>>, bool),
+    /// The execution of a prepared statement with the given parameter values.
+    Execute(Box<ExecuteStatement<T>>, bool),
+    /// The preparation of a statement, whose parameters keep their places.
+    Prepare(Box<PrepareStatement<T>>, bool),
 }
 
 impl<T: AstInfo> Explainee<T> {
@@ -5319,7 +5327,9 @@ impl<T: AstInfo> Explainee<T> {
             | Self::CreateView(..)
             | Self::CreateMaterializedView(..)
             | Self::CreateIndex(..)
-            | Self::Subscribe(..) => None,
+            | Self::Subscribe(..)
+            | Self::Execute(..)
+            | Self::Prepare(..) => None,
         }
     }
 
@@ -5381,6 +5391,18 @@ impl<T: AstInfo> AstDisplay for Explainee<T> {
                 f.write_node(statement);
             }
             Self::Subscribe(statement, broken) => {
+                if *broken {
+                    f.write_str("BROKEN ");
+                }
+                f.write_node(statement);
+            }
+            Self::Execute(statement, broken) => {
+                if *broken {
+                    f.write_str("BROKEN ");
+                }
+                f.write_node(statement);
+            }
+            Self::Prepare(statement, broken) => {
                 if *broken {
                     f.write_str("BROKEN ");
                 }
