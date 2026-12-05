@@ -71,7 +71,12 @@ SERVICES = [
         ports=["40111:10000"],
         allow_host_ports=True,
     ),
-    SpannerEmulator(),
+    SpannerEmulator(
+        # The Spanner connector reaches the emulator's REST gateway on the gRPC
+        # port plus 10, so the host ports have to keep that distance.
+        ports=["40112:9010", "40122:9020"],
+        allow_host_ports=True,
+    ),
     MzComposeService(
         "clusterd", {"mzbuild": "clusterd"}
     ),  # Only to download the binary
@@ -153,7 +158,6 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         MZ_PERSIST_EXTERNAL_STORAGE_TEST_AZURE_CONTAINER="mz-test-azure",
         MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL=metadata_backend_url,
         SPANNER_EMULATOR_HOST=f"localhost:{c.port('spanner-emulator', 9010)}",
-        SPANNER_EMULATOR_REST_HOST=f"localhost:{c.port('spanner-emulator', 9020)}",
     )
     if persist_gcs_bucket:
         env["MZ_PERSIST_EXTERNAL_STORAGE_TEST_GCS_BUCKET"] = persist_gcs_bucket

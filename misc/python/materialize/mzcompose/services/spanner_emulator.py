@@ -33,6 +33,8 @@ class SpannerEmulator(Service):
         # 20 to 40 seconds by default, splitting, merging or moving it. A value
         # X makes that X to 2X seconds, to exercise partition churn faster.
         partition_token_alive_seconds: int | None = None,
+        ports: list[int | str] = [9010, 9020],
+        allow_host_ports: bool = False,
     ) -> None:
         command = ["./gateway_main", "--hostname", "0.0.0.0"]
         if partition_token_alive_seconds is not None:
@@ -43,7 +45,8 @@ class SpannerEmulator(Service):
             name=name,
             config={
                 "image": image,
-                "ports": [9010, 9020],
+                "ports": ports,
+                "allow_host_ports": allow_host_ports,
                 "command": command,
             },
         )

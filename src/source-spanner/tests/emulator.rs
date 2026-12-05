@@ -11,11 +11,11 @@
 //! drives the connector.
 //!
 //! Set `SPANNER_EMULATOR_HOST` to the emulator's gRPC `host:port`. Its REST
-//! gateway, used to create instances and databases, is
-//! `SPANNER_EMULATOR_REST_HOST`, by default the gRPC port plus 10 (9010 and
-//! 9020 in the emulator image). Without `SPANNER_EMULATOR_HOST` every test
-//! passes without running, except in CI, where it fails: the `cargo-test`
-//! composition (`ci/test/cargo-test/mzcompose.py`) starts the emulator.
+//! gateway has to listen on the gRPC port plus 10 (9010 and 9020 in the
+//! emulator image), where the connector looks for it. Without
+//! `SPANNER_EMULATOR_HOST` every test passes without running, except in CI,
+//! where it fails: the `cargo-test` composition
+//! (`ci/test/cargo-test/mzcompose.py`) starts the emulator.
 
 // Miri does not support the network calls these tests make.
 #![cfg(not(miri))]
@@ -84,11 +84,9 @@ fn emulator() -> Option<Emulator> {
         eprintln!("SPANNER_EMULATOR_HOST is not set; skipping the emulator test");
         return None;
     };
-    let rest = std::env::var("SPANNER_EMULATOR_REST_HOST").unwrap_or_else(|_| {
-        let (host, port) = grpc.rsplit_once(':').expect("host:port");
-        let port: u16 = port.parse().expect("numeric port");
-        format!("{host}:{}", port + 10)
-    });
+    let (host, port) = grpc.rsplit_once(':').expect("host:port");
+    let port: u16 = port.parse().expect("numeric port");
+    let rest = format!("{host}:{}", port + 10);
     Some(Emulator {
         grpc,
         rest,
