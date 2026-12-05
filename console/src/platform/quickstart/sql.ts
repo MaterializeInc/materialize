@@ -363,16 +363,22 @@ export function createViewStatement(options: StatementOptions) {
   return `CREATE VIEW ${ifNotExists(options)}${ns}${LIVE_VIEW_NAME} AS
 WITH c AS (
   SELECT b.traveler, b.tier, b.inbound, b.outbound,
+    -- Scheduled layover in minutes, moved by the
+    -- current delay on each of the two flights.
     EXTRACT(EPOCH FROM
       o.departs_at - i.arrives_at)::int / 60
       + coalesce(od.delay_min, 0)
       - coalesce(id.delay_min, 0) AS layover_min
   FROM ${ns}bookings b
+  -- Each booking's two flights, from the schedule.
   JOIN ${ns}schedules i ON i.flight = b.inbound
   JOIN ${ns}schedules o ON o.flight = b.outbound
+  -- Their live delays. A flight with no status
+  -- row yet counts as on time.
   LEFT JOIN ${ns}flight_status id ON id.flight = b.inbound
   LEFT JOIN ${ns}flight_status od ON od.flight = b.outbound
 )
+-- Turn the layover into an answer.
 SELECT *, CASE
     WHEN layover_min < 0 THEN 'will miss'
     WHEN layover_min < ${AT_RISK_BELOW_MINUTES} THEN 'at risk'
@@ -390,19 +396,26 @@ export function createOptionsViewStatement(options: StatementOptions) {
 WITH alt AS (
   SELECT r.traveler, a.flight,
     to_char(a.departs_at, 'HH24:MI') AS departs,
+    -- Time to make the later flight, after the
+    -- inbound flight's delay.
     EXTRACT(EPOCH FROM
       a.departs_at - i.arrives_at)::int / 60
       - coalesce(id.delay_min, 0) AS layover_min,
     s.seats_left
+  -- Builds on the first view.
   FROM ${ns}${LIVE_VIEW_NAME} r
   JOIN ${ns}schedules i ON i.flight = r.inbound
   JOIN ${ns}schedules o ON o.flight = r.outbound
+  -- Later flights to the same destination.
   JOIN ${ns}schedules a ON a.destination = o.destination
     AND a.departs_at > o.departs_at
   JOIN ${ns}flight_status s ON s.flight = a.flight
   LEFT JOIN ${ns}flight_status id ON id.flight = r.inbound
+  -- Only for travelers in trouble, and only
+  -- flights that still have seats.
   WHERE r.status <> 'on track' AND s.seats_left > 0
 )
+-- Keep the options with a safe layover.
 SELECT * FROM alt WHERE layover_min >= ${AT_RISK_BELOW_MINUTES}`;
 }
 

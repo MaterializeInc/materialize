@@ -56,6 +56,7 @@ import {
   INITIAL_DELAYS,
   LATER_FLIGHTS,
   LIVE_VIEW_NAME,
+  MAX_NAMED_TRAVELERS,
 } from "./constants";
 import {
   agentReadMsAtom,
@@ -284,8 +285,22 @@ export interface ConnectionRiskTableProps {
   /** How many rows the whole view has. The table shows only a few of them. */
   total?: number;
   note?: string;
+  /** Controls for the table, shown between its title and its rows. */
   children?: React.ReactNode;
 }
+
+const STATUS_ORDER: Record<ConnectionStatus, number> = {
+  "will miss": 0,
+  "at risk": 1,
+  "on track": 2,
+};
+
+const TABLE_ROW_HEIGHT_PX = 30;
+/**
+ * Room for as many travelers as the tour ever shows at once, so that a
+ * booking or a cancellation never moves what sits under the table.
+ */
+const TABLE_HEIGHT_PX = (MAX_NAMED_TRAVELERS + 1) * TABLE_ROW_HEIGHT_PX;
 
 /** The view's result: one row per traveler with a connection. */
 export const ConnectionRiskTable = ({
@@ -297,8 +312,14 @@ export const ConnectionRiskTable = ({
   children,
 }: ConnectionRiskTableProps) => {
   const { colors } = useTheme<MaterializeTheme>();
+  // Travelers in trouble come first, so they are never pushed out of sight.
   const sorted = React.useMemo(
-    () => [...rows].sort((a, b) => a.traveler.localeCompare(b.traveler)),
+    () =>
+      [...rows].sort(
+        (a, b) =>
+          STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
+          a.traveler.localeCompare(b.traveler),
+      ),
     [rows],
   );
   // Rows that arrive after the first result flash, to show a new booking.
@@ -324,11 +345,16 @@ export const ConnectionRiskTable = ({
         </Text>
         {freshness}
       </HStack>
-      <Box overflowX="auto">
+      {/* Above the rows, so that nothing the table does can move them. */}
+      {children}
+      <Box overflow="auto" height={`${TABLE_HEIGHT_PX}px`} flexShrink={0}>
         <Table
           variant="unstyled"
           size="sm"
-          sx={{ "th, td": { fontSize: "13px", lineHeight: "1.4" } }}
+          sx={{
+            "th, td": { fontSize: "13px", lineHeight: "1.4" },
+            tr: { height: `${TABLE_ROW_HEIGHT_PX}px` },
+          }}
         >
           <Thead>
             <Tr>
@@ -348,15 +374,15 @@ export const ConnectionRiskTable = ({
                 borderTopWidth="1px"
                 borderColor={colors.border.primary}
               >
-                <Td px="1.5" py="1.5" fontWeight="500" whiteSpace="nowrap">
+                <Td px="1.5" py="1" fontWeight="500" whiteSpace="nowrap">
                   {row.traveler}
                 </Td>
-                <Td px="1.5" py="1.5" color={colors.foreground.secondary}>
+                <Td px="1.5" py="1" color={colors.foreground.secondary}>
                   {row.tier}
                 </Td>
                 <Td
                   px="1.5"
-                  py="2"
+                  py="1"
                   color={colors.foreground.secondary}
                   whiteSpace="nowrap"
                 >
@@ -367,7 +393,7 @@ export const ConnectionRiskTable = ({
                     value={row.layoverMin}
                     flashOnMount={hadRows}
                     px="1.5"
-                    py="1.5"
+                    py="1"
                     sx={{ fontVariantNumeric: "tabular-nums" }}
                   >
                     {row.layoverMin < 0
@@ -375,7 +401,7 @@ export const ConnectionRiskTable = ({
                       : `${row.layoverMin} min`}
                   </Flash>
                 </Td>
-                <Td px="1.5" py="1.5">
+                <Td px="1.5" py="1">
                   <StatusPill status={row.status} />
                 </Td>
               </Tr>
@@ -404,7 +430,6 @@ export const ConnectionRiskTable = ({
           {note}
         </Text>
       )}
-      {children}
     </VStack>
   );
 };

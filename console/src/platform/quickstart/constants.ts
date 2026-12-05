@@ -262,6 +262,20 @@ export const LIVE_FEED: readonly FeedEvent[] = [
   { kind: "seats", flight: "AX 514", seatsLeft: 3 },
 ];
 
+/** The most named travelers booked at any one moment of the feed's loop. */
+export const MAX_NAMED_TRAVELERS = LIVE_FEED.reduce(
+  ({ booked, most }, event) => {
+    const now =
+      event.kind === "book"
+        ? booked + 1
+        : event.kind === "cancel"
+          ? booked - 1
+          : booked;
+    return { booked: now, most: Math.max(most, now) };
+  },
+  { booked: BOOKINGS.length, most: BOOKINGS.length },
+).most;
+
 export const LIVE_FEED_INTERVAL_MS = 2000;
 /** The feed stops by itself after this long, in case the tour is left open. */
 export const LIVE_FEED_MAX_RUNTIME_MS = 15 * 60 * 1000;

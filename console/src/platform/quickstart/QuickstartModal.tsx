@@ -249,7 +249,7 @@ const StepAction = ({
       >
         {body}
       </Text>
-      {sql && <SqlBlock>{sql}</SqlBlock>}
+      {/* The button sits above the statement, so a long one never hides it. */}
       {isDone ? (
         <DoneNote>{doneText}</DoneNote>
       ) : (
@@ -264,6 +264,7 @@ const StepAction = ({
           {runLabel}
         </Button>
       )}
+      {sql && <SqlBlock>{sql}</SqlBlock>}
       {children}
     </>
   );
