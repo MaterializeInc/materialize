@@ -8899,11 +8899,11 @@ Explained Query:
       Group By #1
       Order By #0 desc nulls_first
       →Map/Filter/Project
-        Project: #5, #3, #4
-        Map: record_get[1](#1), record_get[1](#2), record_get[2](#2), record_get[0](#2)
+        Project: #4, #5, #3
+        Map: record_get[1](#1), record_get[2](#2), record_get[0](#2), record_get[1](#2)
           →Fused with Child Map/Filter/Project
-            Filter: (record_get[1](#2)) IS NOT NULL AND ((#3) IS NULL OR (#3 != record_get[2](#2)))
-            Map: record_get[1](#1), record_get[0](#1)
+            Filter: ((#2) IS NULL OR (#2 != record_get[2](record_get[1](#1))))
+            Map: record_get[0](#1)
               →Fused with Child Table Function unnest_list
                 →Non-incremental GroupAggregate
                   Aggregation: lag[order_by=[#0 asc nulls_last]](row(row(row(#0, #1, #2), row(#2{status}, 1, null)), #0{occurred_at}))
@@ -18899,7 +18899,7 @@ Explained Query:
             Project: #1
             Map: record_get[1](record_get[1](#0))
           →Fused with Child Map/Filter/Project
-            Filter: ({null, null, "pg_tables"} = record_get[0](#1)) AND (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
+            Filter: (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
             Map: record_get[1](#0)
               →Fused with Child Table Function unnest_list
                 →Non-incremental GroupAggregate
@@ -19022,7 +19022,7 @@ Explained Query:
             Project: #1
             Map: record_get[1](record_get[1](#0))
           →Fused with Child Map/Filter/Project
-            Filter: ({null, null, "pg_views"} = record_get[0](#1)) AND (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
+            Filter: (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
             Map: record_get[1](#0)
               →Fused with Child Table Function unnest_list
                 →Non-incremental GroupAggregate
@@ -19139,7 +19139,7 @@ Explained Query:
             Project: #1
             Map: record_get[1](record_get[1](#0))
           →Fused with Child Map/Filter/Project
-            Filter: ({null, null, "pg_matviews"} = record_get[0](#1)) AND (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
+            Filter: (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
             Map: record_get[1](#0)
               →Fused with Child Table Function unnest_list
                 →Non-incremental GroupAggregate
@@ -19267,7 +19267,7 @@ Explained Query:
             Project: #1
             Map: record_get[1](record_get[1](#0))
           →Fused with Child Map/Filter/Project
-            Filter: ({null, null, "pg_index"} = record_get[0](#1)) AND (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
+            Filter: (record_get[1](#1)) IS NOT NULL AND (record_get[0](#0) = record_get[4](#1))
             Map: record_get[1](#0)
               →Fused with Child Table Function unnest_list
                 →Non-incremental GroupAggregate
