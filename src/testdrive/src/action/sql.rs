@@ -24,6 +24,7 @@ use mz_repr::adt::range::Range;
 use mz_sql_parser::ast::{Raw, Statement};
 use postgres_array::Array;
 use regex::Regex;
+use tokio_postgres::Client;
 use tokio_postgres::error::DbError;
 use tokio_postgres::row::Row;
 use tokio_postgres::types::{FromSql, Type};
@@ -80,13 +81,69 @@ pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFl
         _ => true,
     };
 
-    let query = &cmd.query;
-    print_query(query, Some(&stmt));
-    let expected_output = &cmd.expected_output;
-    let raw_output = cmd.raw_output;
+    print_query(&cmd.query, Some(&stmt));
+    retry_query(
+        state,
+        QueryTarget::Materialize,
+        &cmd.query,
+        &cmd.expected_output,
+        cmd.raw_output,
+        should_retry,
+    )
+    .await?;
+    if state.consistency_checks == super::consistency::Level::Statement {
+        super::consistency::run_consistency_checks(state).await?;
+    }
+
+    Ok(ControlFlow::Continue)
+}
+
+/// Runs a query against an external PostgreSQL server and checks its result,
+/// retrying as a `>` command does.
+///
+/// `expected_output` is in the form the parser produces for `>` commands.
+pub async fn run_external_sql(
+    state: &mut State,
+    client: &Client,
+    query: &str,
+    mut expected_output: SqlOutput,
+) -> Result<(), anyhow::Error> {
+    if let SqlOutput::Full { expected_rows, .. } = &mut expected_output {
+        expected_rows.sort();
+    }
+    retry_query(
+        state,
+        QueryTarget::External(client),
+        query,
+        &expected_output,
+        false,
+        true,
+    )
+    .await
+}
+
+/// Where a query runs.
+#[derive(Clone, Copy)]
+enum QueryTarget<'a> {
+    /// The Materialize instance under test.
+    Materialize,
+    /// Another server speaking the PostgreSQL protocol.
+    External(&'a Client),
+}
+
+/// Runs `query` until its result matches `expected_output`, which must have
+/// its rows sorted, or the retry budget is spent.
+async fn retry_query(
+    state: &mut State,
+    target: QueryTarget<'_>,
+    query: &str,
+    expected_output: &SqlOutput,
+    raw_output: bool,
+    should_retry: bool,
+) -> Result<(), anyhow::Error> {
     state.error_line_count = 0;
     state.error_string = "".to_string();
-    let (state, res) = match should_retry {
+    let (_, res) = match should_retry {
         true => Retry::default()
             .initial_backoff(state.initial_backoff)
             .factor(state.backoff_factor)
@@ -102,7 +159,16 @@ pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFl
         // never mark an attempt as final).
         let should_continue = retry_state.next_backoff.is_some() && should_retry;
         let start = SystemTime::now();
-        match try_run_sql(state, query, expected_output, raw_output, should_continue).await {
+        match try_run_sql(
+            state,
+            target,
+            query,
+            expected_output,
+            raw_output,
+            should_continue,
+        )
+        .await
+        {
             Ok(()) => {
                 let now = SystemTime::now();
                 let epoch = SystemTime::UNIX_EPOCH;
@@ -148,14 +214,7 @@ pub async fn run_sql(mut cmd: SqlCommand, state: &mut State) -> Result<ControlFl
         }
     })
     .await;
-    if let Err(e) = res {
-        return Err(e);
-    }
-    if state.consistency_checks == super::consistency::Level::Statement {
-        super::consistency::run_consistency_checks(state).await?;
-    }
-
-    Ok(ControlFlow::Continue)
+    res
 }
 
 /// Quote and escape `value` using only the escape sequences that
@@ -240,23 +299,28 @@ fn rewrite_result(
 
 async fn try_run_sql(
     state: &mut State,
+    target: QueryTarget<'_>,
     query: &str,
     expected_output: &SqlOutput,
     raw_output: bool,
     should_retry: bool,
 ) -> Result<(), anyhow::Error> {
-    let stmt = state
-        .materialize
-        .pgclient
+    let client = match target {
+        QueryTarget::Materialize => &state.materialize.pgclient,
+        QueryTarget::External(client) => client,
+    };
+    // Rewriting replaces the span of the file recorded for the `>` command
+    // being run. Commands against an external server record no span, so a
+    // rewrite would overwrite whichever `>` command ran before them.
+    let rewrite_results = state.rewrite_results && matches!(target, QueryTarget::Materialize);
+
+    let stmt = client
         .prepare(query)
         .await
         .context("preparing query failed")?;
 
-    let query_with_timeout = tokio::time::timeout(
-        state.timeout.clone(),
-        query_prepared(&state.materialize.pgclient, &stmt, &[]),
-    )
-    .await;
+    let query_with_timeout =
+        tokio::time::timeout(state.timeout.clone(), query_prepared(client, &stmt, &[])).await;
 
     if query_with_timeout.is_err() {
         bail!("query timed out\n")
@@ -298,7 +362,7 @@ async fn try_run_sql(
         } => {
             if let Some(column_names) = column_names {
                 if actual_columns.iter().ne(column_names) {
-                    if state.rewrite_results && !should_retry {
+                    if rewrite_results && !should_retry {
                         rewrite_result(state, actual_columns, actual, raw_output)?;
                         return Ok(());
                     } else {
@@ -312,7 +376,7 @@ async fn try_run_sql(
             }
             if &actual == expected_rows {
                 Ok(())
-            } else if state.rewrite_results && !should_retry {
+            } else if rewrite_results && !should_retry {
                 rewrite_result(state, actual_columns, actual, raw_output)?;
                 Ok(())
             } else {
@@ -342,7 +406,7 @@ async fn try_run_sql(
                     writeln!(buf, "+ {}", TestdriveRow(a)).unwrap();
                     right += 1;
                 }
-                if state.rewrite_results && !should_retry {
+                if rewrite_results && !should_retry {
                     rewrite_result(state, actual_columns, actual, raw_output)?;
                     Ok(())
                 } else if let Some(raw_actual) = raw_actual {

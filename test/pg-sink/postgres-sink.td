@@ -9,12 +9,6 @@
 
 $ set-arg-default single-replica-cluster=quickstart
 
-# Assertions on the Postgres side go through `pgsink.wait_for`, which polls
-# until a query returns the expected text, because the sink works
-# asynchronously. It is a procedure so that it can COMMIT between polls, and
-# each CALL has to be the only statement on its line, since statements that
-# share a line share an implicit transaction that the COMMIT may not end.
-
 # The publication makes this test cover a target database configured for
 # logical replication. `FOR ALL TABLES` covers every table created after it,
 # and PostgreSQL rejects DELETE on a published table with no replica identity.
@@ -25,7 +19,6 @@ DROP SCHEMA IF EXISTS pgsink CASCADE;
 DROP SCHEMA IF EXISTS materialize CASCADE;
 CREATE SCHEMA pgsink;
 CREATE PUBLICATION pgsink_all_tables FOR ALL TABLES;
-CREATE PROCEDURE pgsink.wait_for(query text, expected text) LANGUAGE plpgsql AS $$ DECLARE actual text; BEGIN FOR i IN 1..600 LOOP EXECUTE query INTO actual; IF actual IS NOT DISTINCT FROM expected THEN RETURN; END IF; COMMIT; PERFORM pg_sleep(0.1); END LOOP; RAISE EXCEPTION 'query % returned % but expected %', query, actual, expected; END $$;
 
 > CREATE SECRET pgsink_pass AS 'postgres'
 
@@ -86,11 +79,23 @@ running
 # key. Staging happens in a session temporary table, so it is the only table
 # the sink creates in the schema.
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-SET TIME ZONE 'UTC';
-CALL pgsink.wait_for('SELECT string_agg(attname || '' '' || format_type(atttypid, atttypmod) || CASE WHEN attnotnull THEN '' not null'' ELSE '''' END, '', '' ORDER BY attnum) FROM pg_attribute WHERE attrelid = ''pgsink.target''::regclass AND attnum > 0 AND NOT attisdropped', 'a integer not null, b text, c numeric(39,2), d timestamp with time zone, e jsonb, f uuid, g integer[]');
-CALL pgsink.wait_for('SELECT string_agg(a.attname, '', '') FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = ''pgsink.target''::regclass AND i.indisprimary', 'a');
-CALL pgsink.wait_for('SELECT string_agg(tablename, '', '') FROM pg_tables WHERE schemaname = ''pgsink''', 'target');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT attname::text, format_type(atttypid, atttypmod), attnotnull FROM pg_attribute WHERE attrelid = 'pgsink.target'::regclass AND attnum > 0 AND NOT attisdropped
+a integer true
+b text false
+c numeric(39,2) false
+d "timestamp with time zone" false
+e jsonb false
+f uuid false
+g integer[] false
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a.attname::text FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = 'pgsink.target'::regclass AND i.indisprimary
+a
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT tablename::text FROM pg_tables WHERE schemaname = 'pgsink'
+target
 
 # A halted sink is reported here, with its error, rather than being left to
 # time out one of the polls below against an empty target table.
@@ -100,15 +105,18 @@ running <null>
 # The progress row records the frontier and the epoch of the incarnation that
 # holds the sink.
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT (mz_frontier > 0 AND epoch > 0)::text FROM materialize.sink_progress WHERE sink_id = ''${sink-id}''', 'true');
-CALL pgsink.wait_for('SELECT string_agg(sink_id || '' '' || sink_schema || '' '' || sink_table, '', '') FROM materialize.sink_progress', '${sink-id} pgsink target');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT sink_schema, sink_table, sink_id, mz_frontier > 0, epoch > 0 FROM materialize.sink_progress
+pgsink target ${sink-id} true true
 
 # Every column round-trips into the target, including NULLs and text with
 # tabs, newlines, backslashes and quotes.
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || coalesce(replace(replace(b, chr(9), ''<TAB>''), chr(10), ''<NL>''), ''<NULL>'') || ''|'' || coalesce(c::text, ''<NULL>'') || ''|'' || coalesce(d::text, ''<NULL>'') || ''|'' || coalesce(e::text, ''<NULL>'') || ''|'' || coalesce(f::text, ''<NULL>'') || ''|'' || coalesce(g::text, ''<NULL>''), '' ; '' ORDER BY a) FROM pgsink.target', '1|one|1.50|2024-01-01 00:00:00+00|{"k": 1}|00000000-0000-0000-0000-000000000001|{1,2} ; 2|tab<TAB>nl<NL>bs\ quote''s|-2.25|<NULL>|<NULL>|<NULL>|<NULL> ; 3|<NULL>|<NULL>|<NULL>|null|<NULL>|{}');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b, c::text, d, e::text, f, g FROM pgsink.target
+1 one 1.50 "2024-01-01 00:00:00 UTC" "{\"k\": 1}" 00000000-0000-0000-0000-000000000001 {1,2}
+2 "tab\tnl\nbs\\ quote's" -2.25 <null> <null> <null> <null>
+3 <null> <null> <null> null <null> {}
 
 > SELECT write_frontier > 0 FROM mz_internal.mz_frontiers WHERE object_id = '${sink-id}'
 true
@@ -119,8 +127,10 @@ true
 
 > DELETE FROM pgsink_t WHERE a = 3
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || coalesce(replace(replace(b, chr(9), ''<TAB>''), chr(10), ''<NL>''), ''<NULL>''), '' ; '' ORDER BY a, b) FROM pgsink.target', '1|uno ; 2|tab<TAB>nl<NL>bs\ quote''s');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink.target
+1 uno
+2 "tab\tnl\nbs\\ quote's"
 
 # An update puts a retraction and an insertion for one key at the same
 # timestamp, so a single window holds both and the apply statement's ordering
@@ -128,8 +138,9 @@ CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || coalesce(replace(replace(b
 
 > UPDATE pgsink_t SET b = 'second' WHERE a = 1
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || coalesce(b, ''<NULL>''), '' ; '' ORDER BY a, b) FROM pgsink.target WHERE a = 1', '1|second');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink.target WHERE a = 1
+1 second
 
 # A relation with a natural unique key needs no NOT ENFORCED.
 
@@ -141,8 +152,10 @@ CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || coalesce(b, ''<NULL>''), '
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'agg_target')
   KEY (a)
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || n, '' ; '' ORDER BY a) FROM pgsink.agg_target', '1|1 ; 2|1');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, n FROM pgsink.agg_target
+1 1
+2 1
 
 > DROP SINK pgsink_agg_snk
 
@@ -161,16 +174,20 @@ CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || n, '' ; '' ORDER BY a) FRO
   FROM pgsink_kl
   INTO POSTGRES CONNECTION pgsink_conn (SCHEMA = 'pgsink', TABLE = 'keyless_target')
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT string_agg(v, '' ; '' ORDER BY v) FROM pgsink.keyless_target', 'dup ; dup ; solo');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT v FROM pgsink.keyless_target
+dup
+dup
+solo
 
 > DELETE FROM pgsink_kl_src WHERE id = 3
 
 # Retract one of the two identical rows. The other has to remain.
 > DELETE FROM pgsink_kl_src WHERE id = 1
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT string_agg(v, '' ; '' ORDER BY v) FROM pgsink.keyless_target', 'dup');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT v FROM pgsink.keyless_target
+dup
 
 > SELECT status FROM mz_internal.mz_sink_statuses WHERE name = 'pgsink_kl_snk'
 running
@@ -186,9 +203,14 @@ ALTER CLUSTER ${arg.single-replica-cluster} SET (REPLICATION FACTOR 1);
 
 > INSERT INTO pgsink_t VALUES (5, 'after restart', NULL, NULL, NULL, NULL, NULL)
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT string_agg(a || ''|'' || coalesce(b, ''<NULL>''), '' ; '' ORDER BY a, b) FROM pgsink.target WHERE a IN (1, 5)', '1|second ; 5|after restart');
-CALL pgsink.wait_for('SELECT (epoch > 1)::text FROM materialize.sink_progress WHERE sink_id = ''${sink-id}''', 'true');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT a, b FROM pgsink.target WHERE a IN (1, 5)
+1 second
+5 "after restart"
+
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT epoch > 1 FROM materialize.sink_progress WHERE sink_id = '${sink-id}'
+true
 
 > SELECT status FROM mz_internal.mz_sink_statuses WHERE name = 'pgsink_snk'
 running
@@ -213,8 +235,9 @@ running
 
 > INSERT INTO pgsink_t VALUES (6, 'after bump', NULL, NULL, NULL, NULL, NULL)
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT count(*)::text FROM pgsink.target WHERE a = 6', '1');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT count(*) FROM pgsink.target WHERE a = 6
+1
 
 # A progress row claimed by a newer version of the sink fences this one off.
 
@@ -290,8 +313,9 @@ contains:ENVELOPE is not supported for Postgres sinks
 > SELECT status, error FROM mz_internal.mz_sink_statuses WHERE name = 'pgsink_bad_snk'
 stalled "postgres: column a: type uint8 is not supported by Postgres sinks"
 
-$ postgres-execute connection=postgres://postgres:postgres@postgres
-CALL pgsink.wait_for('SELECT count(*)::text FROM pg_tables WHERE schemaname = ''pgsink'' AND tablename LIKE ''bad_target%''', '0');
+$ postgres-query connection=postgres://postgres:postgres@postgres
+SELECT count(*) FROM pg_tables WHERE schemaname = 'pgsink' AND tablename LIKE 'bad_target%'
+0
 
 > DROP SINK pgsink_bad_snk
 
