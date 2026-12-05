@@ -12,7 +12,7 @@
 #![recursion_limit = "256"]
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
@@ -615,6 +615,22 @@ fn test_conn_user() {
         .unwrap();
     let row = client.query_one("SELECT current_user", &[]).unwrap();
     assert_eq!(row.get::<_, String>(0), "rj");
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+fn test_encrypted_cancel_request_closes_tls_cleanly() {
+    let ca = test_util::Ca::new_root("test ca").unwrap();
+    let (cert, key) = ca
+        .request_cert("server", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        .unwrap();
+    let server = test_util::TestHarness::default()
+        .with_tls(cert, key)
+        .start_blocking();
+    assert!(
+        test_util::encrypted_cancel_ends_with_close_notify(server.sql_local_addr()),
+        "environmentd closed an encrypted cancel request without a TLS close_notify",
+    );
 }
 
 #[mz_ore::test]

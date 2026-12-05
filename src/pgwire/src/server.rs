@@ -234,6 +234,11 @@ impl Server {
                                 adapter_client.cancel_request(conn_id, secret_key);
                                 // For security, the client is not told whether the cancel
                                 // request succeeds or fails.
+                                // NOTE: The client takes the close as the cancel's
+                                // acknowledgement. Dropping `conn` closes TLS without a
+                                // close_notify, which libpq's encrypted cancel (the
+                                // `PQcancelCreate` API) reports as a failed cancel.
+                                let _ = conn.shutdown().await;
                                 return Ok(());
                             }
 
