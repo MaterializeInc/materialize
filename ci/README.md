@@ -30,9 +30,12 @@ the PR. Labels are read by `mkpipeline.py` when the pipeline is generated, so a
 label change takes effect on the next push.
 
 If the PR changes the test code of Nightly steps, the test build also runs those
-steps in Nightly and fails if they fail. These runs use a Buildkite branch with
-the suffix `-auto`, so you can trigger a manual Nightly on the PR branch at any
-time. A newer automatic run still supersedes an older one on the same PR.
+steps in Nightly and fails if they fail. Test code that a test pipeline step
+also runs does not count, so changes to, for example, testdrive, sqllogictest
+or platform checks don't trigger Nightly. The automatic Nightly runs use a
+Buildkite branch with the suffix `-auto`, so you can trigger a manual Nightly on
+the PR branch at any time. A newer automatic run still supersedes an older one
+on the same PR.
 
 * `ci-nightly`: also run the "nightly" pipeline on each push, without waiting
   for it, instead of the blocking Nightly steps above. Nightly is trimmed
