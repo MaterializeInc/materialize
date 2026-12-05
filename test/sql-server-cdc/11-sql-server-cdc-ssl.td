@@ -95,7 +95,7 @@ contains:invalid CONNECTION: SSL MODE 'verify_ca' requires SSL CERTIFICATE AUTHO
     SSL MODE verify_ca,
     SSL CERTIFICATE AUTHORITY SECRET alt_ssl_ca
   );
-contains:certificate verify failed
+contains:invalid peer certificate
 
 > SELECT count(*) from mz_connections WHERE name = 'invalid_ca';
 0
