@@ -252,7 +252,9 @@ their snapshot.
   `catalog-debug upgrade-check --skip-audit-log-parts` with
   `MZ_SOFT_ASSERTIONS=1` against the largest production catalogs. Catalog init
   then compares the skipped snapshot with a full one and fails on any
-  difference. The benchmark uses synthetic data, so it cannot show that real
+  difference. The comparison runs only when init skipped a part, so a catalog
+  passes only if its log line shows `skipped N audit log updates` with N above
+  zero. The benchmark uses synthetic data, so it cannot show that real
   parts carry stats or that real audit-log rows sort together.
 
 ## Alternatives
