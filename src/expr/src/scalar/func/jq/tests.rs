@@ -63,6 +63,58 @@ fn jq_eval() {
 
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
+fn jq_object_lookups_are_deterministic() {
+    // A retraction evaluates the program again and has to find the same entry, although
+    // every object gets a random hash seed. So at most one key may equal the lookup key
+    // (2^53 + 1 must not equal the float 2^53), and equal keys have to hash alike (0 and
+    // -0.0). Growing the object rehashes it.
+    for (key, found) in [
+        ("9007199254740992.0", "a"),
+        ("9007199254740993", "b"),
+        ("-0.0", "c"),
+    ] {
+        let program = format!(
+            r#"[range(1000)
+            | reduce range(4) as $i
+                ({{(9007199254740992): "a", (9007199254740993): "b", (0): "c"}}; .["k\($i)"] = $i)
+            | .[{key}]] | unique"#
+        );
+        let found = format!(r#"["{found}"]"#);
+        assert_eq!(run("null", &program), Ok(Some(found)), "{key}");
+    }
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+fn jq_numbers_are_totally_ordered() {
+    // Rust's sort panics on this input if 2^53 + 1 equals the float 2^53 but not the
+    // integer 2^53.
+    let program = r#"["", null, null, null, null, null, 9007199254740993, 9007199254740994,
+        "", "", "", "", null, null, null, null, null, 9007199254740992.0, 9007199254740992,
+        "", "", "", "", ""] | sort | map(numbers)"#;
+    let sorted = "[9007199254740992,9007199254740992,9007199254740993,9007199254740994]";
+    assert_eq!(run("null", program), Ok(Some(sorted.into())));
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+fn jq_range_ends_when_step_rounds_away() {
+    // 2^53 + 1.0 rounds back to 2^53, which is below both upper bounds.
+    let program = "[range(9007199254740992; 9007199254740993, 9007199254740994; 1.0)]";
+    let twice = "[9007199254740992,9007199254740992]";
+    assert_eq!(run("null", program), Ok(Some(twice.into())));
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+fn jq_nan_sign_is_hidden() {
+    // `0 / 0` is a negative NaN on x86-64 and a positive one on ARM64.
+    let program = "[nan, -nan, infinite - infinite] | map(copysign(1; .))";
+    assert_eq!(run("null", program), Ok(Some("[1,1,1]".into())));
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
 fn jq_withheld_filters_are_undefined() {
     let calls = [
         ("env", "env/0"),
