@@ -785,9 +785,9 @@ fn optimize(
                     }
                     column_knowledge[index].clone()
                 }
-                MirScalarExpr::Literal(_, _) | MirScalarExpr::CallUnmaterializable(_) => {
-                    DatumKnowledge::from(&*e)
-                }
+                MirScalarExpr::Literal(_, _)
+                | MirScalarExpr::CallUnmaterializable(_)
+                | MirScalarExpr::Parameter(_, _) => DatumKnowledge::from(&*e),
                 MirScalarExpr::CallUnary { func, expr: _ } => {
                     let knowledge = knowledge_stack.pop().unwrap();
                     if matches!(&knowledge, DatumKnowledge::Lit { .. }) {

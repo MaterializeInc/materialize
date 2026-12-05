@@ -1519,6 +1519,7 @@ impl Typecheck {
                     typ
                 }
                 CallUnmaterializable(func) => func.output_type(),
+                Parameter(_, typ) => typ.clone(),
                 CallUnary { expr: _, func } => {
                     let typ_in = types.pop().expect("CallUnary child");
                     func.output_type(typ_in)

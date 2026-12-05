@@ -33,6 +33,7 @@ pub fn print_scalar(expr: &MirScalarExpr) -> Result<String, String> {
             err => Err(format!("cannot print error literal: {err}")),
         },
         CallUnmaterializable(func) => Ok(format!("{func}()")),
+        Parameter(n, _) => Ok(format!("${n}")),
         CallUnary { func, expr } => {
             let expr = print_scalar(expr)?;
             match func {

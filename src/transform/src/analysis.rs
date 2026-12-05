@@ -1630,7 +1630,8 @@ mod cardinality {
             match predicate_expr {
                 MirScalarExpr::Column(_, _)
                 | MirScalarExpr::Literal(_, _)
-                | MirScalarExpr::CallUnmaterializable(_) => OrderedFloat(1.0),
+                | MirScalarExpr::CallUnmaterializable(_)
+                | MirScalarExpr::Parameter(_, _) => OrderedFloat(1.0),
                 MirScalarExpr::CallUnary { func, expr } => match func {
                     UnaryFunc::Not(_) => OrderedFloat(1.0) - self.predicate(expr, unique_columns),
                     UnaryFunc::IsTrue(_) | UnaryFunc::IsFalse(_) => OrderedFloat(0.5),

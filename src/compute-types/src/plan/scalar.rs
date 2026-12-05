@@ -798,6 +798,10 @@ impl TryFrom<&MirScalarExpr> for LirScalarExpr {
                 }
             }
             CallUnmaterializable(f) => Err(vec![f.clone()]),
+            Parameter(n, _) => {
+                mz_ore::soft_panic_or_log!("parameter ${n} must be bound before lowering to LIR");
+                Err(vec![])
+            }
         }
     }
 }

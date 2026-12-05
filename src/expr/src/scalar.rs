@@ -66,6 +66,11 @@ pub enum MirScalarExpr {
     /// These functions cannot be evaluated by `MirScalarExpr::eval`. They must
     /// be transformed away by a higher layer.
     CallUnmaterializable(UnmaterializableFunc),
+    /// A parameter of a prepared statement, by its number (`$1` is 1), with its type.
+    ///
+    /// Like an unmaterializable call, a parameter cannot be evaluated by
+    /// `MirScalarExpr::eval`. It must be replaced by a literal before the plan runs.
+    Parameter(usize, ReprColumnType),
     /// A function call that takes one expression as an argument.
     CallUnary {
         func: UnaryFunc,
@@ -108,6 +113,7 @@ impl std::fmt::Debug for MirScalarExpr {
             MirScalarExpr::CallUnmaterializable(func) => {
                 write!(f, "CallUnmaterializable({func:?})")
             }
+            MirScalarExpr::Parameter(n, typ) => write!(f, "Parameter({n}, {typ:?})"),
             MirScalarExpr::CallUnary { func, expr } => {
                 write!(f, "CallUnary({func:?}, {expr:?})")
             }
@@ -1054,7 +1060,7 @@ impl MirScalarExpr {
                 columns.insert(*col);
             }
             MirScalarExpr::Literal(..) => {}
-            MirScalarExpr::CallUnmaterializable(_) => (),
+            MirScalarExpr::CallUnmaterializable(_) | MirScalarExpr::Parameter(..) => (),
             MirScalarExpr::CallUnary { func, expr } => {
                 if func.propagates_nulls() {
                     expr.non_null_requirements(columns);
@@ -1087,6 +1093,7 @@ impl MirScalarExpr {
             MirScalarExpr::Column(i, _name) => column_types[*i].clone(),
             MirScalarExpr::Literal(_, typ) => typ.clone(),
             MirScalarExpr::CallUnmaterializable(func) => func.output_type(),
+            MirScalarExpr::Parameter(_, typ) => typ.clone(),
             MirScalarExpr::CallUnary { expr, func } => func.output_type(expr.typ(column_types)),
             MirScalarExpr::CallBinary { expr1, expr2, func } => {
                 func.output_type(&[expr1.typ(column_types), expr2.typ(column_types)])
@@ -1114,11 +1121,12 @@ impl MirScalarExpr {
         contains
     }
 
-    /// True iff the expression contains an `UnmaterializableFunc`.
+    /// True iff the expression contains an `UnmaterializableFunc` or a parameter, that is,
+    /// something that cannot be evaluated yet.
     pub fn contains_unmaterializable(&self) -> bool {
         let mut contains = false;
         self.visit_pre(|e| {
-            if let MirScalarExpr::CallUnmaterializable(_) = e {
+            if let MirScalarExpr::CallUnmaterializable(_) | MirScalarExpr::Parameter(..) = e {
                 contains = true;
             }
         });
@@ -1194,6 +1202,7 @@ impl MirScalarExpr {
         let mut contains = false;
         self.visit_pre(|e| match e {
             MirScalarExpr::CallUnmaterializable(f) if !exceptions.contains(f) => contains = true,
+            MirScalarExpr::Parameter(..) => contains = true,
             _ => (),
         });
         contains
@@ -1267,6 +1276,9 @@ impl Eval for MirScalarExpr {
             MirScalarExpr::CallUnmaterializable(x) => Err(EvalError::Internal(
                 format!("cannot evaluate unmaterializable function: {:?}", x).into(),
             )),
+            MirScalarExpr::Parameter(n, _) => Err(EvalError::Internal(
+                format!("cannot evaluate unbound parameter ${n}").into(),
+            )),
             MirScalarExpr::CallUnary { func, expr } => {
                 let datum = func.eval(datums, temp_storage, expr.as_ref())?;
                 check_temp_storage_budget(temp_storage)?;
@@ -1297,6 +1309,8 @@ impl Eval for MirScalarExpr {
             MirScalarExpr::Column(_col, _name) => false,
             MirScalarExpr::Literal(row, ..) => row.is_err(),
             MirScalarExpr::CallUnmaterializable(_) => true,
+            // A parameter stands for a value.
+            MirScalarExpr::Parameter(..) => false,
             MirScalarExpr::CallUnary { func, expr } => func.could_error() || expr.could_error(),
             MirScalarExpr::CallBinary { func, expr1, expr2 } => {
                 func.could_error() || expr1.could_error() || expr2.could_error()
@@ -1363,7 +1377,7 @@ impl VisitChildren<Self> for MirScalarExpr {
     {
         use MirScalarExpr::*;
         match self {
-            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) => (),
+            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) | Parameter(_, _) => (),
             CallUnary { expr, .. } => {
                 f(expr);
             }
@@ -1390,7 +1404,7 @@ impl VisitChildren<Self> for MirScalarExpr {
     {
         use MirScalarExpr::*;
         match self {
-            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) => (),
+            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) | Parameter(_, _) => (),
             CallUnary { expr, .. } => {
                 f(expr);
             }
@@ -1417,7 +1431,7 @@ impl VisitChildren<Self> for MirScalarExpr {
     {
         use MirScalarExpr::*;
         match self {
-            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) => (),
+            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) | Parameter(_, _) => (),
             CallUnary { expr, .. } => {
                 f(expr)?;
             }
@@ -1445,7 +1459,7 @@ impl VisitChildren<Self> for MirScalarExpr {
     {
         use MirScalarExpr::*;
         match self {
-            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) => (),
+            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) | Parameter(_, _) => (),
             CallUnary { expr, .. } => {
                 f(expr)?;
             }
@@ -1530,7 +1544,7 @@ impl MirScalarExpr {
 
         use MirScalarExpr::*;
         match self {
-            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) => (),
+            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) | Parameter(_, _) => (),
             CallUnary { expr, .. } => {
                 first = Some(&**expr);
             }
@@ -1564,7 +1578,7 @@ impl MirScalarExpr {
 
         use MirScalarExpr::*;
         match self {
-            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) => (),
+            Column(_, _) | Literal(_, _) | CallUnmaterializable(_) | Parameter(_, _) => (),
             CallUnary { expr, .. } => {
                 first = Some(&mut **expr);
             }

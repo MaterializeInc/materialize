@@ -103,7 +103,8 @@ fn reduce_post(e: &mut MirScalarExpr, column_types: &[ReprColumnType], temp_stor
         // Evaluate and pull up constants
         MirScalarExpr::Column(_, _)
         | MirScalarExpr::Literal(_, _)
-        | MirScalarExpr::CallUnmaterializable(_) => {}
+        | MirScalarExpr::CallUnmaterializable(_)
+        | MirScalarExpr::Parameter(_, _) => {}
         MirScalarExpr::CallUnary { .. } => unary::reduce_call_unary(e, column_types, temp_storage),
         MirScalarExpr::CallBinary { .. } => {
             binary::reduce_call_binary(e, column_types, temp_storage)

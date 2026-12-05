@@ -2002,7 +2002,11 @@ impl MirRelationExpr {
         use MirScalarExpr::*;
         if let Err(_) = self.try_visit_scalars::<_, RecursionLimitError>(&mut |scalar| {
             result |= match scalar {
-                Column(_, _) | Literal(_, _) | CallUnmaterializable(_) | If { .. } => false,
+                Column(_, _)
+                | Literal(_, _)
+                | CallUnmaterializable(_)
+                | Parameter(_, _)
+                | If { .. } => false,
                 // Function calls are considered expensive
                 CallUnary { .. } | CallBinary { .. } | CallVariadic { .. } => true,
             };

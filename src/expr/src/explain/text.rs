@@ -1299,6 +1299,7 @@ impl HumanizeDisplay for MirScalarExpr {
                 e.child(row).fmt(f)
             }
             CallUnmaterializable(func) => write!(f, "{}()", func),
+            Parameter(n, _) => write!(f, "${}", n),
             CallUnary { func, expr } => {
                 if let crate::UnaryFunc::Not(_) = *func {
                     if let CallUnary { func, expr } = expr.as_ref() {

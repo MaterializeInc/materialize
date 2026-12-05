@@ -179,6 +179,9 @@ pub(crate) struct Context<'a> {
     /// Optional, because some callers don't have an `OptimizerMetrics` handy. When it's None, we
     /// simply don't write metrics.
     pub metrics: Option<&'a OptimizerMetrics>,
+    /// The types of the statement's parameters, by parameter number. A parameter with a type
+    /// here is lowered as a parameter. Any other parameter must have been bound before.
+    pub param_types: &'a BTreeMap<usize, SqlScalarType>,
 }
 
 impl HirRelationExpr {
@@ -190,9 +193,21 @@ impl HirRelationExpr {
         config: C,
         metrics: Option<&OptimizerMetrics>,
     ) -> Result<MirRelationExpr, PlanError> {
+        self.lower_with_parameters(config, metrics, &BTreeMap::new())
+    }
+
+    /// Like [`Self::lower`], but keeps the parameters that have a type in `param_types` as
+    /// parameters of the `MirRelationExpr`.
+    pub fn lower_with_parameters<C: Into<Config>>(
+        self,
+        config: C,
+        metrics: Option<&OptimizerMetrics>,
+        param_types: &BTreeMap<usize, SqlScalarType>,
+    ) -> Result<MirRelationExpr, PlanError> {
         let context = Context {
             config: &config.into(),
             metrics,
+            param_types,
         };
         let result = match self {
             // We directly rewrite a Constant into the corresponding `MirRelationExpr::Constant`
@@ -992,9 +1007,12 @@ impl HirScalarExpr {
             Ok::<MirScalarExpr, PlanError>(match self {
                 Column(col_ref, name) => SS::Column(col_map.get(&col_ref), name),
                 Literal(row, typ, _name) => SS::Literal(Ok(row), ReprColumnType::from(&typ)),
-                Parameter(_, _name) => {
-                    panic!("cannot decorrelate expression with unbound parameters")
-                }
+                Parameter(n, _name) => match context.param_types.get(&n) {
+                    Some(typ) => {
+                        SS::Parameter(n, ReprColumnType::from(&typ.clone().nullable(true)))
+                    }
+                    None => panic!("cannot decorrelate expression with unbound parameters"),
+                },
                 CallUnmaterializable(func, _name) => SS::CallUnmaterializable(func),
                 CallUnary {
                     func,

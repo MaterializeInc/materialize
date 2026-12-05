@@ -480,6 +480,9 @@ pub trait Interpreter {
     /// be transformed away by a higher layer.
     fn unmaterializable(&self, func: &UnmaterializableFunc) -> Self::Summary;
 
+    /// A parameter of a prepared statement, whose value is not known.
+    fn parameter(&self, col_type: &ReprColumnType) -> Self::Summary;
+
     /// A function call that takes one expression as an argument.
     fn unary(&self, func: &UnaryFunc, expr: Self::Summary) -> Self::Summary;
 
@@ -558,6 +561,7 @@ impl Interpretable for MirScalarExpr {
             MirScalarExpr::Column(id, _name) => interpreter.column(*id),
             MirScalarExpr::Literal(value, col_type) => interpreter.literal(value, col_type),
             MirScalarExpr::CallUnmaterializable(func) => interpreter.unmaterializable(func),
+            MirScalarExpr::Parameter(_, col_type) => interpreter.parameter(col_type),
             MirScalarExpr::CallUnary { func, expr } => {
                 let expr_range = expr.interpret(interpreter);
                 interpreter.unary(func, expr_range)
@@ -625,6 +629,10 @@ impl<'a, E: Interpreter + ?Sized> Interpreter for MfpEval<'a, E> {
 
     fn unmaterializable(&self, func: &UnmaterializableFunc) -> Self::Summary {
         self.evaluator.unmaterializable(func)
+    }
+
+    fn parameter(&self, col_type: &ReprColumnType) -> Self::Summary {
+        self.evaluator.parameter(col_type)
     }
 
     fn unary(&self, func: &UnaryFunc, expr: Self::Summary) -> Self::Summary {
@@ -1034,6 +1042,13 @@ impl<'a> Interpreter for ColumnSpecs<'a> {
         ColumnSpec { col_type, range }
     }
 
+    fn parameter(&self, col_type: &ReprColumnType) -> Self::Summary {
+        ColumnSpec {
+            col_type: col_type.clone(),
+            range: ResultSpec::has_type(col_type, true),
+        }
+    }
+
     fn unary(&self, func: &UnaryFunc, summary: Self::Summary) -> Self::Summary {
         let fallible = func.could_error() || summary.range.fallible;
         // Endpoint sampling proves a monotone function's output value range, but
@@ -1350,6 +1365,10 @@ impl Interpreter for Trace {
     }
 
     fn unmaterializable(&self, _func: &UnmaterializableFunc) -> Self::Summary {
+        TraceSummary::Dynamic
+    }
+
+    fn parameter(&self, _col_type: &ReprColumnType) -> Self::Summary {
         TraceSummary::Dynamic
     }
 
