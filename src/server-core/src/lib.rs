@@ -15,11 +15,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use clap::builder::ArgPredicate;
 use futures::stream::{BoxStream, Stream, StreamExt};
@@ -29,8 +29,11 @@ use mz_ore::error::ErrorExt;
 use mz_ore::netio::AsyncReady;
 use mz_ore::option::OptionExt;
 use mz_ore::task::JoinSetExt;
-use openssl::ssl::{SslAcceptor, SslContext, SslFiletype, SslMethod, SslOptions};
 use proxy_header::{ParseConfig, ProxiedAddress, ProxyHeader};
+use rustls::ServerConfig;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use schemars::JsonSchema;
 use scopeguard::ScopeGuard;
 use serde::{Deserialize, Serialize};
@@ -482,8 +485,8 @@ where
 /// Configures a server's TLS encryption and authentication.
 #[derive(Clone, Debug)]
 pub struct TlsConfig {
-    /// The SSL context used to manage incoming TLS negotiations.
-    pub context: SslContext,
+    /// The rustls configuration used to accept incoming TLS connections.
+    pub context: Arc<ServerConfig>,
     /// The TLS mode.
     pub mode: TlsMode,
 }
@@ -507,31 +510,24 @@ pub struct TlsCertConfig {
 }
 
 impl TlsCertConfig {
-    /// Returns the SSL context to use in TlsConfigs.
-    pub fn load_context(&self) -> Result<SslContext, anyhow::Error> {
-        // Mozilla publishes three presets: old, intermediate, and modern. They
-        // recommend the intermediate preset for general purpose servers, which
-        // is what we use, as it is compatible with nearly every client released
-        // in the last five years but does not include any known-problematic
-        // ciphers. We once tried to use the modern preset, but it was
-        // incompatible with Fivetran, and presumably other JDBC-based tools.
-        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
-        // Same suites as the preset, reordered so AES-256 wins whenever the
-        // client offers it. The preset lets the client's order decide, and
-        // most clients list AES-128 first.
-        builder.set_options(SslOptions::CIPHER_SERVER_PREFERENCE);
-        builder.set_ciphersuites(
-            "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256",
-        )?;
-        builder.set_cipher_list(
-            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
-             ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
-             ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:\
-             DHE-RSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256",
-        )?;
-        builder.set_certificate_chain_file(&self.cert)?;
-        builder.set_private_key_file(&self.key, SslFiletype::PEM)?;
-        Ok(builder.build().into_context())
+    /// Returns the rustls server configuration to use in TlsConfigs.
+    pub fn load_context(&self) -> Result<Arc<ServerConfig>, anyhow::Error> {
+        let certs = CertificateDer::pem_file_iter(&self.cert)
+            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+            .with_context(|| format!("reading TLS certificate {}", self.cert.display()))?;
+        if certs.is_empty() {
+            bail!("no certificates found in {}", self.cert.display());
+        }
+        let key = PrivateKeyDer::from_pem_file(&self.key)
+            .with_context(|| format!("reading TLS key {}", self.key.display()))?;
+        let mut config = ServerConfig::builder_with_provider(Arc::new(server_crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+        // Pick the suite by our order, so AES-256 wins whenever the client
+        // offers it. Most clients list AES-128 first.
+        config.ignore_client_order = true;
+        Ok(Arc::new(config))
     }
 
     /// Like [Self::load_context] but attempts to reload the files each time `ticker` yields an item.
@@ -568,23 +564,63 @@ impl TlsCertConfig {
     }
 }
 
-/// An SslContext whose inner value can be updated.
+/// The aws-lc-rs provider limited to the AEAD suites of Mozilla's
+/// intermediate preset, which suits nearly every client of the last five
+/// years. The modern preset broke JDBC-based tools. rustls has no DHE suites.
+fn server_crypto_provider() -> CryptoProvider {
+    use aws_lc_rs::cipher_suite::*;
+    use aws_lc_rs::kx_group::*;
+    CryptoProvider {
+        cipher_suites: vec![
+            TLS13_AES_256_GCM_SHA384,
+            TLS13_AES_128_GCM_SHA256,
+            TLS13_CHACHA20_POLY1305_SHA256,
+            TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ],
+        // NOTE: this order is not a server preference. rustls takes the
+        // first group in the client's order that is also listed here.
+        kx_groups: vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// A rustls server configuration whose inner value can be updated.
 #[derive(Clone, Debug)]
 pub struct ReloadingSslContext {
-    /// The current SSL context.
-    context: Arc<RwLock<SslContext>>,
+    /// The current server configuration.
+    context: Arc<RwLock<Arc<ServerConfig>>>,
 }
 
 impl ReloadingSslContext {
-    pub fn get(&self) -> RwLockReadGuard<'_, SslContext> {
-        self.context.read().expect("poisoned")
+    /// Returns the current server configuration.
+    pub fn get(&self) -> Arc<ServerConfig> {
+        Arc::clone(&self.context.read().expect("poisoned"))
+    }
+
+    /// Runs the server side of a TLS handshake on `io` with the current
+    /// configuration. On failure, returns `io` with the error so the caller
+    /// can shut it down.
+    pub async fn accept<IO>(
+        &self,
+        io: IO,
+    ) -> Result<tokio_rustls::server::TlsStream<IO>, (io::Error, IO)>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let acceptor = tokio_rustls::TlsAcceptor::from(self.get());
+        acceptor.accept(io).into_fallible().await
     }
 }
 
 /// Configures a server's TLS encryption and authentication with reloading.
 #[derive(Clone, Debug)]
 pub struct ReloadingTlsConfig {
-    /// The SSL context used to manage incoming TLS negotiations.
+    /// The rustls configuration used to accept incoming TLS connections.
     pub context: ReloadingSslContext,
     /// The TLS mode.
     pub mode: TlsMode,
@@ -671,8 +707,12 @@ impl TlsCliArgs {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use rustls::crypto::{CryptoProvider, aws_lc_rs};
+    use rustls::pki_types::ServerName;
+    use rustls::{NamedGroup, SupportedCipherSuite};
     use socket2::{Domain, Socket, Type};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -680,7 +720,80 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use super::LISTEN_BACKLOG;
-    use super::{Connection, ConnectionHandler, ServeConfig, Server, listen, serve};
+    use super::{
+        Connection, ConnectionHandler, ServeConfig, Server, TlsCertConfig,
+        cert_reload_never_reload, listen, serve,
+    };
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function in aws-lc-rs
+    async fn tls_negotiates_aes_256_and_ml_kem() {
+        use aws_lc_rs::cipher_suite::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert_config = TlsCertConfig {
+            cert: dir.path().join("tls.crt"),
+            key: dir.path().join("tls.key"),
+        };
+        std::fs::write(&cert_config.cert, cert.pem()).unwrap();
+        std::fs::write(&cert_config.key, key.serialize_pem()).unwrap();
+        let context = cert_config
+            .reloading_context(cert_reload_never_reload())
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+
+        let cases: [(_, SupportedCipherSuite); 2] = [
+            (&rustls::version::TLS13, TLS13_AES_256_GCM_SHA384),
+            (
+                &rustls::version::TLS12,
+                TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            ),
+        ];
+        for (version, expected_suite) in cases {
+            // AES-128 first, as most clients order them.
+            let provider = CryptoProvider {
+                cipher_suites: vec![
+                    TLS13_AES_128_GCM_SHA256,
+                    TLS13_AES_256_GCM_SHA384,
+                    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                ],
+                ..aws_lc_rs::default_provider()
+            };
+            let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+            let (client_io, server_io) = tokio::io::duplex(1 << 16);
+            let server_name = ServerName::try_from("localhost").unwrap();
+            let (server, client) = tokio::join!(
+                context.accept(server_io),
+                connector.connect(server_name, client_io),
+            );
+            server.map_err(|(e, _)| e).unwrap();
+            let client = client.unwrap();
+            let session = client.get_ref().1;
+            assert_eq!(session.protocol_version(), Some(version.version));
+            assert_eq!(
+                session.negotiated_cipher_suite().unwrap().suite(),
+                expected_suite.suite()
+            );
+            if version.version == rustls::ProtocolVersion::TLSv1_3 {
+                assert_eq!(
+                    session.negotiated_key_exchange_group().unwrap().name(),
+                    NamedGroup::X25519MLKEM768
+                );
+            }
+        }
+    }
 
     struct ReplyServer;
 
