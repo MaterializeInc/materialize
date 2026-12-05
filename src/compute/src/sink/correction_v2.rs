@@ -154,11 +154,11 @@ use columnar::bytes::indexed;
 use columnar::{Columnar, Index, Len, Ref};
 use itertools::Itertools;
 use mz_ore::cast::CastLossy;
-use mz_ore::pool::ChunkHandle;
+use mz_ore::pool::{ChunkHandle, PinnedChunk};
 use mz_ore::soft_assert_or_log;
 use mz_persist_client::metrics::{SinkMetrics, SinkWorkerMetrics, UpdateDelta};
 use mz_repr::{Diff, Row, Timestamp};
-use mz_timely_util::columnar::body::ColumnBody;
+use mz_timely_util::columnar::body::{ColumnBody, borrow_words};
 use mz_timely_util::columnar::chunk;
 use mz_timely_util::temporal::{Bucket, BucketChain};
 use timely::PartialOrder;
@@ -1702,10 +1702,8 @@ struct Chunk<D: Data> {
     ///
     /// Empty when the body stays on the heap, which is what
     /// [`mz_timely_util::columnar::chunk::try_spill_ref`] decides, and emptied again by
-    /// [`Chunk::body`]: a materialized chunk holds its body on the heap for the rest of its
-    /// life, so keeping the pool's copy alive would only double the footprint and hold budget
-    /// the pool could give to a chunk that still needs it. [`Chunk::with_view`] reads a copy and
-    /// leaves the body here.
+    /// [`Chunk::body`], which moves the body into `resident`. [`Chunk::with_view`] reads a copy
+    /// and leaves the body here.
     ///
     /// A `Mutex` (not `RefCell`) keeps the chunk `Sync`: cursors hold chunks behind a shared
     /// `Rc`, and the iterator returned by [`CorrectionV2::updates_before`] borrows them across
@@ -1719,7 +1717,7 @@ struct Chunk<D: Data> {
     /// cleared, so its address is stable and [`Chunk::index`] can hand out `Ref<'_>` borrows
     /// tied to `&self`. The allocation is freed when the chunk drops, which bounds resident
     /// memory to the chunks under an active merge front.
-    resident: OnceLock<ColumnBody<(D, Timestamp, Diff)>>,
+    resident: OnceLock<Materialized<D>>,
     /// Number of updates, cached so `len` and chain bookkeeping never page the chunk in.
     len: usize,
     /// Serialized size of the body in words, cached so size accounting never pages it in.
@@ -1734,6 +1732,23 @@ struct Chunk<D: Data> {
     /// treats deeper chunks as colder, and compresses them past the floor set by
     /// [`chunk::set_sink_compress_min_depth`].
     depth: u8,
+}
+
+/// A chunk's body once a merge or split has read it.
+enum Materialized<D: Data> {
+    /// On the heap: a body the pool declined, or one copied out of an evicted chunk.
+    Heap(ColumnBody<(D, Timestamp, Diff)>),
+    /// Read in place from the pool slot the body was written to.
+    Pinned(PinnedChunk),
+}
+
+impl<D: Data> Materialized<D> {
+    fn borrow(&self) -> ChunkView<'_, D> {
+        match self {
+            Materialized::Heap(body) => body.borrow(),
+            Materialized::Pinned(pinned) => borrow_words::<(D, Timestamp, Diff)>(pinned.words()),
+        }
+    }
 }
 
 impl<D: Data> fmt::Debug for Chunk<D> {
@@ -1779,7 +1794,10 @@ impl<D: Data> Chunk<D> {
                 indexed::encode(&mut words, &body.borrow());
                 body.clear();
                 let cell = OnceLock::new();
-                if cell.set(ColumnBody::Words(words)).is_err() {
+                if cell
+                    .set(Materialized::Heap(ColumnBody::Words(words)))
+                    .is_err()
+                {
                     unreachable!("cell is fresh");
                 }
                 (Mutex::new(None), cell)
@@ -1799,12 +1817,13 @@ impl<D: Data> Chunk<D> {
     /// Materialize the chunk's body, taking it out of the pool on first access.
     ///
     /// The returned reference is valid for as long as `&self`: the `OnceLock` slot is never
-    /// cleared once populated, so its contents have a stable address. Taking the body frees the
-    /// pool's copy, so the chunk holds exactly one.
+    /// cleared once populated, so its contents have a stable address. A body still in its pool
+    /// slot is pinned there and read in place, and an evicted one is copied out, so either way
+    /// the chunk holds exactly one copy.
     ///
     /// For reads by merges and splits, whose output replaces the chunk. A read after which the
     /// chunk survives uses [`Chunk::with_view`], which keeps the body spillable.
-    fn body(&self) -> &ColumnBody<(D, Timestamp, Diff)> {
+    fn body(&self) -> &Materialized<D> {
         self.resident.get_or_init(|| {
             let handle = self
                 .pooled
@@ -1812,9 +1831,14 @@ impl<D: Data> Chunk<D> {
                 .expect("pool handle mutex poisoned")
                 .take()
                 .expect("a chunk the pool declined is materialized at construction");
-            let mut words = Vec::new();
-            handle.take(&mut words);
-            ColumnBody::Words(words)
+            match handle.into_pinned() {
+                Ok(pinned) => Materialized::Pinned(pinned),
+                Err(handle) => {
+                    let mut words = Vec::new();
+                    handle.take(&mut words);
+                    Materialized::Heap(ColumnBody::Words(words))
+                }
+            }
         })
     }
 
@@ -1918,21 +1942,37 @@ impl<D: Data> Chunk<D> {
 
 /// Builder that mints fixed-size [`Chunk`]s from a stream of updates.
 ///
-/// Updates accumulate in one body, which is minted into a chunk as soon as it reports itself at
-/// capacity, so every chunk is a single, predictably sized body. Minting a spilled body leaves
-/// the typed allocation in place, so a builder that mints many chunks grows one allocation once.
+/// Updates accumulate in one body, which is minted into a chunk once the next update might not
+/// fit in [`CHUNK_BYTES`], so every chunk is a single, predictably sized body. Minting a spilled
+/// body leaves the typed allocation in place, so a builder that mints many chunks grows one
+/// allocation once.
 struct ChunkBuilder<D: Data> {
     /// The updates pushed since the last mint.
     current: ColumnBody<(D, Timestamp, Diff)>,
+    /// The serialized length of `current`, as of the last push.
+    len: usize,
+    /// The most a single push has grown a body's serialized length.
+    max_step: usize,
     /// The generational depth minted chunks carry.
     depth: u8,
 }
+
+/// The serialized size chunks are filled to.
+///
+/// A chunk takes a slot in the buffer pool's 2 MiB size class, whose slots are backed by one huge
+/// page each, so a chunk costs 2 MiB of RAM whatever its payload. Without spill the body is a
+/// heap allocation in the allocator's 2 MiB size class. Shipping at 90% of this, the threshold
+/// the columnar batcher uses, left about 10% of a spilled correction buffer's resident memory
+/// unused on staging.
+const CHUNK_BYTES: usize = 2 << 20;
 
 impl<D: Data> ChunkBuilder<D> {
     /// A builder whose chunks are minted at the given generational depth.
     fn at_depth(depth: u8) -> Self {
         Self {
             current: Default::default(),
+            len: 0,
+            max_step: 0,
             depth,
         }
     }
@@ -1950,10 +1990,18 @@ impl<D: Data> ChunkBuilder<D> {
         ColumnBody<(D, Timestamp, Diff)>: PushInto<T>,
     {
         PushInto::push_into(&mut self.current, item);
-        // The ship test walks the body's slice lengths, so it costs per push, not per byte.
-        self.current
-            .at_capacity()
-            .then(|| Chunk::mint(&mut self.current, self.depth))
+        // Measuring the length walks the body's slice lengths, so it costs per push, not per
+        // byte. An update wider than any before it can still carry a chunk past `CHUNK_BYTES`,
+        // into the next size class.
+        let len = self.current.length_in_bytes();
+        self.max_step = self.max_step.max(len - self.len);
+        self.len = len;
+        if len + self.max_step > CHUNK_BYTES {
+            self.len = 0;
+            Some(Chunk::mint(&mut self.current, self.depth))
+        } else {
+            None
+        }
     }
 
     /// Mint the updates pushed since the last mint, if any.
@@ -2209,6 +2257,34 @@ mod tests {
             expected += 1;
         }
         assert_eq!(expected, count);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow: filling a chunk needs tens of thousands of updates
+    fn chunks_fill_to_the_size_class() {
+        let mut builder = ChunkBuilder::<String>::at_depth(0);
+        let mut chunks = Vec::new();
+        for t in 0..300_000_u64 {
+            // Widths vary between pushes, as row widths do.
+            let d = "x".repeat(usize::try_from(t % 64).expect("fits"));
+            chunks.extend(builder.push(&(d, Timestamp::new(t), Diff::ONE)));
+        }
+        assert!(
+            chunks.len() > 2,
+            "expected several chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            let bytes = chunk.body_words * std::mem::size_of::<u64>();
+            assert!(
+                bytes <= CHUNK_BYTES,
+                "chunk of {bytes} bytes overflows the size class"
+            );
+            assert!(
+                bytes > CHUNK_BYTES - CHUNK_BYTES / 100,
+                "chunk of {bytes} bytes leaves more than 1% of the size class unused",
+            );
+        }
     }
 
     impl DataBytes for String {

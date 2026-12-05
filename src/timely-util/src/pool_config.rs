@@ -31,10 +31,13 @@
 
 use mz_ore::cast::CastLossy;
 
+pub(crate) mod adaptive;
 pub mod metrics;
 
 use mz_ore::cast::CastFrom;
 pub use mz_ore::pool::ExtentBackend;
+
+pub use adaptive::{AdaptiveBudget, set_heap_source};
 
 /// Process-wide buffer pool shared by every spill consumer in the process.
 ///
@@ -155,8 +158,7 @@ fn apply_to(
     let Some(pool) = slot.get_or_init(|| build_pool(backend)) else {
         return false;
     };
-    pool.set_budget(cfg.budget_bytes);
-    pool.set_rss_target(cfg.rss_target_bytes);
+    adaptive::configure(pool, &cfg);
     pool.set_spill_threads(cfg.spill_threads);
     pool.set_eager_backing(cfg.eager_backing);
     pool.set_file_release(
@@ -172,7 +174,8 @@ fn apply_to(
 /// limit that may include swap.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolPagerConfig {
-    /// Resident-bytes budget for uncompressed slots.
+    /// Resident-bytes budget for uncompressed slots. With `adaptive` set, the
+    /// floor the adaptive budget never goes below.
     pub budget_bytes: usize,
     /// Spill threads for off-worker eviction I/O (spawn-once).
     pub spill_threads: usize,
@@ -180,8 +183,12 @@ pub struct PoolPagerConfig {
     /// `BackedResident` ahead of pressure.
     pub eager_backing: bool,
     /// Ceiling on the pool's total RSS; the compressed-resident tier is the
-    /// headroom above the budget and warm cap. Zero collapses the tier.
+    /// headroom above the budget and warm cap. Zero collapses the tier. With
+    /// `adaptive` set, the floor of the adaptive RSS target.
     pub rss_target_bytes: usize,
+    /// Lets the budget and RSS target grow into the heap's headroom. `None`
+    /// applies `budget_bytes` and `rss_target_bytes` as they are.
+    pub adaptive: Option<AdaptiveBudget>,
     /// How often spill threads release free file store slots.
     pub file_release_interval: std::time::Duration,
     /// Bytes of free file store slots released per extent class and
@@ -241,6 +248,7 @@ mod tests {
         spill_threads: 0,
         eager_backing: false,
         rss_target_bytes: 0,
+        adaptive: None,
         file_release_interval: std::time::Duration::ZERO,
         file_release_bytes: 0,
     };
