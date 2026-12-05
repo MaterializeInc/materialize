@@ -856,6 +856,7 @@ steps:
         label: "Console SQL"
         depends_on: build-x86_64
         timeout_in_minutes: 30
+        parallelism: 3
         inputs:
           - console/**
           - test/console/**

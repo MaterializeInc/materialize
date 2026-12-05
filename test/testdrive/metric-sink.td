@@ -22,6 +22,11 @@
 # the default timeout is too tight here.
 $ set-sql-timeout duration=60s
 
+# Nearly every assertion below waits for the next scrape, so the default 10s
+# interval makes this file take over 3 minutes.
+$ postgres-execute connection=mz_system
+ALTER SYSTEM SET compute_prometheus_introspection_scrape_interval = '1s'
+
 # The churn cluster below takes its size from this default, so multi-size
 # testdrive configs can vary it like the rest of the suite.
 $ set-arg-default default-replica-size=scale=1,workers=1

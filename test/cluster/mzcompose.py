@@ -97,14 +97,16 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
     slow_tests = [
         "crash-on-replica-expiration-index",
+        "pg-late-add-restart",
         "test-incident-70",
         "test-refresh-mv-restart",
         "test-slow-seqno-hold",
     ]
 
     def process(name: str) -> None:
-        # incident-70, crash-on-replica-expiration-index, refresh-mv-restart
-        # and slow-seqno-hold are slow, run in separate CI step
+        # incident-70, crash-on-replica-expiration-index, pg-late-add-restart,
+        # refresh-mv-restart and slow-seqno-hold are slow, run in separate CI
+        # step
         # concurrent-connections is too flaky
         if name in (
             "default",
