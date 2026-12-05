@@ -156,3 +156,81 @@ EXECUTE param_text(current_user)
 
 statement error pg_backend_pid in a constant expression not yet supported
 SELECT pg_cancel_backend(pg_backend_pid())
+
+# Declared parameter types
+
+statement ok
+PREPARE types1 (int8) AS SELECT pg_typeof($1);
+
+query T
+EXECUTE types1(1);
+----
+bigint
+
+# A shorter list leaves the remaining parameters to be inferred.
+statement ok
+PREPARE types2 (int8) AS SELECT pg_typeof($1), pg_typeof($2::text);
+
+query TT
+EXECUTE types2(1, 'a');
+----
+bigint
+text
+
+# A longer list declares parameters that the statement does not use.
+statement ok
+PREPARE types3 (int, int8) AS SELECT pg_typeof($1);
+
+statement error expected 2 params, got 1
+EXECUTE types3(1);
+
+query T
+EXECUTE types3(1, 2);
+----
+integer
+
+# `unknown` leaves a parameter's type to be inferred.
+statement ok
+PREPARE types4 (unknown, int2) AS SELECT pg_typeof($1 || 'x'), pg_typeof($2);
+
+query TT
+EXECUTE types4('a', 1);
+----
+text
+smallint
+
+statement error operator does not exist: text \+ integer
+PREPARE types5 (text) AS SELECT $1 + 1;
+
+# As in PostgreSQL, the modifiers of a declared type are ignored.
+statement ok
+PREPARE types6 (numeric(10, 2), varchar(5)) AS SELECT $1, $2;
+
+query TT
+EXECUTE types6(1.234, 'abcdefgh');
+----
+1.234
+abcdefgh
+
+statement ok
+PREPARE types7 (int[]) AS SELECT $1[1];
+
+query I
+EXECUTE types7(ARRAY[7, 8]);
+----
+7
+
+# An argument of EXECUTE is cast to the declared type.
+statement ok
+PREPARE types8 (int) AS SELECT $1;
+
+query I
+EXECUTE types8(1.5);
+----
+2
+
+statement error type "no_such_type" does not exist
+PREPARE types9 (no_such_type) AS SELECT $1;
+
+statement error Expected a data type name, found right parenthesis
+PREPARE types10 () AS SELECT 1;

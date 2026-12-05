@@ -9755,6 +9755,22 @@ impl<'a> Parser<'a> {
         let name = self
             .parse_identifier()
             .map_parser_err(StatementKind::Prepare)?;
+        let param_types = if self.consume_token(&Token::LParen) {
+            let param_types = self
+                .parse_comma_separated(|parser| {
+                    if parser.parse_keyword(UNKNOWN) {
+                        Ok(None)
+                    } else {
+                        parser.parse_data_type().map(Some)
+                    }
+                })
+                .map_parser_err(StatementKind::Prepare)?;
+            self.expect_token(&Token::RParen)
+                .map_parser_err(StatementKind::Prepare)?;
+            param_types
+        } else {
+            vec![]
+        };
         self.expect_keyword(AS)
             .map_parser_err(StatementKind::Prepare)?;
         let pos = self.peek_pos();
@@ -9772,6 +9788,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Statement::Prepare(PrepareStatement {
             name,
+            param_types,
             stmt: Box::new(ast),
             sql: sql.to_string(),
         }))

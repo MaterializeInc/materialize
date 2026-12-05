@@ -18,7 +18,35 @@ PREPARE a AS SELECT 1 + $1
 ----
 PREPARE a AS SELECT 1 + $1
 =>
-Prepare(PrepareStatement { name: Ident("a"), stmt: Select(SelectStatement { query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Op { op: Op { namespace: None, op: "+" }, expr1: Value(Number("1")), expr2: Some(Parameter(1)) }, alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None }), sql: "SELECT 1 + $1" })
+Prepare(PrepareStatement { name: Ident("a"), param_types: [], stmt: Select(SelectStatement { query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Op { op: Op { namespace: None, op: "+" }, expr1: Value(Number("1")), expr2: Some(Parameter(1)) }, alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None }), sql: "SELECT 1 + $1" })
+
+parse-statement
+PREPARE a (int, text) AS SELECT $1, $2
+----
+PREPARE a (int4, text) AS SELECT $1, $2
+=>
+Prepare(PrepareStatement { name: Ident("a"), param_types: [Some(Other { name: Name(UnresolvedItemName([Ident("int4")])), typ_mod: [] }), Some(Other { name: Name(UnresolvedItemName([Ident("text")])), typ_mod: [] })], stmt: Select(SelectStatement { query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Parameter(1), alias: None }, Expr { expr: Parameter(2), alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None }), sql: "SELECT $1, $2" })
+
+parse-statement
+PREPARE a (unknown, numeric(10, 2), int[]) AS SELECT $1, $2, $3
+----
+PREPARE a (unknown, numeric(10, 2), int4[]) AS SELECT $1, $2, $3
+=>
+Prepare(PrepareStatement { name: Ident("a"), param_types: [None, Some(Other { name: Name(UnresolvedItemName([Ident("numeric")])), typ_mod: [10, 2] }), Some(Array(Other { name: Name(UnresolvedItemName([Ident("int4")])), typ_mod: [] }))], stmt: Select(SelectStatement { query: Query { ctes: Simple([]), body: Select(Select { distinct: None, projection: [Expr { expr: Parameter(1), alias: None }, Expr { expr: Parameter(2), alias: None }, Expr { expr: Parameter(3), alias: None }], from: [], selection: None, group_by: [], having: None, qualify: None, options: [] }), order_by: [], limit: None, offset: None }, as_of: None }), sql: "SELECT $1, $2, $3" })
+
+parse-statement
+PREPARE a () AS SELECT 1
+----
+error: Expected a data type name, found right parenthesis
+PREPARE a () AS SELECT 1
+           ^
+
+parse-statement
+PREPARE a (int AS SELECT 1
+----
+error: Expected right parenthesis, found AS
+PREPARE a (int AS SELECT 1
+               ^
 
 parse-statement
 EXECUTE a

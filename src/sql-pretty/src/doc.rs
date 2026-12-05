@@ -864,14 +864,26 @@ impl Pretty {
         .append(self.to_doc(&v.stmt))
     }
 
-    /// `PREPARE <name> AS <stmt>`. Recurses into the inner statement for the same
+    /// `PREPARE <name> [(<types>)] AS <stmt>`. Recurses into the inner statement for the same
     /// reason as [`Self::doc_declare`].
     pub(crate) fn doc_prepare<'a, T: AstInfo<NestedStatement = Statement<Raw>>>(
         &'a self,
         v: &'a PrepareStatement<T>,
     ) -> RcDoc<'a> {
-        RcDoc::text(format!("PREPARE {} AS ", v.name.to_ast_string_simple()))
-            .append(self.to_doc(&v.stmt))
+        let mut head = format!("PREPARE {}", v.name.to_ast_string_simple());
+        if !v.param_types.is_empty() {
+            let types = v
+                .param_types
+                .iter()
+                .map(|ty| match ty {
+                    Some(ty) => ty.to_ast_string_simple(),
+                    None => "unknown".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            head.push_str(&format!(" ({types})"));
+        }
+        RcDoc::text(format!("{head} AS ")).append(self.to_doc(&v.stmt))
     }
 
     fn doc_view_definition<'a, T: AstInfo>(&'a self, v: &'a ViewDefinition<T>) -> RcDoc<'a> {

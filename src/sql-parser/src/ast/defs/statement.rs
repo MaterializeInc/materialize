@@ -5538,6 +5538,8 @@ impl_display!(FetchDirection);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PrepareStatement<T: AstInfo> {
     pub name: Ident,
+    /// The declared parameter types. `None` is `unknown`: the type is inferred.
+    pub param_types: Vec<Option<T::DataType>>,
     pub stmt: Box<T::NestedStatement>,
     pub sql: String,
 }
@@ -5546,6 +5548,19 @@ impl<T: AstInfo> AstDisplay for PrepareStatement<T> {
     fn fmt<W: fmt::Write>(&self, f: &mut AstFormatter<W>) {
         f.write_str("PREPARE ");
         f.write_node(&self.name);
+        if !self.param_types.is_empty() {
+            f.write_str(" (");
+            let mut delim = "";
+            for ty in &self.param_types {
+                f.write_str(delim);
+                delim = ", ";
+                match ty {
+                    Some(ty) => f.write_node(ty),
+                    None => f.write_str("unknown"),
+                }
+            }
+            f.write_str(")");
+        }
         f.write_str(" AS ");
         f.write_node(&self.stmt);
     }

@@ -80,6 +80,20 @@ fn declare_inner_secret_not_redacted() {
 }
 
 #[mz_ore::test]
+#[cfg_attr(miri, ignore)] // can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+fn prepare_param_types_preserved() {
+    let pretty = pretty_str_simple(
+        "PREPARE p (int4, unknown, numeric(10, 2)) AS SELECT $1, $2, $3",
+        100,
+    )
+    .expect("pretty-prints");
+    assert!(
+        pretty.starts_with("PREPARE p (int4, unknown, numeric(10, 2)) AS SELECT"),
+        "{pretty}"
+    );
+}
+
+#[mz_ore::test]
 #[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
 fn materialized_view_as_of_preserved() {
     assert_lossless("CREATE MATERIALIZED VIEW mv AS SELECT 1 AS OF 12345");

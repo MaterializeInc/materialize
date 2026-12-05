@@ -297,10 +297,22 @@ pub fn describe_prepare(
 
 pub fn plan_prepare(
     scx: &StatementContext,
-    PrepareStatement { name, stmt, sql }: PrepareStatement<Aug>,
+    PrepareStatement {
+        name,
+        param_types,
+        stmt,
+        sql,
+    }: PrepareStatement<Aug>,
 ) -> Result<Plan, PlanError> {
-    // TODO: PREPARE supports specifying param types.
-    let param_types = [];
+    // As in PostgreSQL, the modifiers of a declared type are ignored.
+    let param_types = param_types
+        .iter()
+        .map(|ty| {
+            ty.as_ref()
+                .map(|ty| Ok(query::scalar_type_from_sql(scx, ty)?.without_modifiers()))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, PlanError>>()?;
     let (stmt_resolved, resolved_ids) = names::resolve(scx.catalog, *stmt.clone())?;
     let desc = describe(
         scx.pcx()?,
