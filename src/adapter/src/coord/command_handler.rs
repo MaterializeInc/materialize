@@ -80,7 +80,7 @@ use crate::util::{ClientTransmitter, CompletedClientTransmitter};
 use crate::webhook::{
     AppendWebhookResponse, AppendWebhookValidator, WebhookAppender, WebhookAppenderInvalidator,
 };
-use crate::{AppendWebhookError, ExecuteContext, catalog, metrics};
+use crate::{AppendWebhookError, ExecuteContext, ReadHolds, catalog, metrics};
 
 use super::{ExecuteContextExtra, ExecuteContextGuard};
 
@@ -1905,43 +1905,9 @@ impl Coordinator {
                 .iter()
                 .any(materialized_view_option_contains_temporal)
             {
-                let timeline_context = self
-                    .catalog()
-                    .validate_timeline_context(resolved_ids.collections().copied())?;
-
-                // We default to EpochMilliseconds, similarly to `determine_timestamp_for`,
-                // but even in the TimestampIndependent case.
-                // Note that we didn't accurately decide whether we are TimestampDependent
-                // or TimestampIndependent, because for this we'd need to also check whether
-                // `query.contains_temporal()`, similarly to how `peek_stage_validate` does.
-                // However, this doesn't matter here, as we are just going to default to
-                // EpochMilliseconds in both cases.
-                let timeline = timeline_context
-                    .timeline()
-                    .unwrap_or(&Timeline::EpochMilliseconds);
-
-                // Let's start with the timestamp oracle read timestamp.
-                let mut timestamp = self.get_timestamp_oracle(timeline).read_ts().await;
-
-                // If `least_valid_read` is later than the oracle, then advance to that time.
-                // If we didn't do this, then there would be a danger of missing the first refresh,
-                // which might cause the materialized view to be unreadable for hours. This might
-                // be what was happening here:
-                // https://github.com/MaterializeInc/database-issues/issues/7265#issuecomment-1931856361
-                //
-                // In the long term, it would be good to actually block the MV creation statement
-                // until `least_valid_read`. https://github.com/MaterializeInc/database-issues/issues/7504
-                // Without blocking, we have the problem that a REFRESH AT CREATION is not linearized
-                // with the CREATE MATERIALIZED VIEW statement, in the sense that a query from the MV
-                // after its creation might see input changes that happened after the CRATE MATERIALIZED
-                // VIEW statement returned.
-                let oracle_timestamp = timestamp;
-                let least_valid_read = read_holds.least_valid_read();
-                timestamp.advance_by(least_valid_read.borrow());
-
-                if oracle_timestamp != timestamp {
-                    warn!(%cmvs.name, %oracle_timestamp, %timestamp, "REFRESH MV's inputs are not readable at the oracle read ts");
-                }
+                let timestamp = self
+                    .creation_timestamp_for_materialized_view(cmvs, resolved_ids, &read_holds)
+                    .await?;
 
                 info!("Resolved `mz_now()` to {timestamp} for REFRESH MV");
                 Ok(Some(timestamp))
@@ -1959,6 +1925,55 @@ impl Coordinator {
         } else {
             Ok(None)
         }
+    }
+
+    /// Returns the time at which `cmvs` is created: the timestamp oracle's read timestamp,
+    /// advanced to the least valid read of `read_holds` if the inputs are not readable that early.
+    async fn creation_timestamp_for_materialized_view(
+        &self,
+        cmvs: &CreateMaterializedViewStatement<Aug>,
+        resolved_ids: &ResolvedIds,
+        read_holds: &ReadHolds,
+    ) -> Result<Timestamp, AdapterError> {
+        let timeline_context = self
+            .catalog()
+            .validate_timeline_context(resolved_ids.collections().copied())?;
+
+        // We default to EpochMilliseconds, similarly to `determine_timestamp_for`,
+        // but even in the TimestampIndependent case.
+        // Note that we didn't accurately decide whether we are TimestampDependent
+        // or TimestampIndependent, because for this we'd need to also check whether
+        // `query.contains_temporal()`, similarly to how `peek_stage_validate` does.
+        // However, this doesn't matter here, as we are just going to default to
+        // EpochMilliseconds in both cases.
+        let timeline = timeline_context
+            .timeline()
+            .unwrap_or(&Timeline::EpochMilliseconds);
+
+        // Let's start with the timestamp oracle read timestamp.
+        let mut timestamp = self.get_timestamp_oracle(timeline).read_ts().await;
+
+        // If `least_valid_read` is later than the oracle, then advance to that time.
+        // If we didn't do this, then there would be a danger of missing the first refresh of a
+        // REFRESH MV, which might cause the materialized view to be unreadable for hours. This
+        // might be what was happening here:
+        // https://github.com/MaterializeInc/database-issues/issues/7265#issuecomment-1931856361
+        //
+        // In the long term, it would be good to actually block the MV creation statement
+        // until `least_valid_read`. https://github.com/MaterializeInc/database-issues/issues/7504
+        // Without blocking, we have the problem that a REFRESH AT CREATION is not linearized
+        // with the CREATE MATERIALIZED VIEW statement, in the sense that a query from the MV
+        // after its creation might see input changes that happened after the CRATE MATERIALIZED
+        // VIEW statement returned.
+        let oracle_timestamp = timestamp;
+        let least_valid_read = read_holds.least_valid_read();
+        timestamp.advance_by(least_valid_read.borrow());
+
+        if oracle_timestamp != timestamp {
+            warn!(%cmvs.name, %oracle_timestamp, %timestamp, "materialized view's inputs are not readable at the oracle read ts");
+        }
+
+        Ok(timestamp)
     }
 
     /// Instruct the dataflow layer to cancel any ongoing, interactive work for
