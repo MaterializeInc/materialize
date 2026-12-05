@@ -3258,6 +3258,9 @@ mod tests {
     /// What applying item additions produced.
     struct Replay {
         state: serde_json::Value,
+        /// Each entry's `referenced_by` and `used_by`, which `state` skips. Their order follows
+        /// insertion order, so they are kept as sets.
+        dependents: BTreeMap<CatalogItemId, (BTreeSet<CatalogItemId>, BTreeSet<CatalogItemId>)>,
         builtin_table_updates: Vec<((CatalogItemId, Row), Diff)>,
         uncached_exprs: BTreeMap<GlobalId, LocalExpressions>,
     }
@@ -3288,8 +3291,16 @@ mod tests {
                 .extend(rows.into_iter().map(|(row, diff)| ((update.id, row), diff)));
         }
         differential_dataflow::consolidation::consolidate(&mut builtin_table_updates);
+        let set =
+            |ids: &[CatalogItemId]| -> BTreeSet<CatalogItemId> { ids.iter().cloned().collect() };
+        let dependents = state
+            .entry_by_id
+            .iter()
+            .map(|(id, entry)| (*id, (set(entry.referenced_by()), set(entry.used_by()))))
+            .collect();
         Replay {
             state: serde_json::to_value(&state).expect("serializes"),
+            dependents,
             builtin_table_updates,
             uncached_exprs: local_expression_cache.into_uncached_exprs(),
         }
@@ -3320,6 +3331,14 @@ mod tests {
 
     fn assert_same_replay(a: &Replay, b: &Replay) {
         assert_json_eq("state", &a.state, &b.state);
+        assert_eq!(a.dependents.len(), b.dependents.len());
+        for (id, dependents) in &a.dependents {
+            assert_eq!(
+                Some(dependents),
+                b.dependents.get(id),
+                "dependents of {id} differ"
+            );
+        }
         assert_eq!(a.builtin_table_updates, b.builtin_table_updates);
         assert_eq!(a.uncached_exprs, b.uncached_exprs);
     }
@@ -3369,26 +3388,6 @@ mod tests {
         .await
     }
 
-    /// Sorts the `referenced_by` and `used_by` lists in `state`, whose order follows the order
-    /// in which items were inserted.
-    fn sort_dependents(state: &mut serde_json::Value) {
-        use serde_json::Value;
-        match state {
-            Value::Object(fields) => {
-                for (key, value) in fields.iter_mut() {
-                    match value {
-                        Value::Array(ids) if key == "referenced_by" || key == "used_by" => {
-                            ids.sort_by_key(|id| id.to_string());
-                        }
-                        value => sort_dependents(value),
-                    }
-                }
-            }
-            Value::Array(values) => values.iter_mut().for_each(sort_dependents),
-            _ => {}
-        }
-    }
-
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] // slow
     async fn test_parallel_item_planning_applies_like_sequential() {
@@ -3407,7 +3406,7 @@ mod tests {
             let cached_exprs: BTreeMap<_, _> = cold.uncached_exprs.into_iter().step_by(2).collect();
             assert!(!cached_exprs.is_empty());
 
-            let mut sequential = replay(
+            let sequential = replay(
                 &base,
                 additions.clone(),
                 cached_exprs.clone(),
@@ -3415,10 +3414,16 @@ mod tests {
                 false,
             )
             .await;
-            sort_dependents(&mut sequential.state);
+            assert!(
+                sequential
+                    .dependents
+                    .iter()
+                    .any(|(id, (_, used_by))| id.is_user() && !used_by.is_empty()),
+                "no user item has dependents"
+            );
 
             for parsed_items in [parse_items(&additions), ParsedItemCache::default()] {
-                let mut parallel = replay(
+                let parallel = replay(
                     &base,
                     additions.clone(),
                     cached_exprs.clone(),
@@ -3426,7 +3431,6 @@ mod tests {
                     true,
                 )
                 .await;
-                sort_dependents(&mut parallel.state);
                 assert_same_replay(&sequential, &parallel);
             }
             catalog.expire().await;
