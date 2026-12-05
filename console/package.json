@@ -116,7 +116,7 @@
     "stripe": "^23.1.0",
     "style-mod": "^4.1.4",
     "ts-node": "^10.9.2",
-    "typescript": "^6.0.3",
+    "typescript": "^7.0.0",
     "use-resize-observer": "^10.0.0",
     "uuid": "^14.0.3",
     "zod": "^4.6.7"
