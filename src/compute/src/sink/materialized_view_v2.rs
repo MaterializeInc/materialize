@@ -57,8 +57,10 @@ use mz_compute_types::dyncfgs::{
 };
 use mz_dyncfg::{ConfigSet, ConfigValHandle};
 use mz_ore::cast::CastFrom;
+use mz_persist_client::Diagnostics;
 use mz_persist_client::batch::{Batch, ProtoBatch};
 use mz_persist_client::write::WriteHandle;
+use mz_persist_types::codec_impls::UnitSchema;
 use mz_repr::{Diff, GlobalId, Row, Timestamp};
 use mz_storage_types::StorageDiff;
 use mz_storage_types::sources::SourceData;
@@ -77,6 +79,7 @@ use crate::compute_state::ComputeState;
 use crate::render::StartSignal;
 use crate::render::errors::DataflowErrorSer;
 use crate::sink::correction::{ChannelLogging, Correction, CorrectionLogger};
+use crate::sink::first_batch_elision as elision;
 use crate::sink::materialized_view::{
     BatchDescription, BatchesStream, DescsStream, DesiredStreams, OkErr, PersistApi,
     PersistStreams, SharedSinkFrontier, advance, operator_name, persist_source,
@@ -111,6 +114,9 @@ pub(super) fn persist_sink<'s>(
         purpose: format!("MV sink {sink_id}"),
     };
 
+    let elision =
+        elision::Elision::get(sink_id, &as_of, scope.peers(), &compute_state.worker_config);
+
     let (desired, descs, sink_frontier) = mint::render(
         sink_id,
         persist_api.clone(),
@@ -127,15 +133,16 @@ pub(super) fn persist_sink<'s>(
     let batches = write::render(
         sink_id,
         persist_api.clone(),
-        as_of,
+        as_of.clone(),
         desired,
         persist,
         descs.clone(),
         read_only_rx,
         Rc::clone(&compute_state.worker_config),
+        Arc::clone(&elision),
     );
 
-    append::render(sink_id, persist_api, descs, batches);
+    append::render(sink_id, persist_api, as_of, descs, batches, elision);
 
     // Report sink frontier updates to the `ComputeState`.
     let collection = compute_state.expect_collection_mut(sink_id);
@@ -514,6 +521,8 @@ mod write {
         /// Write a batch with the given description. The task drains corrections and writes
         /// them to persist.
         WriteBatch(BatchDescription),
+        /// Drop all updates before the given `upper`, the upper of an elided first batch.
+        Elide(Antichain<Timestamp>),
     }
 
     /// The payload of a coalesced [`WriteCommand::Batch`].
@@ -582,6 +591,7 @@ mod write {
         descs: DescsStream<'s>,
         mut read_only_rx: watch::Receiver<bool>,
         worker_config: Rc<ConfigSet>,
+        elision: Arc<elision::Elision>,
     ) -> BatchesStream<'s> {
         let scope = desired.ok.scope();
         let worker_id = scope.index();
@@ -589,6 +599,10 @@ mod write {
         let name = operator_name(sink_id, "write");
         let mut builder = OperatorBuilderRc::new(name, scope.clone());
         let info = builder.operator_info();
+
+        elision.register_writer(Some(
+            scope.worker().sync_activator_for(info.address.to_vec()),
+        ));
 
         // Set up correction buffer logging. CorrectionLogger is not Send (uses timely
         // loggers), so the Tokio task uses ChannelLogging to send events back to the
@@ -728,6 +742,7 @@ mod write {
             drop(capabilities);
 
             let read_only = *read_only_rx.borrow_and_update();
+            let elision_lower = as_of.clone();
             let mut state = State::new(
                 sink_id,
                 worker_id,
@@ -738,6 +753,14 @@ mod write {
 
             // Whether a batch write is currently in flight in the Tokio task.
             let mut batch_in_flight: Option<(BatchDescription, Capability<Timestamp>)> = None;
+
+            // Whether this worker wrote the candidate batch for elision and still waits for the
+            // append worker's decision. While waiting, the persist frontiers stay at the
+            // candidate's `lower`, so the buffer's times are not advanced and the updates before
+            // its `upper` can still be dropped.
+            let mut awaiting_elision = false;
+            // The `upper` of the elided batch, while feedback before it may still arrive.
+            let mut feedback_skip: Option<Antichain<Timestamp>> = None;
 
             // CorrectionLogger lives on the Timely thread and drains events from
             // the channel each activation. On drop, it drains remaining events and
@@ -756,6 +779,26 @@ mod write {
                 if let Some(logger) = &mut correction_logger {
                     logger.apply_events();
                 }
+
+                // The `Elide` command must reach the task before any command that advances the
+                // buffer's since past the candidate's `lower`, and feedback must be filtered from
+                // the moment it is sent. Feedback that reached the buffer earlier is dropped by
+                // the `Elide` itself.
+                if awaiting_elision {
+                    match elision.outcome() {
+                        Some(elision::Outcome::Elided(upper)) => {
+                            state.trace(format!("eliding first batch before {upper:?}"));
+                            cmd_tx
+                                .send(WriteCommand::Elide(upper.clone()))
+                                .expect("write task unexpectedly gone");
+                            feedback_skip = Some(upper);
+                            awaiting_elision = false;
+                        }
+                        Some(elision::Outcome::Kept) => awaiting_elision = false,
+                        None => {}
+                    }
+                }
+
                 // Coalesce all work from this activation into a single command. This keeps
                 // per-chunk channel overhead low, which matters for hydration when many small
                 // Timely chunks arrive in a single activation sweep.
@@ -767,9 +810,15 @@ mod write {
                     batch.desired_err.append(data);
                 });
                 persist_ok_input.for_each(|_cap, data| {
+                    if let Some(upper) = &feedback_skip {
+                        data.retain(|(_, t, _)| upper.less_equal(t));
+                    }
                     batch.persist_ok.append(data);
                 });
                 persist_err_input.for_each(|_cap, data| {
+                    if let Some(upper) = &feedback_skip {
+                        data.retain(|(_, t, _)| upper.less_equal(t));
+                    }
                     batch.persist_err.append(data);
                 });
 
@@ -788,10 +837,18 @@ mod write {
                 // `advance_since`.
                 state.advance_desired_ok_frontier(frontiers[0].frontier());
                 state.advance_desired_err_frontier(frontiers[1].frontier());
-                if state.advance_persist_ok_frontier(frontiers[2].frontier())
-                    | state.advance_persist_err_frontier(frontiers[3].frontier())
+                if !awaiting_elision
+                    && (state.advance_persist_ok_frontier(frontiers[2].frontier())
+                        | state.advance_persist_err_frontier(frontiers[3].frontier()))
                 {
                     batch.persist_frontier = Some(state.persist_frontiers.frontier().to_owned());
+                }
+                // No feedback before the elided batch's `upper` can arrive once the persist
+                // frontiers pass it.
+                if feedback_skip.as_ref().is_some_and(|upper| {
+                    PartialOrder::less_equal(upper, state.persist_frontiers.frontier())
+                }) {
+                    feedback_skip = None;
                 }
                 // Track read-only mode so the forced consolidation stops re-arming once writes
                 // are allowed and the `WriteBatch` path takes over driving consolidation.
@@ -838,6 +895,11 @@ mod write {
                 // If no batch in flight, try to write a new batch.
                 if batch_in_flight.is_none() {
                     if let Some((desc, cap)) = state.maybe_start_batch(&cmd_tx) {
+                        // Only the first batch into a new shard can be elided, and its `lower` is
+                        // the `as_of`. See `elision` for why this worker has to wait.
+                        if desc.lower == elision_lower && elision.eligible() {
+                            awaiting_elision = true;
+                        }
                         batch_in_flight = Some((desc, cap));
                     }
                 }
@@ -894,6 +956,19 @@ mod write {
     ) -> Corrections {
         match cmd {
             WriteCommand::Batch(batch) => apply_batch(sink_id, corrections, batch).await,
+            WriteCommand::Elide(upper) => {
+                // Splitting chains can page in one chunk per chain, so this runs on a blocking
+                // thread like the other buffer maintenance.
+                mz_ore::task::spawn_blocking(
+                    || operator_name(sink_id, "write::elide"),
+                    move || {
+                        corrections.ok.discard_before(&upper);
+                        corrections.err.discard_before(&upper);
+                        corrections
+                    },
+                )
+                .await
+            }
             WriteCommand::WriteBatch(desc) => {
                 // Reading the updates back clones a row per update and, with spilling enabled,
                 // pages chunks back in, so it stalls the same way the consolidation does and runs
@@ -1371,8 +1446,10 @@ mod append {
     pub fn render<'s>(
         sink_id: GlobalId,
         persist_api: PersistApi,
+        as_of: Antichain<Timestamp>,
         descs: DescsStream<'s>,
         batches: BatchesStream<'s>,
+        elision: Arc<elision::Elision>,
     ) {
         let scope = descs.scope();
         let worker_id = scope.index();
@@ -1391,7 +1468,7 @@ mod append {
         let append_task_handle =
             mz_ore::task::spawn(|| operator_name(sink_id, "append"), async move {
                 let writer = persist_api.open_writer().await;
-                let mut state = State::new(sink_id, worker_id, writer);
+                let mut state = State::new(sink_id, worker_id, writer, persist_api, as_of, elision);
 
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
@@ -1470,6 +1547,10 @@ mod append {
         batch_description: Option<BatchDescription>,
         /// Batches received for `lower`.
         batches: Vec<Batch<SourceData, (), Timestamp, StorageDiff>>,
+        persist_api: PersistApi,
+        /// The `lower` of the only batch that can be elided, the sink's `as_of`.
+        elision_lower: Antichain<Timestamp>,
+        elision: Arc<elision::Elision>,
     }
 
     impl State {
@@ -1477,6 +1558,9 @@ mod append {
             sink_id: GlobalId,
             worker_id: usize,
             persist_writer: WriteHandle<SourceData, (), Timestamp, StorageDiff>,
+            persist_api: PersistApi,
+            elision_lower: Antichain<Timestamp>,
+            elision: Arc<elision::Elision>,
         ) -> Self {
             Self {
                 sink_id,
@@ -1486,7 +1570,42 @@ mod append {
                 lower: Antichain::from_elem(Timestamp::MIN),
                 batch_description: None,
                 batches: Default::default(),
+                persist_api,
+                elision_lower,
+                elision,
             }
+        }
+
+        /// Whether this worker owes the elision decision for `desc`.
+        ///
+        /// Write workers that wrote the candidate wait for the decision, so every path that
+        /// settles the candidate without appending it must publish [`elision::Outcome::Kept`].
+        fn decides_elision(&self, desc: &BatchDescription) -> bool {
+            desc.lower == self.elision_lower && desc.append_worker == self.worker_id
+        }
+
+        /// Whether the shard's `since` is before `upper`.
+        ///
+        /// The feedback source reads from the shard's `since`, advancing earlier updates to it.
+        /// Below `upper`, all feedback is then the elided batch only if the `since` is too.
+        async fn since_before(&self, upper: &Antichain<Timestamp>) -> bool {
+            let client = self.persist_api.open_client().await;
+            let reader = client
+                .open_leased_reader::<SourceData, (), Timestamp, StorageDiff>(
+                    self.persist_api.collection.data_shard,
+                    Arc::new(self.persist_api.collection.relation_desc.clone()),
+                    Arc::new(UnitSchema),
+                    Diagnostics {
+                        shard_name: self.persist_api.shard_name.clone(),
+                        handle_purpose: format!("{} elision", self.persist_api.purpose),
+                    },
+                    false,
+                )
+                .await
+                .expect("valid usage");
+            let before = PartialOrder::less_than(reader.since(), upper);
+            reader.expire().await;
+            before
         }
 
         fn trace<S: AsRef<str>>(&self, message: S) {
@@ -1514,8 +1633,12 @@ mod append {
         async fn advance_lower(&mut self, frontier: Antichain<Timestamp>) {
             assert!(PartialOrder::less_than(&self.lower, &frontier));
 
+            if let Some(desc) = self.batch_description.take() {
+                if self.decides_elision(&desc) {
+                    self.elision.publish(elision::Outcome::Kept);
+                }
+            }
             self.lower = frontier;
-            self.batch_description = None;
 
             // Remove stashed batches, cleaning up those we didn't append.
             for batch in self.batches.drain(..) {
@@ -1531,6 +1654,9 @@ mod append {
                 self.advance_lower(desc.lower.clone()).await;
             } else if &self.lower != &desc.lower {
                 self.trace(format!("skipping outdated batch description: {desc:?}"));
+                if self.decides_elision(&desc) {
+                    self.elision.publish(elision::Outcome::Kept);
+                }
                 return;
             }
 
@@ -1571,12 +1697,27 @@ mod append {
                 return;
             };
 
+            let decides_elision = self.decides_elision(&desc);
             let new_lower = match self.append_batches(desc).await {
-                Ok(shard_upper) => {
+                Ok((shard_upper, new_shard)) => {
                     self.trace("appended a batch");
+                    if decides_elision {
+                        let elide = new_shard
+                            && self.elision.eligible()
+                            && self.since_before(&shard_upper).await;
+                        let outcome = if elide {
+                            elision::Outcome::Elided(shard_upper.clone())
+                        } else {
+                            elision::Outcome::Kept
+                        };
+                        self.elision.publish(outcome);
+                    }
                     shard_upper
                 }
                 Err(shard_upper) => {
+                    if decides_elision {
+                        self.elision.publish(elision::Outcome::Kept);
+                    }
                     // Failing the append is expected in the presence of concurrent replicas. There
                     // is nothing special to do here: The self-correcting feedback mechanism
                     // ensures that we observe the concurrent changes, compute their consequences,
@@ -1595,7 +1736,8 @@ mod append {
         /// Append the current `batches` to the output shard.
         ///
         /// Returns whether the append was successful or not, and the current shard upper in either
-        /// case.
+        /// case. A successful append also reports whether the shard was new, i.e. its upper was
+        /// still the minimum time, so that it holds nothing but the appended batches.
         ///
         /// This method advances the shard upper to the batch `lower` if necessary. This is the
         /// mechanism that brings the shard upper to the sink as-of when appending the initial
@@ -1609,9 +1751,10 @@ mod append {
         async fn append_batches(
             &mut self,
             desc: BatchDescription,
-        ) -> Result<Antichain<Timestamp>, Antichain<Timestamp>> {
+        ) -> Result<(Antichain<Timestamp>, bool), Antichain<Timestamp>> {
             let (lower, upper) = (desc.lower, desc.upper);
             let mut to_append: Vec<_> = self.batches.iter_mut().collect();
+            let mut new_shard = false;
 
             loop {
                 let result = self
@@ -1621,9 +1764,12 @@ mod append {
                     .expect("valid usage");
 
                 match result {
-                    Ok(()) => return Ok(upper),
+                    Ok(()) => return Ok((upper, new_shard)),
                     Err(mismatch) if PartialOrder::less_than(&mismatch.current, &lower) => {
+                        // `advance_shard_upper` only succeeds on a shard whose upper is the
+                        // minimum time, so the shard holds no updates below `lower`.
                         advance_shard_upper(&mut self.persist_writer, lower.clone()).await;
+                        new_shard = true;
 
                         // At this point the shard's since and upper are likely the same, a state
                         // that is likely to hit edge-cases in logic reasoning about frontiers.

@@ -256,6 +256,67 @@ pub const COLUMN_PAGED_BATCHER_POOL_RSS_TARGET_FRACTION: Config<f64> = Config::n
     ParameterScope::Replica,
 );
 
+/// Let the buffer pool's budget and RSS target grow into the heap's headroom.
+///
+/// A fixed budget has to leave room for arrangements, which the pool cannot
+/// see, so a spill consumer whose data would fit in RAM evicts anyway. With
+/// this on, the pool's RSS target follows
+/// [`COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION`] of RAM less the heap the
+/// allocator reports, capped at [`COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION`].
+/// [`COLUMN_PAGED_BATCHER_BUDGET_FRACTION`] and
+/// [`COLUMN_PAGED_BATCHER_POOL_RSS_TARGET_FRACTION`] become floors. Builds
+/// without jemalloc report no heap and stay at the floors.
+pub const COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET: Config<bool> = Config::new(
+    "column_paged_batcher_adaptive_budget",
+    false,
+    "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and \
+     RSS target as floors.",
+    ParameterScope::Replica,
+);
+
+/// Share of physical RAM the heap and the buffer pool together may keep
+/// resident under [`COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET`]. The rest is margin
+/// for memory neither reports, and for heap growth between readings.
+pub const COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION: Config<f64> = Config::new(
+    "column_paged_batcher_adaptive_target_fraction",
+    0.8,
+    "With the adaptive pool budget, the share of physical RAM the heap and the buffer pool \
+     together may keep resident.",
+    ParameterScope::Replica,
+);
+
+/// Largest share of physical RAM the buffer pool's RSS target may grow to
+/// under [`COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET`].
+pub const COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION: Config<f64> = Config::new(
+    "column_paged_batcher_adaptive_ceiling_fraction",
+    0.6,
+    "With the adaptive pool budget, the largest share of physical RAM the buffer pool's RSS \
+     target may grow to.",
+    ParameterScope::Replica,
+);
+
+/// Under [`COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET`], the time the buffer pool
+/// may take to evict the memory it holds above its configured RSS target. The
+/// pool never grows past what its spill threads can evict in this window.
+pub const COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW: Config<Duration> = Config::new(
+    "column_paged_batcher_adaptive_shed_window",
+    Duration::from_secs(30),
+    "With the adaptive pool budget, the time the buffer pool may take to evict the memory it \
+     holds above its configured RSS target.",
+    ParameterScope::Replica,
+);
+
+/// Under [`COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET`], how far ahead the buffer
+/// pool holds back room for a growing heap, at the heap's current rate of
+/// growth. Zero holds back nothing.
+pub const COLUMN_PAGED_BATCHER_ADAPTIVE_GROWTH_LOOKAHEAD: Config<Duration> = Config::new(
+    "column_paged_batcher_adaptive_growth_lookahead",
+    Duration::ZERO,
+    "With the adaptive pool budget, how far ahead the buffer pool holds back room for a growing \
+     heap, at the heap's current rate of growth.",
+    ParameterScope::Replica,
+);
+
 /// Whether rendering should use `mz_join_core` rather than DD's `JoinCore::join_core`.
 pub const ENABLE_MZ_JOIN_CORE: Config<bool> = Config::new(
     "enable_mz_join_core",
@@ -831,6 +892,16 @@ pub const MV_SINK_ADVANCE_PERSIST_FRONTIERS: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+/// Whether the MV sink drops its first batch into a new shard from the correction buffer once
+/// the append succeeds, and skips that batch's persist feedback.
+pub const MV_SINK_ELIDE_FIRST_BATCH_FEEDBACK: Config<bool> = Config::new(
+    "compute_mv_sink_elide_first_batch_feedback",
+    false,
+    "Whether the MV sink drops its first batch into a new shard from the correction buffer \
+     once appended, instead of holding it until the persist feedback cancels it.",
+    ParameterScope::Replica,
+);
+
 /// Adds the full set of all compute `Config`s.
 pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
     configs
@@ -887,6 +958,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&COMPUTE_PROMETHEUS_INTROSPECTION_SCRAPE_INTERVAL)
         .add(&SUBSCRIBE_SNAPSHOT_OPTIMIZATION)
         .add(&MV_SINK_ADVANCE_PERSIST_FRONTIERS)
+        .add(&MV_SINK_ELIDE_FIRST_BATCH_FEEDBACK)
         .add(&ENABLE_COLUMN_PAGED_BATCHER)
         .add(&ENABLE_COLUMNAR_MERGE_BATCHER)
         .add(&ENABLE_COLUMNAR_ACCUMULABLE_DIFF)
@@ -898,5 +970,10 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&COLUMN_PAGED_BATCHER_SPILL_WORKER_FRACTION)
         .add(&COLUMN_PAGED_BATCHER_EAGER_BACKING)
         .add(&COLUMN_PAGED_BATCHER_POOL_RSS_TARGET_FRACTION)
+        .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET)
+        .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION)
+        .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION)
+        .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW)
+        .add(&COLUMN_PAGED_BATCHER_ADAPTIVE_GROWTH_LOOKAHEAD)
         .add(&COLUMN_CHUNK_COMPRESS_MIN_DEPTH)
 }
