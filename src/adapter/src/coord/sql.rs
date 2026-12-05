@@ -10,6 +10,8 @@
 //! Various utility methods used by the [`Coordinator`]. Ideally these are all
 //! put in more meaningfully named modules.
 
+use std::sync::Arc;
+
 use itertools::Itertools;
 use mz_adapter_types::connection::ConnectionId;
 use mz_ore::now::EpochMillis;
@@ -23,6 +25,7 @@ use crate::active_compute_sink::{ActiveComputeSink, ActiveComputeSinkRetireReaso
 use crate::catalog::Catalog;
 use crate::coord::Coordinator;
 use crate::coord::appends::{BuiltinTableAppendCompletion, BuiltinTableAppendNotify};
+use crate::plan_cache::PlanCache;
 use crate::session::{Session, StateRevision, TransactionStatus};
 use crate::util::describe;
 use crate::{AdapterError, ExecuteContext, ExecuteResponse, metrics};
@@ -199,13 +202,33 @@ impl Coordinator {
             session_state_revision: session.state_revision(),
         };
         if old_state_revision != current_state_revision {
-            let current_desc = Self::describe(
-                catalog,
-                session,
-                stmt.cloned(),
-                desc.param_types.iter().cloned().map(Some).collect(),
-            )?;
-            if &current_desc != desc {
+            // What a SELECT's description depends on is the plan cache's key, so every session
+            // with that key can take it from there until the catalog changes.
+            let key = stmt.and_then(|stmt| {
+                PlanCache::key_for(catalog, session, &Arc::new(stmt.clone()), &desc.param_types)
+            });
+            let cached = key
+                .as_ref()
+                .and_then(|key| catalog.plan_cache().get_description(key));
+            let param_types = || desc.param_types.iter().cloned().map(Some).collect();
+            let current_desc = match (cached, stmt) {
+                (Some(cached), Some(stmt)) => {
+                    session.retain_description(stmt.clone(), param_types(), (*cached).clone());
+                    cached
+                }
+                _ => {
+                    let current = Self::describe(catalog, session, stmt.cloned(), param_types())?;
+                    if let Some(key) = key {
+                        let capacity = mz_adapter_types::dyncfgs::PLAN_CACHE_MAX_ENTRIES
+                            .get(catalog.system_config().dyncfgs());
+                        catalog
+                            .plan_cache()
+                            .insert_description(key, current.clone(), capacity);
+                    }
+                    Arc::new(current)
+                }
+            };
+            if &*current_desc != desc {
                 Err(AdapterError::ChangedPlan(
                     "cached plan must not change result type".to_string(),
                 ))

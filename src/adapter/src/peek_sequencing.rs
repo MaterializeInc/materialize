@@ -54,7 +54,7 @@ use timely::progress::Antichain;
 use tracing::{Span, debug, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-use crate::catalog::{Catalog, CatalogState, ConnCatalog};
+use crate::catalog::{Catalog, CatalogState};
 use crate::command::{CatalogSnapshot, Command};
 use crate::coord;
 use crate::coord::peek::{FastPathPlan, PeekPlan, PeekResponseUnary};
@@ -69,7 +69,7 @@ use crate::optimize::dataflows::{
 };
 use crate::optimize::peek;
 use crate::peek_client::{ExecutionLogging, PeekCancelSafety, TakeOver};
-use crate::plan_cache::{OptimizedPlan, PlanCacheEntry, PlanCacheKey, PlannedStatement};
+use crate::plan_cache::{OptimizedPlan, PlanCache, PlanCacheEntry, PlanCacheKey, PlannedStatement};
 use crate::session::{Session, TransactionOps, TransactionStatus};
 use crate::statement_logging::StatementLifecycleEvent;
 use crate::{
@@ -321,7 +321,6 @@ impl PeekClient {
         &self,
         session: &Session,
         catalog: &Catalog,
-        conn_catalog: &ConnCatalog,
         stmt: &Arc<Statement<Raw>>,
         params: &Params,
     ) -> Option<PlanCacheKey> {
@@ -329,26 +328,20 @@ impl PeekClient {
             return None;
         }
         let vars = session.vars();
-        let bypass = !matches!(&**stmt, Statement::Select(_))
-            // Planning reads the transaction's own catalog state.
-            || session.transaction().catalog_state().is_some()
-            // A name may resolve to one of the connection's temporary objects.
-            || catalog.state().has_temporary_namespace(session.conn_id())
-            // These settings change how the optimizer runs.
-            || vars.emit_plan_insights_notice()
-            || vars.enable_session_cardinality_estimates();
-        if bypass {
+        // These settings change how the optimizer runs.
+        let key = if vars.emit_plan_insights_notice() || vars.enable_session_cardinality_estimates()
+        {
+            None
+        } else {
+            PlanCache::key_for(catalog, session, stmt, &params.expected_types)
+        };
+        if key.is_none() {
             self.metrics()
                 .plan_cache
                 .with_label_values(&["bypass"])
                 .inc();
-            return None;
         }
-        Some(conn_catalog.plan_cache_key(
-            Arc::clone(stmt),
-            params.expected_types.clone(),
-            session.transaction().cluster(),
-        ))
+        key
     }
 
     /// This is encapsulated in an inner function so that the outer function can still do statement
@@ -379,7 +372,7 @@ impl PeekClient {
 
         let conn_catalog = catalog.for_session(session);
 
-        let plan_cache_key = self.plan_cache_key(session, &catalog, &conn_catalog, &stmt, &params);
+        let plan_cache_key = self.plan_cache_key(session, &catalog, &stmt, &params);
         let cached = plan_cache_key
             .as_ref()
             .and_then(|key| catalog.plan_cache().get(key));

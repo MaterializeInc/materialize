@@ -24,11 +24,14 @@ use mz_controller_types::ClusterId;
 use mz_repr::role_id::RoleId;
 use mz_repr::{SqlRelationType, SqlScalarType};
 use mz_sql::names::{DatabaseId, ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier};
-use mz_sql::plan::Plan;
+use mz_sql::plan::{Plan, StatementDesc};
+use mz_sql::session::metadata::SessionMetadata;
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_transform::dataflow::DataflowMetainfo;
 
+use crate::catalog::Catalog;
 use crate::coord::peek::FastPathPlan;
+use crate::session::Session;
 
 /// The number of entries a cache keeps when its configured size is zero or unset.
 const DEFAULT_CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).expect("non-zero");
@@ -85,16 +88,59 @@ pub enum OptimizedPlan {
     },
 }
 
-/// A bounded cache of plans, valid for one version of the catalog.
+/// A bounded cache of plans and statement descriptions, valid for one version of the catalog.
 pub struct PlanCache {
     entries: Mutex<LruCache<PlanCacheKey, Arc<PlanCacheEntry>>>,
+    descriptions: Mutex<LruCache<PlanCacheKey, Arc<StatementDesc>>>,
 }
 
 impl PlanCache {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(LruCache::new(DEFAULT_CAPACITY)),
+            descriptions: Mutex::new(LruCache::new(DEFAULT_CAPACITY)),
         }
+    }
+
+    /// Returns the key under which the cache files `stmt` for `session`, or `None` if what
+    /// `stmt` means to this session can depend on more than the key holds.
+    pub fn key_for(
+        catalog: &Catalog,
+        session: &Session,
+        stmt: &Arc<Statement<Raw>>,
+        param_types: &[SqlScalarType],
+    ) -> Option<PlanCacheKey> {
+        if !mz_adapter_types::dyncfgs::ENABLE_PLAN_CACHE.get(catalog.system_config().dyncfgs()) {
+            return None;
+        }
+        let cacheable = matches!(&**stmt, Statement::Select(_))
+            // Planning reads the transaction's own catalog state.
+            && session.transaction().catalog_state().is_none()
+            // A name may resolve to one of the connection's temporary objects.
+            && !catalog.state().has_temporary_namespace(session.conn_id());
+        cacheable.then(|| {
+            catalog.for_session(session).plan_cache_key(
+                Arc::clone(stmt),
+                param_types.to_vec(),
+                session.transaction().cluster(),
+            )
+        })
+    }
+
+    /// Returns the description of the statement filed under `key`, if the cache has it.
+    pub fn get_description(&self, key: &PlanCacheKey) -> Option<Arc<StatementDesc>> {
+        let mut descriptions = self.descriptions.lock().expect("lock poisoned");
+        descriptions.get(key).map(Arc::clone)
+    }
+
+    /// Stores the description of the statement filed under `key`.
+    pub fn insert_description(&self, key: PlanCacheKey, desc: StatementDesc, capacity: usize) {
+        let capacity = NonZeroUsize::new(capacity).unwrap_or(DEFAULT_CAPACITY);
+        let mut descriptions = self.descriptions.lock().expect("lock poisoned");
+        if descriptions.cap() != capacity {
+            descriptions.resize(capacity);
+        }
+        descriptions.put(key, Arc::new(desc));
     }
 
     /// Returns the entry for `key`, if there is one.
