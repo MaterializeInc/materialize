@@ -1134,10 +1134,19 @@ impl MirScalarExpr {
     }
 
     /// True iff the expression contains a call that constant folding must not
-    /// evaluate: an `UnmaterializableFunc`, or a call to an
+    /// evaluate: an `UnmaterializableFunc`, a parameter, or a call to an
     /// [unbounded](UnaryFunc::is_unbounded) function.
     pub fn contains_unfoldable(&self) -> bool {
-        self.unfoldable_func().is_some()
+        self.unfoldable_func().is_some() || self.contains_parameter()
+    }
+
+    /// True iff the expression contains a parameter.
+    pub fn contains_parameter(&self) -> bool {
+        let mut contains = false;
+        Visit::visit_pre(self, &mut |e| {
+            contains |= matches!(e, MirScalarExpr::Parameter(..));
+        });
+        contains
     }
 
     /// The function of an [unfoldable](Self::contains_unfoldable) call in the
