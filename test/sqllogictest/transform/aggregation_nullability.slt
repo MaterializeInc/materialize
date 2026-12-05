@@ -1022,36 +1022,32 @@ WHERE t1.f2 = derived.agg2;
 Explained Query:
   With
     cte l0 =
-      CrossJoin type=differential // { arity: 2 }
-        implementation
-          %1:t3[×]ef » %0:t2[×]ef
-        ArrangeBy keys=[[]] // { arity: 1 }
-          Project (#1{f2}) // { arity: 1 }
-            ReadStorage materialize.public.t2 // { arity: 2 }
-        ArrangeBy keys=[[]] // { arity: 1 }
-          Project (#0{f1}) // { arity: 1 }
-            Filter (#1{f2} = 6) // { arity: 2 }
-              ReadStorage materialize.public.t3 // { arity: 2 }
+      ArrangeBy keys=[[]] // { arity: 0 }
+        Project () // { arity: 0 }
+          Filter (#1{f2} = 6) // { arity: 2 }
+            ReadStorage materialize.public.t3 // { arity: 2 }
     cte l1 =
       Union // { arity: 1 }
-        Project (#0{f2}) // { arity: 1 }
-          Get l0 // { arity: 2 }
-        Project (#4) // { arity: 1 }
-          Map (null) // { arity: 5 }
-            Join on=(#0{f1} = #2{f1} AND #1{f2} = #3{f2}) type=differential // { arity: 4 }
-              implementation
-                %0[#0, #1]KK » %1:t3[#0, #1]KK
-              ArrangeBy keys=[[#0{f1}, #1{f2}]] // { arity: 2 }
-                Union // { arity: 2 }
-                  Negate // { arity: 2 }
-                    Map (6) // { arity: 2 }
-                      Distinct project=[#0{f1}] // { arity: 1 }
-                        Project (#1{f1}) // { arity: 1 }
-                          Get l0 // { arity: 2 }
-                  Distinct project=[#0{f1}, #1{f2}] // { arity: 2 }
-                    ReadStorage materialize.public.t3 // { arity: 2 }
-              ArrangeBy keys=[[#0{f1}, #1{f2}]] // { arity: 2 }
-                ReadStorage materialize.public.t3 // { arity: 2 }
+        Map (null) // { arity: 1 }
+          Union // { arity: 0 }
+            Negate // { arity: 0 }
+              CrossJoin type=differential // { arity: 0 }
+                implementation
+                  %1[×]UA » %0:l0[×]ef
+                Get l0 // { arity: 0 }
+                ArrangeBy keys=[[]] // { arity: 0 }
+                  Distinct project=[] // { arity: 0 }
+                    Project () // { arity: 0 }
+                      ReadStorage materialize.public.t2 // { arity: 2 }
+            Project () // { arity: 0 }
+              ReadStorage materialize.public.t3 // { arity: 2 }
+        CrossJoin type=differential // { arity: 1 }
+          implementation
+            %1:l0[×]ef » %0:t2[×]ef
+          ArrangeBy keys=[[]] // { arity: 1 }
+            Project (#1{f2}) // { arity: 1 }
+              ReadStorage materialize.public.t2 // { arity: 2 }
+          Get l0 // { arity: 0 }
   Return // { arity: 1 }
     Project (#2{count}) // { arity: 1 }
       Join on=(#0{f2} = #1{max_f2}) type=delta // { arity: 3 }
