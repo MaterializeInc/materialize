@@ -60,8 +60,8 @@ use mz_storage_types::sources::load_generator::LoadGeneratorOutput;
 use mz_storage_types::sources::mysql::MySqlSourceDetails;
 use mz_storage_types::sources::postgres::PostgresSourcePublicationDetails;
 use mz_storage_types::sources::{
-    GenericSourceConnection, MzOffset, SourceConnection, SourceDesc, SourceExportStatementDetails,
-    SqlServerSourceExtras,
+    GenericSourceConnection, MzOffset, SdkSourceConnection, SourceConnection, SourceDesc,
+    SourceExportStatementDetails, SqlServerSourceExtras,
 };
 use prost::Message;
 use protobuf_native::MessageLite;
@@ -82,7 +82,11 @@ use crate::names::{
     ResolvedItemName,
 };
 use crate::plan::error::PlanError;
-use crate::plan::statement::ddl::load_generator_ast_to_generator;
+use crate::plan::statement::ddl::sdk::{
+    Origin as SdkOrigin, lookup_connector as sdk_lookup_connector,
+    require_enabled as sdk_require_enabled,
+};
+use crate::plan::statement::ddl::{load_generator_ast_to_generator, plan_sdk_source_connection};
 use crate::plan::{SourceReferences, StatementContext};
 use crate::pure::error::{IcebergSinkPurificationError, SqlServerSourcePurificationError};
 use crate::pure::mysql::{ensure_binlog_full_metadata, is_binlog_full_metadata};
@@ -95,6 +99,7 @@ use self::error::{
 
 pub(crate) mod error;
 mod references;
+mod sdk;
 mod source_preparation;
 
 pub use source_preparation::{
@@ -277,6 +282,13 @@ pub enum PurifiedExportDetails {
     LoadGenerator {
         table: Option<RelationDesc>,
         output: LoadGeneratorOutput,
+    },
+    Sdk {
+        connector: String,
+        table: mz_source_sdk::catalog::TableDesc,
+        snapshot_frontier: mz_source_sdk::Offset,
+        text_columns: Vec<String>,
+        exclude_columns: Vec<String>,
     },
 }
 
@@ -825,6 +837,7 @@ enum PreparedSourceConnection {
         mz_storage_types::connections::MySqlConnection,
     ),
     LoadGenerator(mz_storage_types::sources::load_generator::LoadGenerator),
+    Sdk(SdkSourceConnection),
 }
 
 #[derive(Clone, Debug)]
@@ -923,6 +936,20 @@ impl CreateSourcePreparation {
                     options,
                     &statement.include_metadata,
                 )?)
+            }
+            CreateSourceConnection::Sdk {
+                connector,
+                connection,
+                options,
+            } => {
+                let source = plan_sdk_source_connection(
+                    &scx,
+                    SdkOrigin::New,
+                    connector,
+                    connection,
+                    options,
+                )?;
+                PreparedSourceConnection::Sdk(source.into_inline_connection(catalog))
             }
         };
         let clock_as_of = match &statement.connection {
@@ -1439,6 +1466,28 @@ async fn execute_create_source_preparation(
                 }
             }
         }
+        (CreateSourceConnection::Sdk { .. }, PreparedSourceConnection::Sdk(source)) => {
+            if uses_old_syntax {
+                return Err(PlanError::SourceConnector {
+                    message: format!(
+                        "{} sources do not support column lists, key constraints, FORMAT, \
+                         ENVELOPE, INCLUDE, FOR ... or EXPOSE PROGRESS",
+                        source.connector
+                    ),
+                    detail: None,
+                    hint: Some(
+                        "Create a table for each upstream table with CREATE TABLE ... FROM SOURCE."
+                            .into(),
+                    ),
+                });
+            }
+            let upstream = sdk::Upstream::new(&source, storage_configuration).await?;
+            let discovery = upstream.discover().await?;
+            let reference_client = SourceReferenceClient::Sdk {
+                tables: discovery.tables,
+            };
+            retrieved_source_references = reference_client.get_source_references().await?;
+        }
         _ => unreachable!("source preparation inputs must match their statement"),
     }
 
@@ -1493,6 +1542,9 @@ fn prepare_alter_source(
         Some(desc) => desc.clone().into_inline_connection(scx.catalog),
         None => sql_bail!("cannot ALTER this type of source"),
     };
+    if let GenericSourceConnection::Sdk(source) = &desc.connection {
+        sdk_require_enabled(scx.catalog, sdk_lookup_connector(&source.connector)?)?;
+    }
     let source_name = item.name();
     let resolved_source_name = ResolvedItemName::Item {
         id: item.id(),
@@ -1884,6 +1936,14 @@ async fn purify_alter_source_refresh_references(
             };
             reference_client.get_source_references().await?
         }
+        GenericSourceConnection::Sdk(source) => {
+            let upstream = sdk::Upstream::new(&source, storage_configuration).await?;
+            let discovery = upstream.discover().await?;
+            let reference_client = SourceReferenceClient::Sdk {
+                tables: discovery.tables,
+            };
+            reference_client.get_source_references().await?
+        }
     };
     Ok(PurifiedStatement::PurifiedAlterSourceRefreshReferences {
         source_name: resolved_source_name,
@@ -2123,6 +2183,52 @@ async fn execute_table_from_source_preparation(
                 details: PurifiedExportDetails::Kafka {},
             }
         }
+        GenericSourceConnection::Sdk(source) => {
+            let upstream = sdk::Upstream::new(&source, storage_configuration).await?;
+            let mz_source_sdk::catalog::Discovery {
+                tables,
+                excluded_columns,
+                unavailable,
+            } = upstream.discover().await?;
+            retrieved_source_references = SourceReferenceClient::Sdk { tables }
+                .get_source_references()
+                .await?;
+            let export = retrieved_source_references
+                .requested_source_exports(requested_references.as_ref(), &unresolved_source_name)
+                .map_err(|error| {
+                    sdk::explain_missing_reference(
+                        error,
+                        retrieved_source_references.all_references(),
+                        &unavailable,
+                        requested_references.as_ref(),
+                    )
+                })?
+                .into_element();
+            let table = export
+                .meta
+                .sdk_table()
+                .ok_or_else(|| internal_err!("expected SDK source reference"))?
+                .clone();
+            // Read after discovery, so the snapshot sees at least the discovered schema.
+            let snapshot_frontier = upstream.upstream_frontier().await?;
+            // `prepare_table_from_source` qualified the column names with the reference.
+            let column_names = |columns: Vec<UnresolvedItemName>| {
+                columns
+                    .into_iter()
+                    .filter_map(|mut name| name.0.pop())
+                    .map(Ident::into_string)
+                    .collect()
+            };
+            sdk::purified_export(
+                upstream.connector(),
+                export.external_reference,
+                table,
+                &excluded_columns,
+                snapshot_frontier,
+                column_names(qualified_text_columns),
+                column_names(qualified_exclude_columns),
+            )?
+        }
     };
 
     Ok((purified_export, format_options))
@@ -2169,6 +2275,9 @@ fn prepare_table_from_source(
             sql_bail!("cannot ALTER this type of source")
         }
     };
+    if let GenericSourceConnection::Sdk(source) = &desc.connection {
+        sdk_require_enabled(scx.catalog, sdk_lookup_connector(&source.connector)?)?;
+    }
     let unresolved_source_name: UnresolvedItemName = source_name.full_item_name().clone().into();
 
     let crate::plan::statement::ddl::TableFromSourceOptionExtracted {
@@ -2451,6 +2560,48 @@ fn finish_table_from_source(
                 )))),
             })
         }
+        PurifiedExportDetails::Sdk { .. } => {
+            let sdk::SdkExportStatementValues {
+                columns: gen_columns,
+                constraints: gen_constraints,
+                text_columns: gen_text_columns,
+                exclude_columns: gen_exclude_columns,
+                details: gen_details,
+            } = sdk::generate_source_export_statement_values(&scx, purified_export)?;
+            for (name, values) in [
+                (TableFromSourceOptionName::TextColumns, gen_text_columns),
+                (
+                    TableFromSourceOptionName::ExcludeColumns,
+                    gen_exclude_columns,
+                ),
+            ] {
+                if let Some(option) = with_options.iter_mut().find(|o| o.name == name) {
+                    option.value = Some(WithOptionValue::Sequence(values));
+                }
+            }
+            match columns {
+                TableFromSourceColumns::NotSpecified => {
+                    *columns = TableFromSourceColumns::Defined(gen_columns);
+                    *constraints = gen_constraints;
+                }
+                TableFromSourceColumns::Named(_) => {
+                    sql_bail!("columns cannot be named for tables of source connector sources")
+                }
+                TableFromSourceColumns::Defined(_) => {
+                    // Purification is what populates the `Defined` variant;
+                    // reaching this is an internal invariant violation.
+                    bail_internal!(
+                        "column definitions cannot be explicitly set for this source type"
+                    )
+                }
+            }
+            with_options.push(TableFromSourceOption {
+                name: TableFromSourceOptionName::Details,
+                value: Some(WithOptionValue::Value(Value::String(hex::encode(
+                    gen_details.into_proto().encode_to_vec(),
+                )))),
+            })
+        }
         PurifiedExportDetails::Kafka {} => {
             // NOTE: Kafka tables have their 'schemas' purified into the statement inside the
             // format field, so we don't specify any columns or constraints to be stored
@@ -2506,6 +2657,7 @@ pub fn generate_progress_subsource_statement(
         CreateSourceConnection::LoadGenerator { .. } => {
             &mz_storage_types::sources::load_generator::LOAD_GEN_PROGRESS_DESC
         }
+        CreateSourceConnection::Sdk { .. } => &mz_storage_types::sources::sdk::SDK_PROGRESS_DESC,
     };
 
     let name = match progress_subsource {
@@ -2659,6 +2811,9 @@ pub fn generate_subsource_statements(
                 bail_internal!("Kafka sources do not produce data-bearing subsources");
             }
             vec![]
+        }
+        PurifiedExportDetails::Sdk { .. } => {
+            bail_internal!("purification rejects subsources for SDK sources")
         }
     };
     Ok(statements)

@@ -32,7 +32,8 @@ use mz_storage_types::sinks::StorageSinkDesc;
 use mz_storage_types::sources::{
     GenericSourceConnection, IngestionDescription, KafkaSourceConnection,
     LoadGeneratorSourceConnection, MySqlSourceConnection, PostgresSourceConnection,
-    SourceConnection, SourceData, SourceEnvelope, SourceTimestamp, SqlServerSourceConnection,
+    SdkSourceConnection, SourceConnection, SourceData, SourceEnvelope, SourceTimestamp,
+    SqlServerSourceConnection,
 };
 use timely::order::{PartialOrder, TotalOrder};
 use timely::progress::frontier::MutableAntichain;
@@ -402,6 +403,17 @@ impl<T: Timestamp + TimestampManipulation + Lattice + Codec64 + Display + Sync>
                                         &resume_uppers,
                                     )
                                     .await;
+                                to_vec_row(uppers)
+                            }
+                            GenericSourceConnection::Sdk(_) => {
+                                let uppers = reclock_resume_uppers::<SdkSourceConnection, _>(
+                                    &id,
+                                    &persist_clients,
+                                    &ingestion_description,
+                                    as_of.clone(),
+                                    &resume_uppers,
+                                )
+                                .await;
                                 to_vec_row(uppers)
                             }
                         };

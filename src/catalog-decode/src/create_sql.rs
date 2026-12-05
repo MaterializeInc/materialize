@@ -310,11 +310,16 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
 
             use mz_sql_parser::ast::CreateSourceConnection::*;
             let (source_type, connection) = match stmt.connection {
-                Kafka { connection, .. } => ("kafka", Some(connection)),
-                Postgres { connection, .. } => ("postgres", Some(connection)),
-                MySql { connection, .. } => ("mysql", Some(connection)),
-                SqlServer { connection, .. } => ("sql-server", Some(connection)),
-                LoadGenerator { .. } => ("load-generator", None),
+                Kafka { connection, .. } => ("kafka".into(), Some(connection)),
+                Postgres { connection, .. } => ("postgres".into(), Some(connection)),
+                MySql { connection, .. } => ("mysql".into(), Some(connection)),
+                SqlServer { connection, .. } => ("sql-server".into(), Some(connection)),
+                LoadGenerator { .. } => ("load-generator".into(), None),
+                Sdk {
+                    connector,
+                    connection,
+                    ..
+                } => (connector.into_string(), Some(connection)),
             };
             info.insert("source_type", json!(source_type));
             if let Some(conn) = connection {

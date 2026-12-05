@@ -95,6 +95,7 @@ pub mod aws;
 pub mod gcp;
 mod iceberg_credentials;
 pub mod inline;
+pub mod sdk;
 pub mod string_or_secret;
 
 /// The OAuth2 form field naming the scopes a token is requested for.
@@ -427,6 +428,7 @@ pub enum Connection<C: ConnectionAccess = InlinedConnection> {
     MySql(MySqlConnection<C>),
     SqlServer(SqlServerConnectionDetails<C>),
     IcebergCatalog(IcebergCatalogConnection<C>),
+    Sdk(sdk::SdkConnection),
 }
 
 impl<R: ConnectionResolver> IntoInlineConnection<Connection, R>
@@ -451,6 +453,7 @@ impl<R: ConnectionResolver> IntoInlineConnection<Connection, R>
             Connection::IcebergCatalog(iceberg) => {
                 Connection::IcebergCatalog(iceberg.into_inline_connection(r))
             }
+            Connection::Sdk(sdk) => Connection::Sdk(sdk),
         }
     }
 }
@@ -470,6 +473,7 @@ impl<C: ConnectionAccess> Connection<C> {
             Connection::MySql(conn) => conn.validate_by_default(),
             Connection::SqlServer(conn) => conn.validate_by_default(),
             Connection::IcebergCatalog(conn) => conn.validate_by_default(),
+            Connection::Sdk(conn) => conn.validate_by_default(),
         }
     }
 }
@@ -501,6 +505,7 @@ impl Connection<InlinedConnection> {
                 conn.validate(id, storage_configuration).await?;
             }
             Connection::IcebergCatalog(conn) => conn.validate(id, storage_configuration).await?,
+            Connection::Sdk(conn) => conn.validate(id, storage_configuration).await?,
         }
         Ok(())
     }
@@ -576,6 +581,13 @@ impl Connection<InlinedConnection> {
             o => unreachable!("{o:?} is not an Iceberg catalog connection"),
         }
     }
+
+    pub fn unwrap_sdk(self) -> <InlinedConnection as ConnectionAccess>::Sdk {
+        match self {
+            Self::Sdk(conn) => conn,
+            o => unreachable!("{o:?} is not an SDK connection"),
+        }
+    }
 }
 
 /// An error returned by [`Connection::validate`].
@@ -593,6 +605,8 @@ pub enum ConnectionValidationError {
     Gcp(#[from] gcp::GcpConnectionValidationError),
     #[error(transparent)]
     AwsPrivatelinkServiceName(#[from] InvalidAwsPrivatelinkServiceName),
+    #[error(transparent)]
+    Sdk(#[from] sdk::SdkConnectionValidationError),
     #[error("{}", .0.display_with_causes())]
     Other(#[from] anyhow::Error),
 }
@@ -607,6 +621,7 @@ impl ConnectionValidationError {
             ConnectionValidationError::Aws(e) => e.detail(),
             ConnectionValidationError::Gcp(e) => e.detail(),
             ConnectionValidationError::AwsPrivatelinkServiceName(_) => None,
+            ConnectionValidationError::Sdk(e) => e.detail(),
             ConnectionValidationError::Other(_) => None,
         }
     }
@@ -620,6 +635,7 @@ impl ConnectionValidationError {
             ConnectionValidationError::Aws(e) => e.hint(),
             ConnectionValidationError::Gcp(e) => e.hint(),
             ConnectionValidationError::AwsPrivatelinkServiceName(e) => Some(e.hint()),
+            ConnectionValidationError::Sdk(e) => e.hint(),
             ConnectionValidationError::Other(_) => None,
         }
     }
@@ -639,6 +655,7 @@ impl<C: ConnectionAccess> AlterCompatible for Connection<C> {
             (Self::SqlServer(s), Self::SqlServer(o)) => s.alter_compatible(id, o),
             (Self::GlueSchemaRegistry(s), Self::GlueSchemaRegistry(o)) => s.alter_compatible(id, o),
             (Self::IcebergCatalog(s), Self::IcebergCatalog(o)) => s.alter_compatible(id, o),
+            (Self::Sdk(s), Self::Sdk(o)) => s.alter_compatible(id, o),
             _ => {
                 tracing::warn!(
                     "Connection incompatible:\nself:\n{:#?}\n\nother\n{:#?}",

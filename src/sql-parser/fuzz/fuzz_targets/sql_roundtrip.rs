@@ -1426,6 +1426,63 @@ impl<'a, 'u> Gen<'a, 'u> {
         }
     }
 
+    /// ` (<words> = <value>, …)`, the option list of a source connector. Names
+    /// mix plain words and keywords, since the parser takes any run of words
+    /// before the `=`. Values cover every form the option grammar accepts.
+    fn sdk_option_list(&mut self) {
+        self.out.push_str(" (");
+        let n = self.pick(4);
+        for i in 0..n {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            for w in 0..1 + self.pick(3) {
+                if w > 0 {
+                    self.out.push(' ');
+                }
+                if self.chance(1, 3) {
+                    let kw = keywords();
+                    let k = self.pick(kw.len());
+                    self.out.push_str(kw[k]);
+                } else {
+                    self.one_of(&["PROJECT", "EMULATOR", "HOST", "KEY1", "CHANGE_STREAM"]);
+                }
+            }
+            self.out.push_str(" = ");
+            self.sdk_option_value(true);
+        }
+        self.out.push(')');
+    }
+
+    fn sdk_option_value(&mut self, allow_list: bool) {
+        match self.pick(if allow_list { 7 } else { 6 }) {
+            0 | 1 => self.string_value(),
+            2 => {
+                let n = self.pick(1000);
+                self.out.push_str(&n.to_string());
+            }
+            3 => self.one_of(&["true", "false", "-1", "INTERVAL '1s'"]),
+            4 => {
+                self.out.push_str("SECRET ");
+                self.qualified_name();
+            }
+            5 => {
+                self.out.push_str("CONNECTION ");
+                self.qualified_name();
+            }
+            _ => {
+                self.out.push('[');
+                for i in 0..self.pick(3) {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.sdk_option_value(false);
+                }
+                self.out.push(']');
+            }
+        }
+    }
+
     /// ` (opt, opt, …)` for an order-stable distinct subset of `names` (stable
     /// order ⇒ the printed option order matches, so it reparses identically).
     /// Emits nothing when the subset is empty unless `require_one` (some
@@ -1621,8 +1678,8 @@ impl<'a, 'u> Gen<'a, 'u> {
     }
 
     /// `CREATE SOURCE` over every connector kind (load generator, Kafka,
-    /// Postgres, MySQL, SQL Server), each with its full config-option space, and
-    /// the source-level `WITH (…)` options.
+    /// Postgres, MySQL, SQL Server, a source connector), each with its full
+    /// config-option space, and the source-level `WITH (…)` options.
     fn create_source(&mut self) {
         self.out.push_str("CREATE SOURCE ");
         if self.chance(1, 6) {
@@ -1633,7 +1690,7 @@ impl<'a, 'u> Gen<'a, 'u> {
             self.out.push_str(" IN CLUSTER ");
             self.ident();
         }
-        match self.pick(5) {
+        match self.pick(6) {
             0 => {
                 // Load generator, self-contained, needs no connection. Option
                 // and generator-kind validity is a planning concern, any pairing
@@ -1676,11 +1733,22 @@ impl<'a, 'u> Gen<'a, 'u> {
                 self.config_option_list(option_names("MySqlConfigOptionName"), false);
                 self.for_tables();
             }
-            _ => {
+            4 => {
                 self.out.push_str(" FROM SQL SERVER CONNECTION ");
                 self.qualified_name();
                 self.config_option_list(option_names("SqlServerConfigOptionName"), false);
                 self.for_tables();
+            }
+            _ => {
+                // A source connector, named by any identifier that is not a
+                // built-in type keyword.
+                self.out.push_str(" FROM ");
+                self.ident();
+                self.out.push_str(" CONNECTION ");
+                self.qualified_name();
+                if self.chance(2, 3) {
+                    self.sdk_option_list();
+                }
             }
         }
         if self.chance(1, 3) {
@@ -1737,16 +1805,21 @@ impl<'a, 'u> Gen<'a, 'u> {
         }
         self.qualified_name();
         self.out.push_str(" TO ");
-        self.one_of(&[
-            "KAFKA",
-            "CONFLUENT SCHEMA REGISTRY",
-            "POSTGRES",
-            "MYSQL",
-            "SQL SERVER",
-            "AWS",
-            "SSH TUNNEL",
-        ]);
-        self.config_option_list(option_names("ConnectionOptionName"), true);
+        if self.chance(1, 4) {
+            self.ident();
+            self.sdk_option_list();
+        } else {
+            self.one_of(&[
+                "KAFKA",
+                "CONFLUENT SCHEMA REGISTRY",
+                "POSTGRES",
+                "MYSQL",
+                "SQL SERVER",
+                "AWS",
+                "SSH TUNNEL",
+            ]);
+            self.config_option_list(option_names("ConnectionOptionName"), true);
+        }
         if self.chance(1, 8) {
             self.out.push_str(" WITH (VALIDATE = ");
             self.one_of(&["true", "false"]);

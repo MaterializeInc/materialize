@@ -36,5 +36,13 @@ message ProtoSourceExportStatementDetails {
     mz_storage_types.sources.sql_server.ProtoSqlServerSourceExportStatementDetails sql_server = 5;
     mz_storage_types.sources.load_generator.ProtoLoadGeneratorSourceExportStatementDetails loadgen = 3;
     mz_storage_types.sources.kafka.ProtoKafkaSourceExportStatementDetails kafka = 4;
+    ProtoSdkSourceExportStatementDetails sdk = 6;
   }
+}
+
+// The export details of a source built on `mz-source-sdk`: `SdkSourceExportStatementDetails`
+// encoded at `version`, a format Materialize owns.
+message ProtoSdkSourceExportStatementDetails {
+  uint32 version = 1;
+  bytes details = 2;
 }

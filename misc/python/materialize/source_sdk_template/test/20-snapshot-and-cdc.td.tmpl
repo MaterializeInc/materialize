@@ -1,0 +1,36 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# The canonical source: a snapshot, then streamed inserts, updates and deletes.
+
+# TODO: upstream, create table t (id integer primary key, v text) and insert
+# (1, 'one') and (2, 'two').
+
+> CREATE CONNECTION {{name}}_conn TO {{NAME}} (DATABASE = 'test', EMULATOR HOST = '${arg.{{name}}-host}')
+
+> CREATE SOURCE {{name}}_src FROM {{NAME}} CONNECTION {{name}}_conn
+
+> CREATE TABLE t FROM SOURCE {{name}}_src (REFERENCE "t")
+
+> SELECT type FROM mz_sources WHERE name = '{{name}}_src'
+{{name}}
+
+> SELECT * FROM t
+1 one
+2 two
+
+# TODO: upstream, in one transaction, update id 1 to 'uno', delete id 2 and
+# insert (3, 'three').
+
+> SELECT * FROM t
+1 uno
+3 three
+
+> SELECT status FROM mz_internal.mz_source_statuses WHERE name = '{{name}}_src'
+running

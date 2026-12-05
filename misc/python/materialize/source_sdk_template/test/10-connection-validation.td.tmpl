@@ -1,0 +1,22 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+# Connection options and connection validation. What every connector shares,
+# such as unknown and missing options and the connector gate, is tested once in
+# test/sqllogictest/source_connectors.slt.
+
+# TODO: create the upstream database this file connects to, and add a case for
+# each rule of validate_config and each failure check_connection reports.
+
+! CREATE CONNECTION c TO {{NAME}} (DATABASE = 'test', EMULATOR HOST = 'no-such-host:1')
+contains:no-such-host
+
+> CREATE CONNECTION {{name}}_conn TO {{NAME}} (DATABASE = 'test', EMULATOR HOST = '${arg.{{name}}-host}')
+
+> VALIDATE CONNECTION {{name}}_conn

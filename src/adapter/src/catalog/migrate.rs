@@ -389,8 +389,9 @@ fn rewrite_sources_to_tables(
                     }
                 });
             }
-            CreateSourceConnection::Kafka { .. } | CreateSourceConnection::LoadGenerator { .. } => {
-            }
+            CreateSourceConnection::Kafka { .. }
+            | CreateSourceConnection::LoadGenerator { .. }
+            | CreateSourceConnection::Sdk { .. } => {}
         }
 
         // Then, figure out the new statements for the progress and source.
@@ -616,6 +617,9 @@ fn rewrite_sources_to_tables(
                         full_source_name.item,
                         new_source_stmt,
                     )
+                }
+                CreateSourceConnection::Sdk { .. } => {
+                    unreachable!("SDK sources never have a progress subsource")
                 }
             };
 

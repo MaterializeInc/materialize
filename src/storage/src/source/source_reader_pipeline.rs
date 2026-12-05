@@ -122,6 +122,9 @@ pub struct RawSourceCreationConfig {
     // A semaphore that should be acquired by async operators in order to signal that upstream
     // operators should slow down.
     pub busy_signal: Arc<Semaphore>,
+    /// Whether the replica is in read-only mode, in which a source must not cause upstream side
+    /// effects such as acknowledging offsets.
+    pub read_only_rx: watch::Receiver<bool>,
 }
 
 /// Reduced version of [`RawSourceCreationConfig`] that is used when rendering
@@ -460,6 +463,7 @@ where
         config: _,
         remap_collection_id,
         busy_signal: _,
+        read_only_rx: _,
     } = config;
 
     let read_only_rx = storage_state.read_only_rx.clone();

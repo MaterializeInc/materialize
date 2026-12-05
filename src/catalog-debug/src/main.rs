@@ -179,6 +179,9 @@ async fn main() {
         enable_version_flag: true,
     });
 
+    // Opening the catalog re-plans every stored statement, including those of SDK sources.
+    mz_source_connectors::install();
+
     args.tracing
         .configure_tracing(
             StaticTracingConfig {

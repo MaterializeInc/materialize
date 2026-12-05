@@ -857,6 +857,22 @@ fn test_connection_option_redaction() {
                 "WAREHOUSE = wh_ok",
             ],
         },
+        Case {
+            // The parser cannot see a source connector's option specs, so every literal is
+            // redacted, and secrets keep their catalog names.
+            sql: "CREATE CONNECTION c TO spanner (PROJECT = 'project_leak', PORT = 4321, CREDENTIALS = SECRET creds_ref)",
+            redacted_absent: &["project_leak", "4321"],
+            redacted_present: &[
+                "PROJECT = '<REDACTED>'",
+                "PORT = '<REDACTED>'",
+                "CREDENTIALS = SECRET creds_ref",
+            ],
+        },
+        Case {
+            sql: "CREATE SOURCE s FROM spanner CONNECTION conn_ref (CHANGE STREAM = 'stream_leak')",
+            redacted_absent: &["stream_leak"],
+            redacted_present: &["FROM spanner CONNECTION conn_ref (CHANGE STREAM = '<REDACTED>')"],
+        },
     ];
 
     for case in cases {

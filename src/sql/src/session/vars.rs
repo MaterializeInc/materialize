@@ -1267,6 +1267,7 @@ impl SystemVars {
             &PERSIST_FAST_PATH_LIMIT,
             &METRICS_RETENTION,
             &DISABLED_METRIC_SINKS,
+            &ENABLED_SOURCE_CONNECTORS,
             &UNSAFE_MOCK_AUDIT_EVENT_TIMESTAMP,
             &ENABLE_RBAC_CHECKS,
             &PG_SOURCE_CONNECT_TIMEOUT,
@@ -2163,6 +2164,13 @@ impl SystemVars {
             .into_iter()
             .map(|s| s.as_str().into())
             .collect()
+    }
+
+    /// Whether the `enabled_source_connectors` configuration parameter lists `connector`.
+    pub fn source_connector_enabled(&self, connector: &str) -> bool {
+        self.expect_value::<Vec<Ident>>(&ENABLED_SOURCE_CONNECTORS)
+            .iter()
+            .any(|enabled| enabled.as_str() == connector)
     }
 
     /// Returns the `unsafe_mock_audit_event_timestamp` configuration parameter.

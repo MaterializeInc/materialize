@@ -1,0 +1,153 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The [`SourceConnector`] and [`SourceReader`] for {{display}}.
+//!
+//! The rustdoc of each trait method is its contract, and `doc/developer/source-sdk.md` gives the
+//! order to write them in.
+
+use std::sync::LazyLock;
+
+use async_trait::async_trait;
+use mz_source_sdk::catalog::Discovery;
+use mz_source_sdk::config::Config;
+use mz_source_sdk::reader::{ChangeWriter, SnapshotTable, SnapshotWriter, StreamEnd};
+use mz_source_sdk::spec::OptionType;
+use mz_source_sdk::{
+    Capabilities, ConnectorContext, ConnectorError, ConnectorInfo, Offset, OpenRequest,
+    OptionScope, OptionSpec, SourceConnector, SourceReader,
+};
+
+const DATABASE: &str = "DATABASE";
+const EMULATOR_HOST: &str = "EMULATOR HOST";
+
+/// The {{display}} connector, as registered in `mz-source-connectors`.
+pub static CONNECTOR: {{camel}}Connector = {{camel}}Connector;
+
+/// See [`CONNECTOR`].
+#[derive(Debug)]
+pub struct {{camel}}Connector;
+
+fn connector_info() -> ConnectorInfo {
+    ConnectorInfo {
+        name: "{{name}}".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "TODO: one line for the documentation.".into(),
+        // TODO: add `.read_only_safe()` once its documentation holds for this connector.
+        capabilities: Capabilities::new(),
+        connection_options: vec![
+            OptionSpec::new(DATABASE, OptionType::Text, "TODO: describe the option for users.")
+                .required(),
+            // NOTE: Materialize cannot yet vet an endpoint a user supplies, so an option that
+            // names a host, port or URL must be unsafe-only, which `mz-source-connectors` tests.
+            // The connector derives its production endpoint from the other options.
+            OptionSpec::new(
+                EMULATOR_HOST,
+                OptionType::Text,
+                "The `host:port` of a test upstream. For testing only.",
+            )
+            .unsafe_only(),
+        ],
+        source_options: vec![],
+    }
+}
+
+/// The error of each method that is not written yet. Transient, so an unfinished reader stalls the
+/// source instead of writing a permanent error into its data.
+fn not_implemented(method: &str) -> ConnectorError {
+    ConnectorError::transient(format!("{method} is not implemented in the {{name}} connector"))
+}
+
+#[async_trait]
+impl SourceConnector for {{camel}}Connector {
+    fn info(&self) -> &ConnectorInfo {
+        static INFO: LazyLock<ConnectorInfo> = LazyLock::new(connector_info);
+        &INFO
+    }
+
+    fn validate_config(&self, scope: OptionScope, config: &Config) -> Result<(), ConnectorError> {
+        let _ = (scope, config);
+        Ok(())
+    }
+
+    async fn check_connection(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+    ) -> Result<(), ConnectorError> {
+        let _database: &str = connection.get(DATABASE)?;
+        let _emulator: Option<&str> = connection.get_opt(EMULATOR_HOST)?;
+        let _ = cx;
+        Err(not_implemented("SourceConnector::check_connection"))
+    }
+
+    async fn discover(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Discovery, ConnectorError> {
+        // TODO: list the tables the reader can ingest, and explain the rest in
+        // `Discovery::unavailable` and `Discovery::excluded_columns`.
+        let _ = (cx, connection, source);
+        Err(not_implemented("SourceConnector::discover"))
+    }
+
+    async fn upstream_frontier(
+        &self,
+        cx: &dyn ConnectorContext,
+        connection: &Config,
+        source: &Config,
+    ) -> Result<Offset, ConnectorError> {
+        // NOTE: Read the frontier from the upstream's clock. The local clock can run ahead of
+        // what has committed upstream.
+        let _ = (cx, connection, source);
+        Err(not_implemented("SourceConnector::upstream_frontier"))
+    }
+
+    async fn open(&self, request: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
+        // TODO: connect, and keep what the reader needs from `request`.
+        let _ = request;
+        Ok(Box::new({{camel}}Reader))
+    }
+}
+
+/// Reads one source's tables.
+struct {{camel}}Reader;
+
+#[async_trait]
+impl SourceReader for {{camel}}Reader {
+    async fn upstream_frontier(&self) -> Result<Offset, ConnectorError> {
+        Err(not_implemented("SourceReader::upstream_frontier"))
+    }
+
+    async fn snapshot(
+        &self,
+        tables: &[SnapshotTable],
+        out: &mut dyn SnapshotWriter,
+    ) -> Result<(), ConnectorError> {
+        // TODO: for each table, call `out.start`, `out.schema` with the columns of its rows,
+        // `out.rows` with every row as of `frontier.prev()`, then `out.finish`.
+        let _ = (tables, out);
+        Err(not_implemented("SourceReader::snapshot"))
+    }
+
+    async fn stream(
+        &self,
+        from: Offset,
+        out: &mut dyn ChangeWriter,
+    ) -> Result<StreamEnd, ConnectorError> {
+        // TODO: send every transaction at or after `from` with `out.changes`, one offset each,
+        // and report `out.progress` even while the upstream is idle.
+        let _ = (from, out);
+        // An error here would end the reader while its snapshot runs, so the stub waits. The
+        // conformance suite's `snapshot` check can then pass before this method is written.
+        std::future::pending().await
+    }
+}
