@@ -210,3 +210,43 @@ FROM (
 )
 ----
 sink  iceberg  u5  u3  ns  tbl  append  NULL  NULL
+
+# A Postgres sink has no envelope and no format. Its schema defaults to
+# `public` when the statement names none.
+
+query TTTTTTTTTT
+SELECT
+  parsed->>'type',
+  parsed->>'sink_type',
+  parsed->>'cluster_id',
+  parsed->>'connection_id',
+  parsed->>'schema',
+  parsed->>'table',
+  parsed->>'envelope_type',
+  parsed->>'format',
+  parsed->>'key_format',
+  parsed->>'value_format'
+FROM (
+  SELECT mz_internal.parse_catalog_create_sql(
+    'CREATE SINK "materialize"."public"."pg" IN CLUSTER [u5] '
+    || 'FROM [u1 AS "materialize"."public"."t"] '
+    || 'INTO POSTGRES CONNECTION [u4 AS "materialize"."public"."pc"] '
+    || '(SCHEMA = ''analytics'', TABLE = ''tbl'') KEY (a) NOT ENFORCED'
+  ) AS parsed
+)
+----
+sink  postgres  u5  u4  analytics  tbl  NULL  NULL  NULL  NULL
+
+query TT
+SELECT
+  parsed->>'schema',
+  parsed->>'table'
+FROM (
+  SELECT mz_internal.parse_catalog_create_sql(
+    'CREATE SINK "materialize"."public"."pg" IN CLUSTER [u5] '
+    || 'FROM [u1 AS "materialize"."public"."t"] '
+    || 'INTO POSTGRES CONNECTION [u4 AS "materialize"."public"."pc"] (TABLE = ''tbl'')'
+  ) AS parsed
+)
+----
+public  tbl
