@@ -19,7 +19,7 @@ use mz_compute_types::dataflows::IndexDesc;
 use mz_compute_types::plan::LirRelationExpr;
 use mz_expr::visit::Visit;
 use mz_expr::{MirRelationExpr, MirScalarExpr, OptimizedMirRelationExpr, RowSetFinishing};
-use mz_ore::{soft_assert_or_log, soft_panic_or_log};
+use mz_ore::soft_panic_or_log;
 use mz_repr::explain::trace_plan;
 use mz_repr::{
     GlobalId, ReprRelationType, ReprScalarType, SqlRelationType, SqlScalarType, Timestamp,
@@ -178,6 +178,138 @@ impl Optimizer {
             return Ok(None);
         }
         Ok(Some((global_lir_plan, new_local_mir_plan)))
+    }
+
+    /// Builds the dataflow of a peek from the local plan `expr` and optimizes it: with the
+    /// fast-path optimizer if `allow_fast_path_optimizer` is set and the plan is a fast path
+    /// before optimization, else with the global optimizer. Returns the dataflow and whether the
+    /// fast-path optimizer was used.
+    fn optimize_peek_dataflow(
+        &mut self,
+        expr: &OptimizedMirRelationExpr,
+        typ: &SqlRelationType,
+        df_meta: &mut DataflowMetainfo,
+        timestamp_ctx: &TimestampContext,
+        stats: &dyn StatisticsOracle,
+        session: &dyn SessionMetadata,
+        allow_fast_path_optimizer: bool,
+    ) -> Result<(MirDataflowDescription, bool), OptimizerError> {
+        // We create a dataflow and optimize it, to determine if we can avoid building it.
+        // This can happen if the result optimizes to a constant, or to a `Get` expression
+        // around a maintained arrangement.
+        let key = typ
+            .default_key()
+            .iter()
+            .map(|k| MirScalarExpr::column(*k))
+            .collect();
+
+        // The assembled dataflow contains a view and an index of that view.
+        let mut df_builder = {
+            let catalog = self.catalog.state();
+            let compute = self.compute_instance.clone();
+            DataflowBuilder::new(catalog, compute).with_config(&self.config)
+        };
+
+        let debug_name = format!("oneshot-select-{}", self.select_id);
+        let mut df_desc = MirDataflowDescription::new(debug_name.to_string());
+
+        df_builder.import_view_into_dataflow(
+            &self.select_id,
+            expr,
+            &mut df_desc,
+            &self.config.features,
+        )?;
+        df_builder.maybe_reoptimize_imported_views(&mut df_desc, &self.config)?;
+
+        // TODO: Instead of conditioning here we should really
+        // reconsider how to render multi-plan peek dataflows. The main
+        // difficulty here is rendering the optional finishing bit.
+        if self.config.mode != OptimizeMode::Explain {
+            df_desc.export_index(
+                self.index_id,
+                IndexDesc {
+                    on_id: self.select_id,
+                    key,
+                },
+                ReprRelationType::from(typ),
+            );
+        }
+
+        // Set the `as_of` and `until` timestamps for the dataflow.
+        df_desc.set_as_of(timestamp_ctx.antichain());
+
+        // Get the single timestamp representing the `as_of` time.
+        let as_of = df_desc
+            .as_of
+            .clone()
+            .expect("as_of antichain")
+            .into_option()
+            .expect("unique as_of element");
+
+        // Resolve all unmaterializable function calls including mz_now().
+        let style = ExprPrepOneShot {
+            logical_time: EvalTime::Time(as_of),
+            session,
+            catalog_state: self.catalog.state(),
+        };
+        df_desc.visit_children(
+            |r| style.prep_relation_expr(r),
+            |s| style.prep_scalar_expr(s),
+        )?;
+
+        // Use the opportunity to name an `until` frontier that will prevent
+        // work we needn't perform. By default, `until` will be
+        // `Antichain::new()`, which prevents no updates and is safe.
+        //
+        // If `timestamp_ctx.antichain()` is empty, `timestamp_ctx.timestamp()`
+        // will return `None` and we use the default (empty) `until`. Otherwise,
+        // we expect to be able to set `until = as_of + 1` without an overflow, unless
+        // we query at the maximum timestamp. In this case, the default empty `until`
+        // is the correct choice.
+        if let Some(until) = timestamp_ctx
+            .timestamp()
+            .and_then(Timestamp::try_step_forward)
+        {
+            df_desc.until = Antichain::from_elem(until);
+        }
+
+        // Construct TransformCtx for global optimization.
+        let mut transform_ctx = TransformCtx::global(
+            &df_builder,
+            stats,
+            &self.config.features,
+            &self.typecheck_ctx,
+            df_meta,
+            Some(&mut self.metrics),
+        );
+
+        // Let's already try creating a fast path plan. If successful, we don't need to run the
+        // whole optimizer pipeline, but just a tiny subset of it. (But we'll need to run
+        // `create_fast_path_plan` later again, because, e.g., running `LiteralConstraints` is still
+        // ahead of us.)
+        let use_fast_path_optimizer = allow_fast_path_optimizer
+            && match create_fast_path_plan(
+                &mut df_desc,
+                self.select_id,
+                Some(&self.finishing),
+                self.config.features.persist_fast_path_limit,
+                self.config.persist_fast_path_order,
+            ) {
+                Ok(maybe_fast_path_plan) => maybe_fast_path_plan.is_some(),
+                Err(OptimizerError::InternalUnsafeMfpPlan(_)) => {
+                    // This is expected, in that `create_fast_path_plan` can choke on `mz_now`, which
+                    // we haven't removed yet.
+                    false
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            };
+
+        // Run global optimization.
+        mz_transform::optimize_dataflow(&mut df_desc, &mut transform_ctx, use_fast_path_optimizer)?;
+
+        Ok((df_desc, use_fast_path_optimizer))
     }
 
     pub fn cluster_id(&self) -> ComputeInstanceId {
@@ -404,119 +536,43 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
 
         let expr = OptimizedMirRelationExpr(expr);
 
-        // We create a dataflow and optimize it, to determine if we can avoid building it.
-        // This can happen if the result optimizes to a constant, or to a `Get` expression
-        // around a maintained arrangement.
-        let key = typ
-            .default_key()
-            .iter()
-            .map(|k| MirScalarExpr::column(*k))
-            .collect();
-
-        // The assembled dataflow contains a view and an index of that view.
-        let mut df_builder = {
-            let catalog = self.catalog.state();
-            let compute = self.compute_instance.clone();
-            DataflowBuilder::new(catalog, compute).with_config(&self.config)
-        };
-
-        let debug_name = format!("oneshot-select-{}", self.select_id);
-        let mut df_desc = MirDataflowDescription::new(debug_name.to_string());
-
-        df_builder.import_view_into_dataflow(
-            &self.select_id,
+        let (mut df_desc, used_fast_path_optimizer) = self.optimize_peek_dataflow(
             &expr,
-            &mut df_desc,
-            &self.config.features,
-        )?;
-        df_builder.maybe_reoptimize_imported_views(&mut df_desc, &self.config)?;
-
-        // TODO: Instead of conditioning here we should really
-        // reconsider how to render multi-plan peek dataflows. The main
-        // difficulty here is rendering the optional finishing bit.
-        if self.config.mode != OptimizeMode::Explain {
-            df_desc.export_index(
-                self.index_id,
-                IndexDesc {
-                    on_id: self.select_id,
-                    key,
-                },
-                ReprRelationType::from(&typ),
-            );
-        }
-
-        // Set the `as_of` and `until` timestamps for the dataflow.
-        df_desc.set_as_of(timestamp_ctx.antichain());
-
-        // Get the single timestamp representing the `as_of` time.
-        let as_of = df_desc
-            .as_of
-            .clone()
-            .expect("as_of antichain")
-            .into_option()
-            .expect("unique as_of element");
-
-        // Resolve all unmaterializable function calls including mz_now().
-        let style = ExprPrepOneShot {
-            logical_time: EvalTime::Time(as_of),
-            session,
-            catalog_state: self.catalog.state(),
-        };
-        df_desc.visit_children(
-            |r| style.prep_relation_expr(r),
-            |s| style.prep_scalar_expr(s),
-        )?;
-
-        // Use the opportunity to name an `until` frontier that will prevent
-        // work we needn't perform. By default, `until` will be
-        // `Antichain::new()`, which prevents no updates and is safe.
-        //
-        // If `timestamp_ctx.antichain()` is empty, `timestamp_ctx.timestamp()`
-        // will return `None` and we use the default (empty) `until`. Otherwise,
-        // we expect to be able to set `until = as_of + 1` without an overflow, unless
-        // we query at the maximum timestamp. In this case, the default empty `until`
-        // is the correct choice.
-        if let Some(until) = timestamp_ctx
-            .timestamp()
-            .and_then(Timestamp::try_step_forward)
-        {
-            df_desc.until = Antichain::from_elem(until);
-        }
-
-        // Construct TransformCtx for global optimization.
-        let mut transform_ctx = TransformCtx::global(
-            &df_builder,
-            &*stats,
-            &self.config.features,
-            &self.typecheck_ctx,
+            &typ,
             &mut df_meta,
-            Some(&mut self.metrics),
-        );
-
-        // Let's already try creating a fast path plan. If successful, we don't need to run the
-        // whole optimizer pipeline, but just a tiny subset of it. (But we'll need to run
-        // `create_fast_path_plan` later again, because, e.g., running `LiteralConstraints` is still
-        // ahead of us.)
-        let use_fast_path_optimizer = match create_fast_path_plan(
+            &timestamp_ctx,
+            &*stats,
+            session,
+            true,
+        )?;
+        let mut fast_path_plan = create_fast_path_plan(
             &mut df_desc,
             self.select_id,
             Some(&self.finishing),
             self.config.features.persist_fast_path_limit,
             self.config.persist_fast_path_order,
-        ) {
-            Ok(maybe_fast_path_plan) => maybe_fast_path_plan.is_some(),
-            Err(OptimizerError::InternalUnsafeMfpPlan(_)) => {
-                // This is expected, in that `create_fast_path_plan` can choke on `mz_now`, which we
-                // haven't removed yet.
-                false
-            }
-            Err(e) => {
-                return Err(e);
-            }
-        };
-
-        // Run global optimization.
-        mz_transform::optimize_dataflow(&mut df_desc, &mut transform_ctx, use_fast_path_optimizer)?;
+        )?;
+        if fast_path_plan.is_none() && used_fast_path_optimizer && !self.config.no_fast_path {
+            // The fast-path optimizer has rewritten a plan that was a fast path into one that is
+            // not. A plan that runs as a dataflow needs the global optimizer, which works on the
+            // local plan, so start over from it.
+            (df_desc, _) = self.optimize_peek_dataflow(
+                &expr,
+                &typ,
+                &mut df_meta,
+                &timestamp_ctx,
+                &*stats,
+                session,
+                false,
+            )?;
+            fast_path_plan = create_fast_path_plan(
+                &mut df_desc,
+                self.select_id,
+                Some(&self.finishing),
+                self.config.features.persist_fast_path_limit,
+                self.config.persist_fast_path_order,
+            )?;
+        }
 
         if self.config.mode == OptimizeMode::Explain {
             // Collect the list of indexes used by the dataflow at this point.
@@ -532,13 +588,7 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
         //     .map(|(_key, (_desc, typ))| typ.clone())
         //     .expect("GlobalMirPlan type");
 
-        let peek_plan = match create_fast_path_plan(
-            &mut df_desc,
-            self.select_id,
-            Some(&self.finishing),
-            self.config.features.persist_fast_path_limit,
-            self.config.persist_fast_path_order,
-        )? {
+        let peek_plan = match fast_path_plan {
             Some(plan) if !self.config.no_fast_path => {
                 if self.config.mode == OptimizeMode::Explain {
                     // Trace the `used_indexes` for the FastPathPlan.
@@ -562,11 +612,6 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
                 PeekPlan::FastPath(plan)
             }
             _ => {
-                soft_assert_or_log!(
-                    !use_fast_path_optimizer || self.config.no_fast_path,
-                    "The fast_path_optimizer shouldn't make a fast path plan slow path."
-                );
-
                 // Ensure all expressions are normalized before finalizing.
                 for build in df_desc.objects_to_build.iter_mut() {
                     normalize_lets(&mut build.plan.0, &self.config.features)?

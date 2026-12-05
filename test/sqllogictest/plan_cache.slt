@@ -1,0 +1,475 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+mode cockroach
+
+# Results of repeated SELECT statements with the plan cache on. A statement has to return what
+# it returns without the cache, at its first execution and at every later one. Each case
+# therefore runs a statement several times, and changes in between what the plan depends on.
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_plan_cache = true
+----
+COMPLETE 0
+
+statement ok
+CREATE TABLE t (k int, v text)
+
+statement ok
+INSERT INTO t SELECT g, 'value-' || g FROM generate_series(1, 10) g
+
+statement ok
+CREATE INDEX t_k ON t (k)
+
+# A statement without parameters, repeated.
+
+query IT
+SELECT * FROM t WHERE k = 5
+----
+5  value-5
+
+query IT
+SELECT * FROM t WHERE k = 5
+----
+5  value-5
+
+# New data is visible to a cached plan.
+
+statement ok
+INSERT INTO t VALUES (5, 'second')
+
+query IT rowsort
+SELECT * FROM t WHERE k = 5
+----
+5  second
+5  value-5
+
+statement ok
+DELETE FROM t WHERE v = 'second'
+
+# An unmaterializable call is evaluated at every execution.
+
+query B
+SELECT now() > '2020-01-01' FROM t WHERE k = 5
+----
+true
+
+query B
+SELECT now() > '2020-01-01' FROM t WHERE k = 5
+----
+true
+
+# Parameters: every execution gets the rows for its own values.
+
+statement ok
+PREPARE lookup AS SELECT v FROM t WHERE k = $1
+
+query T
+EXECUTE lookup(5)
+----
+value-5
+
+query T
+EXECUTE lookup(6)
+----
+value-6
+
+query T
+EXECUTE lookup(123)
+----
+
+# An argument of another type than the parameter is cast, also after the statement was cached.
+
+query T
+EXECUTE lookup(7::bigint)
+----
+value-7
+
+query T
+EXECUTE lookup('8'::text::int)
+----
+value-8
+
+query T
+EXECUTE lookup(NULL::int)
+----
+
+query T
+EXECUTE lookup(9)
+----
+value-9
+
+# A parameter in LIMIT, and one that removes a predicate.
+
+statement ok
+PREPARE first_rows AS SELECT k FROM t ORDER BY k LIMIT $1
+
+query I
+EXECUTE first_rows(2)
+----
+1
+2
+
+query I
+EXECUTE first_rows(3)
+----
+1
+2
+3
+
+query I
+EXECUTE first_rows(0)
+----
+
+statement ok
+PREPARE optional_filter AS SELECT k FROM t WHERE ($1::int IS NULL OR k = $1) AND k < 4 ORDER BY k
+
+query I
+EXECUTE optional_filter(2)
+----
+2
+
+query I
+EXECUTE optional_filter(NULL)
+----
+1
+2
+3
+
+query I
+EXECUTE optional_filter(3)
+----
+3
+
+# Two parameters, and one parameter used twice.
+
+statement ok
+PREPARE two_keys AS SELECT v FROM t WHERE k = $1 OR k = $2 ORDER BY 1
+
+query T
+EXECUTE two_keys(1, 2)
+----
+value-1
+value-2
+
+query T
+EXECUTE two_keys(3, 3)
+----
+value-3
+
+statement ok
+PREPARE used_twice AS SELECT k + $1, v FROM t WHERE k = $1
+
+query IT
+EXECUTE used_twice(4)
+----
+8  value-4
+
+query IT
+EXECUTE used_twice(5)
+----
+10  value-5
+
+# A statement that does not run as a fast path keeps its results.
+
+statement ok
+PREPARE counted AS SELECT count(*) FROM t WHERE k > $1
+
+query I
+EXECUTE counted(7)
+----
+3
+
+query I
+EXECUTE counted(8)
+----
+2
+
+query I
+EXECUTE counted(7)
+----
+3
+
+# A statement without FROM.
+
+statement ok
+PREPARE divide AS SELECT 10 / $1::int
+
+query I
+EXECUTE divide(5)
+----
+2
+
+query error division by zero
+EXECUTE divide(0)
+
+query I
+EXECUTE divide(2)
+----
+5
+
+# A constant that makes a call fail, next to an argument that is NULL: the call is NULL. With
+# another value the call fails.
+
+statement ok
+PREPARE bad_pattern AS SELECT k FROM t WHERE k = 5 AND right($1::text, 0) ~ 'ab('
+
+query I
+EXECUTE bad_pattern(NULL)
+----
+
+query I
+EXECUTE bad_pattern(NULL)
+----
+
+query error invalid regular expression
+EXECUTE bad_pattern('x')
+
+query I
+EXECUTE bad_pattern(NULL)
+----
+
+# An argument that fails, next to a NULL literal: the call fails.
+
+statement ok
+PREPARE null_and_failure AS SELECT pow(NULL::int, log10($1::int)) FROM t WHERE k = 5
+
+query error function log10 is not defined for zero
+EXECUTE null_and_failure(0)
+
+query error function log10 is not defined for zero
+EXECUTE null_and_failure(0)
+
+query R
+EXECUTE null_and_failure(10)
+----
+NULL
+
+# A change of the catalog between executions: an index is dropped and created, a table is
+# dropped and created with other rows.
+
+statement ok
+DROP INDEX t_k
+
+query T
+EXECUTE lookup(5)
+----
+value-5
+
+query IT
+SELECT * FROM t WHERE k = 5
+----
+5  value-5
+
+statement ok
+CREATE INDEX t_k ON t (k)
+
+query T
+EXECUTE lookup(5)
+----
+value-5
+
+query IT
+SELECT * FROM t WHERE k = 5
+----
+5  value-5
+
+statement ok
+CREATE TABLE replaced (a int)
+
+statement ok
+INSERT INTO replaced VALUES (1)
+
+statement ok
+PREPARE read_replaced AS SELECT a FROM replaced WHERE a < $1
+
+query I
+EXECUTE read_replaced(100)
+----
+1
+
+query I
+SELECT a FROM replaced
+----
+1
+
+statement ok
+DROP TABLE replaced
+
+statement ok
+CREATE TABLE replaced (a int)
+
+statement ok
+INSERT INTO replaced VALUES (2)
+
+query I
+EXECUTE read_replaced(100)
+----
+2
+
+query I
+SELECT a FROM replaced
+----
+2
+
+# The same text means another table after a change of the search path.
+
+statement ok
+CREATE SCHEMA other
+
+statement ok
+CREATE TABLE other.t (k int, v text)
+
+statement ok
+INSERT INTO other.t VALUES (5, 'other-5')
+
+query T
+SELECT v FROM t WHERE k = 5
+----
+value-5
+
+statement ok
+SET search_path = other, public
+
+query T
+SELECT v FROM t WHERE k = 5
+----
+other-5
+
+query T
+EXECUTE lookup(5)
+----
+other-5
+
+statement ok
+SET search_path = public
+
+query T
+SELECT v FROM t WHERE k = 5
+----
+value-5
+
+query T
+EXECUTE lookup(5)
+----
+value-5
+
+# A temporary table shadows the permanent one for its own session.
+
+statement ok
+CREATE TEMPORARY TABLE t (k int, v text)
+
+statement ok
+INSERT INTO t VALUES (5, 'temporary-5')
+
+query T
+SELECT v FROM t WHERE k = 5
+----
+temporary-5
+
+query T
+EXECUTE lookup(5)
+----
+temporary-5
+
+statement ok
+DROP TABLE mz_temp.t
+
+query T
+SELECT v FROM t WHERE k = 5
+----
+value-5
+
+# A collection without an index, read through the persist fast path.
+
+statement ok
+CREATE TABLE unindexed (a int)
+
+statement ok
+INSERT INTO unindexed VALUES (11), (12)
+
+statement ok
+CREATE MATERIALIZED VIEW unindexed_mv AS SELECT DISTINCT a FROM unindexed
+
+statement ok
+PREPARE from_persist AS SELECT a FROM unindexed_mv WHERE a = $1
+
+query I
+EXECUTE from_persist(11)
+----
+11
+
+query I
+EXECUTE from_persist(12)
+----
+12
+
+query I
+EXECUTE from_persist(13)
+----
+
+# A value that makes a select-list expression equal to a predicate's expression (SQL-868).
+
+statement ok
+PREPARE late_equal AS SELECT (a + $1::int)::int8 FROM unindexed_mv WHERE a::int8 = 11
+
+query I
+EXECUTE late_equal(0)
+----
+11
+
+query I
+EXECUTE late_equal(0)
+----
+11
+
+query I
+EXECUTE late_equal(5)
+----
+16
+
+# Inside a transaction.
+
+statement ok
+BEGIN
+
+query T
+EXECUTE lookup(5)
+----
+value-5
+
+query T
+EXECUTE lookup(6)
+----
+value-6
+
+statement ok
+COMMIT
+
+# With the cache off again, the same statements give the same results.
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_plan_cache = false
+----
+COMPLETE 0
+
+query T
+EXECUTE lookup(5)
+----
+value-5
+
+query IT
+SELECT * FROM t WHERE k = 5
+----
+5  value-5
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET enable_plan_cache
+----
+COMPLETE 0

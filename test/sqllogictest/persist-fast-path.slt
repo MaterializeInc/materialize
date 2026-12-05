@@ -422,3 +422,28 @@ simple conn=mz_system,user=mz_system
 ALTER SYSTEM RESET persist_fast_path_limit
 ----
 COMPLETE 0
+
+# A value that is known only after the local optimization, such as the result of an
+# unmaterializable call, can make a select-list expression equal to a predicate's expression.
+# The fast-path optimizer then shares that expression as a mapped column, and the key lookup
+# is no fast path any more. Such a query has to go through the global optimizer.
+statement ok
+CREATE TABLE late_value (a int)
+
+statement ok
+INSERT INTO late_value VALUES (11), (12)
+
+statement ok
+CREATE MATERIALIZED VIEW late_value_mv AS SELECT DISTINCT a FROM late_value
+
+query I
+SELECT (a + (mz_version_num() - mz_version_num()))::int8 FROM late_value_mv WHERE a::int8 = 11
+----
+11
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR SELECT (a + (mz_version_num() - mz_version_num()))::int8 FROM late_value_mv WHERE a::int8 = 11
+----
+TO BE REWRITTEN
+
+EOF
