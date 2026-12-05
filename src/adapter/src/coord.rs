@@ -3284,24 +3284,50 @@ impl Coordinator {
         // to be registered with the storage controller first. Thus we register collections in
         // layers: Each iteration registers the collections whose dependencies are all already
         // registered.
+        //
+        // User collections get no derived since, so they wait only for the collections that
+        // `StorageCollections` looks up when registering them. ID order does not cover those: a
+        // table created from a source in a transaction keeps its ID when another session replaces
+        // the source before the commit. Collections that only read others through compute, such
+        // as chains of materialized views, share a layer.
         let mut pending: BTreeMap<_, _> = collections.into_iter().collect();
 
-        // Precompute storage-collection dependencies for each collection.
-        let transitive_dep_gids: BTreeMap<_, _> = pending
-            .keys()
-            .map(|gid| {
-                let entry = self.catalog.get_entry_by_global_id(gid);
-                let item_id = entry.id();
-                let deps = self.catalog.state().transitive_uses(item_id);
-                let dep_gids: BTreeSet<_> = deps
-                    // Ignore self-dependencies. For example, `transitive_uses` includes the input ID,
-                    // and CTs can depend on themselves.
-                    .filter(|dep_id| *dep_id != item_id)
-                    .map(|dep_id| self.catalog.get_entry(&dep_id).latest_global_id())
-                    // Ignore dependencies on objects that are not storage collections.
-                    .filter(|dep_gid| pending.contains_key(dep_gid))
-                    .collect();
-                (*gid, dep_gids)
+        // Precompute dependencies for each collection.
+        let dep_gids: BTreeMap<_, _> = pending
+            .iter()
+            .map(|(gid, collection)| {
+                let deps: BTreeSet<_> = if gid.is_system() {
+                    let entry = self.catalog.get_entry_by_global_id(gid);
+                    let item_id = entry.id();
+                    self.catalog
+                        .state()
+                        .transitive_uses(item_id)
+                        // Ignore self-dependencies. For example, `transitive_uses` includes the
+                        // input ID, and CTs can depend on themselves.
+                        .filter(|dep_id| *dep_id != item_id)
+                        .map(|dep_id| self.catalog.get_entry(&dep_id).latest_global_id())
+                        // Ignore dependencies on objects that are not storage collections.
+                        .filter(|dep_gid| pending.contains_key(dep_gid))
+                        .collect()
+                } else {
+                    let registration_dep = match &collection.data_source {
+                        DataSource::Ingestion(ingestion) => Some(ingestion.remap_collection_id),
+                        DataSource::IngestionExport { ingestion_id, .. } => Some(*ingestion_id),
+                        DataSource::Sink { desc } => Some(desc.sink.from),
+                        DataSource::Introspection(_)
+                        | DataSource::Webhook
+                        | DataSource::Table
+                        | DataSource::Progress
+                        | DataSource::Other => None,
+                    };
+                    collection
+                        .primary
+                        .into_iter()
+                        .chain(registration_dep)
+                        .filter(|dep_gid| dep_gid != gid && pending.contains_key(dep_gid))
+                        .collect()
+                };
+                (*gid, deps)
             })
             .collect();
 
@@ -3313,7 +3339,7 @@ impl Coordinator {
             let ready_gids: BTreeSet<_> = pending
                 .keys()
                 .filter(|gid| {
-                    let mut deps = transitive_dep_gids[gid].iter();
+                    let mut deps = dep_gids[gid].iter();
                     !deps.any(|dep_gid| pending.contains_key(dep_gid))
                 })
                 .copied()
@@ -3330,7 +3356,7 @@ impl Coordinator {
                 }
 
                 let mut derived_since = Antichain::from_elem(Timestamp::MIN);
-                for dep_gid in &transitive_dep_gids[gid] {
+                for dep_gid in &dep_gids[gid] {
                     let (since, _) = self
                         .controller
                         .storage
