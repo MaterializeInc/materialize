@@ -1,4 +1,4 @@
-{{ $operator_version := site.Data.self_managed.latest_versions.operator_helm_chart_version }}
+{{ $operator_version := hugo.Data.self_managed.latest_versions.operator_helm_chart_version }}
 
 1. Install the Materialize Operator. The operator will be installed in the
    `materialize` namespace.
