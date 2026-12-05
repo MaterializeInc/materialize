@@ -1199,6 +1199,13 @@ By default, Materialize generates ECDSA key pairs on the NIST P-384 curve
 created, and key rotation keeps it. Connections created before P-384 became the
 default keep their Ed25519 key pairs.
 
+P-384 follows the NSA's [Commercial National Security Algorithm Suite][cnsa-2.0]
+(CNSA). CNSA 2.0 replaces ECDSA with the quantum-resistant ML-DSA-87, and the
+NSA [advises moving to post-quantum cryptography now][nsa-pqc]. OpenSSH does
+not support ML-DSA-87 keys yet, and P-384 remains approved until the transition
+completes. Future versions of Materialize may add quantum-resistant SSH key
+algorithms as SSH servers support them.
+
 #### Examples {#ssh-tunnel-example}
 
 Create an SSH tunnel connection:
@@ -1284,3 +1291,5 @@ The privileges required to execute this statement are:
 [`mz_ssh_tunnel_connections`]: /sql/system-catalog/mz_catalog/#mz_ssh_tunnel_connections
 [trust policy]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_terms-and-concepts.html#term_trust-policy
 [external ID]: https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_create_for-user_externalid.html
+[cnsa-2.0]: https://media.defense.gov/2025/May/30/2003728741/-1/-1/0/CSA_CNSA_2.0_ALGORITHMS.PDF
+[nsa-pqc]: https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/

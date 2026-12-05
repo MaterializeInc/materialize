@@ -1724,7 +1724,7 @@
       "dyncfg": false
     },
     {
-      "name": "enable_ssh_key_algorithm",
+      "name": "enable_ssh_key_ecdsa_p384",
       "typeName": "boolean",
       "default": "on",
       "description": "Whether ECDSA P-384 key generation for new SSH tunnel connections is allowed (Materialize).",
