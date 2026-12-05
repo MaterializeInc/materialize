@@ -58,14 +58,14 @@ use mz_sql::names::{
 use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
 use mz_sql::session::vars::{VarError, VarInput};
 use mz_sql::{plan, rbac};
-use mz_sql_parser::ast::Expr;
+use mz_sql_parser::ast::{Expr, Raw, Statement};
 use mz_storage_types::sources::Timeline;
 use mz_transform::dataflow::DataflowMetainfo;
 use mz_transform::notice::OptimizerNotice;
 use tracing::{info_span, warn};
 
 use crate::AdapterError;
-use crate::catalog::state::LocalExpressionCache;
+use crate::catalog::state::{LocalExpressionCache, ParsedItemCache};
 use crate::catalog::{BuiltinTableUpdate, CatalogState};
 use crate::coord::catalog_implications::parsed_state_updates::{self, ParsedStateUpdate};
 use crate::util::{index_sql, sort_topological};
@@ -100,11 +100,31 @@ impl CatalogState {
     ///
     /// Returns builtin table updates corresponding to the changes to catalog state.
     #[must_use]
-    #[instrument]
     pub(crate) async fn apply_updates(
         &mut self,
         updates: Vec<StateUpdate>,
         local_expression_cache: &mut LocalExpressionCache,
+    ) -> (
+        Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
+        Vec<ParsedStateUpdate>,
+    ) {
+        self.apply_updates_with_parsed_items(
+            updates,
+            local_expression_cache,
+            ParsedItemCache::default(),
+        )
+        .await
+    }
+
+    /// Like [`CatalogState::apply_updates`], but sorts and plans items from the statements in
+    /// `parsed_items` instead of parsing their `create_sql` again.
+    #[must_use]
+    #[instrument]
+    pub(crate) async fn apply_updates_with_parsed_items(
+        &mut self,
+        updates: Vec<StateUpdate>,
+        local_expression_cache: &mut LocalExpressionCache,
+        mut parsed_items: ParsedItemCache,
     ) -> (
         Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
         Vec<ParsedStateUpdate>,
@@ -124,7 +144,7 @@ impl CatalogState {
             // Bring the updates into the pseudo-topological order that we need
             // for updating our in-memory state and generating builtin table
             // updates.
-            let updates = sort_updates(updates.collect());
+            let updates = sort_updates(updates.collect(), &parsed_items);
             groups.push(updates);
         }
 
@@ -139,6 +159,7 @@ impl CatalogState {
                         self,
                         &mut retractions,
                         local_expression_cache,
+                        &mut parsed_items,
                     )
                     .await;
                 apply_state = next_apply_state;
@@ -148,7 +169,12 @@ impl CatalogState {
 
             // Apply remaining state.
             let (builtin_table_update, catalog_update) = apply_state
-                .apply(self, &mut retractions, local_expression_cache)
+                .apply(
+                    self,
+                    &mut retractions,
+                    local_expression_cache,
+                    &mut parsed_items,
+                )
                 .await;
             builtin_table_updates.extend(builtin_table_update);
             catalog_updates.extend(catalog_update);
@@ -204,6 +230,7 @@ impl CatalogState {
         updates: Vec<StateUpdate>,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
+        parsed_items: &mut ParsedItemCache,
     ) -> Result<
         (
             Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
@@ -259,6 +286,7 @@ impl CatalogState {
                         state_update.diff,
                         retractions,
                         local_expression_cache,
+                        parsed_items,
                     )?;
                 }
                 StateDiff::Addition => {
@@ -267,6 +295,7 @@ impl CatalogState {
                         state_update.diff,
                         retractions,
                         local_expression_cache,
+                        parsed_items,
                     )?;
                     // We want the builtin table addition to match the state of
                     // the catalog after applying the update. So that we already
@@ -301,6 +330,7 @@ impl CatalogState {
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
+        parsed_items: &mut ParsedItemCache,
     ) -> Result<(), CatalogError> {
         match kind {
             StateUpdateKind::Role(role) => {
@@ -385,7 +415,13 @@ impl CatalogState {
                 );
             }
             StateUpdateKind::Item(item) => {
-                self.apply_item_update(item, diff, retractions, local_expression_cache)?;
+                self.apply_item_update(
+                    item,
+                    diff,
+                    retractions,
+                    local_expression_cache,
+                    parsed_items,
+                )?;
             }
             StateUpdateKind::Comment(comment) => {
                 self.apply_comment_update(comment, diff, retractions);
@@ -948,6 +984,7 @@ impl CatalogState {
                     .parse_item(
                         global_id,
                         &index.create_sql(),
+                        None,
                         &versions,
                         None,
                         index.is_retained_metrics_object,
@@ -1095,6 +1132,7 @@ impl CatalogState {
                     .parse_item(
                         global_id,
                         &mv.create_sql(),
+                        None,
                         &versions,
                         None,
                         mv.is_retained_metrics_object,
@@ -1146,6 +1184,7 @@ impl CatalogState {
                     .parse_item(
                         global_id,
                         connection.sql,
+                        None,
                         &versions,
                         None,
                         false,
@@ -1214,12 +1253,14 @@ impl CatalogState {
         diff: StateDiff,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
+        parsed_items: &mut ParsedItemCache,
     ) -> Result<(), CatalogError> {
         match diff {
             StateDiff::Addition => {
                 let retraction = retractions.items.remove(&item.key());
+                let stmt = parsed_items.take(&item.id, &item.create_sql);
                 let entry = self
-                    .plan_item_addition(&item, retraction, local_expression_cache)
+                    .plan_item_addition(&item, stmt, retraction, local_expression_cache)
                     .unwrap_or_else(|e| {
                         panic!("{e:?}: invalid persisted SQL: {}", item.create_sql)
                     });
@@ -1236,10 +1277,12 @@ impl CatalogState {
 
     /// Builds the entry that a durable item addition inserts.
     ///
-    /// `retraction` is the entry that the addition replaces, if any.
+    /// `stmt`, if given, is the item's `create_sql` parsed. `retraction` is the entry that the
+    /// addition replaces, if any.
     fn plan_item_addition(
         &self,
         item: &mz_catalog::durable::Item,
+        stmt: Option<Statement<Raw>>,
         retraction: Option<CatalogEntry>,
         local_expression_cache: &mut LocalExpressionCache,
     ) -> Result<CatalogEntry, AdapterError> {
@@ -1301,6 +1344,7 @@ impl CatalogState {
                     let mut catalog_item = self.deserialize_item(
                         *global_id,
                         create_sql,
+                        stmt,
                         extra_versions,
                         local_expression_cache,
                         Some(retraction.item),
@@ -1341,6 +1385,7 @@ impl CatalogState {
                 let mut catalog_item = self.deserialize_item(
                     *global_id,
                     create_sql,
+                    stmt,
                     extra_versions,
                     local_expression_cache,
                     None,
@@ -1822,6 +1867,7 @@ impl CatalogState {
                                 let res = task_state.parse_item_inner(
                                     global_id,
                                     &create_sql,
+                                    None,
                                     &versions,
                                     None,
                                     false,
@@ -2228,7 +2274,7 @@ impl CatalogState {
 /// This function assumes that all provided `updates` have the same timestamp and will panic
 /// otherwise. It also requires that the provided `updates` are consolidated, i.e. all contained
 /// `StateUpdateKinds` are unique.
-fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
+fn sort_updates(updates: Vec<StateUpdate>, parsed_items: &ParsedItemCache) -> Vec<StateUpdate> {
     fn push_update<T>(
         update: T,
         diff: StateDiff,
@@ -2363,16 +2409,26 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
     /// # Panics
     ///
     /// This function requires that all provided items have unique item IDs.
-    fn sort_items_topological(items: &mut Vec<(mz_catalog::durable::Item, Timestamp, StateDiff)>) {
+    fn sort_items_topological(
+        items: &mut Vec<(mz_catalog::durable::Item, Timestamp, StateDiff)>,
+        parsed_items: &ParsedItemCache,
+    ) {
         tracing::debug!(?items, "sorting items by dependencies");
 
         let key_fn = |item: &(mz_catalog::durable::Item, _, _)| item.0.id;
         let dependencies_fn = |item: &(mz_catalog::durable::Item, _, _)| {
-            let statement = mz_sql::parse::parse(&item.0.create_sql)
-                .expect("valid create_sql")
-                .into_element()
-                .ast;
-            mz_sql::names::dependencies(&statement).expect("failed to find dependencies of item")
+            let parsed;
+            let statement = match parsed_items.get(&item.0.id, &item.0.create_sql) {
+                Some(statement) => statement,
+                None => {
+                    parsed = mz_sql::parse::parse(&item.0.create_sql)
+                        .expect("valid create_sql")
+                        .into_element()
+                        .ast;
+                    &parsed
+                }
+            };
+            mz_sql::names::dependencies(statement).expect("failed to find dependencies of item")
         };
         sort_topological(items, key_fn, dependencies_fn);
     }
@@ -2394,6 +2450,7 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
     /// The logic of this function should match [`sort_temp_item_updates`].
     fn sort_item_updates(
         item_updates: Vec<(mz_catalog::durable::Item, Timestamp, StateDiff)>,
+        parsed_items: &ParsedItemCache,
     ) -> VecDeque<(mz_catalog::durable::Item, Timestamp, StateDiff)> {
         // Partition items into groups s.t. each item in one group has a predefined order with all
         // items in other groups. For example, all sinks are ordered greater than all tables.
@@ -2426,8 +2483,8 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
         // For some groups, the items in them can depend on each other and can be `ALTER`ed so that
         // an item ends up depending on an item with a greater ID. Thus we need to perform
         // topological sort for these groups.
-        sort_items_topological(&mut connections);
-        sort_items_topological(&mut derived_items);
+        sort_items_topological(&mut connections, parsed_items);
+        sort_items_topological(&mut derived_items, parsed_items);
 
         // Other groups we can simply sort by ID.
         for group in [
@@ -2468,8 +2525,8 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
             })
             .collect()
     }
-    let item_retractions = into_state_updates(sort_item_updates(item_retractions));
-    let item_additions = into_state_updates(sort_item_updates(item_additions));
+    let item_retractions = into_state_updates(sort_item_updates(item_retractions, parsed_items));
+    let item_additions = into_state_updates(sort_item_updates(item_additions, parsed_items));
 
     // Put everything back together.
     iter::empty()
@@ -2554,6 +2611,7 @@ impl ApplyState {
         state: &mut CatalogState,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
+        parsed_items: &mut ParsedItemCache,
     ) -> (
         Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
         Vec<ParsedStateUpdate>,
@@ -2574,11 +2632,11 @@ impl ApplyState {
             }
             Self::Items(updates) => state.with_enable_for_item_parsing(|state| {
                 state
-                    .apply_updates_inner(updates, retractions, local_expression_cache)
+                    .apply_updates_inner(updates, retractions, local_expression_cache, parsed_items)
                     .expect("corrupt catalog")
             }),
             Self::Updates(updates) => state
-                .apply_updates_inner(updates, retractions, local_expression_cache)
+                .apply_updates_inner(updates, retractions, local_expression_cache, parsed_items)
                 .expect("corrupt catalog"),
         }
     }
@@ -2589,6 +2647,7 @@ impl ApplyState {
         state: &mut CatalogState,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
+        parsed_items: &mut ParsedItemCache,
     ) -> (
         Self,
         (
@@ -2621,7 +2680,7 @@ impl ApplyState {
             (apply_state, next_apply_state) => {
                 // Apply the current batch and start batching new apply state.
                 let updates = apply_state
-                    .apply(state, retractions, local_expression_cache)
+                    .apply(state, retractions, local_expression_cache, parsed_items)
                     .await;
                 (next_apply_state, updates)
             }
@@ -2740,4 +2799,367 @@ fn lookup_builtin_view_addition(
         mapping.unique_identifier.catalog_id,
         mapping.unique_identifier.global_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use mz_catalog::expr_cache::LocalExpressions;
+    use mz_repr::Row;
+    use mz_sql::names::{DatabaseId, SchemaId};
+    use mz_sql::plan::StatementContext;
+    use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
+    use mz_storage_client::client::TableData;
+    use rand::rngs::SmallRng;
+    use rand::{RngExt, SeedableRng};
+
+    use super::*;
+    use crate::catalog::{Catalog, Op};
+    use crate::session::Session;
+
+    /// Returns `(name, sql)` for items in `materialize.public` whose dependencies form a random
+    /// DAG, with a deep chain, a diamond, and every item kind whose order bootstrap sorts.
+    fn item_dag(seed: u64) -> Vec<(String, String)> {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let mut items: Vec<(String, String)> = [
+            ("sec", "CREATE SECRET sec AS 'x'"),
+            (
+                "aws_conn",
+                "CREATE CONNECTION aws_conn TO AWS \
+                 (ACCESS KEY ID = 'k', SECRET ACCESS KEY = SECRET sec)",
+            ),
+            (
+                "glue_conn",
+                "CREATE CONNECTION glue_conn TO AWS GLUE SCHEMA REGISTRY \
+                 (AWS CONNECTION = aws_conn, REGISTRY = 'r')",
+            ),
+            (
+                "kafka_conn",
+                "CREATE CONNECTION kafka_conn TO KAFKA \
+                 (BROKER 'localhost:9092', SECURITY PROTOCOL PLAINTEXT)",
+            ),
+            (
+                "csr_conn",
+                "CREATE CONNECTION csr_conn TO CONFLUENT SCHEMA REGISTRY \
+                 (URL 'http://localhost:8081')",
+            ),
+            (
+                "ty_list",
+                "CREATE TYPE ty_list AS LIST (ELEMENT TYPE = int4)",
+            ),
+            (
+                "ty_nested",
+                "CREATE TYPE ty_nested AS LIST (ELEMENT TYPE = ty_list)",
+            ),
+            ("ty_rec", "CREATE TYPE ty_rec AS (a int4, b ty_list)"),
+            (
+                "t_typed",
+                "CREATE TABLE t_typed (a int4, b text, c ty_nested, d ty_rec)",
+            ),
+            (
+                "v_typed",
+                "CREATE VIEW v_typed AS SELECT a, b FROM t_typed \
+                 WHERE (d).a IS NOT NULL AND c IS NOT NULL",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, sql)| (name.to_string(), sql.to_string()))
+        .collect();
+        let mut push = |name: String, sql: String| items.push((name, sql));
+
+        // Relations with the columns `a int4` and `b text`.
+        let mut relations = vec!["v_typed".to_string()];
+        let mut materialized = Vec::new();
+        for i in 0..6 {
+            let name = format!("t{i}");
+            push(
+                name.clone(),
+                format!("CREATE TABLE {name} (a int4, b text)"),
+            );
+            relations.push(name.clone());
+            materialized.push(name);
+        }
+
+        let mut prev = "t0".to_string();
+        for i in 0..24 {
+            let name = format!("chain{i}");
+            push(
+                name.clone(),
+                format!("CREATE VIEW {name} AS SELECT a + 1 AS a, b FROM {prev}"),
+            );
+            prev = name;
+        }
+        relations.push(prev);
+
+        push(
+            "top".into(),
+            "CREATE VIEW top AS SELECT a, b FROM t1".into(),
+        );
+        push(
+            "lhs".into(),
+            "CREATE VIEW lhs AS SELECT a, b FROM top WHERE a > 0".into(),
+        );
+        push(
+            "rhs".into(),
+            "CREATE MATERIALIZED VIEW rhs IN CLUSTER quickstart AS \
+             SELECT a, b FROM top WHERE a < 0"
+                .into(),
+        );
+        push(
+            "bottom".into(),
+            "CREATE VIEW bottom AS SELECT l.a, r.b FROM lhs l JOIN rhs r ON l.a = r.a".into(),
+        );
+        relations.push("bottom".into());
+
+        for i in 0..60 {
+            // Prefer recent relations, which makes for longer paths.
+            let input = |rng: &mut SmallRng| {
+                let back = rng.random_range(0..relations.len().min(8));
+                relations[relations.len() - 1 - back].clone()
+            };
+            let query = match rng.random_range(0..4) {
+                0 => format!("SELECT a, b FROM {} WHERE a > {i}", input(&mut rng)),
+                1 => format!(
+                    "SELECT a, b FROM {} WHERE LIST[a]::ty_list IS NOT NULL",
+                    input(&mut rng)
+                ),
+                2 => format!(
+                    "SELECT x.a, y.b FROM {} x JOIN {} y ON x.a = y.a",
+                    input(&mut rng),
+                    input(&mut rng)
+                ),
+                _ => format!(
+                    "SELECT a, b FROM {} UNION ALL SELECT a, b FROM {} \
+                     UNION ALL SELECT a, b FROM {}",
+                    input(&mut rng),
+                    input(&mut rng),
+                    input(&mut rng)
+                ),
+            };
+            let name = if rng.random_bool(0.25) {
+                let name = format!("mv{i}");
+                push(
+                    name.clone(),
+                    format!("CREATE MATERIALIZED VIEW {name} IN CLUSTER quickstart AS {query}"),
+                );
+                materialized.push(name.clone());
+                name
+            } else {
+                let name = format!("v{i}");
+                push(name.clone(), format!("CREATE VIEW {name} AS {query}"));
+                name
+            };
+            relations.push(name);
+        }
+
+        for i in 0..10 {
+            let on = &relations[rng.random_range(0..relations.len())];
+            push(
+                format!("idx{i}"),
+                format!("CREATE INDEX idx{i} IN CLUSTER quickstart ON {on} (a)"),
+            );
+        }
+
+        for (i, from) in materialized.iter().rev().take(3).enumerate() {
+            let format = if i == 0 {
+                "FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_conn"
+            } else {
+                "FORMAT JSON"
+            };
+            push(
+                format!("sink{i}"),
+                format!(
+                    "CREATE SINK sink{i} IN CLUSTER quickstart FROM {from} \
+                     INTO KAFKA CONNECTION kafka_conn (TOPIC 'topic{i}') \
+                     {format} ENVELOPE DEBEZIUM"
+                ),
+            );
+        }
+
+        items
+    }
+
+    /// Creates `items` in `materialize.public`, in order.
+    async fn create_items(catalog: &mut Catalog, items: Vec<(String, String)>) {
+        let session = Session::dummy();
+        for (name, sql) in items {
+            let (id, global_id) = catalog
+                .allocate_user_id_for_test()
+                .await
+                .expect("allocates id");
+            let mut state = catalog.state().clone();
+            let create_sql = {
+                let catalog = state.for_session(&session);
+                let stmt = mz_sql::parse::parse(&sql)
+                    .expect("parses")
+                    .into_element()
+                    .ast;
+                let (stmt, _) = mz_sql::names::resolve(&catalog, stmt).expect("resolves");
+                let scx = StatementContext::new(None, &catalog);
+                mz_sql::normalize::create_statement(&scx, stmt).expect("normalizes")
+            };
+            let item = state
+                .with_enable_for_item_parsing(|state| {
+                    state.deserialize_item(
+                        global_id,
+                        &create_sql,
+                        None,
+                        &BTreeMap::new(),
+                        &mut LocalExpressionCache::Closed,
+                        None,
+                    )
+                })
+                .unwrap_or_else(|e| panic!("{e:?}: {create_sql}"));
+            let name = QualifiedItemName {
+                qualifiers: ItemQualifiers {
+                    database_spec: ResolvedDatabaseSpecifier::Id(DatabaseId::User(1)),
+                    schema_spec: SchemaSpecifier::Id(SchemaId::User(3)),
+                },
+                item: name,
+            };
+            let commit_ts = catalog.current_upper().await;
+            catalog
+                .transact(
+                    None,
+                    commit_ts,
+                    None,
+                    vec![Op::CreateItem {
+                        id,
+                        name,
+                        item,
+                        owner_id: MZ_SYSTEM_ROLE_ID,
+                    }],
+                )
+                .await
+                .expect("creates item");
+        }
+    }
+
+    /// Returns `state` without its user items, and the updates that add them back.
+    async fn remove_user_items(state: &CatalogState) -> (CatalogState, Vec<StateUpdate>) {
+        let items: Vec<_> = state
+            .entry_by_id
+            .values()
+            .filter(|entry| entry.id().is_user())
+            .map(|entry| state.durable_item(entry.clone()).expect("durable item"))
+            .collect();
+        let updates = |diff: StateDiff| -> Vec<StateUpdate> {
+            items
+                .iter()
+                .map(|item| StateUpdate {
+                    kind: StateUpdateKind::Item(item.clone()),
+                    ts: Timestamp::MIN,
+                    diff,
+                })
+                .collect()
+        };
+        let mut base = state.clone();
+        let _ = base
+            .apply_updates(
+                updates(StateDiff::Retraction),
+                &mut LocalExpressionCache::Closed,
+            )
+            .await;
+        assert!(!base.entry_by_id.keys().any(|id| id.is_user()));
+        (base, updates(StateDiff::Addition))
+    }
+
+    /// What applying item additions produced.
+    struct Replay {
+        state: serde_json::Value,
+        builtin_table_updates: Vec<((CatalogItemId, Row), Diff)>,
+        uncached_exprs: BTreeMap<GlobalId, LocalExpressions>,
+    }
+
+    async fn replay(
+        base: &CatalogState,
+        additions: Vec<StateUpdate>,
+        cached_exprs: BTreeMap<GlobalId, LocalExpressions>,
+        parsed_items: ParsedItemCache,
+    ) -> Replay {
+        let mut state = base.clone();
+        let mut local_expression_cache = LocalExpressionCache::new(cached_exprs);
+        let (updates, _) = state
+            .apply_updates_with_parsed_items(additions, &mut local_expression_cache, parsed_items)
+            .await;
+        let mut builtin_table_updates = Vec::new();
+        for update in state.resolve_builtin_table_updates(updates) {
+            let TableData::Rows(rows) = update.data else {
+                panic!("unexpected batch for {}", update.id);
+            };
+            builtin_table_updates
+                .extend(rows.into_iter().map(|(row, diff)| ((update.id, row), diff)));
+        }
+        differential_dataflow::consolidation::consolidate(&mut builtin_table_updates);
+        Replay {
+            state: serde_json::to_value(&state).expect("serializes"),
+            builtin_table_updates,
+            uncached_exprs: local_expression_cache.into_uncached_exprs(),
+        }
+    }
+
+    /// Asserts that `a` and `b` are equal, naming the first path at which they differ.
+    fn assert_json_eq(path: &str, a: &serde_json::Value, b: &serde_json::Value) {
+        use serde_json::Value;
+        match (a, b) {
+            (Value::Object(a), Value::Object(b)) => {
+                let keys: BTreeSet<_> = a.keys().chain(b.keys()).collect();
+                for key in keys {
+                    let (a, b) = (&a.get(key), &b.get(key));
+                    match (a, b) {
+                        (Some(a), Some(b)) => assert_json_eq(&format!("{path}.{key}"), a, b),
+                        _ => panic!("{path}.{key} differs: {a:?} vs. {b:?}"),
+                    }
+                }
+            }
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                for (i, (a, b)) in a.iter().zip_eq(b).enumerate() {
+                    assert_json_eq(&format!("{path}[{i}]"), a, b);
+                }
+            }
+            _ => assert_eq!(a, b, "{path} differs"),
+        }
+    }
+
+    fn assert_same_replay(a: &Replay, b: &Replay) {
+        assert_json_eq("state", &a.state, &b.state);
+        assert_eq!(a.builtin_table_updates, b.builtin_table_updates);
+        assert_eq!(a.uncached_exprs, b.uncached_exprs);
+    }
+
+    fn parse_items(additions: &[StateUpdate]) -> ParsedItemCache {
+        let mut parsed_items = ParsedItemCache::default();
+        for update in additions {
+            let StateUpdateKind::Item(item) = &update.kind else {
+                panic!("not an item: {update:?}");
+            };
+            let stmt = mz_sql::parse::parse(&item.create_sql)
+                .expect("parses")
+                .into_element()
+                .ast;
+            parsed_items.insert(item.id, item.create_sql.clone(), stmt);
+        }
+        parsed_items
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // slow
+    async fn test_parsed_items_plan_like_create_sql() {
+        Catalog::with_debug(|mut catalog| async move {
+            create_items(&mut catalog, item_dag(0)).await;
+            let (base, additions) = remove_user_items(catalog.state()).await;
+            let parsed_items = parse_items(&additions);
+
+            let parsed = replay(&base, additions.clone(), BTreeMap::new(), parsed_items).await;
+            let unparsed = replay(
+                &base,
+                additions,
+                BTreeMap::new(),
+                ParsedItemCache::default(),
+            )
+            .await;
+            assert_same_replay(&parsed, &unparsed);
+            catalog.expire().await;
+        })
+        .await
+    }
 }

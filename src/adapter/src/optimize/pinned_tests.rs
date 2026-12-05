@@ -157,6 +157,7 @@ async fn create_item(catalog: &mut Catalog, id: u64, name: &str, create_sql: &st
         .deserialize_item(
             GlobalId::User(id),
             create_sql,
+            None,
             &BTreeMap::new(),
             &mut LocalExpressionCache::Closed,
             None,

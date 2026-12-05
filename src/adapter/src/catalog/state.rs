@@ -43,8 +43,8 @@ use mz_expr::{CollectionPlan, MirScalarExpr, OptimizedMirRelationExpr};
 use mz_license_keys::ValidatedLicenseKey;
 use mz_ore::collections::CollectionExt;
 use mz_ore::now::NOW_ZERO;
-use mz_ore::soft_assert_no_log;
 use mz_ore::str::StrExt;
+use mz_ore::{soft_assert_eq_no_log, soft_assert_no_log};
 use mz_pgrepr::oid::INVALID_OID;
 use mz_repr::adt::mz_acl_item::PrivilegeMap;
 use mz_repr::namespaces::{
@@ -418,6 +418,47 @@ impl LocalExpressionCache {
         match self {
             LocalExpressionCache::Open { uncached_exprs, .. } => uncached_exprs,
             LocalExpressionCache::Closed => BTreeMap::new(),
+        }
+    }
+}
+
+/// Parsed `create_sql` of items, which catalog open keeps from the migration rewrite pass so that
+/// it does not parse each item again to sort and plan it.
+///
+/// An entry applies only to an item whose `create_sql` equals the cached string, and its statement
+/// must be what parsing that string returns.
+#[derive(Debug, Default)]
+pub(crate) struct ParsedItemCache(BTreeMap<CatalogItemId, (String, Statement<Raw>)>);
+
+impl ParsedItemCache {
+    pub(super) fn insert(&mut self, id: CatalogItemId, create_sql: String, stmt: Statement<Raw>) {
+        self.0.insert(id, (create_sql, stmt));
+    }
+
+    /// Returns the statement parsed from `create_sql` for item `id`, if cached.
+    pub(super) fn get(&self, id: &CatalogItemId, create_sql: &str) -> Option<&Statement<Raw>> {
+        match self.0.get(id) {
+            Some((cached_sql, stmt)) if cached_sql == create_sql => Some(stmt),
+            _ => None,
+        }
+    }
+
+    /// Removes the entry for item `id` and returns its statement if it was parsed from
+    /// `create_sql`.
+    pub(super) fn take(&mut self, id: &CatalogItemId, create_sql: &str) -> Option<Statement<Raw>> {
+        match self.0.remove(id) {
+            Some((cached_sql, stmt)) if cached_sql == create_sql => {
+                soft_assert_eq_no_log!(
+                    mz_sql::parse::parse(create_sql)
+                        .ok()
+                        .map(|stmts| stmts.into_element().ast)
+                        .as_ref(),
+                    Some(&stmt),
+                    "cached statement of {id} differs from its parsed create_sql",
+                );
+                Some(stmt)
+            }
+            _ => None,
         }
     }
 }
@@ -1483,6 +1524,7 @@ impl CatalogState {
         &self,
         global_id: GlobalId,
         create_sql: &str,
+        stmt: Option<Statement<Raw>>,
         extra_versions: &BTreeMap<RelationVersion, GlobalId>,
         local_expression_cache: &mut LocalExpressionCache,
         previous_item: Option<CatalogItem>,
@@ -1490,6 +1532,7 @@ impl CatalogState {
         self.parse_item(
             global_id,
             create_sql,
+            stmt,
             extra_versions,
             None,
             false,
@@ -1505,6 +1548,7 @@ impl CatalogState {
         &self,
         global_id: GlobalId,
         create_sql: &str,
+        stmt: Option<Statement<Raw>>,
         extra_versions: &BTreeMap<RelationVersion, GlobalId>,
         pcx: Option<&PlanContext>,
         is_retained_metrics_object: bool,
@@ -1516,6 +1560,7 @@ impl CatalogState {
         match self.parse_item_inner(
             global_id,
             create_sql,
+            stmt,
             extra_versions,
             pcx,
             is_retained_metrics_object,
@@ -1545,6 +1590,8 @@ impl CatalogState {
 
     /// Parses the given SQL string into a `CatalogItem`, using `cached_expr` if it's Some.
     ///
+    /// `stmt`, if given, must be `create_sql` parsed, and is planned instead of parsing again.
+    ///
     /// On success returns the `CatalogItem` and an optimized expression iff the expression was
     /// not cached.
     ///
@@ -1554,6 +1601,7 @@ impl CatalogState {
         &self,
         global_id: GlobalId,
         create_sql: &str,
+        stmt: Option<Statement<Raw>>,
         extra_versions: &BTreeMap<RelationVersion, GlobalId>,
         pcx: Option<&PlanContext>,
         is_retained_metrics_object: bool,
@@ -1569,7 +1617,11 @@ impl CatalogState {
     > {
         let session_catalog = self.for_system_session();
 
-        let (plan, resolved_ids) = match Self::parse_plan(create_sql, pcx, &session_catalog) {
+        let planned = match stmt {
+            Some(stmt) => Self::plan_parsed(stmt, pcx, &session_catalog),
+            None => Self::parse_plan(create_sql, pcx, &session_catalog),
+        };
+        let (plan, resolved_ids) = match planned {
             Ok((plan, resolved_ids)) => (plan, resolved_ids),
             Err(err) => return Err((err, cached_expr)),
         };
