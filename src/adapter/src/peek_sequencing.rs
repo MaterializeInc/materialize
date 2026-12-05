@@ -330,8 +330,11 @@ impl PeekClient {
             return None;
         }
         let vars = session.vars();
-        // These settings change how the optimizer runs.
-        let key = if vars.emit_plan_insights_notice() || vars.enable_session_cardinality_estimates()
+        // These settings change how the optimizer runs. And an `EXECUTE` argument of another type
+        // than its parameter needs a cast that only binding the value into the HIR inserts.
+        let key = if vars.emit_plan_insights_notice()
+            || vars.enable_session_cardinality_estimates()
+            || params.execute_types != params.expected_types
         {
             None
         } else {
