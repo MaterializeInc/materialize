@@ -452,6 +452,25 @@ value-6
 statement ok
 COMMIT
 
+# A value that makes a constant part of a predicate fail: the statement fails, whether or not
+# a row has the key.
+
+statement ok
+PREPARE failing_constant AS SELECT v FROM t WHERE k = $1 AND 10 / $2 > 1
+
+query T
+EXECUTE failing_constant(5, 2)
+----
+value-5
+
+query error division by zero
+EXECUTE failing_constant(123456, 0)
+
+query T
+EXECUTE failing_constant(5, 2)
+----
+value-5
+
 # Lookup templates: an index lookup by parameter values that an execution only fills in. The
 # statements above are prepared again, so that their plans are made with the templates on.
 
@@ -579,6 +598,25 @@ query IT
 EXECUTE template_residual(6, 1, 'value%')
 ----
 7  value-6
+
+# A value that makes a constant part of a predicate fail: the statement fails, whether or not
+# a row has the key.
+
+statement ok
+PREPARE template_failing_constant AS SELECT v FROM t WHERE k = $1 AND 10 / $2 > 1
+
+query T
+EXECUTE template_failing_constant(5, 2)
+----
+value-5
+
+query error division by zero
+EXECUTE template_failing_constant(123456, 0)
+
+query T
+EXECUTE template_failing_constant(5, 2)
+----
+value-5
 
 simple conn=mz_system,user=mz_system
 ALTER SYSTEM RESET plan_cache_lookup_templates

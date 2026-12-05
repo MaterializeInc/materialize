@@ -105,7 +105,8 @@ impl Optimizer {
     /// optimized again with the values put into `raw_expr`, which is how a statement is
     /// optimized without this function, and the result is marked as declined. That happens when
     /// the local plan may differ from a plan made with the values, when the plan is not a fast
-    /// path and `serve_slow_path` is false, and when optimization fails.
+    /// path and `serve_slow_path` is false, and when optimization fails. Values that make a
+    /// constant part of the plan fail also get the plan made from `raw_expr`, without a mark.
     pub(crate) fn optimize_with_parameters<'s>(
         &mut self,
         raw_expr: &HirRelationExpr,
@@ -130,8 +131,18 @@ impl Optimizer {
             &resolve,
         );
         self.param_types.clear();
+        // How a statement is optimized without this function.
+        let optimize_with_values = |optimizer: &mut Self| {
+            let mut bound_expr = raw_expr.clone();
+            bound_expr.bind_parameters_of_expected_types(params)?;
+            optimize_oneshot(optimizer, bound_expr, &resolve)
+        };
         match attempt {
             Ok(Some((global_lir_plan, new_local_mir_plan, new_lookup_template))) => {
+                let global_lir_plan = match global_lir_plan {
+                    Some(global_lir_plan) => global_lir_plan,
+                    None => optimize_with_values(self)?,
+                };
                 Ok(OptimizedWithParameters {
                     global_lir_plan,
                     new_local_mir_plan,
@@ -140,9 +151,7 @@ impl Optimizer {
                 })
             }
             declined => {
-                let mut bound_expr = raw_expr.clone();
-                bound_expr.bind_parameters_of_expected_types(params)?;
-                let global_lir_plan = optimize_oneshot(self, bound_expr, &resolve)?;
+                let global_lir_plan = optimize_with_values(self)?;
                 if let Err(err) = declined {
                     // The values were the same in both attempts, so the parameters made the
                     // difference.
@@ -159,8 +168,9 @@ impl Optimizer {
     }
 
     /// The part of [`Self::optimize_with_parameters`] that works on the plan with parameters.
-    /// Returns `None` if its result cannot be used. Otherwise returns the plan, and the local
-    /// plan if it made one.
+    /// Returns `None` if the statement cannot be served from such a plan. Otherwise returns
+    /// the local plan and the lookup template if it made them, and the plan for these values,
+    /// unless the values are ones that such a plan cannot be trusted with.
     fn try_optimize_with_parameters<'s>(
         &mut self,
         raw_expr: &HirRelationExpr,
@@ -171,7 +181,7 @@ impl Optimizer {
         resolve: &impl Fn(LocalMirPlan) -> LocalMirPlan<Resolved<'s>>,
     ) -> Result<
         Option<(
-            GlobalLirPlan,
+            Option<GlobalLirPlan>,
             Option<LocalMirPlan>,
             Option<LookupTemplate>,
         )>,
@@ -211,19 +221,22 @@ impl Optimizer {
                     template.typ.clone(),
                 );
                 return Ok(Some((
-                    global_lir_plan,
+                    Some(global_lir_plan),
                     new_local_mir_plan,
                     new_lookup_template,
                 )));
             }
         }
         let bound = local_mir_plan.bind_parameters(params)?;
+        if bound.has_failing_constant() {
+            return Ok(Some((None, new_local_mir_plan, new_lookup_template)));
+        }
         let global_lir_plan = self.catch_unwind_optimize(resolve(bound))?;
         if !serve_slow_path && !matches!(global_lir_plan.peek_plan, PeekPlan::FastPath(_)) {
             return Ok(None);
         }
         Ok(Some((
-            global_lir_plan,
+            Some(global_lir_plan),
             new_local_mir_plan,
             new_lookup_template,
         )))
@@ -518,6 +531,44 @@ fn bind_parameters_in_scalar(
     })
 }
 
+/// Whether `scalar` contains a subexpression without column references that fails to evaluate.
+/// An unmaterializable call is no constant, and neither is a parameter.
+fn constant_part_fails(scalar: &MirScalarExpr) -> bool {
+    // Returns whether `expr` is constant, and whether a constant part of it fails. A constant
+    // is evaluated once, at the largest expression that is one.
+    fn walk(expr: &MirScalarExpr, is_root: bool) -> (bool, bool) {
+        let fails_evaluation = |e: &MirScalarExpr| {
+            !e.is_literal() && e.eval(&[], &RowArena::new()).is_err()
+        };
+        let children: Vec<&MirScalarExpr> = match expr {
+            MirScalarExpr::Literal(value, _) => return (true, value.is_err()),
+            MirScalarExpr::Column(..)
+            | MirScalarExpr::CallUnmaterializable(_)
+            | MirScalarExpr::Parameter(..) => return (false, false),
+            MirScalarExpr::CallUnary { expr, .. } => vec![&**expr],
+            MirScalarExpr::CallBinary { expr1, expr2, .. } => vec![&**expr1, &**expr2],
+            MirScalarExpr::CallVariadic { exprs, .. } => exprs.iter().collect(),
+            MirScalarExpr::If { cond, then, els } => vec![&**cond, &**then, &**els],
+        };
+        let mut constant = true;
+        let mut fails = false;
+        let mut constant_children = Vec::new();
+        for child in children {
+            let (child_constant, child_fails) = walk(child, false);
+            constant &= child_constant;
+            fails |= child_fails;
+            if child_constant {
+                constant_children.push(child);
+            }
+        }
+        if !constant {
+            fails |= constant_children.into_iter().any(fails_evaluation);
+        }
+        (constant, fails || (is_root && constant && fails_evaluation(expr)))
+    }
+    walk(scalar, true).1
+}
+
 /// The fast-path plan of a statement with parameters, lacking only their values: a lookup in an
 /// index, by a key that is computed from the parameters.
 ///
@@ -539,8 +590,9 @@ pub struct LookupTemplate {
 impl LookupTemplate {
     /// Returns the plan for the parameter values in `params`, with what belongs to it.
     ///
-    /// Returns `None` if a key value is NULL or cannot be computed. What the statement returns
-    /// then depends on how the optimizer treats the predicate with that value in it.
+    /// Returns `None` if a key value is NULL, or if a constant part of the plan fails with these
+    /// values. What the statement returns then depends on how the optimizer treats the plan
+    /// with the values in it.
     pub(crate) fn instantiate_plan(
         &self,
         params: &Params,
@@ -565,11 +617,15 @@ impl LookupTemplate {
             }
         }
         let mut mfp = self.lookup_mfp.clone();
-        for expr in mfp.expressions.iter_mut() {
+        for expr in mfp
+            .expressions
+            .iter_mut()
+            .chain(mfp.predicates.iter_mut().map(|(_, predicate)| predicate))
+        {
             bind_parameters_in_scalar(expr, params)?;
-        }
-        for (_, predicate) in mfp.predicates.iter_mut() {
-            bind_parameters_in_scalar(predicate, params)?;
+            if constant_part_fails(expr) {
+                return Ok(None);
+            }
         }
         let mfp = mfp
             .into_plan()
@@ -620,6 +676,18 @@ impl LocalMirPlan<Unresolved> {
         plan.expr
             .try_visit_scalars_mut(&mut |scalar| bind_parameters_in_scalar(scalar, params))?;
         Ok(plan)
+    }
+
+    /// Whether this plan, which has its parameter values in it, contains a scalar
+    /// subexpression without column references that fails to evaluate.
+    ///
+    /// The local stage lets such a failure replace the other predicates of its filter, which
+    /// can drop an index lookup. The stages that run after the values are put in do not.
+    fn has_failing_constant(&self) -> bool {
+        let mut fails = false;
+        self.expr
+            .visit_scalars(&mut |scalar| fails |= constant_part_fails(scalar));
+        fails
     }
 
     /// Returns the index lookup that this plan with parameters amounts to, if it is one: a
