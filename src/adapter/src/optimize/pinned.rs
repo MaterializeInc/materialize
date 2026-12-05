@@ -78,6 +78,7 @@ impl InstantiationContext for CatalogInstantiationContext<'_> {
             desc: mv.desc.latest(),
             non_null_assertions: mv.non_null_assertions.clone(),
             refresh_schedule: mv.refresh_schedule.clone(),
+            freeze: mv.freeze.clone(),
         })
     }
 

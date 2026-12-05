@@ -60,7 +60,8 @@ use crate::dataflows::{
 use crate::plan::scalar::LirScalarExpr;
 use crate::plan::{LirRelationExpr, LirRelationNode};
 use crate::sinks::{
-    ComputeSinkConnection, ComputeSinkDesc, MaterializedViewSinkConnection, MetricSinkConnection,
+    ComputeSinkConnection, ComputeSinkDesc, FreezeSpec, MaterializedViewSinkConnection,
+    MetricSinkConnection,
 };
 use crate::sources::{SourceInstanceArguments, SourceInstanceDesc};
 
@@ -443,6 +444,8 @@ pub struct MaterializedViewInfo {
     pub non_null_assertions: Vec<usize>,
     /// The view's refresh schedule.
     pub refresh_schedule: Option<RefreshSchedule>,
+    /// How the view freezes its panes.
+    pub freeze: Option<FreezeSpec>,
 }
 
 /// The catalog facts an exported metric sink is rebuilt from.
@@ -762,6 +765,7 @@ impl PinnedDataflow {
                             MaterializedViewSinkConnection {
                                 value_desc: rel_desc,
                                 storage_metadata: (),
+                                freeze: info.freeze,
                             },
                         ),
                         with_snapshot: true,
