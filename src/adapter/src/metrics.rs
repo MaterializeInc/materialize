@@ -298,7 +298,9 @@ impl Metrics {
             plan_cache: registry.register(metric!(
                 name: "mz_plan_cache_lookups_total",
                 help: "Executions of SELECT statements by what the plan cache did for them: \
-                       hit, miss (planned and stored), uncacheable (planned, nothing stored), \
+                       hit, template (a hit that needed no optimizer), miss (planned and \
+                       stored), declined (planned as without the cache, because a cached plan \
+                       cannot serve the statement), uncacheable (planned, nothing stored), \
                        or bypass (the cache was not consulted).",
                 var_labels: ["result"],
             )),

@@ -1223,6 +1223,8 @@ impl PeekClient {
             }
             _ => None,
         };
+        let served_by_template = cached_fast_path.is_some()
+            && matches!(cached.as_deref(), Some(PlanCacheEntry::Local { .. }));
 
         /// What the optimizer of a `SELECT` starts from.
         enum LocalPlanInput {
@@ -1849,6 +1851,7 @@ impl PeekClient {
                     let result = match (&new_entry, plan_cache_hit) {
                         (Some(PlanCacheEntry::Declined), _) => "declined",
                         (Some(_), _) => "miss",
+                        (None, true) if served_by_template => "template",
                         (None, true) => "hit",
                         (None, false) => "uncacheable",
                     };

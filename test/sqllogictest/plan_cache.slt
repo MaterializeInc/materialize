@@ -452,6 +452,139 @@ value-6
 statement ok
 COMMIT
 
+# Lookup templates: an index lookup by parameter values that an execution only fills in. The
+# statements above are prepared again, so that their plans are made with the templates on.
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET plan_cache_lookup_templates = true
+----
+COMPLETE 0
+
+statement ok
+PREPARE template_lookup AS SELECT v FROM t WHERE k = $1
+
+query T
+EXECUTE template_lookup(5)
+----
+value-5
+
+query T
+EXECUTE template_lookup(6)
+----
+value-6
+
+# A NULL key matches nothing, and the next execution finds its row again.
+
+query T
+EXECUTE template_lookup(NULL::int)
+----
+
+query T
+EXECUTE template_lookup(7)
+----
+value-7
+
+# A key value that cannot be computed.
+
+statement ok
+PREPARE template_computed_key AS SELECT v FROM t WHERE k = 10 / $1::int
+
+query T
+EXECUTE template_computed_key(2)
+----
+value-5
+
+query error division by zero
+EXECUTE template_computed_key(0)
+
+query T
+EXECUTE template_computed_key(5)
+----
+value-2
+
+# Two indexes on one table, one with a longer key.
+
+statement ok
+CREATE TABLE two_indexes (a int, b int, c text)
+
+statement ok
+INSERT INTO two_indexes VALUES (1, 1, 'one-one'), (1, 2, 'one-two'), (2, 1, 'two-one'), (1, NULL, 'one-null')
+
+statement ok
+CREATE INDEX two_indexes_a ON two_indexes (a)
+
+statement ok
+CREATE INDEX two_indexes_a_b ON two_indexes (a, b)
+
+statement ok
+PREPARE by_a AS SELECT c FROM two_indexes WHERE a = $1 ORDER BY c
+
+statement ok
+PREPARE by_a_b AS SELECT c FROM two_indexes WHERE a = $1 AND b = $2
+
+statement ok
+PREPARE by_a_cast_b AS SELECT c FROM two_indexes WHERE a = $1 AND b::bigint = $2
+
+query T
+EXECUTE by_a(1)
+----
+one-null
+one-one
+one-two
+
+query T
+EXECUTE by_a(2)
+----
+two-one
+
+query T
+EXECUTE by_a_b(1, 2)
+----
+one-two
+
+query T
+EXECUTE by_a_b(2, 1)
+----
+two-one
+
+query T
+EXECUTE by_a_b(1, NULL::int)
+----
+
+query T
+EXECUTE by_a_cast_b(1, 2)
+----
+one-two
+
+query T
+EXECUTE by_a_cast_b(2, 1)
+----
+two-one
+
+# A predicate besides the key, and a parameter in the select list.
+
+statement ok
+PREPARE template_residual AS SELECT k + $2::int, v FROM t WHERE k = $1 AND v LIKE $3
+
+query IT
+EXECUTE template_residual(5, 10, 'value%')
+----
+15  value-5
+
+query IT
+EXECUTE template_residual(5, 10, 'nothing%')
+----
+
+query IT
+EXECUTE template_residual(6, 1, 'value%')
+----
+7  value-6
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET plan_cache_lookup_templates
+----
+COMPLETE 0
+
 # With the cache off again, the same statements give the same results.
 
 simple conn=mz_system,user=mz_system
