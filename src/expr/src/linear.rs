@@ -994,6 +994,12 @@ impl<E: OptimizableExpr> MapFilterProject<E> {
     /// );
     /// ```
     pub fn optimize(&mut self) {
+        // An identity has nothing to optimize, but the passes below would still do work
+        // proportional to `input_arity`.
+        if self.is_identity() {
+            return;
+        }
+
         // Track sizes and iterate as long as they decrease.
         let mut prev_size = None;
         let mut self_size = usize::MAX;
@@ -2169,6 +2175,15 @@ mod tests {
             &mut Row::default(),
         )
         .collect()
+    }
+
+    #[mz_ore::test]
+    fn optimize_keeps_identity() {
+        for arity in [0, 1, 40] {
+            let mut mfp = MapFilterProject::<MirScalarExpr>::new(arity);
+            mfp.optimize();
+            assert_eq!(mfp, MapFilterProject::new(arity), "arity {arity}");
+        }
     }
 
     #[mz_ore::test]
