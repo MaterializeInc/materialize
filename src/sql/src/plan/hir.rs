@@ -2438,6 +2438,26 @@ impl HirRelationExpr {
         Ok(contains_parameters)
     }
 
+    /// The numbers of the parameters that the expression contains.
+    pub fn parameters(&self) -> Result<BTreeSet<usize>, PlanError> {
+        let mut parameters = BTreeSet::new();
+        #[allow(deprecated)]
+        self.visit_scalar_expressions(0, &mut |e: &HirScalarExpr, _: usize| {
+            #[allow(deprecated)]
+            let _ = e.visit_recursively(
+                0,
+                &mut |_depth: usize, expr: &HirScalarExpr| -> Result<(), ()> {
+                    if let HirScalarExpr::Parameter(n, _) = expr {
+                        parameters.insert(*n);
+                    }
+                    Ok(())
+                },
+            );
+            Ok::<(), PlanError>(())
+        })?;
+        Ok(parameters)
+    }
+
     /// See the documentation for [`HirScalarExpr::splice_parameters`].
     pub fn splice_parameters(&mut self, params: &[HirScalarExpr], depth: usize) {
         #[allow(deprecated)]

@@ -9,7 +9,7 @@
 
 //! Optimizer implementation for `SELECT` statements.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -100,8 +100,8 @@ impl Optimizer {
     /// The values are put into the local plan. If the result cannot be used, the statement is
     /// optimized again with the values put into `raw_expr`, which is how a statement is
     /// optimized without this function, and the result is marked as declined. That happens when
-    /// the local stage has produced an error, when the plan is not a fast path and
-    /// `serve_slow_path` is false, and when optimization fails.
+    /// the local plan may differ from a plan made with the values, when the plan is not a fast
+    /// path and `serve_slow_path` is false, and when optimization fails.
     pub(crate) fn optimize_with_parameters<'s>(
         &mut self,
         raw_expr: &HirRelationExpr,
@@ -163,10 +163,7 @@ impl Optimizer {
             Some(_) => None,
             None => {
                 let plan = self.catch_unwind_optimize(raw_expr.clone())?;
-                // Scalar reduction can replace a call by an error because of one constant
-                // argument, although another argument would make the call NULL if it were NULL.
-                // A parameter that the error has replaced can no longer do that.
-                if plan.contains_error() {
+                if plan.may_differ_from_plan_with_values(&raw_expr.parameters()?) {
                     return Ok(None);
                 }
                 Some(plan)
@@ -317,17 +314,31 @@ impl Optimize<HirRelationExpr> for Optimizer {
 }
 
 impl LocalMirPlan<Unresolved> {
-    /// Whether the plan contains an error: an error literal, or a constant collection that is an
-    /// error.
-    fn contains_error(&self) -> bool {
-        let mut contains = false;
+    /// Whether putting values into this plan can give another outcome than planning the
+    /// statement with the values written in. `parameters` are the parameters of the statement
+    /// that the plan was made from.
+    ///
+    /// Scalar reduction decides by the literals it sees. A constant argument that makes a call
+    /// fail turns the call into an error, although a NULL in another argument would make it
+    /// NULL. And a NULL literal argument turns a call into NULL, although another argument
+    /// would fail. If such an argument held a parameter, the plan has an error in it or lacks
+    /// the parameter, and a value written in could have made scalar reduction decide the other
+    /// way.
+    fn may_differ_from_plan_with_values(&self, parameters: &BTreeSet<usize>) -> bool {
+        let mut contains_error = false;
+        let mut kept = BTreeSet::new();
         self.expr.visit_pre(&mut |e: &MirRelationExpr| {
-            contains |= matches!(e, MirRelationExpr::Constant { rows: Err(_), .. });
+            contains_error |= matches!(e, MirRelationExpr::Constant { rows: Err(_), .. });
         });
         self.expr.visit_scalars(&mut |scalar| {
-            scalar.visit_pre(|e| contains |= e.is_literal_err());
+            scalar.visit_pre(|e| match e {
+                MirScalarExpr::Parameter(n, _) => {
+                    kept.insert(*n);
+                }
+                e => contains_error |= e.is_literal_err(),
+            });
         });
-        contains
+        contains_error || !parameters.is_subset(&kept)
     }
 
     /// Returns this plan with every parameter replaced by its value in `params`, as the literal
