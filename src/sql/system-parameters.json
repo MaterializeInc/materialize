@@ -1517,6 +1517,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_parallel_catalog_item_planning",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Plan catalog items in parallel by dependency wave when opening the catalog at startup.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "enable_password_auth",
       "typeName": "boolean",
       "default": "off",

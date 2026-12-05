@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use base64::prelude::*;
 use maplit::btreeset;
+use mz_adapter_types::dyncfgs::ENABLE_PARALLEL_CATALOG_ITEM_PLANNING;
 use mz_catalog::builtin::{BUILTINS, BuiltinTable};
 use mz_catalog::durable::objects::{SystemObjectDescription, SystemObjectMapping};
 use mz_catalog::durable::{MOCK_AUTHENTICATION_NONCE_KEY, Transaction};
@@ -187,8 +188,15 @@ pub(crate) async fn migrate(
             .expect("known parameter");
     }
 
+    let plan_items_in_parallel =
+        ENABLE_PARALLEL_CATALOG_ITEM_PLANNING.get(state.system_config().dyncfgs());
     let (mut ast_builtin_table_updates, mut ast_catalog_updates) = state
-        .apply_updates_with_parsed_items(item_updates, local_expr_cache, parsed_items)
+        .apply_updates_with_parsed_items(
+            item_updates,
+            local_expr_cache,
+            parsed_items,
+            plan_items_in_parallel,
+        )
         .await;
 
     info!("migrating from catalog version {:?}", catalog_version);
