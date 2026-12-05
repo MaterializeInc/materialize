@@ -20,7 +20,7 @@ black==26.10.1
 boto3-stubs[ec2,iam,kinesis,s3,sqs,ssm,sts,s3tables]==1.44.2  # renovate: ignore
 boto3==1.44.2  # renovate: ignore
 click==8.5.1
-cryptography==50.0.2
+cryptography==51.0.0
 colored==2.3.2
 docker==7.2.0
 ec2instanceconnectcli==1.0.3

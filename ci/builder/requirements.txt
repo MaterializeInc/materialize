@@ -104,7 +104,7 @@ confluent-kafka==2.16.2
     # via -r requirements.in
 contourpy==1.4.0
     # via matplotlib
-cryptography==50.0.2
+cryptography==51.0.0
     # via
     #   -r requirements.in
     #   authlib
