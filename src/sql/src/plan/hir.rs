@@ -2415,6 +2415,17 @@ impl HirRelationExpr {
         Ok(remains)
     }
 
+    /// Replaces every parameter by its value in `params`, which must already have the
+    /// parameter's type. For such a value this gives the expression that
+    /// [`Self::bind_parameters_and_simplify_offset`] gives, without needing a
+    /// [`StatementContext`]. OFFSET clauses are left alone.
+    pub fn bind_parameters_of_expected_types(&mut self, params: &Params) -> Result<(), PlanError> {
+        #[allow(deprecated)]
+        self.visit_scalar_expressions_mut(0, &mut |e: &mut HirScalarExpr, _: usize| {
+            e.bind_parameters_of_expected_types(params)
+        })
+    }
+
     pub fn contains_parameters(&self) -> Result<bool, PlanError> {
         let mut contains_parameters = false;
         #[allow(deprecated)]
@@ -3644,15 +3655,7 @@ impl HirScalarExpr {
                     None => return Err(PlanError::UnknownParameter(*n)),
                     Some(datum) => datum,
                 };
-                let scalar_type = &params.execute_types[*n - 1];
-                let row = Row::pack([datum]);
-                let column_type = scalar_type.clone().nullable(datum.is_null());
-
-                let name = if let Some(name) = &name.0 {
-                    Some(Arc::clone(name))
-                } else {
-                    Some(Arc::from(format!("${n}")))
-                };
+                let literal = Self::parameter_literal(*n, name, datum, &params.execute_types[*n - 1]);
 
                 let qcx = QueryContext::root(scx, lifetime);
                 let ecx = execute_expr_context(&qcx);
@@ -3660,7 +3663,7 @@ impl HirScalarExpr {
                 *e = plan_cast(
                     &ecx,
                     *EXECUTE_CAST_CONTEXT,
-                    HirScalarExpr::Literal(row, column_type, TreatAsEqual(name)),
+                    literal,
                     &params.expected_types[*n - 1],
                 )
                 .expect("checked in plan_params");
@@ -3671,6 +3674,45 @@ impl HirScalarExpr {
         // handles corecursion back into scalars.
         self.try_visit_direct_subqueries_mut(|r: &mut HirRelationExpr| {
             r.bind_parameters_and_simplify_offset(scx, lifetime, params)
+        })
+    }
+
+    /// The literal that stands for the value `datum` of parameter `n`.
+    fn parameter_literal(
+        n: usize,
+        name: &NameMetadata,
+        datum: Datum,
+        scalar_type: &SqlScalarType,
+    ) -> HirScalarExpr {
+        let name = match &name.0 {
+            Some(name) => Arc::clone(name),
+            None => Arc::from(format!("${n}")),
+        };
+        HirScalarExpr::Literal(
+            Row::pack([datum]),
+            scalar_type.clone().nullable(datum.is_null()),
+            TreatAsEqual(Some(name)),
+        )
+    }
+
+    /// See [`HirRelationExpr::bind_parameters_of_expected_types`].
+    pub fn bind_parameters_of_expected_types(&mut self, params: &Params) -> Result<(), PlanError> {
+        self.try_visit_mut_post(&mut |e: &mut HirScalarExpr| {
+            if let HirScalarExpr::Parameter(n, name) = e {
+                let datum = params.datums.iter().nth(*n - 1);
+                let expected_type = params.expected_types.get(*n - 1);
+                let (Some(datum), Some(expected_type)) = (datum, expected_type) else {
+                    return Err(PlanError::UnknownParameter(*n));
+                };
+                if params.execute_types.get(*n - 1) != Some(expected_type) {
+                    sql_bail!("internal error: the value of parameter ${n} needs a cast");
+                }
+                *e = Self::parameter_literal(*n, name, datum, expected_type);
+            }
+            Ok(())
+        })?;
+        self.try_visit_direct_subqueries_mut(|r: &mut HirRelationExpr| {
+            r.bind_parameters_of_expected_types(params)
         })
     }
 

@@ -86,7 +86,7 @@ pub enum PlanCacheEntry {
         /// The cluster the statement was optimized for.
         cluster_id: ClusterId,
         finishing: ParameterizedFinishing,
-        local_mir_plan: LocalMirPlan,
+        local_mir_plan: Arc<LocalMirPlan>,
     },
     /// The cache does not serve this statement. It is planned as if there were no cache.
     Declined,

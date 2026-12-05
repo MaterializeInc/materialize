@@ -19,7 +19,7 @@ use mz_compute_types::dataflows::IndexDesc;
 use mz_compute_types::plan::LirRelationExpr;
 use mz_expr::visit::Visit;
 use mz_expr::{MirRelationExpr, MirScalarExpr, OptimizedMirRelationExpr, RowSetFinishing};
-use mz_ore::soft_assert_or_log;
+use mz_ore::{soft_assert_or_log, soft_panic_or_log};
 use mz_repr::explain::trace_plan;
 use mz_repr::{
     GlobalId, ReprRelationType, ReprScalarType, SqlRelationType, SqlScalarType, Timestamp,
@@ -42,7 +42,7 @@ use crate::optimize::dataflows::{
 };
 use crate::optimize::{
     MirDataflowDescription, Optimize, OptimizeMode, OptimizerConfig, OptimizerError,
-    optimize_mir_local, trace_plan,
+    optimize_mir_local, optimize_oneshot, trace_plan,
 };
 
 pub struct Optimizer {
@@ -93,14 +93,94 @@ impl Optimizer {
         }
     }
 
-    /// Makes the local stage keep the statement's parameters, which have these types, in the
-    /// plan. [`LocalMirPlan::bind_parameters`] replaces them by values.
-    pub(crate) fn set_param_types(&mut self, param_types: &[SqlScalarType]) {
-        self.param_types = param_types
+    /// Optimizes a `SELECT` for the parameter values in `params`. `raw_expr` still contains the
+    /// parameters, and so does `local_mir_plan`, the result of an earlier local stage for
+    /// `raw_expr`, if the caller has one.
+    ///
+    /// The values are put into the local plan. If the result cannot be used, the statement is
+    /// optimized again with the values put into `raw_expr`, which is how a statement is
+    /// optimized without this function, and the result is marked as declined. That happens when
+    /// the local stage has produced an error, when the plan is not a fast path and
+    /// `serve_slow_path` is false, and when optimization fails.
+    pub(crate) fn optimize_with_parameters<'s>(
+        &mut self,
+        raw_expr: &HirRelationExpr,
+        local_mir_plan: Option<&LocalMirPlan>,
+        params: &Params,
+        serve_slow_path: bool,
+        resolve: impl Fn(LocalMirPlan) -> LocalMirPlan<Resolved<'s>>,
+    ) -> Result<OptimizedWithParameters, OptimizerError> {
+        self.param_types = params
+            .expected_types
             .iter()
             .enumerate()
             .map(|(i, ty)| (i + 1, ty.clone()))
             .collect();
+        let attempt = self.try_optimize_with_parameters(
+            raw_expr,
+            local_mir_plan,
+            params,
+            serve_slow_path,
+            &resolve,
+        );
+        self.param_types.clear();
+        match attempt {
+            Ok(Some((global_lir_plan, new_local_mir_plan))) => Ok(OptimizedWithParameters {
+                global_lir_plan,
+                new_local_mir_plan,
+                declined: false,
+            }),
+            declined => {
+                let mut bound_expr = raw_expr.clone();
+                bound_expr.bind_parameters_of_expected_types(params)?;
+                let global_lir_plan = optimize_oneshot(self, bound_expr, &resolve)?;
+                if let Err(err) = declined {
+                    // The values were the same in both attempts, so the parameters made the
+                    // difference.
+                    soft_panic_or_log!("optimization fails only with parameters: {err}");
+                }
+                Ok(OptimizedWithParameters {
+                    global_lir_plan,
+                    new_local_mir_plan: None,
+                    declined: true,
+                })
+            }
+        }
+    }
+
+    /// The part of [`Self::optimize_with_parameters`] that works on the plan with parameters.
+    /// Returns `None` if its result cannot be used. Otherwise returns the plan, and the local
+    /// plan if it made one.
+    fn try_optimize_with_parameters<'s>(
+        &mut self,
+        raw_expr: &HirRelationExpr,
+        local_mir_plan: Option<&LocalMirPlan>,
+        params: &Params,
+        serve_slow_path: bool,
+        resolve: &impl Fn(LocalMirPlan) -> LocalMirPlan<Resolved<'s>>,
+    ) -> Result<Option<(GlobalLirPlan, Option<LocalMirPlan>)>, OptimizerError> {
+        let new_local_mir_plan = match local_mir_plan {
+            Some(_) => None,
+            None => {
+                let plan = self.catch_unwind_optimize(raw_expr.clone())?;
+                // Scalar reduction can replace a call by an error because of one constant
+                // argument, although another argument would make the call NULL if it were NULL.
+                // A parameter that the error has replaced can no longer do that.
+                if plan.contains_error() {
+                    return Ok(None);
+                }
+                Some(plan)
+            }
+        };
+        let Some(local_mir_plan) = local_mir_plan.or(new_local_mir_plan.as_ref()) else {
+            return Err(OptimizerError::Internal("no local plan".into()));
+        };
+        let bound = local_mir_plan.bind_parameters(params)?;
+        let global_lir_plan = self.catch_unwind_optimize(resolve(bound))?;
+        if !serve_slow_path && !matches!(global_lir_plan.peek_plan, PeekPlan::FastPath(_)) {
+            return Ok(None);
+        }
+        Ok(Some((global_lir_plan, new_local_mir_plan)))
     }
 
     pub fn cluster_id(&self) -> ComputeInstanceId {
@@ -143,6 +223,17 @@ impl Debug for Optimizer {
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
+}
+
+/// The result of [`Optimizer::optimize_with_parameters`].
+pub(crate) struct OptimizedWithParameters {
+    pub global_lir_plan: GlobalLirPlan,
+    /// The local plan with the statement's parameters in it, if this optimization made it.
+    /// Later executions of the statement can pass it in.
+    pub new_local_mir_plan: Option<LocalMirPlan>,
+    /// Whether the statement was optimized with the values written in. If so, later executions
+    /// should plan it that way from the start.
+    pub declined: bool,
 }
 
 /// Marker type for [`LocalMirPlan`] representing an optimization result without
@@ -226,6 +317,19 @@ impl Optimize<HirRelationExpr> for Optimizer {
 }
 
 impl LocalMirPlan<Unresolved> {
+    /// Whether the plan contains an error: an error literal, or a constant collection that is an
+    /// error.
+    fn contains_error(&self) -> bool {
+        let mut contains = false;
+        self.expr.visit_pre(&mut |e: &MirRelationExpr| {
+            contains |= matches!(e, MirRelationExpr::Constant { rows: Err(_), .. });
+        });
+        self.expr.visit_scalars(&mut |scalar| {
+            scalar.visit_pre(|e| contains |= e.is_literal_err());
+        });
+        contains
+    }
+
     /// Returns this plan with every parameter replaced by its value in `params`, as the literal
     /// that planning the statement with the value written in would have put there.
     pub(crate) fn bind_parameters(&self, params: &Params) -> Result<Self, OptimizerError> {
