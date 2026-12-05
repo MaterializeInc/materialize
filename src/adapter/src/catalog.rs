@@ -3170,6 +3170,7 @@ mod tests {
                 .deserialize_item(
                     gid,
                     &create_sql,
+                    None,
                     &BTreeMap::new(),
                     &mut LocalExpressionCache::Closed,
                     None,

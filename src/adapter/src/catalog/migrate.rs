@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 // DO NOT add any more imports from `crate` outside of `crate::catalog`.
 use crate::catalog::open::into_consolidatable_updates_startup;
-use crate::catalog::state::LocalExpressionCache;
+use crate::catalog::state::{LocalExpressionCache, ParsedItemCache};
 use crate::catalog::{BuiltinTableUpdate, CatalogState, ConnCatalog};
 use crate::coord::catalog_implications::parsed_state_updates::ParsedStateUpdate;
 
@@ -68,7 +68,13 @@ pub(crate) fn set_migration_version(
     txn.set_setting(MIGRATION_VERSION_KEY.into(), Some(version.to_string()))
 }
 
-fn rewrite_ast_items<F>(tx: &mut Transaction<'_>, mut f: F) -> Result<(), anyhow::Error>
+/// Rewrites the AST of every item with `f`.
+///
+/// Returns the statements of the items whose `create_sql` the rewrite left unchanged.
+fn rewrite_ast_items<F>(
+    tx: &mut Transaction<'_>,
+    mut f: F,
+) -> Result<ParsedItemCache, anyhow::Error>
 where
     F: for<'a> FnMut(
         &'a mut Transaction<'_>,
@@ -77,17 +83,26 @@ where
     ) -> Result<(), anyhow::Error>,
 {
     let mut updated_items = BTreeMap::new();
+    let mut parsed_items = ParsedItemCache::default();
 
     for mut item in tx.get_items() {
         let mut stmt = mz_sql::parse::parse(&item.create_sql)?.into_element().ast;
         f(tx, item.id, &mut stmt)?;
 
-        item.create_sql = stmt.to_ast_string_stable();
+        let create_sql = stmt.to_ast_string_stable();
+        // Planning a cached statement stands in for parsing `create_sql`, so cache only
+        // statements that the rewrites left unchanged. A rewritten statement need not print
+        // and parse back to itself.
+        if create_sql == item.create_sql {
+            parsed_items.insert(item.id, create_sql, stmt);
+        } else {
+            item.create_sql = create_sql;
+        }
 
         updated_items.insert(item.id, item);
     }
     tx.update_items(updated_items)?;
-    Ok(())
+    Ok(parsed_items)
 }
 
 pub(crate) struct MigrateResult {
@@ -114,7 +129,7 @@ pub(crate) async fn migrate(
         catalog_version
     );
 
-    rewrite_ast_items(tx, |tx, _id, stmt| {
+    let parsed_items = rewrite_ast_items(tx, |tx, _id, stmt| {
         // Add per-item AST migrations below.
         //
         // Each migration should be a function that takes `stmt` (the AST
@@ -172,8 +187,9 @@ pub(crate) async fn migrate(
             .expect("known parameter");
     }
 
-    let (mut ast_builtin_table_updates, mut ast_catalog_updates) =
-        state.apply_updates(item_updates, local_expr_cache).await;
+    let (mut ast_builtin_table_updates, mut ast_catalog_updates) = state
+        .apply_updates_with_parsed_items(item_updates, local_expr_cache, parsed_items)
+        .await;
 
     info!("migrating from catalog version {:?}", catalog_version);
 
