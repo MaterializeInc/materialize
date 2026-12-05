@@ -35,6 +35,9 @@ pub enum SshKeyAlgorithm {
 }
 
 impl SshKeyAlgorithm {
+    /// Every supported algorithm.
+    pub const ALL: [SshKeyAlgorithm; 2] = [SshKeyAlgorithm::Ed25519, SshKeyAlgorithm::EcdsaP384];
+
     /// Returns the algorithm's OpenSSH name, which prefixes its public keys.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -54,12 +57,14 @@ impl FromStr for SshKeyAlgorithm {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        [SshKeyAlgorithm::Ed25519, SshKeyAlgorithm::EcdsaP384]
+        Self::ALL
             .into_iter()
             .find(|a| a.as_str().eq_ignore_ascii_case(s))
             .ok_or_else(|| {
+                let expected: Vec<_> = Self::ALL.iter().map(|a| format!("'{a}'")).collect();
                 anyhow::anyhow!(
-                    "unknown SSH key algorithm {s:?}; expected 'ssh-ed25519' or 'ecdsa-sha2-nistp384'"
+                    "unknown SSH key algorithm {s:?}; expected one of {}",
+                    expected.join(", ")
                 )
             })
     }
@@ -344,11 +349,9 @@ mod tests {
 
     use super::{SshKeyAlgorithm, SshKeyPair, SshKeyPairSet};
 
-    const ALGORITHMS: [SshKeyAlgorithm; 2] = [SshKeyAlgorithm::Ed25519, SshKeyAlgorithm::EcdsaP384];
-
     #[mz_ore::test]
     fn test_key_pair_generation() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
             let key_pair = SshKeyPair::new(algorithm)?;
             assert_eq!(key_pair.algorithm()?, algorithm);
 
@@ -365,7 +368,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_parse_algorithm() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS {
+        for algorithm in SshKeyAlgorithm::ALL {
             assert_eq!(algorithm.as_str().parse::<SshKeyAlgorithm>()?, algorithm);
         }
         assert!("ecdsa-sha2-nistp256".parse::<SshKeyAlgorithm>().is_err());
@@ -374,7 +377,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_unique_keys() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
             let key_set = SshKeyPairSet::new(algorithm)?;
             assert_ne!(key_set.primary(), key_set.secondary());
         }
@@ -383,7 +386,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_key_pair_serialization_roundtrip() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
             let key_pair = SshKeyPair::new(algorithm)?;
             let roundtripped_key_pair: SshKeyPair = serde_json::from_slice(
                 &serde_json::to_vec(&key_pair).expect("serialization of key_set cannot fail"),
@@ -396,7 +399,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_key_set_serialization_roundtrip() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
             let key_set = SshKeyPairSet::new(algorithm)?;
             let roundtripped_key_set = SshKeyPairSet::from_bytes(key_set.to_bytes().as_slice())?;
 
@@ -407,7 +410,7 @@ mod tests {
 
     #[mz_ore::test]
     fn test_key_rotation() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
             let key_set = SshKeyPairSet::new(algorithm)?;
             let rotated_key_set = key_set.rotate()?;
 
@@ -440,7 +443,7 @@ mod tests {
     /// Ensure the legacy code can read newly generated Keypairs, e.g. if we have to rollback
     #[mz_ore::test]
     fn test_serializing_legacy_key_pairs() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
             let key_pair = SshKeyPair::new(algorithm)?;
             let roundtripped_legacy_key_pair: LegacySshKeyPair = serde_json::from_slice(
                 &serde_json::to_vec(&key_pair).expect("serialization of key_set cannot fail"),
@@ -483,7 +486,7 @@ mod tests {
     /// Ensure the legacy code can read newly generated Keysets, e.g. if we have to rollback
     #[mz_ore::test]
     fn test_serializing_legacy_key_sets() -> anyhow::Result<()> {
-        for algorithm in ALGORITHMS.repeat(100) {
+        for algorithm in SshKeyAlgorithm::ALL.repeat(100) {
             let key_pair = SshKeyPairSet::new(algorithm)?;
             let roundtripped_legacy_key_pair: LegacySshKeyPairSet = serde_json::from_slice(
                 &serde_json::to_vec(&key_pair).expect("serialization of key_set cannot fail"),
