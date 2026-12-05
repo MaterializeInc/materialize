@@ -18,6 +18,7 @@ use crate::action;
 use crate::action::{ControlFlow, Run, State};
 use crate::parser::{BuiltinCommand, LineReader, parse};
 use anyhow::{Context, anyhow, bail};
+use mz_catalog::config::ExpressionCacheMode;
 use mz_ore::retry::{Retry, RetryResult};
 use mz_persist_client::{PersistLocation, ShardId};
 use mz_postgres_util::{query_one, sql};
@@ -244,8 +245,10 @@ async fn check_catalog_state(state: &State) -> Result<(), anyhow::Error> {
             system_parameter_defaults,
             state.build_info,
             &state.materialize.bootstrap_args,
-            // The expression cache can be taxing on the CPU and is unnecessary for consistency checks.
-            Some(false),
+            // Loads the local expressions that envd cached, as its next boot would, instead of
+            // optimizing every view again, which was about half of the check's time. Opening
+            // the cache read-write would remove entries from envd's live cache shard.
+            ExpressionCacheMode::ReadOnly,
             |catalog| catalog.state().clone(),
         )
         .await

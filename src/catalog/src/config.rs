@@ -92,13 +92,22 @@ pub struct StateConfig {
     pub connection_context: mz_storage_types::connections::ConnectionContext,
     pub builtin_item_migration_config: BuiltinItemMigrationConfig,
     pub persist_client: PersistClient,
-    /// Overrides the current value of the [`mz_adapter_types::dyncfgs::ENABLE_EXPRESSION_CACHE`]
-    /// feature flag.
-    pub enable_expression_cache_override: Option<bool>,
+    pub expression_cache_mode: ExpressionCacheMode,
     /// Helm chart version
     pub helm_chart_version: Option<String>,
     pub external_login_password_mz_system: Option<Password>,
     pub license_key: ValidatedLicenseKey,
+}
+
+/// How opening the catalog uses the durable expression cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpressionCacheMode {
+    /// Follow the [`mz_adapter_types::dyncfgs::ENABLE_EXPRESSION_CACHE`] feature flag.
+    FeatureFlag,
+    /// Use the cached local expressions without writing to the cache shard, for opening a copy
+    /// of a catalog that another process owns. See
+    /// [`crate::expr_cache::read_local_expressions`].
+    ReadOnly,
 }
 
 #[derive(Debug)]

@@ -21,10 +21,10 @@ use mz_expr::OptimizedMirRelationExpr;
 use mz_ore::channel::trigger;
 use mz_ore::soft_panic_or_log;
 use mz_ore::task::spawn;
-use mz_persist_client::PersistClient;
 use mz_persist_client::cli::admin::{
     EXPRESSION_CACHE_FORCE_COMPACTION_FUEL, EXPRESSION_CACHE_FORCE_COMPACTION_WAIT,
 };
+use mz_persist_client::{Diagnostics, PersistClient};
 use mz_persist_types::codec_impls::VecU8Schema;
 use mz_persist_types::{Codec, ShardId};
 use mz_repr::optimize::OptimizerFeatures;
@@ -33,6 +33,7 @@ use mz_transform::dataflow::DataflowMetainfo;
 use mz_transform::notice::OptimizerNotice;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use timely::progress::Antichain;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -527,6 +528,74 @@ impl ExpressionCacheHandle {
         let _ = self.tx.send(op);
         trigger_rx
     }
+}
+
+/// Returns the cached local expressions of `current_items` at their current versions, without
+/// writing to the cache shard.
+///
+/// Dev builds key their entries by the build ID of the binary that wrote them (see
+/// [`mz_build_info::BuildInfo::semver_version_build`]), which a reader in another binary cannot
+/// know. So this reads entries of whichever build version the shard holds, and returns nothing
+/// when it holds entries of several, as during a 0dt deployment.
+pub async fn read_local_expressions(
+    persist: &PersistClient,
+    shard_id: ShardId,
+    current_items: &BTreeMap<GlobalId, RelationVersion>,
+) -> BTreeMap<GlobalId, LocalExpressions> {
+    let (key_schema, val_schema) = ExpressionCodec::schemas();
+    let mut read = persist
+        .open_leased_reader::<Bytes, Bytes, u64, i64>(
+            shard_id,
+            Arc::new(key_schema),
+            Arc::new(val_schema),
+            Diagnostics {
+                shard_name: "expressions_cache".to_string(),
+                handle_purpose: "read-only expression cache snapshot".to_string(),
+            },
+            false,
+        )
+        .await
+        .expect("shard codecs should not change");
+    // `DurableCache` keeps the since one behind the upper, so `upper - 1` is readable.
+    let as_of = read
+        .shared_upper()
+        .into_option()
+        .and_then(|u| u.checked_sub(1));
+    let updates = match as_of {
+        Some(as_of) => read
+            .snapshot_and_fetch(Antichain::from_elem(as_of))
+            .await
+            .ok(),
+        None => None,
+    };
+    read.expire().await;
+
+    let mut build_versions = BTreeSet::new();
+    let mut local_expressions = BTreeMap::new();
+    for ((key, val), _ts, diff) in updates.unwrap_or_default() {
+        let Ok(key) = bincode::deserialize::<CacheKey>(&key) else {
+            continue;
+        };
+        build_versions.insert(key.build_version);
+        if diff != 1 || key.expr_type != ExpressionType::Local {
+            continue;
+        }
+        let Ok(expressions) = bincode::deserialize::<LocalExpressions>(&val) else {
+            continue;
+        };
+        if current_items.get(&key.id) == Some(&expressions.item_version) {
+            local_expressions.insert(key.id, expressions);
+        }
+    }
+    info!(
+        build_versions = build_versions.len(),
+        local = local_expressions.len(),
+        "read the expression cache"
+    );
+    if build_versions.len() > 1 {
+        return BTreeMap::new();
+    }
+    local_expressions
 }
 
 #[cfg(test)]
