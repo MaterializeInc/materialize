@@ -245,6 +245,17 @@ DELETE FROM numbers WHERE number = 2;
   );
 contains:db error: FATAL: pg_hba.conf rejects connection for host "(HOST)", user "hostnossl", database "postgres"
 
+# server: hostnossl, client: no SSL MODE, which defaults to require => ERROR
+> CREATE CONNECTION pgconn TO POSTGRES (
+  HOST postgres,
+  USER hostnossl,
+  DATABASE postgres
+  );
+! CREATE SOURCE "mz_source"
+  FROM POSTGRES CONNECTION pgconn (PUBLICATION 'mz_source');
+contains:db error: FATAL: no pg_hba.conf entry for host "(HOST)", user "hostnossl", database "postgres", SSL on
+> DROP CONNECTION pgconn;
+
 # server: hostnossl, client: verify-ca => ERROR
 ! CREATE CONNECTION pgconn TO POSTGRES (
   HOST postgres,

@@ -45,7 +45,7 @@ use mz_storage_types::connections::{
 use crate::names::Aug;
 use crate::plan::statement::{Connection, ResolvedItemName};
 use crate::plan::with_options::{self};
-use crate::plan::{ConnectionDetails, PlanError, SshKey, StatementContext};
+use crate::plan::{ConnectionDetails, PlanError, PlanNotice, SshKey, StatementContext};
 use crate::session::vars;
 
 generate_extracted_config!(
@@ -461,7 +461,8 @@ impl ConnectionOptionExtracted {
                     ),
                 };
                 let tls_mode = match self.ssl_mode.as_ref().map(|m| m.as_str()) {
-                    None | Some("disable") => {
+                    None => tokio_postgres::config::SslMode::Require,
+                    Some("disable") => {
                         // The IAM authentication token is sent as the
                         // password, so it must not travel in cleartext.
                         if aws_connection.is_some() {
@@ -469,6 +470,9 @@ impl ConnectionOptionExtracted {
                                 "invalid CONNECTION: AWS IAM authentication requires SSL to be enabled"
                             )
                         }
+                        scx.catalog.add_notice(PlanNotice::PlaintextConnection {
+                            connection_type: "Postgres",
+                        });
                         tokio_postgres::config::SslMode::Disable
                     }
                     // "prefer" intentionally omitted because it has dubious security
@@ -578,6 +582,9 @@ impl ConnectionOptionExtracted {
                                 "invalid CONNECTION: AWS IAM authentication requires SSL to be enabled"
                             )
                         }
+                        scx.catalog.add_notice(PlanNotice::PlaintextConnection {
+                            connection_type: "MySQL",
+                        });
                         MySqlSslMode::Disabled
                     }
                     // "preferred" intentionally omitted because it has dubious security

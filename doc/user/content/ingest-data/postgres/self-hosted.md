@@ -305,6 +305,13 @@ scenarios, we recommend separating your workloads into multiple clusters for
 Once you have configured your network, create a connection in Materialize per
 your networking configuration.
 
+{{< note >}}
+Connections use `SSL MODE 'require'` unless you set another mode, so your
+PostgreSQL server must accept TLS connections. If it does not, add
+`SSL MODE 'disable'` to the connection options. Disabling TLS sends credentials
+and replicated data in plaintext.
+{{< /note >}}
+
 {{< tabs >}}
 
 {{< tab "Allow Materialize IPs">}}

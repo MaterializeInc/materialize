@@ -539,8 +539,10 @@
         *Value:* `text`
 
         Enables SSL connections if set to `require`, `verify_ca`, or `verify_full`.
+        Set to `disable` to connect in plaintext to a server that does not
+        support SSL.
 
-        Default: `disable`.
+        Default: `require`.
     - name: "`SSL CERTIFICATE AUTHORITY`"
       description: |
         *Value:* secret or `text`
