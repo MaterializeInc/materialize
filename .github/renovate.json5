@@ -192,6 +192,12 @@
       "allowedVersions": "<3.3.4"
     },
     {
+      // Held back in Cargo.toml
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gcp_auth"],
+      "allowedVersions": "<0.13"
+    },
+    {
       "matchManagers": ["cargo"],
       "matchPackageNames": ["tungstenite"],
       "allowedVersions": "<0.30"
