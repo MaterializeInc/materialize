@@ -449,9 +449,16 @@ fn bench_sdk_steps() {
             let writer = measure(|| {
                 let mut watch = Stopwatch::default();
                 let (events, mut rx) = Events::channel(1);
-                let mut snapshot = SnapshotOut::new(snapshot_checker(), &tables, &events);
-                let mut stream =
-                    ChangeOut::new(&reader_tables, Offset(1), &tables, &events, usize::MAX);
+                let failed = Notify::new();
+                let mut snapshot = SnapshotOut::new(snapshot_checker(), &tables, &events, &failed);
+                let mut stream = ChangeOut::new(
+                    &reader_tables,
+                    Offset(1),
+                    &tables,
+                    &events,
+                    usize::MAX,
+                    &failed,
+                );
                 let mut offset = 1;
                 let mut updates = 0;
                 for chunk in 0..ROWS / BATCH {

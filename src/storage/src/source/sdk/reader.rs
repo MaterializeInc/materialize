@@ -49,7 +49,7 @@ use mz_storage_types::dyncfgs::STORAGE_SOURCE_SDK_MAX_OFFSET_BYTES;
 use mz_storage_types::errors::{DataflowError, SourceError, SourceErrorDetails};
 use mz_storage_types::sources::{MzOffset, SdkSourceExportDetails};
 use timely::progress::Antichain;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use super::SdkError;
 use super::convert::Converter;
@@ -396,13 +396,15 @@ impl Reader {
             })
             .collect();
         let checker = SnapshotChecker::new(&reader_tables, &requests);
-        let mut snapshot_out = SnapshotOut::new(checker, &self.tables, &self.events);
+        let failed = Notify::new();
+        let mut snapshot_out = SnapshotOut::new(checker, &self.tables, &self.events, &failed);
         let mut change_out = ChangeOut::new(
             &reader_tables,
             from,
             &self.tables,
             &self.events,
             self.max_offset_bytes,
+            &failed,
         );
 
         let result = {
@@ -420,7 +422,18 @@ impl Reader {
             tokio::select! {
                 result = futures::future::try_join(snapshot, stream) => result.map(|_| ()),
                 Some(result) = loops.next() => result.map(|never| match never {}),
+                // A connector that swallows the error of a writer call and then waits on its
+                // upstream never returns, so the failed call ends the reader.
+                () = failed.notified() => Ok(()),
             }
+        };
+        let swallowed = snapshot_out
+            .error
+            .take()
+            .or_else(|| change_out.error.take());
+        let result = match (result, swallowed) {
+            (Ok(()), Some(error)) => Err(error),
+            (result, _) => result,
         };
 
         let mut started_snapshots = vec![];
@@ -598,6 +611,8 @@ struct SnapshotOut<'a> {
     events: &'a Events,
     /// The first error a call raised, which fails every later call.
     error: Option<ConnectorError>,
+    /// Notified when a call fails.
+    failed: &'a Notify,
 }
 
 struct SnapshotState {
@@ -606,7 +621,12 @@ struct SnapshotState {
 }
 
 impl<'a> SnapshotOut<'a> {
-    fn new(checker: SnapshotChecker, tables: &[TablePlan], events: &'a Events) -> Self {
+    fn new(
+        checker: SnapshotChecker,
+        tables: &[TablePlan],
+        events: &'a Events,
+        failed: &'a Notify,
+    ) -> Self {
         let tables = tables
             .iter()
             .filter(|t| t.snapshot.is_some())
@@ -623,10 +643,12 @@ impl<'a> SnapshotOut<'a> {
             tables,
             events,
             error: None,
+            failed,
         }
     }
 
     fn fail(&mut self, error: impl Into<ConnectorError>) -> ConnectorError {
+        self.failed.notify_one();
         self.error.get_or_insert_with(|| error.into()).clone()
     }
 
@@ -741,6 +763,8 @@ struct ChangeOut<'a> {
     sent: Offset,
     /// The first error a call raised, which fails every later call.
     error: Option<ConnectorError>,
+    /// Notified when a call fails.
+    failed: &'a Notify,
 }
 
 struct ChangeState {
@@ -758,6 +782,7 @@ impl<'a> ChangeOut<'a> {
         tables: &[TablePlan],
         events: &'a Events,
         max_offset_bytes: usize,
+        failed: &'a Notify,
     ) -> Self {
         let tables = tables
             .iter()
@@ -783,10 +808,12 @@ impl<'a> ChangeOut<'a> {
             max_offset_bytes,
             sent: from,
             error: None,
+            failed,
         }
     }
 
     fn fail(&mut self, error: impl Into<ConnectorError>) -> ConnectorError {
+        self.failed.notify_one();
         self.error.get_or_insert_with(|| error.into()).clone()
     }
 

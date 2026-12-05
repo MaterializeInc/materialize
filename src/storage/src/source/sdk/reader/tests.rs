@@ -714,11 +714,13 @@ async fn oversized_offset_stalls_the_source() {
 }
 
 /// A connector whose reader ignores the errors its writers return and keeps calling them, then
-/// returns `Ok`. Its snapshot sends a row one column short, and its stream starts at offset 0.
+/// returns `Ok`, or never returns if `waits`. Its snapshot sends a row one column short, and its
+/// stream starts at offset 0.
 #[derive(Debug)]
 struct Swallowing {
     /// Lends its info, which no test here depends on.
     mock: MockConnector,
+    waits: bool,
 }
 
 #[async_trait]
@@ -754,11 +756,21 @@ impl SourceConnector for Swallowing {
     }
 
     async fn open(&self, _: OpenRequest) -> Result<Box<dyn SourceReader>, ConnectorError> {
-        Ok(Box::new(SwallowingReader))
+        Ok(Box::new(SwallowingReader { waits: self.waits }))
     }
 }
 
-struct SwallowingReader;
+struct SwallowingReader {
+    waits: bool,
+}
+
+impl SwallowingReader {
+    async fn finish(&self) {
+        if self.waits {
+            std::future::pending().await
+        }
+    }
+}
 
 #[async_trait]
 impl SourceReader for SwallowingReader {
@@ -775,6 +787,7 @@ impl SourceReader for SwallowingReader {
         let _ = out.start(table, frontier).await;
         let _ = out.rows(table, vec![SdkRow(vec![Value::Int64(1)])]).await;
         let _ = out.finish(table).await;
+        self.finish().await;
         Ok(())
     }
 
@@ -790,6 +803,7 @@ impl SourceReader for SwallowingReader {
         let _ = out.changes(Offset(0), vec![change(1)]).await;
         let _ = out.changes(Offset(2), vec![change(2)]).await;
         let _ = out.progress(Offset(3)).await;
+        self.finish().await;
         Ok(StreamEnd::UpstreamClosed)
     }
 }
@@ -797,9 +811,10 @@ impl SourceReader for SwallowingReader {
 #[mz_ore::test(tokio::test)]
 #[cfg_attr(miri, ignore)] // too slow
 async fn swallowed_violations_fail_every_later_call() {
-    for snapshot in [true, false] {
+    for (snapshot, waits) in [(true, false), (false, false), (true, true), (false, true)] {
         let connector = Swallowing {
             mock: MockConnector::new(MockUpstream::new()),
+            waits,
         };
         let tables = vec![plan(0, upsert_table(), Offset(1), snapshot)];
         let mut harness =
