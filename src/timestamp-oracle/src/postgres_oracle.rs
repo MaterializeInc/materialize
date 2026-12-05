@@ -36,7 +36,9 @@ use mz_ore::instrument;
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::url::SensitiveUrl;
 use mz_pgrepr::Numeric;
-use mz_postgres_client::{Connection, PostgresClient, PostgresClientConfig, PostgresClientKnobs};
+use mz_postgres_client::{
+    Connection, PostgresClient, PostgresClientConfig, PostgresClientKnobs, TlsProfile,
+};
 use mz_repr::Timestamp;
 use postgres_protocol::escape::escape_identifier;
 use serde::{Deserialize, Serialize};
@@ -144,6 +146,7 @@ where
 pub struct PostgresTimestampOracleConfig {
     url: SensitiveUrl,
     metrics: Arc<Metrics>,
+    tls_profile: TlsProfile,
 
     /// Configurations that can be dynamically updated.
     pub dynamic: Arc<DynamicConfig>,
@@ -160,7 +163,11 @@ impl PostgresTimestampOracleConfig {
     pub(crate) const EXTERNAL_TESTS_POSTGRES_URL: &'static str = "METADATA_BACKEND_URL";
 
     /// Returns a new instance of [`PostgresTimestampOracleConfig`] with default tuning.
-    pub fn new(url: &SensitiveUrl, metrics_registry: &MetricsRegistry) -> Self {
+    pub fn new(
+        url: &SensitiveUrl,
+        metrics_registry: &MetricsRegistry,
+        tls_profile: TlsProfile,
+    ) -> Self {
         let metrics = Arc::new(Metrics::new(metrics_registry));
 
         let dynamic = DynamicConfig::default();
@@ -168,6 +175,7 @@ impl PostgresTimestampOracleConfig {
         PostgresTimestampOracleConfig {
             url: url.clone(),
             metrics,
+            tls_profile,
             dynamic: Arc::new(dynamic),
         }
     }
@@ -196,6 +204,7 @@ impl PostgresTimestampOracleConfig {
         let config = PostgresTimestampOracleConfig {
             url,
             metrics: Arc::new(Metrics::new(&MetricsRegistry::new())),
+            tls_profile: TlsProfile::Default,
             dynamic: Arc::new(dynamic),
         };
 
@@ -408,6 +417,10 @@ impl PostgresClientKnobs for PostgresTimestampOracleConfig {
 
     fn statement_timeout(&self) -> Duration {
         self.dynamic.statement_timeout()
+    }
+
+    fn tls_profile(&self) -> TlsProfile {
+        self.tls_profile
     }
 }
 

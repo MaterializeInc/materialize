@@ -422,6 +422,7 @@ impl Service for TransactorService {
         config.critical_downgrade_interval = Duration::from_secs(0);
         // set a live diff scan limit such that we'll explore both the fast and slow paths
         config.set_state_versions_recent_live_diffs_limit(5);
+        let metadata_store_tls_profile = config.metadata_store_tls_profile;
         let consensus = match &args.consensus_uri {
             Some(consensus_uri) => {
                 let cfg = ConsensusConfig::try_from(
@@ -468,7 +469,11 @@ impl Service for TransactorService {
         let oracle_scheme = oracle_uri.as_ref().map(|x| (x.scheme(), x));
         let oracle: Box<dyn TimestampOracle<mz_repr::Timestamp> + Send> = match oracle_scheme {
             Some(("postgres", uri)) | Some(("postgresql", uri)) => {
-                let cfg = PostgresTimestampOracleConfig::new(uri, &metrics_registry);
+                let cfg = PostgresTimestampOracleConfig::new(
+                    uri,
+                    &metrics_registry,
+                    metadata_store_tls_profile,
+                );
                 Box::new(
                     PostgresTimestampOracle::open(
                         cfg,

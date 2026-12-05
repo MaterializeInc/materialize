@@ -71,6 +71,7 @@ use mz_server_core::TlsCliArgs;
 use mz_service::emit_boot_diagnostics;
 use mz_sql::catalog::EnvironmentId;
 use mz_storage_types::connections::ConnectionContext;
+use mz_tls_util::TlsProfile;
 use opentelemetry::trace::TraceContextExt;
 use prometheus::IntGauge;
 use tracing::{Instrument, error, info, info_span, warn};
@@ -405,6 +406,16 @@ pub struct Args {
     /// of threads returned by [`num_cpus::get`].
     #[clap(long, env = "PERSIST_ISOLATED_RUNTIME_THREADS")]
     persist_isolated_runtime_threads: Option<isize>,
+    /// The TLS profile for connections to the metadata store, from both
+    /// environmentd and the replicas it starts. `strict` requires TLS 1.3 and
+    /// refuses servers without it.
+    #[clap(
+        long,
+        env = "METADATA_STORE_TLS_PROFILE",
+        value_name = "default|strict",
+        default_value = "default"
+    )]
+    metadata_store_tls_profile: TlsProfile,
     /// The interval in seconds at which to collect storage usage information.
     #[clap(
         long,
@@ -1012,6 +1023,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         PersistConfig::new(&BUILD_INFO, now.clone(), mz_dyncfgs::all_dyncfgs());
     // Start with compaction disabled, later enable it if we're not in read-only mode.
     persist_config.disable_compaction();
+    persist_config.metadata_store_tls_profile = args.metadata_store_tls_profile;
 
     let persist_pubsub_server = PersistGrpcPubSubServer::new(&persist_config, &metrics_registry);
     let persist_pubsub_client = persist_pubsub_server.new_same_process_connection();
