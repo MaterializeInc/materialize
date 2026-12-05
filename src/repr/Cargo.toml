@@ -29,6 +29,10 @@ harness = false
 name = "data_types"
 harness = false
 
+[[bench]]
+name = "chunker"
+harness = false
+
 [dependencies]
 anyhow.workspace = true
 arrow.workspace = true

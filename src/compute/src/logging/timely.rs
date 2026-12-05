@@ -23,6 +23,7 @@ use mz_row_spine::RowRowBuilder;
 use mz_timely_util::columnar::batcher;
 use mz_timely_util::columnar::builder::ColumnBuilder;
 use mz_timely_util::columnar::{Col2ValBatcher, columnar_exchange};
+use mz_timely_util::columnation::SortWords;
 use mz_timely_util::replay::MzReplay;
 use timely::dataflow::Scope;
 use timely::dataflow::channels::pact::{ExchangeCore, Pipeline};
@@ -463,6 +464,8 @@ impl Columnation for ParkDatum {
     type InnerRegion = CopyRegion<Self>;
 }
 
+impl SortWords for ParkDatum {}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct MessageDatum {
     channel: usize,
@@ -473,6 +476,8 @@ impl Columnation for MessageDatum {
     type InnerRegion = CopyRegion<Self>;
 }
 
+impl SortWords for MessageDatum {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ScheduleHistogramDatum {
     operator: usize,
@@ -482,6 +487,8 @@ struct ScheduleHistogramDatum {
 impl Columnation for ScheduleHistogramDatum {
     type InnerRegion = CopyRegion<Self>;
 }
+
+impl SortWords for ScheduleHistogramDatum {}
 
 /// Event handler of the demux operator.
 struct DemuxHandler<'a, 'b, 'c> {
