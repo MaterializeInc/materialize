@@ -187,7 +187,6 @@ pub(crate) struct Context<'a> {
 impl HirRelationExpr {
     /// Rewrite `self` into a `MirRelationExpr`.
     /// This requires rewriting all correlated subqueries (nested `HirRelationExpr`s) into flat queries
-    #[mz_ore::instrument(target = "optimizer", level = "trace", name = "hir_to_mir")]
     pub fn lower<C: Into<Config>>(
         self,
         config: C,
@@ -198,6 +197,8 @@ impl HirRelationExpr {
 
     /// Like [`Self::lower`], but keeps the parameters that have a type in `param_types` as
     /// parameters of the `MirRelationExpr`.
+    // The span gives the decorrelated plan its path in an EXPLAIN's optimizer trace.
+    #[mz_ore::instrument(target = "optimizer", level = "trace", name = "hir_to_mir")]
     pub fn lower_with_parameters<C: Into<Config>>(
         self,
         config: C,

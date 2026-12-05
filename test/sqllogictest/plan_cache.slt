@@ -496,6 +496,28 @@ EXECUTE failing_constant(5, 2)
 ----
 value-5
 
+# A value that makes scalar reduction fail next to a column: a pattern that does not compile.
+# The statement fails like the one with the value written in, whether or not a row has the key.
+
+query error invalid regular expression
+SELECT v FROM t WHERE k = 123456 AND v ~ 'ab('
+
+statement ok
+PREPARE bad_pattern_column AS SELECT v FROM t WHERE k = $1 AND v ~ $2
+
+query T
+EXECUTE bad_pattern_column(5, 'value')
+----
+value-5
+
+query error invalid regular expression
+EXECUTE bad_pattern_column(123456, 'ab(')
+
+query T
+EXECUTE bad_pattern_column(5, 'value')
+----
+value-5
+
 # Lookup templates: an index lookup by parameter values that an execution only fills in. The
 # statements above are prepared again, so that their plans are made with the templates on.
 
@@ -640,6 +662,28 @@ EXECUTE template_failing_constant(123456, 0)
 
 query T
 EXECUTE template_failing_constant(5, 2)
+----
+value-5
+
+# A value that makes scalar reduction fail next to a column: a pattern that does not compile.
+# The statement fails like the one with the value written in, whether or not a row has the key.
+
+query error invalid regular expression
+SELECT v FROM t WHERE k = 123456 AND v ~ 'ab('
+
+statement ok
+PREPARE template_bad_pattern_column AS SELECT v FROM t WHERE k = $1 AND v ~ $2
+
+query T
+EXECUTE template_bad_pattern_column(5, 'value')
+----
+value-5
+
+query error invalid regular expression
+EXECUTE template_bad_pattern_column(123456, 'ab(')
+
+query T
+EXECUTE template_bad_pattern_column(5, 'value')
 ----
 value-5
 

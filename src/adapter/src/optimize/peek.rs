@@ -9,6 +9,7 @@
 
 //! Optimizer implementation for `SELECT` statements.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -17,16 +18,15 @@ use std::time::{Duration, Instant};
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::IndexDesc;
 use mz_compute_types::plan::LirRelationExpr;
-use mz_expr::visit::Visit;
+use mz_expr::visit::{Visit, VisitChildren};
 use mz_expr::{
-    BinaryFunc, Columns, Eval, Id, MapFilterProject, MirRelationExpr, MirScalarExpr,
+    BinaryFunc, Columns, Id, MapFilterProject, MirRelationExpr, MirScalarExpr,
     OptimizedMirRelationExpr, RowSetFinishing, permutation_for_arrangement,
 };
 use mz_ore::soft_panic_or_log;
 use mz_repr::explain::trace_plan;
 use mz_repr::{
-    GlobalId, ReprRelationType, ReprScalarType, Row, RowArena, SqlRelationType, SqlScalarType,
-    Timestamp,
+    GlobalId, ReprRelationType, ReprScalarType, Row, SqlRelationType, SqlScalarType, Timestamp,
 };
 use mz_sql::optimizer_metrics::OptimizerMetrics;
 use mz_sql::plan::{HirRelationExpr, Params};
@@ -105,8 +105,8 @@ impl Optimizer {
     /// optimized again with the values put into `raw_expr`, which is how a statement is
     /// optimized without this function, and the result is marked as declined. That happens when
     /// the local plan may differ from a plan made with the values, when the plan is not a fast
-    /// path and `serve_slow_path` is false, and when optimization fails. Values that make a
-    /// constant part of the plan fail also get the plan made from `raw_expr`, without a mark.
+    /// path and `serve_slow_path` is false, and when optimization fails. Values that leave an
+    /// error in the optimized plan also get the plan made from `raw_expr`, without a mark.
     pub(crate) fn optimize_with_parameters<'s>(
         &mut self,
         raw_expr: &HirRelationExpr,
@@ -228,10 +228,13 @@ impl Optimizer {
             }
         }
         let bound = local_mir_plan.bind_parameters(params)?;
-        if bound.has_failing_constant() {
+        let global_lir_plan = self.catch_unwind_optimize(resolve(bound))?;
+        if global_lir_plan.contains_error {
+            // Scalar reduction has found that these values make a part of the plan fail. The
+            // local stage lets such a failure replace the other predicates of its filter, which
+            // can drop an index lookup, and the stages that ran here do not.
             return Ok(Some((None, new_local_mir_plan, new_lookup_template)));
         }
-        let global_lir_plan = self.catch_unwind_optimize(resolve(bound))?;
         if !serve_slow_path && !matches!(global_lir_plan.peek_plan, PeekPlan::FastPath(_)) {
             return Ok(None);
         }
@@ -310,15 +313,26 @@ impl Optimizer {
             .expect("unique as_of element");
 
         // The views that the statement reads are part of the dataflow by now, so this sees their
-        // calls too.
-        let mut execution_specific = false;
-        for build in df_desc.objects_to_build.iter() {
-            build.plan.0.visit_scalars(&mut |scalar| {
-                scalar.visit_pre(|e| {
-                    execution_specific |= matches!(e, MirScalarExpr::CallUnmaterializable(_))
-                });
+        // calls too. It visits what the preparation below visits.
+        let execution_specific = Cell::new(false);
+        let note_calls = |scalar: &MirScalarExpr| {
+            scalar.visit_pre(|e| {
+                if matches!(e, MirScalarExpr::CallUnmaterializable(_)) {
+                    execution_specific.set(true);
+                }
             });
-        }
+        };
+        df_desc.visit_children(
+            |r| {
+                r.0.visit_scalars(&mut |scalar| note_calls(scalar));
+                Ok::<_, OptimizerError>(())
+            },
+            |s| {
+                note_calls(s);
+                Ok(())
+            },
+        )?;
+        let execution_specific = execution_specific.get();
 
         // Resolve all unmaterializable function calls including mz_now().
         let style = ExprPrepOneShot {
@@ -481,6 +495,9 @@ pub struct GlobalLirPlan {
     /// Whether the plan holds the value of an unmaterializable call, of the statement itself
     /// or of a view that the statement reads. Such a plan is right for its own execution only.
     execution_specific: bool,
+    /// Whether optimizing a local plan that got its parameter values after the local stage left
+    /// an error in the dataflow. Only determined for such a plan.
+    contains_error: bool,
 }
 
 impl Optimize<HirRelationExpr> for Optimizer {
@@ -546,42 +563,40 @@ fn bind_parameters_in_scalar(
     })
 }
 
-/// Whether `scalar` contains a subexpression without column references that fails to evaluate.
-/// An unmaterializable call is no constant, and neither is a parameter.
-fn constant_part_fails(scalar: &MirScalarExpr) -> bool {
-    // Returns whether `expr` is constant, and whether a constant part of it fails. A constant
-    // is evaluated once, at the largest expression that is one.
-    fn walk(expr: &MirScalarExpr, is_root: bool) -> (bool, bool) {
-        let fails_evaluation = |e: &MirScalarExpr| {
-            !e.is_literal() && e.eval(&[], &RowArena::new()).is_err()
-        };
-        let children: Vec<&MirScalarExpr> = match expr {
-            MirScalarExpr::Literal(value, _) => return (true, value.is_err()),
-            MirScalarExpr::Column(..)
-            | MirScalarExpr::CallUnmaterializable(_)
-            | MirScalarExpr::Parameter(..) => return (false, false),
-            MirScalarExpr::CallUnary { expr, .. } => vec![&**expr],
-            MirScalarExpr::CallBinary { expr1, expr2, .. } => vec![&**expr1, &**expr2],
-            MirScalarExpr::CallVariadic { exprs, .. } => exprs.iter().collect(),
-            MirScalarExpr::If { cond, then, els } => vec![&**cond, &**then, &**els],
-        };
-        let mut constant = true;
-        let mut fails = false;
-        let mut constant_children = Vec::new();
-        for child in children {
-            let (child_constant, child_fails) = walk(child, false);
-            constant &= child_constant;
-            fails |= child_fails;
-            if child_constant {
-                constant_children.push(child);
+/// Whether `expr` contains an error: an error literal, or a constant collection that is an error.
+fn relation_contains_error(expr: &MirRelationExpr) -> bool {
+    let mut contains = false;
+    expr.visit_pre(&mut |e: &MirRelationExpr| {
+        contains |= matches!(e, MirRelationExpr::Constant { rows: Err(_), .. });
+    });
+    expr.visit_scalars(&mut |scalar| scalar.visit_pre(|e| contains |= e.is_literal_err()));
+    contains
+}
+
+/// Whether every parameter in `expr` is a direct operand of an equality whose other operand
+/// refers to columns and has no parameter. A value in such a place cannot make scalar reduction
+/// fail, and cannot make it decide the comparison without a row.
+fn parameters_only_compared_with_columns(expr: &MirScalarExpr) -> bool {
+    let contains_parameter = |e: &MirScalarExpr| {
+        let mut contains = false;
+        e.visit_pre(|e| contains |= matches!(e, MirScalarExpr::Parameter(..)));
+        contains
+    };
+    if let MirScalarExpr::CallBinary {
+        func: BinaryFunc::Eq(_),
+        expr1,
+        expr2,
+    } = expr
+    {
+        for (parameter, other) in [(expr1, expr2), (expr2, expr1)] {
+            if matches!(**parameter, MirScalarExpr::Parameter(..)) {
+                return !other.support().is_empty() && !contains_parameter(other);
             }
         }
-        if !constant {
-            fails |= constant_children.into_iter().any(fails_evaluation);
-        }
-        (constant, fails || (is_root && constant && fails_evaluation(expr)))
     }
-    walk(scalar, true).1
+    let mut holds = !matches!(expr, MirScalarExpr::Parameter(..));
+    expr.visit_children(|child| holds &= parameters_only_compared_with_columns(child));
+    holds
 }
 
 /// The fast-path plan of a statement with parameters, lacking only their values: a lookup in an
@@ -592,8 +607,8 @@ fn constant_part_fails(scalar: &MirScalarExpr) -> bool {
 pub struct LookupTemplate {
     collection_id: GlobalId,
     index_id: GlobalId,
-    /// For each column of the index's key, the expression that the statement requires it to
-    /// equal. It refers to parameters and literals only.
+    /// For each column of the index's key, the parameter or the literal that the statement
+    /// requires it to equal.
     key: Vec<MirScalarExpr>,
     /// The statement's filter, map and project, over the columns of the index's arrangement
     /// followed by the key that was looked up.
@@ -605,9 +620,8 @@ pub struct LookupTemplate {
 impl LookupTemplate {
     /// Returns the plan for the parameter values in `params`, with what belongs to it.
     ///
-    /// Returns `None` if a key value is NULL, or if a constant part of the plan fails with these
-    /// values. What the statement returns then depends on how the optimizer treats the plan
-    /// with the values in it.
+    /// Returns `None` if a key value is NULL. What the statement returns then depends on how
+    /// the optimizer treats a comparison with NULL.
     pub(crate) fn instantiate_plan(
         &self,
         params: &Params,
@@ -618,15 +632,17 @@ impl LookupTemplate {
     }
 
     fn instantiate(&self, params: &Params) -> Result<Option<FastPathPlan>, OptimizerError> {
-        let arena = RowArena::new();
         let mut key = Row::default();
         {
             let mut packer = key.packer();
             for expr in self.key.iter() {
-                let mut expr = expr.clone();
-                bind_parameters_in_scalar(&mut expr, params)?;
-                match expr.eval(&[], &arena) {
-                    Ok(datum) if !datum.is_null() => packer.push(datum),
+                let datum = match expr {
+                    MirScalarExpr::Parameter(n, _) => params.datums.iter().nth(*n - 1),
+                    MirScalarExpr::Literal(Ok(row), _) => Some(row.unpack_first()),
+                    _ => None,
+                };
+                match datum {
+                    Some(datum) if !datum.is_null() => packer.push(datum),
                     _ => return Ok(None),
                 }
             }
@@ -638,9 +654,6 @@ impl LookupTemplate {
             .chain(mfp.predicates.iter_mut().map(|(_, predicate)| predicate))
         {
             bind_parameters_in_scalar(expr, params)?;
-            if constant_part_fails(expr) {
-                return Ok(None);
-            }
         }
         let mfp = mfp
             .into_plan()
@@ -668,20 +681,15 @@ impl LocalMirPlan<Unresolved> {
     /// the parameter, and a value written in could have made scalar reduction decide the other
     /// way.
     fn may_differ_from_plan_with_values(&self, parameters: &BTreeSet<usize>) -> bool {
-        let mut contains_error = false;
         let mut kept = BTreeSet::new();
-        self.expr.visit_pre(&mut |e: &MirRelationExpr| {
-            contains_error |= matches!(e, MirRelationExpr::Constant { rows: Err(_), .. });
-        });
         self.expr.visit_scalars(&mut |scalar| {
-            scalar.visit_pre(|e| match e {
-                MirScalarExpr::Parameter(n, _) => {
+            scalar.visit_pre(|e| {
+                if let MirScalarExpr::Parameter(n, _) = e {
                     kept.insert(*n);
                 }
-                e => contains_error |= e.is_literal_err(),
             });
         });
-        contains_error || !parameters.is_subset(&kept)
+        relation_contains_error(&self.expr) || !parameters.is_subset(&kept)
     }
 
     /// Returns this plan with every parameter replaced by its value in `params`, as the literal
@@ -693,21 +701,10 @@ impl LocalMirPlan<Unresolved> {
         Ok(plan)
     }
 
-    /// Whether this plan, which has its parameter values in it, contains a scalar
-    /// subexpression without column references that fails to evaluate.
-    ///
-    /// The local stage lets such a failure replace the other predicates of its filter, which
-    /// can drop an index lookup. The stages that run after the values are put in do not.
-    fn has_failing_constant(&self) -> bool {
-        let mut fails = false;
-        self.expr
-            .visit_scalars(&mut |scalar| fails |= constant_part_fails(scalar));
-        fails
-    }
-
     /// Returns the index lookup that this plan with parameters amounts to, if it is one: a
     /// filter, map and project over one collection that requires every key column of one of the
-    /// collection's `indexes` to equal an expression over parameters and literals.
+    /// collection's `indexes` to equal a parameter or a literal, and that uses its parameters
+    /// only in comparisons with expressions over columns.
     ///
     /// Returns `None` also when the optimizer could prefer another index once it sees the
     /// values, so that a template never reads through another index than an optimization of the
@@ -734,7 +731,14 @@ impl LocalMirPlan<Unresolved> {
                 .visit_pre(|e| supported &= !matches!(e, MirScalarExpr::CallUnmaterializable(_)));
             predicate_columns.extend(predicate.support());
         }
-        if !supported || predicate_columns.iter().any(|c| *c >= arity) {
+        // Filling in the template must not need the optimizer's judgment of a value, which
+        // these two conditions and the bare key values below ensure.
+        let parameters_ok = mfp
+            .expressions
+            .iter()
+            .chain(mfp.predicates.iter().map(|(_, predicate)| predicate))
+            .all(parameters_only_compared_with_columns);
+        if !supported || !parameters_ok || predicate_columns.iter().any(|c| *c >= arity) {
             return None;
         }
         // The expression that the plan requires `key_field` to equal, if it needs no row.
@@ -755,7 +759,11 @@ impl LocalMirPlan<Unresolved> {
                 } else {
                     return None;
                 };
-                value.support().is_empty().then(|| (**value).clone())
+                matches!(
+                    **value,
+                    MirScalarExpr::Parameter(..) | MirScalarExpr::Literal(Ok(_), _)
+                )
+                .then(|| (**value).clone())
             })
         };
         let mut usable = Vec::new();
@@ -882,6 +890,12 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
             )?;
         }
 
+        let contains_error = !self.param_types.is_empty()
+            && df_desc
+                .objects_to_build
+                .iter()
+                .any(|build| relation_contains_error(&build.plan.0));
+
         if self.config.mode == OptimizeMode::Explain {
             // Collect the list of indexes used by the dataflow at this point.
             trace_plan!(at: "global", &df_meta.used_indexes(&df_desc));
@@ -955,6 +969,7 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
             df_meta,
             typ,
             execution_specific,
+            contains_error,
         })
     }
 }
@@ -971,6 +986,7 @@ impl GlobalLirPlan {
             df_meta,
             typ,
             execution_specific: false,
+            contains_error: false,
         }
     }
 
