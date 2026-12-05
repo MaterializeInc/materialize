@@ -66,7 +66,7 @@ mysql_async = { git = "https://github.com/MaterializeInc/mysql_async.git", rev =
 # Need to upstream a few PRs related to test builders.
 #
 # Note: All changes in our fork of tiberius should be pushed to the `mz_changes` branch.
-tiberius = { git = "https://github.com/MaterializeInc/tiberius", rev="64ca594cc22ed67d072c2d0110455da50539e1cd" }
+tiberius = { git = "https://github.com/MaterializeInc/tiberius", rev = "f6469a553c54b73e23af1e08c6b8de38ea0599e0" }
 
 # Custom iceberg features for mz
 # All changes should go to the `mz_v0.10.x` branch.
