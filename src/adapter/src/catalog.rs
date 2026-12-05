@@ -310,12 +310,13 @@ impl ConnCatalog<'_> {
     }
 
     /// The key under which the plan cache files `stmt`: the statement, its parameter types, and
-    /// everything planning reads from this session.
+    /// everything that planning and the choice of the cluster read from `session`, which must
+    /// be the session of this catalog.
     pub(crate) fn plan_cache_key(
         &self,
+        session: &Session,
         stmt: Arc<Statement<Raw>>,
         param_types: Vec<SqlScalarType>,
-        transaction_cluster: Option<ClusterId>,
     ) -> PlanCacheKey {
         PlanCacheKey {
             stmt,
@@ -324,8 +325,10 @@ impl ConnCatalog<'_> {
             search_path: self.search_path.clone(),
             role_id: self.role_id.clone(),
             session_cluster: self.cluster.clone(),
-            transaction_cluster,
+            transaction_cluster: session.transaction().cluster(),
             restrict_to_user_objects: self.restrict_to_user_objects,
+            auto_route_catalog_queries: session.vars().auto_route_catalog_queries(),
+            cluster_replica: session.vars().cluster_replica().map(|r| r.to_string()),
         }
     }
 

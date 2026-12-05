@@ -31,7 +31,7 @@ use mz_transform::dataflow::DataflowMetainfo;
 
 use crate::catalog::Catalog;
 use crate::coord::peek::FastPathPlan;
-use crate::optimize::peek::LocalMirPlan;
+use crate::optimize::peek::{LocalMirPlan, LookupTemplate};
 use crate::session::Session;
 
 /// The number of entries a cache keeps when its configured size is zero or unset.
@@ -56,6 +56,10 @@ pub struct PlanCacheKey {
     pub transaction_cluster: Option<ClusterId>,
     /// The value of the session's `restrict_to_user_objects` variable.
     pub restrict_to_user_objects: bool,
+    /// The session's `auto_route_catalog_queries` and `cluster_replica` variables. Planning does
+    /// not read them, but they decide which cluster a statement is optimized for.
+    pub auto_route_catalog_queries: bool,
+    pub cluster_replica: Option<String>,
 }
 
 /// The result of planning a statement, up to and including HIR.
@@ -87,6 +91,9 @@ pub enum PlanCacheEntry {
         cluster_id: ClusterId,
         finishing: ParameterizedFinishing,
         local_mir_plan: Arc<LocalMirPlan>,
+        /// The index lookup that `local_mir_plan` amounts to, if it is one. An execution whose
+        /// values fit it needs no optimizer.
+        lookup: Option<LookupTemplate>,
     },
     /// The cache does not serve this statement. It is planned as if there were no cache.
     Declined,
@@ -136,11 +143,9 @@ impl PlanCache {
             // A name may resolve to one of the connection's temporary objects.
             && !catalog.state().has_temporary_namespace(session.conn_id());
         cacheable.then(|| {
-            catalog.for_session(session).plan_cache_key(
-                Arc::clone(stmt),
-                param_types.to_vec(),
-                session.transaction().cluster(),
-            )
+            catalog
+                .for_session(session)
+                .plan_cache_key(session, Arc::clone(stmt), param_types.to_vec())
         })
     }
 

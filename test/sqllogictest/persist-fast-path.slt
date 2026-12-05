@@ -444,6 +444,12 @@ SELECT (a + (mz_version_num() - mz_version_num()))::int8 FROM late_value_mv WHER
 query T multiline
 EXPLAIN OPTIMIZED PLAN WITH (humanized expressions) AS VERBOSE TEXT FOR SELECT (a + (mz_version_num() - mz_version_num()))::int8 FROM late_value_mv WHERE a::int8 = 11
 ----
-TO BE REWRITTEN
+Explained Query (fast path):
+  Project (#1)
+    Filter (11 = integer_to_bigint(#0{a}))
+      Map (11)
+        PeekPersist materialize.public.late_value_mv [value=(11)]
+
+Target cluster: quickstart
 
 EOF

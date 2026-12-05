@@ -136,7 +136,7 @@ EXECUTE optional_filter(2)
 2
 
 query I
-EXECUTE optional_filter(NULL)
+EXECUTE optional_filter(NULL::int)
 ----
 1
 2

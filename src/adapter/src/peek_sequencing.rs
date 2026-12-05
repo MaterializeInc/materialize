@@ -18,7 +18,8 @@ use http::Uri;
 use itertools::Itertools;
 use maplit::btreemap;
 use mz_adapter_types::dyncfgs::{
-    ENABLE_PLAN_CACHE, PLAN_CACHE_MAX_ENTRIES, PLAN_CACHE_SERVE_SLOW_PATH,
+    ENABLE_PLAN_CACHE, PLAN_CACHE_LOOKUP_TEMPLATES, PLAN_CACHE_MAX_ENTRIES,
+    PLAN_CACHE_SERVE_SLOW_PATH,
 };
 use mz_catalog::memory::objects::Cluster;
 use mz_compute_types::ComputeInstanceId;
@@ -383,6 +384,12 @@ impl PeekClient {
             .and_then(|key| catalog.plan_cache().get(key));
         // A statement that the cache has declined is planned as if there were no cache.
         let declined = matches!(cached.as_deref(), Some(PlanCacheEntry::Declined));
+        if declined {
+            self.metrics()
+                .plan_cache
+                .with_label_values(&["declined"])
+                .inc();
+        }
         let plan_cache_key = plan_cache_key.filter(|_| !declined);
         let cached = cached.filter(|_| !declined);
 
@@ -1199,6 +1206,23 @@ impl PeekClient {
             _ => None,
         };
         let plan_cache_hit = cached_fast_path.is_some() || cached_local_plan.is_some();
+        let lookup_templates =
+            PLAN_CACHE_LOOKUP_TEMPLATES.get(catalog.system_config().dyncfgs());
+        // The plan of a statement with parameters whose cached lookup template these values fit.
+        let cached_fast_path = match (cached_fast_path, cached.as_deref()) {
+            (Some(cached_fast_path), _) => Some(cached_fast_path),
+            (
+                None,
+                Some(PlanCacheEntry::Local {
+                    cluster_id,
+                    lookup: Some(lookup),
+                    ..
+                }),
+            ) if lookup_templates && *cluster_id == target_cluster_id => {
+                lookup.instantiate_plan(&params)?
+            }
+            _ => None,
+        };
 
         /// What the optimizer of a `SELECT` starts from.
         enum LocalPlanInput {
@@ -1244,13 +1268,15 @@ impl PeekClient {
                 {
                     break 'optimization Execution::Peek {
                         local_mir_plan: None,
+                        lookup_template: None,
                         plan_cache_declined: false,
                         global_lir_plan: optimize::peek::GlobalLirPlan::from_fast_path(
                             plan, df_meta, typ,
                         ),
                         optimization_finished_at: (catalog.config().now)(),
                         plan_insights_optimizer_trace: None,
-                        finishing: select_plan.finishing.clone(),
+                        finishing: bound_finishing
+                            .unwrap_or_else(|| select_plan.finishing.clone()),
                         copy_to: select_plan.copy_to.clone(),
                         insights_ctx: None,
                     };
@@ -1389,6 +1415,7 @@ impl PeekClient {
                             // propagating with `?`) so that a failure can still be
                             // routed to `EXPLAIN BROKEN` below.
                             let mut new_local_plan = None;
+                            let mut new_lookup_template = None;
                             let mut plan_cache_declined = false;
                             let global_lir_plan_result = match local_plan_input {
                                 LocalPlanInput::Hir => optimize::optimize_oneshot(
@@ -1408,6 +1435,7 @@ impl PeekClient {
                                         cached.as_deref(),
                                         &params,
                                         serve_slow_path,
+                                        lookup_templates,
                                         // The session setting that asks for statistics makes the
                                         // execution bypass the plan cache.
                                         |local_mir_plan| {
@@ -1420,6 +1448,7 @@ impl PeekClient {
                                     )
                                     .map(|optimized| {
                                         new_local_plan = optimized.new_local_mir_plan;
+                                        new_lookup_template = optimized.new_lookup_template;
                                         plan_cache_declined = optimized.declined;
                                         optimized.global_lir_plan
                                     }),
@@ -1522,6 +1551,7 @@ impl PeekClient {
                                 }
                                 ExplainContext::None => Ok(Execution::Peek {
                                     local_mir_plan: new_local_plan,
+                                    lookup_template: new_lookup_template,
                                     plan_cache_declined,
                                     global_lir_plan,
                                     optimization_finished_at,
@@ -1534,6 +1564,7 @@ impl PeekClient {
                                     let insights_ctx = create_insights_ctx(&optimizer, true);
                                     Ok(Execution::Peek {
                                         local_mir_plan: None,
+                                        lookup_template: None,
                                         plan_cache_declined: false,
                                         global_lir_plan,
                                         optimization_finished_at,
@@ -1765,6 +1796,7 @@ impl PeekClient {
             }
             Execution::Peek {
                 local_mir_plan,
+                lookup_template,
                 plan_cache_declined,
                 global_lir_plan,
                 optimization_finished_at: _optimization_finished_at,
@@ -1794,6 +1826,7 @@ impl PeekClient {
                             cluster_id: target_cluster_id,
                             finishing,
                             local_mir_plan: Arc::new(local_mir_plan),
+                            lookup: lookup_template,
                         })
                     } else if let (Plan::Select(select_plan), PeekPlan::FastPath(fast_path)) =
                         (&planned.plan, &peek_plan)
@@ -2342,6 +2375,8 @@ enum Execution {
     Peek {
         /// The local plan of a statement with parameters, if this execution made it.
         local_mir_plan: Option<optimize::peek::LocalMirPlan>,
+        /// The index lookup that `local_mir_plan` amounts to, if it is one.
+        lookup_template: Option<optimize::peek::LookupTemplate>,
         /// Whether the plan cache must stop serving the statement, because this execution
         /// could not use a plan made without the parameter values.
         plan_cache_declined: bool,

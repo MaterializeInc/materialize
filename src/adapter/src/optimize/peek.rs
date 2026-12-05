@@ -18,11 +18,15 @@ use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::IndexDesc;
 use mz_compute_types::plan::LirRelationExpr;
 use mz_expr::visit::Visit;
-use mz_expr::{MirRelationExpr, MirScalarExpr, OptimizedMirRelationExpr, RowSetFinishing};
+use mz_expr::{
+    BinaryFunc, Columns, Eval, Id, MapFilterProject, MirRelationExpr, MirScalarExpr,
+    OptimizedMirRelationExpr, RowSetFinishing, permutation_for_arrangement,
+};
 use mz_ore::soft_panic_or_log;
 use mz_repr::explain::trace_plan;
 use mz_repr::{
-    GlobalId, ReprRelationType, ReprScalarType, SqlRelationType, SqlScalarType, Timestamp,
+    GlobalId, ReprRelationType, ReprScalarType, Row, RowArena, SqlRelationType, SqlScalarType,
+    Timestamp,
 };
 use mz_sql::optimizer_metrics::OptimizerMetrics;
 use mz_sql::plan::{HirRelationExpr, Params};
@@ -30,13 +34,13 @@ use mz_sql::session::metadata::SessionMetadata;
 use mz_transform::dataflow::DataflowMetainfo;
 use mz_transform::normalize_lets::normalize_lets;
 use mz_transform::typecheck::{SharedTypecheckingContext, empty_typechecking_context};
-use mz_transform::{StatisticsOracle, TransformCtx};
+use mz_transform::{IndexOracle, StatisticsOracle, TransformCtx};
 use timely::progress::Antichain;
 use tracing::debug_span;
 
 use crate::TimestampContext;
 use crate::catalog::Catalog;
-use crate::coord::peek::{PeekDataflowPlan, PeekPlan, create_fast_path_plan};
+use crate::coord::peek::{FastPathPlan, PeekDataflowPlan, PeekPlan, create_fast_path_plan};
 use crate::optimize::dataflows::{
     ComputeInstanceSnapshot, DataflowBuilder, EvalTime, ExprPrep, ExprPrepOneShot,
 };
@@ -108,6 +112,7 @@ impl Optimizer {
         local_mir_plan: Option<&LocalMirPlan>,
         params: &Params,
         serve_slow_path: bool,
+        lookup_templates: bool,
         resolve: impl Fn(LocalMirPlan) -> LocalMirPlan<Resolved<'s>>,
     ) -> Result<OptimizedWithParameters, OptimizerError> {
         self.param_types = params
@@ -121,15 +126,19 @@ impl Optimizer {
             local_mir_plan,
             params,
             serve_slow_path,
+            lookup_templates,
             &resolve,
         );
         self.param_types.clear();
         match attempt {
-            Ok(Some((global_lir_plan, new_local_mir_plan))) => Ok(OptimizedWithParameters {
-                global_lir_plan,
-                new_local_mir_plan,
-                declined: false,
-            }),
+            Ok(Some((global_lir_plan, new_local_mir_plan, new_lookup_template))) => {
+                Ok(OptimizedWithParameters {
+                    global_lir_plan,
+                    new_local_mir_plan,
+                    new_lookup_template,
+                    declined: false,
+                })
+            }
             declined => {
                 let mut bound_expr = raw_expr.clone();
                 bound_expr.bind_parameters_of_expected_types(params)?;
@@ -142,6 +151,7 @@ impl Optimizer {
                 Ok(OptimizedWithParameters {
                     global_lir_plan,
                     new_local_mir_plan: None,
+                    new_lookup_template: None,
                     declined: true,
                 })
             }
@@ -157,8 +167,16 @@ impl Optimizer {
         local_mir_plan: Option<&LocalMirPlan>,
         params: &Params,
         serve_slow_path: bool,
+        lookup_templates: bool,
         resolve: &impl Fn(LocalMirPlan) -> LocalMirPlan<Resolved<'s>>,
-    ) -> Result<Option<(GlobalLirPlan, Option<LocalMirPlan>)>, OptimizerError> {
+    ) -> Result<
+        Option<(
+            GlobalLirPlan,
+            Option<LocalMirPlan>,
+            Option<LookupTemplate>,
+        )>,
+        OptimizerError,
+    > {
         let new_local_mir_plan = match local_mir_plan {
             Some(_) => None,
             None => {
@@ -172,12 +190,43 @@ impl Optimizer {
         let Some(local_mir_plan) = local_mir_plan.or(new_local_mir_plan.as_ref()) else {
             return Err(OptimizerError::Internal("no local plan".into()));
         };
+        // The execution that makes the template uses it too, so that the statement's first
+        // execution runs the plan that its later ones run.
+        let new_lookup_template = match &new_local_mir_plan {
+            Some(plan) if lookup_templates => {
+                let indexes = DataflowBuilder::new(
+                    self.catalog.state(),
+                    self.compute_instance.clone(),
+                )
+                .with_config(&self.config);
+                plan.lookup_template(&indexes)
+            }
+            _ => None,
+        };
+        if let Some(template) = &new_lookup_template {
+            if let Some(fast_path_plan) = template.instantiate(params)? {
+                let global_lir_plan = GlobalLirPlan::from_fast_path(
+                    fast_path_plan,
+                    template.df_meta.clone(),
+                    template.typ.clone(),
+                );
+                return Ok(Some((
+                    global_lir_plan,
+                    new_local_mir_plan,
+                    new_lookup_template,
+                )));
+            }
+        }
         let bound = local_mir_plan.bind_parameters(params)?;
         let global_lir_plan = self.catch_unwind_optimize(resolve(bound))?;
         if !serve_slow_path && !matches!(global_lir_plan.peek_plan, PeekPlan::FastPath(_)) {
             return Ok(None);
         }
-        Ok(Some((global_lir_plan, new_local_mir_plan)))
+        Ok(Some((
+            global_lir_plan,
+            new_local_mir_plan,
+            new_lookup_template,
+        )))
     }
 
     /// Builds the dataflow of a peek from the local plan `expr` and optimizes it: with the
@@ -360,6 +409,9 @@ pub(crate) struct OptimizedWithParameters {
     /// The local plan with the statement's parameters in it, if this optimization made it.
     /// Later executions of the statement can pass it in.
     pub new_local_mir_plan: Option<LocalMirPlan>,
+    /// The lookup that the new local plan amounts to, if it is one. Later executions of the
+    /// statement can use it in place of an optimization.
+    pub new_lookup_template: Option<LookupTemplate>,
     /// Whether the statement was optimized with the values written in. If so, later executions
     /// should plan it that way from the start.
     pub declined: bool,
@@ -445,6 +497,94 @@ impl Optimize<HirRelationExpr> for Optimizer {
     }
 }
 
+/// Replaces every parameter in `scalar` by its value in `params`, as the literal that planning
+/// the statement with the value written in would have put there.
+fn bind_parameters_in_scalar(
+    scalar: &mut MirScalarExpr,
+    params: &Params,
+) -> Result<(), OptimizerError> {
+    scalar.try_visit_mut_post(&mut |e| {
+        if let MirScalarExpr::Parameter(n, _) = e {
+            let value = params.datums.iter().nth(*n - 1);
+            let typ = params.expected_types.get(*n - 1);
+            let (Some(value), Some(typ)) = (value, typ) else {
+                return Err(OptimizerError::Internal(format!(
+                    "no value for parameter ${n}"
+                )));
+            };
+            *e = MirScalarExpr::literal_ok(value, ReprScalarType::from(typ));
+        }
+        Ok(())
+    })
+}
+
+/// The fast-path plan of a statement with parameters, lacking only their values: a lookup in an
+/// index, by a key that is computed from the parameters.
+///
+/// The plan keeps every predicate of the statement, the ones on the key included. The lookup
+/// only narrows down which rows are read.
+pub struct LookupTemplate {
+    collection_id: GlobalId,
+    index_id: GlobalId,
+    /// For each column of the index's key, the expression that the statement requires it to
+    /// equal. It refers to parameters and literals only.
+    key: Vec<MirScalarExpr>,
+    /// The statement's filter, map and project, over the columns of the index's arrangement
+    /// followed by the key that was looked up.
+    lookup_mfp: MapFilterProject,
+    df_meta: DataflowMetainfo,
+    typ: SqlRelationType,
+}
+
+impl LookupTemplate {
+    /// Returns the plan for the parameter values in `params`, with what belongs to it.
+    ///
+    /// Returns `None` if a key value is NULL or cannot be computed. What the statement returns
+    /// then depends on how the optimizer treats the predicate with that value in it.
+    pub(crate) fn instantiate_plan(
+        &self,
+        params: &Params,
+    ) -> Result<Option<(FastPathPlan, DataflowMetainfo, SqlRelationType)>, OptimizerError> {
+        Ok(self
+            .instantiate(params)?
+            .map(|plan| (plan, self.df_meta.clone(), self.typ.clone())))
+    }
+
+    fn instantiate(&self, params: &Params) -> Result<Option<FastPathPlan>, OptimizerError> {
+        let arena = RowArena::new();
+        let mut key = Row::default();
+        {
+            let mut packer = key.packer();
+            for expr in self.key.iter() {
+                let mut expr = expr.clone();
+                bind_parameters_in_scalar(&mut expr, params)?;
+                match expr.eval(&[], &arena) {
+                    Ok(datum) if !datum.is_null() => packer.push(datum),
+                    _ => return Ok(None),
+                }
+            }
+        }
+        let mut mfp = self.lookup_mfp.clone();
+        for expr in mfp.expressions.iter_mut() {
+            bind_parameters_in_scalar(expr, params)?;
+        }
+        for (_, predicate) in mfp.predicates.iter_mut() {
+            bind_parameters_in_scalar(predicate, params)?;
+        }
+        let mfp = mfp
+            .into_plan()
+            .map_err(OptimizerError::InternalUnsafeMfpPlan)?
+            .into_nontemporal()
+            .map_err(|e| OptimizerError::InternalUnsafeMfpPlan(format!("{e:?}")))?;
+        Ok(Some(FastPathPlan::PeekExisting(
+            self.collection_id,
+            self.index_id,
+            Some(vec![key]),
+            mfp,
+        )))
+    }
+}
+
 impl LocalMirPlan<Unresolved> {
     /// Whether putting values into this plan can give another outcome than planning the
     /// statement with the values written in. `parameters` are the parameters of the statement
@@ -477,22 +617,106 @@ impl LocalMirPlan<Unresolved> {
     /// that planning the statement with the value written in would have put there.
     pub(crate) fn bind_parameters(&self, params: &Params) -> Result<Self, OptimizerError> {
         let mut plan = self.clone();
-        plan.expr.try_visit_scalars_mut(&mut |scalar| {
-            scalar.try_visit_mut_post(&mut |e| {
-                if let MirScalarExpr::Parameter(n, _) = e {
-                    let value = params.datums.iter().nth(*n - 1);
-                    let typ = params.expected_types.get(*n - 1);
-                    let (Some(value), Some(typ)) = (value, typ) else {
-                        return Err(OptimizerError::Internal(format!(
-                            "no value for parameter ${n}"
-                        )));
-                    };
-                    *e = MirScalarExpr::literal_ok(value, ReprScalarType::from(typ));
-                }
-                Ok(())
-            })
-        })?;
+        plan.expr
+            .try_visit_scalars_mut(&mut |scalar| bind_parameters_in_scalar(scalar, params))?;
         Ok(plan)
+    }
+
+    /// Returns the index lookup that this plan with parameters amounts to, if it is one: a
+    /// filter, map and project over one collection that requires every key column of one of the
+    /// collection's `indexes` to equal an expression over parameters and literals.
+    ///
+    /// Returns `None` also when the optimizer could prefer another index once it sees the
+    /// values, so that a template never reads through another index than an optimization of the
+    /// statement with its values would.
+    fn lookup_template(&self, indexes: &dyn IndexOracle) -> Option<LookupTemplate> {
+        let (mfp, input) = MapFilterProject::extract_from_expression(&self.expr);
+        let MirRelationExpr::Get {
+            id: Id::Global(collection_id),
+            ..
+        } = input
+        else {
+            return None;
+        };
+        let arity = mfp.input_arity;
+        // The value of an unmaterializable call is as unknown as a parameter's, and a predicate
+        // on a mapped column would have to be inlined before it can be matched with a key.
+        let mut supported = true;
+        let mut predicate_columns = BTreeSet::new();
+        for expr in mfp.expressions.iter() {
+            expr.visit_pre(|e| supported &= !matches!(e, MirScalarExpr::CallUnmaterializable(_)));
+        }
+        for (_, predicate) in mfp.predicates.iter() {
+            predicate
+                .visit_pre(|e| supported &= !matches!(e, MirScalarExpr::CallUnmaterializable(_)));
+            predicate_columns.extend(predicate.support());
+        }
+        if !supported || predicate_columns.iter().any(|c| *c >= arity) {
+            return None;
+        }
+        // The expression that the plan requires `key_field` to equal, if it needs no row.
+        let required_value = |key_field: &MirScalarExpr| {
+            mfp.predicates.iter().find_map(|(_, predicate)| {
+                let MirScalarExpr::CallBinary {
+                    func: BinaryFunc::Eq(_),
+                    expr1,
+                    expr2,
+                } = predicate
+                else {
+                    return None;
+                };
+                let value = if **expr1 == *key_field {
+                    expr2
+                } else if **expr2 == *key_field {
+                    expr1
+                } else {
+                    return None;
+                };
+                value.support().is_empty().then(|| (**value).clone())
+            })
+        };
+        let mut usable = Vec::new();
+        for (index_id, index_key) in indexes.indexes_on(*collection_id) {
+            if index_key.is_empty() {
+                continue;
+            }
+            match index_key.iter().map(required_value).collect::<Option<Vec<_>>>() {
+                Some(key) => usable.push((index_id, index_key.to_vec(), key)),
+                // With the values written in, `LiteralConstraints` can also use an index through
+                // a cast that it inverts or through a disjunction. It may do so if the
+                // predicates mention every column of the index's key, and it may then prefer
+                // that index.
+                None => {
+                    let mentioned = index_key
+                        .iter()
+                        .all(|key_field| key_field.support().is_subset(&predicate_columns));
+                    if mentioned {
+                        return None;
+                    }
+                }
+            }
+        }
+        // `LiteralConstraints` takes the index with the longest key.
+        let (index_id, index_key, key) = usable
+            .into_iter()
+            .max_by_key(|(_index_id, index_key, _key)| index_key.len())?;
+
+        // A lookup returns the columns of the arrangement, followed by the key it looked up,
+        // which is the output of the join that `LiteralConstraints` builds.
+        let mut lookup_mfp = mfp;
+        lookup_mfp.permute_fn(|c| c, arity + index_key.len());
+        let (permutation, thinning) =
+            permutation_for_arrangement(&index_key, arity + index_key.len());
+        lookup_mfp.permute_fn(|c| permutation[c], index_key.len() + thinning.len());
+
+        Some(LookupTemplate {
+            collection_id: *collection_id,
+            index_id,
+            key,
+            lookup_mfp,
+            df_meta: self.df_meta.clone(),
+            typ: self.typ.clone(),
+        })
     }
 
     /// Produces the [`LocalMirPlan`] with [`Resolved`] contextual information

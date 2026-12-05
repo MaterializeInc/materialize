@@ -240,6 +240,13 @@ pub const PLAN_CACHE_SERVE_SLOW_PATH: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+pub const PLAN_CACHE_LOOKUP_TEMPLATES: Config<bool> = Config::new(
+    "plan_cache_lookup_templates",
+    false,
+    "Whether the plan cache turns an index lookup by parameter values into a template that an execution only fills in, instead of optimizing the statement's local plan at every execution.",
+    ParameterScope::Environment,
+);
+
 pub const PLAN_CACHE_MAX_ENTRIES: Config<usize> = Config::new(
     "plan_cache_max_entries",
     10_000,
@@ -602,6 +609,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&PERSIST_FAST_PATH_ORDER)
         .add(&ENABLE_PLAN_CACHE)
         .add(&PLAN_CACHE_MAX_ENTRIES)
+        .add(&PLAN_CACHE_LOOKUP_TEMPLATES)
         .add(&PLAN_CACHE_SERVE_SLOW_PATH)
         .add(&ENABLE_S3_TABLES_REGION_CHECK)
         .add(&ENABLE_MCP_AGENT)
