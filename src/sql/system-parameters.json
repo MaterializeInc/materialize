@@ -1724,6 +1724,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_ssh_key_ecdsa_p384",
+      "typeName": "boolean",
+      "default": "on",
+      "description": "Whether ECDSA P-384 key generation for new SSH tunnel connections is allowed (Materialize).",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": false
+    },
+    {
       "name": "enable_statement_arrival_logging",
       "typeName": "boolean",
       "default": "off",
