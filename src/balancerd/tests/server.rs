@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,12 +45,13 @@ use mz_pgwire_common::{
     MAX_STARTUP_FRAME_SIZE, REJECT_ENCRYPTION, VERSION_3,
 };
 use mz_server_core::TlsCertConfig;
-use openssl::ssl::{SslConnector, SslConnectorBuilder, SslMethod, SslVerifyMode};
-use openssl::x509::X509;
+use openssl::ssl::{SslConnectorBuilder, SslVerifyMode};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
-use tokio_openssl::SslStream;
+use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
@@ -309,8 +310,8 @@ async fn test_balancer() {
             .await
             .unwrap();
         let tlsinfo = resp.extensions().get::<reqwest::tls::TlsInfo>().unwrap();
-        let resp_x509 = X509::from_der(tlsinfo.peer_certificate().unwrap()).unwrap();
-        let server_x509 = X509::from_pem(&std::fs::read(&server_cert).unwrap()).unwrap();
+        let resp_x509 = tlsinfo.peer_certificate().unwrap().to_vec();
+        let server_x509 = cert_der(&server_cert);
         assert_eq!(resp_x509, server_x509);
         assert_contains!(resp.text().await.unwrap(), "12234");
 
@@ -319,7 +320,7 @@ async fn test_balancer() {
         let (next_cert, next_key) = ca
             .request_cert("next", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
             .unwrap();
-        let next_x509 = X509::from_pem(&std::fs::read(&next_cert).unwrap()).unwrap();
+        let next_x509 = cert_der(&next_cert);
         assert_ne!(next_x509, server_x509);
         std::fs::copy(next_key, &server_key).unwrap();
         let (tx, rx) = oneshot::channel();
@@ -337,7 +338,7 @@ async fn test_balancer() {
             .await
             .unwrap();
         let tlsinfo = resp.extensions().get::<reqwest::tls::TlsInfo>().unwrap();
-        let resp_x509 = X509::from_der(tlsinfo.peer_certificate().unwrap()).unwrap();
+        let resp_x509 = tlsinfo.peer_certificate().unwrap().to_vec();
         assert_eq!(resp_x509, server_x509);
 
         // Now move the cert too. Reloading should succeed and the response should have the new
@@ -356,7 +357,7 @@ async fn test_balancer() {
             .await
             .unwrap();
         let tlsinfo = resp.extensions().get::<reqwest::tls::TlsInfo>().unwrap();
-        let resp_x509 = X509::from_der(tlsinfo.peer_certificate().unwrap()).unwrap();
+        let resp_x509 = tlsinfo.peer_certificate().unwrap().to_vec();
         assert_eq!(resp_x509, next_x509);
 
         if !is_multi_tenant_resolver {
@@ -449,14 +450,12 @@ async fn query_pipelined_behind_password(
     tcp.read_exact(&mut answer).await.unwrap();
     assert_eq!(answer, [ACCEPT_SSL_ENCRYPTION]);
 
-    let mut connector = SslConnector::builder(SslMethod::tls()).unwrap();
-    connector.set_verify(SslVerifyMode::NONE);
-    let mut config = connector.build().configure().unwrap();
-    config.set_use_server_name_indication(false);
-    config.set_verify_hostname(false);
-    let ssl = config.into_ssl("localhost").unwrap();
-    let mut stream = SslStream::new(ssl, tcp).unwrap();
-    Pin::new(&mut stream).connect().await.unwrap();
+    // An IP server name sends no SNI.
+    let connector = TlsConnector::from(mz_tls_util::make_unverified_rustls_config());
+    let mut stream = connector
+        .connect(ServerName::from(addr.ip()), tcp)
+        .await
+        .unwrap();
 
     buf.clear();
     FrontendStartupMessage::Startup {
@@ -501,6 +500,11 @@ async fn query_pipelined_behind_password(
         }
     }
     rows
+}
+
+/// Returns the DER encoding of the first certificate in a PEM file.
+fn cert_der(path: &std::path::Path) -> Vec<u8> {
+    CertificateDer::from_pem_file(path).unwrap().to_vec()
 }
 
 /// Reads one backend message, returning its tag and body.

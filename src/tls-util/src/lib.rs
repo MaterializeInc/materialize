@@ -218,6 +218,20 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
     })
 }
 
+/// Returns a rustls client config, on the aws-lc-rs provider, that encrypts
+/// but accepts any server certificate.
+pub fn make_unverified_rustls_config() -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(NoVerifier(provider.signature_verification_algorithms));
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
 /// A [`MakeTlsConnect`](tokio_postgres::tls::MakeTlsConnect) backed by rustls.
 #[derive(Clone)]
 pub struct MakeRustlsConnect {
