@@ -22,9 +22,9 @@ ARCH_GO=$(echo "$ARCH" | sed -e "s/aarch64/arm64/" -e "s/x86_64/amd64/")
 # renovate: datasource=github-releases depName=moby/moby
 DOCKER_VERSION=28.5.2
 # renovate: datasource=github-releases depName=docker/compose
-DOCKER_COMPOSE_VERSION=5.8.0
+DOCKER_COMPOSE_VERSION=5.8.1
 # renovate: datasource=node-version depName=node
-NODE_VERSION=26.13.1
+NODE_VERSION=26.14.0
 # renovate: datasource=github-releases depName=derailed/k9s
 K9S_VERSION=v0.51.0
 # renovate: datasource=github-releases depName=kubernetes/kubernetes

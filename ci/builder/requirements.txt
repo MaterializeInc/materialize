@@ -384,7 +384,7 @@ packaging==26.4
     #   nbconvert
     #   pytest
     #   twine
-pandas==3.1.1
+pandas==3.1.2
     # via
     #   -r requirements.in
     #   matplotlib-stubs
@@ -407,7 +407,7 @@ pdoc==16.0.0
     # via -r requirements.in
 pexpect==4.9.0 ; sys_platform != 'emscripten' and sys_platform != 'win32'
     # via ipython
-pg8000==1.31.6
+pg8000==1.31.7
     # via -r requirements.in
 pillow==13.0.0
     # via
@@ -582,7 +582,7 @@ semver==3.2.0
     # via -r requirements.in
 send2trash==2.2.0
     # via jupyter-server
-shtab==1.13.0
+shtab==1.14.0
     # via -r requirements.in
 six==1.17.0
     # via
@@ -640,7 +640,7 @@ twine==7.0.0
     # via -r requirements.in
 ty==1.0.0
     # via -r requirements.in
-types-markdown==3.11.3.20261122
+types-markdown==3.11.4.20261128
     # via -r requirements.in
 types-prettytable==3.4.2.6
     # via -r requirements.in
