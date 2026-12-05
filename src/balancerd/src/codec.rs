@@ -206,6 +206,7 @@ impl Codec {
                 detail,
                 hint,
                 position,
+                routine,
             }) => {
                 dst.put_u8(b'S');
                 dst.put_string(severity.as_str());
@@ -224,6 +225,10 @@ impl Codec {
                 if let Some(position) = &position {
                     dst.put_u8(b'P');
                     dst.put_string(&position.to_string());
+                }
+                if let Some(routine) = routine {
+                    dst.put_u8(b'R');
+                    dst.put_string(routine);
                 }
                 dst.put_u8(b'\0');
             }
