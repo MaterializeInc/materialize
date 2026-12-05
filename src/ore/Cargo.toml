@@ -41,8 +41,6 @@ libc = { workspace = true, optional = true }
 mz-ore-proc = { path = "../ore-proc", default-features = false }
 num.workspace = true
 num-traits = { workspace = true, optional = true }
-# The vendored feature is transitively depended upon by tokio-openssl.
-openssl = { workspace = true, optional = true }
 parquet = { workspace = true, optional = true }
 paste.workspace = true
 pin-project.workspace = true
@@ -57,7 +55,6 @@ sentry = { workspace = true, optional = true }
 sentry-panic = { workspace = true, optional = true }
 serde.workspace = true
 tokio = { workspace = true, optional = true }
-tokio-openssl = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing-capture = { workspace = true, optional = true }
 # TODO(guswynn): determine, when, if ever, we can remove `tracing-log`
@@ -120,9 +117,7 @@ async = [
     "async-trait",
     "futures",
     "metrics",
-    "openssl",
     "tokio/tracing",
-    "tokio-openssl",
     "tokio",
     "dep:tracing",
 ]

@@ -4769,25 +4769,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyper-openssl"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1497639e638d4dac1830bfd057fa8187844d3c7ecaa9a022b6e348fb9d349981"
-dependencies = [
- "http 1.5.0",
- "hyper",
- "hyper-util",
- "linked_hash_set",
- "once_cell",
- "openssl",
- "openssl-sys",
- "parking_lot 0.13.0",
- "pin-project",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
 name = "hyper-rustls"
 version = "0.27.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5933,21 +5914,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
-name = "linked-hash-map"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
-
-[[package]]
-name = "linked_hash_set"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "984fb35d06508d1e69fc91050cceba9c0b748f983e6739fa2c7a9237154c52c8"
-dependencies = [
- "linked-hash-map",
-]
-
-[[package]]
 name = "linktime-proc-macro"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6664,7 +6630,6 @@ dependencies = [
  "mz-tls-util",
  "mz-tracing",
  "num_cpus",
- "openssl",
  "postgres",
  "prometheus",
  "proxy-header",
@@ -7368,7 +7333,6 @@ dependencies = [
  "http-body-util",
  "humantime",
  "hyper",
- "hyper-openssl",
  "hyper-rustls",
  "hyper-util",
  "include_dir",
@@ -7428,25 +7392,25 @@ dependencies = [
  "mz-tracing",
  "nix 0.31.4",
  "num_cpus",
- "openssl",
  "openssl-sys",
  "opentelemetry",
  "opentelemetry_sdk",
  "pin-project",
  "postgres",
- "postgres-openssl",
  "postgres-protocol",
  "postgres_array",
  "predicates 3.1.4",
  "prometheus",
  "proptest",
  "rand 0.10.4",
+ "rcgen",
  "rdkafka",
  "rdkafka-sys",
  "regex",
  "reqwest 0.13.5",
  "rlimit",
  "rustls",
+ "rustls-native-certs",
  "semver",
  "sentry-tracing",
  "serde",
@@ -7461,6 +7425,7 @@ dependencies = [
  "tokio",
  "tokio-metrics",
  "tokio-postgres",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower 0.5.3",
@@ -8047,7 +8012,6 @@ dependencies = [
  "mz-ore-proc",
  "num",
  "num-traits",
- "openssl",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -8070,7 +8034,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-openssl",
  "tokio-test",
  "tonic",
  "tracing",
@@ -8357,9 +8320,7 @@ dependencies = [
  "mz-ore",
  "mz-pgrepr-consts",
  "mz-server-core",
- "openssl",
  "tokio",
- "tokio-openssl",
  "tokio-postgres",
  "tokio-rustls",
  "tracing",

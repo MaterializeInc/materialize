@@ -83,19 +83,19 @@ mz-tls-util = { path = "../tls-util" }
 mz-tracing = { path = "../tracing", optional = true }
 nix.workspace = true
 num_cpus.workspace = true
-openssl.workspace = true
 openssl-sys.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, optional = true }
 pin-project.workspace = true
 postgres = { workspace = true, optional = true }
-postgres-openssl = { workspace = true, optional = true }
 prometheus.workspace = true
 rdkafka-sys.workspace = true
 rand = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 rlimit.workspace = true
 rustls.workspace = true
+rustls-native-certs = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 sentry-tracing = { workspace = true, optional = true }
 serde.workspace = true
@@ -125,7 +125,6 @@ bytes.workspace = true
 datadriven.workspace = true
 flate2.workspace = true
 http-body-util.workspace = true
-hyper-openssl.workspace = true
 insta.workspace = true
 itertools.workspace = true
 jsonwebtoken.workspace = true
@@ -147,6 +146,7 @@ serde_urlencoded.workspace = true
 similar-asserts.workspace = true
 timely.workspace = true
 tokio-postgres = { workspace = true, features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-rustls.workspace = true
 uuid.workspace = true
 
 [build-dependencies]
@@ -170,7 +170,8 @@ test = [
     "postgres",
     "rand",
     "regex",
-    "postgres-openssl",
+    "rcgen",
+    "rustls-native-certs",
     "semver",
     "sentry-tracing",
     "tempfile",

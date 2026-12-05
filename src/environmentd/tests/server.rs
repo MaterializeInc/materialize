@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use std::{iter, thread};
 
 use anyhow::bail;
+use bytes::BytesMut;
 use chrono::{DateTime, Utc};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -34,7 +35,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
-use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
+use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, TlsVerify, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
     Authenticator as FronteggAuthentication, AuthenticatorConfig as FronteggConfig,
@@ -49,10 +50,9 @@ use mz_ore::retry::Retry;
 use mz_ore::{assert_contains, task::RuntimeExt};
 use mz_ore::{assert_err, assert_ok, task};
 use mz_pgrepr::UInt8;
+use mz_pgwire_common::{ACCEPT_SSL_ENCRYPTION, FrontendStartupMessage};
 use mz_repr::UNKNOWN_COLUMN_NAME;
 use mz_sql::session::user::{ANALYTICS_USER, HTTP_DEFAULT_USER, SYSTEM_USER};
-use openssl::ssl::{SslConnectorBuilder, SslVerifyMode};
-use openssl::x509::X509;
 use postgres::config::SslMode;
 use postgres_array::Array;
 use rand::Rng;
@@ -63,10 +63,14 @@ use regex::Regex;
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
 use reqwest::{StatusCode, Url};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio_postgres::error::SqlState;
+use tokio_rustls::TlsConnector;
 use tracing::info;
 use tungstenite::error::ProtocolError;
 use tungstenite::{Error, Message, Utf8Bytes};
@@ -2270,9 +2274,8 @@ async fn test_max_connections_limits() {
     ]);
 
     let issuer = "frontegg-mock".to_owned();
-    let encoding_key =
-        EncodingKey::from_rsa_pem(&ca.pkey.private_key_to_pem_pkcs8().unwrap()).unwrap();
-    let decoding_key = DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap();
+    let encoding_key = EncodingKey::from_rsa_pem(ca.key_pem().as_bytes()).unwrap();
+    let decoding_key = DecodingKey::from_rsa_pem(ca.public_key_pem().as_bytes()).unwrap();
 
     let frontegg_server = FronteggMockServer::start(
         None,
@@ -2293,7 +2296,7 @@ async fn test_max_connections_limits() {
     let frontegg_auth = FronteggAuthentication::new(
         FronteggConfig {
             admin_api_token_url: frontegg_server.auth_api_token_url(),
-            decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
+            decoding_key: DecodingKey::from_rsa_pem(ca.public_key_pem().as_bytes()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
             admin_role: "mzadmin".to_string(),
@@ -2311,7 +2314,7 @@ async fn test_max_connections_limits() {
         .start()
         .await;
 
-    let tls = make_pg_tls(|b| Ok(b.set_verify(SslVerifyMode::NONE)));
+    let tls = make_pg_tls(TlsVerify::None);
 
     let connect_regular_user = || async {
         server
@@ -5593,9 +5596,8 @@ async fn test_cert_reloading() {
     )]);
 
     let issuer = "frontegg-mock".to_owned();
-    let encoding_key =
-        EncodingKey::from_rsa_pem(&ca.pkey.private_key_to_pem_pkcs8().unwrap()).unwrap();
-    let decoding_key = DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap();
+    let encoding_key = EncodingKey::from_rsa_pem(ca.key_pem().as_bytes()).unwrap();
+    let decoding_key = DecodingKey::from_rsa_pem(ca.public_key_pem().as_bytes()).unwrap();
 
     const EXPIRES_IN_SECS: i64 = 50;
     let frontegg_server = FronteggMockServer::start(
@@ -5618,7 +5620,7 @@ async fn test_cert_reloading() {
     let frontegg_auth = FronteggAuthentication::new(
         FronteggConfig {
             admin_api_token_url: frontegg_server.auth_api_token_url(),
-            decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
+            decoding_key: DecodingKey::from_rsa_pem(ca.public_key_pem().as_bytes()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
             admin_role: "mzadmin".to_string(),
@@ -5642,7 +5644,7 @@ async fn test_cert_reloading() {
     let envd_server = config.start_with_trigger(reload_certs).await;
 
     let body = r#"{"query": "select 12234"}"#;
-    let ca_cert = reqwest::Certificate::from_pem(&ca.cert.to_pem().unwrap()).unwrap();
+    let ca_cert = reqwest::Certificate::from_pem(ca.cert_pem().as_bytes()).unwrap();
     let client = reqwest::Client::builder()
         .add_root_certificate(ca_cert)
         // No pool so that connections are never re-used which can use old ssl certs.
@@ -5657,22 +5659,29 @@ async fn test_cert_reloading() {
         envd_server.sql_local_addr().port()
     ));
 
-    /// Asserts that the postgres connection provides the expected server-side certificate.
-    async fn check_pgwire(conn_str: &str, ca_cert_path: &PathBuf, expected_cert: X509) {
-        let tls = make_pg_tls(Box::new(move |b: &mut SslConnectorBuilder| {
-            b.set_ca_file(ca_cert_path).unwrap();
-            b.set_verify_callback(SslVerifyMode::all(), move |verify_success, x509store| {
-                assert!(verify_success);
-                for cert in x509store.chain().unwrap() {
-                    // Expect exactly one cert to be the expected one.
-                    if *cert == expected_cert {
-                        return true;
-                    }
-                }
-                false
-            });
-            Ok(())
-        }));
+    /// Asserts that pgwire presents `expected_cert` and serves queries over TLS.
+    async fn check_pgwire(
+        conn_str: &str,
+        addr: SocketAddr,
+        ca_cert_path: &PathBuf,
+        expected_cert: &[u8],
+    ) {
+        let verify = TlsVerify::Ca(ca_cert_path.clone());
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = BytesMut::new();
+        FrontendStartupMessage::SslRequest.encode(&mut buf).unwrap();
+        tcp.write_all(&buf).await.unwrap();
+        let mut answer = [0u8; 1];
+        tcp.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer, [ACCEPT_SSL_ENCRYPTION]);
+        let stream = TlsConnector::from(verify.client_config())
+            .connect(ServerName::from(addr.ip()), tcp)
+            .await
+            .unwrap();
+        let presented = stream.get_ref().1.peer_certificates().unwrap();
+        assert_eq!(presented[0].as_ref(), expected_cert);
+
+        let tls = make_pg_tls(verify);
 
         let (pg_client, conn) = tokio_postgres::connect(conn_str, tls.clone())
             .await
@@ -5707,18 +5716,26 @@ async fn test_cert_reloading() {
         .await
         .unwrap();
     let tlsinfo = resp.extensions().get::<reqwest::tls::TlsInfo>().unwrap();
-    let resp_x509 = X509::from_der(tlsinfo.peer_certificate().unwrap()).unwrap();
-    let server_x509 = X509::from_pem(&std::fs::read(&server_cert).unwrap()).unwrap();
+    let resp_x509 = tlsinfo.peer_certificate().unwrap().to_vec();
+    let server_x509 = CertificateDer::from_pem_file(&server_cert)
+        .unwrap()
+        .to_vec();
     assert_eq!(resp_x509, server_x509);
     assert_contains!(resp.text().await.unwrap(), "12234");
-    check_pgwire(&conn_str, &ca.ca_cert_path(), server_x509.clone()).await;
+    check_pgwire(
+        &conn_str,
+        envd_server.sql_local_addr(),
+        &ca.ca_cert_path(),
+        &server_x509,
+    )
+    .await;
 
     // Generate new certs. Install only the key, reload, and make sure the old cert is still in
     // use.
     let (next_cert, next_key) = ca
         .request_cert("next", vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
         .unwrap();
-    let next_x509 = X509::from_pem(&std::fs::read(&next_cert).unwrap()).unwrap();
+    let next_x509 = CertificateDer::from_pem_file(&next_cert).unwrap().to_vec();
     assert_ne!(next_x509, server_x509);
     std::fs::copy(next_key, &server_key).unwrap();
     let (tx, rx) = oneshot::channel();
@@ -5736,9 +5753,15 @@ async fn test_cert_reloading() {
         .await
         .unwrap();
     let tlsinfo = resp.extensions().get::<reqwest::tls::TlsInfo>().unwrap();
-    let resp_x509 = X509::from_der(tlsinfo.peer_certificate().unwrap()).unwrap();
+    let resp_x509 = tlsinfo.peer_certificate().unwrap().to_vec();
     assert_eq!(resp_x509, server_x509);
-    check_pgwire(&conn_str, &ca.ca_cert_path(), server_x509.clone()).await;
+    check_pgwire(
+        &conn_str,
+        envd_server.sql_local_addr(),
+        &ca.ca_cert_path(),
+        &server_x509,
+    )
+    .await;
 
     // Now move the cert too. Reloading should succeed and the response should have the new
     // cert.
@@ -5756,9 +5779,15 @@ async fn test_cert_reloading() {
         .await
         .unwrap();
     let tlsinfo = resp.extensions().get::<reqwest::tls::TlsInfo>().unwrap();
-    let resp_x509 = X509::from_der(tlsinfo.peer_certificate().unwrap()).unwrap();
+    let resp_x509 = tlsinfo.peer_certificate().unwrap().to_vec();
     assert_eq!(resp_x509, next_x509);
-    check_pgwire(&conn_str, &ca.ca_cert_path(), next_x509.clone()).await;
+    check_pgwire(
+        &conn_str,
+        envd_server.sql_local_addr(),
+        &ca.ca_cert_path(),
+        &next_x509,
+    )
+    .await;
 }
 
 #[mz_ore::test]
