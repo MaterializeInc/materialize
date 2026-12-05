@@ -5346,7 +5346,8 @@ fn test_replacement_materialized_view_stale_expression_cache_entry_dropped_on_op
 }
 
 // The fixture covers the storage dependencies user collections can have at bootstrap: a chain
-// of materialized views, one over a builtin table, and a source with subsources.
+// of materialized views, one over a builtin table, a source with subsources, and a table from a
+// source whose ID is below the source's.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
@@ -5369,6 +5370,16 @@ fn test_dependent_user_collections_survive_restart() {
                 if bids > 0 { Ok(()) } else { Err("no bids yet") }
             })
             .unwrap();
+        Retry::default()
+            .max_duration(Duration::from_secs(30))
+            .retry(|_| {
+                let rows: i64 = client
+                    .query_one("SELECT count(*) FROM replaced.export", &[])
+                    .unwrap()
+                    .get(0);
+                if rows > 0 { Ok(()) } else { Err("no rows yet") }
+            })
+            .unwrap();
     };
 
     {
@@ -5386,6 +5397,44 @@ fn test_dependent_user_collections_survive_restart() {
         ] {
             client.batch_execute(stmt).unwrap();
         }
+
+        // The table's ID is allocated when the transaction creates it, and the commit binds it
+        // to the source that replaced the original one in the meantime.
+        server.enable_feature_flags(&[
+            "enable_create_table_from_source",
+            "enable_load_generator_counter",
+        ]);
+        let mut other = server.connect(postgres::NoTls).unwrap();
+        other.batch_execute("CREATE SCHEMA replaced").unwrap();
+        other
+            .batch_execute(
+                "CREATE SOURCE replaced.source FROM LOAD GENERATOR COUNTER (AS OF 0, UP TO 1)",
+            )
+            .unwrap();
+        client.batch_execute("BEGIN").unwrap();
+        client
+            .batch_execute("CREATE TABLE replaced.export FROM SOURCE replaced.source")
+            .unwrap();
+        other.batch_execute("DROP SOURCE replaced.source").unwrap();
+        other
+            .batch_execute(
+                "CREATE SOURCE replaced.source FROM LOAD GENERATOR COUNTER (AS OF 0, UP TO 3)",
+            )
+            .unwrap();
+        client.batch_execute("COMMIT").unwrap();
+        let mut id = |name: &str| -> u64 {
+            let id: String = other
+                .query_one(
+                    "SELECT o.id FROM mz_objects o JOIN mz_schemas s ON s.id = o.schema_id \
+                     WHERE s.name = 'replaced' AND o.name = $1",
+                    &[&name],
+                )
+                .unwrap()
+                .get(0);
+            id.strip_prefix('u').unwrap().parse().unwrap()
+        };
+        assert!(id("export") < id("source"));
+
         check(&mut client);
     }
 
