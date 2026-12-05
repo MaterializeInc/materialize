@@ -347,6 +347,11 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "enable_columnar_merge_batcher", "true", ["true", "false"]
         ),
+        # On by default so CI exercises parallel catalog item planning, which
+        # is off in production while it earns trust.
+        VariableSystemParameter(
+            "enable_parallel_catalog_item_planning", "true", ["true", "false"]
+        ),
         # Varied rather than defaulted on, unlike the two flags above. This one
         # takes precedence over `enable_columnar_merge_batcher`, so defaulting it
         # on would take the columnar arm's coverage away rather than add to it.

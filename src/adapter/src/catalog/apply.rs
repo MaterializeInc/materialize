@@ -112,12 +112,15 @@ impl CatalogState {
             updates,
             local_expression_cache,
             ParsedItemCache::default(),
+            false,
         )
         .await
     }
 
     /// Like [`CatalogState::apply_updates`], but sorts and plans items from the statements in
     /// `parsed_items` instead of parsing their `create_sql` again.
+    ///
+    /// With `plan_items_in_parallel`, batches of item additions are planned in dependency waves.
     #[must_use]
     #[instrument]
     pub(crate) async fn apply_updates_with_parsed_items(
@@ -125,6 +128,7 @@ impl CatalogState {
         updates: Vec<StateUpdate>,
         local_expression_cache: &mut LocalExpressionCache,
         mut parsed_items: ParsedItemCache,
+        plan_items_in_parallel: bool,
     ) -> (
         Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
         Vec<ParsedStateUpdate>,
@@ -160,6 +164,7 @@ impl CatalogState {
                         &mut retractions,
                         local_expression_cache,
                         &mut parsed_items,
+                        plan_items_in_parallel,
                     )
                     .await;
                 apply_state = next_apply_state;
@@ -174,6 +179,7 @@ impl CatalogState {
                     &mut retractions,
                     local_expression_cache,
                     &mut parsed_items,
+                    plan_items_in_parallel,
                 )
                 .await;
             builtin_table_updates.extend(builtin_table_update);
@@ -2031,6 +2037,160 @@ impl CatalogState {
         builtin_table_updates
     }
 
+    /// Applies `updates`, which must all add non-temporary items that replace no in-progress
+    /// retraction, planning in parallel the items whose dependencies are already applied.
+    ///
+    /// Returns the same updates, in the same order, as [`CatalogState::apply_updates_inner`].
+    async fn apply_item_additions_in_waves(
+        &mut self,
+        updates: Vec<StateUpdate>,
+        retractions: &mut InProgressRetractions,
+        local_expression_cache: &mut LocalExpressionCache,
+        parsed_items: &mut ParsedItemCache,
+    ) -> (
+        Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
+        Vec<ParsedStateUpdate>,
+    ) {
+        fn durable_item(update: &StateUpdate) -> &mz_catalog::durable::Item {
+            match &update.kind {
+                StateUpdateKind::Item(item) => item,
+                kind => unreachable!("not an item: {kind:?}"),
+            }
+        }
+
+        // An item's wave is one more than the highest wave of the batch items that its SQL
+        // references by ID. `updates` is sorted by dependency, so those items come first.
+        let mut stmts = Vec::with_capacity(updates.len());
+        let mut wave_by_id = BTreeMap::new();
+        let mut waves: Vec<Vec<usize>> = Vec::new();
+        for (pos, update) in updates.iter().enumerate() {
+            let item = durable_item(update);
+            let stmt = parsed_items.take(&item.id, &item.create_sql).or_else(|| {
+                mz_sql::parse::parse(&item.create_sql)
+                    .ok()
+                    .map(|stmts| stmts.into_element().ast)
+            });
+            let wave = stmt
+                .as_ref()
+                .and_then(|stmt| mz_sql::names::dependencies(stmt).ok())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|dep| wave_by_id.get(dep))
+                .max()
+                .map_or(0, |wave| wave + 1);
+            wave_by_id.insert(item.id, wave);
+            if waves.len() <= wave {
+                waves.resize_with(wave + 1, Vec::new);
+            }
+            waves[wave].push(pos);
+            stmts.push(stmt);
+        }
+
+        // Each wave is planned against a snapshot of the state that the earlier waves built.
+        // Planning fails for an item that references an item of its own or a later wave by name,
+        // or that depends on an item that failed, so failed items are planned again with the next
+        // wave.
+        let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut updates: Vec<_> = updates.into_iter().map(Some).collect();
+        let mut outputs: Vec<_> = iter::repeat_with(|| (Vec::new(), Vec::new()))
+            .take(updates.len())
+            .collect();
+        let mut failed = Vec::new();
+        for wave in waves {
+            let mut positions = std::mem::take(&mut failed);
+            positions.extend(wave);
+            positions.sort_unstable();
+
+            let mut chunks: Vec<Vec<_>> = iter::repeat_with(Vec::new).take(parallelism).collect();
+            for (i, pos) in positions.into_iter().enumerate() {
+                let update = updates[pos].take().expect("not applied yet");
+                chunks[i % parallelism].push((pos, update, stmts[pos].take()));
+            }
+            let snapshot = Arc::new(self.clone());
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .filter(|chunk| !chunk.is_empty())
+                .map(|chunk| {
+                    let snapshot = Arc::clone(&snapshot);
+                    let mut cache = local_expression_cache.split_off(
+                        chunk
+                            .iter()
+                            .map(|(_, update, _)| durable_item(update).global_id),
+                    );
+                    let span = tracing::Span::current();
+                    mz_ore::task::spawn_blocking(
+                        || "plan catalog items",
+                        move || {
+                            span.in_scope(|| {
+                                let planned: Vec<_> = chunk
+                                    .into_iter()
+                                    .map(|(pos, update, stmt)| {
+                                        let entry = snapshot.plan_item_addition(
+                                            durable_item(&update),
+                                            stmt,
+                                            None,
+                                            &mut cache,
+                                        );
+                                        (pos, update, entry)
+                                    })
+                                    .collect();
+                                (planned, cache)
+                            })
+                        },
+                    )
+                })
+                .collect();
+            let mut planned = Vec::new();
+            for (chunk, cache) in future::join_all(handles).await {
+                local_expression_cache.merge(cache);
+                planned.extend(chunk);
+            }
+            // Mutating the state while the snapshot shares it would copy the shared parts.
+            drop(snapshot);
+
+            planned.sort_by_key(|(pos, _, _)| *pos);
+            for (pos, update, entry) in planned {
+                match entry {
+                    Ok(entry) => {
+                        // What `apply_updates_inner` does for an addition.
+                        self.insert_entry(entry);
+                        let builtin_table_updates =
+                            self.generate_builtin_table_update(update.kind.clone(), update.diff);
+                        let catalog_updates =
+                            parsed_state_updates::parse_state_update(self, update);
+                        outputs[pos] =
+                            (builtin_table_updates, catalog_updates.into_iter().collect());
+                    }
+                    Err(_) => {
+                        updates[pos] = Some(update);
+                        failed.push(pos);
+                    }
+                }
+            }
+        }
+
+        // Items that still fail are applied sequentially, which panics on invalid SQL like a batch
+        // without waves does.
+        for pos in failed {
+            let update = updates[pos].take().expect("not applied yet");
+            outputs[pos] = self
+                .apply_updates_inner(
+                    vec![update],
+                    retractions,
+                    local_expression_cache,
+                    parsed_items,
+                )
+                .expect("corrupt catalog");
+        }
+
+        let (builtin_table_updates, catalog_updates): (Vec<_>, Vec<_>) =
+            outputs.into_iter().unzip();
+        (
+            builtin_table_updates.into_iter().flatten().collect(),
+            catalog_updates.into_iter().flatten().collect(),
+        )
+    }
+
     /// Associates a name, `CatalogItemId`, and entry.
     fn insert_entry(&mut self, entry: CatalogEntry) {
         if !entry.id.is_system() {
@@ -2612,6 +2772,7 @@ impl ApplyState {
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
         parsed_items: &mut ParsedItemCache,
+        plan_items_in_parallel: bool,
     ) -> (
         Vec<BuiltinTableUpdate<&'static BuiltinTable>>,
         Vec<ParsedStateUpdate>,
@@ -2629,6 +2790,30 @@ impl ApplyState {
                 .await;
                 state.system_configuration = restore;
                 (builtin_table_updates, Vec::new())
+            }
+            Self::Items(updates)
+                if plan_items_in_parallel
+                    && retractions.items.is_empty()
+                    && updates.iter().all(|update| match &update.kind {
+                        StateUpdateKind::Item(item) => {
+                            update.diff == StateDiff::Addition
+                                && item.ephemeral_owner_session.is_none()
+                        }
+                        _ => false,
+                    }) =>
+            {
+                let restore = Arc::clone(&state.system_configuration);
+                Arc::make_mut(&mut state.system_configuration).enable_for_item_parsing();
+                let updates = state
+                    .apply_item_additions_in_waves(
+                        updates,
+                        retractions,
+                        local_expression_cache,
+                        parsed_items,
+                    )
+                    .await;
+                state.system_configuration = restore;
+                updates
             }
             Self::Items(updates) => state.with_enable_for_item_parsing(|state| {
                 state
@@ -2648,6 +2833,7 @@ impl ApplyState {
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
         parsed_items: &mut ParsedItemCache,
+        plan_items_in_parallel: bool,
     ) -> (
         Self,
         (
@@ -2680,7 +2866,13 @@ impl ApplyState {
             (apply_state, next_apply_state) => {
                 // Apply the current batch and start batching new apply state.
                 let updates = apply_state
-                    .apply(state, retractions, local_expression_cache, parsed_items)
+                    .apply(
+                        state,
+                        retractions,
+                        local_expression_cache,
+                        parsed_items,
+                        plan_items_in_parallel,
+                    )
                     .await;
                 (next_apply_state, updates)
             }
@@ -3075,11 +3267,17 @@ mod tests {
         additions: Vec<StateUpdate>,
         cached_exprs: BTreeMap<GlobalId, LocalExpressions>,
         parsed_items: ParsedItemCache,
+        plan_items_in_parallel: bool,
     ) -> Replay {
         let mut state = base.clone();
         let mut local_expression_cache = LocalExpressionCache::new(cached_exprs);
         let (updates, _) = state
-            .apply_updates_with_parsed_items(additions, &mut local_expression_cache, parsed_items)
+            .apply_updates_with_parsed_items(
+                additions,
+                &mut local_expression_cache,
+                parsed_items,
+                plan_items_in_parallel,
+            )
             .await;
         let mut builtin_table_updates = Vec::new();
         for update in state.resolve_builtin_table_updates(updates) {
@@ -3149,15 +3347,136 @@ mod tests {
             let (base, additions) = remove_user_items(catalog.state()).await;
             let parsed_items = parse_items(&additions);
 
-            let parsed = replay(&base, additions.clone(), BTreeMap::new(), parsed_items).await;
+            let parsed = replay(
+                &base,
+                additions.clone(),
+                BTreeMap::new(),
+                parsed_items,
+                false,
+            )
+            .await;
             let unparsed = replay(
                 &base,
                 additions,
                 BTreeMap::new(),
                 ParsedItemCache::default(),
+                false,
             )
             .await;
             assert_same_replay(&parsed, &unparsed);
+            catalog.expire().await;
+        })
+        .await
+    }
+
+    /// Sorts the `referenced_by` and `used_by` lists in `state`, whose order follows the order
+    /// in which items were inserted.
+    fn sort_dependents(state: &mut serde_json::Value) {
+        use serde_json::Value;
+        match state {
+            Value::Object(fields) => {
+                for (key, value) in fields.iter_mut() {
+                    match value {
+                        Value::Array(ids) if key == "referenced_by" || key == "used_by" => {
+                            ids.sort_by_key(|id| id.to_string());
+                        }
+                        value => sort_dependents(value),
+                    }
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(sort_dependents),
+            _ => {}
+        }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // slow
+    async fn test_parallel_item_planning_applies_like_sequential() {
+        Catalog::with_debug(|mut catalog| async move {
+            create_items(&mut catalog, item_dag(1)).await;
+            let (base, additions) = remove_user_items(catalog.state()).await;
+            // Leave every other expression uncached.
+            let cold = replay(
+                &base,
+                additions.clone(),
+                BTreeMap::new(),
+                ParsedItemCache::default(),
+                false,
+            )
+            .await;
+            let cached_exprs: BTreeMap<_, _> = cold.uncached_exprs.into_iter().step_by(2).collect();
+            assert!(!cached_exprs.is_empty());
+
+            let mut sequential = replay(
+                &base,
+                additions.clone(),
+                cached_exprs.clone(),
+                parse_items(&additions),
+                false,
+            )
+            .await;
+            sort_dependents(&mut sequential.state);
+
+            for parsed_items in [parse_items(&additions), ParsedItemCache::default()] {
+                let mut parallel = replay(
+                    &base,
+                    additions.clone(),
+                    cached_exprs.clone(),
+                    parsed_items,
+                    true,
+                )
+                .await;
+                sort_dependents(&mut parallel.state);
+                assert_same_replay(&sequential, &parallel);
+            }
+            catalog.expire().await;
+        })
+        .await
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // slow
+    async fn test_parallel_item_planning_panics_like_sequential() {
+        use mz_ore::future::OreFutureExt;
+        use std::panic::AssertUnwindSafe;
+
+        Catalog::with_debug(|mut catalog| async move {
+            create_items(&mut catalog, item_dag(2)).await;
+            let (base, mut additions) = remove_user_items(catalog.state()).await;
+            let corrupt = additions
+                .iter_mut()
+                .find_map(|update| match &mut update.kind {
+                    StateUpdateKind::Item(item) if item.name == "chain5" => Some(item),
+                    _ => None,
+                })
+                .expect("chain5 exists");
+            corrupt.create_sql =
+                corrupt
+                    .create_sql
+                    .replacen("SELECT ", "SELECT missing_column, ", 1);
+
+            let mut panics = Vec::new();
+            for enabled in [false, true] {
+                let replay = replay(
+                    &base,
+                    additions.clone(),
+                    BTreeMap::new(),
+                    ParsedItemCache::default(),
+                    enabled,
+                );
+                let panic = AssertUnwindSafe(replay)
+                    .ore_catch_unwind()
+                    .await
+                    .err()
+                    .expect("invalid SQL panics");
+                panics.push(*panic.downcast::<String>().expect("formatted message"));
+            }
+            assert!(
+                panics[0].contains("invalid persisted SQL"),
+                "unexpected panic: {}",
+                panics[0]
+            );
+            assert_eq!(panics[0], panics[1]);
             catalog.expire().await;
         })
         .await
