@@ -7,12 +7,12 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { ModalBody, ModalContent, useSteps } from "@chakra-ui/react";
+import { ModalBody, useSteps } from "@chakra-ui/react";
 import React from "react";
 import { Navigate, Route, useLocation, useNavigate } from "react-router-dom";
 
 import { FormTopBar, WizardStep } from "~/components/formComponentsV2";
-import { Modal } from "~/components/Modal";
+import { FormModal } from "~/components/FormModal";
 import { useMaxMySqlConnections } from "~/platform/connections/queries";
 import { SentryRoutes } from "~/sentry";
 
@@ -52,45 +52,37 @@ const NewSource = () => {
   const { data: maxMySqlConnections } = useMaxMySqlConnections();
   const mySqlEnabled = (maxMySqlConnections ?? 0) > 0;
   return (
-    <Modal
-      isOpen
-      onClose={() => navigate(previousPage)}
-      size="full"
-      closeOnEsc={false}
-      scrollBehavior="inside"
-    >
-      <ModalContent>
-        <SentryRoutes>
+    <FormModal isOpen onClose={() => navigate(previousPage)}>
+      <SentryRoutes>
+        <Route
+          index
+          element={<SourceGalleryContent initialSteps={SOURCE_STEPS} />}
+        />
+        <Route
+          path="/webhook"
+          element={<NewWebhookSourceContent initialSteps={SOURCE_STEPS} />}
+        />
+        <Route
+          path="/postgres"
+          element={<NewPostgresSourceContent initialSteps={SOURCE_STEPS} />}
+        />
+        <Route
+          path="/sqlserver"
+          element={<NewSqlServerSourceContent initialSteps={SOURCE_STEPS} />}
+        />
+        {mySqlEnabled && (
           <Route
-            index
-            element={<SourceGalleryContent initialSteps={SOURCE_STEPS} />}
+            path="/mysql"
+            element={<NewMySqlSourceContent initialSteps={SOURCE_STEPS} />}
           />
-          <Route
-            path="/webhook"
-            element={<NewWebhookSourceContent initialSteps={SOURCE_STEPS} />}
-          />
-          <Route
-            path="/postgres"
-            element={<NewPostgresSourceContent initialSteps={SOURCE_STEPS} />}
-          />
-          <Route
-            path="/sqlserver"
-            element={<NewSqlServerSourceContent initialSteps={SOURCE_STEPS} />}
-          />
-          {mySqlEnabled && (
-            <Route
-              path="/mysql"
-              element={<NewMySqlSourceContent initialSteps={SOURCE_STEPS} />}
-            />
-          )}
-          <Route
-            path="/kafka"
-            element={<NewKafkaSourceContent initialSteps={SOURCE_STEPS} />}
-          />
-          <Route path="*" element={<Navigate to="../.." />} />
-        </SentryRoutes>
-      </ModalContent>
-    </Modal>
+        )}
+        <Route
+          path="/kafka"
+          element={<NewKafkaSourceContent initialSteps={SOURCE_STEPS} />}
+        />
+        <Route path="*" element={<Navigate to="../.." />} />
+      </SentryRoutes>
+    </FormModal>
   );
 };
 

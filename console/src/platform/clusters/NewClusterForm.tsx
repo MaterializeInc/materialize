@@ -8,11 +8,14 @@
 // by the Apache License, Version 2.0.
 
 import {
-  Button,
+  Box,
+  chakra,
   FormControl,
   Input,
-  ModalContent,
+  ModalBody,
+  Stack,
   Text,
+  useSteps,
   useTheme,
   VStack,
 } from "@chakra-ui/react";
@@ -31,14 +34,13 @@ import {
 import { escapedLiteral as lit } from "~/api/materialize";
 import { alreadyExistsError } from "~/api/materialize/parseErrors";
 import Alert from "~/components/Alert";
+import { FormSection, InlineLabeledInput } from "~/components/formComponents";
 import {
-  FormContainer,
-  FormInfoBox,
-  FormSection,
+  FormBottomBar,
   FormTopBar,
-  InlineLabeledInput,
-} from "~/components/formComponents";
-import { Modal } from "~/components/Modal";
+  WizardStep,
+} from "~/components/formComponentsV2";
+import { FormModal } from "~/components/FormModal";
 import ObjectNameInput from "~/components/ObjectNameInput";
 import SimpleSelect from "~/components/SimpleSelect";
 import TextLink from "~/components/TextLink";
@@ -63,6 +65,10 @@ type FormState = {
 
 const DEFAULT_SIZE_OPTION = "25cc";
 
+const CLUSTER_STEPS: WizardStep[] = [
+  { id: "configure", label: "Cluster configuration" },
+];
+
 const NewClusterForm = () => {
   const [generalFormError, setGeneralFormError] = React.useState<
     string | undefined
@@ -72,6 +78,7 @@ const NewClusterForm = () => {
 
   const { colors } = useTheme<MaterializeTheme>();
   const { track } = useSegment();
+  const wizardSteps = useSteps({ index: 0, count: CLUSTER_STEPS.length });
 
   const { data: clusterSizes } = useSuspenseQuery(availableClusterSizesQuery());
   const { data: maxReplicas } = useMaxReplicasPerCluster();
@@ -165,137 +172,164 @@ const NewClusterForm = () => {
     });
   };
 
+  const onClose = () => navigate("..");
+
   return (
-    <Modal isOpen onClose={() => navigate("..")} size="full" closeOnEsc={false}>
-      <ModalContent>
-        <form onSubmit={handleSubmit(handleValidSubmit)}>
-          <FormTopBar title="New cluster" backButtonHref="..">
-            <Button
-              variant="primary"
-              size="sm"
-              type="submit"
-              isDisabled={isCreating}
-              onClick={() => track("Create Cluster Clicked")}
-            >
-              Create cluster
-            </Button>
-          </FormTopBar>
-          <FormContainer
-            title="Cluster configuration"
-            aside={
-              <FormInfoBox>
-                <Text
-                  fontSize="14px"
-                  lineHeight="16px"
-                  fontWeight={500}
-                  color={colors.foreground.primary}
-                  mb={2}
-                >
-                  Not sure how to configure your cluster?
-                </Text>
-                <Text
-                  fontSize="14px"
-                  lineHeight="20px"
-                  color={colors.foreground.secondary}
-                  maxW={{ md: "40ch" }}
-                  mb={4}
-                >
-                  View the documentation to learn how clusters work in
-                  Materialize.
-                </Text>
-                <TextLink
-                  fontSize="14px"
-                  lineHeight="16px"
-                  fontWeight={500}
-                  color={colors.accent.brightPurple}
-                  sx={{
-                    fontFeatureSettings: '"calt"',
-                    textDecoration: "none",
-                  }}
-                  href={docUrls["/docs/sql/create-cluster/"]}
-                  target="_blank"
-                  rel="noopener"
-                >
-                  View documentation -&gt;
-                </TextLink>
-              </FormInfoBox>
-            }
+    <FormModal isOpen onClose={onClose}>
+      <chakra.form
+        display="contents"
+        onSubmit={(event) => {
+          track("Create Cluster Clicked");
+          return handleSubmit(handleValidSubmit)(event);
+        }}
+      >
+        <FormTopBar
+          title="New cluster"
+          steps={CLUSTER_STEPS}
+          {...wizardSteps}
+        />
+        <ModalBody>
+          <Stack
+            direction={{ base: "column", md: "row" }}
+            alignItems="flex-start"
+            justifyContent="center"
+            spacing="10"
+            py="6"
           >
-            {generalFormError && (
-              <Alert variant="error" message={generalFormError} mb="40px" />
-            )}
-            <FormSection title="General">
-              <VStack spacing="6">
-                <FormControl isInvalid={!!formState.errors.name}>
-                  <InlineLabeledInput
-                    label="Name"
-                    error={formState.errors.name?.message}
-                  >
-                    <ObjectNameInput
-                      {...register("name", {
-                        required: "Cluster name is required.",
-                      })}
-                      autoFocus
-                      placeholder="my_production_cluster"
-                      autoCorrect="off"
-                      size="sm"
-                      variant={formState.errors.name ? "error" : "default"}
-                    />
-                  </InlineLabeledInput>
-                </FormControl>
-                <FormControl isInvalid={!!formState.errors.size}>
-                  <InlineLabeledInput label="Size">
-                    <SimpleSelect
-                      {...register("size")}
-                      width="100%"
-                      defaultValue={formState.defaultValues?.size}
+            <Box width="100%" maxWidth="420px">
+              <Text as="h1" textStyle="heading-sm" mb="10">
+                Cluster configuration
+              </Text>
+              {generalFormError && (
+                <Alert variant="error" message={generalFormError} mb="40px" />
+              )}
+              <FormSection title="General">
+                <VStack spacing="6">
+                  <FormControl isInvalid={!!formState.errors.name}>
+                    <InlineLabeledInput
+                      label="Name"
+                      error={formState.errors.name?.message}
                     >
-                      {clusterSizes?.map((size) => (
-                        <option key={size} value={size}>
-                          {size}
-                        </option>
-                      ))}
-                    </SimpleSelect>
-                  </InlineLabeledInput>
-                </FormControl>
-                <FormControl isInvalid={!!formState.errors.replicas}>
-                  <InlineLabeledInput
-                    label="Replicas"
-                    message={
-                      <Text>
-                        Replicas provide fault tolerance, but do not improve
-                        performance.{" "}
-                        <TextLink
-                          target="_blank"
-                          href={`${docUrls["/docs/sql/create-cluster/"]}#replication-factor`}
-                        >
-                          View the documentation to learn more.
-                        </TextLink>
-                      </Text>
-                    }
-                  >
-                    <Input
-                      {...register("replicas", {
-                        required: "Replicas is required.",
-                        min: 0,
-                        max: maxReplicas!,
-                      })}
-                      type="number"
-                      defaultValue={formState.defaultValues?.replicas}
-                      min={0}
-                      max={maxReplicas!}
-                      variant="default"
-                      size="sm"
-                      width="100%"
-                    />
-                  </InlineLabeledInput>
-                </FormControl>
-              </VStack>
-            </FormSection>
-          </FormContainer>
-        </form>
-      </ModalContent>
-    </Modal>
+                      <ObjectNameInput
+                        {...register("name", {
+                          required: "Cluster name is required.",
+                        })}
+                        autoFocus
+                        placeholder="my_production_cluster"
+                        autoCorrect="off"
+                        size="sm"
+                        variant={formState.errors.name ? "error" : "default"}
+                      />
+                    </InlineLabeledInput>
+                  </FormControl>
+                  <FormControl isInvalid={!!formState.errors.size}>
+                    <InlineLabeledInput label="Size">
+                      <SimpleSelect
+                        {...register("size")}
+                        width="100%"
+                        defaultValue={formState.defaultValues?.size}
+                      >
+                        {clusterSizes?.map((size) => (
+                          <option key={size} value={size}>
+                            {size}
+                          </option>
+                        ))}
+                      </SimpleSelect>
+                    </InlineLabeledInput>
+                  </FormControl>
+                  <FormControl isInvalid={!!formState.errors.replicas}>
+                    <InlineLabeledInput
+                      label="Replicas"
+                      message={
+                        <Text>
+                          Replicas provide fault tolerance, but do not improve
+                          performance.{" "}
+                          <TextLink
+                            target="_blank"
+                            href={`${docUrls["/docs/sql/create-cluster/"]}#replication-factor`}
+                          >
+                            View the documentation to learn more.
+                          </TextLink>
+                        </Text>
+                      }
+                    >
+                      <Input
+                        {...register("replicas", {
+                          required: "Replicas is required.",
+                          min: 0,
+                          max: maxReplicas!,
+                        })}
+                        type="number"
+                        defaultValue={formState.defaultValues?.replicas}
+                        min={0}
+                        max={maxReplicas!}
+                        variant="default"
+                        size="sm"
+                        width="100%"
+                      />
+                    </InlineLabeledInput>
+                  </FormControl>
+                </VStack>
+              </FormSection>
+            </Box>
+            <Box
+              as="aside"
+              borderLeft={{
+                base: "none",
+                md: `1px solid ${colors.border.primary}`,
+              }}
+              px={{ base: "0", md: "6" }}
+              py={{ base: "0", md: "4" }}
+              maxWidth={{ md: "320px" }}
+            >
+              <Text
+                fontSize="14px"
+                lineHeight="16px"
+                fontWeight={500}
+                color={colors.foreground.primary}
+                mb={2}
+              >
+                Not sure how to configure your cluster?
+              </Text>
+              <Text
+                fontSize="14px"
+                lineHeight="20px"
+                color={colors.foreground.secondary}
+                maxW={{ md: "40ch" }}
+                mb={4}
+              >
+                View the documentation to learn how clusters work in
+                Materialize.
+              </Text>
+              <TextLink
+                fontSize="14px"
+                lineHeight="16px"
+                fontWeight={500}
+                color={colors.accent.brightPurple}
+                sx={{
+                  fontFeatureSettings: '"calt"',
+                  textDecoration: "none",
+                }}
+                href={docUrls["/docs/sql/create-cluster/"]}
+                target="_blank"
+                rel="noopener"
+              >
+                View documentation -&gt;
+              </TextLink>
+            </Box>
+          </Stack>
+        </ModalBody>
+        <FormBottomBar
+          steps={CLUSTER_STEPS}
+          isValid
+          isPending={isCreating}
+          submitMessage="Create cluster"
+          advanceType="submit"
+          {...wizardSteps}
+          goToPrevious={onClose}
+        />
+      </chakra.form>
+    </FormModal>
   );
 };
 
