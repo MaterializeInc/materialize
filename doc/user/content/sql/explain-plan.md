@@ -12,7 +12,7 @@ menu:
 
 |                             |                       |
 |-----------------------------|-----------------------|
-| <ul><li>`SELECT` statements </li><li>`CREATE VIEW` statements</li><li>`CREATE INDEX` statements</li><li>`CREATE MATERIALIZED VIEW` statements</li><li>`SUBSCRIBE` statements</li></ul>|<ul><li>Existing views</li><li>Existing indexes</li><li>Existing materialized views</li></ul> |
+| <ul><li>`SELECT` statements </li><li>`CREATE VIEW` statements</li><li>`CREATE INDEX` statements</li><li>`CREATE MATERIALIZED VIEW` statements</li><li>`SUBSCRIBE` statements</li><li>`EXECUTE` statements of prepared `SELECT` statements</li><li>`PREPARE` statements for `SELECT` statements</li></ul>|<ul><li>Existing views</li><li>Existing indexes</li><li>Existing materialized views</li></ul> |
 
 {{< warning >}}
 `EXPLAIN` is not part of Materialize's stable interface and is not subject to
@@ -104,6 +104,26 @@ FOR ]  -- The FOR keyword is required if the PLAN keyword is specified
 ;
 ```
 {{</tab>}}
+{{< tab "FOR EXECUTE">}}
+```mzsql
+EXPLAIN [ [ RAW | DECORRELATED | [LOCALLY] OPTIMIZED | PHYSICAL ] PLAN
+    [ WITH (<output_modifier> [, <output_modifier> ...])]
+    [ AS TEXT | AS JSON ]
+FOR ]       -- The FOR keyword is required if the PLAN keyword is specified
+    EXECUTE <name> [ ( <parameter> [, ...] ) ]
+;
+```
+{{</tab>}}
+{{< tab "FOR PREPARE">}}
+```mzsql
+EXPLAIN [ [ RAW | DECORRELATED | LOCALLY OPTIMIZED ] PLAN
+    [ WITH (<output_modifier> [, <output_modifier> ...])]
+    [ AS TEXT | AS JSON ]
+FOR ]       -- The FOR keyword is required if the PLAN keyword is specified
+    PREPARE <name> [ ( <type> [, ...] ) ] AS <SELECT ...>
+;
+```
+{{</tab>}}
 {{</tabs>}}
 
 Note that the `FOR` keyword is required if the `PLAN` keyword is present. The following three statements are equivalent:
@@ -132,6 +152,8 @@ Explained object | Description
 **create_index** | Display a plan for a [`CREATE INDEX` statement](../create-index).
 **create_materialized_view** | Display a plan for a [`CREATE MATERIALIZED VIEW` statement](../create-materialized-view).
 **subscribe_stmt** | Display an `OPTIMIZED` or `PHYSICAL` plan for a [`SUBSCRIBE` statement](../subscribe).
+**execute_stmt** | Display the plan that an [`EXECUTE` statement](../execute) uses for the given parameter values. See [Prepared statements](#prepared-statements).
+**prepare_stmt** | Display the `RAW`, `DECORRELATED`, or `LOCALLY OPTIMIZED` plan of a [`PREPARE` statement](../prepare) for a `SELECT` statement, with the parameters not yet known. See [Prepared statements](#prepared-statements).
 **VIEW name** | Display the `RAW` or `LOCALLY OPTIMIZED` plan for an existing view.
 **INDEX name** | Display the `OPTIMIZED` or `PHYSICAL` plan for an existing index.
 **MATERIALIZED VIEW name** | Display the `OPTIMIZED` or `PHYSICAL` plan for an existing materialized view.
@@ -157,7 +179,7 @@ Plan Stage | Description
 **DECORRELATED PLAN** | Display the decorrelated but not-yet-optimized plan.
 **LOCALLY OPTIMIZED** | Display the locally optimized plan (before view inlining and access path selection). This is the final stage for regular `CREATE VIEW` optimization.
 **OPTIMIZED PLAN** | Display the optimized plan.
-**PHYSICAL PLAN** |  Display the physical plan; this corresponds to the operators shown in [`mz_introspection.mz_lir_mapping`](/sql/system-catalog/mz_introspection/#mz_lir_mapping). _(Default)_
+**PHYSICAL PLAN** |  Display the physical plan; this corresponds to the operators shown in [`mz_introspection.mz_lir_mapping`](/sql/system-catalog/mz_introspection/#mz_lir_mapping). _(Default, except for `PREPARE`, whose default is `LOCALLY OPTIMIZED`)_
 
 ### Output modifiers
 
@@ -257,6 +279,27 @@ Used Indexes:
   - materialize.public.t1_x_idx (lookup)
 ```
 
+
+### Prepared statements
+
+`EXPLAIN EXECUTE` displays the plan that executing a [prepared
+statement](../prepare) with the given parameter values uses. It plans the
+statement the same way as the execution would, so the plan shows, for example,
+which index lookup the values lead to. Only prepared `SELECT` statements can be
+explained this way. When Materialize can reuse plans of repeated statements,
+the text output has a `Plan cache:` line after the target cluster. It says
+whether the execution uses a cached plan, caches its plan, or plans the
+statement with the values written in, and if the cache is not used, why.
+`EXPLAIN EXECUTE` does not change what the cache holds.
+
+`EXPLAIN PREPARE` displays the plan of a `SELECT` statement before its
+parameter values are known, with the parameters shown as `$1`, `$2`, and so
+on. The statement is not prepared: no prepared statement is created. The plan
+contains no index lookups, because the indexes are chosen once the values are
+known, and the output says so after the target cluster. For that reason,
+`EXPLAIN PREPARE` supports only the `RAW`, `DECORRELATED`, and `LOCALLY
+OPTIMIZED` stages. To see the index lookups for some values, use `EXPLAIN
+EXECUTE`.
 
 ### Reading plans
 
@@ -560,6 +603,22 @@ Explain the physical plan:
 ```mzsql
 EXPLAIN PHYSICAL PLAN FOR
 SUBSCRIBE accounts;
+```
+
+### Explaining a prepared statement
+
+Prepare a lookup by a parameter, and explain the plan that executing it with
+the value `5` uses:
+
+```mzsql
+PREPARE bids_of (bigint) AS SELECT * FROM bids WHERE buyer = $1;
+EXPLAIN EXECUTE bids_of (5);
+```
+
+Explain the plan of the statement before the parameter values are known:
+
+```mzsql
+EXPLAIN PREPARE bids_of (bigint) AS SELECT * FROM bids WHERE buyer = $1;
 ```
 
 ## Debugging running dataflows

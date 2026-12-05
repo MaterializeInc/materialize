@@ -28,11 +28,20 @@ EXECUTE a (2);
 All prepared statements will be cleared at the end of a session. You can also
 explicitly deallocate the statement using [`DEALLOCATE`].
 
+To see the plan that `EXECUTE` uses for some parameter values, use
+[`EXPLAIN ... FOR EXECUTE`](../explain-plan/#prepared-statements):
+
+```mzsql
+EXPLAIN EXECUTE a (2);
+```
+
 
 ## Related pages
 
 - [`PREPARE`]
 - [`DEALLOCATE`]
+- [`EXPLAIN PLAN`]
 
 [`PREPARE`]:../prepare
 [`DEALLOCATE`]:../deallocate
+[`EXPLAIN PLAN`]:../explain-plan
