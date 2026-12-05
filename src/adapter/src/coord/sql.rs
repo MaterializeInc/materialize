@@ -229,9 +229,7 @@ impl Coordinator {
                 }
             };
             if &*current_desc != desc {
-                Err(AdapterError::ChangedPlan(
-                    "cached plan must not change result type".to_string(),
-                ))
+                Err(AdapterError::ChangedResultType)
             } else {
                 Ok(Some(current_state_revision))
             }

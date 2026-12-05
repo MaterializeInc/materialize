@@ -267,6 +267,8 @@ pub struct ErrorResponse {
     pub detail: Option<String>,
     pub hint: Option<String>,
     pub position: Option<usize>,
+    /// The PostgreSQL server function that raises the equivalent error (field `R`).
+    pub routine: Option<&'static str>,
 }
 
 impl ErrorResponse {
@@ -302,6 +304,7 @@ impl ErrorResponse {
             detail: None,
             hint: None,
             position: None,
+            routine: None,
         }
     }
 

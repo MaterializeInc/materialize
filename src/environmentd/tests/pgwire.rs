@@ -628,6 +628,29 @@ fn test_simple_query_no_hang() {
 }
 
 #[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_changed_result_type_error_names_routine() {
+    let server = test_util::TestHarness::default().start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    client.batch_execute("CREATE TABLE t (a int)").unwrap();
+    let stmt = client.prepare("SELECT * FROM t").unwrap();
+    client.batch_execute("DROP TABLE t").unwrap();
+    client
+        .batch_execute("CREATE TABLE t (a int, b int)")
+        .unwrap();
+
+    let err = client.query(&stmt, &[]).unwrap_err();
+    let err = err.as_db_error().expect("expected a db error");
+    assert_eq!(*err.code(), SqlState::FEATURE_NOT_SUPPORTED);
+    assert_eq!(err.message(), "cached plan must not change result type");
+    assert_eq!(
+        err.routine(),
+        Some("RevalidateCachedQuery"),
+        "drivers re-prepare the statement only when they see this routine name"
+    );
+}
+
+#[mz_ore::test]
 fn test_copy() {
     let server = test_util::TestHarness::default().start_blocking();
     let mut client = server.connect(postgres::NoTls).unwrap();

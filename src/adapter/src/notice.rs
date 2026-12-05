@@ -171,6 +171,7 @@ impl AdapterNotice {
             detail: self.detail(),
             hint: self.hint(),
             position: None,
+            routine: None,
         }
     }
 
