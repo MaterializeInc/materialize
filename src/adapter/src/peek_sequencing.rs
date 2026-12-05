@@ -17,7 +17,9 @@ use futures::StreamExt;
 use http::Uri;
 use itertools::Itertools;
 use maplit::btreemap;
-use mz_adapter_types::dyncfgs::{ENABLE_PLAN_CACHE, PLAN_CACHE_MAX_ENTRIES};
+use mz_adapter_types::dyncfgs::{
+    ENABLE_PLAN_CACHE, PLAN_CACHE_MAX_ENTRIES, PLAN_CACHE_SERVE_SLOW_PATH,
+};
 use mz_catalog::memory::objects::Cluster;
 use mz_compute_types::ComputeInstanceId;
 use mz_controller_types::{ClusterId, ReplicaId};
@@ -69,7 +71,7 @@ use crate::optimize::dataflows::{
 };
 use crate::optimize::peek;
 use crate::peek_client::{ExecutionLogging, PeekCancelSafety, TakeOver};
-use crate::plan_cache::{OptimizedPlan, PlanCache, PlanCacheEntry, PlanCacheKey, PlannedStatement};
+use crate::plan_cache::{PlanCache, PlanCacheEntry, PlanCacheKey, PlannedStatement};
 use crate::session::{Session, TransactionOps, TransactionStatus};
 use crate::statement_logging::StatementLifecycleEvent;
 use crate::{
@@ -376,11 +378,25 @@ impl PeekClient {
         let cached = plan_cache_key
             .as_ref()
             .and_then(|key| catalog.plan_cache().get(key));
+        // A statement that the cache has declined is planned as if there were no cache.
+        let declined = matches!(cached.as_deref(), Some(PlanCacheEntry::Declined));
+        let plan_cache_key = plan_cache_key.filter(|_| !declined);
+        let cached = cached.filter(|_| !declined);
 
-        let (planned, explain_analyze) = match &cached {
+        // The limit and the offset of a statement that is planned without its parameter values.
+        let mut parameterized_finishing = None;
+        // Whether such planning was tried and is not possible for this statement.
+        let mut declined_now = false;
+        let (planned, explain_analyze) = match cached.as_deref() {
             // Only plain SELECTs are cached.
-            Some(entry) => (Arc::clone(&entry.planned), false),
-            None => {
+            Some(PlanCacheEntry::FastPath { planned, .. }) => (Arc::clone(planned), false),
+            Some(PlanCacheEntry::Local {
+                planned, finishing, ..
+            }) => {
+                parameterized_finishing = Some(finishing.clone());
+                (Arc::clone(planned), false)
+            }
+            Some(PlanCacheEntry::Declined) | None => {
                 // (`resolved_ids` should be derivable from `stmt`. If `stmt` is later transformed
                 // to remove/add IDs, then `resolved_ids` should be updated to also remove/add
                 // those IDs.)
@@ -393,8 +409,33 @@ impl PeekClient {
                     Statement::ExplainAnalyzeObject(_) | Statement::ExplainAnalyzeCluster(_)
                 );
                 let pcx = session.pcx();
-                let (plan, sql_impl_ids) =
-                    mz_sql::plan::plan(Some(pcx), &conn_catalog, stmt, &params, &resolved_ids)?;
+                // A statement with parameters that may go into the cache is planned without
+                // their values. A SQL `EXECUTE` whose argument needs a cast is not.
+                let with_parameters = if plan_cache_key.is_some()
+                    && !params.expected_types.is_empty()
+                    && params.execute_types == params.expected_types
+                {
+                    let planned = mz_sql::plan::plan_select_with_parameters(
+                        Some(pcx),
+                        &conn_catalog,
+                        stmt.clone(),
+                        &params.expected_types,
+                        &resolved_ids,
+                    )?;
+                    declined_now = planned.is_none();
+                    planned
+                } else {
+                    None
+                };
+                let (plan, sql_impl_ids) = match with_parameters {
+                    Some((plan, finishing, sql_impl_ids)) => {
+                        parameterized_finishing = Some(finishing);
+                        (plan, sql_impl_ids)
+                    }
+                    None => {
+                        mz_sql::plan::plan(Some(pcx), &conn_catalog, stmt, &params, &resolved_ids)?
+                    }
+                };
                 let planned = PlannedStatement {
                     plan,
                     resolved_ids,
@@ -1133,15 +1174,63 @@ impl PeekClient {
         };
 
         // The cached plan of a statement that has no parameters and ran as a fast path.
-        let cached_fast_path = match &cached {
-            Some(entry) if entry.cluster_id == target_cluster_id => match &entry.optimized {
-                OptimizedPlan::FastPath { plan, df_meta, typ } => {
-                    Some((plan.clone(), df_meta.clone(), typ.clone()))
-                }
-            },
+        let cached_fast_path = match cached.as_deref() {
+            Some(PlanCacheEntry::FastPath {
+                cluster_id,
+                plan,
+                df_meta,
+                typ,
+                ..
+            }) if *cluster_id == target_cluster_id => {
+                Some((plan.clone(), df_meta.clone(), typ.clone()))
+            }
             _ => None,
         };
-        let plan_cache_hit = cached_fast_path.is_some();
+        // The cached local plan of a statement with parameters.
+        let cached_local_plan = match cached.as_deref() {
+            Some(PlanCacheEntry::Local {
+                cluster_id,
+                local_mir_plan,
+                ..
+            }) if *cluster_id == target_cluster_id => Some(local_mir_plan),
+            _ => None,
+        };
+        let plan_cache_hit = cached_fast_path.is_some() || cached_local_plan.is_some();
+
+        /// Where the optimizer gets the locally optimized plan of a `SELECT` from.
+        enum LocalPlanInput {
+            /// It lowers and optimizes the HIR, which contains the parameter values.
+            Hir,
+            /// The cached plan, with this execution's parameter values in it.
+            Bound(optimize::peek::LocalMirPlan),
+            /// It lowers and optimizes the HIR with the parameters left in, and then puts in
+            /// these values.
+            Parameterized(Params),
+        }
+        let local_plan_input = match (cached_local_plan, &parameterized_finishing) {
+            (Some(local_mir_plan), _) => {
+                LocalPlanInput::Bound(local_mir_plan.bind_parameters(&params)?)
+            }
+            (None, Some(_)) => LocalPlanInput::Parameterized(params.clone()),
+            (None, None) => LocalPlanInput::Hir,
+        };
+        // The finishing of a statement with parameters, with this execution's values.
+        let bound_finishing = match (&parameterized_finishing, &query_plan) {
+            (Some(finishing), OptimizerInput::Select(select_plan)) => {
+                let (limit, offset) = mz_sql::plan::bind_finishing(
+                    Some(session.pcx()),
+                    &catalog.for_session(session),
+                    finishing,
+                    &params,
+                )?;
+                Some(RowSetFinishing {
+                    limit,
+                    offset,
+                    ..select_plan.finishing.clone()
+                })
+            }
+            _ => None,
+        };
 
         let optimization_result =
             'optimization: {
@@ -1149,6 +1238,7 @@ impl PeekClient {
                     (cached_fast_path, &query_plan)
                 {
                     break 'optimization Execution::Peek {
+                        local_mir_plan: None,
                         global_lir_plan: optimize::peek::GlobalLirPlan::from_fast_path(
                             plan, df_meta, typ,
                         ),
@@ -1264,7 +1354,10 @@ impl PeekClient {
                             )
                         }
                         OptimizerInput::Select(select_plan) => {
-                            let select_plan = select_plan.clone();
+                            let mut select_plan = select_plan.clone();
+                            if let Some(finishing) = bound_finishing {
+                                select_plan.finishing = finishing;
+                            }
                             let raw_expr = select_plan.source.clone();
 
                             // SELECT/EXPLAIN path: create peek optimizer
@@ -1277,6 +1370,9 @@ impl PeekClient {
                                 optimizer_config,
                                 self.optimizer_metrics.clone(),
                             );
+                            if !matches!(local_plan_input, LocalPlanInput::Hir) {
+                                optimizer.set_param_types(&params.expected_types);
+                            }
 
                             mz_ore::task::spawn_blocking(
                                 || "optimize peek",
@@ -1289,17 +1385,37 @@ impl PeekClient {
                             // global LIR. We capture the result (rather than
                             // propagating with `?`) so that a failure can still be
                             // routed to `EXPLAIN BROKEN` below.
-                            let global_lir_plan_result = optimize::optimize_oneshot(
-                                &mut optimizer,
-                                raw_expr.clone(),
-                                |local_mir_plan| {
-                                    local_mir_plan.resolve(
+                            let mut new_local_plan = None;
+                            let global_lir_plan_result = match local_plan_input {
+                                LocalPlanInput::Hir => optimize::optimize_oneshot(
+                                    &mut optimizer,
+                                    raw_expr.clone(),
+                                    |local_mir_plan| {
+                                        local_mir_plan.resolve(
+                                            timestamp_context.clone(),
+                                            &session_meta,
+                                            stats,
+                                        )
+                                    },
+                                ),
+                                LocalPlanInput::Bound(local_mir_plan) => optimizer
+                                    .catch_unwind_optimize(local_mir_plan.resolve(
                                         timestamp_context.clone(),
                                         &session_meta,
                                         stats,
-                                    )
-                                },
-                            )
+                                    )),
+                                LocalPlanInput::Parameterized(params) => optimizer
+                                    .catch_unwind_optimize(raw_expr.clone())
+                                    .and_then(|local_mir_plan| {
+                                        let bound = local_mir_plan.bind_parameters(&params)?;
+                                        new_local_plan = Some(local_mir_plan);
+                                        optimizer.catch_unwind_optimize(bound.resolve(
+                                            timestamp_context.clone(),
+                                            &session_meta,
+                                            stats,
+                                        ))
+                                    }),
+                            }
                             .map_err(AdapterError::from);
                             let optimization_finished_at = now();
 
@@ -1397,6 +1513,7 @@ impl PeekClient {
                                     })
                                 }
                                 ExplainContext::None => Ok(Execution::Peek {
+                                    local_mir_plan: new_local_plan,
                                     global_lir_plan,
                                     optimization_finished_at,
                                     plan_insights_optimizer_trace: None,
@@ -1407,6 +1524,7 @@ impl PeekClient {
                                 ExplainContext::PlanInsightsNotice(optimizer_trace) => {
                                     let insights_ctx = create_insights_ctx(&optimizer, true);
                                     Ok(Execution::Peek {
+                                        local_mir_plan: None,
                                         global_lir_plan,
                                         optimization_finished_at,
                                         plan_insights_optimizer_trace: Some(optimizer_trace),
@@ -1636,6 +1754,7 @@ impl PeekClient {
                 ))
             }
             Execution::Peek {
+                local_mir_plan,
                 global_lir_plan,
                 optimization_finished_at: _optimization_finished_at,
                 plan_insights_optimizer_trace,
@@ -1648,40 +1767,58 @@ impl PeekClient {
                 // The typ here was generated from the HIR SQL type and simply stored in LIR.
                 let (peek_plan, df_meta, typ) = global_lir_plan.unapply();
 
-                if let Some(key) = plan_cache_key.filter(|_| cached.is_none()) {
-                    // Nothing about the plan depends on this execution if the statement has no
-                    // parameters and no unmaterializable calls.
-                    let fast_path = match (&planned.plan, &peek_plan) {
-                        (Plan::Select(select_plan), PeekPlan::FastPath(fast_path))
-                            if params.expected_types.is_empty()
-                                && select_plan.copy_to.is_none()
-                                && !select_plan.source.contains_unmaterializable() =>
-                        {
-                            Some(fast_path)
-                        }
-                        _ => None,
+                if let Some(key) = plan_cache_key {
+                    let dyncfgs = catalog.system_config().dyncfgs();
+                    let parameterized = parameterized_finishing.is_some();
+                    let is_fast_path = matches!(peek_plan, PeekPlan::FastPath(_));
+                    let new_entry = if declined_now
+                        || (parameterized
+                            && !is_fast_path
+                            && !PLAN_CACHE_SERVE_SLOW_PATH.get(dyncfgs))
+                    {
+                        // The cache serves a statement with parameters only as long as its
+                        // executions run as fast paths.
+                        Some(PlanCacheEntry::Declined)
+                    } else if cached.is_some() {
+                        None
+                    } else if let (Some(finishing), Some(local_mir_plan)) =
+                        (parameterized_finishing, local_mir_plan)
+                    {
+                        Some(PlanCacheEntry::Local {
+                            planned: Arc::clone(&planned),
+                            cluster_id: target_cluster_id,
+                            finishing,
+                            local_mir_plan,
+                        })
+                    } else if let (Plan::Select(select_plan), PeekPlan::FastPath(fast_path)) =
+                        (&planned.plan, &peek_plan)
+                        && params.expected_types.is_empty()
+                        && select_plan.copy_to.is_none()
+                        && !select_plan.source.contains_unmaterializable()
+                    {
+                        // Nothing about the plan depends on this execution if the statement has
+                        // no parameters and no unmaterializable calls.
+                        Some(PlanCacheEntry::FastPath {
+                            planned: Arc::clone(&planned),
+                            cluster_id: target_cluster_id,
+                            plan: fast_path.clone(),
+                            df_meta: df_meta.clone(),
+                            typ: typ.clone(),
+                        })
+                    } else {
+                        None
                     };
-                    let result = match fast_path {
-                        Some(fast_path) => {
-                            let entry = PlanCacheEntry {
-                                planned: Arc::clone(&planned),
-                                cluster_id: target_cluster_id,
-                                optimized: OptimizedPlan::FastPath {
-                                    plan: fast_path.clone(),
-                                    df_meta: df_meta.clone(),
-                                    typ: typ.clone(),
-                                },
-                            };
-                            let capacity =
-                                PLAN_CACHE_MAX_ENTRIES.get(catalog.system_config().dyncfgs());
-                            catalog.plan_cache().insert(key, entry, capacity);
-                            "miss"
-                        }
-                        None => "uncacheable",
+                    let result = match (&new_entry, plan_cache_hit) {
+                        (Some(PlanCacheEntry::Declined), _) => "declined",
+                        (Some(_), _) => "miss",
+                        (None, true) => "hit",
+                        (None, false) => "uncacheable",
                     };
+                    if let Some(entry) = new_entry {
+                        let capacity = PLAN_CACHE_MAX_ENTRIES.get(dyncfgs);
+                        catalog.plan_cache().insert(key, entry, capacity);
+                    }
                     self.metrics().plan_cache.with_label_values(&[result]).inc();
-                } else if plan_cache_hit {
-                    self.metrics().plan_cache.with_label_values(&["hit"]).inc();
                 }
 
                 if !explain_analyze {
@@ -2198,6 +2335,8 @@ impl PeekClient {
 /// Enum for branching among various execution steps after optimization
 enum Execution {
     Peek {
+        /// The local plan of a statement with parameters, if this execution made it.
+        local_mir_plan: Option<optimize::peek::LocalMirPlan>,
         global_lir_plan: optimize::peek::GlobalLirPlan,
         optimization_finished_at: EpochMillis,
         plan_insights_optimizer_trace: Option<OptimizerTrace>,

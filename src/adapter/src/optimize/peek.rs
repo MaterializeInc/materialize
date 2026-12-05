@@ -9,6 +9,7 @@
 
 //! Optimizer implementation for `SELECT` statements.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,12 +17,15 @@ use std::time::{Duration, Instant};
 use mz_compute_types::ComputeInstanceId;
 use mz_compute_types::dataflows::IndexDesc;
 use mz_compute_types::plan::LirRelationExpr;
+use mz_expr::visit::Visit;
 use mz_expr::{MirRelationExpr, MirScalarExpr, OptimizedMirRelationExpr, RowSetFinishing};
 use mz_ore::soft_assert_or_log;
 use mz_repr::explain::trace_plan;
-use mz_repr::{GlobalId, ReprRelationType, SqlRelationType, Timestamp};
+use mz_repr::{
+    GlobalId, ReprRelationType, ReprScalarType, SqlRelationType, SqlScalarType, Timestamp,
+};
 use mz_sql::optimizer_metrics::OptimizerMetrics;
-use mz_sql::plan::HirRelationExpr;
+use mz_sql::plan::{HirRelationExpr, Params};
 use mz_sql::session::metadata::SessionMetadata;
 use mz_transform::dataflow::DataflowMetainfo;
 use mz_transform::normalize_lets::normalize_lets;
@@ -32,7 +36,6 @@ use tracing::debug_span;
 
 use crate::TimestampContext;
 use crate::catalog::Catalog;
-use crate::coord::infer_sql_type_for_catalog;
 use crate::coord::peek::{PeekDataflowPlan, PeekPlan, create_fast_path_plan};
 use crate::optimize::dataflows::{
     ComputeInstanceSnapshot, DataflowBuilder, EvalTime, ExprPrep, ExprPrepOneShot,
@@ -61,6 +64,9 @@ pub struct Optimizer {
     metrics: OptimizerMetrics,
     /// The time spent performing optimization so far.
     duration: Duration,
+    /// The types of the statement's parameters, by parameter number, if the local plan is to
+    /// keep them as parameters.
+    param_types: BTreeMap<usize, SqlScalarType>,
 }
 
 impl Optimizer {
@@ -83,7 +89,18 @@ impl Optimizer {
             config,
             metrics,
             duration: Default::default(),
+            param_types: BTreeMap::new(),
         }
+    }
+
+    /// Makes the local stage keep the statement's parameters, which have these types, in the
+    /// plan. [`LocalMirPlan::bind_parameters`] replaces them by values.
+    pub(crate) fn set_param_types(&mut self, param_types: &[SqlScalarType]) {
+        self.param_types = param_types
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (i + 1, ty.clone()))
+            .collect();
     }
 
     pub fn cluster_id(&self) -> ComputeInstanceId {
@@ -130,6 +147,7 @@ impl Debug for Optimizer {
 
 /// Marker type for [`LocalMirPlan`] representing an optimization result without
 /// context.
+#[derive(Clone)]
 pub struct Unresolved;
 
 /// The (sealed intermediate) result after HIR ⇒ MIR lowering and decorrelation
@@ -175,7 +193,11 @@ impl Optimize<HirRelationExpr> for Optimizer {
         trace_plan!(at: "raw", &expr);
 
         // HIR ⇒ MIR lowering and decorrelation
-        let mir_expr = expr.clone().lower(&self.config, Some(&self.metrics))?;
+        let mir_expr = expr.clone().lower_with_parameters(
+            &self.config,
+            Some(&self.metrics),
+            &self.param_types,
+        )?;
 
         // MIR ⇒ MIR optimization (local)
         let mut df_meta = DataflowMetainfo::default();
@@ -187,7 +209,9 @@ impl Optimize<HirRelationExpr> for Optimizer {
             Some(self.select_id),
         );
         let mir_expr = optimize_mir_local(mir_expr, &mut transform_ctx)?.into_inner();
-        let typ = infer_sql_type_for_catalog(&expr, &mir_expr);
+        // As `infer_sql_type_for_catalog`, but with the types of the parameters that the plan keeps.
+        let mut typ = expr.typ(&[], &self.param_types);
+        typ.backport_nullability_and_keys(&mir_expr.typ());
 
         self.duration += time.elapsed();
 
@@ -202,6 +226,28 @@ impl Optimize<HirRelationExpr> for Optimizer {
 }
 
 impl LocalMirPlan<Unresolved> {
+    /// Returns this plan with every parameter replaced by its value in `params`, as the literal
+    /// that planning the statement with the value written in would have put there.
+    pub(crate) fn bind_parameters(&self, params: &Params) -> Result<Self, OptimizerError> {
+        let mut plan = self.clone();
+        plan.expr.try_visit_scalars_mut(&mut |scalar| {
+            scalar.try_visit_mut_post(&mut |e| {
+                if let MirScalarExpr::Parameter(n, _) = e {
+                    let value = params.datums.iter().nth(*n - 1);
+                    let typ = params.expected_types.get(*n - 1);
+                    let (Some(value), Some(typ)) = (value, typ) else {
+                        return Err(OptimizerError::Internal(format!(
+                            "no value for parameter ${n}"
+                        )));
+                    };
+                    *e = MirScalarExpr::literal_ok(value, ReprScalarType::from(typ));
+                }
+                Ok(())
+            })
+        })?;
+        Ok(plan)
+    }
+
     /// Produces the [`LocalMirPlan`] with [`Resolved`] contextual information
     /// required for the next stage.
     pub fn resolve(

@@ -60,7 +60,7 @@ use crate::plan::statement::show::ShowSelect;
 use crate::plan::statement::{StatementContext, StatementDesc, ddl};
 use crate::plan::{
     self, CopyFromFilter, CopyToPlan, CreateSinkPlan, ExplainPushdownPlan, ExplainSinkSchemaPlan,
-    ExplainTimestampPlan, HirRelationExpr, side_effecting_func, transform_ast,
+    ExplainTimestampPlan, HirRelationExpr, HirScalarExpr, side_effecting_func, transform_ast,
 };
 use crate::plan::{
     CopyFormat, CopyFromPlan, ExplainPlanPlan, InsertPlan, MutationKind, Params, Plan, PlanError,
@@ -217,6 +217,101 @@ pub fn plan_select(
 
     let (plan, _desc) = plan_select_inner(scx, select, params, copy_to)?;
     Ok(Plan::Select(plan))
+}
+
+/// The LIMIT and OFFSET of a `SELECT`'s finishing, with the statement's parameters still in them.
+#[derive(Debug, Clone)]
+pub struct ParameterizedFinishing {
+    pub limit: Option<HirScalarExpr>,
+    pub offset: HirScalarExpr,
+}
+
+impl ParameterizedFinishing {
+    /// Binds `params` and evaluates the limit and the offset to numbers.
+    pub fn bind(
+        &self,
+        scx: &StatementContext,
+        params: &Params,
+    ) -> Result<(Option<NonNeg<i64>>, usize), PlanError> {
+        let lifetime = QueryLifetime::OneShot;
+        // (This should be possible even for `limit` here, because we are at the top level of a
+        // SELECT, so this `limit` has to be a constant.)
+        let limit = match self.limit.clone() {
+            None => None,
+            Some(mut limit) => {
+                limit.bind_parameters_and_simplify_offset(scx, lifetime, params)?;
+                // Evaluate the expression to a literal instead of matching on a bare literal
+                // node. Parameter binding can leave the bound value wrapped in casts, e.g.
+                // `integer_to_bigint($1)`.
+                match limit
+                    .try_into_nullable_literal_int64()
+                    .map_err(|err| PlanError::InvalidLimit(err.to_string_with_causes()))?
+                {
+                    None => None,
+                    Some(v) if v >= 0 => NonNeg::<i64>::try_from(v).ok(),
+                    Some(_) => sql_bail!("LIMIT must not be negative"),
+                }
+            }
+        };
+        let offset = {
+            let mut offset = self.offset.clone();
+            offset.bind_parameters_and_simplify_offset(scx, lifetime, params)?;
+            let offset = offset_into_value(offset.take())?;
+            offset.try_into().map_err(|_| {
+                // We already checked in bind_parameters_and_simplify_offset / offset_into_value.
+                soft_panic_or_log!("unexpectedly negative OFFSET");
+                negative_offset_error(offset)
+            })?
+        };
+        Ok((limit, offset))
+    }
+}
+
+/// Plans `select` like [`plan_select`], but leaves the statement's parameters in the plan.
+///
+/// In the returned plan, `source` contains the parameters, and `finishing` has no limit and no
+/// offset: those are returned separately, to be bound for each execution. Returns `None` for a
+/// statement that cannot be planned this way.
+pub fn plan_select_with_parameters(
+    scx: &StatementContext,
+    select: SelectStatement<Aug>,
+) -> Result<Option<(SelectPlan, ParameterizedFinishing)>, PlanError> {
+    if side_effecting_func::describe_select_if_side_effecting(scx, &select)?.is_some() {
+        return Ok(None);
+    }
+    let when = query::plan_as_of(scx, select.as_of.clone())?;
+    let query::PlannedRootQuery {
+        mut expr,
+        desc: _,
+        finishing,
+        scope: _,
+    } = query::plan_root_query(scx, select.query.clone(), QueryLifetime::OneShot)?;
+    if expr.simplify_offsets_keeping_parameters()? {
+        return Ok(None);
+    }
+    if scx.is_feature_flag_enabled(&DISALLOW_UNMATERIALIZABLE_FUNCTIONS_AS_OF)
+        && select.as_of.is_some()
+        && expr.contains_unmaterializable_except_temporal()
+    {
+        bail_unsupported!("unmaterializable function (except `mz_now`) in an AS OF query");
+    }
+    let parameterized = ParameterizedFinishing {
+        limit: finishing.limit,
+        offset: finishing.offset,
+    };
+    let plan = SelectPlan {
+        source: expr,
+        when,
+        finishing: RowSetFinishing {
+            limit: None,
+            offset: 0,
+            project: finishing.project,
+            order_by: finishing.order_by,
+        },
+        copy_to: None,
+        select: Some(Box::new(select)),
+    };
+    Ok(Some((plan, parameterized)))
 }
 
 fn plan_select_inner(

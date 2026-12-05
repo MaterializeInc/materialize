@@ -2388,6 +2388,33 @@ impl HirRelationExpr {
         // so later.)
     }
 
+    /// Does to OFFSET clauses what [`Self::bind_parameters_and_simplify_offset`] does, without
+    /// binding anything: an OFFSET that contains no parameter becomes a constant. Returns
+    /// whether an OFFSET with a parameter remains, which lowering cannot handle.
+    pub fn simplify_offsets_keeping_parameters(&mut self) -> Result<bool, PlanError> {
+        let mut remains = false;
+        #[allow(deprecated)]
+        self.visit_scalar_expressions_mut(0, &mut |e: &mut HirScalarExpr, _: usize| {
+            e.try_visit_direct_subqueries_mut(|r: &mut HirRelationExpr| {
+                remains |= r.simplify_offsets_keeping_parameters()?;
+                Ok::<(), PlanError>(())
+            })
+        })?;
+        self.try_visit_mut_pre(&mut |expr| {
+            if let HirRelationExpr::TopK { offset, .. } = expr {
+                if offset.contains_parameters() {
+                    remains = true;
+                } else {
+                    let offset_value = offset_into_value(offset.take())?;
+                    *offset =
+                        HirScalarExpr::literal(Datum::Int64(offset_value), SqlScalarType::Int64);
+                }
+            }
+            Ok::<(), PlanError>(())
+        })?;
+        Ok(remains)
+    }
+
     pub fn contains_parameters(&self) -> Result<bool, PlanError> {
         let mut contains_parameters = false;
         #[allow(deprecated)]

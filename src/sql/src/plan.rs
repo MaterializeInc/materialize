@@ -128,7 +128,8 @@ pub use statement::ddl::{
     validate_metric_sink_desc, validate_metric_sink_prefix, validate_user_metric_sink_prefix,
 };
 pub use statement::{
-    StatementClassification, StatementContext, StatementDesc, describe, plan, plan_copy_from,
+    ParameterizedFinishing, StatementClassification, StatementContext, StatementDesc,
+    bind_finishing, describe, plan, plan_copy_from, plan_select_with_parameters,
     resolve_cluster_for_materialized_view,
 };
 pub use with_options::TryFromValue;

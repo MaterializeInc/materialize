@@ -24,13 +24,14 @@ use mz_controller_types::ClusterId;
 use mz_repr::role_id::RoleId;
 use mz_repr::{SqlRelationType, SqlScalarType};
 use mz_sql::names::{DatabaseId, ResolvedDatabaseSpecifier, ResolvedIds, SchemaSpecifier};
-use mz_sql::plan::{Plan, StatementDesc};
+use mz_sql::plan::{ParameterizedFinishing, Plan, StatementDesc};
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_transform::dataflow::DataflowMetainfo;
 
 use crate::catalog::Catalog;
 use crate::coord::peek::FastPathPlan;
+use crate::optimize::peek::LocalMirPlan;
 use crate::session::Session;
 
 /// The number of entries a cache keeps when its configured size is zero or unset.
@@ -66,26 +67,42 @@ pub struct PlannedStatement {
 }
 
 /// What the cache knows about a statement.
-#[derive(Debug)]
-pub struct PlanCacheEntry {
-    /// The planned statement. It contains no parameter values.
-    pub planned: Arc<PlannedStatement>,
-    /// The cluster the statement was optimized for.
-    pub cluster_id: ClusterId,
-    /// How far the cached plan goes.
-    pub optimized: OptimizedPlan,
-}
-
-/// The part of a cached plan that the optimizer produced.
-#[derive(Debug)]
-pub enum OptimizedPlan {
-    /// The statement has no parameters and no unmaterializable calls, and it runs as a fast
+pub enum PlanCacheEntry {
+    /// The statement has no parameters and no unmaterializable calls, and it ran as a fast
     /// path. Nothing about its plan depends on the execution, so the whole plan is cached.
     FastPath {
+        planned: Arc<PlannedStatement>,
+        /// The cluster the statement was optimized for.
+        cluster_id: ClusterId,
         plan: FastPathPlan,
         df_meta: DataflowMetainfo,
         typ: SqlRelationType,
     },
+    /// The statement has parameters. Cached is what planning produces before it needs their
+    /// values: `planned` and `local_mir_plan` still contain the parameters, and `finishing`
+    /// holds the limit and the offset that `planned` lacks.
+    Local {
+        planned: Arc<PlannedStatement>,
+        /// The cluster the statement was optimized for.
+        cluster_id: ClusterId,
+        finishing: ParameterizedFinishing,
+        local_mir_plan: LocalMirPlan,
+    },
+    /// The cache does not serve this statement. It is planned as if there were no cache.
+    Declined,
+}
+
+impl fmt::Debug for PlanCacheEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            PlanCacheEntry::FastPath { .. } => "FastPath",
+            PlanCacheEntry::Local { .. } => "Local",
+            PlanCacheEntry::Declined => "Declined",
+        };
+        f.debug_struct("PlanCacheEntry")
+            .field("kind", &kind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A bounded cache of plans and statement descriptions, valid for one version of the catalog.

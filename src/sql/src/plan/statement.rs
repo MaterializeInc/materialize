@@ -44,6 +44,7 @@ use crate::session::vars::FeatureFlag;
 mod acl;
 pub(crate) mod ddl;
 mod dml;
+pub use dml::ParameterizedFinishing;
 mod raise;
 mod scl;
 pub(crate) mod show;
@@ -503,6 +504,63 @@ pub fn plan(
         .expect("planning is single-threaded")
         .clone();
     plan.map(|p| (p, sql_impl_ids))
+}
+
+fn statement_context<'a>(
+    pcx: Option<&'a PlanContext>,
+    catalog: &'a dyn SessionCatalog,
+    param_types: &[SqlScalarType],
+) -> StatementContext<'a> {
+    StatementContext {
+        pcx,
+        catalog,
+        param_types: RefCell::new(
+            param_types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| (i + 1, ty.clone()))
+                .collect(),
+        ),
+        ambiguous_columns: RefCell::new(false),
+        sql_impl_resolved_ids: Arc::new(Mutex::new(ResolvedIds::empty())),
+    }
+}
+
+/// Plans a `SELECT` like [`plan`], but leaves the statement's parameters in the plan, see
+/// [`dml::plan_select_with_parameters`]. Returns `None` for a statement this does not support.
+pub fn plan_select_with_parameters(
+    pcx: Option<&PlanContext>,
+    catalog: &dyn SessionCatalog,
+    stmt: Statement<Aug>,
+    param_types: &[SqlScalarType],
+    resolved_ids: &ResolvedIds,
+) -> Result<Option<(Plan, ParameterizedFinishing, ResolvedIds)>, PlanError> {
+    let Statement::Select(select) = stmt else {
+        return Ok(None);
+    };
+    let scx = &statement_context(pcx, catalog, param_types);
+    require_unsafe_functions_flag(scx, resolved_ids)?;
+    let Some((plan, finishing)) = dml::plan_select_with_parameters(scx, select)? else {
+        return Ok(None);
+    };
+    let sql_impl_ids = scx
+        .sql_impl_resolved_ids
+        .lock()
+        .expect("planning is single-threaded")
+        .clone();
+    Ok(Some((Plan::Select(plan), finishing, sql_impl_ids)))
+}
+
+/// Binds `params` in the limit and the offset of a statement planned by
+/// [`plan_select_with_parameters`].
+pub fn bind_finishing(
+    pcx: Option<&PlanContext>,
+    catalog: &dyn SessionCatalog,
+    finishing: &ParameterizedFinishing,
+    params: &Params,
+) -> Result<(Option<mz_ore::num::NonNeg<i64>>, usize), PlanError> {
+    let scx = &statement_context(pcx, catalog, &params.expected_types);
+    finishing.bind(scx, params)
 }
 
 pub fn plan_copy_from(

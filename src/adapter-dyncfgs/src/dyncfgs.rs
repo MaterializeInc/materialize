@@ -233,6 +233,13 @@ pub const ENABLE_PLAN_CACHE: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+pub const PLAN_CACHE_SERVE_SLOW_PATH: Config<bool> = Config::new(
+    "plan_cache_serve_slow_path",
+    false,
+    "Whether the plan cache keeps serving a statement with parameters after one of its executions did not run as a fast-path peek.",
+    ParameterScope::Environment,
+);
+
 pub const PLAN_CACHE_MAX_ENTRIES: Config<usize> = Config::new(
     "plan_cache_max_entries",
     10_000,
@@ -595,6 +602,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&PERSIST_FAST_PATH_ORDER)
         .add(&ENABLE_PLAN_CACHE)
         .add(&PLAN_CACHE_MAX_ENTRIES)
+        .add(&PLAN_CACHE_SERVE_SLOW_PATH)
         .add(&ENABLE_S3_TABLES_REGION_CHECK)
         .add(&ENABLE_MCP_AGENT)
         .add(&ENABLE_MCP_AGENT_QUERY_TOOL)
