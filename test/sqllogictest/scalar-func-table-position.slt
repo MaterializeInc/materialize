@@ -125,6 +125,14 @@ SELECT lat_mod FROM mod(3,4), LATERAL (SELECT mod AS lat_mod) lat;
 ----
 3
 
+# SQL-926: mod binds x from the preceding FROM item in the same query.
+query II
+SELECT x, (SELECT r FROM (VALUES (5)) AS inner_t(x), mod(x, 2) AS r)
+FROM (VALUES (4)) AS outer_t(x);
+----
+4
+1
+
 # Aliases
 query I colnames
 SELECT x FROM mod(3,4) AS x;
