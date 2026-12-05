@@ -7,8 +7,9 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Row } from "@tanstack/react-table";
+import { Row, RowData } from "@tanstack/react-table";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import {
   HYDRATION_BUCKETS,
   HYDRATION_LABELS,
@@ -38,8 +39,8 @@ export const HYDRATION_URL_KEY = "hydration[]";
  * rather than guessing, matching how `utilizationFilterFn` treats a replica
  * with no reading.
  */
-export const hydrationFilterFn = <TData>(
-  row: Row<TData>,
+export const hydrationFilterFn = <TData extends RowData>(
+  row: Row<UniversalTableFeatures, TData>,
   columnId: string,
   selected: HydrationBucket[],
 ) => {
