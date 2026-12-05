@@ -13520,7 +13520,7 @@ dependencies = [
 [[package]]
 name = "tiberius"
 version = "0.12.3"
-source = "git+https://github.com/MaterializeInc/tiberius?rev=f6469a553c54b73e23af1e08c6b8de38ea0599e0#f6469a553c54b73e23af1e08c6b8de38ea0599e0"
+source = "git+https://github.com/MaterializeInc/tiberius?rev=dbca2f0ee124b7a73d6d359bf5b8845ed1f71022#dbca2f0ee124b7a73d6d359bf5b8845ed1f71022"
 dependencies = [
  "async-trait",
  "asynchronous-codec",
@@ -13535,7 +13535,6 @@ dependencies = [
  "once_cell",
  "pin-project-lite",
  "pretty-hex",
- "rustls",
  "rustls-native-certs",
  "thiserror 1.0.69",
  "tokio",
