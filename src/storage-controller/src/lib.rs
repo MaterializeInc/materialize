@@ -4287,11 +4287,12 @@ mod tests {
         }
     }
 
-    /// Returns a read-write controller over in-memory persist that knows a shard for each of
-    /// `ids`, as the catalog's collection metadata would.
+    /// Returns a controller over in-memory persist that knows a shard for each of `ids`, as the
+    /// catalog's collection metadata would.
     async fn test_controller(
         registry: &MetricsRegistry,
         ids: impl IntoIterator<Item = GlobalId>,
+        read_only: bool,
     ) -> (Controller, StorageMetadata) {
         let persist_clients = Arc::new(PersistClientCache::new(
             PersistConfig::new_for_tests(),
@@ -4306,7 +4307,6 @@ mod tests {
         let connection_context =
             ConnectionContext::for_tests(Arc::new(InMemorySecretsController::new()));
         let txns_metrics = Arc::new(TxnMetrics::new(registry));
-        let read_only = false;
 
         let storage_collections = StorageCollectionsImpl::new(
             persist_location.clone(),
@@ -4392,34 +4392,36 @@ mod tests {
     #[mz_ore::test(tokio::test)]
     #[cfg_attr(miri, ignore)] // unsupported operation: integer-to-pointer casts and `ptr::from_exposed_addr`
     async fn bootstrap_expires_no_unused_writers() {
-        let registry = MetricsRegistry::new();
-        let shard_mapping = GlobalId::System(1);
-        let collection = GlobalId::User(1);
-        let (mut controller, storage_metadata) =
-            test_controller(&registry, [shard_mapping, collection]).await;
-        let expirations = settled_persist_cmds_started(&registry, "expire_writer").await;
+        for read_only in [false, true] {
+            let registry = MetricsRegistry::new();
+            let shard_mapping = GlobalId::System(1);
+            let collection = GlobalId::User(1);
+            let (mut controller, storage_metadata) =
+                test_controller(&registry, [shard_mapping, collection], read_only).await;
+            let expirations = settled_persist_cmds_started(&registry, "expire_writer").await;
 
-        let collections = vec![
-            (shard_mapping, shard_mapping_description()),
-            (
-                collection,
-                CollectionDescription::for_other(RelationDesc::empty(), None),
-            ),
-        ];
-        controller
-            .create_collections_for_bootstrap(
-                &storage_metadata,
-                None,
-                collections,
-                &BTreeSet::new(),
-            )
-            .await
-            .expect("collections are valid");
+            let collections = vec![
+                (shard_mapping, shard_mapping_description()),
+                (
+                    collection,
+                    CollectionDescription::for_other(RelationDesc::empty(), None),
+                ),
+            ];
+            controller
+                .create_collections_for_bootstrap(
+                    &storage_metadata,
+                    None,
+                    collections,
+                    &BTreeSet::new(),
+                )
+                .await
+                .expect("collections are valid");
 
-        assert_eq!(
-            settled_persist_cmds_started(&registry, "expire_writer").await,
-            expirations,
-            "bootstrap opened a write handle it did not keep"
-        );
+            assert_eq!(
+                settled_persist_cmds_started(&registry, "expire_writer").await,
+                expirations,
+                "bootstrap opened a write handle it did not keep (read_only: {read_only})"
+            );
+        }
     }
 }
