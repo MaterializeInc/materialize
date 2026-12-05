@@ -7,6 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use bincode::Options;
 use mz_ore::metric;
 use mz_ore::metrics::{DeregisterOnDropVec, MetricVecExt, MetricsRegistry};
 use mz_rocksdb::config::SharedWriteBufferManager;
@@ -466,6 +467,43 @@ async fn mem_env_cleanup_on_reopen() -> Result<(), anyhow::Error> {
     instance.close().await?;
 
     assert_eq!(got, None, "stale state survived cleanup and reopen");
+
+    Ok(())
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `rocksdb_create_default_env` on OS `linux`
+async fn zero_cleanup_tries_still_cleans_up() -> Result<(), anyhow::Error> {
+    let t = tempfile::tempdir()?;
+
+    // State that a crashed predecessor left behind. Only the cleanup on
+    // creation removes it, because no shutdown cleanup ran.
+    {
+        let db = DB::open_default(t.path())?;
+        db.put("k", bincode::DefaultOptions::new().serialize("stale")?)?;
+    }
+
+    let mut instance = RocksDBInstance::<String, String>::new(
+        t.path(),
+        InstanceOptions::<bincode::DefaultOptions, String, StubMergeOperator<String>>::new(
+            rocksdb::Env::new()?,
+            0,
+            None,
+            bincode::DefaultOptions::new(),
+        ),
+        RocksDBConfig::new(Default::default(), None),
+        shared_metrics_for_tests()?,
+        instance_metrics_for_tests()?,
+    )?;
+
+    let mut ret = vec![Default::default(); 1];
+    instance
+        .multi_get(vec!["k".to_string()], ret.iter_mut(), |value| value)
+        .await?;
+    let got = ret.into_iter().next().unwrap().map(|v| v.value);
+    instance.close().await?;
+
+    assert_eq!(got, None, "stale state survived cleanup with zero tries");
 
     Ok(())
 }
