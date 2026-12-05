@@ -11,7 +11,7 @@ import { Box, Button, Text, Tooltip, useTheme } from "@chakra-ui/react";
 import React from "react";
 
 import { AppConfigSwitch } from "~/config/AppConfigSwitch";
-import { CheckmarkIcon, SparklesIcon } from "~/icons";
+import { SparklesIcon } from "~/icons";
 import { MaterializeTheme } from "~/theme";
 
 import {
@@ -33,7 +33,9 @@ const QuickstartNavButton = ({ isCollapsed }: QuickstartNavItemProps) => {
   const openQuickstart = useOpenQuickstart();
   const [progress] = useQuickstartProgress();
 
-  if (!isAvailable) return null;
+  // Once the tour is finished it leaves the navigation bar. It stays
+  // reachable from the profile menu.
+  if (!isAvailable || progress.finished) return null;
 
   const label = progressLabel(progress);
   const open = () => {
@@ -86,23 +88,13 @@ const QuickstartNavButton = ({ isCollapsed }: QuickstartNavItemProps) => {
         <Text textStyle="text-ui-med" flex="1" textAlign="left">
           Quickstart
         </Text>
-        {label ? (
-          <Text
-            textStyle="text-small-heavy"
-            color={colors.accent.brightPurple}
-            sx={{ fontVariantNumeric: "tabular-nums" }}
-          >
-            {label}
-          </Text>
-        ) : (
-          <Box
-            color={colors.accent.green}
-            display="flex"
-            aria-label="Completed"
-          >
-            <CheckmarkIcon boxSize="4" color="currentColor" />
-          </Box>
-        )}
+        <Text
+          textStyle="text-small-heavy"
+          color={colors.accent.brightPurple}
+          sx={{ fontVariantNumeric: "tabular-nums" }}
+        >
+          {label}
+        </Text>
       </Button>
     </Box>
   );
@@ -110,7 +102,7 @@ const QuickstartNavButton = ({ isCollapsed }: QuickstartNavItemProps) => {
 
 /**
  * The quickstart's entry in the navigation bar. It sits above the other
- * items and shows how far along the tour is.
+ * items and shows how far along the tour is, until the tour is finished.
  */
 export const QuickstartNavItem = (props: QuickstartNavItemProps) => {
   return (

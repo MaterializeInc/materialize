@@ -152,8 +152,14 @@ const Gate = ({
         >
           Start building
         </Button>
-        <Button variant="secondary" size="lg" fontSize="14px" onClick={onSkip}>
-          Skip, I&apos;ll explore on my own
+        <Button
+          variant="secondary"
+          size="lg"
+          fontSize="14px"
+          onClick={onSkip}
+          data-testid="quickstart-skip"
+        >
+          Skip demo
         </Button>
       </HStack>
       <Text textStyle="text-small" color={colors.foreground.secondary}>
@@ -554,6 +560,7 @@ const NextStepCard = ({
 type CleanupChoice = "dropped" | "kept";
 
 const NextSteps = ({
+  showCleanup,
   dropCluster,
   cleanup,
   onCleanup,
@@ -561,6 +568,8 @@ const NextSteps = ({
   isCleaningUp,
   onLeave,
 }: {
+  /** Whether there is a demo to clean up. There is none after a skip. */
+  showCleanup: boolean;
   dropCluster: boolean;
   cleanup: CleanupChoice | undefined;
   onCleanup: () => void;
@@ -574,7 +583,7 @@ const NextSteps = ({
     <Grid
       templateColumns={{
         base: "minmax(0, 1fr)",
-        lg: "repeat(3, minmax(0, 1fr))",
+        lg: `repeat(${showCleanup ? 3 : 2}, minmax(0, 1fr))`,
       }}
       gap="4"
       px={{ base: "5", md: "8" }}
@@ -582,49 +591,51 @@ const NextSteps = ({
       pb="6"
       data-testid="quickstart-next-steps"
     >
-      <NextStepCard
-        eyebrow="First"
-        title="Clean up the demo"
-        description={
-          dropCluster
-            ? "Drop the tour's cluster, tables, view and index so they stop using credits. Or keep them to keep exploring."
-            : "Drop the tour's tables, view and index. Your quickstart cluster was here before the tour, so it stays. Or keep everything to keep exploring."
-        }
-      >
-        <SqlBlock>{displayCleanup({ dropCluster })}</SqlBlock>
-        <Box mt="auto" pt="1">
-          {cleanup ? (
-            <DoneNote>
-              {cleanup === "dropped"
-                ? "Demo objects dropped"
-                : "Kept. Clean up any time from here."}
-            </DoneNote>
-          ) : (
-            <HStack spacing="2" flexWrap="wrap">
-              <Button
-                variant="primary"
-                onClick={onCleanup}
-                isLoading={isCleaningUp}
-                loadingText="Cleaning up"
-                data-testid="quickstart-clean-up"
-              >
-                Clean up
-              </Button>
-              <Button
-                variant="secondary"
-                fontSize="14px"
-                onClick={onKeep}
-                isDisabled={isCleaningUp}
-              >
-                Keep it for now
-              </Button>
-            </HStack>
-          )}
-        </Box>
-      </NextStepCard>
+      {showCleanup && (
+        <NextStepCard
+          eyebrow="First"
+          title="Clean up the demo"
+          description={
+            dropCluster
+              ? "Drop the tour's cluster, tables, view and index so they stop using credits. Or keep them to keep exploring."
+              : "Drop the tour's tables, view and index. Your quickstart cluster was here before the tour, so it stays. Or keep everything to keep exploring."
+          }
+        >
+          <SqlBlock>{displayCleanup({ dropCluster })}</SqlBlock>
+          <Box mt="auto" pt="1">
+            {cleanup ? (
+              <DoneNote>
+                {cleanup === "dropped"
+                  ? "Demo objects dropped"
+                  : "Kept. Clean up any time from here."}
+              </DoneNote>
+            ) : (
+              <HStack spacing="2" flexWrap="wrap">
+                <Button
+                  variant="primary"
+                  onClick={onCleanup}
+                  isLoading={isCleaningUp}
+                  loadingText="Cleaning up"
+                  data-testid="quickstart-clean-up"
+                >
+                  Clean up
+                </Button>
+                <Button
+                  variant="secondary"
+                  fontSize="14px"
+                  onClick={onKeep}
+                  isDisabled={isCleaningUp}
+                >
+                  Keep it for now
+                </Button>
+              </HStack>
+            )}
+          </Box>
+        </NextStepCard>
+      )}
       <NextStepCard
         isHighlighted
-        eyebrow="Then, either"
+        eyebrow={showCleanup ? "Then, either" : "Either"}
         title="Load your own data"
         description="Connect a real Postgres, MySQL, SQL Server, Kafka or webhook source. The console walks you through the connection and writes the SQL for you."
       >
@@ -651,7 +662,11 @@ const NextSteps = ({
         isHighlighted
         eyebrow="Or"
         title="Connect your own agent"
-        description="Point Claude, Cursor or another MCP client at this environment. It discovers indexed views like the one you built and reads them live."
+        description={
+          showCleanup
+            ? "Point Claude, Cursor or another MCP client at this environment. It discovers indexed views like the one you built and reads them live."
+            : "Point Claude, Cursor or another MCP client at this environment. It discovers your indexed views and reads them live."
+        }
       >
         <VStack alignItems="stretch" spacing="2" mt="auto" pt="1">
           <Button
@@ -711,10 +726,12 @@ const Tour = ({
   // Something the tour built may have been dropped since the last visit. Go
   // back to the first step that needs running again.
   const firstUndone = done.slice(0, 4).findIndex((isDone) => !isDone) + 1;
-  const step =
-    cleanup === "dropped"
-      ? NEXT_STEPS_SCREEN
-      : Math.min(progress.step, firstUndone || NEXT_STEPS_SCREEN);
+  // After a skip or a cleanup there is no demo to go back to, so the next
+  // steps stay up until the user starts the demo again.
+  const hasNoDemo = progress.skipped || progress.cleanedUp;
+  const step = hasNoDemo
+    ? NEXT_STEPS_SCREEN
+    : Math.min(progress.step, firstUndone || NEXT_STEPS_SCREEN);
   const isNextSteps = step === NEXT_STEPS_SCREEN;
   const isDone = done[step - 1] ?? false;
 
@@ -749,6 +766,16 @@ const Tour = ({
   };
 
   const goTo = (target: number) => updateProgress({ step: target });
+  const startDemo = () => {
+    tracking.started();
+    prepareLocalModel();
+    setCleanup(undefined);
+    updateProgress({
+      ...INITIAL_PROGRESS,
+      step: 1,
+      finished: progress.finished,
+    });
+  };
   const next = () => {
     prepareLocalModel();
     if (isNextSteps) {
@@ -801,29 +828,37 @@ const Tour = ({
             color={colors.accent.brightPurple}
             data-testid="quickstart-step-label"
           >
-            {isNextSteps ? "Tour complete" : `Step ${step} of ${STEP_COUNT}`}
+            {progress.skipped
+              ? "Demo skipped"
+              : isNextSteps
+                ? "Tour complete"
+                : `Step ${step} of ${STEP_COUNT}`}
           </Text>
-          <ProgressDots step={step} />
+          {!progress.skipped && <ProgressDots step={step} />}
           <ModelPill />
         </HStack>
         <Text as="h2" id="quickstart-title" textStyle="heading-md">
-          {isNextSteps
-            ? "You built a live context graph. What next?"
-            : stepDefinition.title}
+          {progress.skipped
+            ? "Start with your own data, or your own agent"
+            : isNextSteps
+              ? "You built a live context graph. What next?"
+              : stepDefinition.title}
         </Text>
       </VStack>
 
-      <ArchitectureStrip
-        cluster={nodeState(1)}
-        sources={nodeState(2)}
-        view={nodeState(3)}
-        index={nodeState(4)}
-        sourceRates={sourceRates}
-        agentReadMs={step === STEP_COUNT ? agentReadMs : undefined}
-        consumers={
-          step === STEP_COUNT ? "current" : isNextSteps ? "built" : "pending"
-        }
-      />
+      {!progress.skipped && (
+        <ArchitectureStrip
+          cluster={nodeState(1)}
+          sources={nodeState(2)}
+          view={nodeState(3)}
+          index={nodeState(4)}
+          sourceRates={sourceRates}
+          agentReadMs={step === STEP_COUNT ? agentReadMs : undefined}
+          consumers={
+            step === STEP_COUNT ? "current" : isNextSteps ? "built" : "pending"
+          }
+        />
+      )}
 
       <Box flex="1" minHeight="0" overflowY="auto">
         {error && (
@@ -839,16 +874,16 @@ const Tour = ({
 
         {isNextSteps ? (
           <NextSteps
+            showCleanup={!progress.skipped}
             dropCluster={progress.createdCluster}
-            cleanup={cleanup}
+            cleanup={progress.cleanedUp ? "dropped" : cleanup}
             isCleaningUp={removeDemo.isPending}
             onKeep={() => setCleanup("kept")}
             onCleanup={() =>
-              run("clean_up", removeDemo, progress.createdCluster, () => {
-                setCleanup("dropped");
-                // The tour starts over the next time it is opened.
-                updateProgress({ ...INITIAL_PROGRESS, finished: true });
-              })
+              run("clean_up", removeDemo, progress.createdCluster, () =>
+                // The next steps stay up, now and when the tour is reopened.
+                updateProgress({ cleanedUp: true, finished: true }),
+              )
             }
             onLeave={onClose}
           />
@@ -1046,14 +1081,25 @@ const Tour = ({
         borderTopWidth="1px"
         borderColor={colors.border.primary}
       >
-        <Button
-          variant="secondary"
-          fontSize="14px"
-          onClick={() => goTo(step - 1)}
-          isDisabled={step <= 1 || cleanup === "dropped"}
-        >
-          Back
-        </Button>
+        {hasNoDemo ? (
+          <Button
+            variant="secondary"
+            fontSize="14px"
+            onClick={startDemo}
+            data-testid="quickstart-start-demo"
+          >
+            {progress.skipped ? "Take the demo" : "Run the demo again"}
+          </Button>
+        ) : (
+          <Button
+            variant="secondary"
+            fontSize="14px"
+            onClick={() => goTo(step - 1)}
+            isDisabled={step <= 1}
+          >
+            Back
+          </Button>
+        )}
         <HStack spacing="3.5" flexWrap="wrap">
           {!isNextSteps && !isDone && (
             <Text
@@ -1097,7 +1143,8 @@ const QuickstartContent = ({ onClose }: { onClose: () => void }) => {
         }}
         onSkip={() => {
           tracking.skipped();
-          onClose();
+          // Skipping the demo still leads to its next steps.
+          updateProgress({ step: NEXT_STEPS_SCREEN, skipped: true });
         }}
       />
     );

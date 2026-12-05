@@ -31,6 +31,13 @@ export interface QuickstartProgress {
   /** The user sent a delay of their own in the last step. */
   sentDelay: boolean;
   finished: boolean;
+  /**
+   * The user skipped the demo at the gate. They go straight to the next
+   * steps, with nothing to clean up.
+   */
+  skipped: boolean;
+  /** The user dropped the demo's objects from the next-steps screen. */
+  cleanedUp: boolean;
 }
 
 export const INITIAL_PROGRESS: QuickstartProgress = {
@@ -39,6 +46,8 @@ export const INITIAL_PROGRESS: QuickstartProgress = {
   createdCluster: false,
   sentDelay: false,
   finished: false,
+  skipped: false,
+  cleanedUp: false,
 };
 
 export const quickstartProgressAtom = atomWithStorage<QuickstartProgress>(
@@ -107,6 +116,6 @@ export function useQuickstartTracking() {
 /** A short note on how far along the tour is, e.g. "2 of 5". */
 export function progressLabel(progress: QuickstartProgress) {
   if (progress.finished) return undefined;
-  if (progress.step === 0) return "Start";
+  if (progress.step === 0 || progress.skipped) return "Start";
   return `${Math.min(progress.step, STEP_COUNT)} of ${STEP_COUNT}`;
 }

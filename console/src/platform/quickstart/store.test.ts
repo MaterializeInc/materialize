@@ -24,6 +24,16 @@ describe("progressLabel", () => {
     ).toBe("5 of 5");
   });
 
+  it("still invites a start after the demo was skipped", () => {
+    expect(
+      progressLabel({
+        ...INITIAL_PROGRESS,
+        step: NEXT_STEPS_SCREEN,
+        skipped: true,
+      }),
+    ).toBe("Start");
+  });
+
   it("shows nothing once the tour is finished", () => {
     expect(
       progressLabel({ ...INITIAL_PROGRESS, step: 3, finished: true }),
