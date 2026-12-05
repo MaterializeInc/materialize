@@ -16,6 +16,7 @@ mod correction;
 pub mod correction_v2;
 #[cfg(not(feature = "bench"))]
 pub(crate) mod correction_v2;
+mod first_batch_elision;
 mod materialized_view;
 mod materialized_view_v2;
 mod metric_sink;
