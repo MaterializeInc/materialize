@@ -197,7 +197,17 @@ typeset -A opt_args
 
 if [[ $zsh_eval_context[-1] == eval ]]; then
   # eval/source/. command, register function for later
-  compdef _shtab_mzimage -N mzimage
+  _shtab_mzimage_register() {
+    # `compdef` is defined by `compinit`
+    if (( $+functions[compdef] )); then
+      compdef _shtab_mzimage -N mzimage
+      # drop registration hook (avoid multiple `compdef` calls)
+      add-zsh-hook -d precmd _shtab_mzimage_register
+    fi
+  }
+  # register completer before next prompt
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd _shtab_mzimage_register
 else
   # autoload from fpath, call function directly
   _shtab_mzimage "$@"
