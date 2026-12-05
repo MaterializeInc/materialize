@@ -282,7 +282,7 @@ impl PeekClient {
 
     /// Runs an `EXPLAIN ... FOR PREPARE`, whose statement is `stmt` and whose plan is `plan`.
     pub(super) async fn explain_prepare(
-        &mut self,
+        &self,
         session: &Session,
         catalog: &Arc<Catalog>,
         stmt: &Statement<Raw>,
