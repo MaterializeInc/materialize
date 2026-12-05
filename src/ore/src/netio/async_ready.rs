@@ -16,7 +16,6 @@
 use async_trait::async_trait;
 use tokio::io::{self, Interest, Ready};
 use tokio::net::TcpStream;
-use tokio_openssl::SslStream;
 
 /// Asynchronous IO readiness.
 ///
@@ -34,15 +33,5 @@ pub trait AsyncReady {
 impl AsyncReady for TcpStream {
     async fn ready(&self, interest: Interest) -> io::Result<Ready> {
         self.ready(interest).await
-    }
-}
-
-#[async_trait]
-impl<S> AsyncReady for SslStream<S>
-where
-    S: AsyncReady + Sync,
-{
-    async fn ready(&self, interest: Interest) -> io::Result<Ready> {
-        self.get_ref().ready(interest).await
     }
 }
