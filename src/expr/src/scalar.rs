@@ -355,6 +355,7 @@ impl MirScalarExpr {
     ///  -->
     /// `<func^-1(literal)> = <inner_expr>`
     /// if `func^-1(literal)` doesn't error out, and both `func` and `func^-1` preserve uniqueness.
+    /// It also inverts the integer casts of `exact_integer_cast_preimage`.
     ///
     /// The return value is the `<inner_expr>` and the literal value that we get by applying the
     /// inverse function.
@@ -393,15 +394,60 @@ impl MirScalarExpr {
                     }
                 }
             }
+            if let Some(Some(preimage)) = Self::exact_integer_cast_preimage(expr, literal) {
+                return (*inner_expr.clone(), preimage);
+            }
         }
         (expr.clone(), literal.clone())
+    }
+
+    /// If `expr` is a cast that maps integers injectively into a type with fractional values,
+    /// and neither the cast nor its input can error, returns `Some(Some(i))` for the only integer
+    /// `i` that `expr` maps to `literal`, or `Some(None)` if no integer maps to it. Returns `None`
+    /// for any other `expr`.
+    fn exact_integer_cast_preimage(
+        expr: &MirScalarExpr,
+        literal: &MirScalarExpr,
+    ) -> Option<Option<MirScalarExpr>> {
+        let MirScalarExpr::CallUnary { func, .. } = expr else {
+            return None;
+        };
+        // NOTE: `integer_to_real` and `bigint_to_double` must not be listed. Several integers
+        // share one float there, because float4 is exact only up to 2^24 and float8 up to 2^53.
+        let exact = matches!(
+            func,
+            UnaryFunc::CastInt16ToNumeric(_)
+                | UnaryFunc::CastInt32ToNumeric(_)
+                | UnaryFunc::CastInt64ToNumeric(_)
+                | UnaryFunc::CastInt16ToFloat32(_)
+                | UnaryFunc::CastInt16ToFloat64(_)
+                | UnaryFunc::CastInt32ToFloat64(_)
+        );
+        // Rewriting or dropping the equality would drop the errors of `expr`, such as the
+        // division by zero in `(10 / a)::numeric = 1.5`.
+        if !exact || expr.could_error() {
+            return None;
+        }
+        let temp_storage = &RowArena::new();
+        let eval = |e: &MirScalarExpr| {
+            MirScalarExpr::literal(e.eval(&[], temp_storage), e.typ(&[]).scalar_type)
+        };
+        // The inverse maps every image back to its integer, so it yields the only candidate.
+        let preimage = eval(&literal.clone().call_unary(func.inverse()?));
+        let image = eval(&preimage.clone().call_unary(func.clone()));
+        // Compare datums, not rows: rows tell -0.0 from 0.0, and SQL equality does not.
+        match (image.as_literal(), literal.as_literal()) {
+            (Some(Ok(a)), Some(Ok(b))) if a == b => Some(Some(preimage)),
+            _ => Some(None),
+        }
     }
 
     /// Tries to remove a cast (or other invertible function) in the same way as
     /// `invert_casts_on_expr_eq_literal`, but if calling the inverse function fails on the literal,
     /// then it deems the equality to be impossible. For example if `a` is a smallint column, then
     /// it catches `a::integer = 1000000` to be an always false predicate (where the `::integer`
-    /// could have been inserted implicitly).
+    /// could have been inserted implicitly). Likewise, it catches `a::numeric = 1.5`, see
+    /// `exact_integer_cast_preimage`.
     pub fn impossible_literal_equality_because_types(&self) -> bool {
         if let MirScalarExpr::CallBinary {
             func: BinaryFunc::Eq(_),
@@ -441,6 +487,9 @@ impl MirScalarExpr {
                 {
                     return true;
                 }
+            }
+            if Self::exact_integer_cast_preimage(other_side, literal) == Some(None) {
+                return true;
             }
         }
 
