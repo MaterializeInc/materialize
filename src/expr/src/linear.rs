@@ -994,6 +994,10 @@ impl<E: OptimizableExpr> MapFilterProject<E> {
     /// );
     /// ```
     pub fn optimize(&mut self) {
+        if self.is_identity() {
+            return;
+        }
+
         // Track sizes and iterate as long as they decrease.
         let mut prev_size = None;
         let mut self_size = usize::MAX;
