@@ -411,15 +411,13 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
                 // We must wait for the client to send a request before we can send the error
                 // response. Although this isn't the PG wire protocol, we choose to mirror it by
                 // only sending errors as responses to requests.
-                let _ = ws.recv().await;
+                while let Some(Ok(Message::Ping(_) | Message::Pong(_))) = ws.recv().await {}
                 let err = Error::from(AdapterError::from(timeout));
                 let _ = send_ws_response(&mut ws, WebSocketResponse::Error(err.into())).await;
                 return;
             },
             message = ws.recv() => message,
         };
-
-        client.client.remove_idle_in_transaction_session_timeout();
 
         let msg = match msg {
             Some(Ok(msg)) => msg,
@@ -432,7 +430,9 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
         let req: Result<SqlRequest, Error> = match msg {
             Message::Text(data) => serde_json::from_str(&data).err_into(),
             Message::Binary(data) => serde_json::from_slice(&data).err_into(),
-            // Handled automatically by the server.
+            // Handled automatically by the server. Pings and pongs are not requests, so they
+            // leave the idle-in-transaction timeout running, else a client's keepalive pings
+            // would hold its transaction open forever.
             Message::Ping(_) => {
                 continue;
             }
@@ -443,6 +443,8 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
                 return;
             }
         };
+
+        client.client.remove_idle_in_transaction_session_timeout();
 
         // Figure out if we need to send an error, any notices, but always the ready message.
         let err = match run_ws_request(req, &mut client, &mut ws).await {
@@ -478,6 +480,8 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
             debug!("failed to send response over WebSocket, {err:?}");
             return;
         }
+
+        client.client.add_idle_in_transaction_session_timeout();
     }
 }
 
