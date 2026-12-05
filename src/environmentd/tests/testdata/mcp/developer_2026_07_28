@@ -41,6 +41,16 @@ Mcp-Name: =?base64?cXVlcnlfc3lzdGVtX2NhdGFsb2c=?=
 200 OK
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"[\n  [\"materialize\"]\n]"}],"isError":false,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"materialize-mcp-developer","version":"<VERSION>"}}}}
 
+# A failed tool run is a result with isError, carrying the same result fields.
+mcp-developer
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: query_system_catalog
+{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"CREATE TABLE t (a int)"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+----
+200 OK
+{"jsonrpc":"2.0","id":40,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"materialize-mcp-developer","version":"<VERSION>"}}}}
+
 # Mcp-Name is only required on tools/call.
 mcp-developer
 MCP-Protocol-Version: 2026-07-28

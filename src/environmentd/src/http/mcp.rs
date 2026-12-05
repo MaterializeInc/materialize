@@ -362,6 +362,19 @@ impl McpRequestError {
         }
     }
 
+    /// Whether this is a failed tool run, which `tools/call` answers with an
+    /// `isError` result so the model reads the message and can correct its
+    /// call. The MCP spec keeps JSON-RPC errors for protocol problems, such as
+    /// an unknown tool or malformed params.
+    fn is_tool_error(&self) -> bool {
+        matches!(
+            self,
+            Self::DataProductNotFound(_)
+                | Self::QueryValidationFailed(_)
+                | Self::QueryExecutionFailed(_)
+        )
+    }
+
     fn error_type(&self) -> &'static str {
         match self {
             Self::InvalidJsonRpcVersion => "InvalidRequest",
@@ -843,9 +856,20 @@ const READ_ONLY_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
 #[derive(Debug, Serialize)]
 struct ToolContentResult {
     content: Vec<ContentBlock>,
-    /// Always `false`: tool failures surface as JSON-RPC errors instead.
     #[serde(rename = "isError")]
     is_error: bool,
+}
+
+impl ToolContentResult {
+    fn error(err: McpRequestError) -> McpResult {
+        McpResult::ToolContent(ToolContentResult {
+            content: vec![ContentBlock {
+                content_type: "text".to_string(),
+                text: err.to_string(),
+            }],
+            is_error: true,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1199,6 +1223,7 @@ async fn handle_mcp_request(
     }
 
     let request_id = request.id.clone().unwrap_or(serde_json::Value::Null);
+    let is_tools_call = matches!(request.method, McpMethod::ToolsCall(_));
 
     // The transport leaves header rules for notification POSTs undefined, so
     // only requests are checked. A failed check is transport validation, so it
@@ -1244,14 +1269,18 @@ async fn handle_mcp_request(
                 timeout = ?request_timeout,
                 "MCP request timed out",
             );
-            let response = McpResponse::error(
-                request_id,
-                McpRequestError::QueryExecutionFailed(format!(
-                    "Request timed out after {} seconds.",
-                    request_timeout.as_secs(),
-                ))
-                .into(),
-            );
+            let err = McpRequestError::QueryExecutionFailed(format!(
+                "Request timed out after {} seconds.",
+                request_timeout.as_secs(),
+            ));
+            let response = if is_tools_call {
+                McpResponse::success(
+                    request_id,
+                    ToolContentResult::error(err).into_body(protocol, endpoint_type),
+                )
+            } else {
+                McpResponse::error(request_id, err.into())
+            };
             (response, McpCallStatus::Timeout)
         }
     };
@@ -1354,7 +1383,14 @@ async fn handle_mcp_request_inner(
             ) {
                 warn!(error = %e, method = %request.method, "MCP method execution failed");
             }
-            McpResponse::error(request_id, e.into())
+            if matches!(request.method, McpMethod::ToolsCall(_)) && e.is_tool_error() {
+                McpResponse::success(
+                    request_id,
+                    ToolContentResult::error(e).into_body(protocol, endpoint_type),
+                )
+            } else {
+                McpResponse::error(request_id, e.into())
+            }
         }
     };
 

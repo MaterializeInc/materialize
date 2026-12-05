@@ -88,35 +88,35 @@ mcp-developer
 {"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT * FROM user_table"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":20,"error":{"code":-32602,"message":"Query validation failed: Query references non-system objects: user_table. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":20,"result":{"content":[{"type":"text","text":"Query validation failed: Query references non-system objects: user_table. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed."}],"isError":true}}
 
 # Querying a non-system schema should be rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT * FROM public.my_view"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":21,"error":{"code":-32602,"message":"Query validation failed: Query references non-system objects: public.my_view. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":21,"result":{"content":[{"type":"text","text":"Query validation failed: Query references non-system objects: public.my_view. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed."}],"isError":true}}
 
 # A user table behind TABLE should be rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT name FROM mz_catalog.mz_databases UNION ALL TABLE public.my_view"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":26,"error":{"code":-32602,"message":"Query validation failed: Query references non-system objects: public.my_view. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":26,"result":{"content":[{"type":"text","text":"Query validation failed: Query references non-system objects: public.my_view. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed."}],"isError":true}}
 
 # A CTE only shadows unqualified names, so public.my_view is still checked.
 mcp-developer
 {"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"WITH my_view AS (SELECT 1) SELECT * FROM public.my_view, mz_catalog.mz_databases"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":27,"error":{"code":-32602,"message":"Query validation failed: Query references non-system objects: public.my_view. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":27,"result":{"content":[{"type":"text","text":"Query validation failed: Query references non-system objects: public.my_view. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed."}],"isError":true}}
 
 # An ID-form name resolves by ID, so its name proves nothing.
 mcp-developer
 {"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT * FROM [u1 AS mz_catalog.mz_databases]"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":28,"error":{"code":-32602,"message":"Query validation failed: Query references objects by ID: [u1 AS mz_catalog.mz_databases]. Reference system catalog objects by name.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":28,"result":{"content":[{"type":"text","text":"Query validation failed: Query references objects by ID: [u1 AS mz_catalog.mz_databases]. Reference system catalog objects by name."}],"isError":true}}
 
 # =============================================================================
 # query_system_catalog - DDL rejected
@@ -127,7 +127,7 @@ mcp-developer
 {"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"DROP TABLE mz_tables"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":22,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":22,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # =============================================================================
 # query_system_catalog - multi-statement rejected
@@ -137,7 +137,7 @@ mcp-developer
 {"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT 1; SELECT * FROM mz_tables"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":23,"error":{"code":-32602,"message":"Query validation failed: Only one query allowed at a time. Found 2 statements.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":23,"result":{"content":[{"type":"text","text":"Query validation failed: Only one query allowed at a time. Found 2 statements."}],"isError":true}}
 
 # =============================================================================
 # query_system_catalog - empty query
@@ -147,7 +147,7 @@ mcp-developer
 {"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":""}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":24,"error":{"code":-32602,"message":"Query validation failed: Empty query","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":24,"result":{"content":[{"type":"text","text":"Query validation failed: Empty query"}],"isError":true}}
 
 # =============================================================================
 # query_system_catalog - must reference at least one system table
@@ -158,7 +158,7 @@ mcp-developer
 {"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":25,"error":{"code":-32602,"message":"Query validation failed: Query must reference at least one system catalog table","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":25,"result":{"content":[{"type":"text","text":"Query validation failed: Query must reference at least one system catalog table"}],"isError":true}}
 
 # =============================================================================
 # Agents tools on developer endpoint - wrong endpoint
@@ -261,35 +261,35 @@ mcp-developer
 {"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"INSERT INTO mz_tables VALUES (1)"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":50,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":50,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # UPDATE should be rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"UPDATE mz_tables SET name = 'hacked'"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":51,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":51,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # CREATE should be rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"CREATE TABLE mz_evil (id INT)"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":52,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":52,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # Schema-squatting should be rejected (mz_catalogg is not a valid system schema).
 mcp-developer
 {"jsonrpc":"2.0","id":53,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT * FROM mz_catalogg.fake_table"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":53,"error":{"code":-32602,"message":"Query validation failed: Query references non-system objects: mz_catalogg.fake_table. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":53,"result":{"content":[{"type":"text","text":"Query validation failed: Query references non-system objects: mz_catalogg.fake_table. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed."}],"isError":true}}
 
 # Mixed system and user tables in JOIN should be rejected.
 mcp-developer
 {"jsonrpc":"2.0","id":54,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT * FROM mz_tables t JOIN public.user_data u ON t.id = u.table_id"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":54,"error":{"code":-32602,"message":"Query validation failed: Query references non-system objects: public.user_data. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":54,"result":{"content":[{"type":"text","text":"Query validation failed: Query references non-system objects: public.user_data. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed."}],"isError":true}}
 
 # =============================================================================
 # HTTP method enforcement and Origin validation
@@ -318,7 +318,7 @@ mcp-developer
 {"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"query_system_catalog","arguments":{"sql_query":"SELECT * FROM mz_unsafe.mz_sleep_forever"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":61,"error":{"code":-32602,"message":"Query validation failed: Query references non-system objects: mz_unsafe.mz_sleep_forever. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":61,"result":{"content":[{"type":"text","text":"Query validation failed: Query references non-system objects: mz_unsafe.mz_sleep_forever. Only system catalog objects (mz_*, pg_catalog, information_schema) are allowed."}],"isError":true}}
 
 # =============================================================================
 # Invalid ids
