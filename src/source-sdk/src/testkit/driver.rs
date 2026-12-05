@@ -562,7 +562,11 @@ async fn drive<'r>(
         // A stream that closes right after the progress that stopped the run still closes the
         // source, so the closure takes precedence.
         if stream_done && snapshot_done {
-            return Poll::Ready(SessionEnd::Closed);
+            let ended = lock(core).end_stream();
+            return Poll::Ready(match ended {
+                Ok(()) => SessionEnd::Closed,
+                Err(violation) => SessionEnd::Violation(violation),
+            });
         }
         if stopping {
             return Poll::Ready(SessionEnd::Stopped);
@@ -740,6 +744,15 @@ impl Core {
         }
         self.check_stop();
         Ok(())
+    }
+
+    /// Commits the changes of the last offset, which the end of the stream completes.
+    fn end_stream(&mut self) -> Result<(), Violation> {
+        let last = self.stream_frontier;
+        if self.tables.values().any(|t| t.pending.contains_key(&last)) {
+            self.stream_frontier = last.next();
+        }
+        self.advance()
     }
 
     fn advance(&mut self) -> Result<(), Violation> {

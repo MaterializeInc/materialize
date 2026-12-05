@@ -149,9 +149,9 @@ pub trait SnapshotWriter: Send {
 ///
 /// All changes that share an offset form one atomic unit, which Materialize makes visible
 /// together. They may span several [`changes`](Self::changes) calls. An offset is complete once a
-/// call carries a larger offset or [`progress`](Self::progress) passes it. Offsets passed to
-/// `changes` are valid change offsets (see [`Offset`]), never decrease, and are never below the
-/// last progress frontier.
+/// call carries a larger offset, [`progress`](Self::progress) passes it, or the stream returns
+/// [`StreamEnd::UpstreamClosed`]. Offsets passed to `changes` are valid change offsets (see
+/// [`Offset`]), never decrease, and are never below the last progress frontier.
 ///
 /// The order of changes within an offset is the connector's choice, but it must be deterministic
 /// and must not depend on the order of [`OpenRequest::tables`](crate::OpenRequest::tables). It

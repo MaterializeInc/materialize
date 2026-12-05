@@ -775,6 +775,24 @@ async fn closed_streams_end_the_run() {
 }
 
 #[tokio::test(start_paused = true)] // allow(test-attribute)
+async fn a_closed_stream_completes_its_last_offset() {
+    let tables = vec![upsert_table("t")];
+    let connector = Scripted::new(
+        tables.clone(),
+        empty_snapshot(1),
+        vec![
+            Step::Changes(20, vec![(0, ChangeKind::Upsert(row(1, "a")))]),
+            Step::Close,
+        ],
+    );
+    let mut driver = driver(&connector, &tables, Offset(10));
+    let report = driver.run(Until::Frontier(Offset(100))).await.unwrap();
+    assert!(report.closed);
+    assert_eq!(report.frontier, Offset(21));
+    assert_eq!(driver.contents(TableId(0)), vec![row(1, "a")]);
+}
+
+#[tokio::test(start_paused = true)] // allow(test-attribute)
 async fn internal_errors_stop_the_run() {
     let tables = vec![upsert_table("t")];
     let connector = Scripted::new(
