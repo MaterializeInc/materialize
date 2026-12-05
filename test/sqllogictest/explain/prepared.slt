@@ -71,6 +71,22 @@ Plan cache: the first execution caches this plan if the plan for its values is a
 EOF
 
 query T multiline
+EXPLAIN DECORRELATED PLAN FOR PREPARE lookup AS SELECT v FROM t WHERE k = $1
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    CrossJoin
+      Constant
+        - ()
+      Get materialize.public.t
+
+Target cluster: quickstart
+Index lookups: decided at execution
+Plan cache: the first execution caches this plan if the plan for its values is a fast path, and later executions put their values into it
+
+EOF
+
+query T multiline
 EXPLAIN PREPARE first_rows AS SELECT k FROM t ORDER BY k LIMIT $1
 ----
 Finish order_by=[#0 asc nulls_last] output=[#0]
@@ -158,6 +174,23 @@ Explained Query (fast path):
 
 Used Indexes:
   - materialize.public.t_k (lookup)
+
+Target cluster: quickstart
+Plan cache: miss, so the execution caches the plan with parameters
+
+EOF
+
+# On a miss, the execution runs every stage, so EXPLAIN can show each of them.
+
+query T multiline
+EXPLAIN DECORRELATED PLAN FOR EXECUTE lookup(5)
+----
+Project (#1)
+  Filter (#0{k} = $1)
+    CrossJoin
+      Constant
+        - ()
+      Get materialize.public.t
 
 Target cluster: quickstart
 Plan cache: miss, so the execution caches the plan with parameters
