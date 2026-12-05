@@ -171,6 +171,130 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
+EXPLAIN INDEX "mz_catalog"."mz_functions_ind";
+----
+mz_catalog.mz_functions_ind:
+  →Arrange (#1{oid})
+    →Stream mz_catalog.mz_functions
+
+mz_catalog.mz_functions:
+  →With
+    cte l0 =
+      →Delta Join [%0[#1{schema_name}, #2{name}] » %1:mz_builtin_object_mappings[#0{schema_name}, #1{name}] » %2:mz_schemas[#1{name}]] [%1:mz_builtin_object_mappings[#0{schema_name}] » %0[#1{schema_name}, #2{name}] » %2:mz_schemas[#1{name}]] [%2:mz_schemas[#1{name}] » %1:mz_builtin_object_mappings[#0{schema_name}] » %0[#1{schema_name}, #2{name}]]
+        →Arrange (#1{schema_name}, #2{name})
+          →Constant (639 rows)
+        →Arrange (#0{schema_name}) (#0{schema_name}, #1{name})
+          →Fused with Child Map/Filter/Project
+            Project: #0, #1, #3
+            Filter: (#2{object_type} = "8")
+              →Arranged mz_internal.mz_builtin_object_mappings
+                Key: (#0{schema_name}, #1{name})
+        →Arrange (#1{name})
+          →Fused with Child Map/Filter/Project
+            Project: #1, #3
+            Filter: (#0{database_id}) IS NULL
+              →Arranged mz_catalog.mz_schemas
+                Key: (#2{database_id})
+    cte l1 =
+      →Arrange (#0{name})
+        →Fused with Child Map/Filter/Project
+          Project: #1, #3
+          Filter: (#2{object_type} = "7")
+            →Arranged mz_internal.mz_builtin_object_mappings
+              Key: (#0{schema_name}, #1{name})
+    cte l2 =
+      →Differential Join %1[#0] » %0:l0[#0{oid}]
+        →Arrange (#0{oid})
+          →Stream l0
+        →Non-incremental GroupAggregate
+          Aggregation: array_agg[order_by=[#0 asc nulls_last]](row(array[#2{id}], #1{ordinality}))
+          Key:
+            Project: #0
+          →Differential Join %1:l1[#0{name}] » %0[#1{name}]
+            →Arrange (#1{name})
+              →Constant (937 rows)
+            →Arranged l1
+    cte l3 =
+      →Union
+        →Map/Filter/Project
+          Project: #0..=#7
+          Map: null
+            →Consolidating Union
+              →Negate Diffs
+                →Fused with Child Map/Filter/Project
+                  Project: #0..=#6
+                    →Read l2
+              →Stream l0
+        →Stream l2
+    cte l4 =
+      →Arrange (#2{variadic_argument_type_name})
+        →Fused with Child Map/Filter/Project
+          Filter: (#2{variadic_argument_type_name}) IS NOT NULL
+            →Read l3
+    cte l5 =
+      →Differential Join %1:l1[#0{name}] » %0:l4[#2{variadic_argument_type_name}]
+        →Arranged l4
+        →Arranged l1
+    cte l6 =
+      →Union
+        →Map/Filter/Project
+          Project: #0..=#7
+          Map: null
+            →Consolidating Union
+              →Negate Diffs
+                →Differential Join %1[#0] » %0:l4[#2{variadic_argument_type_name}]
+                  →Arranged l4
+                  →Distinct GroupAggregate
+                    →Fused with Child Map/Filter/Project
+                      Project: #2
+                        →Read l5
+              →Fused with Child Map/Filter/Project
+                Project: #0, #1, #3..=#7
+                  →Read l3
+        →Fused with Child Map/Filter/Project
+          Project: #0, #1, #3..=#8
+            →Read l5
+    cte l7 =
+      →Arrange (#2{return_type_name})
+        →Fused with Child Map/Filter/Project
+          Filter: (#2{return_type_name}) IS NOT NULL
+            →Read l6
+    cte l8 =
+      →Differential Join %1:l1[#0{name}] » %0:l7[#2{return_type_name}]
+        →Arranged l7
+        →Arranged l1
+  →Return
+    →Map/Filter/Project
+      Project: #3, #0, #4, #1, #8, #6, #7, #2, #9
+      Map: coalesce(#5{argument_type_ids}, {}), "s1"
+        →Union
+          →Map/Filter/Project
+            Project: #0..=#7
+            Map: null
+              →Consolidating Union
+                →Negate Diffs
+                  →Differential Join %1[#0] » %0:l7[#2{return_type_name}]
+                    →Arranged l7
+                    →Distinct GroupAggregate
+                      →Fused with Child Map/Filter/Project
+                        Project: #2
+                          →Read l8
+                →Fused with Child Map/Filter/Project
+                  Project: #0, #1, #3..=#7
+                    →Read l6
+          →Fused with Child Map/Filter/Project
+            Project: #0, #1, #3..=#8
+              →Read l8
+
+Used Indexes:
+  - mz_internal.mz_builtin_object_mappings_ind (*** full scan ***)
+  - mz_catalog.mz_schemas_ind (*** full scan ***)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
 EXPLAIN INDEX "mz_catalog"."mz_indexes_ind";
 ----
 mz_catalog.mz_indexes_ind:
@@ -276,16 +400,16 @@ mz_catalog.mz_objects:
         Map: "type", null
           →Arranged mz_catalog.mz_types
             Key: (#2{schema_id})
-      →Read mz_catalog.mz_functions
+      →Fused with Child Map/Filter/Project
+        Project: #1, #0, #2, #3, #9, #8, #10, #11
+        Map: "function", null, null
+          →Arranged mz_catalog.mz_functions
+            Key: (#1{oid})
       →Fused with Child Map/Filter/Project
         Project: #1..=#3, #0, #6, #4, #7, #5
         Map: "secret", null
           →Arranged mz_catalog.mz_secrets
             Key: (#3{name})
-
-Source mz_catalog.mz_functions
-  project=(#0..=#3, #9, #8, #10, #11)
-  map=("function", null, null)
 
 Used Indexes:
   - mz_catalog.mz_indexes_ind (*** full scan ***)
@@ -296,8 +420,71 @@ Used Indexes:
   - mz_catalog.mz_connections_ind (*** full scan ***)
   - mz_catalog.mz_tables_ind (*** full scan ***)
   - mz_catalog.mz_types_ind (*** full scan ***)
+  - mz_catalog.mz_functions_ind (*** full scan ***)
   - mz_catalog.mz_secrets_ind (*** full scan ***)
   - mz_catalog.mz_views_ind (*** full scan ***)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
+EXPLAIN INDEX "mz_catalog"."mz_operators_ind";
+----
+mz_catalog.mz_operators_ind:
+  →Arrange (#0{oid})
+    →Stream mz_catalog.mz_operators
+
+mz_catalog.mz_operators:
+  →With
+    cte l0 =
+      →Arrange (#0{name})
+        →Fused with Child Map/Filter/Project
+          Project: #1, #3
+          Filter: (#2{object_type} = "7")
+            →Arranged mz_internal.mz_builtin_object_mappings
+              Key: (#0{schema_name}, #1{name})
+    cte l1 =
+      →Differential Join %1[#0] » %0[#0{oid}]
+        →Arrange (#0{oid})
+          →Constant (344 rows)
+        →Non-incremental GroupAggregate
+          Aggregation: array_agg[order_by=[#0 asc nulls_last]](row(array[#2{id}], #1{ordinality}))
+          Key:
+            Project: #0
+          →Differential Join %1:l0[#0{name}] » %0[#1{name}]
+            →Arrange (#1{name})
+              →Constant (674 rows)
+            →Arranged l0
+    cte l2 =
+      →Arrange (#2{return_type_name})
+        →Stream l1
+    cte l3 =
+      →Differential Join %1:l0[#0{name}] » %0:l2[#2{return_type_name}]
+        →Arranged l2
+        →Arranged l0
+  →Return
+    →Union
+      →Map/Filter/Project
+        Project: #0..=#3
+        Map: null
+          →Consolidating Union
+            →Negate Diffs
+              →Differential Join %1[#0] » %0:l2[#2{return_type_name}]
+                →Arranged l2
+                →Distinct GroupAggregate
+                  →Fused with Child Map/Filter/Project
+                    Project: #2
+                      →Read l3
+            →Fused with Child Map/Filter/Project
+              Project: #0, #1, #3
+                →Read l1
+      →Fused with Child Map/Filter/Project
+        Project: #0, #1, #3, #4
+          →Read l3
+
+Used Indexes:
+  - mz_internal.mz_builtin_object_mappings_ind (*** full scan ***)
 
 Target cluster: mz_catalog_server
 
@@ -546,19 +733,6 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
-EXPLAIN INDEX "mz_internal"."mz_cluster_auto_scaling_strategies_ind";
-----
-mz_internal.mz_cluster_auto_scaling_strategies_ind:
-  →Arrange (#0{cluster_id})
-    →Stream mz_internal.mz_cluster_auto_scaling_strategies
-
-Source mz_internal.mz_cluster_auto_scaling_strategies
-
-Target cluster: mz_catalog_server
-
-EOF
-
-query T multiline
 EXPLAIN INDEX "mz_internal"."mz_catalog_item_metadata_ind";
 ----
 mz_internal.mz_catalog_item_metadata_ind:
@@ -571,6 +745,19 @@ mz_internal.mz_catalog_item_metadata:
 Source mz_internal.mz_catalog_items
   project=(#0..=#8, #12)
   map=((#11{details} - "definition"))
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
+EXPLAIN INDEX "mz_internal"."mz_cluster_auto_scaling_strategies_ind";
+----
+mz_internal.mz_cluster_auto_scaling_strategies_ind:
+  →Arrange (#0{cluster_id})
+    →Stream mz_internal.mz_cluster_auto_scaling_strategies
+
+Source mz_internal.mz_cluster_auto_scaling_strategies
 
 Target cluster: mz_catalog_server
 
@@ -5077,7 +5264,7 @@ mz_catalog.mz_columns:
           Project: #6, #0..=#3, #7, #4, #5
           Map: null
         →Arrange (#0{schema_name}, #1{relation_name})
-          →Constant (1997 rows)
+          →Constant (2009 rows)
         →Arrange (#1{schema_name}, #2{name})
           →Fused with Child Map/Filter/Project
             Project: #6, #4, #3
@@ -5220,7 +5407,7 @@ mz_catalog.mz_index_columns:
           Project: #3, #0, #1, #4, #2
           Map: null
         →Arrange (#0{name})
-          →Constant (98 rows)
+          →Constant (100 rows)
         →Arrange (#1{name})
           →Fused with Child Map/Filter/Project
             Project: #4, #3
@@ -5290,7 +5477,7 @@ mz_catalog.mz_indexes:
           Project: #2, #0, #1, #3, #4, #7, #5, #6
           Map: "s1"
       →Arrange (#1{name}) (#2{on_schema_name}, #3{on_name})
-        →Constant (84 rows)
+        →Constant (86 rows)
       →Arrange (empty key) (#1{name})
         →Fused with Child Map/Filter/Project
           Project: #4, #3
@@ -5835,7 +6022,7 @@ mz_catalog.mz_tables:
           Project: #3, #0, #4, #1, #5, #2, #6, #6, #6
           Map: "s1", null
       →Arrange (#1{schema_name}, #2{name})
-        →Constant (16 rows)
+        →Constant (13 rows)
       →Arrange (#0{schema_name}) (#0{schema_name}, #1{name})
         →Fused with Child Map/Filter/Project
           Project: #5, #4, #6
@@ -5890,7 +6077,7 @@ mz_catalog.mz_views:
           Project: #5, #0, #6, #1, #2, #8, #3, #4, #7
           Map: "s1"
       →Arrange (#1{schema_name}, #2{name})
-        →Constant (209 rows)
+        →Constant (214 rows)
       →Arrange (#0{schema_name}) (#0{schema_name}, #1{name})
         →Fused with Child Map/Filter/Project
           Project: #5, #4, #6
@@ -6061,7 +6248,7 @@ mz_internal.mz_history_retention_strategies:
           Project: #3, #5
           Map: ("s" || ((#4{data} -> "value") ->> "catalog_id"))
         →Arrange (#2{name}, #0{object_type}, #1{schema_name})
-          →Constant (180 rows)
+          →Constant (179 rows)
         →Arrange (((#0{data} -> "key") ->> "object_name"), ((#0{data} -> "key") ->> "object_type"), ((#0{data} -> "key") ->> "schema_name"))
           →Fused with Child Map/Filter/Project
             Project: #0
@@ -6407,7 +6594,7 @@ mz_internal.mz_object_dependencies:
               Project: #4..=#6, #2
               Filter: case when (#7{ref_kind} = "func") then (#3{object_type} = "8") else case when (#7{ref_kind} = "type") then (#3{object_type} = "7") else ((#3{object_type} != "7") AND (#3{object_type} != "8")) end end
           →Arrange (#0{object_schema}..=#2{object_type}) (#3{ref_schema}, #4{ref_name})
-            →Constant (1140 rows)
+            →Constant (1160 rows)
           →Arrange (#1{schema_name}..=#3{object_type})
             →Fused with Child Map/Filter/Project
               Project: #5, #4, #2, #3
@@ -7943,7 +8130,10 @@ Explained Query:
     cte l0 =
       →Differential Join %1:mz_schemas[#0{id}] » %0:mz_functions[#0{schema_id}]
         →Arrange (#0{schema_id})
-          →Read mz_catalog.mz_functions
+          →Fused with Child Map/Filter/Project
+            Project: #2, #3
+              →Arranged mz_catalog.mz_functions
+                Key: (#1{oid})
         →Arrange (#0{id})
           →Fused with Child Map/Filter/Project
             Project: #1, #0, #3
@@ -7969,12 +8159,10 @@ Explained Query:
                 →Arrange (#0)
                   →Constant (1 row)
 
-Source mz_catalog.mz_functions
-  project=(#2, #3)
-
 Used Indexes:
   - mz_catalog.mz_databases_ind (lookup)
   - mz_catalog.mz_schemas_ind (*** full scan ***)
+  - mz_catalog.mz_functions_ind (*** full scan ***)
 
 Target cluster: mz_catalog_server
 
@@ -8905,6 +9093,21 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
+EXPLAIN SELECT * FROM "mz_catalog"."mz_functions";
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    Project: #1, #0, #2..=#8
+    →Indexed mz_catalog.mz_functions (using mz_catalog.mz_functions_ind)
+
+Used Indexes:
+  - mz_catalog.mz_functions_ind (*** full scan ***)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
 EXPLAIN SELECT * FROM "mz_catalog"."mz_list_types";
 ----
 Explained Query (fast path):
@@ -8948,6 +9151,20 @@ Explained Query (fast path):
 
 Used Indexes:
   - mz_catalog.mz_objects_ind (*** full scan ***)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
+EXPLAIN SELECT * FROM "mz_catalog"."mz_operators";
+----
+Explained Query (fast path):
+  →Map/Filter/Project
+    →Indexed mz_catalog.mz_operators (using mz_catalog.mz_operators_ind)
+
+Used Indexes:
+  - mz_catalog.mz_operators_ind (*** full scan ***)
 
 Target cluster: mz_catalog_server
 
@@ -9104,6 +9321,16 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
+EXPLAIN SELECT * FROM "mz_internal"."mz_aggregates";
+----
+Explained Query (fast path):
+  →Constant (65 rows)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_aws_privatelink_connection_statuses";
 ----
 Explained Query:
@@ -9142,7 +9369,17 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_columns";
 ----
 Explained Query (fast path):
-  →Constant (1997 rows)
+  →Constant (2009 rows)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
+EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_functions";
+----
+Explained Query (fast path):
+  →Constant (639 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9152,7 +9389,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_index_columns";
 ----
 Explained Query (fast path):
-  →Constant (181 rows)
+  →Constant (183 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9162,7 +9399,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_indexes";
 ----
 Explained Query (fast path):
-  →Constant (84 rows)
+  →Constant (86 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9203,6 +9440,16 @@ Target cluster: mz_catalog_server
 EOF
 
 query T multiline
+EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_operators";
+----
+Explained Query (fast path):
+  →Constant (344 rows)
+
+Target cluster: mz_catalog_server
+
+EOF
+
+query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_sources";
 ----
 Explained Query (fast path):
@@ -9216,7 +9463,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_tables";
 ----
 Explained Query (fast path):
-  →Constant (16 rows)
+  →Constant (13 rows)
 
 Target cluster: mz_catalog_server
 
@@ -9236,7 +9483,7 @@ query T multiline
 EXPLAIN SELECT * FROM "mz_internal"."mz_builtin_views";
 ----
 Explained Query (fast path):
-  →Constant (209 rows)
+  →Constant (214 rows)
 
 Target cluster: mz_catalog_server
 
@@ -11201,7 +11448,7 @@ Explained Query:
               Project: #3, #4
               Filter: case when (#2{ref_kind} = "func") then (#5{object_type} = "8") else case when (#2{ref_kind} = "type") then (#5{object_type} = "7") else ((#5{object_type} != "7") AND (#5{object_type} != "8")) end end
           →Unarranged Raw Stream
-            →Constant (1140 rows)
+            →Constant (1160 rows)
           →Arrange (#1{schema_name}..=#3{object_type})
             →Fused with Child Map/Filter/Project
               Project: #5, #4, #2, #3
@@ -18359,12 +18606,8 @@ EOF
 query T multiline
 EXPLAIN SELECT * FROM "pg_catalog"."pg_aggregate";
 ----
-Explained Query:
-  →Read mz_internal.mz_aggregates
-
-Source mz_internal.mz_aggregates
-  project=(#0..=#2, #4, #3, #3, #3, #3, #3, #3, #3, #5..=#7, #7..=#10, #8, #10, #11, #11)
-  map=(0, null, false, false, null, 0, null, null, null)
+Explained Query (fast path):
+  →Constant (65 rows)
 
 Target cluster: mz_catalog_server
 
@@ -20135,9 +20378,9 @@ Explained Query:
         →One-Shot Delta Join [%0:mz_operators » %1:l0[#0{id}] » %2:l0[#0{id}] » %3:l0[#0{id}]]
           →Unarranged Raw Stream
             →Fused with Child Map/Filter/Project
-              Project: #0..=#3
-              Filter: (array_index(#2{argument_type_ids}, 2)) IS NOT NULL AND (2 = #4)
-                →Read mz_catalog.mz_operators
+              Filter: (2 = array_length(#2{argument_type_ids}, 1)) AND (array_index(#2{argument_type_ids}, 1)) IS NOT NULL AND (array_index(#2{argument_type_ids}, 2)) IS NOT NULL AND (#3{return_type_id}) IS NOT NULL
+                →Arranged mz_catalog.mz_operators
+                  Key: (#0{oid})
           →Arranged l0
           →Arranged l0
           →Arranged l0
@@ -20148,19 +20391,15 @@ Explained Query:
               Map: 0
           →Unarranged Raw Stream
             →Fused with Child Map/Filter/Project
-              Project: #0..=#3
-              Filter: (1 = #4)
-                →Read mz_catalog.mz_operators
+              Filter: (1 = array_length(#2{argument_type_ids}, 1)) AND (array_index(#2{argument_type_ids}, 1)) IS NOT NULL AND (#3{return_type_id}) IS NOT NULL
+                →Arranged mz_catalog.mz_operators
+                  Key: (#0{oid})
           →Arranged l0
           →Arranged l0
-
-Source mz_catalog.mz_operators
-  project=(#0..=#4)
-  filter=((array_index(#2{argument_type_ids}, 1)) IS NOT NULL AND (#3{return_type_id}) IS NOT NULL)
-  map=(array_length(#2{argument_type_ids}, 1))
 
 Used Indexes:
   - mz_catalog.mz_types_ind (*** full scan ***)
+  - mz_catalog.mz_operators_ind (*** full scan ***)
 
 Target cluster: mz_catalog_server
 
@@ -20184,7 +20423,11 @@ Explained Query:
     cte l0 =
       →Differential Join %1:mz_schemas[#0{id}] » %0:mz_functions[#1{schema_id}]
         →Arrange (#1{schema_id})
-          →Read mz_catalog.mz_functions
+          →Fused with Child Map/Filter/Project
+            Project: #0, #2, #3, #6, #8
+            Filter: (#6{return_type_id}) IS NOT NULL
+              →Arranged mz_catalog.mz_functions
+                Key: (#1{oid})
         →Arrange (#0{id})
           →Fused with Child Map/Filter/Project
             Project: #1, #2, #0
@@ -20219,15 +20462,12 @@ Explained Query:
               Key: (#2{schema_id})
       →Arranged mz_catalog.mz_roles
 
-Source mz_catalog.mz_functions
-  project=(#1..=#3, #6, #8)
-  filter=((#6{return_type_id}) IS NOT NULL)
-
 Used Indexes:
   - mz_catalog.mz_roles_ind (delta join lookup)
   - mz_catalog.mz_databases_ind (lookup)
   - mz_catalog.mz_schemas_ind (*** full scan ***)
   - mz_catalog.mz_types_ind (*** full scan ***)
+  - mz_catalog.mz_functions_ind (*** full scan ***)
 
 Target cluster: mz_catalog_server
 
