@@ -29,7 +29,7 @@ use mz_catalog::builtin::{
     BUILTIN_CLUSTERS, BUILTIN_PREFIXES, BUILTIN_ROLES, BUILTINS, Builtin, Fingerprint,
     MZ_CATALOG_RAW, RUNTIME_ALTERABLE_FINGERPRINT_SENTINEL,
 };
-use mz_catalog::config::{ClusterReplicaSizeMap, StateConfig};
+use mz_catalog::config::{ClusterReplicaSizeMap, ExpressionCacheMode, StateConfig};
 use mz_catalog::durable::objects::{
     SystemObjectDescription, SystemObjectMapping, SystemObjectUniqueIdentifier,
 };
@@ -39,7 +39,7 @@ use mz_catalog::durable::{
 };
 use mz_catalog::expr_cache::{
     ExpressionCacheConfig, ExpressionCacheHandle, GlobalExpressions, LocalExpressions,
-    latest_item_version,
+    latest_item_version, read_local_expressions,
 };
 use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
@@ -387,12 +387,14 @@ impl Catalog {
         // We wait until after the `pre_item_updates` to open the cache so we can get accurate
         // dyncfgs because the `pre_item_updates` contains `SystemConfiguration` updates.
         let enable_expr_cache_dyncfg = ENABLE_EXPRESSION_CACHE.get(state.system_config().dyncfgs());
-        let expr_cache_enabled = config
-            .enable_expression_cache_override
-            .unwrap_or(enable_expr_cache_dyncfg);
+        let expression_cache_mode = config.expression_cache_mode;
+        let expr_cache_enabled = match expression_cache_mode {
+            ExpressionCacheMode::FeatureFlag => enable_expr_cache_dyncfg,
+            ExpressionCacheMode::ReadOnly => true,
+        };
         let (expr_cache_handle, cached_local_exprs, cached_global_exprs) = if expr_cache_enabled {
             info!(
-                ?config.enable_expression_cache_override,
+                ?expression_cache_mode,
                 ?enable_expr_cache_dyncfg,
                 "using expression cache for startup"
             );
@@ -409,35 +411,42 @@ impl Catalog {
                         .map(|som| (som.unique_identifier.global_id, RelationVersion::root())),
                 )
                 .collect();
-            let dyncfgs = config.persist_client.dyncfgs().clone();
-            let build_version = if config.build_info.is_dev() {
-                // A single dev version can be used for many different builds, so we need to use
-                // the build version that is also enriched with build metadata.
-                config
-                    .build_info
-                    .semver_version_build()
-                    .expect("build ID is not available on your platform!")
+            let shard_id = txn
+                .get_expression_cache_shard()
+                .expect("expression cache shard should exist for opened catalogs");
+            if expression_cache_mode == ExpressionCacheMode::ReadOnly {
+                let cached_local_exprs =
+                    read_local_expressions(&config.persist_client, shard_id, &current_items).await;
+                (None, cached_local_exprs, BTreeMap::new())
             } else {
-                config.build_info.semver_version()
-            };
-            let expr_cache_config = ExpressionCacheConfig {
-                build_version,
-                shard_id: txn
-                    .get_expression_cache_shard()
-                    .expect("expression cache shard should exist for opened catalogs"),
-                persist: config.persist_client,
-                current_items,
-                remove_prior_versions: !config.read_only,
-                compact_shard: config.read_only,
-                dyncfgs,
-            };
-            let (expr_cache_handle, cached_local_exprs, cached_global_exprs) =
-                ExpressionCacheHandle::spawn_expression_cache(expr_cache_config).await;
-            (
-                Some(expr_cache_handle),
-                cached_local_exprs,
-                cached_global_exprs,
-            )
+                let dyncfgs = config.persist_client.dyncfgs().clone();
+                let build_version = if config.build_info.is_dev() {
+                    // A single dev version can be used for many different builds, so we need to
+                    // use the build version that is also enriched with build metadata.
+                    config
+                        .build_info
+                        .semver_version_build()
+                        .expect("build ID is not available on your platform!")
+                } else {
+                    config.build_info.semver_version()
+                };
+                let expr_cache_config = ExpressionCacheConfig {
+                    build_version,
+                    shard_id,
+                    persist: config.persist_client,
+                    current_items,
+                    remove_prior_versions: !config.read_only,
+                    compact_shard: config.read_only,
+                    dyncfgs,
+                };
+                let (expr_cache_handle, cached_local_exprs, cached_global_exprs) =
+                    ExpressionCacheHandle::spawn_expression_cache(expr_cache_config).await;
+                (
+                    Some(expr_cache_handle),
+                    cached_local_exprs,
+                    cached_global_exprs,
+                )
+            }
         } else {
             (None, BTreeMap::new(), BTreeMap::new())
         };

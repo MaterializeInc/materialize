@@ -98,7 +98,9 @@ use mz_catalog::builtin::{
     BUILTINS, BUILTINS_STATIC, MZ_OBJECT_ARRANGEMENT_SIZE_HISTORY, MZ_OBJECT_HYDRATION_HISTORY,
     MZ_REPLICA_HYDRATION_HISTORY, MZ_STORAGE_USAGE_BY_SHARD,
 };
-use mz_catalog::config::{AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap};
+use mz_catalog::config::{
+    AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap, ExpressionCacheMode,
+};
 use mz_catalog::durable::OpenableDurableCatalogState;
 use mz_catalog::expr_cache::{GlobalExpressions, LocalExpressions, latest_item_version};
 use mz_catalog::memory::objects::{
@@ -4867,7 +4869,7 @@ pub fn serve(
                 http_host_name,
                 builtin_item_migration_config,
                 persist_client: persist_client.clone(),
-                enable_expression_cache_override: None,
+                expression_cache_mode: ExpressionCacheMode::FeatureFlag,
                 helm_chart_version,
                 external_login_password_mz_system,
                 license_key: license_key.clone(),

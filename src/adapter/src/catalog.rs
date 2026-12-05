@@ -33,7 +33,8 @@ use mz_catalog::builtin::{
     MZ_CATALOG_SERVER_CLUSTER,
 };
 use mz_catalog::config::{
-    AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap, Config, StateConfig,
+    AwsPrincipalContext, BuiltinItemMigrationConfig, ClusterReplicaSizeMap, Config,
+    ExpressionCacheMode, StateConfig,
 };
 #[cfg(test)]
 use mz_catalog::durable::CatalogError;
@@ -494,7 +495,7 @@ impl Catalog {
             &DUMMY_BUILD_INFO,
             system_parameter_defaults,
             bootstrap_args,
-            None,
+            ExpressionCacheMode::FeatureFlag,
             None,
         )
         .await
@@ -531,7 +532,7 @@ impl Catalog {
             &DUMMY_BUILD_INFO,
             system_parameter_defaults,
             bootstrap_args,
-            None,
+            ExpressionCacheMode::FeatureFlag,
             aws_context,
         )
         .await
@@ -564,7 +565,7 @@ impl Catalog {
             &DUMMY_BUILD_INFO,
             system_parameter_defaults,
             bootstrap_args,
-            None,
+            ExpressionCacheMode::FeatureFlag,
             None,
         )
         .await
@@ -581,7 +582,7 @@ impl Catalog {
         system_parameter_defaults: BTreeMap<String, String>,
         build_info: &'static BuildInfo,
         bootstrap_args: &BootstrapArgs,
-        enable_expression_cache_override: Option<bool>,
+        expression_cache_mode: ExpressionCacheMode,
         aws_context: Option<DebugAwsContext>,
     ) -> Result<Catalog, anyhow::Error> {
         let openable_storage = TestCatalogStateBuilder::new(persist_client.clone())
@@ -603,7 +604,7 @@ impl Catalog {
             build_info,
             system_parameter_defaults,
             bootstrap_args,
-            enable_expression_cache_override,
+            expression_cache_mode,
             aws_context,
         )
         .await
@@ -617,7 +618,7 @@ impl Catalog {
         build_info: &'static BuildInfo,
         system_parameter_defaults: BTreeMap<String, String>,
         bootstrap_args: &BootstrapArgs,
-        enable_expression_cache_override: Option<bool>,
+        expression_cache_mode: ExpressionCacheMode,
         aws_context: Option<DebugAwsContext>,
     ) -> Result<Catalog, anyhow::Error> {
         let metrics_registry = &MetricsRegistry::new();
@@ -714,7 +715,7 @@ impl Catalog {
                     force_migration: None,
                 },
                 persist_client,
-                enable_expression_cache_override,
+                expression_cache_mode,
                 helm_chart_version: None,
                 external_login_password_mz_system: None,
                 license_key: ValidatedLicenseKey::for_tests(),

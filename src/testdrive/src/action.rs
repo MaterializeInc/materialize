@@ -25,7 +25,7 @@ use itertools::Itertools;
 use mz_adapter::catalog::{Catalog, ConnCatalog, DebugAwsContext};
 use mz_adapter::session::Session;
 use mz_build_info::BuildInfo;
-use mz_catalog::config::ClusterReplicaSizeMap;
+use mz_catalog::config::{ClusterReplicaSizeMap, ExpressionCacheMode};
 use mz_catalog::durable::BootstrapArgs;
 use mz_ccsr::SubjectVersion;
 use mz_kafka_util::client::{
@@ -479,7 +479,7 @@ impl State {
         system_parameter_defaults: BTreeMap<String, String>,
         build_info: &'static BuildInfo,
         bootstrap_args: &BootstrapArgs,
-        enable_expression_cache_override: Option<bool>,
+        expression_cache_mode: ExpressionCacheMode,
         f: F,
     ) -> Result<Option<T>, anyhow::Error>
     where
@@ -520,7 +520,7 @@ impl State {
                 system_parameter_defaults,
                 build_info,
                 bootstrap_args,
-                enable_expression_cache_override,
+                expression_cache_mode,
                 Some(aws_context),
             )
             .await?;

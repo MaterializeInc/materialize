@@ -29,7 +29,9 @@ use mz_adapter_types::bootstrap_builtin_cluster_config::{
     SUPPORT_CLUSTER_DEFAULT_REPLICATION_FACTOR, SYSTEM_CLUSTER_DEFAULT_REPLICATION_FACTOR,
 };
 use mz_build_info::{BuildInfo, build_info};
-use mz_catalog::config::{BuiltinItemMigrationConfig, ClusterReplicaSizeMap, StateConfig};
+use mz_catalog::config::{
+    BuiltinItemMigrationConfig, ClusterReplicaSizeMap, ExpressionCacheMode, StateConfig,
+};
 use mz_catalog::durable::debug::{
     AuditLogCollection, ClusterCollection, ClusterIntrospectionSourceIndexCollection,
     ClusterReplicaCollection, ClusterReplicaSizeCollection, ClusterSystemConfigurationCollection,
@@ -720,7 +722,7 @@ async fn upgrade_check(
                 force_migration: None,
             },
             persist_client: persist_client.clone(),
-            enable_expression_cache_override: None,
+            expression_cache_mode: ExpressionCacheMode::FeatureFlag,
             helm_chart_version: None,
             external_login_password_mz_system: None,
             license_key: ValidatedLicenseKey::for_tests(),
