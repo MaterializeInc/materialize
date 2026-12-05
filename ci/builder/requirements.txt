@@ -315,7 +315,7 @@ multidict==7.2.1
     #   yarl
 mypy-boto3-ec2==1.44.16
     # via boto3-stubs
-mypy-boto3-iam==1.44.7
+mypy-boto3-iam==1.44.17
     # via boto3-stubs
 mypy-boto3-kinesis==1.44.5
     # via boto3-stubs
@@ -327,7 +327,7 @@ mypy-boto3-sqs==1.44.0
     # via boto3-stubs
 mypy-boto3-ssm==1.44.8
     # via boto3-stubs
-mypy-boto3-sts==1.44.7
+mypy-boto3-sts==1.44.17
     # via boto3-stubs
 mypy-extensions==1.2.0
     # via black
