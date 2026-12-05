@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 
 use mz_ore::metric;
 use mz_ore::metrics::{ComputedUIntGauge, MakeCollectorOpts, MetricsRegistry};
-use mz_ore::pool::{BackendKind, READ_LATENCY_BUCKETS};
+use mz_ore::pool::{BackendKind, DEPTH_BANDS, READ_LATENCY_BUCKETS};
 
 /// Install the buffer-pool metrics and the columnar chunk work counters into
 /// `registry`. Idempotent. Repeated calls after the first one are no-ops.
@@ -45,6 +45,7 @@ pub fn register(registry: &MetricsRegistry) {
         gauge(registry, metric!(name: "mz_column_pool_direct_extent_inserts_total", help: "Inserts written directly to an extent because resident admission was full."), |s| s.direct_extent_inserts);
         gauge(registry, metric!(name: "mz_column_pool_resident_bytes", help: "Uncompressed bytes resident in the buffer pool."), |s| s.resident_bytes);
         gauge(registry, metric!(name: "mz_column_pool_oversize_bytes", help: "Bytes held by oversize chunks that bypass pool paging."), |s| s.oversize_bytes);
+        gauge(registry, metric!(name: "mz_column_pool_pinned_bytes", help: "Bytes of chunks lent out of their slots for reads in place, resident but not evictable."), |s| s.pinned_bytes);
         gauge(registry, metric!(name: "mz_column_pool_inserts_total", help: "Chunks inserted into the buffer pool."), |s| s.inserts);
         gauge(registry, metric!(name: "mz_column_pool_frees_total", help: "Chunks freed from the buffer pool."), |s| s.frees);
         gauge(registry, metric!(name: "mz_column_pool_writes_elided_total", help: "Backing writes elided: chunks freed while unbacked or while queued for a spill thread, dead before their compression completed."), |s| s.writes_elided);
@@ -83,6 +84,7 @@ pub fn register(registry: &MetricsRegistry) {
         gauge(registry, metric!(name: "mz_column_pool_extent_file_write_errors_total", help: "File store I/O errors, after which demotion writes are disabled."), |s| s.extent_file_write_errors);
         gauge(registry, metric!(name: "mz_column_pool_extent_file_holes_punched_bytes_total", help: "Bytes of free file store slots returned to the filesystem."), |s| s.extent_file_holes_punched_bytes);
         read_latency_gauges(registry);
+        band_gauges(registry);
         backend_gauges(registry);
         let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
             metric!(
@@ -91,7 +93,43 @@ pub fn register(registry: &MetricsRegistry) {
             ),
             || u64::from(crate::pool_config::file_backend_fell_back()),
         );
+        adaptive_gauges(registry);
     });
+}
+
+/// Registers the budget and RSS target last applied to the pool, and the heap
+/// bytes the adaptive budget last read and the room it held back for growth.
+fn adaptive_gauges(registry: &MetricsRegistry) {
+    use crate::pool_config::adaptive::{BUDGET_BYTES, HEAP_BYTES, RESERVE_BYTES, RSS_TARGET_BYTES};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_budget_bytes",
+            help: "The resident-bytes budget last applied to the buffer pool, configured or adaptive.",
+        ),
+        || BUDGET_BYTES.load(Relaxed),
+    );
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_rss_target_bytes",
+            help: "The RSS target last applied to the buffer pool, configured or adaptive.",
+        ),
+        || RSS_TARGET_BYTES.load(Relaxed),
+    );
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_adaptive_heap_bytes",
+            help: "The heap bytes outside the buffer pool that the adaptive budget last read, 0 while the budget is static.",
+        ),
+        || HEAP_BYTES.load(Relaxed),
+    );
+    let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+        metric!(
+            name: "mz_column_pool_adaptive_reserve_bytes",
+            help: "The room the adaptive budget last held back for heap growth, 0 while the budget is static.",
+        ),
+        || RESERVE_BYTES.load(Relaxed),
+    );
 }
 
 /// Registers one computed gauge over a [`mz_ore::pool::PoolStats`] field.
@@ -100,7 +138,7 @@ pub fn register(registry: &MetricsRegistry) {
 fn gauge(
     registry: &MetricsRegistry,
     opts: MakeCollectorOpts,
-    field: fn(&mz_ore::pool::PoolStats) -> u64,
+    field: impl Fn(&mz_ore::pool::PoolStats) -> u64 + Send + Sync + 'static,
 ) {
     let _gauge: ComputedUIntGauge = registry.register_computed_gauge(opts, move || {
         crate::pool_config::global_pool_peek()
@@ -136,6 +174,33 @@ fn read_latency_gauges(registry: &MetricsRegistry) {
                     })
                     .unwrap_or(0)
             },
+        );
+    }
+}
+
+/// Registers the extent traffic split by the chunk's depth band, one gauge per
+/// band and direction. The `depth_band` label is the band's depth, and the
+/// last band, labeled with a `+`, holds every deeper chunk.
+fn band_gauges(registry: &MetricsRegistry) {
+    const LABELS: [&str; DEPTH_BANDS] = ["0", "1", "2", "3+"];
+    for (band, label) in LABELS.into_iter().enumerate() {
+        gauge(
+            registry,
+            metric!(
+                name: "mz_column_pool_band_extent_bytes_written_total",
+                help: "Compressed bytes written into extents by chunks of the labeled depth band.",
+                const_labels: {"depth_band" => label}
+            ),
+            move |s| s.extent_bytes_written_by_band[band],
+        );
+        gauge(
+            registry,
+            metric!(
+                name: "mz_column_pool_band_extent_bytes_read_total",
+                help: "Compressed bytes of extents read back while their chunk was evicted, by the chunk's depth band.",
+                const_labels: {"depth_band" => label}
+            ),
+            move |s| s.extent_bytes_read_by_band[band],
         );
     }
 }
