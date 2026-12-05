@@ -261,10 +261,22 @@ for (const region of REGIONS) {
 
     //// Delete api key
     await context.goto(`${CONSOLE_ADDR}/access`);
-    await page.click(
-      `[aria-label='${apiKeyName}'] [aria-label='Delete app password']`,
+    // The click on the delete button can be swallowed. Under WebKit in CI the
+    // button took focus but the confirmation modal never opened, so verify the
+    // modal opened and retry the click when it didn't.
+    const deleteConfirmationInput = page.locator("[aria-modal] input");
+    await retry(
+      async () => {
+        if (!(await deleteConfirmationInput.isVisible())) {
+          await page.click(
+            `[aria-label='${apiKeyName}'] [aria-label='Delete app password']`,
+          );
+        }
+        await deleteConfirmationInput.waitFor({ timeout: 5_000 });
+      },
+      { retries: 3 },
     );
-    await page.fill("[aria-modal] input", apiKeyName);
+    await deleteConfirmationInput.fill(apiKeyName);
     // Deleting an app password round-trips to Frontegg before the modal closes,
     // which can take longer than the default 5s timeout (observed under WebKit
     // in CI), so give the network call room to complete.
