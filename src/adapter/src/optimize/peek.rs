@@ -244,8 +244,9 @@ impl Optimizer {
 
     /// Builds the dataflow of a peek from the local plan `expr` and optimizes it: with the
     /// fast-path optimizer if `allow_fast_path_optimizer` is set and the plan is a fast path
-    /// before optimization, else with the global optimizer. Returns the dataflow and whether the
-    /// fast-path optimizer was used.
+    /// before optimization, else with the global optimizer. Returns the dataflow, whether the
+    /// fast-path optimizer was used, and whether the dataflow called an unmaterializable function
+    /// before the calls were replaced by their values.
     fn optimize_peek_dataflow(
         &mut self,
         expr: &OptimizedMirRelationExpr,
@@ -255,7 +256,7 @@ impl Optimizer {
         stats: &dyn StatisticsOracle,
         session: &dyn SessionMetadata,
         allow_fast_path_optimizer: bool,
-    ) -> Result<(MirDataflowDescription, bool), OptimizerError> {
+    ) -> Result<(MirDataflowDescription, bool, bool), OptimizerError> {
         // We create a dataflow and optimize it, to determine if we can avoid building it.
         // This can happen if the result optimizes to a constant, or to a `Get` expression
         // around a maintained arrangement.
@@ -307,6 +308,17 @@ impl Optimizer {
             .expect("as_of antichain")
             .into_option()
             .expect("unique as_of element");
+
+        // The views that the statement reads are part of the dataflow by now, so this sees their
+        // calls too.
+        let mut execution_specific = false;
+        for build in df_desc.objects_to_build.iter() {
+            build.plan.0.visit_scalars(&mut |scalar| {
+                scalar.visit_pre(|e| {
+                    execution_specific |= matches!(e, MirScalarExpr::CallUnmaterializable(_))
+                });
+            });
+        }
 
         // Resolve all unmaterializable function calls including mz_now().
         let style = ExprPrepOneShot {
@@ -371,7 +383,7 @@ impl Optimizer {
         // Run global optimization.
         mz_transform::optimize_dataflow(&mut df_desc, &mut transform_ctx, use_fast_path_optimizer)?;
 
-        Ok((df_desc, use_fast_path_optimizer))
+        Ok((df_desc, use_fast_path_optimizer, execution_specific))
     }
 
     pub fn cluster_id(&self) -> ComputeInstanceId {
@@ -466,6 +478,9 @@ pub struct GlobalLirPlan {
     peek_plan: PeekPlan,
     df_meta: DataflowMetainfo,
     typ: SqlRelationType,
+    /// Whether the plan holds the value of an unmaterializable call, of the statement itself
+    /// or of a view that the statement reads. Such a plan is right for its own execution only.
+    execution_specific: bool,
 }
 
 impl Optimize<HirRelationExpr> for Optimizer {
@@ -828,15 +843,16 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
 
         let expr = OptimizedMirRelationExpr(expr);
 
-        let (mut df_desc, used_fast_path_optimizer) = self.optimize_peek_dataflow(
-            &expr,
-            &typ,
-            &mut df_meta,
-            &timestamp_ctx,
-            &*stats,
-            session,
-            true,
-        )?;
+        let (mut df_desc, used_fast_path_optimizer, execution_specific) = self
+            .optimize_peek_dataflow(
+                &expr,
+                &typ,
+                &mut df_meta,
+                &timestamp_ctx,
+                &*stats,
+                session,
+                true,
+            )?;
         let mut fast_path_plan = create_fast_path_plan(
             &mut df_desc,
             self.select_id,
@@ -848,7 +864,7 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
             // The fast-path optimizer has rewritten a plan that was a fast path into one that is
             // not. A plan that runs as a dataflow needs the global optimizer, which works on the
             // local plan, so start over from it.
-            (df_desc, _) = self.optimize_peek_dataflow(
+            (df_desc, _, _) = self.optimize_peek_dataflow(
                 &expr,
                 &typ,
                 &mut df_meta,
@@ -938,6 +954,7 @@ impl<'s> Optimize<LocalMirPlan<Resolved<'s>>> for Optimizer {
             peek_plan,
             df_meta,
             typ,
+            execution_specific,
         })
     }
 }
@@ -953,7 +970,13 @@ impl GlobalLirPlan {
             peek_plan: PeekPlan::FastPath(plan),
             df_meta,
             typ,
+            execution_specific: false,
         }
+    }
+
+    /// Whether the plan is right for its own execution only, see the field.
+    pub(crate) fn is_execution_specific(&self) -> bool {
+        self.execution_specific
     }
 
     /// Returns a reference to the peek plan.

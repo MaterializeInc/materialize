@@ -65,6 +65,31 @@ SELECT now() > '2020-01-01' FROM t WHERE k = 5
 ----
 true
 
+# The same holds for a call inside a view that the statement reads. Its value is put into the
+# plan only after the view is inlined.
+
+statement ok
+CREATE VIEW with_call AS SELECT k, v, current_setting('application_name') AS app FROM t
+
+statement ok
+SET application_name = 'first'
+
+query T
+SELECT app FROM with_call WHERE k = 5
+----
+first
+
+statement ok
+SET application_name = 'second'
+
+query T
+SELECT app FROM with_call WHERE k = 5
+----
+second
+
+statement ok
+RESET application_name
+
 # Parameters: every execution gets the rows for its own values.
 
 statement ok

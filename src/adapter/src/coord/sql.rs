@@ -204,7 +204,11 @@ impl Coordinator {
         if old_state_revision != current_state_revision {
             // What a SELECT's description depends on is the plan cache's key, so every session
             // with that key can take it from there until the catalog changes.
-            let key = stmt.and_then(|stmt| {
+            // The key needs its own copy of the statement, which is not worth making while the
+            // cache is off.
+            let enabled = mz_adapter_types::dyncfgs::ENABLE_PLAN_CACHE
+                .get(catalog.system_config().dyncfgs());
+            let key = stmt.filter(|_| enabled).and_then(|stmt| {
                 PlanCache::key_for(catalog, session, &Arc::new(stmt.clone()), &desc.param_types)
             });
             let cached = key

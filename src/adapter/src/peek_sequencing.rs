@@ -1809,6 +1809,7 @@ impl PeekClient {
             } => {
                 // Continue with normal execution
 
+                let execution_specific = global_lir_plan.is_execution_specific();
                 // The typ here was generated from the HIR SQL type and simply stored in LIR.
                 let (peek_plan, df_meta, typ) = global_lir_plan.unapply();
 
@@ -1834,10 +1835,11 @@ impl PeekClient {
                         (&planned.plan, &peek_plan)
                         && params.expected_types.is_empty()
                         && select_plan.copy_to.is_none()
-                        && !select_plan.source.contains_unmaterializable()
+                        && !execution_specific
                     {
                         // Nothing about the plan depends on this execution if the statement has
-                        // no parameters and no unmaterializable calls.
+                        // no parameters, and neither it nor a view it reads calls an
+                        // unmaterializable function.
                         Some(PlanCacheEntry::FastPath {
                             planned: Arc::clone(&planned),
                             cluster_id: target_cluster_id,

@@ -1137,14 +1137,13 @@ impl MirScalarExpr {
     /// evaluate: an `UnmaterializableFunc`, a parameter, or a call to an
     /// [unbounded](UnaryFunc::is_unbounded) function.
     pub fn contains_unfoldable(&self) -> bool {
-        self.unfoldable_func().is_some() || self.contains_parameter()
-    }
-
-    /// True iff the expression contains a parameter.
-    pub fn contains_parameter(&self) -> bool {
         let mut contains = false;
         Visit::visit_pre(self, &mut |e| {
-            contains |= matches!(e, MirScalarExpr::Parameter(..));
+            contains |= match e {
+                MirScalarExpr::CallUnmaterializable(_) | MirScalarExpr::Parameter(..) => true,
+                MirScalarExpr::CallUnary { func, .. } => func.is_unbounded(),
+                _ => false,
+            };
         });
         contains
     }
