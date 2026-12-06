@@ -75,7 +75,7 @@ mcp-agent
 {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_data_product_details","arguments":{"name":"nonexistent_product"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product"}],"isError":true}}
+{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product. It may not exist, or your role may lack the privileges to read it."}],"isError":true}}
 
 # =============================================================================
 # read_data_product - nonexistent product
@@ -86,7 +86,7 @@ mcp-agent
 {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_data_product","arguments":{"name":"nonexistent_product"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":12,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product"}],"isError":true}}
+{"jsonrpc":"2.0","id":12,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product. It may not exist, or your role may lack the privileges to read it."}],"isError":true}}
 
 # =============================================================================
 # query tool - off for this file

@@ -69,7 +69,7 @@ use tracing::{debug, warn};
 
 use crate::http::AuthedClient;
 use crate::http::mcp_metrics::{McpCallStatus, McpMetrics, ToolCallGuard};
-use crate::http::sql::{SqlRequest, SqlResponse, SqlResult, execute_request};
+use crate::http::sql::{SqlError, SqlRequest, SqlResponse, SqlResult, execute_request};
 
 // To add a tool: a `ToolsCallParams` variant and its `route_name` arm, an entry in
 // `handle_tools_list`, a `handle_tools_call` arm, and a mention in each route's
@@ -335,7 +335,9 @@ enum McpRequestError {
     MethodNotFound(String),
     #[error("Tool not found: {0}")]
     ToolNotFound(String),
-    #[error("Data product not found: {0}")]
+    #[error(
+        "Data product not found: {0}. It may not exist, or your role may lack the privileges to read it."
+    )]
     DataProductNotFound(String),
     #[error("Query validation failed: {0}")]
     QueryValidationFailed(String),
@@ -1983,7 +1985,7 @@ fn select_single_rows(
                 rows = Some(r);
             }
             SqlResult::Err { error, .. } => {
-                return Err(McpRequestError::QueryExecutionFailed(error.message));
+                return Err(McpRequestError::QueryExecutionFailed(sql_error_text(error)));
             }
             SqlResult::Ok { .. } => continue,
         }
@@ -1992,6 +1994,21 @@ fn select_single_rows(
     rows.ok_or_else(|| {
         McpRequestError::QueryExecutionFailed("Query did not return any results".to_string())
     })
+}
+
+/// The error's message with its DETAIL and HINT lines, as psql prints them. The
+/// detail often names what to fix, such as the privilege a role lacks.
+fn sql_error_text(error: SqlError) -> String {
+    let mut text = error.message;
+    if let Some(detail) = error.detail {
+        text.push_str("\nDETAIL: ");
+        text.push_str(&detail);
+    }
+    if let Some(hint) = error.hint {
+        text.push_str("\nHINT: ");
+        text.push_str(&hint);
+    }
+    text
 }
 
 /// Serialize rows to JSON and enforce the response size cap.
@@ -2733,6 +2750,30 @@ mod tests {
         let err = select_single_rows(vec![ok_result(), err_result("boom")]).unwrap_err();
         match err {
             McpRequestError::QueryExecutionFailed(msg) => assert_eq!(msg, "boom"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_select_single_rows_keeps_detail_and_hint() {
+        let error = SqlResult::Err {
+            error: SqlError {
+                message: "permission denied for TABLE \"t\"".to_string(),
+                code: "42501".to_string(),
+                detail: Some("The 'r' role needs SELECT privileges on TABLE \"t\"".to_string()),
+                hint: Some("Ask an administrator.".to_string()),
+                position: None,
+            },
+            notices: vec![],
+        };
+        let err = select_single_rows(vec![error]).unwrap_err();
+        match err {
+            McpRequestError::QueryExecutionFailed(msg) => assert_eq!(
+                msg,
+                "permission denied for TABLE \"t\"\n\
+                 DETAIL: The 'r' role needs SELECT privileges on TABLE \"t\"\n\
+                 HINT: Ask an administrator."
+            ),
             other => panic!("unexpected error: {other:?}"),
         }
     }
