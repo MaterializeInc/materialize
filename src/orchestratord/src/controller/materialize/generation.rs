@@ -45,6 +45,7 @@ use super::matching_image_from_environmentd_image_ref;
 use crate::k8s::{apply_resource, delete_resource, get_resource};
 use crate::tls::issuer_ref_defined;
 use mz_cloud_provider::CloudProvider;
+use mz_cloud_resources::crd::materialize::MetadataStoreTlsProfile;
 use mz_cloud_resources::crd::materialize::v1alpha1::Materialize;
 use mz_cloud_resources::crd::{ManagedResource, recommended_k8s_labels};
 use mz_orchestrator_kubernetes::{
@@ -108,6 +109,17 @@ static V26_50_0: LazyLock<Version> = LazyLock::new(|| Version {
 static V26_54_0: LazyLock<Version> = LazyLock::new(|| Version {
     major: 26,
     minor: 54,
+    patch: 0,
+    pre: Prerelease::new("dev.0").expect("dev.0 is valid prerelease"),
+    build: BuildMetadata::new("").expect("empty string is valid buildmetadata"),
+});
+
+/// Version at which `environmentd` and `clusterd` learned
+/// `--metadata-store-tls-profile`. Older images reject the unknown argument
+/// and fail to start.
+static V26_55_0: LazyLock<Version> = LazyLock::new(|| Version {
+    major: 26,
+    minor: 55,
     patch: 0,
     pre: Prerelease::new("dev.0").expect("dev.0 is valid prerelease"),
     build: BuildMetadata::new("").expect("empty string is valid buildmetadata"),
@@ -997,6 +1009,7 @@ fn create_environmentd_statefulset_object(
         volume_mounts.push(volume_mount);
         args.extend(bundle_args);
     }
+    args.extend(metadata_store_tls_profile_arg(mz)?);
 
     // Add Sentry arguments.
     if let Some(sentry_dsn) = &config.tracing.sentry_dsn {
@@ -1485,6 +1498,27 @@ fn additional_trust_bundle_args(
     Ok(Some((volume, volume_mount, args)))
 }
 
+/// The default profile passes no flag, so it keeps working with images that
+/// predate the flag. `strict` on such an image fails instead of being dropped.
+fn metadata_store_tls_profile_arg(mz: &Materialize) -> Result<Option<String>, anyhow::Error> {
+    let profile = mz.spec.metadata_store_tls_profile.unwrap_or_default();
+    if profile == MetadataStoreTlsProfile::Default {
+        return Ok(None);
+    }
+    if !mz.meets_minimum_version(&V26_55_0) {
+        anyhow::bail!(
+            "metadataStoreTlsProfile requires environmentd v{}.{}.{} or later",
+            V26_55_0.major,
+            V26_55_0.minor,
+            V26_55_0.patch,
+        );
+    }
+    Ok(Some(format!(
+        "--metadata-store-tls-profile={}",
+        profile.as_str()
+    )))
+}
+
 /// Rejects a probe that sets more than one handler (`exec`, `grpc`, `httpGet`,
 /// `tcpSocket`), which Kubernetes would reject when the pod is created.
 ///
@@ -1803,9 +1837,14 @@ mod tests {
 
     use kube::api::ObjectMeta;
     use mz_cloud_resources::crd::materialize::v1alpha1::{Materialize, MaterializeSpec};
-    use mz_cloud_resources::crd::materialize::{AdditionalTrustBundle, TrustBundleKeyRef};
+    use mz_cloud_resources::crd::materialize::{
+        AdditionalTrustBundle, MetadataStoreTlsProfile, TrustBundleKeyRef,
+    };
 
-    use super::{additional_trust_bundle_args, environmentd_probe, validate_probe_handlers};
+    use super::{
+        additional_trust_bundle_args, environmentd_probe, metadata_store_tls_profile_arg,
+        validate_probe_handlers,
+    };
 
     fn base() -> Probe {
         Probe {
@@ -1863,6 +1902,34 @@ mod tests {
                 http_get: Some(http_get),
                 ..base()
             }
+        );
+    }
+
+    #[mz_ore::test]
+    fn metadata_store_tls_profile_arg_requires_supported_version() {
+        let mut mz = Materialize {
+            spec: MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.54.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        assert_eq!(metadata_store_tls_profile_arg(&mz).unwrap(), None);
+        mz.spec.metadata_store_tls_profile = Some(MetadataStoreTlsProfile::Default);
+        assert_eq!(metadata_store_tls_profile_arg(&mz).unwrap(), None);
+
+        mz.spec.metadata_store_tls_profile = Some(MetadataStoreTlsProfile::Strict);
+        let err = metadata_store_tls_profile_arg(&mz).unwrap_err();
+        assert!(
+            err.to_string().contains("v26.55.0"),
+            "unexpected error: {err}"
+        );
+
+        mz.spec.environmentd_image_ref = "materialize/environmentd:v26.55.0-dev.0".to_owned();
+        assert_eq!(
+            metadata_store_tls_profile_arg(&mz).unwrap().as_deref(),
+            Some("--metadata-store-tls-profile=strict")
         );
     }
 

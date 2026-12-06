@@ -9,10 +9,12 @@
 
 //! A tiny utility library for making TLS connectors.
 
+use std::fmt;
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -26,7 +28,7 @@ use openssl::x509::X509;
 use postgres_openssl::MakeTlsConnector;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, InvalidDnsNameError, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
@@ -118,6 +120,73 @@ pub fn make_tls(config: &tokio_postgres::Config) -> Result<MakeTlsConnector, Tls
     Ok(tls_connector)
 }
 
+/// The protocol versions and algorithms a rustls connector offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TlsProfile {
+    /// The aws-lc-rs provider defaults, with TLS 1.2 and 1.3.
+    #[default]
+    Default,
+    /// TLS 1.3 only, preferring AES-256-GCM, with X25519MLKEM768 key exchange
+    /// first and classical P-384 and X25519 as fallbacks. The handshake fails
+    /// against a server without TLS 1.3.
+    Strict,
+}
+
+impl TlsProfile {
+    fn provider_and_versions(
+        self,
+    ) -> (
+        CryptoProvider,
+        &'static [&'static rustls::SupportedProtocolVersion],
+    ) {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        match self {
+            TlsProfile::Default => (provider, rustls::DEFAULT_VERSIONS),
+            TlsProfile::Strict => {
+                use rustls::crypto::aws_lc_rs::kx_group;
+                provider
+                    .cipher_suites
+                    .retain(|s| s.version() == &rustls::version::TLS13);
+                // A stable sort, so the other TLS 1.3 suites keep the provider's order.
+                provider
+                    .cipher_suites
+                    .sort_by_key(|s| s.suite() != rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
+                provider.kx_groups = vec![
+                    kx_group::X25519MLKEM768,
+                    kx_group::SECP384R1,
+                    kx_group::X25519,
+                ];
+                static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] =
+                    &[&rustls::version::TLS13];
+                (provider, TLS13_ONLY)
+            }
+        }
+    }
+}
+
+impl FromStr for TlsProfile {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "default" => Ok(TlsProfile::Default),
+            "strict" => Ok(TlsProfile::Strict),
+            _ => Err(anyhow!(
+                "invalid TLS profile {s:?}, expected \"default\" or \"strict\""
+            )),
+        }
+    }
+}
+
+impl fmt::Display for TlsProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TlsProfile::Default => "default",
+            TlsProfile::Strict => "strict",
+        })
+    }
+}
+
 /// Creates a rustls TLS connector for the given
 /// [`Config`](tokio_postgres::Config), verifying the server as [`make_tls`]
 /// does for each `sslmode`.
@@ -125,7 +194,17 @@ pub fn make_tls(config: &tokio_postgres::Config) -> Result<MakeTlsConnector, Tls
 /// The connector always uses the aws-lc-rs provider, independent of any
 /// process-default rustls provider.
 pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConnect, TlsError> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    make_tls_rustls_with_profile(config, TlsProfile::Default)
+}
+
+/// Like [`make_tls_rustls`], offering only the protocol versions and
+/// algorithms of `profile`.
+pub fn make_tls_rustls_with_profile(
+    config: &tokio_postgres::Config,
+    profile: TlsProfile,
+) -> Result<MakeRustlsConnect, TlsError> {
+    let (provider, versions) = profile.provider_and_versions();
+    let provider = Arc::new(provider);
 
     // See `make_tls` for how each mode maps to peer and hostname verification.
     let (verify_peer, verify_hostname) = match config.get_ssl_mode() {
@@ -185,7 +264,7 @@ pub fn make_tls_rustls(config: &tokio_postgres::Config) -> Result<MakeRustlsConn
     };
 
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(|e| anyhow!("failed to configure TLS protocol versions: {e}"))?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
@@ -700,7 +779,7 @@ mod tests {
     use openssl::nid::Nid;
     use openssl::pkey::Private;
     use openssl::rsa::Rsa;
-    use openssl::ssl::SslAcceptor;
+    use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslVersion};
     use openssl::x509::X509Extension;
     use openssl::x509::X509NameBuilder;
     use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
@@ -828,6 +907,14 @@ mod tests {
     /// `client_ca_pem` is given the server requires a client certificate
     /// signed by that CA, so the "ok" also confirms the client presented one.
     fn run_tls_server(cert_pem: &[u8], key_pem: &[u8], client_ca_pem: Option<&[u8]>) -> SocketAddr {
+        serve_tls(tls_acceptor(cert_pem, key_pem, client_ca_pem).build())
+    }
+
+    fn tls_acceptor(
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        client_ca_pem: Option<&[u8]>,
+    ) -> SslAcceptorBuilder {
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
         let mut chain = X509::stack_from_pem(cert_pem).unwrap().into_iter();
         acceptor.set_certificate(&chain.next().unwrap()).unwrap();
@@ -843,7 +930,10 @@ mod tests {
             }
             acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
         }
-        let acceptor = acceptor.build();
+        acceptor
+    }
+
+    fn serve_tls(acceptor: SslAcceptor) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -966,6 +1056,67 @@ mod tests {
             (SslMode::VerifyFull, Some(&ca), "wrong.example", false),
         ];
         assert_cases_match_openssl(addr, &cases).await;
+    }
+
+    #[mz_ore::test]
+    fn strict_profile_offers_only_tls13_and_cnsa_groups() {
+        let (provider, versions) = TlsProfile::Strict.provider_and_versions();
+        assert_eq!(versions, [&rustls::version::TLS13]);
+        let suites: Vec<_> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(
+            suites.first(),
+            Some(&rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+        assert!(
+            provider
+                .cipher_suites
+                .iter()
+                .all(|s| s.version() == &rustls::version::TLS13),
+            "non-TLS 1.3 suite offered: {suites:?}"
+        );
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            [
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::secp384r1,
+                rustls::NamedGroup::X25519,
+            ]
+        );
+    }
+
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // uses the network and openssl FFI
+    async fn strict_profile_negotiates_tls13_and_refuses_tls12() {
+        let ca = TestCa::new();
+        let (server_cert, server_key) = ca.issue("server", Some("localhost"));
+        let mut config = tokio_postgres::Config::new();
+        config.ssl_mode(SslMode::VerifyFull);
+        config.ssl_root_cert(&ca.cert.to_pem().unwrap());
+
+        let addr = run_tls_server(&server_cert, &server_key, None);
+        let make = make_tls_rustls_with_profile(&config, TlsProfile::Strict).unwrap();
+        let tls = handshake(make, "localhost", addr).await.unwrap();
+        let (_, session) = tls.0.get_ref();
+        assert_eq!(
+            session.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            session.negotiated_cipher_suite().map(|s| s.suite()),
+            Some(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+        assert_server_ok(tls).await;
+
+        let mut tls12_only = tls_acceptor(&server_cert, &server_key, None);
+        tls12_only
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        let addr = serve_tls(tls12_only.build());
+        let default = make_tls_rustls(&config).unwrap();
+        assert_handshake(default, "localhost", addr, true, "default against TLS 1.2").await;
+        let strict = make_tls_rustls_with_profile(&config, TlsProfile::Strict).unwrap();
+        assert_handshake(strict, "localhost", addr, false, "strict against TLS 1.2").await;
     }
 
     /// Certificates made with PostgreSQL's documented `openssl` recipes: a

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::now::NowFn;
 use mz_ore::url::SensitiveUrl;
+use mz_postgres_client::TlsProfile;
 use mz_repr::Timestamp;
 
 use crate::TimestampOracle;
@@ -46,10 +47,11 @@ impl TimestampOracleConfig {
     pub fn from_url(
         url: &SensitiveUrl,
         metrics_registry: &MetricsRegistry,
+        tls_profile: TlsProfile,
     ) -> Result<Self, anyhow::Error> {
         let scheme = url.scheme();
         match scheme {
-            "postgres" | "postgresql" => Ok(Self::new_postgres(url, metrics_registry)),
+            "postgres" | "postgresql" => Ok(Self::new_postgres(url, metrics_registry, tls_profile)),
             _ => {
                 anyhow::bail!(
                     "unsupported timestamp oracle URL scheme: '{}'. \
@@ -61,8 +63,16 @@ impl TimestampOracleConfig {
     }
 
     /// Create a new Postgres-backed timestamp oracle configuration.
-    pub fn new_postgres(url: &SensitiveUrl, metrics_registry: &MetricsRegistry) -> Self {
-        TimestampOracleConfig::Postgres(PostgresTimestampOracleConfig::new(url, metrics_registry))
+    pub fn new_postgres(
+        url: &SensitiveUrl,
+        metrics_registry: &MetricsRegistry,
+        tls_profile: TlsProfile,
+    ) -> Self {
+        TimestampOracleConfig::Postgres(PostgresTimestampOracleConfig::new(
+            url,
+            metrics_registry,
+            tls_profile,
+        ))
     }
 
     /// Returns the metrics for this configuration.

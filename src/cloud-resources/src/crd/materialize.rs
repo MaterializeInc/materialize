@@ -223,6 +223,40 @@ pub struct TrustBundleKeyRef {
     pub key: String,
 }
 
+/// The TLS profile environmentd and clusterd use to connect to the metadata
+/// store.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Deserialize,
+    Serialize,
+    JsonSchema
+)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataStoreTlsProfile {
+    /// TLS 1.2 or 1.3 with the default algorithms.
+    #[default]
+    Default,
+    /// TLS 1.3 only, preferring AES-256-GCM and hybrid post-quantum
+    /// X25519MLKEM768 key exchange. Connections to a metadata store without
+    /// TLS 1.3 fail, and environmentd does not start.
+    Strict,
+}
+
+impl MetadataStoreTlsProfile {
+    /// The value of the `--metadata-store-tls-profile` flag.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MetadataStoreTlsProfile::Default => "default",
+            MetadataStoreTlsProfile::Strict => "strict",
+        }
+    }
+}
+
 pub mod v1alpha1 {
     use super::*;
 
@@ -439,6 +473,12 @@ pub mod v1alpha1 {
         /// next time their pods restart.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub additional_trust_bundle: Option<AdditionalTrustBundle>,
+        /// The TLS profile for connections to the metadata store, from
+        /// environmentd and every clusterd. `strict` requires TLS 1.3 and
+        /// fails closed. Unset means `default`. Requires environmentd
+        /// v26.55.0 or later.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub metadata_store_tls_profile: Option<MetadataStoreTlsProfile>,
 
         /// The configuration for generating an x509 certificate using cert-manager for balancerd
         /// to present to incoming connections.
@@ -1034,6 +1074,7 @@ pub mod v1alpha1 {
                     environment_id: value.spec.environment_id,
                     system_parameter_configmap_name: value.spec.system_parameter_configmap_name,
                     additional_trust_bundle: value.spec.additional_trust_bundle,
+                    metadata_store_tls_profile: value.spec.metadata_store_tls_profile,
                     balancerd_external_certificate_spec: value
                         .spec
                         .balancerd_external_certificate_spec,
@@ -1277,6 +1318,12 @@ pub mod v1alpha1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub metadata_store_tls_profile: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_external_certificate_spec: PartialField,
         #[serde(
             default,
@@ -1398,6 +1445,7 @@ pub mod v1alpha1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                metadata_store_tls_profile,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1438,6 +1486,7 @@ pub mod v1alpha1 {
                 environment_id: present(environment_id),
                 system_parameter_configmap_name: present_opt(system_parameter_configmap_name),
                 additional_trust_bundle: present_opt(additional_trust_bundle),
+                metadata_store_tls_profile: present_opt(metadata_store_tls_profile),
                 balancerd_external_certificate_spec: present_opt(
                     balancerd_external_certificate_spec,
                 ),
@@ -1527,6 +1576,7 @@ pub mod v1alpha1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                metadata_store_tls_profile,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1570,6 +1620,7 @@ pub mod v1alpha1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                metadata_store_tls_profile,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -1822,6 +1873,12 @@ pub mod v1 {
         /// next time their pods restart.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub additional_trust_bundle: Option<AdditionalTrustBundle>,
+        /// The TLS profile for connections to the metadata store, from
+        /// environmentd and every clusterd. `strict` requires TLS 1.3 and
+        /// fails closed. Unset means `default`. Requires environmentd
+        /// v26.55.0 or later.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub metadata_store_tls_profile: Option<MetadataStoreTlsProfile>,
 
         /// The configuration for generating an x509 certificate using cert-manager for balancerd
         /// to present to incoming connections.
@@ -1888,6 +1945,7 @@ pub mod v1 {
                 environment_id: self.spec.environment_id,
                 system_parameter_configmap_name: self.spec.system_parameter_configmap_name.clone(),
                 additional_trust_bundle: self.spec.additional_trust_bundle.clone(),
+                metadata_store_tls_profile: self.spec.metadata_store_tls_profile,
                 balancerd_external_certificate_spec: None,
                 console_external_certificate_spec: None,
                 internal_certificate_spec: self.spec.internal_certificate_spec.clone(),
@@ -2375,6 +2433,7 @@ pub mod v1 {
                     environment_id: value.spec.environment_id,
                     system_parameter_configmap_name: value.spec.system_parameter_configmap_name,
                     additional_trust_bundle: value.spec.additional_trust_bundle,
+                    metadata_store_tls_profile: value.spec.metadata_store_tls_profile,
                     balancerd_external_certificate_spec: value
                         .spec
                         .balancerd_external_certificate_spec,
@@ -2623,6 +2682,12 @@ pub mod v1 {
             with = "double_option",
             skip_serializing_if = "Option::is_none"
         )]
+        pub metadata_store_tls_profile: PartialField,
+        #[serde(
+            default,
+            with = "double_option",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub balancerd_external_certificate_spec: PartialField,
         #[serde(
             default,
@@ -2735,6 +2800,7 @@ pub mod v1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                metadata_store_tls_profile,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -2772,6 +2838,7 @@ pub mod v1 {
                 environment_id: present(environment_id),
                 system_parameter_configmap_name: present_opt(system_parameter_configmap_name),
                 additional_trust_bundle: present_opt(additional_trust_bundle),
+                metadata_store_tls_profile: present_opt(metadata_store_tls_profile),
                 balancerd_external_certificate_spec: present_opt(
                     balancerd_external_certificate_spec,
                 ),
@@ -2862,6 +2929,7 @@ pub mod v1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                metadata_store_tls_profile,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -2908,6 +2976,7 @@ pub mod v1 {
                 environment_id,
                 system_parameter_configmap_name,
                 additional_trust_bundle,
+                metadata_store_tls_profile,
                 balancerd_external_certificate_spec,
                 console_external_certificate_spec,
                 internal_certificate_spec,
@@ -3131,8 +3200,8 @@ mod tests {
     use super::{
         AdditionalTrustBundle, DEFAULT_ROLLOUT_REQUEST_TIMEOUT, FORCE_ROLLOUT_ANNOTATION,
         InitialStatusAnnotations, LAST_KNOWN_ACTIVE_GENERATION_ANNOTATION,
-        LAST_KNOWN_RESOURCE_ID_ANNOTATION, RolloutRequestTimeout, TrustBundleKeyRef,
-        TrustBundleSource,
+        LAST_KNOWN_RESOURCE_ID_ANNOTATION, MetadataStoreTlsProfile, RolloutRequestTimeout,
+        TrustBundleKeyRef, TrustBundleSource,
     };
 
     #[mz_ore::test]
@@ -3416,6 +3485,40 @@ mod tests {
         let v1 = super::convert_v1alpha1_to_v1(subset.clone()).unwrap();
         assert_eq!(v1["spec"], subset["spec"]);
         assert_eq!(super::convert_v1_to_v1alpha1(v1).unwrap(), subset);
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)]
+    fn metadata_store_tls_profile_triggers_rollout_and_survives_conversion() {
+        let mut mz = super::v1::Materialize {
+            spec: super::v1::MaterializeSpec {
+                environmentd_image_ref: "materialize/environmentd:v26.0.0".to_owned(),
+                ..Default::default()
+            },
+            metadata: ObjectMeta::default(),
+            status: None,
+        };
+        let hash = mz.generate_rollout_hash();
+        // Omitting the unset field preserves hashes calculated by older operators.
+        let spec = serde_json::to_value(&mz.spec).unwrap();
+        assert!(spec.get("metadataStoreTlsProfile").is_none());
+
+        mz.spec.metadata_store_tls_profile = Some(MetadataStoreTlsProfile::Strict);
+        assert_ne!(mz.generate_rollout_hash(), hash);
+        let spec = serde_json::to_value(&mz.spec).unwrap();
+        assert_eq!(spec["metadataStoreTlsProfile"], "strict");
+
+        let alpha = Materialize::from(mz.clone());
+        assert_eq!(
+            alpha.spec.metadata_store_tls_profile,
+            mz.spec.metadata_store_tls_profile
+        );
+        assert_eq!(
+            super::v1::Materialize::from(alpha)
+                .spec
+                .metadata_store_tls_profile,
+            mz.spec.metadata_store_tls_profile
+        );
     }
 
     #[mz_ore::test]
