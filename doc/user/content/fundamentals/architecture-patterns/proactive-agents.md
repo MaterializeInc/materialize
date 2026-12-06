@@ -157,35 +157,18 @@ CREATE SINK shipment_exceptions_sink
 
 With `ENVELOPE UPSERT`, an exception that opens produces a message with a value,
 and an exception that clears produces a tombstone, a message with a null value.
-Each message carries a `materialize-timestamp` header with the logical time of
-the change. See [Kafka sink headers](/sql/create-sink/kafka/#headers).
 
 ## Act on each exception
 
-For each message, the agent:
+For each message with a value, the agent:
 
-1. Reads the `materialize-timestamp` header.
-1. Reads the context `AS OF` that timestamp.
+1. Reads the shipment's context from the indexed view.
 1. Decides on an action, with an LLM or with rules.
 1. Writes the action to the system of record.
 
 ```mzsql
-SELECT c.*
-FROM shipment_exceptions e
-JOIN shipment_context c USING (shipment_id)
-WHERE e.shipment_id = $1 AND e.exception_type = $2
-AS OF <materialize-timestamp>;
+SELECT * FROM shipment_context WHERE shipment_id = $1;
 ```
-
-`AS OF` is required for correctness. A sink can emit a change at a timestamp
-later than the one Materialize picks for a query issued right after it, even
-under [strict serializable](/serve-results/isolation-level/) isolation. A query
-without `AS OF` can miss the exception the message announced. If Materialize
-has already compacted the timestamp, for example after the agent was paused,
-the query fails, and you can rerun it without `AS OF`.
-
-Joining with `shipment_exceptions` also skips exceptions that have already
-cleared, for example when the consumer replays messages after a restart.
 
 The agent acts in the system of record, not in Materialize. In the example, it
 switches carriers for a late shipment to a premium customer, quarantines a
@@ -196,8 +179,8 @@ emits a tombstone for it.
 ## Production considerations
 
 - **Delivery is at least once.** Commit Kafka offsets after the action
-  succeeds, and make actions idempotent. Rechecking the exception before acting
-  handles most replays.
+  succeeds, and make actions idempotent, because the consumer can replay
+  messages after a restart.
 - **Constrain the LLM.** Give the model a fixed list of actions per exception
   type and enforce it with [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).
   Fall back to rules if the model call fails.

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 20 1280 545" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" role="img" aria-labelledby="t">
-  <title id="t">Proactive agents architecture: Postgres tables flow through CDC into Materialize source tables, views and a materialized view, and an index. A Kafka sink pushes exceptions to a topic. The agent consumes the topic, reads context from the index AS OF the event timestamp, and writes its action back to Postgres.</title>
+  <title id="t">Proactive agents architecture: Postgres tables flow through CDC into Materialize source tables, views and a materialized view, and an index. A Kafka sink pushes exceptions to a topic. The agent consumes the topic, reads context from the index, and writes its action back to Postgres.</title>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" fill="#c9c4dc"/>
@@ -100,7 +100,7 @@
 
   <!-- Read context -->
   <path d="M1066 290 H829" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
-  <text x="947" y="280" fill="#c9c4dc" font-size="13" text-anchor="middle">SELECT ... AS OF &lt;ts&gt;</text>
+  <text x="947" y="280" fill="#c9c4dc" font-size="13" text-anchor="middle">SELECT ... WHERE shipment_id = $1</text>
 
   <!-- Act -->
   <path d="M1155 250 V60 H120 V192" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
