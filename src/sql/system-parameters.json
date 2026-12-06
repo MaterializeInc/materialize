@@ -1553,6 +1553,15 @@
       "dyncfg": false
     },
     {
+      "name": "enable_plan_cache",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether to cache the plans of repeated SELECT statements that run as fast-path peeks.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "enable_postgres_source_failover",
       "typeName": "boolean",
       "default": "off",
@@ -3842,6 +3851,33 @@
       "typeName": "duration",
       "default": "0 s",
       "description": "The server-side statement timeout to set on Postgres/CRDB connections used by the Postgres/CRDB timestamp oracle. A value of zero leaves the statement timeout unset.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "plan_cache_lookup_templates",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether the plan cache turns an index lookup by parameter values into a template that an execution only fills in, instead of optimizing the statement's local plan at every execution.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "plan_cache_max_entries",
+      "typeName": "unsigned integer",
+      "default": "10000",
+      "description": "The maximum number of statements whose plans the plan cache keeps.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "plan_cache_serve_slow_path",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether the plan cache keeps serving a statement with parameters after one of its executions did not run as a fast-path peek.",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": true

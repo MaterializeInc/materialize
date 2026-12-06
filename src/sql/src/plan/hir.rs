@@ -2444,15 +2444,14 @@ impl HirRelationExpr {
         #[allow(deprecated)]
         self.visit_scalar_expressions(0, &mut |e: &HirScalarExpr, _: usize| {
             #[allow(deprecated)]
-            let _ = e.visit_recursively(
-                0,
-                &mut |_depth: usize, expr: &HirScalarExpr| -> Result<(), ()> {
-                    if let HirScalarExpr::Parameter(n, _) = expr {
-                        parameters.insert(*n);
-                    }
-                    Ok(())
-                },
-            );
+            let _ = e.visit_recursively(0, &mut |_depth: usize,
+                                                 expr: &HirScalarExpr|
+             -> Result<(), ()> {
+                if let HirScalarExpr::Parameter(n, _) = expr {
+                    parameters.insert(*n);
+                }
+                Ok(())
+            });
             Ok::<(), PlanError>(())
         })?;
         Ok(parameters)
@@ -3675,7 +3674,8 @@ impl HirScalarExpr {
                     None => return Err(PlanError::UnknownParameter(*n)),
                     Some(datum) => datum,
                 };
-                let literal = Self::parameter_literal(*n, name, datum, &params.execute_types[*n - 1]);
+                let literal =
+                    Self::parameter_literal(*n, name, datum, &params.execute_types[*n - 1]);
 
                 let qcx = QueryContext::root(scx, lifetime);
                 let ecx = execute_expr_context(&qcx);

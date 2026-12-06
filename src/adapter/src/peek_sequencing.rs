@@ -614,10 +614,10 @@ impl PeekClient {
                     &conn_catalog,
                     target_conn_role,
                     session,
-                    &plan,
+                    plan,
                     None,
-                    &resolved_ids,
-                    &sql_impl_ids,
+                    resolved_ids,
+                    sql_impl_ids,
                 )?;
 
                 // RBAC passed. Delegate execution to the Coordinator.
@@ -781,7 +781,7 @@ impl PeekClient {
                 None => coord::catalog_serving::auto_run_on_catalog_server(
                     &conn_catalog,
                     session,
-                    &plan,
+                    plan,
                 ),
             };
             let cluster = catalog.resolve_target_cluster(target_cluster, session)?;
@@ -796,7 +796,7 @@ impl PeekClient {
         coord::catalog_serving::check_cluster_restrictions(
             target_cluster_name.as_str(),
             &conn_catalog,
-            &plan,
+            plan,
         )?;
 
         rbac::check_plan(
@@ -805,14 +805,14 @@ impl PeekClient {
             // early, so no target connection role is needed for the remaining plan types here.
             None,
             session,
-            &plan,
+            plan,
             Some(target_cluster_id),
-            &resolved_ids,
-            &sql_impl_ids,
+            resolved_ids,
+            sql_impl_ids,
         )?;
 
         if let Some(wait_future) =
-            coord::appends::waiting_on_startup_appends(&*catalog, session, &plan)
+            coord::appends::waiting_on_startup_appends(&*catalog, session, plan)
         {
             wait_future.await;
         }
@@ -1206,8 +1206,7 @@ impl PeekClient {
             _ => None,
         };
         let plan_cache_hit = cached_fast_path.is_some() || cached_local_plan.is_some();
-        let lookup_templates =
-            PLAN_CACHE_LOOKUP_TEMPLATES.get(catalog.system_config().dyncfgs());
+        let lookup_templates = PLAN_CACHE_LOOKUP_TEMPLATES.get(catalog.system_config().dyncfgs());
         // The plan of a statement with parameters whose cached lookup template these values fit.
         let cached_fast_path = match (cached_fast_path, cached.as_deref()) {
             (Some(cached_fast_path), _) => Some(cached_fast_path),
@@ -1277,8 +1276,7 @@ impl PeekClient {
                         ),
                         optimization_finished_at: (catalog.config().now)(),
                         plan_insights_optimizer_trace: None,
-                        finishing: bound_finishing
-                            .unwrap_or_else(|| select_plan.finishing.clone()),
+                        finishing: bound_finishing.unwrap_or_else(|| select_plan.finishing.clone()),
                         copy_to: select_plan.copy_to.clone(),
                         insights_ctx: None,
                     };

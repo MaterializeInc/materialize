@@ -143,9 +143,11 @@ impl PlanCache {
             // A name may resolve to one of the connection's temporary objects.
             && !catalog.state().has_temporary_namespace(session.conn_id());
         cacheable.then(|| {
-            catalog
-                .for_session(session)
-                .plan_cache_key(session, Arc::clone(stmt), param_types.to_vec())
+            catalog.for_session(session).plan_cache_key(
+                session,
+                Arc::clone(stmt),
+                param_types.to_vec(),
+            )
         })
     }
 

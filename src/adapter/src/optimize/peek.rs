@@ -204,11 +204,9 @@ impl Optimizer {
         // execution runs the plan that its later ones run.
         let new_lookup_template = match &new_local_mir_plan {
             Some(plan) if lookup_templates => {
-                let indexes = DataflowBuilder::new(
-                    self.catalog.state(),
-                    self.compute_instance.clone(),
-                )
-                .with_config(&self.config);
+                let indexes =
+                    DataflowBuilder::new(self.catalog.state(), self.compute_instance.clone())
+                        .with_config(&self.config);
                 plan.lookup_template(&indexes)
             }
             _ => None,
@@ -771,7 +769,11 @@ impl LocalMirPlan<Unresolved> {
             if index_key.is_empty() {
                 continue;
             }
-            match index_key.iter().map(required_value).collect::<Option<Vec<_>>>() {
+            match index_key
+                .iter()
+                .map(required_value)
+                .collect::<Option<Vec<_>>>()
+            {
                 Some(key) => usable.push((index_id, index_key.to_vec(), key)),
                 // With the values written in, `LiteralConstraints` can also use an index through
                 // a cast that it inverts or through a disjunction. It may do so if the
