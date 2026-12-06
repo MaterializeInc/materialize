@@ -3069,7 +3069,10 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
         finally:
             if port_forward_process:
                 os.killpg(os.getpgid(port_forward_process.pid), signal.SIGTERM)
-        if len(downtimes) == 1:
+        assert not connect_port_forward, "SELECT 1 still failing at the end"
+        # A fast handover can leave no upgrade entry. run() still checks that
+        # the rollout completed.
+        while len(downtimes) < 2:
             downtimes.insert(0, 0)
 
     definition = setup(c, args)
