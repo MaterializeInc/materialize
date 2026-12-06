@@ -325,6 +325,43 @@ class KafkaSinkDisruption:
 
 
 @dataclass
+class KafkaSinkRestartBackoff(KafkaSinkDisruption):
+    """Checks how the delay between restarts of a sink that keeps halting develops."""
+
+    max_delay: str
+    expect_backoff: bool
+
+    def populate(self, c: Composition) -> None:
+        c.testdrive(dedent(f"""
+                $ postgres-execute connection=mz_system
+                ALTER SYSTEM SET storage_suspend_and_restart_delay = '1s';
+                ALTER SYSTEM SET storage_suspend_and_restart_max_delay = '{self.max_delay}';
+                """))
+        super().populate(c)
+
+    def assert_error(self, c: Composition, error: str) -> None:
+        super().assert_error(c, error)
+        # Each restart reports `stalled` once it hits the missing topic again, so the time
+        # between two such reports is one restart delay plus the time the sink takes to fail.
+        expected = (
+            "max(gap) >= INTERVAL '10s'"
+            if self.expect_backoff
+            else "count(*) >= 8 AND max(gap) < INTERVAL '10s'"
+        )
+        c.testdrive(dedent(f"""
+                $ set-sql-timeout duration=240s
+                > SELECT {expected}
+                  FROM (
+                    SELECT occurred_at - lag(occurred_at) OVER (ORDER BY occurred_at) AS gap
+                    FROM mz_internal.mz_sink_status_history
+                    JOIN mz_sinks ON mz_sinks.id = sink_id
+                    WHERE name = 'sink1' AND status = 'stalled'
+                  )
+                true
+                """))
+
+
+@dataclass
 class PgDisruption:
     name: str
     breakage: Callable
@@ -440,6 +477,24 @@ disruptions: list[Disruption] = [
         fixage=lambda c, seed: c.exec(
             "redpanda", "rpk", "topic", "create", f"testdrive-sink-topic-{seed}"
         ),
+    ),
+    KafkaSinkRestartBackoff(
+        name="delete-sink-topic-restart-backoff",
+        breakage=lambda c, seed: delete_sink_topic(c, seed),
+        expected_error="topic testdrive-sink-topic-\\d+ does not exist",
+        fixage=lambda c, seed: c.exec(
+            "redpanda", "rpk", "topic", "create", f"testdrive-sink-topic-{seed}"
+        ),
+        max_delay="16s",
+        expect_backoff=True,
+    ),
+    KafkaSinkRestartBackoff(
+        name="delete-sink-topic-restart-backoff-disabled",
+        breakage=lambda c, seed: delete_sink_topic(c, seed),
+        expected_error="topic testdrive-sink-topic-\\d+ does not exist",
+        fixage=None,
+        max_delay="0s",
+        expect_backoff=False,
     ),
     KafkaDisruption(
         name="delete-source-topic",
