@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use fail::fail_point;
 use itertools::Itertools;
 use mz_adapter_types::compaction::CompactionWindow;
@@ -45,6 +46,7 @@ use mz_ore::collections::CollectionExt;
 use mz_ore::error::ErrorExt;
 use mz_ore::future::InTask;
 use mz_ore::instrument;
+use mz_ore::now::to_datetime;
 use mz_ore::retry::Retry;
 use mz_ore::task;
 use mz_repr::{CatalogItemId, GlobalId, RelationVersion, RelationVersionSelector};
@@ -59,12 +61,12 @@ use mz_storage_types::sources::{
 use tracing::{Instrument, info_span, warn};
 
 use crate::active_compute_sink::ActiveComputeSinkRetireReason;
-use crate::coord::Coordinator;
 use crate::coord::catalog_implications::parsed_state_updates::{
     ParsedStateUpdate, ParsedStateUpdateKind,
 };
 use crate::coord::peek::DroppedDependency;
 use crate::coord::timeline::TimelineState;
+use crate::coord::{ClusterReplicaStatuses, Coordinator};
 use crate::statement_logging::StatementLoggingId;
 use crate::{AdapterError, CollectionIdBundle, ExecuteContext, ResultExt};
 
@@ -237,6 +239,12 @@ impl Coordinator {
         replica_scoped_config_changed: bool,
         system_config_changed: bool,
     ) -> Result<(), AdapterError> {
+        self.cluster_replica_statuses.apply_implications(
+            &cluster_commands,
+            &cluster_replica_commands,
+            to_datetime((self.catalog.config().now)()),
+        );
+
         // Re-run the `SystemVars` callbacks against the committed values.
         // Deriving this from the committed diff, rather than the input ops, is
         // what makes it also fire on a follower `environmentd` that only
@@ -1714,6 +1722,45 @@ impl Coordinator {
     }
 }
 
+impl ClusterReplicaStatuses {
+    fn apply_implications(
+        &mut self,
+        clusters: &[(ClusterId, CatalogImplication)],
+        replicas: &[((ClusterId, ReplicaId), CatalogImplication)],
+        now: DateTime<Utc>,
+    ) {
+        // Initialize parents before replicas, and remove parents only after
+        // their replicas. Alterations retain observed statuses and timestamps.
+        for (id, implication) in clusters {
+            if let CatalogImplication::Cluster(CatalogImplicationKind::Added(_)) = implication {
+                self.initialize_cluster_statuses(*id);
+            }
+        }
+        for ((cluster_id, replica_id), implication) in replicas {
+            match implication {
+                CatalogImplication::ClusterReplica(CatalogImplicationKind::Added(replica)) => {
+                    self.initialize_cluster_replica_statuses(
+                        *cluster_id,
+                        *replica_id,
+                        replica.config.location.num_processes(),
+                        now,
+                    );
+                }
+                CatalogImplication::ClusterReplica(CatalogImplicationKind::Dropped(_, _)) => {
+                    self.remove_cluster_replica_statuses(cluster_id, replica_id);
+                }
+                _ => {}
+            }
+        }
+        for (id, implication) in clusters {
+            if let CatalogImplication::Cluster(CatalogImplicationKind::Dropped(_, _)) = implication
+            {
+                self.remove_cluster_statuses(id);
+            }
+        }
+    }
+}
+
 /// A state machine for building catalog implications from catalog updates.
 ///
 /// Once all [ParsedStateUpdate] of a timestamp are ingested this is a command
@@ -2026,6 +2073,205 @@ mod tests {
     use mz_repr::{GlobalId, RelationDesc, RelationVersion, VersionedRelationDesc};
     use mz_sql::names::{FullItemName, RawDatabaseSpecifier, ResolvedIds};
     use std::collections::BTreeMap;
+
+    fn status_test_cluster(id: ClusterId) -> Cluster {
+        mz_catalog::durable::objects::Cluster {
+            id,
+            name: "cluster".into(),
+            owner_id: mz_repr::role_id::RoleId::User(1),
+            privileges: vec![],
+            config: mz_catalog::durable::objects::ClusterConfig {
+                variant: mz_catalog::durable::objects::ClusterVariant::Unmanaged,
+                workload_class: None,
+                query_policy: None,
+            },
+        }
+        .into()
+    }
+
+    fn status_test_replica(cluster_id: ClusterId, id: u64, processes: usize) -> ClusterReplica {
+        ClusterReplica {
+            cluster_id,
+            replica_id: ReplicaId::User(id),
+            name: "replica".into(),
+            owner_id: mz_repr::role_id::RoleId::User(1),
+            config: ReplicaConfig {
+                location: mz_controller::clusters::ReplicaLocation::Unmanaged(
+                    mz_controller::clusters::UnmanagedReplicaLocation {
+                        storagectl_addrs: (0..processes)
+                            .map(|p| format!("storage-{p}:2100"))
+                            .collect(),
+                        computectl_addrs: (0..processes)
+                            .map(|p| format!("compute-{p}:2100"))
+                            .collect(),
+                    },
+                ),
+                compute: mz_compute_types::config::ComputeReplicaConfig {
+                    logging: Default::default(),
+                    arrangement_compression: false,
+                },
+            },
+        }
+    }
+
+    #[mz_ore::test]
+    fn cluster_status_implications_create_replace_and_drop() {
+        use CatalogImplicationKind::{Added, Dropped};
+        use mz_controller::clusters::ClusterStatus;
+        use mz_orchestrator::OfflineReason;
+
+        let cluster_id = ClusterId::user(1).expect("valid cluster ID");
+        let empty_cluster_id = ClusterId::user(2).expect("valid cluster ID");
+        let cluster = status_test_cluster(cluster_id);
+        let empty_cluster = status_test_cluster(empty_cluster_id);
+        let old = status_test_replica(cluster_id, 1, 2);
+        let new = status_test_replica(cluster_id, 2, 3);
+        let now = to_datetime(1000);
+        for reverse in [false, true] {
+            let mut statuses = ClusterReplicaStatuses::new();
+            statuses.apply_implications(
+                &[
+                    (
+                        cluster_id,
+                        CatalogImplication::Cluster(Added(cluster.clone())),
+                    ),
+                    (
+                        empty_cluster_id,
+                        CatalogImplication::Cluster(Added(empty_cluster.clone())),
+                    ),
+                ],
+                &[(
+                    (cluster_id, old.replica_id),
+                    CatalogImplication::ClusterReplica(Added(old.clone())),
+                )],
+                now,
+            );
+            assert!(statuses.0[&empty_cluster_id].is_empty());
+            let processes = statuses.get_cluster_replica_statuses(cluster_id, old.replica_id);
+            assert_eq!(processes.keys().copied().collect_vec(), vec![0, 1]);
+            for process in processes.values() {
+                assert_eq!(
+                    process.status,
+                    ClusterStatus::Offline(Some(OfflineReason::Initializing))
+                );
+                assert_eq!(process.restart_count, 0);
+                assert_eq!(process.time, now);
+            }
+
+            let mut replacement = vec![
+                (
+                    (cluster_id, old.replica_id),
+                    CatalogImplication::ClusterReplica(Dropped(old.clone(), old.name.clone())),
+                ),
+                (
+                    (cluster_id, new.replica_id),
+                    CatalogImplication::ClusterReplica(Added(new.clone())),
+                ),
+            ];
+            if reverse {
+                replacement.reverse();
+            }
+            statuses.apply_implications(&[], &replacement, to_datetime(2000));
+            assert!(
+                statuses
+                    .try_get_cluster_replica_statuses(cluster_id, old.replica_id)
+                    .is_none()
+            );
+            let processes = statuses.get_cluster_replica_statuses(cluster_id, new.replica_id);
+            assert_eq!(processes.keys().copied().collect_vec(), vec![0, 1, 2]);
+            assert!(processes.values().all(|p| p.time == to_datetime(2000)));
+
+            statuses.apply_implications(
+                &[
+                    (
+                        cluster_id,
+                        CatalogImplication::Cluster(Dropped(cluster.clone(), cluster.name.clone())),
+                    ),
+                    (
+                        empty_cluster_id,
+                        CatalogImplication::Cluster(Dropped(
+                            empty_cluster.clone(),
+                            empty_cluster.name.clone(),
+                        )),
+                    ),
+                ],
+                &[(
+                    (cluster_id, new.replica_id),
+                    CatalogImplication::ClusterReplica(Dropped(new.clone(), new.name.clone())),
+                )],
+                to_datetime(3000),
+            );
+            assert!(statuses.0.is_empty());
+        }
+    }
+
+    #[mz_ore::test]
+    fn cluster_status_implications_preserve_observations_on_alteration() {
+        use CatalogImplicationKind::Added;
+        use mz_catalog::memory::objects::ClusterReplicaProcessStatus;
+        use mz_controller::clusters::ClusterStatus;
+
+        let cluster_id = ClusterId::user(1).expect("valid cluster ID");
+        let cluster = status_test_cluster(cluster_id);
+        let replica = status_test_replica(cluster_id, 1, 1);
+        let mut statuses = ClusterReplicaStatuses::new();
+        statuses.apply_implications(
+            &[(
+                cluster_id,
+                CatalogImplication::Cluster(Added(cluster.clone())),
+            )],
+            &[(
+                (cluster_id, replica.replica_id),
+                CatalogImplication::ClusterReplica(Added(replica.clone())),
+            )],
+            to_datetime(1000),
+        );
+        statuses.ensure_cluster_status(
+            cluster_id,
+            replica.replica_id,
+            0,
+            ClusterReplicaProcessStatus {
+                status: ClusterStatus::Online,
+                restart_count: 7,
+                time: to_datetime(2000),
+            },
+        );
+        let before = statuses.0.clone();
+        let mut renamed_cluster = cluster.clone();
+        renamed_cluster.name = "renamed_cluster".into();
+        let mut renamed_replica = replica.clone();
+        renamed_replica.name = "renamed_replica".into();
+        for reverse in [false, true] {
+            let mut cluster_changes = vec![
+                (cluster.clone(), StateDiff::Retraction),
+                (renamed_cluster.clone(), StateDiff::Addition),
+            ];
+            let mut replica_changes = vec![
+                (replica.clone(), StateDiff::Retraction),
+                (renamed_replica.clone(), StateDiff::Addition),
+            ];
+            if reverse {
+                cluster_changes.reverse();
+                replica_changes.reverse();
+            }
+            let mut cluster_implication = CatalogImplication::None;
+            for (cluster, diff) in cluster_changes {
+                cluster_implication.absorb_cluster(cluster, None, diff);
+            }
+            let mut replica_implication = CatalogImplication::None;
+            for (replica, diff) in replica_changes {
+                replica_implication.absorb_cluster_replica(replica, None, diff);
+            }
+            statuses.apply_implications(
+                &[(cluster_id, cluster_implication)],
+                &[((cluster_id, replica.replica_id), replica_implication)],
+                to_datetime(3000),
+            );
+            assert_eq!(statuses.0, before);
+        }
+        statuses.apply_implications(&[], &[], to_datetime(4000));
+        assert_eq!(statuses.0, before);
+    }
 
     fn create_test_table(name: &str) -> Table {
         Table {
