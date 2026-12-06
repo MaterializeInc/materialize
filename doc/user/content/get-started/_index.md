@@ -329,19 +329,19 @@ device at risk:
 
 [`SUBSCRIBE`](/sql/subscribe/) streams changes to a query's results as they
 happen, so an agent or app can react to them instead of polling. Subscribe to
-the sites in one region:
+the status of every site:
 
 ```mzsql
 SUBSCRIBE TO (
     SELECT site, devices_at_risk, alerts
     FROM site_status
-    WHERE region = 'ap-south'
 );
 ```
 
 Toggle **Show diffs** to see each change as a retraction of the old row (`-1`)
 and an insertion of the new row (`+1`). A site's `alerts` count changes as
-readings above a sensor's threshold arrive or drop out of the last hour.
+readings above a sensor's threshold arrive or drop out of the last hour, so
+expect a change every few seconds.
 
 To stop the subscription, click **Stop Streaming**.
 
