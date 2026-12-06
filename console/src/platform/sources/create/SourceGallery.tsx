@@ -149,7 +149,7 @@ const SourceGallery = () => {
   return (
     <Flex justifyContent="center" height="100%" flex="1">
       <VStack
-        mt="10"
+        my="10"
         width="100%"
         maxWidth="896px"
         spacing="10"
