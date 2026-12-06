@@ -9,6 +9,8 @@
 
 import { Row } from "@tanstack/react-table";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
+
 import {
   DEFAULT_MINIMUM_REPLICAS,
   replicaCountFilterFn,
@@ -27,7 +29,7 @@ type ReplicaCountRow = { cluster: { replicas: unknown[] } };
 const rowInClusterOf = (count: number) =>
   ({
     original: { cluster: { replicas: new Array(count).fill(null) } },
-  }) as Row<ReplicaCountRow>;
+  }) as Row<UniversalTableFeatures, ReplicaCountRow>;
 
 const keeps = (clusterReplicas: number, minimum: number) =>
   replicaCountFilterFn(rowInClusterOf(clusterReplicas), "replica", minimum);

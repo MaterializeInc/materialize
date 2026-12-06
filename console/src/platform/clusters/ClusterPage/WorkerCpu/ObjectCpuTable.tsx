@@ -14,6 +14,7 @@ import { Link as RouterLink } from "react-router-dom";
 
 import { LagMap } from "~/api/materialize/cluster/materializationLag";
 import { DatabaseObject } from "~/api/materialize/objects";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
@@ -70,7 +71,7 @@ interface ObjectTableMeta {
   other: { onWorker: number; share: number };
 }
 
-const tableMeta = (table: Table<ObjectTableRow>) =>
+const tableMeta = (table: Table<UniversalTableFeatures, ObjectTableRow>) =>
   table.options.meta as ObjectTableMeta;
 
 const ObjectNameCell = ({ row }: { row: ObjectTableRow }) => {
@@ -256,13 +257,16 @@ const LagCell = ({ row }: { row: ObjectTableRow }) => {
   );
 };
 
-const columnHelper = createColumnHelper<ObjectTableRow>();
+const columnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  ObjectTableRow
+>();
 
-const columns = [
+const columns = columnHelper.columns([
   columnHelper.accessor("name", {
     id: "object",
     header: "Object",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     cell: ({ row }) => <ObjectNameCell row={row.original} />,
     footer: () => <OtherDataflowsName />,
     meta: { cellProps: truncateMaxWidth },
@@ -313,7 +317,7 @@ const columns = [
         "How far the object's results trailed its inputs when it was measured. Skew on an object's worker shows up here first.",
     },
   }),
-];
+]);
 
 export interface ObjectCpuTableProps {
   measurement: Measurement;

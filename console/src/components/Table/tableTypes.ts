@@ -8,8 +8,18 @@
 // by the Apache License, Version 2.0.
 
 import { HTMLChakraProps } from "@chakra-ui/react";
-import { Column, Row, RowData, Table } from "@tanstack/react-table";
+import {
+  CellData,
+  Column,
+  ReactTable,
+  Row,
+  RowData,
+  Table,
+  TableFeatures,
+} from "@tanstack/react-table";
 import React from "react";
+
+import { UniversalTableFeatures } from "./tableFeatures";
 
 /**
  * Variants matching the Chakra UI table theme in
@@ -18,9 +28,9 @@ import React from "react";
 export type TableVariant =
   "linkable" | "standalone" | "rounded" | "shell" | "borderless";
 
-export interface UniversalTableProps<TData> {
+export interface UniversalTableProps<TData extends RowData> {
   /** TanStack table instance returned by `useUniversalTable`. */
-  table: Table<TData>;
+  table: Table<UniversalTableFeatures, TData>;
   /** Chakra table variant. Defaults to `"linkable"`. */
   variant?: TableVariant;
   /**
@@ -53,12 +63,14 @@ export interface UniversalTableProps<TData> {
    * NOTE: a typo in either the name or the selector fails silently, so share a
    * constant between the two.
    */
-  getRowClassName?: (row: Row<TData>) => string | undefined;
+  getRowClassName?: (
+    row: Row<UniversalTableFeatures, TData>,
+  ) => string | undefined;
   /**
    * Returns a `data-testid` for each body `<Tr>`. Group rows are
    * distinguishable via `row.getCanExpand()`.
    */
-  rowTestId?: (row: Row<TData>) => string | undefined;
+  rowTestId?: (row: Row<UniversalTableFeatures, TData>) => string | undefined;
   /**
    * Accessible name for a group row's expand caret, called only for rows that
    * can expand. Without it every caret in the table shares one generic name,
@@ -66,7 +78,7 @@ export interface UniversalTableProps<TData> {
    * subject: "Show replicas of quickstart". Returning `undefined` falls back to
    * that generic name.
    */
-  expandLabel?: (row: Row<TData>) => string | undefined;
+  expandLabel?: (row: Row<UniversalTableFeatures, TData>) => string | undefined;
   /** Chakra `sx` merged onto the footer `<Tr>`. */
   footerSx?: HTMLChakraProps<"tr">["sx"];
   /** `data-testid` for the footer `<Tr>`. */
@@ -75,8 +87,8 @@ export interface UniversalTableProps<TData> {
   "data-testid"?: string;
 }
 
-export interface TablePaginationProps<TData> {
-  table: Table<TData>;
+export interface TablePaginationProps<TData extends RowData> {
+  table: ReactTable<UniversalTableFeatures, TData>;
   /** Pluralized item label, e.g. "clusters". Defaults to `"results"`. */
   itemLabel?: React.ReactNode;
 }
@@ -100,11 +112,16 @@ export interface TableSearchProps {
  * width, per-cell Chakra props) that `UniversalTable` reads when rendering.
  * See `console/doc/guide-tanstack-table.md`.
  *
- * `TData` / `TValue` must match TanStack's declaration for interface merging,
- * even though we don't reference them here.
+ * `TFeatures` / `TData` / `TValue` must match TanStack's declaration for
+ * interface merging, even though we don't reference them all here.
  */
 declare module "@tanstack/react-table" {
-  interface ColumnMeta<TData extends RowData, TValue> {
+  interface ColumnMeta<
+    in out TFeatures extends TableFeatures,
+    in out TData extends RowData,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    TValue extends CellData = CellData,
+  > {
     /** Tooltip shown on the column header. */
     tooltip?: string;
     /** Responsive min-width for the column (Chakra responsive object). */
@@ -124,8 +141,10 @@ declare module "@tanstack/react-table" {
      * data (e.g. dropdown options) from `table.options.meta`.
      */
     renderFilter?: (
-      column: Column<TData, TValue>,
-      table: Table<TData>,
+      // `Column` is invariant in its value type, and a filter UI never reads
+      // cell values, so panels take the column at `unknown`.
+      column: Column<TFeatures, TData, unknown>,
+      table: Table<TFeatures, TData>,
     ) => React.ReactNode;
   }
 }

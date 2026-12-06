@@ -33,6 +33,7 @@ import { LoadingContainer } from "~/components/LoadingContainer";
 import { Modal } from "~/components/Modal";
 import SimpleSelect from "~/components/SimpleSelect";
 import StatusPill from "~/components/StatusPill";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
@@ -124,10 +125,17 @@ const STATUS_FILTER_OPTIONS: { id: StatusFilter | "all"; label: string }[] = [
 /** Tickets shown per page of the table. */
 const TICKETS_PER_PAGE = 10;
 
-const statusFilter: FilterFn<SupportTicket> = (row, _columnId, value) =>
+const statusFilter: FilterFn<UniversalTableFeatures, SupportTicket> = (
+  row,
+  _columnId,
+  value,
+) =>
   value === "resolved" ? isResolved(row.original) : !isResolved(row.original);
 
-const columnHelper = createColumnHelper<SupportTicket>();
+const columnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  SupportTicket
+>();
 
 const TicketTitleCell = ({ ticket }: { ticket: SupportTicket }) => {
   const { colors } = useTheme<MaterializeTheme>();
@@ -242,10 +250,10 @@ type SupportTicketsTableMeta = {
   userEmail: string;
 };
 
-const columns = [
+const columns = columnHelper.columns([
   columnHelper.accessor("title", {
     header: "Ticket",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     cell: (info) => <TicketTitleCell ticket={info.row.original} />,
   }),
   columnHelper.accessor((ticket) => ticket.organizationId ?? "", {
@@ -271,7 +279,7 @@ const columns = [
   columnHelper.accessor((ticket) => ticket.openedBy ?? "", {
     id: "openedBy",
     header: "Opened by",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     cell: (info) => {
       const { userEmail } = info.table.options.meta as SupportTicketsTableMeta;
       return (
@@ -285,16 +293,16 @@ const columns = [
   columnHelper.accessor((ticket) => ticket.state ?? "", {
     id: "status",
     header: "Status",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
     filterFn: statusFilter,
     cell: (info) => <TicketStateTag ticket={info.row.original} />,
   }),
   columnHelper.accessor("updatedAt", {
     header: "Updated",
-    sortingFn: "basic",
+    sortFn: "basic",
     cell: (info) => <UpdatedCell ticket={info.row.original} />,
   }),
-];
+]);
 
 const isSameEmail = (a: string | null | undefined, b: string) =>
   Boolean(a) && a?.toLowerCase() === b.toLowerCase();

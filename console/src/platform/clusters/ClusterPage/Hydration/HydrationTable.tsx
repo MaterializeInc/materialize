@@ -16,6 +16,7 @@ import { OOM_REASON } from "~/api/materialize/cluster/replicaStatusTimeline";
 import { TooltipColorSwatch } from "~/components/graphComponents";
 import PercentBar from "~/components/PercentBar";
 import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { TablePagination } from "~/components/Table/TablePagination";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
@@ -47,7 +48,7 @@ interface HydrationTableMeta {
   onSelect: (row: HydrationRow) => void;
 }
 
-const columnHelper = createColumnHelper<HydrationRow>();
+const columnHelper = createColumnHelper<UniversalTableFeatures, HydrationRow>();
 
 const SelectCell = ({
   row,
@@ -85,7 +86,7 @@ const ReplicaCell = ({
   );
 };
 
-const COLUMNS = [
+const COLUMNS = columnHelper.columns([
   columnHelper.accessor((row) => rowTime(row).getTime(), {
     id: "started",
     header: "Time",
@@ -129,7 +130,7 @@ const COLUMNS = [
     {
       id: "duration",
       header: "Duration",
-      sortingFn: sortingFunctions.numericNullsLast,
+      sortFn: sortingFunctions.numericNullsLast,
       meta: { isNumeric: true, tooltip: HYDRATION_HELP.duration },
       cell: (info) => {
         const value = info.getValue();
@@ -142,7 +143,7 @@ const COLUMNS = [
     {
       id: "objects",
       header: "Objects",
-      sortingFn: sortingFunctions.numericNullsLast,
+      sortFn: sortingFunctions.numericNullsLast,
       meta: { isNumeric: true, tooltip: HYDRATION_HELP.objects },
       cell: (info) => info.getValue() ?? "-",
     },
@@ -179,7 +180,7 @@ const COLUMNS = [
         : (formatPeakBytes(row.peakDiskBytes) ?? "-");
     },
   }),
-];
+]);
 
 export interface HydrationTableProps extends HydrationTableMeta {
   rows: HydrationRow[];

@@ -9,6 +9,8 @@
 
 import { Row } from "@tanstack/react-table";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
+
 /** The replica column's id, shared by the column, its chip, and the URL. */
 export const REPLICA_COLUMN_ID = "replica";
 
@@ -38,7 +40,7 @@ type RowWithReplicas = { cluster: { replicas: unknown[] } };
  * cell shows.
  */
 export const replicaCountFilterFn = <TData extends RowWithReplicas>(
-  row: Row<TData>,
+  row: Row<UniversalTableFeatures, TData>,
   _columnId: string,
   minimum: number,
 ) => row.original.cluster.replicas.length >= minimum;

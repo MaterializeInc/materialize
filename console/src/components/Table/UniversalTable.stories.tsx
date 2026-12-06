@@ -13,6 +13,7 @@ import { createColumnHelper } from "@tanstack/react-table";
 import React from "react";
 
 import { sortingFunctions } from "./tableColumnBuilders";
+import { UniversalTableFeatures } from "./tableFeatures";
 import { TablePagination } from "./TablePagination";
 import { TableSearch } from "./TableSearch";
 import { UniversalTableProps } from "./tableTypes";
@@ -74,31 +75,31 @@ const CLUSTERS: Cluster[] = [
   },
 ];
 
-const columnHelper = createColumnHelper<Cluster>();
+const columnHelper = createColumnHelper<UniversalTableFeatures, Cluster>();
 
-const COLUMNS = [
+const COLUMNS = columnHelper.columns([
   columnHelper.accessor("name", {
     header: "Name",
-    sortingFn: "alphanumeric",
+    sortFn: "alphanumeric",
   }),
   columnHelper.accessor("size", {
     header: "Size",
-    sortingFn: sortingFunctions.nullsLast,
+    sortFn: sortingFunctions.nullsLast,
     cell: (info) => info.getValue() ?? "-",
     meta: { tooltip: "Cluster size configuration" },
   }),
   columnHelper.accessor("replicas", {
     header: "Replicas",
-    sortingFn: "basic",
+    sortFn: "basic",
     meta: { isNumeric: true },
   }),
   columnHelper.accessor("creditsPerHour", {
     header: "Credits/hr",
-    sortingFn: "basic",
+    sortFn: "basic",
     cell: (info) => info.getValue().toFixed(2),
     meta: { isNumeric: true },
   }),
-];
+]);
 
 type ClusterTableProps = Omit<UniversalTableProps<Cluster>, "table"> & {
   data: Cluster[];
@@ -172,11 +173,11 @@ const FooterTable = ({
   data,
   variant,
 }: Pick<ClusterTableProps, "data" | "variant">) => {
-  const columnsWithFooter = [
+  const columnsWithFooter = columnHelper.columns([
     columnHelper.accessor("name", {
       header: "Name",
       footer: "Total",
-      sortingFn: "alphanumeric",
+      sortFn: "alphanumeric",
     }),
     columnHelper.accessor("size", {
       header: "Size",
@@ -194,7 +195,7 @@ const FooterTable = ({
         CLUSTERS.reduce((sum, c) => sum + c.creditsPerHour, 0).toFixed(2),
       meta: { isNumeric: true },
     }),
-  ];
+  ]);
   const table = useUniversalTable({ data, columns: columnsWithFooter });
 
   return <UniversalTable table={table} variant={variant} />;
@@ -241,12 +242,15 @@ const LEDGER: LedgerRow[] = [
   { id: "u6", name: "adhoc", detail: "no replicas", creditsPerHour: 0 },
 ];
 
-const ledgerColumnHelper = createColumnHelper<LedgerRow>();
+const ledgerColumnHelper = createColumnHelper<
+  UniversalTableFeatures,
+  LedgerRow
+>();
 
 const ReplicaLedgerTable = () => {
   const table = useUniversalTable({
     data: LEDGER,
-    columns: [
+    columns: ledgerColumnHelper.columns([
       ledgerColumnHelper.accessor("name", { header: "Cluster" }),
       ledgerColumnHelper.accessor("detail", { header: "Detail" }),
       ledgerColumnHelper.accessor("creditsPerHour", {
@@ -254,7 +258,7 @@ const ReplicaLedgerTable = () => {
         cell: (info) => info.getValue().toFixed(2),
         meta: { isNumeric: true },
       }),
-    ],
+    ]),
     getSubRows: (row) => row.replicas,
     initialExpanded: true,
   });

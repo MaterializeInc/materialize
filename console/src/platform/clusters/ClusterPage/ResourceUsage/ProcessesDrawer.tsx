@@ -42,6 +42,7 @@ import {
 } from "~/components/graphComponents";
 import SideDrawer from "~/components/SideDrawer";
 import { sortingFunctions } from "~/components/Table/tableColumnBuilders";
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 import { UniversalTable } from "~/components/Table/UniversalTable";
 import { useUniversalTable } from "~/components/Table/useUniversalTable";
 import TextLink from "~/components/TextLink";
@@ -907,7 +908,7 @@ interface ProcessRow extends ProcessSummary {
   isBusiestMemory: boolean;
 }
 
-const columnHelper = createColumnHelper<ProcessRow>();
+const columnHelper = createColumnHelper<UniversalTableFeatures, ProcessRow>();
 
 interface ProcessTableMeta {
   /** The statistic the findings compare by, whose column reads bold. */
@@ -925,7 +926,7 @@ const readingColumns = (metric: ProcessMetric, label: string) =>
     columnHelper.accessor((row) => row[metric][key], {
       id: `${metric}-${key}`,
       header: `${label} ${STATISTIC_HEADERS[key]}`,
-      sortingFn: sortingFunctions.numericNullsLast,
+      sortFn: sortingFunctions.numericNullsLast,
       meta: { isNumeric: true },
       cell: (info) => {
         const { statistic } = info.table.options.meta as ProcessTableMeta;
@@ -972,7 +973,7 @@ const ProcessName = ({ row }: { row: ProcessRow }) => {
   );
 };
 
-const processColumns = [
+const processColumns = columnHelper.columns([
   columnHelper.display({
     id: "select",
     size: 40,
@@ -980,7 +981,9 @@ const processColumns = [
       <Checkbox
         aria-label="Show every process"
         isChecked={table.getIsAllRowsSelected()}
-        isIndeterminate={table.getIsSomeRowsSelected()}
+        isIndeterminate={
+          table.getIsSomeRowsSelected() && !table.getIsAllRowsSelected()
+        }
         onChange={table.getToggleAllRowsSelectedHandler()}
       />
     ),
@@ -999,7 +1002,7 @@ const processColumns = [
   }),
   ...readingColumns("cpu", "CPU"),
   ...readingColumns("memory", "Memory"),
-];
+]);
 
 // The process whose row an event happened in.
 const processIdAt = (target: EventTarget) =>

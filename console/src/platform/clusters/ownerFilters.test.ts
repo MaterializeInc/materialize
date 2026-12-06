@@ -9,6 +9,8 @@
 
 import { Row } from "@tanstack/react-table";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
+
 import {
   OWNER_COLUMN_ID,
   ownerFilterFn,
@@ -17,9 +19,10 @@ import {
 } from "./ownerFilters";
 
 const rowOwnedBy = (ownerId: string) =>
-  ({ original: { cluster: { ownerId } } }) as Row<{
-    cluster: { ownerId: string };
-  }>;
+  ({ original: { cluster: { ownerId } } }) as Row<
+    UniversalTableFeatures,
+    { cluster: { ownerId: string } }
+  >;
 
 const keeps = (ownerId: string, selected: string[]) =>
   ownerFilterFn(rowOwnedBy(ownerId), OWNER_COLUMN_ID, selected);

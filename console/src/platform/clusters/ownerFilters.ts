@@ -9,6 +9,8 @@
 
 import { Row } from "@tanstack/react-table";
 
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
+
 /** The owner column's id, shared by the column, its chips, and the URL. */
 export const OWNER_COLUMN_ID = "owner";
 
@@ -23,7 +25,7 @@ export const OWNER_URL_KEY = "owner[]";
  * selection filters nothing.
  */
 export const ownerFilterFn = <TData extends { cluster: { ownerId: string } }>(
-  row: Row<TData>,
+  row: Row<UniversalTableFeatures, TData>,
   _columnId: string,
   selected: string[],
 ) => !selected?.length || selected.includes(row.original.cluster.ownerId);

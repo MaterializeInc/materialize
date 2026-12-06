@@ -7,7 +7,9 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Row } from "@tanstack/react-table";
+import { Row, RowData } from "@tanstack/react-table";
+
+import { UniversalTableFeatures } from "~/components/Table/tableFeatures";
 
 /**
  * Keeps rows reporting at least `percent` of their allocation. Written for the
@@ -22,8 +24,8 @@ import { Row } from "@tanstack/react-table";
  * bar by, so a row displaying "80.0%" can fall short of 80 when the reading
  * behind it is 0.7996.
  */
-export const utilizationFilterFn = <TData>(
-  row: Row<TData>,
+export const utilizationFilterFn = <TData extends RowData>(
+  row: Row<UniversalTableFeatures, TData>,
   columnId: string,
   percent: number,
 ) => {
