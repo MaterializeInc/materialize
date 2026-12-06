@@ -14,12 +14,14 @@
 //!
 //! [1]: https://www.postgresql.org/docs/11/protocol-message-formats.html
 
+use std::mem;
 use std::net::IpAddr;
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, BytesMut};
-use futures::{SinkExt, TryStreamExt, sink};
+use futures::{FutureExt, SinkExt, TryStreamExt, sink};
 use itertools::Itertools;
+use mz_adapter::session::TransactionCode;
 use mz_adapter_types::connection::ConnectionId;
 use mz_ore::future::OreSinkExt;
 use mz_ore::netio::AsyncReady;
@@ -35,11 +37,24 @@ use tracing::trace;
 
 use crate::message::{BackendMessage, BackendMessageKind, SASLServerFinalMessageKinds};
 
+const MAX_IDLE_BUFFER_CAPACITY: usize = 1 << 20;
+
+/// Replaces `buf` with a fresh buffer of `capacity` bytes if it is empty and holds an allocation
+/// of at least [`MAX_IDLE_BUFFER_CAPACITY`] bytes, so that an idle connection does not keep the
+/// largest message it ever sent or received.
+fn shrink_if_idle(buf: &mut BytesMut, capacity: usize) {
+    if buf.is_empty() && buf.try_reclaim(MAX_IDLE_BUFFER_CAPACITY) {
+        *buf = BytesMut::with_capacity(capacity);
+    }
+}
+
 /// A connection that manages the encoding and decoding of pgwire frames.
 pub struct FramedConn<A> {
     conn_id: ConnectionId,
     peer_addr: Option<IpAddr>,
     inner: sink::Buffer<Framed<Conn<A>, Codec>, BackendMessage>,
+    initial_buffer_capacity: usize,
+    went_idle: bool,
 }
 
 impl<A> FramedConn<A>
@@ -55,10 +70,13 @@ where
     /// The supplied `conn_id` is used to identify the connection in logging
     /// messages.
     pub fn new(conn_id: ConnectionId, peer_addr: Option<IpAddr>, inner: Conn<A>) -> FramedConn<A> {
+        let framed = Framed::new(inner, Codec::new());
         FramedConn {
             conn_id,
             peer_addr,
-            inner: Framed::new(inner, Codec::new()).buffer(32),
+            initial_buffer_capacity: framed.read_buffer().capacity(),
+            inner: framed.buffer(32),
+            went_idle: false,
         }
     }
 
@@ -68,6 +86,11 @@ where
     /// terminates the stream, returns `None`. Returns an error if the client
     /// sends a malformed message or if the connection underlying is broken.
     ///
+    /// If the client has sent nothing since `ReadyForQuery` outside a transaction, first releases
+    /// large buffers left over from the transaction. Releasing them any earlier would make every
+    /// batch of a running query, every page of a portal fetched across `Sync`, or every response
+    /// to pipelined queries regrow them.
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. The returned future only holds onto a
@@ -76,7 +99,24 @@ where
     ///
     /// <https://docs.rs/tokio-stream/latest/tokio_stream/trait.StreamExt.html#cancel-safety-1>
     pub async fn recv(&mut self) -> Result<Option<FrontendMessage>, io::Error> {
-        let message = self.inner.try_next().await?;
+        let mut ready = None;
+        if mem::take(&mut self.went_idle) {
+            ready = self.inner.try_next().now_or_never();
+            let capacity = self.initial_buffer_capacity;
+            let framed = self.inner.get_mut();
+            // The decoder consumes a frame's header and reserves its body before the body arrives.
+            if ready.is_none()
+                && framed.read_buffer().is_empty()
+                && matches!(framed.codec().decode_state, DecodeState::Head)
+            {
+                shrink_if_idle(framed.read_buffer_mut(), capacity);
+                shrink_if_idle(framed.write_buffer_mut(), capacity);
+            }
+        }
+        let message = match ready {
+            Some(message) => message?,
+            None => self.inner.try_next().await?,
+        };
         match &message {
             Some(message) => trace!("cid={} recv_name={}", self.conn_id, message.name()),
             None => trace!("cid={} recv=<eof>", self.conn_id),
@@ -102,6 +142,12 @@ where
             self.conn_id,
             BackendMessageKind::from(&message)
         );
+        if matches!(
+            message,
+            BackendMessage::ReadyForQuery(TransactionCode::Idle)
+        ) {
+            self.went_idle = true;
+        }
         self.inner.enqueue(message).await
     }
 
@@ -922,4 +968,99 @@ fn decode_copy_done(mut _buf: Cursor) -> Result<FrontendMessage, io::Error> {
 
 fn decode_copy_fail(mut buf: Cursor) -> Result<FrontendMessage, io::Error> {
     Ok(FrontendMessage::CopyFail(buf.read_cstr()?.to_string()))
+}
+
+#[cfg(test)]
+mod test {
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+
+    use super::*;
+
+    fn query(sql: &str) -> BytesMut {
+        let mut msg = BytesMut::new();
+        msg.put_u8(b'Q');
+        msg.put_u32(u32::try_from(4 + sql.len() + 1).unwrap());
+        msg.put_slice(sql.as_bytes());
+        msg.put_u8(0);
+        msg
+    }
+
+    async fn ready(conn: &mut FramedConn<DuplexStream>, code: TransactionCode) {
+        conn.send(BackendMessage::ReadyForQuery(code))
+            .await
+            .unwrap();
+        conn.flush().await.unwrap();
+    }
+
+    /// Returns a client and a connection whose read and write buffers each grew past 2 MiB
+    /// serving a query.
+    async fn conn_after_large_query() -> (DuplexStream, FramedConn<DuplexStream>) {
+        let (mut client, server) = tokio::io::duplex(4 << 20);
+        let mut conn = FramedConn::new(ConnectionId::Static(1), None, Conn::Unencrypted(server));
+        conn.allow_post_auth_frames();
+        ready(&mut conn, TransactionCode::Idle).await;
+        client
+            .write_all(&query(&"x".repeat(2 << 20)))
+            .await
+            .unwrap();
+        let received = conn.recv().await.unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Query { .. })));
+        conn.send(BackendMessage::CopyData(vec![0; 2 << 20]))
+            .await
+            .unwrap();
+        conn.flush().await.unwrap();
+        (client, conn)
+    }
+
+    /// Returns whether the read and write buffers hold large allocations.
+    ///
+    /// NOTE: `try_reclaim` moves a buffer's start, which changes what a later shrink sees, so
+    /// call this once per connection, after everything it checks.
+    fn large_allocations(conn: &mut FramedConn<DuplexStream>) -> (bool, bool) {
+        let framed = conn.inner.get_mut();
+        (
+            framed
+                .read_buffer_mut()
+                .try_reclaim(MAX_IDLE_BUFFER_CAPACITY),
+            framed
+                .write_buffer_mut()
+                .try_reclaim(MAX_IDLE_BUFFER_CAPACITY),
+        )
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_idle_connection_drops_large_buffers() {
+        let (_client, mut conn) = conn_after_large_query().await;
+        ready(&mut conn, TransactionCode::Idle).await;
+        assert!(conn.recv().now_or_never().is_none());
+        assert_eq!(large_allocations(&mut conn), (false, false));
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_open_transaction_keeps_large_buffers() {
+        let (_client, mut conn) = conn_after_large_query().await;
+        ready(&mut conn, TransactionCode::InTransaction).await;
+        assert!(conn.recv().now_or_never().is_none());
+        assert_eq!(large_allocations(&mut conn), (true, true));
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_arriving_request_keeps_large_buffers() {
+        let msg = query("SELECT 1");
+        // The decoder still waits for the header, or has consumed it and waits for the body.
+        for split in [3, 5] {
+            let (mut client, mut conn) = conn_after_large_query().await;
+            ready(&mut conn, TransactionCode::Idle).await;
+            client.write_all(&msg[..split]).await.unwrap();
+            assert!(conn.recv().now_or_never().is_none());
+            client.write_all(&msg[split..]).await.unwrap();
+            let received = conn.recv().await.unwrap();
+            assert!(matches!(received, Some(FrontendMessage::Query { sql }) if sql == "SELECT 1"));
+            assert_eq!(
+                large_allocations(&mut conn),
+                (true, true),
+                "split at {split}"
+            );
+        }
+    }
 }
