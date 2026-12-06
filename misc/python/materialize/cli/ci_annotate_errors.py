@@ -136,8 +136,6 @@ ERROR_RE = re.compile(
     | Assertion\ `.*'\ failed\.
     | Invalid\ data\ in\ source\ errors,\ saw\ retractions
     | \+\+\+\ Expected\ builds\ to\ be\ available,\ the\ build\ probably\ failed
-    # cargo-deny advisories
-    | ^error\[(?:vulnerability|unmaintained|unsound|notice|yanked)\]:[^\n]*(?:\n(?!error\[|warning\[)[^\n]+)*
     )
     .* $
     """,
@@ -260,6 +258,22 @@ PRODUCT_LIMITS_FIND_IGNORE_RE = re.compile(
     re.VERBOSE | re.MULTILINE,
 )
 
+# `try` in misc/shlib/shlib.bash and `run_parallel` in parallel_task.py print a
+# heading naming a command, its output, then FAILED_COMMAND_RE if it failed.
+COMMAND_HEADING_RE = re.compile(r"^(?:---|\+\+\+) (?:✗ (?:\[[\d. ]+s\] )?)?(.+)$")
+FAILED_COMMAND_RE = re.compile(r"^(?:\^\^\^ )?🚨 Failed: (.+)$")
+# A failed libtest test's output, without the backtrace.
+TEST_FAILURE_RE = re.compile(
+    r"^---- .* stdout ----(?:\n(?!---- |failures:$|stack backtrace:$).*)*",
+    re.MULTILINE,
+)
+# A rustc, Clippy, rustdoc, rustfmt or cargo-deny error. Requiring a location
+# skips Cargo's own summaries, like "error: doctest failed".
+COMPILER_ERROR_RE = re.compile(
+    r"^error(?:\[[\w-]+\])?: .*\n *(?:-->|┌─) .*(?:\n(?!error|warning).+)*",
+    re.MULTILINE,
+)
+
 
 @dataclass
 class ErrorLog:
@@ -299,12 +313,7 @@ class ObservedError(ObservedBaseError):
     report_url: str | None = None
 
     def error_message_as_markdown(self) -> str:
-        message = self.error_message
-        if os.getenv("BUILDKITE_STEP_KEY") == "cargo-deny-check-advisories":
-            lines = message.splitlines()
-            if len(lines) > 20:
-                message = "\n".join([*lines[:20], "[...]"])
-        return format_message_as_code_block(message, self.max_error_length)
+        return format_message_as_code_block(self.error_message, self.max_error_length)
 
     def error_details_as_markdown(self) -> str:
         if self.error_details is None:
@@ -832,7 +841,8 @@ def annotate_logged_errors(
                         break
                 else:
                     location: str = error.file
-                    location_url = None
+                    # The job's own log is not an artifact.
+                    location_url = f"#{job}" if location == "buildkite.log" else None
 
                 message = error.match.decode("utf-8", errors="replace")
                 report_url = None
@@ -1029,8 +1039,47 @@ def _get_errors_from_log_file(
         error_logs.extend(
             _collect_service_panics_in_logs(data, log_file_name, start_position)
         )
+        if log_file_name == "buildkite.log":
+            log = data[start_position:].decode(errors="replace")
+            error_logs.extend(_collect_failures_in_buildkite_log(log))
 
     return error_logs
+
+
+def _collect_failures_in_buildkite_log(log: str) -> list[ErrorLog]:
+    """Returns the innermost failed commands, else the failed tests, else the
+    compiler errors."""
+    lines = log.splitlines()
+    headings: dict[str, int] = {}
+    blocks: list[tuple[int, int, str]] = []
+    for i, line in enumerate(lines):
+        if failed := FAILED_COMMAND_RE.match(line):
+            if failed[1] in headings:
+                blocks.append((headings[failed[1]], i, failed[1]))
+        elif heading := COMMAND_HEADING_RE.match(line):
+            headings[heading[1]] = i
+
+    def head(text: str) -> bytes:
+        lines = text.strip("\n").splitlines()
+        return "\n".join(lines[:20] + (["[...]"] if len(lines) > 20 else [])).encode()
+
+    failures = []
+    for start, end, name in blocks:
+        if any(start < s and e < end for s, e, _ in blocks):
+            continue
+        outer = [n for s, e, n in sorted(blocks) if s < start and end < e]
+        output = "\n".join(l for l in lines[start + 1 : end] if l != "^^^ +++")
+        location = " › ".join(f"`{n}`" for n in [*outer, name])
+        failures.append(ErrorLog(head(output), location))
+    if failures:
+        return failures
+    # A doctest that does not compile prints its compiler errors in its output.
+    for pattern in (TEST_FAILURE_RE, COMPILER_ERROR_RE):
+        if errors := [
+            ErrorLog(head(m[0]), "buildkite.log") for m in pattern.finditer(log)
+        ]:
+            return errors
+    return []
 
 
 def _collect_errors_in_logs(
