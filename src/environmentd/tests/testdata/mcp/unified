@@ -38,7 +38,7 @@ mcp-unified
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_data_product_details","arguments":{"name":"\"materialize\".\"public\".\"missing\""}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Data product not found: \"materialize\".\"public\".\"missing\"","data":{"error_type":"DataProductNotFound"}}}
+{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"Data product not found: \"materialize\".\"public\".\"missing\""}],"isError":true}}
 
 # Without a cluster, query runs on the session's default cluster.
 mcp-unified
@@ -64,7 +64,7 @@ mcp-unified
 {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"query","arguments":{"cluster_replica":"r1","sql_query":"SELECT 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":9,"error":{"code":-32602,"message":"Query validation failed: cluster_replica requires cluster","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"Query validation failed: cluster_replica requires cluster"}],"isError":true}}
 
 # System objects are named in full.
 mcp-unified

@@ -36,7 +36,7 @@ mcp-agent
 {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_data_product_details","arguments":{"name":"nonexistent_product"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":11,"error":{"code":-32602,"message":"Data product not found: nonexistent_product","data":{"error_type":"DataProductNotFound"}}}
+{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product"}],"isError":true}}
 
 # A restricted role reaches the "no rows" branch and gets DataProductNotFound,
 # the same shape as the unrestricted variant. The lookup LEFT JOINs
@@ -46,4 +46,4 @@ mcp-agent
 {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_data_product","arguments":{"name":"nonexistent_product"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":12,"error":{"code":-32602,"message":"Data product not found: nonexistent_product","data":{"error_type":"DataProductNotFound"}}}
+{"jsonrpc":"2.0","id":12,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product"}],"isError":true}}

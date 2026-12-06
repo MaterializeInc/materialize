@@ -46,6 +46,15 @@ def post_mcp(c: Composition, endpoint: str, body: dict) -> requests.Response:
     return requests.post(mcp_url(c, endpoint), json=body)
 
 
+def tool_error_text(body: dict) -> str:
+    """Returns the message of a failed tool run, which is a result with
+    `isError` set, not a JSON-RPC error."""
+    assert "error" not in body, f"expected an isError result: {body}"
+    result = body["result"]
+    assert result["isError"], f"expected isError: {body}"
+    return result["content"][0]["text"]
+
+
 # -- tests --------------------------------------------------------------------
 
 
@@ -188,8 +197,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
+        tool_error_text(r.json())
 
     # -- developer: pg_catalog and information_schema -------------------------
 
@@ -246,9 +254,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "non-system objects" in body["error"]["message"]
+        assert "non-system objects" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_multi_statement"):
         r = post_mcp(
@@ -263,9 +269,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "Only one query" in body["error"]["message"]
+        assert "Only one query" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_schema_squatting"):
         r = post_mcp(
@@ -280,9 +284,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "non-system objects" in body["error"]["message"]
+        assert "non-system objects" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_mixed_tables"):
         r = post_mcp(
@@ -299,9 +301,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "non-system objects" in body["error"]["message"]
+        assert "non-system objects" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_empty_query"):
         r = post_mcp(
@@ -316,9 +316,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "Empty query" in body["error"]["message"]
+        assert "Empty query" in tool_error_text(r.json())
 
     # -- developer: wrong endpoint -------------------------------------------
 
@@ -580,10 +578,8 @@ def workflow_endpoints(c: Composition) -> None:
                 req_id=2803,
             ),
         )
-        body = r.json()
-        assert (
-            "error" in body
-        ), "explicit override to a cluster without USAGE should still fail loudly"
+        # An explicit override to a cluster without USAGE still fails loudly.
+        tool_error_text(r.json())
 
         # Tidy up the role default so it does not leak into later cases.
         c.sql(
@@ -600,7 +596,7 @@ def workflow_endpoints(c: Composition) -> None:
     # tool accepts an optional `cluster_replica` for this. Verify the three
     # observable behaviors: untargeted EXPLAIN ANALYZE fails and names the
     # remedy, a pinned one succeeds, and a nonexistent replica surfaces a
-    # clean ExecutionError.
+    # clean execution error.
 
     with c.test_case("developer_query_cluster_replica_pinning"):
         c.sql(
@@ -639,14 +635,10 @@ def workflow_endpoints(c: Composition) -> None:
                 "sql_query": "EXPLAIN ANALYZE CLUSTER MEMORY",
             },
         )
-        err = body.get("error")
-        assert err is not None, (
-            "untargeted EXPLAIN ANALYZE on a 2-replica cluster should fail, "
-            f"but got: {body}"
-        )
+        message = tool_error_text(body)
         assert (
-            "log source reads must target a replica" in err["message"].lower()
-        ), f"error should mention replica targeting: {err['message']!r}"
+            "log source reads must target a replica" in message.lower()
+        ), f"error should mention replica targeting: {message!r}"
 
         # Pinned to r1, the same read succeeds.
         body = qar136_query(
@@ -664,7 +656,7 @@ def workflow_endpoints(c: Composition) -> None:
         ), f"unexpected content: {content}"
 
         # A nonexistent replica surfaces the SQL layer's error as a clean
-        # ExecutionError rather than anything worse.
+        # execution error rather than anything worse.
         body = qar136_query(
             2902,
             {
@@ -673,17 +665,16 @@ def workflow_endpoints(c: Composition) -> None:
                 "sql_query": "EXPLAIN ANALYZE CLUSTER MEMORY",
             },
         )
-        err = body.get("error")
-        assert err is not None, f"nonexistent replica should fail, but got: {body}"
-        assert (
-            err["data"]["error_type"] == "ExecutionError"
-        ), f"unexpected error_type: {err}"
+        message = tool_error_text(body)
+        assert message.startswith(
+            "Query execution failed:"
+        ), f"unexpected error: {message!r}"
 
         # Replica pinning is not part of the agent surface. The agent `query`
         # dispatch arm drops `cluster_replica`, so supplying one there is
         # silently accepted-and-ignored rather than honored or rejected. If it
         # were honored, this nonexistent replica would fail with an
-        # ExecutionError. Because it is dropped, the plain read succeeds. A plain
+        # execution error. Because it is dropped, the plain read succeeds. A plain
         # SELECT does not need replica targeting, so success here proves the pin
         # was never applied.
         r = post_mcp(
@@ -1314,9 +1305,7 @@ def workflow_parser_statement_size_limit_bypass(c: Composition) -> None:
             c, endpoint, jsonrpc("tools/call", {"name": tool, "arguments": arguments})
         )
         assert r.status_code == 200, f"{r.status_code}: {r.text}"
-        err = r.json().get("error")
-        assert err is not None, f"oversized input should be rejected: {r.text[:500]}"
-        return err["message"]
+        return tool_error_text(r.json())
 
     with c.test_case("sql_http_endpoint_enforces_size_limit"):
         # Control: the reference SQL path rejects it with the guard, on any build.

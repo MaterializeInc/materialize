@@ -6288,19 +6288,13 @@ fn test_mcp_developer_request_timeout() {
         }),
     );
 
-    // The request is still answered: a timeout is a JSON-RPC error, not a hang
-    // and not a 5xx.
+    // The request is still answered: a timed out tool call is a failed tool
+    // run, not a hang and not a 5xx.
     assert_eq!(status, StatusCode::OK);
-    let message = body["error"]["message"].as_str().unwrap_or_default();
+    let message = mcp_tool_error(body);
     assert!(
         message.contains("timed out"),
-        "expected a timeout error, got: {body}"
-    );
-    assert_eq!(body["error"]["code"].as_i64(), Some(-32603), "{body}");
-    assert_eq!(
-        body["error"]["data"]["error_type"].as_str(),
-        Some("ExecutionError"),
-        "{body}"
+        "expected a timeout error, got: {message}"
     );
 }
 
@@ -6394,18 +6388,11 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    // Unqualified mz_leak must not resolve to the user view.
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"].is_object(),
-        "unqualified mz_leak should not resolve to the user view, got: {body}"
-    );
-    let result_text = body
-        .get("result")
-        .and_then(|r| r["content"].get(0))
-        .and_then(|c| c["text"].as_str())
-        .unwrap_or("");
-    assert!(
-        !result_text.contains("leaked_secret"),
-        "user view contents must not leak through MCP, got: {body}"
+        !message.contains("leaked_secret"),
+        "user view contents must not leak through MCP, got: {message}"
     );
 
     // Explicit qualification with a non-system schema is still rejected by the
@@ -6423,12 +6410,10 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("non-system"),
-        "public.mz_leak should be rejected by the validator, got: {body}"
+        message.contains("non-system"),
+        "public.mz_leak should be rejected by the validator, got: {message}"
     );
 
     // Same attack via the `pg_` prefix: unqualified `pg_leak` must not
@@ -6446,18 +6431,11 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    // Unqualified pg_leak must not resolve to the user view.
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"].is_object(),
-        "unqualified pg_leak should not resolve to the user view, got: {body}"
-    );
-    let result_text = body
-        .get("result")
-        .and_then(|r| r["content"].get(0))
-        .and_then(|c| c["text"].as_str())
-        .unwrap_or("");
-    assert!(
-        !result_text.contains("pg_leaked_secret"),
-        "user view contents must not leak through MCP, got: {body}"
+        !message.contains("pg_leaked_secret"),
+        "user view contents must not leak through MCP, got: {message}"
     );
 
     // And qualified `public.pg_leak` is rejected by the validator, same as
@@ -6475,12 +6453,10 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("non-system"),
-        "public.pg_leak should be rejected by the validator, got: {body}"
+        message.contains("non-system"),
+        "public.pg_leak should be rejected by the validator, got: {message}"
     );
 
     // Legitimate unqualified system queries must still work: the tight
@@ -6498,11 +6474,7 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body["error"].is_null(),
-        "legitimate unqualified system query should succeed, got: {body}"
-    );
-    let result_text = body["result"]["content"][0]["text"].as_str().unwrap();
+    let result_text = mcp_tool_text(body);
     assert!(
         result_text.contains("materialize"),
         "query should return the default database, got: {result_text}"
@@ -6612,11 +6584,10 @@ fn test_mcp_developer_schema_shadowing() {
         (21, "SHOW VIEWS FROM materialize.information_schema"),
         (22, "SHOW OBJECTS FROM information_schema"),
     ] {
-        let body = query(id, sql);
-        let message = body["error"]["message"].as_str().unwrap_or_default();
+        let message = mcp_tool_error(query(id, sql));
         assert!(
             message.starts_with("Query validation failed"),
-            "{sql} should fail validation, got: {body}"
+            "{sql} should fail validation, got: {message}"
         );
     }
 
@@ -6626,7 +6597,7 @@ fn test_mcp_developer_schema_shadowing() {
         "SELECT * FROM (WITH mz_cte_leak AS (SELECT 1) SELECT * FROM mz_cte_leak) x, \
          mz_cte_leak, mz_catalog.mz_databases",
     );
-    assert!(body["error"].is_object(), "got: {body}");
+    mcp_tool_error(body);
 
     // Names of system relations read the system relation, even while a user
     // schema could take the name.
@@ -6739,19 +6710,17 @@ fn test_mcp_developer_rbac_passthrough() {
             .unwrap();
     }
 
-    // The developer `query` tool wraps adapter errors in `result.isError`
-    // rather than raising a JSON-RPC `error`, so both shapes have to be
-    // handled here.
-    let error_message = |body: &serde_json::Value| -> String {
-        if let Some(msg) = body["error"]["message"].as_str() {
-            return msg.to_string();
+    // An empty string means the query succeeded.
+    let error_message = |body: serde_json::Value| -> String {
+        let result = serde_json::from_value::<McpToolCallResponse>(body.clone())
+            .ok()
+            .and_then(|response| response.result)
+            .unwrap_or_else(|| panic!("expected a tool result: {body}"));
+        if result.is_error {
+            result.content.into_iter().map(|c| c.text).collect()
+        } else {
+            String::new()
         }
-        if body["result"]["isError"].as_bool() == Some(true) {
-            if let Some(text) = body["result"]["content"][0]["text"].as_str() {
-                return text.to_string();
-            }
-        }
-        String::new()
     };
 
     let mcp_query = |sql: &str, id: i64| -> String {
@@ -6768,7 +6737,7 @@ fn test_mcp_developer_rbac_passthrough() {
             }),
         );
         assert_eq!(status, StatusCode::OK, "unexpected HTTP status for {sql}");
-        error_message(&body)
+        error_message(body)
     };
 
     let pgwire_query = |sql: &str| -> String {
@@ -7088,26 +7057,6 @@ fn test_mcp_unified_ignores_route_query_flags() {
 #[cfg_attr(miri, ignore)]
 #[allow(clippy::disallowed_methods)]
 fn test_mcp_query_rejects_side_effecting_functions() {
-    #[derive(serde::Deserialize)]
-    struct ToolCallResponse {
-        result: Option<ToolCallResult>,
-        error: Option<RpcError>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ToolCallResult {
-        content: Vec<TextContent>,
-        #[serde(rename = "isError")]
-        is_error: bool,
-    }
-    #[derive(serde::Deserialize)]
-    struct TextContent {
-        text: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct RpcError {
-        message: String,
-    }
-
     let server = test_util::TestHarness::default()
         .with_mcp_routes(true, true)
         .with_mcp_unified_route()
@@ -7147,21 +7096,62 @@ fn test_mcp_query_rejects_side_effecting_functions() {
             .send()
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let body: ToolCallResponse = res.json().unwrap();
-        let message = match (body.result, body.error) {
-            (_, Some(error)) => error.message,
-            (Some(result), None) => {
-                let text: String = result.content.into_iter().map(|c| c.text).collect();
-                assert!(result.is_error, "{route}: must be rejected, got: {text}");
-                text
-            }
-            (None, None) => panic!("{route}: empty JSON-RPC response"),
-        };
+        let message = mcp_tool_error(res.json().unwrap());
         assert!(
             message.contains("pg_cancel_backend"),
             "{route}: unexpected error: {message}"
         );
     }
+}
+
+/// A `tools/call` response, typed as far as the MCP tests read it.
+#[derive(Debug, serde::Deserialize)]
+struct McpToolCallResponse {
+    result: Option<McpToolCallResult>,
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct McpToolCallResult {
+    content: Vec<McpTextContent>,
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct McpTextContent {
+    text: String,
+}
+
+/// Returns the text of a failed tool run. Panics unless `body` is a result with
+/// `isError` set.
+fn mcp_tool_error(body: serde_json::Value) -> String {
+    let response: McpToolCallResponse = serde_json::from_value(body.clone())
+        .unwrap_or_else(|e| panic!("not a tools/call response ({e}): {body}"));
+    assert!(
+        response.error.is_none(),
+        "expected an isError result: {body}"
+    );
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("expected a result: {body}"));
+    assert!(result.is_error, "expected isError: {body}");
+    result.content.into_iter().map(|c| c.text).collect()
+}
+
+/// Returns the text of a successful tool run. Panics on an error of either kind.
+fn mcp_tool_text(body: serde_json::Value) -> String {
+    let response: McpToolCallResponse = serde_json::from_value(body.clone())
+        .unwrap_or_else(|e| panic!("not a tools/call response ({e}): {body}"));
+    assert!(
+        response.error.is_none(),
+        "unexpected JSON-RPC error: {body}"
+    );
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("expected a result: {body}"));
+    assert!(!result.is_error, "unexpected isError: {body}");
+    result.content.into_iter().map(|c| c.text).collect()
 }
 
 /// Helper to POST a JSON-RPC request to an MCP endpoint and return the parsed response.
@@ -7669,10 +7659,7 @@ fn test_mcp_agent_with_data_product() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Data product not found"),
+        mcp_tool_error(body).contains("Data product not found"),
         "SQL injection in name should be safely handled"
     );
 
@@ -7691,10 +7678,7 @@ fn test_mcp_agent_with_data_product() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Invalid data product name"),
+        mcp_tool_error(body).contains("Invalid data product name"),
         "SQL injection in read_data_product name should be rejected by validation"
     );
 
@@ -7715,10 +7699,7 @@ fn test_mcp_agent_with_data_product() {
     // The cluster name is escaped, so this should fail as an invalid cluster, not execute
     // injection. It may be a query execution error (bad cluster name) which is fine - the key
     // is no injection.
-    assert!(
-        body["error"].is_object(),
-        "injection in cluster should produce an error, not succeed"
-    );
+    mcp_tool_error(body);
 }
 
 /// Verifies that the `WWW-Authenticate` challenge on a 401 for an MCP
@@ -8614,10 +8595,7 @@ fn test_mcp_agent_rbac() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Data product not found"),
+        mcp_tool_error(body).contains("Data product not found"),
         "read_data_product should fail with not-found when SELECT is revoked"
     );
 
@@ -8703,22 +8681,14 @@ fn test_mcp_agent_query_reads_null_cluster_product() {
     ] {
         let (status, body) = call(2, "query", arguments.clone());
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            body["error"].is_null() && body["result"]["isError"] != true,
-            "{arguments} should read on the default cluster: {body}"
-        );
-        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        let text = mcp_tool_text(body);
         assert!(text.contains("42"), "{arguments} returned {text}");
     }
 
     // `read_data_product` without an override falls back the same way.
     let (status, body) = call(4, "read_data_product", serde_json::json!({"name": product}));
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body["error"].is_null() && body["result"]["isError"] != true,
-        "read_data_product should read on the default cluster: {body}"
-    );
-    let text = body["result"]["content"][0]["text"].as_str().unwrap();
+    let text = mcp_tool_text(body);
     assert!(text.contains("42"), "read_data_product returned {text}");
 
     let (status, body) = call(
@@ -8727,13 +8697,10 @@ fn test_mcp_agent_query_reads_null_cluster_product() {
         serde_json::json!({"cluster": "hidden", "sql_query": sql_query}),
     );
     assert_eq!(status, StatusCode::OK);
-    let error = body["error"]["message"]
-        .as_str()
-        .or_else(|| body["result"]["content"][0]["text"].as_str())
-        .unwrap_or_default();
+    let error = mcp_tool_error(body);
     assert!(
         error.contains("permission denied"),
-        "naming the hidden cluster should be refused: {body}"
+        "naming the hidden cluster should be refused: {error}"
     );
 }
 
