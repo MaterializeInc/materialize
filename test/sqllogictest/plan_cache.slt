@@ -687,6 +687,22 @@ EXECUTE template_bad_pattern_column(5, 'value')
 ----
 value-5
 
+# EXPLAIN of an execution whose statement has no cache entry yet and would get a lookup template.
+
+statement ok
+PREPARE template_explained AS SELECT v FROM t WHERE k = $1 AND v = $2
+
+statement ok
+EXPLAIN EXECUTE template_explained(5, 'value-5')
+
+query T
+EXECUTE template_explained(5, 'value-5')
+----
+value-5
+
+statement ok
+EXPLAIN EXECUTE template_explained(6, 'value-6')
+
 simple conn=mz_system,user=mz_system
 ALTER SYSTEM RESET plan_cache_lookup_templates
 ----

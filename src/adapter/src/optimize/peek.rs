@@ -199,8 +199,9 @@ impl Optimizer {
         };
         // The execution that makes the template uses it too, so that the statement's first
         // execution runs the plan that its later ones run.
+        // An EXPLAIN needs the trace of the second stage, which a template skips.
         let new_lookup_template = match &new_local_mir_plan {
-            Some(plan) if lookup_templates => {
+            Some(plan) if lookup_templates && self.config.mode != OptimizeMode::Explain => {
                 let indexes =
                     DataflowBuilder::new(self.catalog.state(), self.compute_instance.clone())
                         .with_config(&self.config);
