@@ -14,6 +14,7 @@ use std::cmp::max;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use differential_dataflow::lattice::Lattice;
 use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use mz_audit_log::VersionedEvent;
+use mz_ore::assert::soft_assertions_enabled;
 use mz_ore::cast::CastFrom;
 use mz_ore::metrics::MetricsFutureExt;
 use mz_ore::now::EpochMillis;
@@ -37,6 +39,7 @@ use mz_persist_client::read::{Listen, ListenEvent, ReadHandle};
 use mz_persist_client::write::WriteHandle;
 use mz_persist_client::{Diagnostics, PersistClient, ShardId};
 use mz_persist_types::codec_impls::UnitSchema;
+use mz_persist_types::stats::{BytesStats, ColumnStatKinds, JsonStats, PartStats};
 use mz_proto::TryFromProtoError;
 use mz_repr::Diff;
 use mz_storage_client::controller::PersistEpoch;
@@ -908,9 +911,8 @@ impl<U: ApplyUpdate<StateUpdateKind>> PersistHandle<StateUpdateKind, U> {
     async fn persist_snapshot(&self) -> impl Iterator<Item = StateUpdate> + DoubleEndedIterator {
         let mut read_handle = self.read_handle().await;
         let as_of = as_of(&read_handle, self.upper);
-        let snapshot = snapshot_binary(&mut read_handle, as_of, &self.metrics)
-            .await
-            .map(|update| update.try_into().expect("kind decoding error"));
+        let (snapshot, _) = snapshot_binary(&mut read_handle, as_of, &self.metrics, false).await;
+        let snapshot = snapshot.map(|update| update.try_into().expect("kind decoding error"));
         read_handle.expire().await;
         snapshot
     }
@@ -923,13 +925,16 @@ pub(crate) struct UnopenedCatalogStateInner {
     configs: BTreeMap<String, u64>,
     /// A cache of the settings collection of the catalog.
     settings: BTreeMap<String, String>,
+    /// The number of audit log updates in the persist parts that catalog init skipped.
+    skipped_audit_log_updates: Diff,
 }
 
 impl UnopenedCatalogStateInner {
-    fn new() -> UnopenedCatalogStateInner {
+    fn new(skipped_audit_log_updates: Diff) -> UnopenedCatalogStateInner {
         UnopenedCatalogStateInner {
             configs: BTreeMap::new(),
             settings: BTreeMap::new(),
+            skipped_audit_log_updates,
         }
     }
 }
@@ -1001,6 +1006,8 @@ impl UnopenedPersistCatalogState {
     ///
     /// All usages of the persist catalog must go through this function. That includes the
     /// catalog-debug tool, the adapter's catalog, etc.
+    ///
+    /// See [`crate::durable::persist_backed_catalog_state`] for `skip_audit_log_parts`.
     #[mz_ore::instrument]
     pub(crate) async fn new(
         persist_client: PersistClient,
@@ -1008,6 +1015,7 @@ impl UnopenedPersistCatalogState {
         version: semver::Version,
         deploy_generation: Option<u64>,
         metrics: Arc<Metrics>,
+        skip_audit_log_parts: bool,
     ) -> Result<UnopenedPersistCatalogState, DurableCatalogError> {
         let catalog_shard_id = shard_id(organization_id, CATALOG_SEED);
         debug!(?catalog_shard_id, "new persist backed catalog state");
@@ -1077,17 +1085,39 @@ impl UnopenedPersistCatalogState {
         let snapshot_start = Instant::now();
         info!("startup: envd serve: catalog init: snapshot beginning");
         let as_of = as_of(&read_handle, upper);
-        let snapshot: Vec<_> = snapshot_binary(&mut read_handle, as_of, &metrics)
-            .await
+        let (snapshot, skipped_audit_log_updates) =
+            snapshot_binary(&mut read_handle, as_of, &metrics, skip_audit_log_parts).await;
+        let snapshot: Vec<_> = snapshot
             .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
             .collect();
+        if skipped_audit_log_updates != Diff::ZERO && soft_assertions_enabled() {
+            let (full, _) = snapshot_binary(&mut read_handle, as_of, &metrics, false).await;
+            let full: Vec<_> = full
+                .filter(|update| !update.kind.is_audit_log())
+                .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
+                .sorted()
+                .collect();
+            let fetched: Vec<_> = snapshot
+                .iter()
+                .filter(|(kind, _, _)| !kind.is_audit_log())
+                .cloned()
+                .sorted()
+                .collect();
+            soft_assert_eq_or_log!(
+                fetched,
+                full,
+                "skipped a part that holds updates other than audit log updates"
+            );
+        }
         let listen = read_handle
             .listen(Antichain::from_elem(as_of))
             .await
             .expect("invalid usage");
         info!(
-            "startup: envd serve: catalog init: snapshot complete in {:?}",
-            snapshot_start.elapsed()
+            "startup: envd serve: catalog init: snapshot complete in {:?}, skipped {} audit log \
+             updates",
+            snapshot_start.elapsed(),
+            skipped_audit_log_updates,
         );
 
         let mut handle = UnopenedPersistCatalogState {
@@ -1100,7 +1130,7 @@ impl UnopenedPersistCatalogState {
             shard_id: catalog_shard_id,
             // Initialize empty in-memory state.
             snapshot: Vec::new(),
-            update_applier: UnopenedCatalogStateInner::new(),
+            update_applier: UnopenedCatalogStateInner::new(skipped_audit_log_updates),
             upper,
             fenceable_token: FenceableToken::new(deploy_generation),
             catalog_content_version: version,
@@ -1110,9 +1140,11 @@ impl UnopenedPersistCatalogState {
             updates_applied: 0,
         };
         // If the snapshot is not consolidated, and we see multiple epoch values while applying the
-        // updates, then we might accidentally fence ourselves out.
+        // updates, then we might accidentally fence ourselves out. Audit log updates hold no epoch.
         soft_assert_no_log!(
-            snapshot.iter().all(|(_, _, diff)| *diff == Diff::ONE),
+            snapshot
+                .iter()
+                .all(|(kind, _, diff)| *diff == Diff::ONE || kind.is_audit_log()),
             "snapshot should be consolidated: {snapshot:#?}"
         );
 
@@ -1279,7 +1311,8 @@ impl UnopenedPersistCatalogState {
             .into_iter()
             .partition(|(update, _, _)| update.is_audit_log());
         self.snapshot = snapshot;
-        let audit_log_count = audit_logs.iter().map(|(_, _, diff)| diff).sum::<Diff>();
+        let audit_log_count = audit_logs.iter().map(|(_, _, diff)| diff).sum::<Diff>()
+            + self.update_applier.skipped_audit_log_updates;
         drop(audit_logs);
 
         // Perform data migrations.
@@ -2061,44 +2094,93 @@ async fn fetch_catalog_shard_version(
 }
 
 /// Generates an iterator of [`StateUpdate`] that contain all updates to the catalog
-/// state up to, and including, `as_of`.
+/// state up to, and including, `as_of`, and returns the number of audit log updates it skipped.
 ///
-/// The output is consolidated and sorted by timestamp in ascending order.
+/// With `skip_audit_log_parts`, parts whose stats show that they hold only audit log updates are
+/// not fetched. Part stats carry no diffs, so the count is a row count.
+///
+/// The output is sorted by timestamp in descending order. It is consolidated, except for audit log
+/// updates whose counterparts are in skipped parts.
 #[mz_ore::instrument(level = "debug")]
 async fn snapshot_binary(
     read_handle: &mut ReadHandle<SourceData, (), Timestamp, StorageDiff>,
     as_of: Timestamp,
     metrics: &Arc<Metrics>,
-) -> impl Iterator<Item = StateUpdate<StateUpdateKindJson>> + DoubleEndedIterator + use<> {
+    skip_audit_log_parts: bool,
+) -> (
+    impl Iterator<Item = StateUpdate<StateUpdateKindJson>> + DoubleEndedIterator + use<>,
+    Diff,
+) {
     metrics.snapshots_taken.inc();
     let histogram = metrics.snapshot_latency_seconds.clone();
-    snapshot_binary_inner(read_handle, as_of)
+    snapshot_binary_inner(read_handle, as_of, skip_audit_log_parts)
         .wall_time()
         .observe(histogram)
         .await
 }
 
-/// Generates an iterator of [`StateUpdate`] that contain all updates to the catalog
-/// state up to, and including, `as_of`.
-///
-/// The output is consolidated and sorted by timestamp in ascending order.
+/// See [`snapshot_binary`].
 #[mz_ore::instrument(level = "debug")]
 async fn snapshot_binary_inner(
     read_handle: &mut ReadHandle<SourceData, (), Timestamp, StorageDiff>,
     as_of: Timestamp,
-) -> impl Iterator<Item = StateUpdate<StateUpdateKindJson>> + DoubleEndedIterator + use<> {
-    let snapshot = read_handle
-        .snapshot_and_fetch(Antichain::from_elem(as_of))
+    skip_audit_log_parts: bool,
+) -> (
+    impl Iterator<Item = StateUpdate<StateUpdateKindJson>> + DoubleEndedIterator + use<>,
+    Diff,
+) {
+    let skipped_audit_log_updates = AtomicI64::new(0);
+    let mut cursor = read_handle
+        .snapshot_cursor(Antichain::from_elem(as_of), |stats| {
+            let audit_log_updates = stats
+                .filter(|_| skip_audit_log_parts)
+                .and_then(|stats| stats.try_decode().ok())
+                .and_then(|stats| audit_log_only_part_len(&stats));
+            if let Some(updates) = audit_log_updates {
+                let updates = i64::try_from(updates).expect("part length fits in i64");
+                skipped_audit_log_updates.fetch_add(updates, Ordering::Relaxed);
+            }
+            audit_log_updates.is_none()
+        })
         .await
         .expect("we have advanced the restart_as_of by the since");
+    let mut snapshot = Vec::new();
+    while let Some(updates) = cursor.next().await {
+        snapshot.extend(updates);
+    }
+    differential_dataflow::consolidation::consolidate_updates(&mut snapshot);
+    let skipped_audit_log_updates = Diff::from(skipped_audit_log_updates.into_inner());
     soft_assert_no_log!(
-        snapshot.iter().all(|(_, _, diff)| *diff == 1),
-        "snapshot_and_fetch guarantees a consolidated result: {snapshot:#?}"
+        skipped_audit_log_updates != Diff::ZERO || snapshot.iter().all(|(_, _, diff)| *diff == 1),
+        "a consolidated catalog snapshot holds only insertions: {snapshot:#?}"
     );
-    snapshot
+    let snapshot = snapshot
         .into_iter()
         .map(Into::<StateUpdate<StateUpdateKindJson>>::into)
-        .sorted_by(|a, b| Ord::cmp(&b.ts, &a.ts))
+        .sorted_by(|a, b| Ord::cmp(&b.ts, &a.ts));
+    (snapshot, skipped_audit_log_updates)
+}
+
+/// Returns the number of updates in a part if its stats show that all of them are audit log
+/// updates.
+fn audit_log_only_part_len(stats: &PartStats) -> Option<usize> {
+    let len = stats.key.len;
+    let errors = stats.key.col("err")?.try_as_optional_bytes().ok()?;
+    let ok = stats.key.col("ok")?.try_as_optional_struct().ok()?.some;
+    let ColumnStatKinds::Bytes(BytesStats::Json(JsonStats::Maps(fields))) = &ok.col("data")?.values
+    else {
+        return None;
+    };
+    let kind = fields.get("kind")?;
+    let JsonStats::Strings(bounds) = &kind.stats else {
+        return None;
+    };
+    let audit_log_kind = StateUpdateKindJson::audit_log_kind();
+    let only_audit_log = errors.none == len
+        && kind.len == len
+        && bounds.lower == audit_log_kind
+        && bounds.upper == audit_log_kind;
+    only_audit_log.then_some(len)
 }
 
 /// Convert an [`Antichain<Timestamp>`] to a [`Timestamp`].
@@ -2319,6 +2401,14 @@ impl UnopenedPersistCatalogState {
     async fn current_snapshot(
         &mut self,
     ) -> Result<impl IntoIterator<Item = StateUpdate> + '_, CatalogError> {
+        if self.update_applier.skipped_audit_log_updates != Diff::ZERO {
+            return Err(DurableCatalogError::Internal(
+                "catalog was initialized without the persist parts that hold only audit log \
+                 entries"
+                    .to_string(),
+            )
+            .into());
+        }
         self.sync_to_current_upper().await?;
         self.consolidate();
         Ok(self.snapshot.iter().cloned().map(|(kind, ts, diff)| {

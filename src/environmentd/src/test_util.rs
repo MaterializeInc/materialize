@@ -912,6 +912,7 @@ impl Listeners {
         let catalog_config = CatalogConfig {
             persist_clients: Arc::clone(&persist_clients),
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
+            skip_audit_log_parts: true,
         };
 
         let inner = self

@@ -15,3 +15,9 @@ A nice oneliner for converting from YAML to JSON is:
 ```
 python -c 'import sys,json,yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))'
 ```
+
+To check the audit log part skip that `environmentd` uses at boot against a catalog, add
+`--skip-audit-log-parts` and set `MZ_SOFT_ASSERTIONS=1`. When catalog init skips any part, it also
+reads the full snapshot and fails if the skip dropped an entry that is not an audit log entry. The
+`catalog init: snapshot complete` log line reports the snapshot time and how many audit log updates
+were skipped. With nothing skipped, the full-snapshot comparison does not run.
