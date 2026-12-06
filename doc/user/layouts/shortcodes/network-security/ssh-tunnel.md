@@ -37,9 +37,9 @@ to retrieve the public keys for the SSH tunnel connection you just created:
     ```
 
     ```
-    | id    | public_key_1                          | public_key_2                          |
-    |-------|---------------------------------------|---------------------------------------|
-    | u75   | ssh-ed25519 AAAA...76RH materialize   | ssh-ed25519 AAAA...hLYV materialize   |
+    | id    | public_key_1                                | public_key_2                                |
+    |-------|---------------------------------------------|---------------------------------------------|
+    | u75   | ecdsa-sha2-nistp384 AAAA...76RH materialize | ecdsa-sha2-nistp384 AAAA...hLYV materialize |
     ```
 
 
@@ -51,8 +51,8 @@ to retrieve the public keys for the SSH tunnel connection you just created:
 
     ```bash
     # Command for Linux
-    echo "ssh-ed25519 AAAA...76RH materialize" >> ~/.ssh/authorized_keys
-    echo "ssh-ed25519 AAAA...hLYV materialize" >> ~/.ssh/authorized_keys
+    echo "ecdsa-sha2-nistp384 AAAA...76RH materialize" >> ~/.ssh/authorized_keys
+    echo "ecdsa-sha2-nistp384 AAAA...hLYV materialize" >> ~/.ssh/authorized_keys
     ```
 
 1. Configure your internal firewall to allow the SSH bastion host to connect to your Kafka cluster or PostgreSQL instance.

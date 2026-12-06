@@ -681,6 +681,7 @@
         HOST '<hostname>',
         PORT <port>,
         USER '<username>'
+        [, KEY ALGORITHM '<algorithm>']
     );
   syntax_elements:
     - name: "`<connection_name>`"
@@ -701,6 +702,12 @@
         *Value:* `text`. Required.
 
         The name of the user to connect as.
+    - name: "`KEY ALGORITHM`"
+      description: |
+        *Value:* `text`. Optional.
+
+        The algorithm of the generated key pairs: `ecdsa-sha2-nistp384`
+        (default) or `ssh-ed25519`. Cannot be changed after creation.
 
 - name: "syntax-gcp"
   code: |
