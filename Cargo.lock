@@ -9079,6 +9079,7 @@ dependencies = [
  "reqwest 0.13.5",
  "sentry",
  "serde",
+ "serde_bytes",
  "smallvec",
  "thiserror 2.0.21",
  "timely",
