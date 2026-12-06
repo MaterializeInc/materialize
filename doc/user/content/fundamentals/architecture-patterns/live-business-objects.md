@@ -112,11 +112,38 @@ the same way. See [Ingest data](/ingest-data/).
 ## Define each business object as a view
 
 Write one view per business object. The view joins the pieces each service
-owns into one row per object:
+owns into one row per object.
+
+Start with the order, which joins all four services:
 
 ```mzsql
 CREATE SCHEMA objects;
 
+CREATE VIEW objects.orders AS
+SELECT o.order_id,
+       o.customer_id,
+       c.name AS customer_name,
+       o.status AS order_status,
+       o.total_cents,
+       o.placed_at,
+       s.carrier,
+       s.status AS shipment_status,
+       s.updated_at AS shipment_updated_at,
+       t.open_tickets
+FROM orders.orders o
+JOIN accounts.customers c USING (customer_id)
+LEFT JOIN shipping.shipments s USING (order_id)
+LEFT JOIN (
+    SELECT order_id, count(*) AS open_tickets
+    FROM support.tickets
+    WHERE status = 'open'
+    GROUP BY order_id
+) t USING (order_id);
+```
+
+The customer rolls up orders, shipments, and tickets per customer:
+
+```mzsql
 CREATE VIEW objects.customers AS
 SELECT c.customer_id,
        c.name,
@@ -147,10 +174,6 @@ LEFT JOIN (
     GROUP BY customer_id
 ) t USING (customer_id);
 ```
-
-Define `objects.orders` the same way: one row per order, with its customer,
-shipment status, and open tickets. The full definitions are in the reference
-repo's `materialize/setup.sql`.
 
 ## Compose business objects
 
@@ -235,6 +258,8 @@ CREATE TABLE objects.relationships (
     referenced_table   text   NOT NULL,
     referenced_columns text[] NOT NULL
 );
+COMMENT ON TABLE objects.relationships IS
+    'Join relationships between business objects. Each row says that columns in table_name reference referenced_columns in referenced_table. Query this table before joining business objects, and use the keys as written.';
 CREATE INDEX relationships_table_name_idx
     IN CLUSTER serving ON objects.relationships (table_name);
 
@@ -260,7 +285,7 @@ ALTER ROLE support_agent SET restrict_to_user_objects = true;
 
 Point the agent's MCP client at the `materialize-agent` MCP server, at
 `<baseURL>/api/mcp/agent`. The `get_data_products` tool lists each indexed
-object with its comment, and the `query` tool runs SQL against the objects. See
+view with its comment, and the `query` tool runs SQL against the objects. See
 [MCP server for agents](/developer-tools/mcp-server/mcp-agent/) to authenticate
 with OAuth or a token.
 
@@ -288,13 +313,17 @@ commits it. Your numbers depend on your sources and cluster sizes. See
 Every query reads all business objects at one consistent timestamp, so an
 agent never sees a shipment marked delayed in `objects.orders` while
 `objects.customers` still counts it as on time. A transaction a service commits
-shows up whole. See [Isolation levels](/serve-results/isolation-level/).
+shows up whole. See [Isolation levels](/serve-results/isolation-level/) and
+[Ingest data from PostgreSQL](/ingest-data/postgres/).
 
 ## Production considerations
 
 - **Expose objects, not source tables.** Grant agents access to the `objects`
   schema only. Keep the services' raw tables private, so that you can change a
   service's schema without breaking agents.
+- **Grant access to new objects.** `GRANT SELECT ON ALL TABLES` covers only
+  objects that exist when it runs. Grant `SELECT` on each new business object,
+  or set [default privileges](/sql/alter-default-privileges/) on the schema.
 - **Size the serving cluster for the indexes.** Each index holds every row of
   its object in memory. See [Clusters](/clusters/).
 - **Add replicas for availability.** A cluster with two replicas keeps serving
