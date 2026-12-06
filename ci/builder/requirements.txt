@@ -128,7 +128,7 @@ ec2instanceconnectcli==1.0.3
     # via -r requirements.in
 executing==2.3.0
     # via stack-data
-fastavro==1.13.1
+fastavro==1.14.0
     # via -r requirements.in
 fastjsonschema==2.22.3
     # via nbformat
@@ -388,7 +388,7 @@ pandas==3.1.2
     # via
     #   -r requirements.in
     #   matplotlib-stubs
-pandas-stubs==3.1.0.261029
+pandas-stubs==3.1.2.261202
     # via -r requirements.in
 pandocfilters==1.5.1
     # via nbconvert
