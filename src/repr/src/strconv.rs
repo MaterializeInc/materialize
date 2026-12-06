@@ -31,6 +31,7 @@ use std::num::FpCategory;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
+use chrono::format::{Item, Numeric as ChronoNumeric, Pad};
 use chrono::offset::{Offset, TimeZone};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use dec::OrderedDecimal;
@@ -467,6 +468,26 @@ fn parse_date_inner(s: &str, order: DateOrder) -> Result<Date, ParseError> {
     }
 }
 
+/// `%m-%d %H:%M:%S` as parsed chrono format items. Formatting with the
+/// specifier string parses it again on every call.
+const TIMESTAMP_ITEMS: &[Item<'static>] = &[
+    Item::Numeric(ChronoNumeric::Month, Pad::Zero),
+    Item::Literal("-"),
+    Item::Numeric(ChronoNumeric::Day, Pad::Zero),
+    Item::Literal(" "),
+    Item::Numeric(ChronoNumeric::Hour, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(ChronoNumeric::Minute, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(ChronoNumeric::Second, Pad::Zero),
+];
+
+/// The `%m-%d` prefix of [`TIMESTAMP_ITEMS`].
+const DATE_ITEMS: &[Item<'static>] = TIMESTAMP_ITEMS.split_at(3).0;
+
+/// The `%H:%M:%S` suffix of [`TIMESTAMP_ITEMS`].
+const TIME_ITEMS: &[Item<'static>] = TIMESTAMP_ITEMS.split_at(4).1;
+
 /// Writes a [`Date`] to `buf`.
 pub fn format_date<F>(buf: &mut F, d: Date) -> Nestable
 where
@@ -474,7 +495,12 @@ where
 {
     let d: NaiveDate = d.into();
     let (year_ad, year) = d.year_ce();
-    write!(buf, "{:04}-{}", year, d.format("%m-%d"));
+    write!(
+        buf,
+        "{:04}-{}",
+        year,
+        d.format_with_items(DATE_ITEMS.iter())
+    );
     if !year_ad {
         write!(buf, " BC");
         // The ` BC` suffix carries whitespace, which every element escaper
@@ -557,7 +583,7 @@ where
             (_, _wrapped) => (t, MICROS_PER_SECOND - 1),
         },
     };
-    write!(buf, "{}", t.format("%H:%M:%S"));
+    write!(buf, "{}", t.format_with_items(TIME_ITEMS.iter()));
     format_micros(buf, micros);
     Nestable::Yes
 }
@@ -640,7 +666,12 @@ where
 {
     let (ts, micros) = round_to_micros(*ts);
     let (year_ad, year) = ts.year_ce();
-    write!(buf, "{:04}-{}", year, ts.format("%m-%d %H:%M:%S"));
+    write!(
+        buf,
+        "{:04}-{}",
+        year,
+        ts.format_with_items(TIMESTAMP_ITEMS.iter())
+    );
     format_micros(buf, micros);
     if !year_ad {
         write!(buf, " BC");
@@ -716,7 +747,12 @@ where
 {
     let (ts, micros) = round_to_micros(ts.naive_utc());
     let (year_ad, year) = ts.year_ce();
-    write!(buf, "{:04}-{}", year, ts.format("%m-%d %H:%M:%S"));
+    write!(
+        buf,
+        "{:04}-{}",
+        year,
+        ts.format_with_items(TIMESTAMP_ITEMS.iter())
+    );
     format_micros(buf, micros);
     write!(buf, "+00");
     if !year_ad {
