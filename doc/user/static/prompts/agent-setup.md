@@ -52,25 +52,31 @@ Work through these steps in order, and stop to ask me if one fails.
 
    Wait for my answer before writing any SQL.
 
-4. Use the `mz-demo-data` skill to propose 2-3 live sources and one
-   materialized view that joins them, in plain language: the entities, their
-   columns, and the question the view answers. If I picked a suggestion, use
-   the names above. Otherwise, name the schema after my domain. Wait for my
-   OK, then build the sources. Each source should update every second and
-   start with an hour of history.
+4. Use the `mz-demo-data` skill to propose 2-3 live sources, each standing in
+   for a different system, and one materialized view that joins them, in plain
+   language: the entities, their columns, and the question the view answers.
+   If I picked a suggestion, use the names above. Otherwise, name the schema
+   after my domain. Wait for my OK, then build the sources. Each source should
+   update every second and start with an hour of history.
 
 5. Create the materialized view that joins all the sources into the metric I
    care about most.
 
-6. Prove it's live: run `SUBSCRIBE` on a small slice of the view
+6. Show that the view is a reusable data product: create a second
+   materialized view on top of the first, as another team would, instead of
+   joining the sources again. For example, roll it up by region, store, or
+   customer segment. Then show me one change in a source flowing through both
+   views.
+
+7. Prove it's live: run `SUBSCRIBE` on a small slice of the second view
    `WITH (PROGRESS)` for about 10 seconds (in psql, wrap it in
    `COPY (...) TO STDOUT`) and show me rows changing.
 
-7. Create an index on the view's lookup key, then run the `SELECT` an app
-   would send: a point lookup served from the in-memory index. Report how long
-   it took.
+8. Create an index on the first view's lookup key, then run the `SELECT` an
+   app would send: a point lookup served from the in-memory index. Report how
+   long it took.
 
-8. Report what you created, the output that proves steps 6 and 7, and
+9. Report what you created, the output that proves steps 6, 7 and 8, and
    anything that failed. Then ask whether I want to connect my real data:
    PostgreSQL, MySQL, SQL Server, Kafka or a webhook.
 

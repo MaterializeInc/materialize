@@ -11,16 +11,21 @@ aliases:
 
 {{% include-headless "/headless/materialize-intro/intro" %}}
 
-In this quickstart, you build a live data product from simulated data: a view
-of every sensor's health that stays up to date as new readings arrive.
+In this quickstart, you build two live data products on simulated data from
+three source systems. A reliability team joins the sources into the health of
+every sensor. An operations team then reuses that view to track each site.
 Specifically, you:
 
-- Simulate live data that updates every second.
+- Simulate live data from three sources that update every second.
 - Create a [materialized view](/fundamentals/concepts/views/#materialized-views)
-  that joins the data into the metric you care about. Materialize keeps it up to
-  date incrementally as the data changes.
-- Subscribe to the view to watch its results change.
-- Index the view and look up one row, the way an agent or app would.
+  that joins the sources. Materialize keeps it up to date incrementally as the
+  data changes.
+- Build a second materialized view on top of the first, the way another team
+  reuses a data product.
+- Subscribe to the second view to watch its results change.
+- Index the first view and look up one row, the way an agent or app would.
+
+{{< highlight-diagram src="images/quickstart_architecture.svg" >}}
 
 You can have your coding agent do all of this for you, or build it yourself step
 by step.
@@ -42,12 +47,14 @@ yourself](#build-it-yourself), on data that looks like yours:
    Docker.
 1. It asks what you want to build. You can pick one of its suggestions or
    describe your own data in a sentence.
-1. It proposes live, simulated data in plain language and builds it once you
-   agree.
-1. It creates a materialized view that joins the data into the metric you care
-   about most.
-1. It subscribes to the view to show you results changing.
-1. It indexes the view and runs a point lookup served from memory.
+1. It proposes live, simulated sources in plain language and builds them once
+   you agree.
+1. It creates a materialized view that joins the sources into the metric you
+   care about most.
+1. It builds a second materialized view on top of the first, the way another
+   team would reuse it.
+1. It subscribes to the second view to show you results changing.
+1. It indexes the first view and runs a point lookup served from memory.
 1. It asks whether you want to connect your real data.
 
 ## Build it yourself
@@ -64,8 +71,9 @@ Alternatively:
 - [Download and run the Materialize
   Emulator](/developer-tools/install-materialize-emulator/), then open the
   Materialize Console at [http://localhost:6874](http://localhost:6874). The
-  Materialize Emulator does not provide the full experience of using
-  Materialize.
+  emulator runs locally and has the same functionality as Materialize Cloud and
+  Self-Managed Materialize. Its performance isn't comparable to those
+  offerings, so expect better performance in real-world use.
 
 - Use your [Self-Managed Materialize](/self-managed-deployments/) deployment's
   Materialize Console.
@@ -85,24 +93,25 @@ CREATE SCHEMA iot;
 Then select `materialize.iot` from the namespace dropdown at the top of the SQL
 Shell, so that the objects you create in the next steps land in this schema.
 
-### Step 2. Simulate live sensor data
+### Step 2. Simulate three live sources
+
+{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="sources" caption="This step creates the sources." >}}
 
 In production, your data arrives through
 [sources](/fundamentals/concepts/sources/) that continuously ingest changes
-from your databases and event streams. For this quickstart, you simulate that
-data in SQL: a fleet of 128 sensors across 16 sites, each reporting 8 readings
-every second, with an hour of history.
+from your databases and event streams. Each system owns part of the picture.
+For this quickstart, you simulate three of them in SQL:
 
-Run the following SQL. The first views produce a one-hour window of
+| Object | Stands in for | Contents |
+| --- | --- | --- |
+| `readings` | Sensor telemetry in a Kafka topic | 8 readings every second from 128 sensors, with an hour of history. About 2% of readings spike above normal levels. |
+| `devices` | A device registry in PostgreSQL | One row per sensor, with its type, site, and alert threshold. |
+| `sites` | A site directory in MySQL | One row per site, with its region. |
+
+First, create `readings`. The first views produce a one-hour window of
 timestamps, one per second, that slides forward with
-[`mz_now()`](/sql/functions/now_and_mz_now/). The last two create the data
-you work with:
-
-- `devices`: one row per sensor, with its site, sensor type, and alert
-  threshold.
-- `readings`: a materialized view of sensor readings that gains new rows every
-  second and drops rows older than an hour. About 2% of readings spike above
-  normal levels.
+[`mz_now()`](/sql/functions/now_and_mz_now/). `readings` is a materialized view
+that gains new rows every second and drops rows older than an hour:
 
 ```mzsql
 -- A one-hour window of timestamps, one per second, that slides forward with
@@ -163,18 +172,6 @@ FROM seconds
 WHERE mz_now() >= second
   AND mz_now() < second + '1 hour'::interval;
 
--- 128 sensors across 16 sites, each with its own alert threshold.
-CREATE VIEW devices AS
-SELECT
-    id::int AS id,
-    'dev-' || lpad(id::text, 4, '0') AS device_name,
-    (ARRAY['temperature', 'pressure', 'humidity', 'vibration'])[1 + mod(id, 4)] AS sensor_type,
-    'site-' || lpad(mod(id, 16)::text, 2, '0') AS site,
-    150 + mod(id * 7, 100) AS threshold
-FROM generate_series(0, 127) AS id;
-
-CREATE DEFAULT INDEX ON devices;
-
 -- 8 readings per second, each assigned to a sensor. About 2% of readings
 -- spike by 100.
 CREATE MATERIALIZED VIEW readings AS
@@ -194,6 +191,37 @@ SELECT
 FROM expanded;
 ```
 
+Then create `devices` and `sites` as tables, so that you can change them later:
+
+```mzsql
+-- 16 sites across 4 regions.
+CREATE TABLE sites (site text, region text);
+
+INSERT INTO sites
+SELECT
+    'site-' || lpad(id::text, 2, '0'),
+    (ARRAY['us-east', 'us-west', 'eu-central', 'ap-south'])[1 + mod(id, 4)]
+FROM generate_series(0, 15) AS id;
+
+-- 128 sensors, 8 per site, each with its own alert threshold.
+CREATE TABLE devices (
+    id int,
+    device_name text,
+    sensor_type text,
+    site text,
+    threshold numeric
+);
+
+INSERT INTO devices
+SELECT
+    id,
+    'dev-' || lpad(id::text, 4, '0'),
+    (ARRAY['temperature', 'pressure', 'humidity', 'vibration'])[1 + mod(id, 4)],
+    'site-' || lpad(mod(id, 16)::text, 2, '0'),
+    150 + mod(id * 7, 100)
+FROM generate_series(0, 127) AS id;
+```
+
 To check that data is flowing, count the readings:
 
 ```mzsql
@@ -203,32 +231,36 @@ SELECT count(*) FROM readings;
 With an hour of history at 8 readings per second, the count stays at `28800`
 as new readings arrive and readings older than an hour drop out.
 
-### Step 3. Create a materialized view
+### Step 3. Join the sources in a materialized view
 
-Now build the data product: one row per sensor that joins `devices` and
-`readings` into the sensor's health over the last hour. Use [`CREATE
-MATERIALIZED VIEW`](/sql/create-materialized-view/):
+{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="mv" caption="This step creates the `device_health` data product." >}}
+
+Now build the first data product, as the reliability team: one row per sensor
+with its health over the last hour. It joins all three sources, so it needs
+data that no single source system has. Use [`CREATE MATERIALIZED
+VIEW`](/sql/create-materialized-view/):
 
 ```mzsql
 CREATE MATERIALIZED VIEW device_health AS
 SELECT
     d.device_name,
-    d.site,
     d.sensor_type,
+    d.site,
+    s.region,
     d.threshold,
     COUNT(*) AS readings,
     MAX(r.observed_at) AS last_reading_at,
-    ROUND(AVG(r.value), 2) AS avg_value,
     MAX(r.value) AS max_value,
     COUNT(*) FILTER (WHERE r.value > d.threshold) AS alerts
-FROM devices AS d
-JOIN readings AS r ON r.device_id = d.id
-GROUP BY d.device_name, d.site, d.sensor_type, d.threshold;
+FROM readings AS r
+JOIN devices AS d ON d.id = r.device_id
+JOIN sites AS s ON s.site = d.site
+GROUP BY d.device_name, d.sensor_type, d.site, s.region, d.threshold;
 ```
 
 Materialize computes the results once, then updates them **incrementally** as
-readings arrive and expire, instead of recomputing the join and aggregates from
-scratch. Query the sensors at one site:
+any of the three sources changes, instead of recomputing the joins and
+aggregates from scratch. Query the sensors at one site:
 
 ```mzsql
 SELECT * FROM device_health
@@ -239,36 +271,83 @@ ORDER BY device_name;
 The output should resemble the following (your results will differ):
 
 ```nofmt
- device_name |  site   | sensor_type | threshold | readings |    last_reading_at     | avg_value | max_value | alerts
--------------+---------+-------------+-----------+----------+------------------------+-----------+-----------+--------
- dev-0003    | site-03 | vibration   |       171 |      243 | 2026-12-04 18:00:46+00 |     103.4 |    269.65 |     11
- dev-0019    | site-03 | vibration   |       183 |      202 | 2026-12-04 18:01:13+00 |    105.16 |     243.1 |      3
- dev-0035    | site-03 | vibration   |       195 |      230 | 2026-12-04 18:01:18+00 |    104.01 |    263.82 |      2
+ device_name | sensor_type |  site   |  region  | threshold | readings |    last_reading_at     | max_value | alerts
+-------------+-------------+---------+----------+-----------+----------+------------------------+-----------+--------
+ dev-0003    | vibration   | site-03 | ap-south |       171 |      213 | 2026-12-06 18:23:39+00 |    274.11 |     10
+ dev-0019    | vibration   | site-03 | ap-south |       183 |      225 | 2026-12-06 18:23:36+00 |    251.55 |      3
+ dev-0035    | vibration   | site-03 | ap-south |       195 |      211 | 2026-12-06 18:23:42+00 |    273.32 |      2
  ...
 ```
 
-### Step 4. Subscribe to see results change
+### Step 4. Reuse the data product
+
+{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="reuse" caption="This step creates the `site_status` data product on top of `device_health`." >}}
+
+The operations team needs a view of each site, not each sensor. Instead of
+joining the sources again, they build on the reliability team's
+`device_health`. A sensor with 10 or more alerts in the last hour counts as at
+risk:
+
+```mzsql
+CREATE MATERIALIZED VIEW site_status AS
+SELECT
+    site,
+    region,
+    COUNT(*) AS devices,
+    COUNT(*) FILTER (WHERE alerts >= 10) AS devices_at_risk,
+    SUM(alerts) AS alerts
+FROM device_health
+GROUP BY site, region;
+```
+
+Both views stay consistent with each other and with the sources. To see a
+change flow through both, lower one sensor's threshold in the device registry:
+
+```mzsql
+UPDATE devices SET threshold = 100 WHERE device_name = 'dev-0083';
+```
+
+Then query the site:
+
+```mzsql
+SELECT * FROM site_status WHERE site = 'site-03';
+```
+
+`dev-0083` now counts more of its readings as alerts. The change flows through
+`device_health` into `site_status`, so `site-03` shows more alerts and one more
+device at risk:
+
+```nofmt
+  site   |  region  | devices | devices_at_risk | alerts
+---------+----------+---------+-----------------+--------
+ site-03 | ap-south |       8 |               3 |    167
+```
+
+### Step 5. Subscribe to see results change
+
+{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="subscribe" caption="This step streams changes to `site_status`." >}}
 
 [`SUBSCRIBE`](/sql/subscribe/) streams changes to a query's results as they
 happen, so an agent or app can react to them instead of polling. Subscribe to
-the sensors at one site:
+the sites in one region:
 
 ```mzsql
 SUBSCRIBE TO (
-    SELECT device_name, readings, alerts, max_value
-    FROM device_health
-    WHERE site = 'site-03'
+    SELECT site, devices_at_risk, alerts
+    FROM site_status
+    WHERE region = 'ap-south'
 );
 ```
 
 Toggle **Show diffs** to see each change as a retraction of the old row (`-1`)
-and an insertion of the new row (`+1`). The `readings` count changes every
-second as new readings arrive and readings older than an hour drop out. When
-a reading spikes above a sensor's threshold, its `alerts` count goes up.
+and an insertion of the new row (`+1`). A site's `alerts` count changes as
+readings above a sensor's threshold arrive or drop out of the last hour.
 
 To stop the subscription, click **Stop Streaming**.
 
-### Step 5. Index the view for fast lookups
+### Step 6. Index the view for fast lookups
+
+{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="index" caption="This step indexes `device_health` and serves a point lookup." >}}
 
 Agents and apps typically look up one row at a time, such as the health of one
 sensor. An [index](/fundamentals/concepts/indexes/) keeps a view's results in
@@ -311,10 +390,12 @@ Target cluster: quickstart
 
 ## Summary
 
-In this quickstart, you built a live data product on simulated data:
+In this quickstart, you built two live data products on simulated data:
 
-- A materialized view, `device_health`, that joins two inputs and stays up to
-  date incrementally as data arrives and expires.
+- A materialized view, `device_health`, that joins three sources and stays up
+  to date incrementally as data arrives, changes, and expires.
+- A second materialized view, `site_status`, that reuses `device_health`
+  instead of joining the sources again.
 - A subscription that streams changes to the view as they happen.
 - An index that serves point lookups on the view from memory.
 
