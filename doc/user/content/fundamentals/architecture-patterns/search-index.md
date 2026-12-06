@@ -160,6 +160,36 @@ embedding transform compares the two to find the columns that changed. The key
 is the document ID, so all changes to one document land in one partition, in
 order.
 
+For example, when a sale lowers a product's stock from 77 to 74 units, the
+sink writes this record, decoded from Avro. Only `units` differs between
+`before` and `after`, so the transform does not re-embed `content`:
+
+```json
+// Key
+{"product_id": 18}
+
+// Value
+{
+  "before": {"row": {
+    "product_id": 18, "name": "Moss linen duvet cover",
+    "brand": "Fernway", "category": "Home",
+    "content": "Moss linen duvet cover. Fernway Home. Stonewashed linen duvet cover that stays cool in summer and gets softer with every wash.",
+    "price": 36.35, "units": 77, "in_stock": true,
+    "rating": 4.6, "review_count": 5
+  }},
+  "after": {"row": {
+    "product_id": 18, "name": "Moss linen duvet cover",
+    "brand": "Fernway", "category": "Home",
+    "content": "Moss linen duvet cover. Fernway Home. Stonewashed linen duvet cover that stays cool in summer and gets softer with every wash.",
+    "price": 36.35, "units": 74, "in_stock": true,
+    "rating": 4.6, "review_count": 5
+  }}
+}
+```
+
+A new document has a `before` of `null`, and a deleted one has an `after` of
+`null`.
+
 ## Create the index
 
 The connector does not create a vector mapping, so create the index before
