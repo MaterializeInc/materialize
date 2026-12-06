@@ -14,7 +14,7 @@ FROM gcr.io/distroless/cc-debian13:debug-nonroot@sha256:36978857457484568ebc541e
 FROM node:26-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS azurite-build
 
 # renovate: datasource=github-digest depName=Azure/Azurite currentValue=main
-ARG AZURITE_REVISION=f049fde4517aa76917266dc637ff525f8990210b
+ARG AZURITE_REVISION=f277e92f12c2ae8c2e8d8a68b71c969cf657e199
 
 ADD https://github.com/Azure/Azurite/archive/${AZURITE_REVISION}.tar.gz /azurite-src.tar.gz
 
