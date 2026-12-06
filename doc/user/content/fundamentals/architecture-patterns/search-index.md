@@ -1,10 +1,10 @@
 ---
-title: "Live Search Index"
+title: "Interactive vector search pipelines"
 description: "Keep a vector or hybrid search index up to date: define the search document in SQL, sink its changes to Kafka, and re-embed only the documents whose text changed."
 menu:
   main:
     parent: architecture-patterns
-    name: "Live search index"
+    name: "Interactive vector search pipelines"
     weight: 15
     identifier: 'architecture-patterns-search-index'
 ---
@@ -56,7 +56,7 @@ docker compose up --build
 
 ## Architecture
 
-![Live search index architecture: Postgres tables flow through CDC into Materialize, which maintains the search document as a materialized view. A Kafka sink pushes each change to a topic. Kafka Connect embeds only the changed text with perfect-embedding and upserts the document into OpenSearch. Apps and agents run hybrid searches against OpenSearch.](/images/search_index_architecture.svg)
+![Interactive vector search pipeline architecture: Postgres tables flow through CDC into Materialize, which maintains the search document as a materialized view. A Kafka sink pushes each change to a topic. Kafka Connect embeds only the changed text with perfect-embedding and upserts the document into OpenSearch. Apps and agents run hybrid searches against OpenSearch.](/images/search_index_architecture.svg)
 
 1. Materialize ingests your operational data with change data capture.
 1. A materialized view defines the search document: one row per document,
@@ -139,10 +139,6 @@ Materialize works out which documents each upstream change affects. Renaming
 a brand updates the `content` of every product of that brand, and only those
 products. A new review updates one product's `rating`. You don't write that
 mapping.
-
-Cast `numeric` columns to `float8`. The Kafka sink encodes `numeric` as an
-Avro `decimal`, which is a `bytes` type, and the index expects a number. See
-[Avro type mapping](/sql/create-sink/kafka/#avro).
 
 ## Sink changes to Kafka
 
@@ -259,12 +255,6 @@ leaves the rest of the document alone:
   implements the OpenAI embeddings API. The reference repo uses it to run a
   local model.
 
-On Kafka Connect workers that ship Jackson modules as services, such as
-`confluentinc/cp-kafka-connect` 8.x, the connector task can fail with
-`BlackbirdModule not a subtype` or `Jdk8Module not a subtype`. The connector
-bundles its own Jackson and loads every module registered on the worker. The
-reference repo's `connect/Dockerfile` removes those service registrations.
-
 In the reference repo, a simulator changes prices, stock, and reviews several
 times a second. Each of those changes reaches the index, and none of them
 costs an embedding. Editing a description re-embeds one product. Renaming a
@@ -304,11 +294,6 @@ after the write to Postgres, end to end.
 
 ## Production considerations
 
-- **Rebuild with a new index, not in place.** A new sink's snapshot inserts
-  only the rows that exist when it starts, and does not remove stale documents.
-  To change the document shape or the embedding model, create a new view, sink,
-  topic, and index (`_v2`), wait for the new index to catch up, then move the
-  alias.
 - **Search indexes are not transactional.** The connector writes documents in
   batches. An upstream transaction that changes many documents becomes visible
   in search over several batches. When an agent needs the exact state of a
