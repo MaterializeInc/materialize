@@ -57,6 +57,7 @@ copyright_files=$(grep -vE \
     -e '^test/pgtest/.*\.pt' \
     -e '^test/pgtest-mz/.*\.pt' \
     -e '^test/coordtest/.*\.ct' \
+    -e '^\.agents/checks/.*\.patch$' \
     -e '^test/ldbc-bi/.*\.sql' \
     -e '^test/ldbc-bi/.*\.log' \
     -e '^src/catalog/tests/snapshots/.*\.snap' \
