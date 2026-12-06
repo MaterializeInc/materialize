@@ -1117,7 +1117,8 @@ impl DataSourceDesc {
             match envelope {
                 SourceEnvelope::None(_) => "none",
                 SourceEnvelope::Upsert(upsert_envelope) => match upsert_envelope.style {
-                    mz_storage_types::sources::envelope::UpsertStyle::Default(_) => "upsert",
+                    mz_storage_types::sources::envelope::UpsertStyle::Default(_)
+                    | mz_storage_types::sources::envelope::UpsertStyle::FullRow => "upsert",
                     mz_storage_types::sources::envelope::UpsertStyle::Debezium { .. } => {
                         // NOTE(aljoscha): Should we somehow mark that this is
                         // using upsert internally? See note above about
@@ -1320,7 +1321,8 @@ impl Source {
                     // for users.
                     GenericSourceConnection::Postgres(_)
                     | GenericSourceConnection::MySql(_)
-                    | GenericSourceConnection::SqlServer(_) => 0,
+                    | GenericSourceConnection::SqlServer(_)
+                    | GenericSourceConnection::Sdk(_) => 0,
                     GenericSourceConnection::LoadGenerator(lg) => match lg.load_generator {
                         // Load generators that output data in their primary shard
                         LoadGenerator::Clock

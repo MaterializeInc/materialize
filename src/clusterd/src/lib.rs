@@ -207,6 +207,8 @@ pub fn main() {
     // idempotent, so ignore the result.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    mz_source_connectors::install();
+
     // Derive `CLUSTERD_PROCESS` (the process ordinal) from the pod hostname
     // when running under Kubernetes and it was not set explicitly. The
     // distroless image has no shell entrypoint to do this, so clusterd does it

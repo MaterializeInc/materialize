@@ -291,6 +291,16 @@ struct Args {
         default_value = "/tmp"
     )]
     fivetran_destination_files_path: String,
+
+    // === Spanner options. ===
+    /// The gRPC address of the Spanner emulator.
+    #[clap(long, value_name = "HOST:PORT", default_value = "localhost:9010")]
+    spanner_emulator_host: String,
+    /// The address of the Spanner emulator's REST gateway, which serves the
+    /// instance and database admin APIs.
+    #[clap(long, value_name = "HOST:PORT", default_value = "localhost:9020")]
+    spanner_emulator_rest_host: String,
+
     /// A map from size name to resource allocations for cluster replicas.
     #[clap(long, env = "CLUSTER_REPLICA_SIZES")]
     cluster_replica_sizes: String,
@@ -310,6 +320,10 @@ async fn main() {
     // rustls cannot choose a default on its own and panics. The call is
     // idempotent, so ignore the result.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // The catalog consistency check re-plans every stored statement, including those of SDK
+    // sources.
+    mz_source_connectors::install();
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from(args.log_filter))
@@ -476,6 +490,10 @@ async fn main() {
         // === Fivetran options. ===
         fivetran_destination_url: args.fivetran_destination_url,
         fivetran_destination_files_path: args.fivetran_destination_files_path,
+
+        // === Spanner options. ===
+        spanner_emulator_host: args.spanner_emulator_host,
+        spanner_emulator_rest_host: args.spanner_emulator_rest_host,
     };
 
     if args.junit_report.is_some() && args.rewrite_results {

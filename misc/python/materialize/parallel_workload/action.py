@@ -3538,6 +3538,8 @@ class FlipFlagsAction(Action):
             "compute_peek_response_stash_read_batch_size_bytes",
             "compute_peek_response_stash_read_memory_budget_bytes",
             "storage_statistics_retention_duration",
+            "storage_source_sdk_max_offset_bytes",
+            "storage_source_sdk_revalidate_interval",
             "enable_paused_cluster_readhold_downgrade",
             "enable_with_ordinality_legacy_fallback",
             "kafka_retry_backoff",

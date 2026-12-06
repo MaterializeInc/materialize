@@ -18,7 +18,7 @@ from pprint import pprint
 
 import toml
 
-from materialize import MZ_ROOT
+from materialize import MZ_ROOT, source_sdk
 from materialize.cargo import Workspace
 
 
@@ -203,12 +203,31 @@ def check_fuzz_patches_mirror_root(workspace: Workspace) -> bool:
     return success
 
 
+def check_source_connectors(workspace: Workspace) -> bool:
+    """Checks the Source SDK boundary: the SDK and each connector crate depend
+    on no workspace crate except the SDK (and `mz-build-tools` in build
+    scripts), the `testkit` feature stays out of
+    production dependencies, each connector runs the conformance suite in a
+    test, and each registered connector has a crate."""
+
+    errors = source_sdk.lint(workspace)
+    for error in errors:
+        print(error, file=sys.stderr)
+    if errors:
+        print(
+            "\nhint: see doc/developer/source-sdk.md#guard-rails",
+            file=sys.stderr,
+        )
+    return not errors
+
+
 LINTS: dict[str, Callable[[Workspace], bool]] = {
     "rust-versions": check_rust_versions,
     "default-members": check_default_members,
     "workspace-dependencies": check_workspace_dependencies,
     "fuzz-versions-mirror-root": check_fuzz_versions_mirror_root,
     "fuzz-patches-mirror-root": check_fuzz_patches_mirror_root,
+    "source-connectors": check_source_connectors,
 }
 
 

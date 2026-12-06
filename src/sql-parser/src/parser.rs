@@ -2671,9 +2671,35 @@ impl<'a> Parser<'a> {
             TO => true,
             _ => unreachable!(),
         };
-        let connection_type = match self.expect_one_of_keywords(&[
+        const BUILTIN_TYPES: &[Keyword] = &[
             AWS, GCP, KAFKA, CONFLUENT, POSTGRES, SSH, SQL, MYSQL, ICEBERG,
-        ])? {
+        ];
+        // Any other identifier names a source connector. The legacy `FOR` form predates them.
+        let builtin_type = if expect_paren {
+            self.parse_one_of_keywords(BUILTIN_TYPES)
+        } else {
+            Some(self.expect_one_of_keywords(BUILTIN_TYPES)?)
+        };
+        let Some(builtin_type) = builtin_type else {
+            let connector = self.parse_identifier()?;
+            self.expect_token(&Token::LParen)?;
+            let sdk_values = if self.peek_token() == Some(Token::RParen) {
+                vec![]
+            } else {
+                self.parse_comma_separated(Parser::parse_sdk_option)?
+            };
+            self.expect_token(&Token::RParen)?;
+            let with_options = self.parse_create_connection_with_options()?;
+            return Ok(Statement::CreateConnection(CreateConnectionStatement {
+                name,
+                connection_type: CreateConnectionType::Sdk(connector),
+                values: vec![],
+                sdk_values,
+                if_not_exists,
+                with_options,
+            }));
+        };
+        let connection_type = match builtin_type {
             AWS => {
                 if self.parse_keyword(PRIVATELINK) {
                     CreateConnectionType::AwsPrivatelink
@@ -2714,22 +2740,79 @@ impl<'a> Parser<'a> {
             self.expect_token(&Token::RParen)?;
         }
 
-        let with_options = if self.parse_keyword(WITH) {
+        let with_options = self.parse_create_connection_with_options()?;
+
+        Ok(Statement::CreateConnection(CreateConnectionStatement {
+            name,
+            connection_type,
+            values,
+            sdk_values: vec![],
+            if_not_exists,
+            with_options,
+        }))
+    }
+
+    fn parse_create_connection_with_options(
+        &mut self,
+    ) -> Result<Vec<CreateConnectionOption<Raw>>, ParserError> {
+        Ok(if self.parse_keyword(WITH) {
             self.expect_token(&Token::LParen)?;
             let options = self.parse_comma_separated(Parser::parse_create_connection_option)?;
             self.expect_token(&Token::RParen)?;
             options
         } else {
             vec![]
-        };
+        })
+    }
 
-        Ok(Statement::CreateConnection(CreateConnectionStatement {
-            name,
-            connection_type,
-            values,
-            if_not_exists,
-            with_options,
-        }))
+    /// Parses `<name> = <value>`, an option of a source connector.
+    ///
+    /// The name is the maximal run of words before `=`, and `=` is mandatory, so a multi-word
+    /// name never runs into its value.
+    fn parse_sdk_option(&mut self) -> Result<SdkOption<Raw>, ParserError> {
+        let name = self.parse_sdk_option_name()?;
+        self.expect_token(&Token::Eq)?;
+        let value = self.parse_sdk_option_value()?;
+        Ok(SdkOption { name, value })
+    }
+
+    fn parse_sdk_option_name(&mut self) -> Result<SdkOptionName, ParserError> {
+        let mut words = vec![];
+        loop {
+            let word = match self.peek_token() {
+                Some(Token::Keyword(kw)) => kw.as_str().to_string(),
+                Some(Token::Ident(id)) if SdkOptionName::is_word(id.as_str()) => {
+                    id.as_str().to_ascii_uppercase()
+                }
+                _ => break,
+            };
+            self.next_token();
+            words.push(word);
+        }
+        if words.is_empty() {
+            return self.expected(self.peek_pos(), "option name", self.peek_token());
+        }
+        Ok(SdkOptionName(words.join(" ")))
+    }
+
+    /// Parses a literal or `SECRET <name>`.
+    ///
+    /// Bare names are rejected: they would print unredacted, and the planner could not tell a
+    /// text value from a reference.
+    fn parse_sdk_option_value(&mut self) -> Result<WithOptionValue<Raw>, ParserError> {
+        if self.parse_keyword(SECRET) {
+            return Ok(WithOptionValue::Secret(self.parse_raw_name()?));
+        }
+        match self.peek_token() {
+            Some(
+                Token::String(_)
+                | Token::HexString(_)
+                | Token::Number(_)
+                | Token::Op(_)
+                | Token::Keyword(TRUE | FALSE | NULL | INTERVAL),
+            ) => Ok(WithOptionValue::Value(self.parse_value()?)),
+            token => self.expected(self.peek_pos(), "literal or SECRET <name>", token),
+        }
     }
 
     fn parse_create_connection_option_name(
@@ -3755,7 +3838,30 @@ impl<'a> Parser<'a> {
     fn parse_create_source_connection(
         &mut self,
     ) -> Result<CreateSourceConnection<Raw>, ParserError> {
-        match self.expect_one_of_keywords(&[KAFKA, POSTGRES, SQL, MYSQL, LOAD])? {
+        // Any other identifier names a source connector.
+        let Some(builtin_type) = self.parse_one_of_keywords(&[KAFKA, POSTGRES, SQL, MYSQL, LOAD])
+        else {
+            let connector = self.parse_identifier()?;
+            self.expect_keyword(CONNECTION)?;
+            let connection = self.parse_raw_name()?;
+            let options = if self.consume_token(&Token::LParen) {
+                let options = if self.peek_token() == Some(Token::RParen) {
+                    vec![]
+                } else {
+                    self.parse_comma_separated(Parser::parse_sdk_option)?
+                };
+                self.expect_token(&Token::RParen)?;
+                options
+            } else {
+                vec![]
+            };
+            return Ok(CreateSourceConnection::Sdk {
+                connector,
+                connection,
+                options,
+            });
+        };
+        match builtin_type {
             POSTGRES => {
                 self.expect_keyword(CONNECTION)?;
                 let connection = self.parse_raw_name()?;

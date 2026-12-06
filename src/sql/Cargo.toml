@@ -50,6 +50,7 @@ mz-proto = { path = "../proto" }
 mz-repr = { path = "../repr", features = ["tracing"] }
 mz-rocksdb-types = { path = "../rocksdb-types" }
 mz-secrets = { path = "../secrets" }
+mz-source-sdk = { path = "../source-sdk" }
 mz-sql-parser = { path = "../sql-parser" }
 mz-sql-pretty = { path = "../sql-pretty" }
 mz-sql-lexer = { path = "../sql-lexer" }
@@ -75,6 +76,9 @@ tracing.workspace = true
 uncased.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 version-compare.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
 
 [features]
 default = []

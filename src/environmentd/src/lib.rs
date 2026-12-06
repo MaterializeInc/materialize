@@ -393,6 +393,8 @@ impl Listeners {
         info!("startup: envd serve: beginning");
         info!("startup: envd serve: preamble beginning");
 
+        mz_source_connectors::install();
+
         // Validate TLS configuration, if present.
         let tls_reloading_context = match config.tls {
             Some(tls_config) => Some(tls_config.reloading_context(config.tls_reload_certs)?),

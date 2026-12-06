@@ -30,10 +30,10 @@ use crate::ast::{
     AstInfo, ColumnDef, ConnectionOption, ConnectionOptionName, CreateConnectionOption,
     CreateConnectionType, CreateSinkConnection, CreateSourceConnection, CreateSourceOption,
     CreateSourceOptionName, DeferredItemName, Expr, Format, FormatSpecifier, IcebergSinkMode,
-    Ident, IntervalValue, KeyConstraint, MaterializedViewOption, Query, SelectItem, SinkEnvelope,
-    SourceEnvelope, SourceIncludeMetadata, SubscribeOutput, TableAlias, TableConstraint,
-    TableWithJoins, UnresolvedDatabaseName, UnresolvedItemName, UnresolvedObjectName,
-    UnresolvedSchemaName, Value,
+    Ident, IntervalValue, KeyConstraint, MaterializedViewOption, Query, SdkOption, SelectItem,
+    SinkEnvelope, SourceEnvelope, SourceIncludeMetadata, SubscribeOutput, TableAlias,
+    TableConstraint, TableWithJoins, UnresolvedDatabaseName, UnresolvedItemName,
+    UnresolvedObjectName, UnresolvedSchemaName, Value,
 };
 
 /// A top-level statement (SELECT, INSERT, CREATE, etc.)
@@ -900,7 +900,10 @@ pub struct CreateConnectionStatement<T: AstInfo> {
     pub name: UnresolvedItemName,
     pub connection_type: CreateConnectionType,
     pub if_not_exists: bool,
+    /// The options of a built-in connection type. Empty for [`CreateConnectionType::Sdk`].
     pub values: Vec<ConnectionOption<T>>,
+    /// The options of a [`CreateConnectionType::Sdk`] connection. Empty otherwise.
+    pub sdk_values: Vec<SdkOption<T>>,
     pub with_options: Vec<CreateConnectionOption<T>>,
 }
 
@@ -915,6 +918,7 @@ impl<T: AstInfo> AstDisplay for CreateConnectionStatement<T> {
         self.connection_type.fmt(f);
         f.write_str(" (");
         f.write_node(&display::comma_separated(&self.values));
+        f.write_node(&display::comma_separated(&self.sdk_values));
         f.write_str(")");
 
         if !self.with_options.is_empty() {

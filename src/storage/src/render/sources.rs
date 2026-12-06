@@ -25,7 +25,8 @@ use mz_storage_operators::persist_source::Subtime;
 use mz_storage_types::controller::CollectionMetadata;
 use mz_storage_types::dyncfgs;
 use mz_storage_types::errors::{
-    DataflowError, DecodeError, EnvelopeError, UpsertError, UpsertNullKeyError, UpsertValueError,
+    DataflowError, DecodeError, DecodeErrorKind, EnvelopeError, UpsertError, UpsertNullKeyError,
+    UpsertValueError,
 };
 use mz_storage_types::parameters::StorageMaxInflightBytesConfig;
 use mz_storage_types::sources::envelope::{KeyEnvelope, NoneEnvelope, UpsertEnvelope, UpsertStyle};
@@ -557,6 +558,7 @@ fn upsert_commands<'scope, T: Timestamp, FromTime: Timestamp>(
         let key_row = match upsert_envelope.style {
             // flattened or debezium
             UpsertStyle::Debezium { .. }
+            | UpsertStyle::FullRow
             | UpsertStyle::Default(KeyEnvelope::Flattened)
             | UpsertStyle::ValueErrInline {
                 key_envelope: KeyEnvelope::Flattened,
@@ -597,6 +599,25 @@ fn upsert_commands<'scope, T: Timestamp, FromTime: Timestamp>(
                     }
                     Datum::Null => None,
                     d => panic!("type error: expected record, found {:?}", d),
+                },
+                UpsertStyle::FullRow => match row.iter().next().unwrap() {
+                    Datum::List(full_row) => {
+                        let mut packer = row_buf.packer();
+                        packer.extend_by_list(full_row);
+                        packer.extend_by_row(&metadata);
+                        Some(Ok(row_buf.clone()))
+                    }
+                    Datum::Null => None,
+                    Datum::String(error) => {
+                        Some(Err(Box::new(UpsertError::Value(UpsertValueError {
+                            for_key: key_row,
+                            inner: DecodeError {
+                                kind: DecodeErrorKind::Text(error.into()),
+                                raw: vec![],
+                            },
+                        }))))
+                    }
+                    d => panic!("type error: expected list, null or string, found {:?}", d),
                 },
                 UpsertStyle::Default(_) => {
                     let mut packer = row_buf.packer();

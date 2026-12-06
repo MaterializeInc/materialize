@@ -1,0 +1,64 @@
+// Copyright Materialize, Inc. and contributors. All rights reserved.
+//
+// Use of this software is governed by the Business Source License
+// included in the LICENSE file.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0.
+
+//! The conformance suite against a {{display}} upstream.
+//!
+//! TODO: start the test upstream (an emulator or a container) in
+//! `ci/test/cargo-test/mzcompose.py` and export `{{NAME}}_HOST` there, so CI runs the suite.
+
+use async_trait::async_trait;
+use mz_source_sdk::catalog::TableDesc;
+use mz_source_sdk::config::{Config, ConfigValue};
+use mz_source_sdk::testkit::{Mutation, Upstream, conformance};
+use mz_source_sdk::types::Row;
+use {{crate_ident}}::CONNECTOR;
+
+/// The upstream the suite writes its workload to and reads its ground truth from.
+///
+/// TODO: implement the optional methods of [`Upstream`] that the upstream supports. Each enables a
+/// check.
+struct {{camel}}Upstream;
+
+#[async_trait(?Send)]
+impl Upstream for {{camel}}Upstream {
+    async fn apply(&mut self, txn: &[Mutation]) -> Result<(), String> {
+        let _ = txn;
+        Err("{{camel}}Upstream::apply is not implemented".into())
+    }
+
+    async fn read_table(&mut self, table: &TableDesc) -> Result<Vec<Row>, String> {
+        let _ = table;
+        Err("{{camel}}Upstream::read_table is not implemented".into())
+    }
+}
+
+// Connector crates cannot depend on `mz-ore`, so `#[mz_ore::test]` is not available.
+#[tokio::test(flavor = "multi_thread")] // allow(test-attribute)
+async fn conformance_suite() {
+    // Without the upstream's address the test skips, except in CI, which must run the suite.
+    let Ok(host) = std::env::var("{{NAME}}_HOST") else {
+        let ci = std::env::var("CI").is_ok_and(|v| !["", "0", "false"].contains(&v.as_str()));
+        assert!(
+            !ci,
+            "{{NAME}}_HOST is not set, but CI must run the conformance suite"
+        );
+        eprintln!("{{NAME}}_HOST is not set; skipping the conformance suite");
+        return;
+    };
+    // TODO: create the tables `Upstream` asks for, in a database or namespace of this test's own.
+    let mut connection = Config::new();
+    connection.insert("DATABASE", ConfigValue::Text("TODO".into()));
+    connection.insert("EMULATOR HOST", ConfigValue::Text(host));
+    let source = Config::new();
+    let mut upstream = {{camel}}Upstream;
+    let report = conformance::run_all(&CONNECTOR, &connection, &source, &mut upstream).await;
+    println!("{report}");
+    // TODO: list each check the upstream cannot support, with the reason.
+    report.assert_passed_except(&[]);
+}

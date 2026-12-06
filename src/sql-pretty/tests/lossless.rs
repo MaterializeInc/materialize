@@ -160,3 +160,11 @@ fn create_index_in_name_preserved() {
     // clause, so the pretty-printer must quote it. Found by grammar_roundtrip.
     assert_lossless(r#"CREATE INDEX "in" ON t (a)"#);
 }
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // error: unsupported operation: can't call foreign function `rust_psm_stack_pointer` on OS `linux`
+fn source_connector_options_preserved() {
+    assert_lossless(
+        "CREATE CONNECTION c TO SPANNER (PROJECT = 'p', CREDENTIALS = SECRET s, EMULATOR HOST = 'h')",
+    );
+}

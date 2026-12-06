@@ -1,0 +1,60 @@
+# Copyright Materialize, Inc. and contributors. All rights reserved.
+#
+# Use of this software is governed by the Business Source License
+# included in the LICENSE file at the root of this repository.
+#
+# As of the Change Date specified in that file, in accordance with
+# the Business Source License, use of this software will be governed
+# by the Apache License, Version 2.0.
+
+"""
+{{display}} source tests.
+"""
+
+from materialize.mzcompose.composition import Composition, WorkflowArgumentParser
+from materialize.mzcompose.helpers import source_sdk
+from materialize.mzcompose.services.clusterd import Clusterd
+from materialize.mzcompose.services.testdrive import Testdrive
+
+# TODO: add the upstream (an emulator or a container) as a service in
+# misc/python/materialize/mzcompose/services/, add it to SERVICES, list its
+# service name in UPSTREAM, and point UPSTREAM_ADDRESS at it.
+UPSTREAM: list[str] = []
+UPSTREAM_ADDRESS = "TODO:0"
+
+SERVICES = [
+    source_sdk.materialized("{{name}}"),
+    Clusterd(),
+    Testdrive(
+        entrypoint_extra=[f"--var={{name}}-host={UPSTREAM_ADDRESS}"],
+        default_timeout="120s",
+    ),
+]
+
+
+def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
+    def process(name: str) -> None:
+        if name == "default":
+            return
+        with c.test_case(name):
+            c.workflow(name)
+
+    source_sdk.run_sharded(c, process)
+
+
+def workflow_cdc(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """Run the top-level .td files, each after setup/setup.td."""
+    source_sdk.cdc(c, parser, UPSTREAM)
+
+
+def workflow_restart_clusterd(c: Composition, parser: WorkflowArgumentParser) -> None:
+    """Kill the source's replica repeatedly while transactions commit."""
+    source_sdk.restart_clusterd(c, "{{name}}_cluster", UPSTREAM)
+
+
+def workflow_restart_materialized(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """Kill environmentd and its replicas repeatedly while transactions
+    commit."""
+    source_sdk.restart_materialized(c, UPSTREAM)

@@ -68,6 +68,7 @@ pub mod kafka;
 pub mod load_generator;
 pub mod mysql;
 pub mod postgres;
+pub mod sdk;
 pub mod sql_server;
 
 pub use crate::sources::envelope::SourceEnvelope;
@@ -75,6 +76,9 @@ pub use crate::sources::kafka::KafkaSourceConnection;
 pub use crate::sources::load_generator::LoadGeneratorSourceConnection;
 pub use crate::sources::mysql::{MySqlSourceConnection, MySqlSourceExportDetails};
 pub use crate::sources::postgres::{PostgresSourceConnection, PostgresSourceExportDetails};
+pub use crate::sources::sdk::{
+    SdkSourceConnection, SdkSourceExportDetails, SdkSourceExportStatementDetails,
+};
 pub use crate::sources::sql_server::{SqlServerSourceConnection, SqlServerSourceExtras};
 
 include!(concat!(env!("OUT_DIR"), "/mz_storage_types.sources.rs"));
@@ -626,6 +630,8 @@ impl<C: ConnectionAccess> SourceExportDataConfig<C> {
                     GenericSourceConnection::LoadGenerator(g) => g.load_generator.is_monotonic(),
                     // Kafka exports with `None` envelope are append-only.
                     GenericSourceConnection::Kafka(_) => true,
+                    // `Differential` SDK tables retract rows.
+                    GenericSourceConnection::Sdk(_) => false,
                 }
             }
         }
@@ -697,6 +703,7 @@ pub enum GenericSourceConnection<C: ConnectionAccess = InlinedConnection> {
     MySql(MySqlSourceConnection<C>),
     SqlServer(SqlServerSourceConnection<C>),
     LoadGenerator(LoadGeneratorSourceConnection),
+    Sdk(SdkSourceConnection<C>),
 }
 
 impl<C: ConnectionAccess> From<KafkaSourceConnection<C>> for GenericSourceConnection<C> {
@@ -729,6 +736,12 @@ impl<C: ConnectionAccess> From<LoadGeneratorSourceConnection> for GenericSourceC
     }
 }
 
+impl<C: ConnectionAccess> From<SdkSourceConnection<C>> for GenericSourceConnection<C> {
+    fn from(conn: SdkSourceConnection<C>) -> Self {
+        Self::Sdk(conn)
+    }
+}
+
 impl<R: ConnectionResolver> IntoInlineConnection<GenericSourceConnection, R>
     for GenericSourceConnection<ReferencedConnection>
 {
@@ -749,6 +762,9 @@ impl<R: ConnectionResolver> IntoInlineConnection<GenericSourceConnection, R>
             GenericSourceConnection::LoadGenerator(lg) => {
                 GenericSourceConnection::LoadGenerator(lg)
             }
+            GenericSourceConnection::Sdk(sdk) => {
+                GenericSourceConnection::Sdk(sdk.into_inline_connection(r))
+            }
         }
     }
 }
@@ -761,6 +777,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::MySql(conn) => conn.name(),
             Self::SqlServer(conn) => conn.name(),
             Self::LoadGenerator(conn) => conn.name(),
+            Self::Sdk(conn) => conn.name(),
         }
     }
 
@@ -771,6 +788,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::MySql(conn) => conn.external_reference(),
             Self::SqlServer(conn) => conn.external_reference(),
             Self::LoadGenerator(conn) => conn.external_reference(),
+            Self::Sdk(conn) => conn.external_reference(),
         }
     }
 
@@ -781,6 +799,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::MySql(conn) => conn.default_key_desc(),
             Self::SqlServer(conn) => conn.default_key_desc(),
             Self::LoadGenerator(conn) => conn.default_key_desc(),
+            Self::Sdk(conn) => conn.default_key_desc(),
         }
     }
 
@@ -791,6 +810,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::MySql(conn) => conn.default_value_desc(),
             Self::SqlServer(conn) => conn.default_value_desc(),
             Self::LoadGenerator(conn) => conn.default_value_desc(),
+            Self::Sdk(conn) => conn.default_value_desc(),
         }
     }
 
@@ -801,6 +821,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::MySql(conn) => conn.timestamp_desc(),
             Self::SqlServer(conn) => conn.timestamp_desc(),
             Self::LoadGenerator(conn) => conn.timestamp_desc(),
+            Self::Sdk(conn) => conn.timestamp_desc(),
         }
     }
 
@@ -811,6 +832,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             Self::MySql(conn) => conn.connection_id(),
             Self::SqlServer(conn) => conn.connection_id(),
             Self::LoadGenerator(conn) => conn.connection_id(),
+            Self::Sdk(conn) => conn.connection_id(),
         }
     }
 
@@ -821,6 +843,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             GenericSourceConnection::MySql(conn) => conn.supports_read_only(),
             GenericSourceConnection::SqlServer(conn) => conn.supports_read_only(),
             GenericSourceConnection::LoadGenerator(conn) => conn.supports_read_only(),
+            GenericSourceConnection::Sdk(conn) => conn.supports_read_only(),
         }
     }
 
@@ -831,6 +854,7 @@ impl<C: ConnectionAccess> SourceConnection for GenericSourceConnection<C> {
             GenericSourceConnection::MySql(conn) => conn.prefers_single_replica(),
             GenericSourceConnection::SqlServer(conn) => conn.prefers_single_replica(),
             GenericSourceConnection::LoadGenerator(conn) => conn.prefers_single_replica(),
+            GenericSourceConnection::Sdk(conn) => conn.prefers_single_replica(),
         }
     }
 }
@@ -847,6 +871,7 @@ impl<C: ConnectionAccess> crate::AlterCompatible for GenericSourceConnection<C> 
             (Self::LoadGenerator(conn), Self::LoadGenerator(other)) => {
                 conn.alter_compatible(id, other)
             }
+            (Self::Sdk(conn), Self::Sdk(other)) => conn.alter_compatible(id, other),
             _ => Err(AlterError { id }),
         };
 
@@ -874,6 +899,7 @@ pub enum SourceExportDetails {
     MySql(MySqlSourceExportDetails),
     SqlServer(SqlServerSourceExportDetails),
     LoadGenerator(LoadGeneratorSourceExportDetails),
+    Sdk(SdkSourceExportDetails),
 }
 
 impl crate::AlterCompatible for SourceExportDetails {
@@ -888,6 +914,7 @@ impl crate::AlterCompatible for SourceExportDetails {
             (Self::MySql(s), Self::MySql(o)) => s.alter_compatible(id, o),
             (Self::SqlServer(s), Self::SqlServer(o)) => s.alter_compatible(id, o),
             (Self::LoadGenerator(s), Self::LoadGenerator(o)) => s.alter_compatible(id, o),
+            (Self::Sdk(s), Self::Sdk(o)) => s.alter_compatible(id, o),
             _ => Err(AlterError { id }),
         };
 
@@ -936,6 +963,7 @@ pub enum SourceExportStatementDetails {
         output: LoadGeneratorOutput,
     },
     Kafka {},
+    Sdk(SdkSourceExportStatementDetails),
 }
 
 impl RustType<ProtoSourceExportStatementDetails> for SourceExportStatementDetails {
@@ -994,6 +1022,14 @@ impl RustType<ProtoSourceExportStatementDetails> for SourceExportStatementDetail
                     kafka::ProtoKafkaSourceExportStatementDetails {},
                 )),
             },
+            SourceExportStatementDetails::Sdk(details) => {
+                let (version, details) = details.encode();
+                ProtoSourceExportStatementDetails {
+                    kind: Some(proto_source_export_statement_details::Kind::Sdk(
+                        ProtoSdkSourceExportStatementDetails { version, details },
+                    )),
+                }
+            }
         }
     }
 
@@ -1029,6 +1065,10 @@ impl RustType<ProtoSourceExportStatementDetails> for SourceExportStatementDetail
                     .into_rust_if_some("ProtoLoadGeneratorSourceExportStatementDetails::output")?,
             },
             Some(Kind::Kafka(_details)) => SourceExportStatementDetails::Kafka {},
+            Some(Kind::Sdk(details)) => SourceExportStatementDetails::Sdk(
+                SdkSourceExportStatementDetails::decode(details.version, &details.details)
+                    .map_err(TryFromProtoError::InvalidFieldError)?,
+            ),
             None => {
                 return Err(TryFromProtoError::missing_field(
                     "ProtoSourceExportStatementDetails::kind",

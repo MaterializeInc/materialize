@@ -81,6 +81,11 @@ pub enum UpsertStyle {
         key_envelope: KeyEnvelope,
         error_column: String,
     },
+    /// The style of tables of sources built on `mz-source-sdk`. The key identifies rows and is
+    /// not added to the output. The value row has one datum: the full output row as a list,
+    /// `NULL` to delete the key, or a string, which becomes an error for the key until a later
+    /// value replaces it.
+    FullRow,
 }
 
 /// Computes the indices of the value's relation description that appear in the key.
@@ -253,6 +258,9 @@ impl UnplannedSourceEnvelope {
                     ty
                 ),
             },
+            UnplannedSourceEnvelope::Upsert {
+                style: UpsertStyle::FullRow,
+            } => bail!("the full-row upsert style is planned from the upstream table"),
             UnplannedSourceEnvelope::CdcV2 => {
                 // the correct types
 

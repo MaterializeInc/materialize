@@ -1,0 +1,48 @@
+{
+  "connection": [
+    {
+      "name": "PROJECT",
+      "type": "Text",
+      "required": true,
+      "default": null,
+      "unsafe_only": false
+    },
+    {
+      "name": "INSTANCE",
+      "type": "Text",
+      "required": true,
+      "default": null,
+      "unsafe_only": false
+    },
+    {
+      "name": "DATABASE",
+      "type": "Text",
+      "required": true,
+      "default": null,
+      "unsafe_only": false
+    },
+    {
+      "name": "CREDENTIALS",
+      "type": "Secret",
+      "required": false,
+      "default": null,
+      "unsafe_only": false
+    },
+    {
+      "name": "EMULATOR HOST",
+      "type": "Text",
+      "required": false,
+      "default": null,
+      "unsafe_only": true
+    }
+  ],
+  "source": [
+    {
+      "name": "CHANGE STREAM",
+      "type": "Text",
+      "required": true,
+      "default": null,
+      "unsafe_only": false
+    }
+  ]
+}
