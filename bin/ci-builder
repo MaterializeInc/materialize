@@ -195,7 +195,12 @@ case "$cmd" in
         echo "$tag"
         ;;
     push)
-        docker login ghcr.io -u materialize-bot --password "$GITHUB_GHCR_TOKEN"
+        for delay in 1 2 4 8 16 32 60 60 60 ""; do
+            docker login ghcr.io -u materialize-bot --password "$GITHUB_GHCR_TOKEN" && break
+            [[ "$delay" ]] || die "docker login to ghcr.io failed"
+            echo "docker login failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+        done
         for sleep_time in 5 10 20 40 60; do
             if build --push "$@"; then
                 exit 0
