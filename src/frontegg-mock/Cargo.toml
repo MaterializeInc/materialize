@@ -28,9 +28,10 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+aws-lc-rs.workspace = true
 frontegg.workspace = true
+pem.workspace = true
 reqwest.workspace = true
-openssl.workspace = true
 
 [features]
 default = []

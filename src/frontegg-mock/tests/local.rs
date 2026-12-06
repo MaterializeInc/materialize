@@ -7,20 +7,22 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-// can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+// can't call foreign functions from aws-lc-rs
 #![cfg(not(miri))]
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der};
+use aws_lc_rs::rsa::{KeyPair, KeySize};
+use aws_lc_rs::signature::KeyPair as _;
 use chrono::Utc;
 use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_frontegg_mock::{
     FronteggMockServer, models::ApiToken, models::UserConfig, models::UserRole,
 };
 use mz_ore::now::SYSTEM_TIME;
-use openssl::rsa::Rsa;
 use reqwest::Client;
 use serde_json::json;
 use uuid::Uuid;
@@ -39,10 +41,12 @@ struct TestContext {
 }
 
 fn generate_rsa_keys() -> (Vec<u8>, Vec<u8>) {
-    let rsa = Rsa::generate(2048).unwrap();
-    let private_key = rsa.private_key_to_pem().unwrap();
-    let public_key = rsa.public_key_to_pem().unwrap();
-    (private_key, public_key)
+    let key = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let private_der: Pkcs8V1Der = key.as_der().unwrap();
+    let public_der: PublicKeyX509Der = key.public_key().as_der().unwrap();
+    let private_key = pem::encode(&pem::Pem::new("PRIVATE KEY", private_der.as_ref()));
+    let public_key = pem::encode(&pem::Pem::new("PUBLIC KEY", public_der.as_ref()));
+    (private_key.into_bytes(), public_key.into_bytes())
 }
 
 async fn setup_test_context() -> TestContext {

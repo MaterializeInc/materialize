@@ -21,12 +21,10 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use base64::Engine;
-use jsonwebtoken::{EncodingKey, Header, encode};
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk as JwtJwk};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use mz_ore::now::NowFn;
 use mz_ore::task::JoinHandle;
-use openssl::pkey::{PKey, Private};
-use openssl::rsa::Rsa;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
@@ -139,10 +137,6 @@ impl OidcMockServer {
         // Convert PEM string to key.
         let encoding_key_typed = EncodingKey::from_rsa_pem(encoding_key.as_bytes())?;
 
-        // Parse the private key PEM to extract RSA components for JWKS.
-        let pkey = PKey::private_key_from_pem(encoding_key.as_bytes())?;
-        let rsa = pkey.rsa().expect("pkey should be RSA");
-
         let addr = match addr {
             Some(addr) => Cow::Borrowed(addr),
             None => Cow::Owned(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
@@ -153,9 +147,7 @@ impl OidcMockServer {
         });
         let issuer = format!("http://{}", listener.local_addr().unwrap());
 
-        // Extract RSA public key components from the decoding key
-        // We need to serialize the public key to get n and e values
-        let jwk = create_jwk(&kid, &rsa);
+        let jwk = create_jwk(&kid, &encoding_key_typed)?;
 
         let context = Arc::new(OidcMockContext {
             issuer: issuer.clone(),
@@ -252,18 +244,18 @@ async fn handle_openid_config(
     })
 }
 
-/// Creates a JWK from RSA key components.
-fn create_jwk(kid: &str, rsa: &Rsa<Private>) -> Jwk {
-    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let n = rsa.n().to_vec();
-    let e = rsa.e().to_vec();
-
-    Jwk {
+/// Creates a JWK for the public half of an RSA signing key.
+fn create_jwk(kid: &str, key: &EncodingKey) -> Result<Jwk, anyhow::Error> {
+    let AlgorithmParameters::RSA(rsa) = JwtJwk::from_encoding_key(key, Algorithm::RS256)?.algorithm
+    else {
+        anyhow::bail!("encoding key is not RSA");
+    };
+    Ok(Jwk {
         kty: "RSA".to_string(),
         kid: kid.to_string(),
         key_use: "sig".to_string(),
         alg: "RS256".to_string(),
-        n: engine.encode(n),
-        e: engine.encode(e),
-    }
+        n: rsa.n,
+        e: rsa.e,
+    })
 }
