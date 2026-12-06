@@ -2234,6 +2234,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "const-hex"
+version = "1.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "proptest",
+ "serde_core",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7412,6 +7424,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "columnation",
+ "const-hex",
  "crc32fast",
  "csv",
  "datadriven",
@@ -7419,7 +7432,6 @@ dependencies = [
  "derivative",
  "encoding",
  "enum-iterator",
- "hex",
  "hmac 0.13.0",
  "insta",
  "itertools 0.15.0",
@@ -8434,10 +8446,10 @@ dependencies = [
  "columnar",
  "columnation",
  "compact_bytes",
+ "const-hex",
  "dec",
  "differential-dataflow",
  "enum-kinds",
- "hex",
  "insta",
  "itertools 0.15.0",
  "mz-alloc-default",
