@@ -14,5 +14,5 @@ aliases:
 
 Pattern | Description
 --------|------------
-[Live Context Graph](/fundamentals/architecture-patterns/live-context-graph/) | Model your business as a compounding ontology of live data products and build apps, services, and AI agents on top of it.
+[Live business objects](/fundamentals/architecture-patterns/live-business-objects/) | Turn data siloed across microservices into business objects that Materialize keeps fresh and serves to agents and apps.
 [Query offload](/fundamentals/architecture-patterns/query-offload/) | Move expensive, repeated reads off your primary database and serve them from an index in Materialize.

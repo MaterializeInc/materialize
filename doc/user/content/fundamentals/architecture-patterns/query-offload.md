@@ -208,8 +208,8 @@ Postgres commits it.
 
 ## Learn more
 
-- [Live context graph](/fundamentals/architecture-patterns/live-context-graph/):
-  build on the same ingested data as you offload more queries.
+- [Live business objects](/fundamentals/architecture-patterns/live-business-objects/):
+  build business objects for agents on the same ingested data.
 - [Indexes](/fundamentals/concepts/indexes/): how indexes keep results in
   memory.
 - [Reaction time, freshness, and query latency](/fundamentals/concepts/reaction-time/):
