@@ -1557,6 +1557,33 @@ COMPLETE 0
 1
 COMPLETE 1
 
+# A SUBSCRIBE in a transaction must not release the read holds that an earlier
+# SELECT of the transaction took: the second SELECT needs them.
+
+statement ok
+CREATE TABLE subscribe_txn_holds (a int)
+
+statement ok
+BEGIN
+
+query I
+SELECT * FROM subscribe_txn_holds
+----
+
+statement ok
+DECLARE c CURSOR FOR SUBSCRIBE (SELECT 1) AS OF 0
+
+query III
+FETCH 0 c
+----
+
+query I
+SELECT * FROM subscribe_txn_holds
+----
+
+statement ok
+ROLLBACK
+
 # Cleanup.
 
 statement ok
