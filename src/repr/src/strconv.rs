@@ -45,7 +45,6 @@ use num_traits::Float as NumFloat;
 #[cfg(any(test, feature = "proptest"))]
 use proptest_derive::Arbitrary;
 use regex::bytes::Regex;
-use ryu::Float as RyuFloat;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -327,19 +326,16 @@ where
 fn format_float<F, Fl>(buf: &mut F, f: Fl) -> Nestable
 where
     F: FormatBuffer,
-    Fl: NumFloat + RyuFloat,
+    Fl: NumFloat + zmij::Float,
 {
-    // Use ryu rather than the standard library. ryu uses scientific notation
-    // when possible, which better matches PostgreSQL. The standard library's
-    // `ToString` implementations print all available digits, which is rather
-    // verbose.
+    // Use zmij rather than the standard library. zmij uses scientific notation
+    // when possible and writes positive exponents as e.g. "1e+16", which better
+    // matches PostgreSQL. The standard library's `ToString` implementations
+    // print all available digits, which is rather verbose.
     //
-    // Note that we have to fix up ryu's formatting in a few cases to match
+    // Note that we have to fix up zmij's formatting in a few cases to match
     // PostgreSQL. PostgreSQL spells out "Infinity" in full, never emits a
-    // trailing ".0", formats positive exponents as e.g. "1e+10" rather than
-    // "1e10", and emits a negative sign for negative zero. If we need to speed
-    // up float formatting, we can look into forking ryu and making these edits
-    // directly, but for now it doesn't seem worth it.
+    // trailing ".0", and emits a negative sign for negative zero.
 
     match f.classify() {
         FpCategory::Infinite if f.is_sign_negative() => buf.write_str("-Infinity"),
@@ -348,18 +344,9 @@ where
         FpCategory::Zero if f.is_sign_negative() => buf.write_str("-0"),
         _ => {
             mz_ore::soft_assert_no_log!(f.is_finite());
-            let mut ryu_buf = ryu::Buffer::new();
-            let mut s = ryu_buf.format_finite(f);
-            if let Some(trimmed) = s.strip_suffix(".0") {
-                s = trimmed;
-            }
-            let mut chars = s.chars().peekable();
-            while let Some(ch) = chars.next() {
-                buf.write_char(ch);
-                if ch == 'e' && chars.peek() != Some(&'-') {
-                    buf.write_char('+');
-                }
-            }
+            let mut zmij_buf = zmij::Buffer::new();
+            let s = zmij_buf.format_finite(f);
+            buf.write_str(s.strip_suffix(".0").unwrap_or(s));
         }
     }
 

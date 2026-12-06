@@ -515,7 +515,6 @@ rustls-native-certs = "0.8.3"
 rustls-platform-verifier = "0.7.0"
 rpassword = "7.5.1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-ryu = "1.0.23"
 schemars = { version = "1.2.1", features = ["uuid1"] }
 scopeguard = "1.2.0"
 seahash = "4.1.0"
@@ -607,6 +606,7 @@ x509-cert = { version = "0.3.0", default-features = false }
 yansi = "1.0.1"
 zeroize = { version = "1.8.2", features = ["derive", "serde"] }
 zip = { version = "9.1.2", default-features = false, features = ["deflate-flate2"] }
+zmij = "1.0.23"
 
 [profile.dev]
 split-debuginfo = "unpacked"
