@@ -31,6 +31,8 @@ The second batch was retrieved on July 6, 2026 from the commit tagged v23.1.0:
 
 > https://github.com/cockroachdb/cockroach/tree/358e0d87912365b8976c55ab9b3292e999cf720d/pkg/sql/logictest/testdata/logic_test
 
+`prepare.slt` was retrieved on December 5, 2026 from the same commit.
+
 CockroachDB v23.1 is licensed under BSL 1.1 with a Change Date of April 1,
 2026 and a Change License of Apache 2.0 (see `licenses/BSL.txt` at that
 commit). The retrieval date is after the Change Date, so the retrieved files
