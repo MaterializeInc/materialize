@@ -48,6 +48,7 @@ import { useFlags } from "~/hooks/useFlags";
 import { useSelfManagedProfile } from "~/hooks/useSelfManagedProfile";
 import { NAV_HORIZONTAL_SPACING, NAV_HOVER_STYLES } from "~/layouts/constants";
 import docUrls from "~/mz-doc-urls.json";
+import { QuickstartMenuItem } from "~/platform/quickstart/QuickstartMenuItem";
 import { SUPPORT_PAGE_PATH } from "~/platform/routeHelpers";
 import { MaterializeTheme } from "~/theme";
 
@@ -488,6 +489,7 @@ const CommunityMenuItems = () => {
 
   return (
     <VStack spacing={0} width="100%">
+      <QuickstartMenuItem />
       <MenuItem
         as={RouterLink}
         to={docUrls["/docs/"]}

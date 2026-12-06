@@ -42,7 +42,6 @@ const base: BasePalette = {
     primary: colors.white,
     secondary: colors.gray[50],
     tertiary: colors.gray[100],
-    shellTutorial: colors.gray[50],
     error: "#FBECEC",
     info: "#DAEEFD",
     warn: "#FEFABF",

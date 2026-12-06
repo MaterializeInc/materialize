@@ -150,7 +150,7 @@ describe("EnvironmentNotReadyRoutes", () => {
     // explicit timeout overrides the suite-wide asyncUtilTimeout, which would
     // otherwise spend its full budget proving this negative.
     await expect(
-      screen.findByTestId("welcome-dialog-close-button", undefined, {
+      screen.findByTestId("quickstart-close-button", undefined, {
         timeout: 2_000,
       }),
     ).rejects.toThrow();
