@@ -204,18 +204,12 @@ pub struct ExprPrepOneShot<'a> {
     pub catalog_state: &'a CatalogState,
 }
 
-impl ExprPrep for ExprPrepOneShot<'_> {
-    fn prep_relation_expr(
-        &self,
-        expr: &mut OptimizedMirRelationExpr,
-    ) -> Result<(), OptimizerError> {
-        expr.0
-            .try_visit_scalars_mut(&mut |s| self.prep_scalar_expr(s))
-    }
-
-    fn prep_scalar_expr(&self, expr: &mut MirScalarExpr) -> Result<(), OptimizerError> {
-        // Evaluate each unmaterializable function and replace the
-        // invocation with the result.
+impl ExprPrepOneShot<'_> {
+    /// Replaces each call of an unmaterializable function in `expr` with its value, and returns
+    /// whether there was one. An expression with such a call is then right for this time and
+    /// session only.
+    pub fn replace_calls(&self, expr: &mut MirScalarExpr) -> Result<bool, OptimizerError> {
+        let mut replaced = false;
         expr.try_visit_mut_post(&mut |e| {
             if let MirScalarExpr::CallUnmaterializable(f) = e {
                 *e = eval_unmaterializable_func(
@@ -224,9 +218,37 @@ impl ExprPrep for ExprPrepOneShot<'_> {
                     self.logical_time,
                     self.session,
                 )?;
+                replaced = true;
             }
-            Ok(())
-        })
+            Ok::<_, OptimizerError>(())
+        })?;
+        Ok(replaced)
+    }
+
+    /// Like [`Self::replace_calls`], for every scalar expression of `expr`.
+    pub fn replace_calls_in_relation(
+        &self,
+        expr: &mut OptimizedMirRelationExpr,
+    ) -> Result<bool, OptimizerError> {
+        let mut replaced = false;
+        expr.0.try_visit_scalars_mut(&mut |s| {
+            replaced |= self.replace_calls(s)?;
+            Ok::<_, OptimizerError>(())
+        })?;
+        Ok(replaced)
+    }
+}
+
+impl ExprPrep for ExprPrepOneShot<'_> {
+    fn prep_relation_expr(
+        &self,
+        expr: &mut OptimizedMirRelationExpr,
+    ) -> Result<(), OptimizerError> {
+        self.replace_calls_in_relation(expr).map(|_| ())
+    }
+
+    fn prep_scalar_expr(&self, expr: &mut MirScalarExpr) -> Result<(), OptimizerError> {
+        self.replace_calls(expr).map(|_| ())
     }
 }
 

@@ -42,7 +42,7 @@ use crate::TimestampContext;
 use crate::catalog::Catalog;
 use crate::coord::peek::{FastPathPlan, PeekDataflowPlan, PeekPlan, create_fast_path_plan};
 use crate::optimize::dataflows::{
-    ComputeInstanceSnapshot, DataflowBuilder, EvalTime, ExprPrep, ExprPrepOneShot,
+    ComputeInstanceSnapshot, DataflowBuilder, EvalTime, ExprPrepOneShot,
 };
 use crate::optimize::{
     MirDataflowDescription, Optimize, OptimizeMode, OptimizerConfig, OptimizerError,
@@ -367,38 +367,29 @@ impl Optimizer {
             .into_option()
             .expect("unique as_of element");
 
-        // The views that the statement reads are part of the dataflow by now, so this sees their
-        // calls too. It visits what the preparation below visits.
-        let execution_specific = Cell::new(false);
-        let note_calls = |scalar: &MirScalarExpr| {
-            scalar.visit_pre(|e| {
-                if matches!(e, MirScalarExpr::CallUnmaterializable(_)) {
-                    execution_specific.set(true);
-                }
-            });
-        };
-        df_desc.visit_children(
-            |r| {
-                r.0.visit_scalars(&mut |scalar| note_calls(scalar));
-                Ok::<_, OptimizerError>(())
-            },
-            |s| {
-                note_calls(s);
-                Ok(())
-            },
-        )?;
-        let execution_specific = execution_specific.get();
-
-        // Resolve all unmaterializable function calls including mz_now().
+        // Resolve all unmaterializable function calls including mz_now(). The views that the
+        // statement reads are part of the dataflow by now, so this covers their calls too.
         let style = ExprPrepOneShot {
             logical_time: EvalTime::Time(as_of),
             session,
             catalog_state: self.catalog.state(),
         };
+        let execution_specific = Cell::new(false);
         df_desc.visit_children(
-            |r| style.prep_relation_expr(r),
-            |s| style.prep_scalar_expr(s),
+            |r| {
+                if style.replace_calls_in_relation(r)? {
+                    execution_specific.set(true);
+                }
+                Ok::<_, OptimizerError>(())
+            },
+            |s| {
+                if style.replace_calls(s)? {
+                    execution_specific.set(true);
+                }
+                Ok(())
+            },
         )?;
+        let execution_specific = execution_specific.get();
 
         // Use the opportunity to name an `until` frontier that will prevent
         // work we needn't perform. By default, `until` will be

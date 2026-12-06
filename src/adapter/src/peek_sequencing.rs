@@ -816,11 +816,9 @@ impl PeekClient {
                 // Use the current transaction's cluster.
                 Some(cluster_id) => TargetCluster::Transaction(cluster_id),
                 // If there isn't a current cluster set for a transaction, then try to auto route.
-                None => coord::catalog_serving::auto_run_on_catalog_server(
-                    &conn_catalog,
-                    session,
-                    plan,
-                ),
+                None => {
+                    coord::catalog_serving::auto_run_on_catalog_server(&conn_catalog, session, plan)
+                }
             };
             let cluster = catalog.resolve_target_cluster(target_cluster, session)?;
             (cluster, cluster.id, &cluster.name)
