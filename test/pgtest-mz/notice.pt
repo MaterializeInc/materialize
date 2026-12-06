@@ -538,3 +538,30 @@ ReadyForQuery {"status":"I"}
 NoticeResponse {"fields":[{"typ":"S","value":"NOTICE"},{"typ":"C","value":"00000"},{"typ":"M","value":"drop cascades to 2 other objects"}]}
 CommandComplete {"tag":"DROP CLUSTER"}
 ReadyForQuery {"status":"I"}
+
+# A Postgres connection with `SSL MODE 'disable'` warns on CREATE and on ALTER.
+# A MySQL connection warns when it has no `SSL MODE`, which means disabled.
+send
+Query {"query": "CREATE CONNECTION plain_pg TO POSTGRES (HOST 'h', DATABASE 'd', USER 'u', SSL MODE 'disable') WITH (VALIDATE = false)"}
+Query {"query": "CREATE CONNECTION tls_pg TO POSTGRES (HOST 'h', DATABASE 'd', USER 'u') WITH (VALIDATE = false)"}
+Query {"query": "ALTER CONNECTION tls_pg SET (SSL MODE = 'disable') WITH (VALIDATE = false)"}
+Query {"query": "CREATE CONNECTION plain_mysql TO MYSQL (HOST 'h', USER 'u') WITH (VALIDATE = false)"}
+----
+
+until err_field_typs=SCM
+ReadyForQuery
+ReadyForQuery
+ReadyForQuery
+ReadyForQuery
+----
+NoticeResponse {"fields":[{"typ":"S","value":"WARNING"},{"typ":"C","value":"01000"},{"typ":"M","value":"Postgres connection does not use SSL, credentials and data are sent in plaintext"}]}
+CommandComplete {"tag":"CREATE CONNECTION"}
+ReadyForQuery {"status":"I"}
+CommandComplete {"tag":"CREATE CONNECTION"}
+ReadyForQuery {"status":"I"}
+NoticeResponse {"fields":[{"typ":"S","value":"WARNING"},{"typ":"C","value":"01000"},{"typ":"M","value":"Postgres connection does not use SSL, credentials and data are sent in plaintext"}]}
+CommandComplete {"tag":"ALTER CONNECTION"}
+ReadyForQuery {"status":"I"}
+NoticeResponse {"fields":[{"typ":"S","value":"WARNING"},{"typ":"C","value":"01000"},{"typ":"M","value":"MySQL connection does not use SSL, credentials and data are sent in plaintext"}]}
+CommandComplete {"tag":"CREATE CONNECTION"}
+ReadyForQuery {"status":"I"}

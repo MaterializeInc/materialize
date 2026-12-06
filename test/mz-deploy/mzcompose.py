@@ -38,6 +38,16 @@ SERVICES = [
     Postgres(
         # renovate: datasource=docker depName=postgres versioning=docker
         image="postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
+        # Postgres connections default to SSL MODE require. The stock image
+        # ships a self-signed certificate that is enough for that.
+        extra_command=[
+            "-c",
+            "ssl=on",
+            "-c",
+            "ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem",
+            "-c",
+            "ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key",
+        ],
         environment=[
             "POSTGRES_HOST_AUTH_METHOD=trust",
             "POSTGRES_PASSWORD=postgres",
