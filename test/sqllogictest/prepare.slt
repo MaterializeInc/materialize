@@ -156,3 +156,97 @@ EXECUTE param_text(current_user)
 
 statement error pg_backend_pid in a constant expression not yet supported
 SELECT pg_cancel_backend(pg_backend_pid())
+
+# A second PREPARE under an existing name fails and keeps the first statement.
+statement ok
+PREPARE dup AS SELECT 1
+
+statement error prepared statement "dup" already exists
+PREPARE dup AS SELECT 2
+
+query I
+EXECUTE dup
+----
+1
+
+# A prepared statement resolves its names again after the database changes.
+statement ok
+CREATE DATABASE other_db
+
+statement ok
+CREATE TABLE in_db (a int)
+
+statement ok
+INSERT INTO in_db VALUES (1)
+
+statement ok
+PREPARE read_in_db AS SELECT a FROM in_db
+
+query I
+EXECUTE read_in_db
+----
+1
+
+statement ok
+SET database = other_db
+
+statement error unknown catalog item 'in_db'
+EXECUTE read_in_db
+
+statement ok
+CREATE TABLE in_db (a int)
+
+statement ok
+INSERT INTO in_db VALUES (2)
+
+query I
+EXECUTE read_in_db
+----
+2
+
+statement ok
+SET database = materialize
+
+query I
+EXECUTE read_in_db
+----
+1
+
+# A prepared statement switches to a table that appears earlier in the search path.
+# PostgreSQL keeps reading the old table.
+statement ok
+CREATE SCHEMA first_schema
+
+statement ok
+CREATE SCHEMA second_schema
+
+statement ok
+CREATE TABLE second_schema.shadowed (a int)
+
+statement ok
+INSERT INTO second_schema.shadowed VALUES (1)
+
+statement ok
+SET search_path = first_schema, second_schema
+
+statement ok
+PREPARE read_shadowed AS SELECT a FROM shadowed
+
+query I
+EXECUTE read_shadowed
+----
+1
+
+statement ok
+CREATE TABLE first_schema.shadowed (a int)
+
+statement ok
+INSERT INTO first_schema.shadowed VALUES (2)
+
+query I
+EXECUTE read_shadowed
+----
+2
+
+statement ok
+RESET search_path
