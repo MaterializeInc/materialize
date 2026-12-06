@@ -215,7 +215,7 @@
     "not chrome < 112"
   ],
   "volta": {
-    "node": "26.13.1",
+    "node": "26.14.0",
     "yarn": "4.19.0"
   },
   "packageManager": "yarn@4.19.0",
