@@ -22,10 +22,12 @@ pipeline.template.yml and the docstring on `trim_tests_pipeline` below.
 """
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import os
 import re
+import subprocess
 import sys
 import threading
 import traceback
@@ -286,6 +288,20 @@ def enable_nightly_for_changed_tests(
             env["CI_PRIORITY"] = str(priority)
 
 
+def use_internal_pipelines(pipeline: Any) -> None:
+    """Point the trigger steps at the `-internal` pipelines, since the others
+    check out the public repository, which lacks the internal commits."""
+    for step in steps(pipeline):
+        if "trigger" not in step:
+            continue
+        # Deploy pipelines publish publicly, for example the Console to Vercel,
+        # the website, and packages to PyPI and npm.
+        if step["trigger"].startswith("deploy"):
+            step["skip"] = "Not deployed from the internal repository"
+        else:
+            step["trigger"] += "-internal"
+
+
 def annotate(style: str, context: str, markdown: str) -> None:
     """Post a Buildkite annotation. Best-effort: a failure here must not break
     pipeline generation."""
@@ -349,7 +365,24 @@ so it is executed.""",
 
     if not args.dry_run:
         # Before any step that installs or builds the dependencies it checks.
-        spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
+        scan, log = "ci/lint-malicious-deps.sh", "lint-malicious-deps.log"
+        result = subprocess.run([scan], stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(result.stderr)
+        status = result.returncode
+        flagged = re.findall(r"^malicious package: .*", result.stderr, re.M)
+        # Records findings for the CI ledger. Exit status 1 is a completed scan
+        # with findings. ci-annotate-errors imports ci-builder's PyPI packages,
+        # so it runs only when the scan cleared them. add_build_job asserts
+        # STEP_START_TIMESTAMP_WITH_TZ.
+        if status == 1 and flagged and not any(" PyPI " in f for f in flagged):
+            Path(log).write_text(result.stderr)
+            env = dict(os.environ, STEP_START_TIMESTAMP_WITH_TZ=str(datetime.now(UTC)))
+            flags = [f"--test-cmd={scan}", f"--test-result={status}", log]
+            # It makes network requests without timeouts.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(["bin/ci-annotate-errors", *flags], env=env, timeout=300)
+        if status:
+            return status
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
@@ -367,6 +400,9 @@ so it is executed.""",
         for step in steps(pipeline):
             if step.get("id") == "deploy-malware-scan":
                 step["skip"] = True
+
+    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
+        use_internal_pipelines(pipeline)
 
     lto = (
         pipeline.get("env", {}).get("CI_LTO", 0) == 1
@@ -433,8 +469,6 @@ so it is executed.""",
         and not args.coverage
         and args.sanitizer == Sanitizer.none
         and not {"ci-no-build", "ci-no-test", "ci-no-nightly"} & pr_labels
-        # The trigger targets this repository's Nightly pipeline.
-        and git.get_github_repo().lower() == git.DEFAULT_GITHUB_REPO.lower()
     ):
         nightly_selection = nightly_steps_with_changed_tests()
     if nightly_selection:

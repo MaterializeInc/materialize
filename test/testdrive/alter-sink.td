@@ -84,6 +84,14 @@ $ kafka-verify-data format=avro sink=materialize.public.incompatible_sink sort-m
   WHERE s.name = 'incompatible_sink';
 true
 
+# Long enough for a restarting sink to stall more than once.
+$ sleep-is-probably-flaky-i-have-justified-my-need-with-a-comment duration=15s
+
+> SELECT count(*)
+  FROM mz_internal.mz_sink_status_history h JOIN mz_sinks s ON s.id = h.sink_id
+  WHERE s.name = 'incompatible_sink' AND h.status = 'stalled';
+1
+
 # Create a cluster with no replicas so sources can't make progress. This will ensure `ALTER SINK` hangs forever until we cancel it.
 > CREATE CLUSTER no_replicas REPLICAS ()
 

@@ -1,7 +1,6 @@
 ---
 title: "Materialize Docs"
 htmltitle: "Home"
-disable_toc: true
 disable_list: true
 disable_h1: true
 weight: 1

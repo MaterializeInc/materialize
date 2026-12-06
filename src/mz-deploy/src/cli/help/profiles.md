@@ -156,9 +156,10 @@ When unset, the default is `prefer` for loopback hosts (`localhost`,
 `127.0.0.1`, `::1`) and `require` for everything else.
 
 `sslrootcert` is an optional absolute path to a CA bundle in PEM format,
-used only by `verify-ca` and `verify-full`. When unset, mz-deploy walks a
-short list of platform CA paths (macOS system, Homebrew, Debian/Ubuntu,
-RHEL, OpenSUSE) and falls back to OpenSSL's compiled-in defaults.
+used only by `verify-ca` and `verify-full`. When set, it is the only
+trusted CA. When unset, `verify-full` trusts the platform's root
+certificates and `verify-ca` fails, because it skips the hostname check
+and any publicly issued certificate would pass.
 
 ### Recommended for Materialize Cloud
 

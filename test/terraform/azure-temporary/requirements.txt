@@ -16,9 +16,9 @@ azure-appconfiguration==1.10.0b1
     # via azure-cli
 azure-batch==15.0.0b1
     # via azure-cli
-azure-cli==2.93.0
+azure-cli==2.94.0
     # via -r requirements.in
-azure-cli-core==2.93.0
+azure-cli-core==2.94.0
     # via azure-cli
 azure-cli-telemetry==1.1.0
     # via azure-cli-core
@@ -146,7 +146,7 @@ azure-mgmt-containerregistry==15.1.0b3
     # via azure-cli
 azure-mgmt-containerregistrytasks==1.0.0b1
     # via azure-cli
-azure-mgmt-containerservice==41.8.0
+azure-mgmt-containerservice==41.9.0
     # via azure-cli
 azure-mgmt-core==1.6.0
     # via
@@ -339,7 +339,7 @@ azure-synapse-managedprivateendpoints==0.4.0
     # via azure-cli
 azure-synapse-spark==0.7.0
     # via azure-cli
-bcrypt==5.0.0
+bcrypt==5.1.0
     # via paramiko
 certifi==2026.11.20
     # via
@@ -537,7 +537,7 @@ pynacl==1.6.2
     #   azure-cli
     #   paramiko
     #   pygithub
-pyopenssl==26.4.0
+pyopenssl==26.5.1
     # via azure-cli-core
 pyreadline3==3.5.6 ; sys_platform == 'win32'
     # via humanfriendly

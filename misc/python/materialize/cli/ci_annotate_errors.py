@@ -110,6 +110,7 @@ ERROR_RE = re.compile(
     | :\ test\ timed\ out
     | :\ ci-cleanup\ workflow\ failed
     | very\ slow\ coordinator\ message
+    | malicious\ package: # ci/lint-malicious-deps.sh
     # Only notifying on unexpected failures. INT, TRAP, BUS, FPE, SEGV, PIPE
     | \ ANOM_ABEND\ .*\ sig=(2|5|7|8|11|13)
     # \s\S is any character including newlines, so this matches multiline strings
