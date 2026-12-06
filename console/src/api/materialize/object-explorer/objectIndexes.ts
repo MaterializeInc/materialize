@@ -34,6 +34,7 @@ export function buildObjectIndexesQuery(params: ObjectIndexesParameters) {
     .leftJoin("mz_object_lifetimes as lifetimes", (join) =>
       join
         .onRef("lifetimes.id", "=", "indexNames.id")
+        .on("lifetimes.object_type", "=", "index")
         .on("lifetimes.event_type", "=", "create"),
     )
     .innerJoin("mz_roles as roles", "roles.id", "indexes.owner_id")
