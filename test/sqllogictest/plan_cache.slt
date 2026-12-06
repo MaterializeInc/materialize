@@ -276,6 +276,96 @@ EXECUTE null_and_failure(10)
 ----
 NULL
 
+# A CASE or a COALESCE guards an expression that fails: the statement must not fail when the
+# guard keeps the expression from being evaluated. The value 0 does reach a division here, as
+# the statement without a guard shows.
+
+statement ok
+PREPARE unguarded_division AS SELECT 10 / $1 FROM t WHERE k = 5
+
+query error division by zero
+EXECUTE unguarded_division(0)
+
+statement ok
+PREPARE guarded_division AS SELECT CASE WHEN $1 = 0 THEN -1 ELSE 10 / $1 END FROM t WHERE k = 5
+
+query I
+EXECUTE guarded_division(2)
+----
+5
+
+query I
+EXECUTE guarded_division(0)
+----
+-1
+
+query I
+EXECUTE guarded_division(2)
+----
+5
+
+statement ok
+PREPARE guarded_filter AS SELECT v FROM t WHERE k = $1 AND CASE WHEN $2 = 0 THEN true ELSE 10 / $2 > 1 END
+
+query T
+EXECUTE guarded_filter(5, 2)
+----
+value-5
+
+query T
+EXECUTE guarded_filter(5, 0)
+----
+value-5
+
+# The guard is on a column, and the guarded expression fails for the parameter's value.
+
+statement ok
+PREPARE guard_on_column AS SELECT CASE WHEN k = 5 THEN 0 ELSE 10 / $1 END FROM t WHERE k = 5
+
+query I
+EXECUTE guard_on_column(2)
+----
+0
+
+query I
+EXECUTE guard_on_column(0)
+----
+0
+
+# The guard is the parameter, and the guarded expression fails for the row.
+
+statement ok
+PREPARE guard_is_parameter AS SELECT CASE WHEN $1 THEN 10 / (k - 5) ELSE 0 END FROM t WHERE k = 5
+
+query I
+EXECUTE guard_is_parameter(false)
+----
+0
+
+query error division by zero
+EXECUTE guard_is_parameter(true)
+
+query I
+EXECUTE guard_is_parameter(false)
+----
+0
+
+statement ok
+PREPARE coalesce_guard AS SELECT coalesce($1::int, 10 / $2::int) FROM t WHERE k = 5
+
+query I
+EXECUTE coalesce_guard(7, 0)
+----
+7
+
+query error division by zero
+EXECUTE coalesce_guard(NULL::int, 0)
+
+query I
+EXECUTE coalesce_guard(7, 0)
+----
+7
+
 # A change of the catalog between executions: an index is dropped and created, a table is
 # dropped and created with other rows.
 
@@ -686,6 +776,28 @@ query T
 EXECUTE template_bad_pattern_column(5, 'value')
 ----
 value-5
+
+# A CASE guards an expression that fails for the row that the lookup finds. The key is one that
+# no deleted row had: an index peek also evaluates the expression for a deleted row that its
+# arrangement still holds, and key 5 had such a row above.
+
+statement ok
+PREPARE template_guard_on_column AS SELECT CASE WHEN v = 'value-7' THEN 0 ELSE 10 / (k - 7) END FROM t WHERE k = $1
+
+query I
+EXECUTE template_guard_on_column(7)
+----
+0
+
+query I
+EXECUTE template_guard_on_column(8)
+----
+10
+
+query I
+EXECUTE template_guard_on_column(7)
+----
+0
 
 # EXPLAIN of an execution whose statement has no cache entry yet and would get a lookup template.
 
