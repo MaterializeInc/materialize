@@ -96,9 +96,11 @@ Run on Materialize Cloud, deploy Self-Managed in your own environment, or
 develop locally with the Materialize Emulator.
 {{< /card >}}
 {{< card title="Secure access" href="/security/" >}}
-Single sign-on with SAML and OIDC, and user provisioning with SCIM.
+Configure single sign-on with OIDC and SAML, and automate user provisioning with
+SCIM and role mapping.
 {{< /card >}}
-{{< card title="Monitor" href="/observability/" >}}
-Monitor the performance of your Materialize region with Datadog and Grafana.
+{{< card title="Monitor in production" href="/observability/" >}}
+Be confident in production by connecting to your observability stack and using
+our recommended alerts.
 {{< /card >}}
 {{< /cards >}}
