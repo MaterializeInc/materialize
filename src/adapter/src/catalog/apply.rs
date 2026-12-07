@@ -1503,9 +1503,9 @@ impl CatalogState {
             // mz_cluster_replicas is a MaterializedView backed by
             // mz_internal.mz_catalog_raw.
             StateUpdateKind::ClusterReplica(_) => Vec::new(),
-            StateUpdateKind::ClusterReplicaSize(size) => {
-                Self::pack_replica_size_update(&size.name, &size.allocation, diff)
-            }
+            // mz_cluster_replica_sizes and mz_cluster_replica_size_internal
+            // are views over mz_internal.mz_catalog_state.
+            StateUpdateKind::ClusterReplicaSize(_) => Vec::new(),
             // The item relations are derived from the catalog, so items do
             // not produce builtin table updates here.
             StateUpdateKind::IntrospectionSourceIndex(_)
