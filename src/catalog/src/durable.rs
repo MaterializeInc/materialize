@@ -433,6 +433,20 @@ pub fn persist_desc() -> RelationDesc {
         .finish()
 }
 
+/// How opening the catalog treats the persist parts that hold only audit log entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditLogParts {
+    /// Fetch every part.
+    Fetch,
+    /// Skip the parts whose stats show that they hold only audit log entries. If any were skipped,
+    /// the debug and consolidated-trace methods return an error, because they need every audit log
+    /// entry. With soft assertions enabled, this verifies the skip like `SkipAndVerify`.
+    Skip,
+    /// Skip like `Skip`, then also read the full snapshot and return an error if the two differ in
+    /// anything other than audit log entries.
+    SkipAndVerify,
+}
+
 /// A builder to help create an [`OpenableDurableCatalogState`] for tests.
 #[derive(Debug, Clone)]
 pub struct TestCatalogStateBuilder {
@@ -492,7 +506,11 @@ impl TestCatalogStateBuilder {
             self.version,
             self.deploy_generation,
             self.metrics,
-            self.skip_audit_log_parts,
+            if self.skip_audit_log_parts {
+                AuditLogParts::Skip
+            } else {
+                AuditLogParts::Fetch
+            },
         )
         .await
     }
@@ -509,17 +527,13 @@ impl TestCatalogStateBuilder {
 /// Creates an openable durable catalog state implemented using persist.
 ///
 /// `deploy_generation` MUST be `Some` to initialize a new catalog.
-///
-/// With `skip_audit_log_parts`, persist parts whose stats show that they hold only audit log
-/// entries are not fetched. If any were skipped, the debug and consolidated-trace methods return an
-/// error, because they need every audit log entry.
 pub async fn persist_backed_catalog_state(
     persist_client: PersistClient,
     organization_id: Uuid,
     version: semver::Version,
     deploy_generation: Option<u64>,
     metrics: Arc<Metrics>,
-    skip_audit_log_parts: bool,
+    audit_log_parts: AuditLogParts,
 ) -> Result<Box<dyn OpenableDurableCatalogState>, DurableCatalogError> {
     let state = UnopenedPersistCatalogState::new(
         persist_client,
@@ -527,7 +541,7 @@ pub async fn persist_backed_catalog_state(
         version,
         deploy_generation,
         metrics,
-        skip_audit_log_parts,
+        audit_log_parts,
     )
     .await?;
     Ok(Box::new(state))

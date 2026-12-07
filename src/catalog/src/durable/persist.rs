@@ -66,7 +66,7 @@ use crate::durable::objects::{AuditLogKey, FenceToken, Snapshot};
 use crate::durable::transaction::TransactionBatch;
 use crate::durable::upgrade::upgrade;
 use crate::durable::{
-    BootstrapArgs, CATALOG_CONTENT_VERSION_KEY, CatalogError, DryRunTransaction,
+    AuditLogParts, BootstrapArgs, CATALOG_CONTENT_VERSION_KEY, CatalogError, DryRunTransaction,
     DurableCatalogError, DurableCatalogState, Epoch, OpenableDurableCatalogState,
     ReadOnlyDurableCatalogState, Transaction, initialize, persist_desc,
 };
@@ -1007,7 +1007,6 @@ impl UnopenedPersistCatalogState {
     /// All usages of the persist catalog must go through this function. That includes the
     /// catalog-debug tool, the adapter's catalog, etc.
     ///
-    /// See [`crate::durable::persist_backed_catalog_state`] for `skip_audit_log_parts`.
     #[mz_ore::instrument]
     pub(crate) async fn new(
         persist_client: PersistClient,
@@ -1015,7 +1014,7 @@ impl UnopenedPersistCatalogState {
         version: semver::Version,
         deploy_generation: Option<u64>,
         metrics: Arc<Metrics>,
-        skip_audit_log_parts: bool,
+        audit_log_parts: AuditLogParts,
     ) -> Result<UnopenedPersistCatalogState, DurableCatalogError> {
         let catalog_shard_id = shard_id(organization_id, CATALOG_SEED);
         debug!(?catalog_shard_id, "new persist backed catalog state");
@@ -1085,8 +1084,13 @@ impl UnopenedPersistCatalogState {
         let snapshot_start = Instant::now();
         info!("startup: envd serve: catalog init: snapshot beginning");
         let as_of = as_of(&read_handle, upper);
-        let (snapshot, skipped_audit_log_updates) =
-            snapshot_binary(&mut read_handle, as_of, &metrics, skip_audit_log_parts).await;
+        let (snapshot, skipped_audit_log_updates) = snapshot_binary(
+            &mut read_handle,
+            as_of,
+            &metrics,
+            audit_log_parts != AuditLogParts::Fetch,
+        )
+        .await;
         let snapshot: Vec<_> = snapshot
             .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
             .collect();
@@ -1096,24 +1100,10 @@ impl UnopenedPersistCatalogState {
             snapshot_start.elapsed(),
             skipped_audit_log_updates,
         );
-        if skipped_audit_log_updates != Diff::ZERO && soft_assertions_enabled() {
+        let verify = audit_log_parts == AuditLogParts::SkipAndVerify || soft_assertions_enabled();
+        if skipped_audit_log_updates != Diff::ZERO && verify {
             let (full, _) = snapshot_binary(&mut read_handle, as_of, &metrics, false).await;
-            let full: BTreeSet<_> = full
-                .filter(|update| !update.kind.is_audit_log())
-                .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
-                .collect();
-            let fetched: BTreeSet<_> = snapshot
-                .iter()
-                .filter(|(kind, _, _)| !kind.is_audit_log())
-                .cloned()
-                .collect();
-            let missing: Vec<_> = full.difference(&fetched).collect();
-            let unexpected: Vec<_> = fetched.difference(&full).collect();
-            soft_assert_or_log!(
-                missing.is_empty() && unexpected.is_empty(),
-                "skipped a part that holds updates other than audit log updates: missing \
-                 {missing:?}, unexpected {unexpected:?}"
-            );
+            verify_skipped_parts(&snapshot, full)?;
         }
         let listen = read_handle
             .listen(Antichain::from_elem(as_of))
@@ -2159,6 +2149,34 @@ async fn snapshot_binary_inner(
         .map(Into::<StateUpdate<StateUpdateKindJson>>::into)
         .sorted_by(|a, b| Ord::cmp(&b.ts, &a.ts));
     (snapshot, skipped_audit_log_updates)
+}
+
+/// Returns an error if `fetched`, read with audit log only parts skipped, and the `full` snapshot
+/// differ in anything other than audit log updates.
+fn verify_skipped_parts(
+    fetched: &[(StateUpdateKindJson, Timestamp, Diff)],
+    full: impl IntoIterator<Item = StateUpdate<StateUpdateKindJson>>,
+) -> Result<(), DurableCatalogError> {
+    let full: BTreeSet<_> = full
+        .into_iter()
+        .filter(|update| !update.kind.is_audit_log())
+        .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
+        .collect();
+    let fetched: BTreeSet<_> = fetched
+        .iter()
+        .filter(|(kind, _, _)| !kind.is_audit_log())
+        .cloned()
+        .collect();
+    let missing: Vec<_> = full.difference(&fetched).collect();
+    let unexpected: Vec<_> = fetched.difference(&full).collect();
+    if missing.is_empty() && unexpected.is_empty() {
+        Ok(())
+    } else {
+        Err(DurableCatalogError::Internal(format!(
+            "skipped a part that holds updates other than audit log updates: missing \
+             {missing:?}, unexpected {unexpected:?}"
+        )))
+    }
 }
 
 /// Returns the number of updates in a part if its stats show that all of them are audit log

@@ -486,7 +486,11 @@ impl Listeners {
             BUILD_INFO.semver_version(),
             Some(config.controller.deploy_generation),
             Arc::clone(&config.catalog_config.metrics),
-            config.catalog_config.skip_audit_log_parts,
+            if config.catalog_config.skip_audit_log_parts {
+                mz_catalog::durable::AuditLogParts::Skip
+            } else {
+                mz_catalog::durable::AuditLogParts::Fetch
+            },
         )
         .await?;
 

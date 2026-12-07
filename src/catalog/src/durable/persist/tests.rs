@@ -28,10 +28,11 @@ use crate::durable::objects::serialization::proto;
 use crate::durable::objects::state_update::{StateUpdateKind, StateUpdateKindJson};
 use crate::durable::persist::{
     CATALOG_SEED, UnopenedPersistCatalogState, audit_log_only_part_len,
-    fetch_catalog_shard_version, shard_id,
+    fetch_catalog_shard_version, shard_id, verify_skipped_parts,
 };
 use crate::durable::{
-    DurableCatalogError, Snapshot, TestCatalogStateBuilder, persist_desc, test_bootstrap_args,
+    AuditLogParts, DurableCatalogError, Snapshot, StateUpdate, TestCatalogStateBuilder,
+    persist_desc, test_bootstrap_args,
 };
 
 /// Test that the catalog forces users to upgrade one major version at a time.
@@ -246,7 +247,7 @@ async fn skipped_audit_log_updates(builder: &TestCatalogStateBuilder) -> Diff {
         builder.version.clone(),
         builder.deploy_generation,
         Arc::clone(&builder.metrics),
-        true,
+        AuditLogParts::SkipAndVerify,
     )
     .await
     .expect("init");
@@ -322,6 +323,26 @@ async fn test_catalog_init_skips_audit_log_parts() {
     );
 }
 
+#[mz_ore::test]
+fn test_verify_skipped_parts() {
+    let update = |kind| StateUpdate {
+        kind,
+        ts: Timestamp::MIN,
+        diff: Diff::ONE,
+    };
+    let fetched = [(setting_kind(), Timestamp::MIN, Diff::ONE)];
+    verify_skipped_parts(
+        &fetched,
+        [update(setting_kind()), update(audit_log_kind(1))],
+    )
+    .expect("only audit log updates were skipped");
+    let err =
+        verify_skipped_parts(&[], [update(setting_kind())]).expect_err("a setting was skipped");
+    assert!(err.to_string().contains("missing"), "{err}");
+    let err = verify_skipped_parts(&fetched, []).expect_err("a setting was added");
+    assert!(err.to_string().contains("unexpected"), "{err}");
+}
+
 fn part_stats(rows: &[SourceData]) -> PartStats {
     let desc = persist_desc();
     let mut builder = PartBuilder::new(&desc, &UnitSchema::default());
@@ -331,26 +352,24 @@ fn part_stats(rows: &[SourceData]) -> PartStats {
     PartStats::new::<SourceData, _>(&builder.finish(), &desc).expect("valid part")
 }
 
-#[mz_ore::test]
-#[cfg_attr(miri, ignore)] // too slow
-fn test_audit_log_only_part_len() {
-    let audit_log = |id| -> SourceData {
-        let kind = StateUpdateKind::AuditLog(
-            proto::AuditLogKey {
-                event: proto::AuditLogEvent::V1(proto::AuditLogEventV1 {
-                    id,
-                    event_type: proto::audit_log_event_v1::EventType::Create,
-                    object_type: proto::audit_log_event_v1::ObjectType::Cluster,
-                    user: None,
-                    occurred_at: proto::EpochMillis { millis: id },
-                    details: proto::audit_log_event_v1::Details::ResetAllV1(proto::Empty {}),
-                }),
-            },
-            (),
-        );
-        StateUpdateKindJson::from(kind).into()
-    };
-    let setting: SourceData = StateUpdateKindJson::from(StateUpdateKind::Setting(
+fn audit_log_kind(id: u64) -> StateUpdateKindJson {
+    StateUpdateKindJson::from(StateUpdateKind::AuditLog(
+        proto::AuditLogKey {
+            event: proto::AuditLogEvent::V1(proto::AuditLogEventV1 {
+                id,
+                event_type: proto::audit_log_event_v1::EventType::Create,
+                object_type: proto::audit_log_event_v1::ObjectType::Cluster,
+                user: None,
+                occurred_at: proto::EpochMillis { millis: id },
+                details: proto::audit_log_event_v1::Details::ResetAllV1(proto::Empty {}),
+            }),
+        },
+        (),
+    ))
+}
+
+fn setting_kind() -> StateUpdateKindJson {
+    StateUpdateKindJson::from(StateUpdateKind::Setting(
         proto::SettingKey {
             name: "name".into(),
         },
@@ -358,7 +377,13 @@ fn test_audit_log_only_part_len() {
             value: "value".into(),
         },
     ))
-    .into();
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+fn test_audit_log_only_part_len() {
+    let audit_log = |id| -> SourceData { audit_log_kind(id).into() };
+    let setting: SourceData = setting_kind().into();
     let error = SourceData(Err(EvalError::DivisionByZero.into()));
 
     assert_eq!(

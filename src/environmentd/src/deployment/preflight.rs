@@ -251,7 +251,11 @@ async fn openable_catalog(
         BUILD_INFO.semver_version(),
         Some(deploy_generation),
         catalog_metrics,
-        skip_audit_log_parts,
+        if skip_audit_log_parts {
+            mz_catalog::durable::AuditLogParts::Skip
+        } else {
+            mz_catalog::durable::AuditLogParts::Fetch
+        },
     )
     .await
     .expect("incompatible catalog/persist version")
