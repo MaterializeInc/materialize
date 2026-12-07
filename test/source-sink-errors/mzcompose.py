@@ -357,7 +357,7 @@ class KafkaSinkRestartBackoff(KafkaSinkDisruption):
                       lead(occurred_at) OVER (ORDER BY occurred_at) - occurred_at AS delay
                     FROM mz_internal.mz_sink_status_history
                     JOIN mz_sinks ON mz_sinks.id = sink_id
-                    WHERE name = 'sink1'
+                    WHERE name = 'sink1' AND status IN ('stalled', 'starting')
                   )
                   WHERE status = 'stalled' AND next_status = 'starting'
                 true
