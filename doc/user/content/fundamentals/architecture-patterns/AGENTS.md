@@ -22,7 +22,11 @@ Copy the structure of `live-business-objects.md`:
 1. `## Consistency`, `## Production considerations`, `## Learn more`.
 
 Name the page after the pattern, matching the use case name in
-product-marketing's `canon/terminology.md`, and add a row to `_index.md`. When
+`canon/terminology.md` in the
+[product-marketing](https://github.com/MaterializeInc/product-marketing)
+repository (also served by the `product-marketing:materialize-product-marketing`
+skill). If you can't read it, ask the user for the name. Add a row to
+`_index.md`. When
 you rename a page, add the old URL to `aliases`.
 
 Every SQL block must run against the Materialize Emulator and match the

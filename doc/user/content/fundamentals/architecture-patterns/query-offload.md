@@ -74,6 +74,12 @@ Offload a query when:
 
 ## Ingest the primary database
 
+First configure the database for change data capture: enable logical
+replication, create a publication named `mz_source` for the tables, set their
+replica identity to `FULL`, and create a user with the `REPLICATION` attribute.
+See the
+[integration guide for your PostgreSQL provider](/ingest-data/postgres/#integration-guides).
+
 Connect Materialize to the database. This example uses a
 [PostgreSQL source](/ingest-data/postgres/). Run ingestion and serving on
 separate [clusters](/clusters/) so that page loads never compete with
@@ -86,7 +92,7 @@ CREATE CLUSTER serving (SIZE = '100cc');
 CREATE SECRET pg_password AS '<password>';
 
 CREATE CONNECTION pg_conn TO POSTGRES (
-    HOST '<host>', PORT 5432, USER 'materialize',
+    HOST '<host>', PORT 5432, USER '<user>',
     PASSWORD SECRET pg_password, DATABASE 'tracker'
 );
 

@@ -83,6 +83,12 @@ Use this pattern when:
 
 ## Ingest each service
 
+First configure each service database for change data capture: enable
+logical replication, create a publication named `mz_source` for the service's
+tables, set their replica identity to `FULL`, and create a user with the
+`REPLICATION` attribute. See the
+[integration guide for your PostgreSQL provider](/ingest-data/postgres/#integration-guides).
+
 Create one [PostgreSQL source](/ingest-data/postgres/) per service database,
 in a schema named after the service. Run ingestion and serving on separate
 [clusters](/clusters/), so that agent and app reads never compete with
@@ -96,7 +102,7 @@ CREATE SECRET pg_password AS '<password>';
 
 CREATE SCHEMA accounts;
 CREATE CONNECTION accounts.pg TO POSTGRES (
-    HOST '<host>', PORT 5432, USER 'materialize',
+    HOST '<host>', PORT 5432, USER '<user>',
     PASSWORD SECRET pg_password, DATABASE 'accounts'
 );
 CREATE SOURCE accounts.cdc IN CLUSTER ingest
@@ -280,14 +286,28 @@ GRANT USAGE ON SCHEMA objects TO support_agent;
 GRANT SELECT ON ALL TABLES IN SCHEMA objects TO support_agent;
 ALTER ROLE support_agent SET cluster TO serving;
 ALTER ROLE support_agent SET search_path TO objects;
+```
+
+Keep the agent's `query` tool out of the system catalog. Run this as a
+superuser (an Organization Admin in Cloud):
+
+```mzsql
 ALTER ROLE support_agent SET restrict_to_user_objects = true;
 ```
 
 Point the agent's MCP client at the `materialize-agent` MCP server, at
 `<baseURL>/api/mcp/agent`. The `get_data_products` tool lists each indexed
-view with its comment, and the `query` tool runs SQL against the objects. See
-[MCP server for agents](/developer-tools/mcp-server/mcp-agent/) to authenticate
-with OAuth or a token.
+view with its comment, and the `query` tool runs SQL against the objects.
+
+For the agent to connect as `support_agent`, use token authentication. In
+Cloud, click **+ Create New**, select **App Password**, and create a service
+account of type **Service** whose user is `support_agent`. Connect with its MCP
+token. If the
+service account has another name, grant it `support_agent` and run the
+`ALTER ROLE` statements on that role too, because role configuration isn't
+inherited. With OAuth, the agent connects as your own user, and this role
+doesn't apply. See
+[MCP server for agents](/developer-tools/mcp-server/mcp-agent/#method-2-token-based-authentication).
 
 Apps connect over the PostgreSQL wire protocol and read the same objects:
 

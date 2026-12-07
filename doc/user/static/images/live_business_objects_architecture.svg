@@ -71,7 +71,7 @@
     <path d="M565 150 H613" marker-end="url(#a)"/>
     <path d="M565 260 H613" marker-end="url(#a)"/>
   </g>
-  <text x="577" y="300" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" transform="rotate(-90 577 300)">views join across services</text>
+  <text x="577" y="420" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" transform="rotate(-90 577 420)">views join across services</text>
 
   <!-- business objects -->
   <rect x="615" y="115" width="180" height="70" rx="8" fill="#3a2350" stroke="#d14be0" stroke-width="1.5"/>
@@ -117,6 +117,12 @@
   <text x="1088" y="300" fill="#d14be0" font-size="14" text-anchor="start">reads</text>
 
   <!-- agents act in the systems of record -->
-  <path d="M1250 200 H1265 V585 H135 V512" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+  <path d="M1250 200 H1265 V585 H20 V100" stroke="#c9c4dc" stroke-width="1.5" fill="none"/>
+  <g stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M20 100 H38"/>
+    <path d="M20 220 H38"/>
+    <path d="M20 340 H38"/>
+    <path d="M20 460 H38"/>
+  </g>
   <text x="700" y="575" fill="#c9c4dc" font-size="14" text-anchor="middle">agents act in the services: writes go to the systems of record</text>
 </svg>
