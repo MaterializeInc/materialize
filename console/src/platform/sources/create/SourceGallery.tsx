@@ -164,6 +164,9 @@ const SourceGallery = () => {
           </Text>
           <SearchInput
             name="source"
+            // `FormModal` leaves initial focus to its content. Without this,
+            // focus stays on the document body when the gallery opens.
+            autoFocus
             value={labelFilter}
             onChange={(e) => setLabelFilter(e.target.value)}
           />
