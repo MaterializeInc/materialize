@@ -17,7 +17,8 @@ deletes, so treat these figures as a starting point, not a guarantee.
 
 A single [Iceberg sink](/export-data/iceberg/) on a `1600cc` cluster kept up
 with **1.81 million rows per second (163.5 MB/s)**. From `200cc` up,
-throughput scales with the CPUs of the sink's cluster, at 5 to 7 MB/s per CPU.
+throughput scales with the CPUs of the sink's cluster, at about 5 to 7 MB/s per
+CPU.
 For the full methodology and results, see the [Iceberg sink performance
 whitepaper](https://materialize.com/whitepapers/iceberg-sink-performance/).
 
@@ -54,10 +55,10 @@ between the rate it kept up with and the rate at which it fell behind.
   while keeping up at 1.12M rows per second, and 32 GB while falling behind at
   1.37M.
 - **Use `25cc` or `50cc` for small rates.** These sizes run a single worker and
-  carry about 2 to 4 MB/s.
+  carry about 2 to 4 MB/s. They fall behind when commits slow down, before
+  their CPU runs out.
 - **Run the sink on its own cluster.** These figures are for a cluster that
-  runs only the sink. Sources, indexes, or materialized views on the same
-  cluster leave less CPU for the sink.
+  runs only the sink. Sources or views on the same cluster leave less CPU for the sink.
 - **Keep the commit interval well above the commit time.** A sink whose
   commits take close to the full interval is close to falling behind. To
   track a running sink, see [Understand the lifecycle of a
@@ -66,11 +67,12 @@ between the rate it kept up with and the rate at which it fell behind.
 ### Latency and commit interval
 
 With a 60 second `COMMIT INTERVAL`, a row written upstream became queryable in
-Databricks in a median of 33 to 35 seconds. Latency is about half the commit
+Databricks in a median of 33 to 35 seconds on nearly every step. Latency is about half the commit
 interval plus a few seconds, as long as each commit finishes within the
 interval.
 
-At about 2,000 rows per second, shorter intervals gave these latencies:
+At about 2,000 rows per second, writing from AWS `us-east-1` to a Databricks
+workspace on Azure, shorter intervals gave these latencies:
 
 | Commit interval | Median latency | Maximum latency |
 |-----------------|----------------|-----------------|
@@ -78,7 +80,8 @@ At about 2,000 rows per second, shorter intervals gave these latencies:
 | `10s`           | 9.0 s          | 14.8 s          |
 | `30s`           | 18.4 s         | 33.5 s          |
 
-All throughput figures on this page were measured at a 60 second interval. For
+A `3s` interval fell behind, because each commit took about 3.4 seconds. All
+throughput figures on this page were measured at a 60 second interval. For
 production, use a commit interval of at least `1m`. See [Commit interval
 tradeoffs](/sql/create-sink/iceberg/#commit-interval-tradeoffs).
 
@@ -91,7 +94,8 @@ tradeoffs](/sql/create-sink/iceberg/#commit-interval-tradeoffs).
 | Region            | AWS `us-east-2`, with the Databricks workspace and its S3 storage in the same region |
 | Sink              | One Iceberg sink in append mode, `COMMIT INTERVAL = '60s'` |
 | Upstream          | PostgreSQL 18 on Amazon RDS, through a [PostgreSQL source](/ingest-data/postgres/) |
-| Sink cluster      | Ran only the sink. Source and view ran on separate clusters. |
+| Load              | Upstream PostgreSQL supplied about 28,000 rows per second. To go higher, a materialized view emitted 1 to 64 copies of each row, each made distinct with a 32-character salt. The smallest sizes used plain rows with no copies. |
+| Sink cluster      | Ran only the sink. The source and the copying view ran on separate clusters. |
 | Duration per step | 10 minutes at a steady rate |
 
 A sink "kept up" if the lag it added on top of its input grew by no more than
@@ -101,7 +105,10 @@ finished in a median of 27.5 seconds.
 
 A second set of runs wrote from AWS `us-east-1` to a Databricks workspace on
 Azure. CPU cost per row was the same, and throughput per CPU was similar, at
-4.3 to 6.1 MB/s per CPU. Commits took longer because they cross clouds.
+4.3 to 6.1 MB/s per CPU where measured to the limit. Commits took longer: at a
+similar rate, `800cc` commits took a median of 40 seconds on Azure against 7
+seconds on AWS. The two setups also differed in Materialize region and network
+path.
 
 [^1]: Measured with rows of about 55 bytes.
 
