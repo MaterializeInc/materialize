@@ -79,10 +79,11 @@ starts.
   Alternatives.
 * Other leader-boot steps, such as storage collections init (14.3s in env A)
   and loading items into the in-memory catalog (17.9s in env A).
-* A production check of the skip, left as a follow-up. Soft assertions are off
-  in production, so a wrong skip there would go unnoticed. A follow-up can
-  compare a sample of boots against a full snapshot, as
-  `persist_stats_audit_percent` does for filter pushdown.
+* A check on every production boot, left as a follow-up. Soft assertions are
+  off in production, so a boot does not verify its skip. Each release candidate
+  checks every catalog (see the release gate under Testing), but not the parts
+  written after that check. A follow-up can compare a sample of boots against a
+  full snapshot, as `persist_stats_audit_percent` does for filter pushdown.
 
 ## Solution Proposal
 
@@ -99,16 +100,17 @@ collection. When a part's lowest and highest `kind` both equal the audit-log
 kind, every row in it is an audit-log entry, and the boot does not need to
 fetch it.
 
-`UnopenedPersistCatalogState::new` takes a `skip_audit_log_parts` argument.
-With it set, the snapshot skips every part whose stats prove that it holds only
+`UnopenedPersistCatalogState::new` takes an `AuditLogParts` argument: `Fetch`,
+`Skip` or `SkipAndVerify`. With `Skip`, the snapshot skips every part whose stats prove that it holds only
 audit-log entries, and counts the rows in the skipped parts. Audit-log rows in
 fetched parts are held and dropped at open, as today. The count of skipped rows
 is added to the audit-log metric at open. Catalog upgrades are unaffected,
 because they already run after the audit-log rows are dropped.
 
-`environmentd` sets the argument, so the skip covers every catalog open on the
-cutover path. `catalog-debug` and the catalog's test builder leave it unset,
-because they show and edit the whole audit log. If a catalog that skipped parts
+`environmentd` passes `Skip`, so the skip covers every catalog open on the
+cutover path. `catalog-debug upgrade-check` passes `SkipAndVerify`. The other
+`catalog-debug` commands and the catalog's test builder pass `Fetch`, because
+they show and edit the whole audit log. If a catalog that skipped parts
 reaches a debug or consolidated-trace method, the method returns an error
 rather than incomplete data.
 
@@ -128,9 +130,9 @@ No skipped part holds a non-audit-log row. A non-audit-log row and its
 retraction share a kind, so neither can sit in a skipped part, and skipping
 cannot change the opened catalog.
 
-With soft assertions enabled (CI and tests), catalog init also reads the full
-snapshot whenever it skipped a part, and checks that both hold the same
-non-audit-log rows.
+With `SkipAndVerify`, or with soft assertions enabled (CI and tests), catalog
+init also reads the full snapshot whenever it skipped a part, and returns an
+error unless both hold the same non-audit-log rows.
 
 ### Why most parts qualify
 
@@ -248,14 +250,13 @@ their snapshot.
   skippable part, init still skips parts and the catalog still matches.
 * Each boot logs `catalog init: snapshot complete in ..., skipped N audit log
   updates`.
-* Release gate: before the release ships, a Cloud Admin runs
-  `catalog-debug upgrade-check --skip-audit-log-parts` with
-  `MZ_SOFT_ASSERTIONS=1` against the largest production catalogs. Catalog init
-  then compares the skipped snapshot with a full one and fails on any
-  difference. The comparison runs only when init skipped a part, so a catalog
-  passes only if its log line shows `skipped N audit log updates` with N above
-  zero. The benchmark uses synthetic data, so it cannot show that real
-  parts carry stats or that real audit-log rows sort together.
+* Release gate: the release process already runs `catalog-debug upgrade-check`
+  against every staging and production environment for each release
+  candidate. `upgrade-check` passes `SkipAndVerify`, so it compares each
+  catalog's skipped snapshot with a full one and fails on any difference. Its
+  `catalog init: snapshot complete` line shows how many audit-log updates each
+  catalog skipped. The benchmark uses synthetic data, so it cannot show that
+  real parts carry stats or that real audit-log rows sort together.
 
 ## Alternatives
 
