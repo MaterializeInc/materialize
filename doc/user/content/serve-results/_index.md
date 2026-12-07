@@ -28,6 +28,8 @@ To serve results, you can:
 
 - [Use Foreign Data Wrapper (FDW)](/serve-results/fdw/)
 
+- [Connect AWS Context](/serve-results/aws-context/)
+
 {{< multilinkbox >}}
 {{< linkbox title="SELECT/SUBSCRIBE statements" >}}
 - [Query using `SELECT` and `SUBSCRIBE`](/serve-results/query-results/)
