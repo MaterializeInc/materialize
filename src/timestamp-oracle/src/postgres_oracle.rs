@@ -17,7 +17,6 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use deadpool_postgres::PoolError;
 use deadpool_postgres::tokio_postgres::Config;
 use deadpool_postgres::tokio_postgres::error::SqlState;
 use deadpool_postgres::tokio_postgres::types::ToSql;
@@ -36,6 +35,7 @@ use mz_ore::instrument;
 use mz_ore::metrics::MetricsRegistry;
 use mz_ore::url::SensitiveUrl;
 use mz_pgrepr::Numeric;
+use mz_postgres_client::error::PoolError;
 use mz_postgres_client::{Connection, PostgresClient, PostgresClientConfig, PostgresClientKnobs};
 use mz_repr::Timestamp;
 use postgres_protocol::escape::escape_identifier;
@@ -628,8 +628,7 @@ where
         let fallible = || async {
             let metrics = Arc::clone(&config.metrics);
 
-            // don't need to unredact here because we're just pulling out the username
-            let pg_config: Config = config.url.to_string().parse()?;
+            let pg_config: Config = mz_postgres_client::parse_config(&config.url)?;
             let role = pg_config.get_user().unwrap();
             let create_schema = format!(
                 "CREATE SCHEMA IF NOT EXISTS tsoracle AUTHORIZATION {}",
