@@ -8,6 +8,7 @@
 // by the Apache License, Version 2.0.
 
 import {
+  Button,
   chakra,
   Code,
   Grid,
@@ -26,6 +27,8 @@ import { InfoIcon } from "~/icons";
 import { MaterializeTheme } from "~/theme";
 import { capitalizeSentence } from "~/util";
 
+import { isLocalModelOffered, useLocalModel } from "./assistant/localModel";
+import { useAssistant } from "./assistant/useAssistant";
 import CommandResultNotice from "./CommandResultNotice";
 import { ERROR_NOTICE_OUTPUT_MAX_WIDTH, TABLE_PAGE_SIZE } from "./constants";
 import ErrorOutput from "./ErrorOutput";
@@ -119,6 +122,9 @@ const CommandResult = ({
 
   const updateDisplayState = useAtomCallback(updateDisplayStateAtomCallback);
 
+  const localModel = useLocalModel();
+  const { explain } = useAssistant();
+
   const setCommandResultRawFormat = (
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
@@ -202,6 +208,11 @@ const CommandResult = ({
         }
       : {};
 
+  const canExplain =
+    isLocalModelOffered(localModel.status) &&
+    error?.code !== ErrorCode.QUERY_CANCELED &&
+    error?.code !== ErrorCode.CONNECTION_FAILURE;
+
   // NOTE: this deliberately does not include CONNECTION_FAILURE. An
   // interrupted command never receives an end timestamp, so `timeTakenStr` is
   // null and the element these props apply to is not rendered at all.
@@ -234,6 +245,15 @@ const CommandResult = ({
           overflow="auto"
           {...errorOutputPropOverrides}
         />
+      )}
+      {error && canExplain && (
+        <Button
+          variant="tertiary"
+          size="sm"
+          onClick={() => explain(commandOutput.command, error)}
+        >
+          Explain this error
+        </Button>
       )}
       {timeTakenStr && (
         <HStack>

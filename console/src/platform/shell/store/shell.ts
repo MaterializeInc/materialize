@@ -21,6 +21,7 @@ import {
 } from "~/api/materialize/types";
 import storageAvailable from "~/utils/storageAvailable";
 
+import type { AssistantAnswer, AssistantStep } from "../assistant/assistant";
 import { clearListItemHeights } from "../heightByListItem";
 import { createHistoryId, HistoryId } from "../historyId";
 import { WebSocketFsmState } from "../machines/webSocketFsm";
@@ -125,7 +126,21 @@ export type LocalCommandOutput = {
   commandResults: Array<[string, string]>;
 };
 
-export type HistoryItem = CommandOutput | NoticeOutput | LocalCommandOutput;
+/** A request to the browser's model and, once it is done, its answer. */
+export type AssistantOutput = {
+  kind: "assistant";
+  historyId: HistoryId;
+  /** What was asked, as shown above the answer. */
+  title: string;
+  status: "working" | "done" | "failed";
+  step?: AssistantStep;
+  answer?: AssistantAnswer;
+  /** Why there is no answer, when the request failed. */
+  error?: string;
+};
+
+export type HistoryItem =
+  CommandOutput | NoticeOutput | LocalCommandOutput | AssistantOutput;
 
 // TODO (robinclowers): upstream this change, these types should be exported
 export type SetStateActionWithReset<Value> =
@@ -345,6 +360,15 @@ export function createDefaultLocalCommandOutput(payload: {
     historyId: createHistoryId(),
     command: payload.command,
     commandResults: payload.commandResults,
+  };
+}
+
+export function createDefaultAssistantOutput(title: string): AssistantOutput {
+  return {
+    kind: "assistant",
+    historyId: createHistoryId(),
+    title,
+    status: "working",
   };
 }
 

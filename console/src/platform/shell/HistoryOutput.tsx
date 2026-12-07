@@ -12,6 +12,7 @@ import { Button, HStack, StackProps, VStack } from "@chakra-ui/react";
 import { useAtom } from "jotai";
 import React, { forwardRef } from "react";
 
+import AssistantOutput from "./assistant/AssistantOutput";
 import { CommandBlockOutputContainer } from "./CommandBlockOutputContainer";
 import CommandResult from "./CommandResult";
 import LocalCommandOutput from "./LocalCommandOutput";
@@ -112,6 +113,8 @@ export const HistoryOutput = forwardRef<HTMLDivElement, HistoryOutputProps>(
       >
         {historyOutput.kind === "notice" ? (
           <NoticeOutput notice={historyOutput} />
+        ) : historyOutput.kind === "assistant" ? (
+          <AssistantOutput output={historyOutput} />
         ) : historyOutput.kind === "localCommand" ? (
           <LocalCommandOutput
             command={historyOutput.command}

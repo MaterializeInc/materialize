@@ -22,6 +22,8 @@ import { useCancelQuery } from "~/queries/cancelQuery";
 import { exhaustiveGuard } from "~/util";
 import { FocusableElement } from "~/utils/focusableElement";
 
+import { isLocalModelOffered, useLocalModel } from "./assistant/localModel";
+import { useAssistant } from "./assistant/useAssistant";
 import { TUTORIAL_WIDTH } from "./constants";
 import { Audio } from "./EasterEgg";
 import { clearListItemHeights } from "./heightByListItem";
@@ -47,6 +49,9 @@ import {
 import Tutorial from "./Tutorial";
 import { useShellVirtualizedList } from "./useShellVirtualizedList";
 import useShellWebsocket, { shellWsEmitterEvents } from "./useShellWebsocket";
+
+const ASK_DESCRIPTION =
+  "Have the language model built into your browser write a SQL statement";
 
 function shouldNavigatePrevious(event: EditorEvent) {
   return event.cursor.line === 1;
@@ -76,6 +81,9 @@ const Shell = () => {
   const getView = useGetView();
 
   const { track } = useSegment();
+
+  const assistant = useAssistant();
+  const isAssistantOffered = isLocalModelOffered(useLocalModel().status);
 
   const cancelQuery = () => {
     const { connectionId } = shellState;
@@ -205,6 +213,27 @@ const Shell = () => {
           },
         ],
         [
+          "ask",
+          {
+            // `\ask` with a question is handled before this map is read.
+            callback: () =>
+              commitToHistory(
+                createDefaultLocalCommandOutput({
+                  command: "\\ask",
+                  commandResults: [
+                    ["\\ask <question>", ASK_DESCRIPTION],
+                    [
+                      "Example",
+                      "\\ask which sources are not running right now",
+                    ],
+                  ],
+                }),
+              ),
+            display: isAssistantOffered,
+            description: ASK_DESCRIPTION,
+          },
+        ],
+        [
           "clear",
           {
             callback: clearHistory,
@@ -213,7 +242,13 @@ const Shell = () => {
           },
         ],
       ]),
-    [clearHistory, setShellState, showHelp],
+    [
+      clearHistory,
+      commitToHistory,
+      isAssistantOffered,
+      setShellState,
+      showHelp,
+    ],
   );
 
   const {
@@ -237,6 +272,17 @@ const Shell = () => {
       if (e.key === "Enter") {
         const text = e.state.text.trim();
 
+        // Before the check for a statement, so that a question that happens
+        // to end in a semicolon is not sent to the database.
+        const question = /^\\ask\s+(\S[\s\S]*)$/.exec(text)?.[1];
+        if (question) {
+          setShouldAutoScroll(true);
+          assistant.ask(question);
+          cacheCommand(text);
+          clearPrompt(dispatchReplacePrompt);
+          return true;
+        }
+
         if (text && text.at(-1) === ";") {
           runCommand(text, { trackingMethod: "keyboard" });
           clearPrompt(dispatchReplacePrompt);
@@ -258,6 +304,7 @@ const Shell = () => {
       return false;
     },
     [
+      assistant,
       cacheCommand,
       clearPrompt,
       dispatchReplacePrompt,
