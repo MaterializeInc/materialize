@@ -33,6 +33,7 @@ use mz_storage_client::healthcheck::{
 };
 use mz_storage_client::statistics::{MZ_SINK_STATISTICS_RAW_DESC, MZ_SOURCE_STATISTICS_RAW_DESC};
 
+use crate::durable::WEBHOOK_HOST_NAME_KEY;
 use crate::memory::objects::DataSourceDesc;
 
 use super::builtin::gid_mapping_object_type;
@@ -4105,10 +4106,10 @@ FROM refs",
         }),
     });
 
-pub static MZ_WEBHOOKS_SOURCES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_WEBHOOKS_SOURCES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_webhook_sources",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_WEBHOOK_SOURCES_OID,
+    oid: oid::VIEW_MZ_WEBHOOK_SOURCES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("name", SqlScalarType::String.nullable(false))
@@ -4125,7 +4126,27 @@ pub static MZ_WEBHOOKS_SOURCES: LazyLock<BuiltinTable> = LazyLock::new(|| Builti
             "The URL which can be used to send events to the source.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+SELECT
+    s.id,
+    s.name,
+    mz_internal.mz_webhook_url(
+        COALESCE(h.data->'value'->>'value', ''),
+        d.name,
+        sc.name,
+        s.name
+    ) AS url
+FROM mz_catalog.mz_sources AS s
+JOIN mz_catalog.mz_schemas AS sc ON sc.id = s.schema_id
+JOIN mz_catalog.mz_databases AS d ON d.id = sc.database_id
+JOIN mz_internal.mz_catalog_state AS h
+    ON h.kind = 'Setting' AND h.data->'key'->>'name' = '{WEBHOOK_HOST_NAME_KEY}'
+WHERE s.type = 'webhook'"
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "webhook_source",

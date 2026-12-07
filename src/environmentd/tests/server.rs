@@ -3648,6 +3648,44 @@ fn test_invalid_webhook_body() {
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
+fn test_webhook_source_url_follows_http_host_name() {
+    let data_dir = TempDir::new().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+
+    // The harness passes the address of its HTTP listener as the host name, and
+    // every start binds a new port, so a restart changes the host name.
+    let assert_url = |server: &test_util::TestServerWithRuntime| {
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        let url: String = client
+            .query_one(
+                "SELECT url FROM mz_internal.mz_webhook_sources WHERE name = 'webhook_text'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let port = server.http_local_addr().port();
+        assert_eq!(
+            url,
+            format!("https://localhost:{port}/api/webhook/materialize/public/webhook_text"),
+        );
+    };
+
+    {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        client
+            .batch_execute("CREATE SOURCE webhook_text FROM WEBHOOK BODY FORMAT TEXT")
+            .unwrap();
+        assert_url(&server);
+    }
+
+    let server = harness.start_blocking();
+    assert_url(&server);
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
 fn test_webhook_duplicate_headers() {
     let server = test_util::TestHarness::default().start_blocking();
 

@@ -611,7 +611,6 @@ mz_replica_hydration_history             ""
 mz_sessions                              ""
 mz_storage_usage_by_shard                ""
 mz_subscriptions                         ""
-mz_webhook_sources                       ""
 
 > SHOW VIEWS FROM mz_internal
 name                                     comment
@@ -716,6 +715,7 @@ mz_wallclock_global_lag                  ""
 mz_wallclock_global_lag_histogram        ""
 mz_wallclock_global_lag_history          ""
 mz_wallclock_global_lag_recent_history   ""
+mz_webhook_sources                       ""
 pg_class_all_databases                   ""
 pg_type_all_databases                    ""
 pg_namespace_all_databases               ""
@@ -854,7 +854,7 @@ test_table ""
 
 # `SHOW TABLES` and `mz_tables` should agree.
 > SELECT COUNT(*) FROM mz_tables WHERE id LIKE 's%'
-13
+12
 
 # There is one entry in mz_indexes for each field_number/expression of the index.
 > SELECT COUNT(id) FROM mz_indexes WHERE id LIKE 's%'
