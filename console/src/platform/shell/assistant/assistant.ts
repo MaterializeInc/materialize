@@ -308,7 +308,7 @@ async function converse({
         } catch (e) {
           if (!(e instanceof McpToolError)) {
             canQuery = false;
-            lookup.error = "Queries could not be run from this browser.";
+            lookup.error = `Queries could not be run from this browser: ${e instanceof Error ? e.message : String(e)}`;
             continue;
           }
           lookup.error = e.message;

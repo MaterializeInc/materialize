@@ -45,10 +45,20 @@ async function rpc(method: string, params: object): Promise<unknown> {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       },
     );
-    assert(response.ok, `The MCP endpoint answered ${response.status}.`);
+    assert(
+      response.ok,
+      `the MCP endpoint at ${DEVELOPER_MCP_PATH} answered ${response.status}`,
+    );
     body = await response.json();
   } catch (e) {
-    throw new McpUnavailableError(e instanceof Error ? e.message : String(e));
+    // A request the browser blocked, for example by CORS, only says
+    // "Failed to fetch". Name the endpoint so the cause can be found.
+    const reason = e instanceof Error ? e.message : String(e);
+    throw new McpUnavailableError(
+      reason.includes(DEVELOPER_MCP_PATH)
+        ? reason
+        : `the request to ${DEVELOPER_MCP_PATH} failed (${reason})`,
+    );
   }
   if (body?.error) {
     throw new McpToolError(String(body.error.message ?? "Unknown MCP error"));
