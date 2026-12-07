@@ -52,6 +52,23 @@ function buildConsoleVersionHeaders(
     : {};
 }
 
+/**
+ * Whether a request is for one of environmentd's MCP endpoints.
+ *
+ * NOTE: those endpoints answer the CORS preflight with a shorter list of
+ * allowed headers than the rest of the HTTP API, and `X-MATERIALIZE-VERSION`
+ * is not on it. A cross-origin request that carries the header fails in the
+ * browser before it is sent.
+ */
+function isMcpRequest(input: Parameters<Fetch>[0]) {
+  const url = input instanceof Request ? input.url : String(input);
+  try {
+    return new URL(url, window.location.origin).pathname.startsWith("/api/mcp");
+  } catch {
+    return false;
+  }
+}
+
 // User and password used to connect to Materialize during flexible deployment mode.
 // These are required fields for the Websocket API for self-managed without auth.
 export const FLEXIBLE_DEPLOYMENT_USER = {
@@ -358,7 +375,7 @@ export class CloudApiClient
       const headers = copyHeaders(fetchArgs);
       if (accessToken) {
         headers.set("Authorization", `Bearer ${accessToken}`);
-        if (this.#appConfig.sentryConfig?.release) {
+        if (this.#appConfig.sentryConfig?.release && !isMcpRequest(input)) {
           Object.entries(
             buildConsoleVersionHeaders(this.#appConfig.sentryConfig?.release),
           ).forEach(([key, value]) => {
