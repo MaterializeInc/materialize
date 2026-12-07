@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { Box, Flex, Slide, Text } from "@chakra-ui/react";
+import { Box, Flex, Image, Slide, Text } from "@chakra-ui/react";
 import { useAtom } from "jotai";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useMatch } from "react-router-dom";
@@ -99,14 +99,20 @@ const QuakeConsole = () => {
           borderBottomColor="purple.400"
           boxShadow="0 12px 32px rgba(0, 0, 0, 0.5)"
         >
-          <Box
+          {/*
+            NOTE: An <img>, not a CSS background. Production builds inline this
+            small PNG as a data URI, and the logo was observed missing there
+            when the URI went through a `backgroundImage` style.
+          */}
+          <Image
+            src={pixelMark}
+            alt=""
             aria-hidden
             position="absolute"
-            inset="0"
-            backgroundImage={`url(${pixelMark})`}
-            backgroundRepeat="no-repeat"
-            backgroundPosition="center"
-            backgroundSize="auto 70%"
+            top="50%"
+            left="50%"
+            transform="translate(-50%, -50%)"
+            height="70%"
             opacity={0.28}
             pointerEvents="none"
             sx={{ imageRendering: "pixelated" }}
