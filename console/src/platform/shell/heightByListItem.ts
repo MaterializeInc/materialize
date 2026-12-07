@@ -7,9 +7,33 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-type HeightCache = Map<number, number>;
+export type HeightCache = Map<number, number>;
 
-export const heightByListItemIndex: HeightCache = new Map<number, number>();
+const mountedCaches = new Set<HeightCache>();
+// Heights left behind by the last list to unmount.
+let lastHeights: HeightCache = new Map();
+
+/**
+ * Heights for a list that is about to mount, copied from another list of the
+ * same history. Each list owns its copy, because two lists mounted at different
+ * widths wrap rows differently.
+ *
+ * Starting from measured heights matters: an unmeasured row counts as 0px, so
+ * an empty cache makes the virtualized list render the entire history at once.
+ */
+export function seedHeightCache(): HeightCache {
+  const [mounted] = mountedCaches;
+  return new Map(mounted ?? lastHeights);
+}
+
+/** Tracks `cache` for `clearListItemHeights` until the returned cleanup runs. */
+export function registerHeightCache(cache: HeightCache) {
+  mountedCaches.add(cache);
+  return () => {
+    mountedCaches.delete(cache);
+    lastHeights = cache;
+  };
+}
 
 export function getTotalHeight(heightCache: HeightCache) {
   let sum = 0;
@@ -21,7 +45,8 @@ export function getTotalHeight(heightCache: HeightCache) {
 }
 
 export function clearListItemHeights() {
-  heightByListItemIndex.clear();
+  lastHeights = new Map();
+  for (const cache of mountedCaches) {
+    cache.clear();
+  }
 }
-
-export default heightByListItemIndex;
