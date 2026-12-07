@@ -20,10 +20,10 @@ Specifically, you:
 - Create a [materialized view](/fundamentals/concepts/views/#materialized-views)
   that joins the sources. Materialize keeps it up to date incrementally as the
   data changes.
+- Subscribe to the view to watch its results change.
+- Index the view and look up one row, the way an agent or app would.
 - Build a second materialized view on top of the first, the way another team
-  reuses a data product.
-- Subscribe to the second view to watch its results change.
-- Index the first view and look up one row, the way an agent or app would.
+  reuses a data product, and check that the two views stay consistent.
 
 {{< highlight-diagram src="images/quickstart_architecture.svg" >}}
 
@@ -51,10 +51,10 @@ yourself](#build-it-yourself), on data that looks like yours:
    you agree.
 1. It creates a materialized view that joins the sources into the metric you
    care about most.
+1. It subscribes to the view to show you results changing.
+1. It indexes the view and runs a point lookup served from memory.
 1. It builds a second materialized view on top of the first, the way another
-   team would reuse it.
-1. It subscribes to the second view to show you results changing.
-1. It indexes the first view and runs a point lookup served from memory.
+   team would reuse it, and shows a change flowing through both.
 1. It asks whether you want to connect your real data.
 
 ## Build it yourself
@@ -279,73 +279,46 @@ The output should resemble the following (your results will differ):
  ...
 ```
 
-### Step 4. Reuse the data product
+### Step 4. Subscribe to see results change
 
-{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="reuse" caption="This step creates the `site_status` data product on top of `device_health`." >}}
-
-The operations team needs a view of each site, not each sensor. Instead of
-joining the sources again, they build on the reliability team's
-`device_health`. A sensor with 10 or more alerts in the last hour counts as at
-risk:
-
-```mzsql
-CREATE MATERIALIZED VIEW site_status AS
-SELECT
-    site,
-    region,
-    COUNT(*) AS devices,
-    COUNT(*) FILTER (WHERE alerts >= 10) AS devices_at_risk,
-    SUM(alerts) AS alerts
-FROM device_health
-GROUP BY site, region;
-```
-
-Both views stay consistent with each other and with the sources. To see a
-change flow through both, lower one sensor's threshold in the device registry:
-
-```mzsql
-UPDATE devices SET threshold = 100 WHERE device_name = 'dev-0083';
-```
-
-Then query the site:
-
-```mzsql
-SELECT * FROM site_status WHERE site = 'site-03';
-```
-
-`dev-0083` now counts more of its readings as alerts. The change flows through
-`device_health` into `site_status`, so `site-03` shows more alerts and one more
-device at risk:
-
-```nofmt
-  site   |  region  | devices | devices_at_risk | alerts
----------+----------+---------+-----------------+--------
- site-03 | ap-south |       8 |               3 |    167
-```
-
-### Step 5. Subscribe to see results change
-
-{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="subscribe" caption="This step streams changes to `site_status`." >}}
+{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="subscribe" caption="This step streams changes to `device_health`." >}}
 
 [`SUBSCRIBE`](/sql/subscribe/) streams changes to a query's results as they
 happen, so an agent or app can react to them instead of polling. Subscribe to
-the status of every site:
+the sensors at one site:
 
 ```mzsql
 SUBSCRIBE TO (
-    SELECT site, devices_at_risk, alerts
-    FROM site_status
+    SELECT device_name, readings, alerts
+    FROM device_health
+    WHERE site = 'site-03'
 );
 ```
 
 Toggle **Show diffs** to see each change as a retraction of the old row (`-1`)
-and an insertion of the new row (`+1`). A site's `alerts` count changes as
-readings above a sensor's threshold arrive or drop out of the last hour, so
-expect a change every few seconds.
+and an insertion of the new row (`+1`). A sensor's `readings` count changes
+whenever a reading arrives or drops out of the last hour, so expect a change
+every second or two. The output should resemble the following (your results
+will differ):
+
+```nofmt
+ mz_timestamp  | mz_diff | device_name | readings | alerts
+---------------+---------+-------------+----------+--------
+ 1796664245478 |       1 | dev-0003    |      263 |      9
+ 1796664245478 |       1 | dev-0019    |      231 |      2
+ ...
+ 1796664246000 |      -1 | dev-0035    |      218 |      2
+ 1796664246000 |       1 | dev-0035    |      217 |      2
+ 1796664247000 |      -1 | dev-0019    |      231 |      2
+ 1796664247000 |       1 | dev-0019    |      230 |      2
+```
+
+The first rows, all at the same `mz_timestamp`, are the current results. Each
+later pair replaces one sensor's row.
 
 To stop the subscription, click **Stop Streaming**.
 
-### Step 6. Index the view for fast lookups
+### Step 5. Index the view for fast lookups
 
 {{< highlight-diagram src="images/quickstart_architecture.svg" highlight="index" caption="This step indexes `device_health` and serves a point lookup." >}}
 
@@ -388,16 +361,78 @@ Used Indexes:
 Target cluster: quickstart
 ```
 
+### Step 6. Reuse the data product
+
+{{< highlight-diagram src="images/quickstart_architecture.svg" highlight="reuse" caption="This step creates the `site_status` data product on top of `device_health`." >}}
+
+The operations team needs a view of each site, not each sensor. Instead of
+joining the sources again, they build on the reliability team's
+`device_health`. A sensor with 10 or more alerts in the last hour counts as at
+risk:
+
+```mzsql
+CREATE MATERIALIZED VIEW site_status AS
+SELECT
+    site,
+    region,
+    COUNT(*) AS devices,
+    COUNT(*) FILTER (WHERE alerts >= 10) AS devices_at_risk,
+    SUM(alerts) AS alerts
+FROM device_health
+GROUP BY site, region;
+```
+
+The two views stay consistent with each other, even as readings arrive and
+expire every second. Materialize reads every view in a query at the same
+point in time (see [isolation level](/serve-results/isolation-level/)), so a
+site's alerts in `site_status` always match the sum of its sensors' alerts in
+`device_health`:
+
+```mzsql
+SELECT
+    s.site,
+    s.devices_at_risk,
+    s.alerts AS site_status_alerts,
+    SUM(d.alerts) AS device_health_alerts
+FROM site_status AS s
+JOIN device_health AS d ON d.site = s.site
+WHERE s.site = 'site-03'
+GROUP BY s.site, s.devices_at_risk, s.alerts;
+```
+
+```nofmt
+  site   | devices_at_risk | site_status_alerts | device_health_alerts
+---------+-----------------+--------------------+----------------------
+ site-03 |               1 |                 59 |                   59
+```
+
+To see a change flow through both views, lower one sensor's threshold in the
+device registry:
+
+```mzsql
+UPDATE devices SET threshold = 100 WHERE device_name = 'dev-0083';
+```
+
+Then run the previous query again. `dev-0083` now counts more of its readings
+as alerts. The change flows through `device_health` into `site_status`, so both
+columns rise together, and `site-03` shows one more device at risk:
+
+```nofmt
+  site   | devices_at_risk | site_status_alerts | device_health_alerts
+---------+-----------------+--------------------+----------------------
+ site-03 |               2 |                184 |                  184
+```
+
 ## Summary
 
 In this quickstart, you built two live data products on simulated data:
 
 - A materialized view, `device_health`, that joins three sources and stays up
   to date incrementally as data arrives, changes, and expires.
-- A second materialized view, `site_status`, that reuses `device_health`
-  instead of joining the sources again.
 - A subscription that streams changes to the view as they happen.
 - An index that serves point lookups on the view from memory.
+- A second materialized view, `site_status`, that reuses `device_health`
+  instead of joining the sources again, and stays consistent with it.
 
 Both [materialized views](/fundamentals/concepts/views/#materialized-views) and
 [indexes](/fundamentals/concepts/indexes/) update results incrementally.

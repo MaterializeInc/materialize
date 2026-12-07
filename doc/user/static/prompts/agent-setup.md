@@ -62,19 +62,20 @@ Work through these steps in order, and stop to ask me if one fails.
 5. Create the materialized view that joins all the sources into the metric I
    care about most.
 
-6. Show that the view is a reusable data product: create a second
-   materialized view on top of the first, as another team would, instead of
-   joining the sources again. For example, roll it up by region, store, or
-   customer segment. Then show me one change in a source flowing through both
-   views.
-
-7. Prove it's live: run `SUBSCRIBE` on a small slice of the second view
+6. Prove it's live: run `SUBSCRIBE` on a small slice of the view
    `WITH (PROGRESS)` for about 10 seconds (in psql, wrap it in
    `COPY (...) TO STDOUT`) and show me rows changing.
 
-8. Create an index on the first view's lookup key, then run the `SELECT` an
-   app would send: a point lookup served from the in-memory index. Report how
-   long it took.
+7. Create an index on the view's lookup key, then run the `SELECT` an app
+   would send: a point lookup served from the in-memory index. Report how long
+   it took.
+
+8. Show that the view is a reusable data product: create a second
+   materialized view on top of the first, as another team would, instead of
+   joining the sources again. For example, roll it up by region, store, or
+   customer segment. Run one query that reads both views and shows that they
+   agree. Then change a row in a source and run it again, to show the change
+   flowing through both views.
 
 9. Report what you created, the output that proves steps 6, 7 and 8, and
    anything that failed. Then ask whether I want to connect my real data:
