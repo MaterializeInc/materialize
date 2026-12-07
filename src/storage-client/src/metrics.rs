@@ -20,6 +20,7 @@ use mz_ore::metrics::{
     CounterVec, DeleteOnDropCounter, DeleteOnDropGauge, IntCounterVec, MetricsRegistry,
     UIntGaugeVec,
 };
+use mz_persist_types::stats::PartStatsMetrics;
 use mz_repr::GlobalId;
 use mz_service::transport;
 use mz_storage_types::instances::StorageInstanceId;
@@ -30,9 +31,46 @@ use crate::client::{StorageCommand, StorageResponse};
 type IntCounter = DeleteOnDropCounter<AtomicU64, Vec<String>>;
 pub type UIntGauge = DeleteOnDropGauge<AtomicU64, Vec<String>>;
 
+/// Metrics of the freshness histogram writer.
+#[derive(Debug, Clone)]
+pub struct FreshnessHistogramMetrics {
+    /// Samples dropped because the writer's queue was full or closed.
+    pub dropped_overload: prometheus::IntCounter,
+    /// Samples dropped because the watermark had passed their second.
+    pub dropped_late: prometheus::IntCounter,
+    pub writer_restarts: prometheus::IntCounter,
+    pub part_stats: Arc<PartStatsMetrics>,
+}
+
+impl FreshnessHistogramMetrics {
+    pub fn new(metrics_registry: &MetricsRegistry) -> Self {
+        let dropped: mz_ore::metrics::raw::IntCounterVec = metrics_registry.register(metric!(
+            name: "mz_storage_freshness_histogram_dropped_samples_total",
+            help: "Freshness histogram samples that were dropped, by reason.",
+            var_labels: ["reason"],
+        ));
+        Self {
+            dropped_overload: dropped.with_label_values(&["overload"]),
+            dropped_late: dropped.with_label_values(&["late"]),
+            writer_restarts: metrics_registry.register(metric!(
+                name: "mz_storage_freshness_histogram_writer_restarts_total",
+                help: "Times the freshness histogram writer restarted after an error.",
+            )),
+            part_stats: Arc::new(PartStatsMetrics {
+                mismatched_count: metrics_registry.register(metric!(
+                    name: "mz_storage_freshness_histogram_stats_mismatch_total",
+                    help: "Freshness histogram parts with unusable column statistics.",
+                )),
+            }),
+        }
+    }
+}
+
 /// Storage controller metrics
 #[derive(Debug, Clone)]
 pub struct StorageControllerMetrics {
+    pub freshness_histogram: FreshnessHistogramMetrics,
+
     // storage protocol
     commands_total: IntCounterVec,
     command_message_bytes_total: IntCounterVec,
@@ -54,6 +92,7 @@ pub struct StorageControllerMetrics {
 impl StorageControllerMetrics {
     pub fn new(metrics_registry: &MetricsRegistry, shared: ControllerMetrics) -> Self {
         Self {
+            freshness_histogram: FreshnessHistogramMetrics::new(metrics_registry),
             commands_total: metrics_registry.register(metric!(
                 name: "mz_storage_commands_total",
                 help: "The total number of storage commands sent.",
