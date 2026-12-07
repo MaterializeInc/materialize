@@ -420,6 +420,43 @@ impl LocalExpressionCache {
             LocalExpressionCache::Closed => BTreeMap::new(),
         }
     }
+
+    /// Moves the cached expressions of `ids` into a new cache, so that those items can be
+    /// planned on another thread. [`LocalExpressionCache::merge`] takes the new cache back.
+    pub(super) fn split_off(&mut self, ids: impl IntoIterator<Item = GlobalId>) -> Self {
+        match self {
+            LocalExpressionCache::Open { cached_exprs, .. } => LocalExpressionCache::Open {
+                cached_exprs: ids
+                    .into_iter()
+                    .filter_map(|id| cached_exprs.remove_entry(&id))
+                    .collect(),
+                uncached_exprs: BTreeMap::new(),
+            },
+            LocalExpressionCache::Closed => LocalExpressionCache::Closed,
+        }
+    }
+
+    /// Moves the expressions of `other` into `self`, as if `other`'s items had been planned with
+    /// `self`.
+    pub(super) fn merge(&mut self, other: Self) {
+        if let LocalExpressionCache::Open {
+            cached_exprs,
+            uncached_exprs,
+        } = other
+        {
+            for (id, expr) in cached_exprs {
+                self.insert_cached_expression(id, expr);
+            }
+            for (id, expr) in uncached_exprs {
+                self.insert_uncached_expression(
+                    id,
+                    expr.local_mir,
+                    expr.optimizer_features,
+                    expr.item_version,
+                );
+            }
+        }
+    }
 }
 
 /// Parsed `create_sql` of items, which catalog open keeps from the migration rewrite pass so that
