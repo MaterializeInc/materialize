@@ -92,6 +92,9 @@ Definitely write a design document:
    example, the API for implementing new sinks).
 3. If the change is large/cross-cutting, e.g., will be spread over multiple PRs
    and/or multiple teams.
+4. If the change is not easily undone, because user-visible behavior or other
+   components will come to depend on it.
+5. If its tradeoffs constrain future architectural decisions.
 
 Consider writing a design document:
 

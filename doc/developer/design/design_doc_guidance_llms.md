@@ -4,13 +4,7 @@ Well we made it. A document about writing documents. This document offers some g
 
 ## Is a design doc necessary?
 
-Design documents are not always required. A design document establishes and communicates a direction when there is ambiguity. The document is there to identify an issue, propose a set of solutions and their tradeoffs, and identify a path forward. We write a design doc when any of these apply:
-
-- The problem spans multiple teams. The design document helps to communicate how each area is affected.
-- The proposed solutions are not trivially undone. These solutions have dependents, whether that is user visible behavior, or other components.
-- The tradeoffs encumber the architecture. Tradeoffs that limit or dictate future decisions deserve scrutiny.
-
-See also the [design process README](README.md).
+See [When should you make a design document?](README.md#when-should-you-make-a-design-document) in the design process README.
 
 ## Why not just have the LLM write it?
 
