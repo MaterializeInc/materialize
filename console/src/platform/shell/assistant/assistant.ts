@@ -251,6 +251,7 @@ const describeObservations = (observations: Observation[]) =>
  */
 async function converse({
   request,
+  wantsStatement = false,
   session,
   deps,
   onStep,
@@ -258,6 +259,8 @@ async function converse({
 }: {
   /** The prompt, up to and including what the model is asked to do. */
   request: string;
+  /** Whether an answer without a statement should be sent back once. */
+  wantsStatement?: boolean;
   session: AssistantSession;
   deps: AssistantDeps;
   onStep?: (step: AssistantStep) => void;
@@ -268,6 +271,7 @@ async function converse({
   const observations: Observation[] = [];
   let canQuery = true;
   let repairs = 0;
+  let askedForStatement = false;
 
   for (let turn = 1; ; turn++) {
     const isLastTurn = turn === MAX_TURNS;
@@ -328,7 +332,18 @@ async function converse({
       check: "skipped",
       lookups,
     };
-    if (!reply.sql) return answer;
+    if (!reply.sql) {
+      // The model tends to describe a rewrite and stop there. Ask once for
+      // the statement itself.
+      if (!wantsStatement || askedForStatement || isLastTurn) return answer;
+      askedForStatement = true;
+      observations.push({
+        did: `You answered without a statement: ${reply.explanation}`,
+        outcome:
+          'The user asked for a statement. Reply with action "answer" and put the complete statement, with every change you described applied, in "sql".',
+      });
+      continue;
+    }
     answer.sql = reply.sql;
     if (!canQuery || !isCheckable(reply.sql)) return answer;
 
@@ -348,6 +363,13 @@ async function converse({
       });
     }
   }
+}
+
+/** Whether a question asks for a statement to be written or changed. */
+export function asksForStatement(question: string) {
+  return /\b(optimi[sz]e|rewrite|improve|simplify|fix|write|faster)\b/i.test(
+    question,
+  );
 }
 
 /** Answers a question asked in plain language. */
@@ -372,6 +394,7 @@ export async function askForSql({
     readCatalog: deps.readCatalog,
   });
   return converse({
+    wantsStatement: asksForStatement(asked),
     request: [
       describeSession(session),
       context || "No catalog entries matched the request. Look them up.",

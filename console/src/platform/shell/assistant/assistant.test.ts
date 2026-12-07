@@ -277,6 +277,33 @@ describe("askForSql", () => {
     expect(result.checkError).toEqual("still wrong");
   });
 
+  it("asks once for the statement when a rewrite is only described", async () => {
+    const deps = buildDeps({
+      prompt: replies(
+        answer("Use a join instead."),
+        answer("Use a join instead.", COUNT_ORDERS),
+      ),
+    });
+    const result = await askForSql({
+      question: "optimize this query: SELECT 1",
+      session,
+      deps,
+    });
+
+    expect(result.sql).toEqual(COUNT_ORDERS);
+    expect(promptOf(deps, 1).prompt).toContain(
+      "You answered without a statement: Use a join instead.",
+    );
+  });
+
+  it("accepts an answer without a statement when none was asked for", async () => {
+    const prompt = replies(answer("There are 42."));
+    const deps = buildDeps({ prompt });
+    await askForSql({ question: "how many orders", session, deps });
+
+    expect(prompt).toHaveBeenCalledTimes(1);
+  });
+
   it("does not plan a proposal that cannot be planned on its own", async () => {
     const deps = buildDeps({
       prompt: replies(
