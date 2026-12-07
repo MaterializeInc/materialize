@@ -14,8 +14,8 @@ See [Monitoring freshness status](/ingest-data/monitoring-data-ingestion/#monito
 
 ### Row-level security
 
-If a table uses [row-level security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security),
-the Materialize user must have access to the full table.
+Tables that use [row-level security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security)
+are not supported. Ingesting them can produce incorrect results.
 
 ### Capture Instance Selection
 
