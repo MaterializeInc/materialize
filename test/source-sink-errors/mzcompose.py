@@ -342,10 +342,11 @@ class KafkaSinkRestartBackoff(KafkaSinkDisruption):
     def assert_error(self, c: Composition, error: str) -> None:
         super().assert_error(c, error)
         # The time from a `stalled` report to the next `starting` one is the restart delay.
+        # `running` reports are left out, because one can share its timestamp with `starting`.
         expected = (
             "min(delay) < INTERVAL '3s' AND max(delay) >= INTERVAL '10s'"
             if self.expect_backoff
-            else "count(*) >= 8 AND max(delay) < INTERVAL '5s'"
+            else "count(*) >= 8 AND max(delay) < INTERVAL '10s'"
         )
         c.testdrive(dedent(f"""
                 $ set-sql-timeout duration=240s
@@ -361,6 +362,16 @@ class KafkaSinkRestartBackoff(KafkaSinkDisruption):
                   )
                   WHERE status = 'stalled' AND next_status = 'starting'
                 true
+                """))
+
+    def assert_recovery(self, c: Composition) -> None:
+        # The sink may be waiting out a full `max_delay` before its next restart.
+        c.testdrive(dedent("""
+                $ set-sql-timeout duration=60s
+                > SELECT status, error
+                  FROM mz_internal.mz_sink_statuses
+                  WHERE name = 'sink1'
+                running <null>
                 """))
 
 

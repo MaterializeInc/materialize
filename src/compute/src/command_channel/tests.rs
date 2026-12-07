@@ -54,6 +54,7 @@ fn sequencer_all_workers_observe_one_order() {
                 .send(InternalStorageCommand::SuspendAndRestart {
                     id: GlobalId::User(u64::cast_from(worker_id)),
                     reason: format!("worker{worker_id}-{i}"),
+                    waited: None,
                 })
                 .expect("channel connected");
         }

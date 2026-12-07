@@ -83,7 +83,7 @@ use std::time::Duration;
 
 use differential_dataflow::lattice::Lattice;
 use fail::fail_point;
-use mz_ore::now::NowFn;
+use mz_ore::now::{NowFn, to_datetime};
 use mz_ore::soft_assert_or_log;
 use mz_ore::tracing::TracingHandle;
 use mz_persist_client::batch::ProtoBatch;
@@ -92,7 +92,7 @@ use mz_persist_client::operators::shard_source::ErrorHandler;
 use mz_repr::{GlobalId, Timestamp};
 use mz_rocksdb::config::SharedWriteBufferManager;
 use mz_storage_client::client::{
-    RunIngestionCommand, StatusUpdate, StorageCommand, StorageResponse,
+    RunIngestionCommand, Status, StatusUpdate, StorageCommand, StorageResponse,
 };
 use mz_storage_types::AlterCompatible;
 use mz_storage_types::configuration::StorageConfiguration;
@@ -434,20 +434,32 @@ impl StorageState {
             tx.send(InternalStorageCommand::SuspendAndRestart {
                 id,
                 reason: format!("{context}: {e:#}"),
+                waited: None,
             })
         })
     }
 
-    /// Restarts the suspended source or sink `id`, later if it keeps halting.
-    fn restart_with_backoff(&mut self, id: GlobalId) {
+    /// Restarts the suspended source or sink `id`, later if it keeps halting. `waited` is that of
+    /// [`InternalStorageCommand::SuspendAndRestart`].
+    fn restart_with_backoff(&mut self, id: GlobalId, reason: String, waited: Option<Duration>) {
         let config = self.storage_configuration.config_set();
         let base = STORAGE_SUSPEND_AND_RESTART_DELAY.get(config);
         let max = STORAGE_SUSPEND_AND_RESTART_MAX_DELAY.get(config);
         let now = Instant::now();
-        match self.restart_backoff.halt(id, now, base, max) {
-            // NOTE: An object halted through `error_handler` keeps its last status while it waits.
+        let already_waited = waited.unwrap_or_default();
+        match self
+            .restart_backoff
+            .halt(id, now, base, max, already_waited)
+        {
             Some(due) => {
                 info!("deferring restart of {id} by {:?}", due - now);
+                if waited.is_none() {
+                    // No dataflow is left to report a status, and the last one may be `running`.
+                    self.shared_status_updates.borrow_mut().push(StatusUpdate {
+                        error: Some(reason),
+                        ..StatusUpdate::new(id, to_datetime((self.now)()), Status::Stalled)
+                    });
+                }
                 self.async_worker.restart_due_at(id, due);
             }
             None => self.restart(id),
@@ -475,12 +487,14 @@ struct RestartBackoff {
 
 impl RestartBackoff {
     /// Records that `id` halted at `now` and returns when to restart it, or `None` for right away.
+    /// `waited` is how much of the delay has passed already.
     fn halt(
         &mut self,
         id: GlobalId,
         now: Instant,
         base: Duration,
         max: Duration,
+        waited: Duration,
     ) -> Option<Instant> {
         if max <= base {
             self.restarts.remove(&id);
@@ -493,9 +507,7 @@ impl RestartBackoff {
             }
             _ => base,
         };
-        // The health operator waits `base` before it requests a restart, so only the rest is
-        // waited here.
-        let due = now + (delay - base);
+        let due = now + delay.saturating_sub(waited);
         self.restarts.insert(id, (delay, due));
         (due > now).then_some(due)
     }
@@ -744,7 +756,7 @@ impl<'w> Worker<'w> {
     /// Entry point for applying an internal storage command.
     pub fn handle_internal_storage_command(&mut self, internal_cmd: InternalStorageCommand) {
         match internal_cmd {
-            InternalStorageCommand::SuspendAndRestart { id, reason } => {
+            InternalStorageCommand::SuspendAndRestart { id, reason, waited } => {
                 info!(
                     "worker {}/{} initiating suspend-and-restart for {id} because of: {reason}",
                     self.timely_worker.index(),
@@ -780,7 +792,7 @@ impl<'w> Worker<'w> {
                                 .aggregated_statistics
                                 .advance_global_epoch(*id);
                         }
-                        self.storage_state.restart_with_backoff(id);
+                        self.storage_state.restart_with_backoff(id, reason, waited);
                     }
 
                     // Continue with other commands.
@@ -805,7 +817,7 @@ impl<'w> Worker<'w> {
                         self.storage_state
                             .aggregated_statistics
                             .advance_global_epoch(id);
-                        self.storage_state.restart_with_backoff(id);
+                        self.storage_state.restart_with_backoff(id, reason, waited);
                     }
 
                     // Continue with other commands.
@@ -1715,7 +1727,7 @@ mod tests {
         let mut now = Instant::now();
         let mut waits = vec![];
         for _ in 0..5 {
-            let due = backoff.halt(id, now, base, max).unwrap_or(now);
+            let due = backoff.halt(id, now, base, max, base).unwrap_or(now);
             waits.push(due - now);
             now = due;
         }
@@ -1723,14 +1735,19 @@ mod tests {
         assert!(backoff.is_due(id, now), "latest restart");
         assert!(!backoff.is_due(id, now - secs(25)), "superseded restart");
 
-        assert_eq!(backoff.halt(id, now + max, base, max), None, "starts over");
+        let restart = backoff.halt(id, now + max, base, max, base);
+        assert_eq!(restart, None, "starts over");
         backoff.forget(id);
         assert!(!backoff.is_due(id, now + max), "forgotten restart");
 
-        assert_eq!(backoff.halt(id, now, base, base), None, "max at base");
+        let restart = backoff.halt(id, now, base, max, Duration::ZERO);
+        assert_eq!(restart, Some(now + base), "nothing waited yet");
+        backoff.forget(id);
+
+        assert_eq!(backoff.halt(id, now, base, base, base), None, "max at base");
         let (base, max) = (Duration::from_micros(1), secs(86400));
         let due = (0..64)
-            .filter_map(|_| backoff.halt(id, now, base, max))
+            .filter_map(|_| backoff.halt(id, now, base, max, base))
             .last();
         assert_eq!(due, Some(now + max - base), "reaches a max far above base");
     }

@@ -262,7 +262,13 @@ pub trait HealthOperator {
         // some use of persist. For now we just leave it and ignore it in tests.
         write_namespaced_map: bool,
     );
-    fn send_halt(&self, id: GlobalId, error: Option<(StatusNamespace, HealthStatusUpdate)>);
+    /// Requests a restart of `id`, `waited` after its stall was reported.
+    fn send_halt(
+        &self,
+        id: GlobalId,
+        error: Option<(StatusNamespace, HealthStatusUpdate)>,
+        waited: Duration,
+    );
     fn send_suspend(&self, id: GlobalId, error: Option<(StatusNamespace, HealthStatusUpdate)>);
 
     /// Optionally override the chosen worker index. Default is semi-random.
@@ -309,13 +315,19 @@ impl HealthOperator for DefaultWriter {
         });
     }
 
-    fn send_halt(&self, id: GlobalId, error: Option<(StatusNamespace, HealthStatusUpdate)>) {
+    fn send_halt(
+        &self,
+        id: GlobalId,
+        error: Option<(StatusNamespace, HealthStatusUpdate)>,
+        waited: Duration,
+    ) {
         self.command_tx
             .send(InternalStorageCommand::SuspendAndRestart {
                 // Suspend and restart is expected to operate on the primary object and
                 // not any of the sub-objects
                 id,
                 reason: format!("{:?}", error),
+                waited: Some(waited),
             });
     }
 
@@ -526,7 +538,7 @@ where
                             halt_with, suspend_and_restart_delay
                         );
                         tokio::time::sleep(suspend_and_restart_delay).await;
-                        health_operator_impl.send_halt(id, halt_with);
+                        health_operator_impl.send_halt(id, halt_with, suspend_and_restart_delay);
                     }
                 }
             }
@@ -1102,7 +1114,12 @@ mod tests {
             });
         }
 
-        fn send_halt(&self, _id: GlobalId, _error: Option<(StatusNamespace, HealthStatusUpdate)>) {
+        fn send_halt(
+            &self,
+            _id: GlobalId,
+            _error: Option<(StatusNamespace, HealthStatusUpdate)>,
+            _waited: Duration,
+        ) {
             // Not yet unit-tested
             unimplemented!()
         }
