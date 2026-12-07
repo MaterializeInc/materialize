@@ -87,6 +87,7 @@ pub enum IntrospectionType {
     ReplicaMetricsHistory,
     WallclockLagHistory,
     WallclockLagHistogram,
+    FreshnessHistogram,
 
     // Note that this single-shard introspection source will be changed to per-replica,
     // once we allow multiplexing multiple sources/sinks on a single cluster.
@@ -762,6 +763,9 @@ pub trait StorageController: Debug {
     /// Rows passed in `op` MUST have the correct schema for the given
     /// introspection type, as readers rely on this and might panic otherwise.
     fn update_introspection_collection(&mut self, type_: IntrospectionType, op: StorageWriteOp);
+
+    /// Returns a sender for [`IntrospectionType::FreshnessHistogram`] observations.
+    fn freshness_histogram_tx(&self) -> crate::freshness_histogram::FreshnessHistogramSender;
 
     /// Returns a sender for updates to the specified append-only introspection collection.
     ///

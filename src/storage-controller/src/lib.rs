@@ -33,7 +33,7 @@ use mz_cluster_client::client::ClusterReplicaLocation;
 use mz_cluster_client::metrics::{ControllerMetrics, WallclockLagMetrics};
 use mz_cluster_client::{ReplicaId, WallclockLagFn};
 use mz_controller_types::dyncfgs::{
-    ENABLE_0DT_DEPLOYMENT_SOURCES, WALLCLOCK_LAG_RECORDING_INTERVAL,
+    ENABLE_0DT_DEPLOYMENT_SOURCES, FRESHNESS_HISTOGRAM_ENABLED, WALLCLOCK_LAG_RECORDING_INTERVAL,
 };
 use mz_dyncfg::ConfigUpdates;
 use mz_ore::collections::CollectionExt;
@@ -62,6 +62,7 @@ use mz_storage_client::controller::{
     StorageMetadata, StorageTxn, StorageWriteOp, TableRegistration, WallclockLag,
     WallclockLagHistogramPeriod,
 };
+use mz_storage_client::freshness_histogram::{FreshnessHistogramSender, Observation};
 use mz_storage_client::healthcheck::{
     MZ_AWS_PRIVATELINK_CONNECTION_STATUS_HISTORY_DESC, MZ_SINK_STATUS_HISTORY_DESC,
     MZ_SOURCE_STATUS_HISTORY_DESC, REPLICA_STATUS_HISTORY_DESC,
@@ -100,6 +101,7 @@ use tokio::time::error::Elapsed;
 use tracing::{debug, info, warn};
 
 mod collection_mgmt;
+mod freshness_histogram;
 mod history;
 mod instance;
 mod persist_handles;
@@ -2604,6 +2606,10 @@ impl StorageController for Controller {
         self.collection_manager.differential_write(id, op);
     }
 
+    fn freshness_histogram_tx(&self) -> FreshnessHistogramSender {
+        self.collection_manager.freshness_histogram_sender()
+    }
+
     fn append_only_introspection_tx(
         &self,
         type_: IntrospectionType,
@@ -3342,6 +3348,16 @@ where
             // TODO(aljoscha): We should make the truncation/cleanup work that
             // happens when we take over instead be a periodic thing, and make
             // it resilient to the upper moving concurrently.
+            CollectionManagerKind::FreshnessHistogram => {
+                self.collection_manager.register_freshness_histogram(
+                    id,
+                    write_handle,
+                    read_handle_fn,
+                    force_writable,
+                    Arc::clone(self.config.config_set()),
+                    self.metrics.freshness_histogram.clone(),
+                );
+            }
             CollectionManagerKind::AppendOnly => {
                 let introspection_config = AppendOnlyIntrospectionConfig {
                     introspection_type,
@@ -3764,6 +3780,10 @@ where
             None => Duration::ZERO,
         };
 
+        let sample_freshness =
+            !self.read_only && FRESHNESS_HISTOGRAM_ENABLED.get(self.config.config_set());
+        let mut observations = Vec::new();
+
         for frontiers in self.storage_collections.active_collection_frontiers() {
             let id = frontiers.id;
             let Some(collection) = self.collections.get_mut(&id) else {
@@ -3802,9 +3822,28 @@ where
                     None => BTreeMap::new(),
                 };
 
+                if sample_freshness {
+                    let lag_ms = (!collection_unreadable).then(|| {
+                        let lag = frontier_lag(&frontiers.write_frontier);
+                        u64::try_from(lag.as_millis()).unwrap_or(u64::MAX)
+                    });
+                    observations.push(Observation {
+                        object_id: id,
+                        observed_at_ms: now_ms,
+                        lag_ms,
+                        labels: labels.clone(),
+                    });
+                }
+
                 let key = (histogram_period, bucket, labels);
                 *stash.entry(key).or_default() += Diff::ONE;
             }
+        }
+
+        if sample_freshness {
+            self.collection_manager
+                .freshness_histogram_sender()
+                .send(observations);
         }
 
         // Record lags to persist, if it's time.
@@ -3938,6 +3977,8 @@ impl From<&IntrospectionType> for CollectionManagerKind {
             | IntrospectionType::SessionHistory
             | IntrospectionType::StatementLifecycleHistory
             | IntrospectionType::SqlText => CollectionManagerKind::AppendOnly,
+
+            IntrospectionType::FreshnessHistogram => CollectionManagerKind::FreshnessHistogram,
         }
     }
 }
