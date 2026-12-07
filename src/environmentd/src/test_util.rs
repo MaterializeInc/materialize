@@ -25,6 +25,7 @@ use futures::future::{BoxFuture, LocalBoxFuture};
 use headers::{Header, HeaderMapExt};
 use http::{HeaderValue, Uri};
 use hyper::http::header::HeaderMap;
+use ipnet::IpNet;
 use maplit::btreemap;
 use mz_adapter::TimestampExplanation;
 use mz_adapter_types::bootstrap_builtin_cluster_config::{
@@ -141,6 +142,8 @@ pub struct TestHarness {
     force_builtin_schema_migration: Option<String>,
     pinned_plans_dir: Option<PathBuf>,
     capture: Option<SharedStorage>,
+    egress_addresses: Vec<IpNet>,
+    license_key: ValidatedLicenseKey,
     pub environment_id: EnvironmentId,
 }
 
@@ -249,6 +252,8 @@ impl Default for TestHarness {
             pinned_plans_dir: None,
             environment_id: EnvironmentId::for_tests(),
             capture: None,
+            egress_addresses: vec![],
+            license_key: ValidatedLicenseKey::for_tests(),
         }
     }
 }
@@ -734,6 +739,16 @@ impl TestHarness {
         self.capture = Some(storage);
         self
     }
+
+    pub fn with_egress_addresses(mut self, egress_addresses: Vec<IpNet>) -> Self {
+        self.egress_addresses = egress_addresses;
+        self
+    }
+
+    pub fn with_license_key(mut self, license_key: ValidatedLicenseKey) -> Self {
+        self.license_key = license_key;
+        self
+    }
 }
 
 pub struct Listeners {
@@ -970,7 +985,7 @@ impl Listeners {
                 segment_api_key: None,
                 segment_client_side: false,
                 test_only_dummy_segment_client: false,
-                egress_addresses: vec![],
+                egress_addresses: config.egress_addresses,
                 aws_account_id: None,
                 aws_privatelink_availability_zones: None,
                 launchdarkly_sdk_key: None,
@@ -984,7 +999,7 @@ impl Listeners {
                 internal_console_redirect_url: config.internal_console_redirect_url,
                 tls_reload_certs,
                 helm_chart_version: None,
-                license_key: ValidatedLicenseKey::for_tests(),
+                license_key: config.license_key,
                 external_login_password_mz_system: config.external_login_password_mz_system,
                 force_builtin_schema_migration: config.force_builtin_schema_migration,
                 force_catalog_migration: false,
