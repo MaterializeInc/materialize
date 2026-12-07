@@ -996,8 +996,16 @@ pub async fn snapshot_size(
     schema: &str,
     table: &str,
 ) -> Result<usize, SqlServerError> {
-    // `index_id` 0 is the heap and 1 is the clustered index. Each holds every row once,
-    // and nonclustered indexes would count the rows again.
+    // `index_id` 0 is the heap and 1 is the clustered index. The two are mutually exclusive. A
+    // table has at most one clustered index.  If it is not a clusterd index, it will use a heap
+    // index. Nonclustered indexes (2+) can exist alongside a heap index, so those are excluded
+    // from the query.
+    //
+    // See the `index_id` column of `sys.partitions` in
+    // <https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-partitions-transact-sql>
+    //
+    // ..and the heap definition in
+    // <https://learn.microsoft.com/en-us/sql/relational-databases/indexes/clustered-and-nonclustered-indexes-described>.
     //
     // NOTE: Without `NOLOCK` the query waits on uncommitted DDL against any table in the
     // database. An open `TRUNCATE TABLE` of an unrelated table was observed to block it.
