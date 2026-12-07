@@ -318,6 +318,24 @@ describe("askForSql", () => {
 });
 
 describe("explainError", () => {
+  it("asks for the corrected statement when the fix is only described", async () => {
+    const deps = buildDeps({
+      prompt: replies(
+        answer("Use id."),
+        answer("Use id.", "SELECT id FROM materialize.public.orders"),
+      ),
+    });
+    const result = await explainError({
+      command: "SELECT idd FROM orders;",
+      error: { message: "no such column", code: ErrorCode.INTERNAL_ERROR },
+      session,
+      deps,
+    });
+
+    expect(result.sql).toEqual("SELECT id FROM materialize.public.orders");
+    expect(result.check).toEqual("passed");
+  });
+
   it("gives the model the statement, the error and the relation it names", async () => {
     const deps = buildDeps({
       prompt: replies(

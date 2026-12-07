@@ -434,6 +434,9 @@ export async function explainError({
     readCatalog: deps.readCatalog,
   });
   return converse({
+    // A described fix is easy to get wrong. A written one gets planned, and
+    // goes back to the model if Materialize rejects it.
+    wantsStatement: true,
     request: [
       describeSession(session),
       context || "No catalog entries matched the statement. Look them up.",
