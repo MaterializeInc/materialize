@@ -1,5 +1,11 @@
 # Design Process
 
+For guidance on writing design documents with LLMs, see
+[Design Document Guidance](design_doc_guidance_llms.md).
+
+**tl;dr** People write the design document and must be able to defend it.
+LLMs support the author with research and review.
+
 ## What's the purpose of a design document?
 
 A design document is a tool we use to thoroughly discover problems and
