@@ -12,6 +12,22 @@ Change Data Capture (CDC) implementation which only notifies CDC consumers every
 
 See [Monitoring freshness status](/ingest-data/monitoring-data-ingestion/#monitoring-hydrationdata-freshness-status)
 
+### Row-level security
+
+Materialize must be able to read every row of the tables it ingests. SQL Server
+[row-level security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security)
+has no bypass privilege. A security policy's filter predicate applies to every
+user, including members of `db_owner` and `db_datareader`. If a replicated
+table has a security policy, write its predicate function so that it returns
+all rows for the Materialize user, for example by adding a condition such as
+`OR USER_NAME() = 'materialize'`.
+
+Materialize does not detect security policies. Filter predicates apply to the
+initial snapshot, which reads the table directly, but not to changes read from
+CDC. If the predicate filters rows for the Materialize user, the snapshot
+silently omits them while later changes to those rows are still replicated,
+leaving the data in Materialize inconsistent with the upstream table.
+
 ### Capture Instance Selection
 
 When a new source is created, Materialize selects a capture instance for each
