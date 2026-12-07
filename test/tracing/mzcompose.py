@@ -158,22 +158,22 @@ def workflow_basic(c: Composition) -> None:
 
 
 def workflow_non_ascii_header(c: Composition) -> None:
-    header = "x-trace-label=café"
-    c.up(c.metadata_store())
+    # http >= 1.6 rejects non-ASCII header values.
     result = c.run(
         "sqllogictest",
         "sqllogictest",
-        f"--postgres-url=postgres://root@{c.metadata_store()}:26257",
-        "--orchestrator-process-wrapper",
-        r"""sh -c 'printf "%s\n" "$@"; exec "$@"' --""",
-        "test/tracing/replica.slt",
+        # Required arguments, unused because parsing fails first.
+        "--postgres-url=postgres://unused",
+        "unused.slt",
         env_extra={
             "OPENTELEMETRY_ENDPOINT": "http://localhost:4317",
-            "OPENTELEMETRY_HEADER": header,
+            "OPENTELEMETRY_HEADER": "x-trace-label=café",
         },
-        capture=True,
+        capture_stderr=True,
+        check=False,
     )
-    assert f"--opentelemetry-header={header}" in result.stdout.splitlines()
+    assert result.returncode == 2, result.stderr
+    assert "failed to parse header value" in result.stderr, result.stderr
 
 
 def workflow_clusterd(c: Composition) -> None:

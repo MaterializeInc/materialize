@@ -1,4 +1,4 @@
 # requirements.txt is compiled from this file. Regenerate it with the command in
 # its header.
 
-azure-cli==2.93.0
+azure-cli==2.94.0

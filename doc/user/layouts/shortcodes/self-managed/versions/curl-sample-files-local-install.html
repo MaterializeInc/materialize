@@ -1,4 +1,4 @@
-{{ $environmentd_version := site.Data.self_managed.latest_versions.environmentd_version }}
+{{ $environmentd_version := hugo.Data.self_managed.latest_versions.environmentd_version }}
 {{/* minio.yaml is fetched from main because the copies at release tags reference MinIO images that can no longer be pulled. */}}
 
 ```shell

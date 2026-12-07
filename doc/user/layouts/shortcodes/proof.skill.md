@@ -1,5 +1,5 @@
 {{- /* Skill output: the explanation, then the customer proof as Markdown */ -}}
-{{- $p := index site.Data.homepage.proof (.Get "name") -}}
+{{- $p := index hugo.Data.homepage.proof (.Get "name") -}}
 {{ .Inner | strings.TrimSpace }}
 
 **{{ $p.customer }}**

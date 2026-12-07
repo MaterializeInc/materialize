@@ -36,7 +36,7 @@ dbt-common==1.39.0
     #   dbt-core
     #   dbt-materialize
     #   dbt-postgres
-dbt-core==1.12.7
+dbt-core==1.12.8
     # via
     #   dbt-materialize
     #   dbt-postgres
@@ -101,7 +101,7 @@ msgpack==1.2.4
     # via mashumaro
 networkx==3.7
     # via dbt-core
-opentelemetry-api==1.45.2
+opentelemetry-api==1.45.3
     # via
     #   dbt-common
     #   dbt-core
@@ -161,7 +161,7 @@ pyyaml==6.0.4
     #   dbt-core
     #   dbt-tests-adapter
     #   metricflow
-rapidfuzz==3.14.6
+rapidfuzz==3.14.7
     # via metricflow
 referencing==0.37.0
     # via
@@ -181,7 +181,7 @@ six==1.17.0
     # via python-dateutil
 snowplow-tracker==1.1.0
     # via dbt-core
-sqlglot==30.35.0
+sqlglot==30.36.0
     # via metricflow
 sqlparse==0.6.1
     # via dbt-core
