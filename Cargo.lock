@@ -7545,6 +7545,7 @@ name = "mz-frontegg-mock"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "axum-extra",
  "base64 0.23.1",
@@ -7555,7 +7556,7 @@ dependencies = [
  "jsonwebtoken",
  "mz-frontegg-auth",
  "mz-ore",
- "openssl",
+ "pem 4.0.0",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -7791,10 +7792,8 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.23.1",
  "jsonwebtoken",
  "mz-ore",
- "openssl",
  "serde",
  "serde_json",
  "tokio",
