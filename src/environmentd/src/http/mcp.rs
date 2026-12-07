@@ -1996,17 +1996,15 @@ fn select_single_rows(
     })
 }
 
-/// The error's message with its DETAIL and HINT lines, as psql prints them. The
-/// detail often names what to fix, such as the privilege a role lacks.
+/// The error's message with its DETAIL line, as psql prints it. The detail often
+/// names what to fix, such as the privilege a role lacks.
+// NOTE: The HINT is left out. Hints are written for pgwire sessions, for example
+// "Use `SET cluster_replica = ...`", which the MCP tools refuse to run.
 fn sql_error_text(error: SqlError) -> String {
     let mut text = error.message;
     if let Some(detail) = error.detail {
         text.push_str("\nDETAIL: ");
         text.push_str(&detail);
-    }
-    if let Some(hint) = error.hint {
-        text.push_str("\nHINT: ");
-        text.push_str(&hint);
     }
     text
 }
@@ -2755,7 +2753,7 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn test_select_single_rows_keeps_detail_and_hint() {
+    fn test_select_single_rows_keeps_detail_drops_hint() {
         let error = SqlResult::Err {
             error: SqlError {
                 message: "permission denied for TABLE \"t\"".to_string(),
@@ -2771,8 +2769,7 @@ mod tests {
             McpRequestError::QueryExecutionFailed(msg) => assert_eq!(
                 msg,
                 "permission denied for TABLE \"t\"\n\
-                 DETAIL: The 'r' role needs SELECT privileges on TABLE \"t\"\n\
-                 HINT: Ask an administrator."
+                 DETAIL: The 'r' role needs SELECT privileges on TABLE \"t\""
             ),
             other => panic!("unexpected error: {other:?}"),
         }
