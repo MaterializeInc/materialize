@@ -63,6 +63,34 @@ export function keywords(text: string): Set<string> {
   );
 }
 
+/**
+ * Words users say for things the catalog names differently. Matching is by
+ * keyword, so without these a question about freshness finds nothing: the
+ * catalog only ever calls it lag.
+ *
+ * TODO: replace with the ontology's own synonyms once it has them.
+ */
+const CATALOG_TERMS: Record<string, string[]> = {
+  freshnes: ["lag", "wallclock"],
+  fresh: ["lag", "wallclock"],
+  stale: ["lag", "wallclock"],
+  behind: ["lag", "wallclock"],
+  delay: ["lag", "wallclock"],
+  memory: ["arrangement", "utilization"],
+  cpu: ["utilization"],
+  slow: ["lag", "hydration"],
+  hydrated: ["hydration"],
+};
+
+/** A question's keywords, plus the catalog's words for them. */
+function catalogKeywords(text: string): Set<string> {
+  const words = keywords(text);
+  for (const word of [...words]) {
+    for (const term of CATALOG_TERMS[word] ?? []) words.add(term);
+  }
+  return words;
+}
+
 const overlap = (words: Set<string>, text: string) => {
   let score = 0;
   for (const word of keywords(text)) {
@@ -107,7 +135,7 @@ export function rankSystemEntities(
   text: string,
   entities: SystemEntity[],
 ): SystemEntity[] {
-  const words = keywords(text);
+  const words = catalogKeywords(text);
   return entities
     .map((entity) => ({
       entity,

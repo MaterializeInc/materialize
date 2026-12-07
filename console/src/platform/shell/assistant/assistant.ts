@@ -9,15 +9,19 @@
 
 /**
  * @module
- * The Shell's assistant: turns a question into a SQL statement, or explains
- * why a statement failed, with the model built into the browser.
+ * The Shell's assistant: answers a question, or explains why a statement
+ * failed, with the model built into the browser.
  *
- * The model is small and cannot call tools, so the loop an MCP agent would
- * run is driven from here. The Shell looks up the catalog, the model writes
- * one statement, the Shell has Materialize plan it, and a rejected statement
- * goes back to the model with the error. Nothing the model writes is run for
- * the user: the statement is offered for the prompt, and the planning check
- * goes through an MCP tool that only accepts read-only statements.
+ * The browser's model has no tool calling, so the agent loop is run from
+ * here. Each turn the model replies with either a read-only query to run or
+ * its answer. The Shell runs the query through the environment's MCP server
+ * and gives the result back, until the model answers or runs out of turns.
+ *
+ * NOTE: everything the model writes reaches Materialize only through the MCP
+ * server's tools, which reject anything but a single read-only statement.
+ * None of it goes to the console's own SQL connection, which would run
+ * whatever followed a semicolon. A statement the model proposes for the user
+ * is planned with EXPLAIN and offered for the prompt, never run.
  */
 
 import { sql } from "kysely";
@@ -36,7 +40,9 @@ import {
   parseRows,
 } from "./mcp";
 
-/** How many times a rejected statement goes back to the model. */
+/** How many times the model is prompted for one request. */
+export const MAX_TURNS = 6;
+/** How many times a rejected proposal goes back to the model. */
 export const MAX_REPAIRS = 2;
 /** The longest question passed to the model. */
 export const MAX_QUESTION_LENGTH = 400;
@@ -44,6 +50,13 @@ export const MAX_QUESTION_LENGTH = 400;
 const MAX_STATEMENT_LENGTH = 2000;
 /** The most of the server's instructions that go into the system prompt. */
 const MAX_INSTRUCTIONS_LENGTH = 3000;
+/**
+ * The most of one query's result the model sees. The model's context window
+ * is small, and the result is repeated in every later turn.
+ */
+const MAX_RESULT_LENGTH = 1200;
+/** How many earlier lookups are repeated to the model each turn. */
+const MAX_LOOKUPS_SHOWN = 4;
 
 export interface AssistantSession {
   cluster?: string;
@@ -59,25 +72,35 @@ export interface AssistantDeps {
     responseConstraint: object;
     signal?: AbortSignal;
   }): Promise<string>;
+  /** Runs one of the fixed catalog lookups in `context.ts`. */
   readCatalog: CatalogReader;
   /**
-   * Has Materialize plan a statement without running it. Resolves to the
-   * error if it was rejected, and to undefined if it plans. Throws when the
-   * check itself could not be made.
+   * Runs a read-only statement the model wrote and resolves to its rows.
+   * Throws {@link McpToolError} when Materialize rejects it, and anything
+   * else when it could not be sent.
    */
-  check(
+  runQuery(
     statement: string,
     cluster: string | undefined,
-  ): Promise<string | undefined>;
+  ): Promise<unknown[][]>;
   /** The MCP server's guidance for agents, if it could be read. */
   instructions(): Promise<string | undefined>;
 }
 
-export type AssistantStep = "reading" | "writing" | "checking" | "repairing";
+export type AssistantStep = "reading" | "thinking" | "querying" | "checking";
+
+/** A query the model had the Shell run. */
+export interface AssistantLookup {
+  sql: string;
+  /** How many rows came back, when it ran. */
+  rowCount?: number;
+  /** Why it did not run. */
+  error?: string;
+}
 
 export interface AssistantAnswer {
   explanation: string;
-  /** One statement, without a trailing semicolon. */
+  /** A statement for the user to run, without a trailing semicolon. */
   sql?: string;
   /**
    * Whether Materialize planned `sql`. `skipped` when there was no way to
@@ -87,27 +110,33 @@ export interface AssistantAnswer {
   check: "passed" | "failed" | "skipped";
   /** What Materialize said about `sql`, when the check failed. */
   checkError?: string;
+  /** The queries that were run to get here, in order. */
+  lookups: AssistantLookup[];
 }
 
 const RESPONSE_SCHEMA = {
   type: "object",
   properties: {
+    action: { type: "string", enum: ["query", "answer"] },
     sql: { type: "string" },
     explanation: { type: "string" },
   },
-  required: ["sql", "explanation"],
+  required: ["action", "sql", "explanation"],
   additionalProperties: false,
 };
 
 const BASE_SYSTEM_PROMPT = `You help a user of the Materialize SQL shell. Materialize speaks PostgreSQL-compatible SQL.
-You cannot run statements or look anything up. Each request comes with the catalog entries that were looked up for it. Use only the relations and columns listed there, and write relation names exactly as listed, with their database and schema. If they are not enough for the request, say so in the explanation and leave sql empty.
-Reply with JSON. "sql" is a single SQL statement, or an empty string. "explanation" is one to three short plain sentences for the user.`;
+You work in turns. Every turn, reply with JSON that has "action", "sql" and "explanation".
+- action "query": "sql" is one read-only statement (SELECT, SHOW or EXPLAIN) that the shell runs for you. You see its result on your next turn. Use it to look things up in the catalog or in the user's data. Give SELECT statements a LIMIT.
+- action "answer": "explanation" answers the user in one to three short plain sentences, with the values you found. "sql" is one statement for the user to run themselves, or an empty string.
+Each request comes with catalog entries that were looked up for it. Write relation names exactly as listed, with their schema. Do not guess names: to find system relations, query mz_internal.mz_ontology_entity_types (name, relation, description), and for their columns mz_internal.mz_ontology_properties (entity_type, column_name, description).
+If the user asks about the state of their system or data, run queries and answer with what you find instead of only proposing a statement.`;
 
 export function buildSystemPrompt(instructions: string | undefined) {
   if (!instructions) return BASE_SYSTEM_PROMPT;
   return `${BASE_SYSTEM_PROMPT}
 
-The Materialize MCP server gives the guidance below to agents that can call its tools. You cannot call tools, but what it says about the catalog applies to the SQL you write:
+The Materialize MCP server gives the guidance below to agents that call its tools. Your "query" action stands in for those tools, and what it says about the catalog applies to the SQL you write:
 ${instructions.slice(0, MAX_INSTRUCTIONS_LENGTH)}`;
 }
 
@@ -123,9 +152,6 @@ const describeError = (error: MaterializeError) =>
     .filter(Boolean)
     .join(" ");
 
-const repairSection = (statement: string, error: string) =>
-  `Your previous statement was:\n${statement}\nMaterialize rejected it with: ${error}\nWrite a corrected statement.`;
-
 /** A statement as the model wrote it, without code fences or semicolons. */
 export function cleanStatement(statement: string) {
   return statement
@@ -136,14 +162,17 @@ export function cleanStatement(statement: string) {
     .trim();
 }
 
-/**
- * Reads the model's reply. The response constraint should make it JSON, but a
- * reply that is not becomes the explanation, so the user still sees it.
- */
-export function parseReply(reply: string): {
+export interface ModelReply {
+  action: "query" | "answer";
   sql: string;
   explanation: string;
-} {
+}
+
+/**
+ * Reads the model's reply. The response constraint should make it JSON, but a
+ * reply that is not becomes the answer, so the user still sees it.
+ */
+export function parseReply(reply: string): ModelReply {
   const candidates = [
     reply,
     reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1),
@@ -152,11 +181,13 @@ export function parseReply(reply: string): {
     try {
       const parsed: unknown = JSON.parse(candidate);
       if (typeof parsed === "object" && parsed !== null) {
-        const { sql: statement, explanation } = parsed as Record<
-          string,
-          unknown
-        >;
+        const {
+          action,
+          sql: statement,
+          explanation,
+        } = parsed as Record<string, unknown>;
         return {
+          action: action === "query" ? "query" : "answer",
           sql: typeof statement === "string" ? cleanStatement(statement) : "",
           explanation:
             typeof explanation === "string" ? explanation.trim() : "",
@@ -166,12 +197,24 @@ export function parseReply(reply: string): {
       // Try the next candidate.
     }
   }
-  return { sql: "", explanation: reply.trim() };
+  return { action: "answer", sql: "", explanation: reply.trim() };
 }
 
 /**
- * Whether `EXPLAIN` accepts the statement, which is how it gets checked
- * without being run.
+ * Whether a statement is the kind the model may have run. The MCP server
+ * enforces this too. Checking here saves the round trip and gives the model
+ * a clearer message.
+ */
+export function isReadOnly(statement: string) {
+  return (
+    /^\s*(select|with|show|explain)\b/i.test(statement) &&
+    !statement.includes(";")
+  );
+}
+
+/**
+ * Whether `EXPLAIN` accepts the statement, which is how a proposal gets
+ * checked without being run.
  */
 export function isCheckable(statement: string) {
   return /^\s*(select|with|create\s+materialized\s+view|create\s+(default\s+)?index)\b/i.test(
@@ -179,27 +222,32 @@ export function isCheckable(statement: string) {
   );
 }
 
-async function checkStatement(
-  statement: string,
-  session: AssistantSession,
-  deps: AssistantDeps,
-): Promise<Pick<AssistantAnswer, "check" | "checkError">> {
-  if (!isCheckable(statement)) return { check: "skipped" };
-  try {
-    const error = await deps.check(statement, session.cluster);
-    return error === undefined
-      ? { check: "passed" }
-      : { check: "failed", checkError: error };
-  } catch {
-    return { check: "skipped" };
-  }
+/** One thing the model did and what came of it, as it is told next turn. */
+interface Observation {
+  did: string;
+  outcome: string;
 }
 
+export function describeRows(rows: unknown[][]) {
+  if (rows.length === 0) return "No rows.";
+  const text = JSON.stringify(rows);
+  const count = `${rows.length} ${rows.length === 1 ? "row" : "rows"}`;
+  return text.length > MAX_RESULT_LENGTH
+    ? `${count}, cut short: ${text.slice(0, MAX_RESULT_LENGTH)}`
+    : `${count}: ${text}`;
+}
+
+const describeObservations = (observations: Observation[]) =>
+  observations
+    .slice(-MAX_LOOKUPS_SHOWN)
+    .map(({ did, outcome }) => `${did}\n${outcome}`)
+    .join("\n\n");
+
 /**
- * Prompts the model, then checks what it wrote and sends a rejected statement
- * back with the error, up to {@link MAX_REPAIRS} times.
+ * Runs the turns for one request: prompts the model, runs the queries it
+ * asks for, and checks the statement it proposes, until it answers.
  */
-async function writeAndCheck({
+async function converse({
   request,
   session,
   deps,
@@ -214,28 +262,93 @@ async function writeAndCheck({
   signal?: AbortSignal;
 }): Promise<AssistantAnswer> {
   const system = buildSystemPrompt(await deps.instructions());
-  let prompt = request;
-  for (let attempt = 0; ; attempt++) {
-    onStep?.(attempt === 0 ? "writing" : "repairing");
-    const { sql: statement, explanation } = parseReply(
+  const lookups: AssistantLookup[] = [];
+  const observations: Observation[] = [];
+  let canQuery = true;
+  let repairs = 0;
+
+  for (let turn = 1; ; turn++) {
+    const isLastTurn = turn === MAX_TURNS;
+    onStep?.("thinking");
+    const reply = parseReply(
       await deps.prompt({
         system,
-        prompt,
+        prompt: [
+          request,
+          observations.length > 0 &&
+            `What you have done so far:\n${describeObservations(observations)}`,
+          !canQuery && "Queries cannot be run right now. Answer without them.",
+          isLastTurn && 'This is your last turn. Reply with action "answer".',
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
         responseConstraint: RESPONSE_SCHEMA,
         signal,
       }),
     );
-    if (!statement) return { explanation, check: "skipped" };
-    onStep?.("checking");
-    const checked = await checkStatement(statement, session, deps);
-    if (checked.check !== "failed" || attempt === MAX_REPAIRS) {
-      return { explanation, sql: statement, ...checked };
+
+    if (reply.action === "query" && reply.sql && canQuery && !isLastTurn) {
+      const lookup: AssistantLookup = { sql: reply.sql };
+      lookups.push(lookup);
+      if (!isReadOnly(reply.sql)) {
+        lookup.error =
+          "Only a single SELECT, SHOW or EXPLAIN statement can be run.";
+      } else {
+        onStep?.("querying");
+        try {
+          const rows = await deps.runQuery(reply.sql, session.cluster);
+          lookup.rowCount = rows.length;
+          observations.push({
+            did: `You ran: ${reply.sql}`,
+            outcome: `Result: ${describeRows(rows)}`,
+          });
+          continue;
+        } catch (e) {
+          if (!(e instanceof McpToolError)) {
+            canQuery = false;
+            lookup.error = "Queries could not be run from this browser.";
+            continue;
+          }
+          lookup.error = e.message;
+        }
+      }
+      observations.push({
+        did: `You ran: ${reply.sql}`,
+        outcome: `Materialize rejected it with: ${lookup.error}`,
+      });
+      continue;
     }
-    prompt = `${request}\n\n${repairSection(statement, checked.checkError ?? "")}`;
+
+    // An answer. A "query" the model could not have run is treated as the
+    // statement it would propose.
+    const answer: AssistantAnswer = {
+      explanation: reply.explanation,
+      check: "skipped",
+      lookups,
+    };
+    if (!reply.sql) return answer;
+    answer.sql = reply.sql;
+    if (!canQuery || !isCheckable(reply.sql)) return answer;
+
+    onStep?.("checking");
+    try {
+      await deps.runQuery(`EXPLAIN ${reply.sql}`, session.cluster);
+      return { ...answer, check: "passed" };
+    } catch (e) {
+      if (!(e instanceof McpToolError)) return answer;
+      if (isLastTurn || repairs === MAX_REPAIRS) {
+        return { ...answer, check: "failed", checkError: e.message };
+      }
+      repairs++;
+      observations.push({
+        did: `You proposed: ${reply.sql}`,
+        outcome: `Materialize rejected it with: ${e.message}\nLook up what you need, or propose a corrected statement.`,
+      });
+    }
   }
 }
 
-/** Writes a SQL statement for a question asked in plain language. */
+/** Answers a question asked in plain language. */
 export async function askForSql({
   question,
   session,
@@ -256,12 +369,12 @@ export async function askForSql({
     session,
     readCatalog: deps.readCatalog,
   });
-  return writeAndCheck({
+  return converse({
     request: [
       describeSession(session),
-      context || "No relations in the catalog match the request.",
+      context || "No catalog entries matched the request. Look them up.",
       "",
-      `Write one SQL statement for this request: ${asked}`,
+      `The user asks: ${asked}`,
     ].join("\n"),
     session,
     deps,
@@ -295,10 +408,10 @@ export async function explainError({
     session,
     readCatalog: deps.readCatalog,
   });
-  return writeAndCheck({
+  return converse({
     request: [
       describeSession(session),
-      context || "No relations in the catalog match the statement.",
+      context || "No catalog entries matched the statement. Look them up.",
       "",
       `The user ran:\n${statement}`,
       `Materialize rejected it with: ${described}`,
@@ -333,20 +446,19 @@ export const defaultDeps: AssistantDeps = {
       return rows.map((row) => Object.values(row));
     }
   },
-  async check(statement, cluster) {
-    // NOTE: the model's statement only ever goes to the MCP `query` tool,
-    // which rejects anything but a single read-only statement. There is no
-    // fallback to the console's SQL connection, which would run whatever
-    // followed a semicolon.
+  async runQuery(statement, cluster) {
+    // `query_system_catalog` needs no cluster, so catalog lookups work even
+    // when the session's cluster has no replicas. It refuses statements that
+    // touch user objects, and those go to `query` on the session's cluster.
     try {
-      await callMcpTool("query", {
-        cluster: cluster ?? "quickstart",
-        sql_query: `EXPLAIN ${statement}`,
-      });
-      return undefined;
+      return parseRows(
+        await callMcpTool("query_system_catalog", { sql_query: statement }),
+      );
     } catch (e) {
-      if (e instanceof McpToolError) return e.message;
-      throw e;
+      if (!(e instanceof McpToolError) || !cluster) throw e;
+      return parseRows(
+        await callMcpTool("query", { cluster, sql_query: statement }),
+      );
     }
   },
   instructions() {

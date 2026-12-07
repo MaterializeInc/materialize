@@ -145,3 +145,23 @@ describe("buildCatalogContext", () => {
     ).toContain("materialize.public.orders (table): id integer");
   });
 });
+
+describe("catalog terms", () => {
+  it("finds lag relations for a question about freshness", () => {
+    const entities = [
+      {
+        name: "wallclock_global_lag",
+        relation: "mz_internal.mz_wallclock_global_lag",
+        description: "Current wallclock lag aggregated across replicas",
+      },
+      {
+        name: "cluster",
+        relation: "mz_catalog.mz_clusters",
+        description: "A pool of compute.",
+      },
+    ];
+    expect(
+      rankSystemEntities("what is my freshness?", entities).map((e) => e.name),
+    ).toEqual(["wallclock_global_lag"]);
+  });
+});

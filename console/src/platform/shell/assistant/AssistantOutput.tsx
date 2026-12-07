@@ -9,6 +9,7 @@
 
 import {
   Button,
+  Code,
   HStack,
   Spinner,
   Text,
@@ -23,14 +24,14 @@ import { MaterializeTheme } from "~/theme";
 
 import { AssistantOutput as AssistantOutputType } from "../store/shell";
 import SyntaxHighlightedBlock from "../SyntaxHighlightedBlock";
-import { AssistantAnswer, AssistantStep } from "./assistant";
+import { AssistantAnswer, AssistantLookup, AssistantStep } from "./assistant";
 import { localModelAtom, LocalModelState } from "./localModel";
 
 const STEP_LABELS: Record<AssistantStep, string> = {
   reading: "Reading the catalog",
-  writing: "Writing SQL",
+  thinking: "Thinking",
+  querying: "Running a query",
   checking: "Checking the statement with Materialize",
-  repairing: "Materialize rejected the statement, fixing it",
 };
 
 const describeProgress = (
@@ -54,6 +55,9 @@ const describeCheck = ({ check, checkError }: AssistantAnswer) => {
       return "This statement was not checked against Materialize.";
   }
 };
+
+const describeLookup = ({ rowCount, error }: AssistantLookup) =>
+  error ?? `${rowCount} ${rowCount === 1 ? "row" : "rows"}`;
 
 export interface AssistantOutputProps {
   output: AssistantOutputType;
@@ -126,9 +130,26 @@ const AssistantOutput = ({ output }: AssistantOutputProps) => {
               </Button>
             </>
           )}
+          {answer.lookups.length > 0 && (
+            <VStack alignItems="flex-start" spacing="1" width="100%">
+              <Text textStyle="text-small" color={colors.foreground.secondary}>
+                Read-only queries it ran:
+              </Text>
+              {answer.lookups.map((lookup, index) => (
+                <Code
+                  key={index}
+                  whiteSpace="pre-wrap"
+                  fontSize="xs"
+                  color={colors.foreground.secondary}
+                >
+                  {`${lookup.sql}\n-- ${describeLookup(lookup)}`}
+                </Code>
+              ))}
+            </VStack>
+          )}
           <Text textStyle="text-small" color={colors.foreground.tertiary}>
-            Written by the language model built into your browser. Nothing was
-            run. Review the statement before you run it.
+            Written by the language model built into your browser, which can be
+            wrong. It only ran the read-only queries shown here.
           </Text>
         </>
       )}

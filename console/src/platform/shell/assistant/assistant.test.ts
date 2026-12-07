@@ -15,21 +15,32 @@ import {
   AssistantStep,
   buildSystemPrompt,
   cleanStatement,
+  describeRows,
   explainError,
   isCheckable,
+  isReadOnly,
   MAX_REPAIRS,
+  MAX_TURNS,
   parseReply,
 } from "./assistant";
 import { SYSTEM_ENTITIES_QUERY, USER_OBJECTS_QUERY } from "./context";
+import { McpToolError } from "./mcp";
 
-const reply = (sql: string, explanation = "Because.") =>
-  JSON.stringify({ sql, explanation });
+const query = (sql: string) =>
+  JSON.stringify({ action: "query", sql, explanation: "" });
+const answer = (explanation: string, sql = "") =>
+  JSON.stringify({ action: "answer", sql, explanation });
 
-function buildDeps(overrides: Partial<AssistantDeps> = {}) {
-  const deps = {
-    prompt: vi.fn<AssistantDeps["prompt"]>(async () =>
-      reply("SELECT count(*) FROM materialize.public.orders"),
-    ),
+/** A model that gives the listed replies in order. */
+const replies = (...all: string[]) => {
+  const prompt = vi.fn<AssistantDeps["prompt"]>();
+  for (const one of all) prompt.mockResolvedValueOnce(one);
+  return prompt;
+};
+
+function buildDeps(overrides: Partial<AssistantDeps> = {}): AssistantDeps {
+  return {
+    prompt: replies(answer("Done.")),
     readCatalog: vi.fn<AssistantDeps["readCatalog"]>(async (sql) => {
       if (sql === USER_OBJECTS_QUERY) {
         return [["u1", "materialize", "public", "orders", "table"]];
@@ -37,14 +48,16 @@ function buildDeps(overrides: Partial<AssistantDeps> = {}) {
       if (sql === SYSTEM_ENTITIES_QUERY) return [];
       return [["u1", "id", "integer"]];
     }),
-    check: vi.fn<AssistantDeps["check"]>(async () => undefined),
+    runQuery: vi.fn<AssistantDeps["runQuery"]>(async () => [[42]]),
     instructions: vi.fn<AssistantDeps["instructions"]>(
       async () => "Use last_status_change_at.",
     ),
     ...overrides,
   };
-  return deps;
 }
+
+const promptOf = (deps: AssistantDeps, call: number) =>
+  vi.mocked(deps.prompt).mock.calls[call][0];
 
 const session = {
   cluster: "quickstart",
@@ -52,18 +65,20 @@ const session = {
   schema: "public",
 };
 
+const COUNT_ORDERS = "SELECT count(*) FROM materialize.public.orders";
+
 describe("parseReply", () => {
   it("reads JSON, with or without text around it", () => {
     expect(
-      parseReply('Sure: {"sql": "SELECT 1;", "explanation": " One. "}'),
-    ).toEqual({
-      sql: "SELECT 1",
-      explanation: "One.",
-    });
+      parseReply(
+        'Sure: {"action": "query", "sql": "SELECT 1;", "explanation": " One. "}',
+      ),
+    ).toEqual({ action: "query", sql: "SELECT 1", explanation: "One." });
   });
 
-  it("keeps a reply that is not JSON as the explanation", () => {
+  it("keeps a reply that is not JSON as the answer", () => {
     expect(parseReply("I cannot answer that.")).toEqual({
+      action: "answer",
       sql: "",
       explanation: "I cannot answer that.",
     });
@@ -76,6 +91,19 @@ describe("cleanStatement", () => {
   });
 });
 
+describe("isReadOnly", () => {
+  it.each([
+    ["SELECT 1", true],
+    ["SHOW CLUSTERS", true],
+    ["EXPLAIN SELECT 1", true],
+    ["DROP TABLE t", false],
+    ["INSERT INTO t VALUES (1)", false],
+    ["SELECT 1; DROP TABLE t", false],
+  ])("%s -> %s", (statement, expected) => {
+    expect(isReadOnly(statement)).toBe(expected);
+  });
+});
+
 describe("isCheckable", () => {
   it.each([
     ["SELECT 1", true],
@@ -83,10 +111,18 @@ describe("isCheckable", () => {
     ["CREATE MATERIALIZED VIEW v AS SELECT 1", true],
     ["CREATE INDEX i ON t (a)", true],
     ["DROP TABLE t", false],
-    ["INSERT INTO t VALUES (1)", false],
     ["SHOW CLUSTERS", false],
   ])("%s -> %s", (statement, expected) => {
     expect(isCheckable(statement)).toBe(expected);
+  });
+});
+
+describe("describeRows", () => {
+  it("cuts a long result short and still says how many rows there were", () => {
+    const rows = Array.from({ length: 500 }, (_, i) => [i, "x".repeat(20)]);
+    const described = describeRows(rows);
+    expect(described).toMatch(/^500 rows, cut short: /);
+    expect(described.length).toBeLessThan(1300);
   });
 });
 
@@ -100,114 +136,168 @@ describe("buildSystemPrompt", () => {
 });
 
 describe("askForSql", () => {
-  it("gives the model the matching catalog entries and checks its statement", async () => {
-    const deps = buildDeps();
+  it("runs the query the model asks for and gives it the result", async () => {
+    const deps = buildDeps({
+      prompt: replies(query(COUNT_ORDERS), answer("There are 42 orders.")),
+    });
     const steps: AssistantStep[] = [];
-    const answer = await askForSql({
+    const result = await askForSql({
       question: "how many orders are there",
       session,
       deps,
       onStep: (step) => steps.push(step),
     });
 
-    expect(answer).toEqual({
-      explanation: "Because.",
-      sql: "SELECT count(*) FROM materialize.public.orders",
-      check: "passed",
+    expect(result).toEqual({
+      explanation: "There are 42 orders.",
+      check: "skipped",
+      lookups: [{ sql: COUNT_ORDERS, rowCount: 1 }],
     });
-    expect(steps).toEqual(["reading", "writing", "checking"]);
-    const request = vi.mocked(deps.prompt).mock.calls[0][0];
-    expect(request.system).toContain("Use last_status_change_at.");
-    expect(request.prompt).toContain(
+    expect(steps).toEqual(["reading", "thinking", "querying", "thinking"]);
+    expect(deps.runQuery).toHaveBeenCalledWith(COUNT_ORDERS, "quickstart");
+
+    const first = promptOf(deps, 0);
+    expect(first.system).toContain("Use last_status_change_at.");
+    expect(first.prompt).toContain(
       "- materialize.public.orders (table): id integer",
     );
-    expect(request.prompt).toContain("how many orders are there");
-    expect(deps.check).toHaveBeenCalledWith(
-      "SELECT count(*) FROM materialize.public.orders",
-      "quickstart",
+    expect(first.prompt).toContain("how many orders are there");
+    const second = promptOf(deps, 1).prompt;
+    expect(second).toContain(`You ran: ${COUNT_ORDERS}`);
+    expect(second).toContain("Result: 1 row: [[42]]");
+  });
+
+  it("never sends a statement that is not read-only", async () => {
+    const deps = buildDeps({
+      prompt: replies(
+        query("DROP TABLE materialize.public.orders"),
+        answer("I can only read."),
+      ),
+    });
+    const result = await askForSql({ question: "drop orders", session, deps });
+
+    expect(deps.runQuery).not.toHaveBeenCalled();
+    expect(result.lookups[0].error).toMatch(/Only a single SELECT/);
+    expect(promptOf(deps, 1).prompt).toContain("Only a single SELECT");
+  });
+
+  it("tells the model when Materialize rejects its query", async () => {
+    const deps = buildDeps({
+      prompt: replies(
+        query("SELECT total FROM materialize.public.orders"),
+        answer("There is no total column."),
+      ),
+      runQuery: vi.fn<AssistantDeps["runQuery"]>(async () => {
+        throw new McpToolError('column "total" does not exist');
+      }),
+    });
+    const result = await askForSql({ question: "order totals", session, deps });
+
+    expect(result.lookups).toEqual([
+      {
+        sql: "SELECT total FROM materialize.public.orders",
+        error: 'column "total" does not exist',
+      },
+    ]);
+    expect(promptOf(deps, 1).prompt).toContain(
+      'Materialize rejected it with: column "total" does not exist',
     );
   });
 
-  it("sends a rejected statement back with the error", async () => {
+  it("stops asking for queries when they cannot be sent", async () => {
     const deps = buildDeps({
-      prompt: vi
-        .fn<AssistantDeps["prompt"]>()
-        .mockResolvedValueOnce(
-          reply("SELECT total FROM materialize.public.orders"),
-        )
-        .mockResolvedValueOnce(
-          reply("SELECT id FROM materialize.public.orders"),
-        ),
-      check: vi
-        .fn<AssistantDeps["check"]>()
-        .mockResolvedValueOnce('column "total" does not exist')
-        .mockResolvedValueOnce(undefined),
+      prompt: replies(query(COUNT_ORDERS), answer("Run this.", COUNT_ORDERS)),
+      runQuery: vi.fn<AssistantDeps["runQuery"]>(async () => {
+        throw new Error("403");
+      }),
     });
-    const answer = await askForSql({ question: "order totals", session, deps });
+    const result = await askForSql({ question: "orders", session, deps });
 
-    expect(answer.sql).toEqual("SELECT id FROM materialize.public.orders");
-    expect(answer.check).toEqual("passed");
-    const repair = vi.mocked(deps.prompt).mock.calls[1][0].prompt;
-    expect(repair).toContain("SELECT total FROM materialize.public.orders");
-    expect(repair).toContain('column "total" does not exist');
+    expect(promptOf(deps, 1).prompt).toContain("Queries cannot be run");
+    // The proposal is offered unchecked: the check would need a query too.
+    expect(result.sql).toEqual(COUNT_ORDERS);
+    expect(result.check).toEqual("skipped");
+    expect(deps.runQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes the model answer on its last turn", async () => {
+    const prompt = vi.fn<AssistantDeps["prompt"]>(async () =>
+      query("SELECT 1"),
+    );
+    const deps = buildDeps({ prompt });
+    const result = await askForSql({ question: "orders", session, deps });
+
+    expect(prompt).toHaveBeenCalledTimes(MAX_TURNS);
+    expect(result.lookups).toHaveLength(MAX_TURNS - 1);
+    expect(promptOf(deps, MAX_TURNS - 1).prompt).toContain("last turn");
+    // What it would have run is offered as a statement.
+    expect(result.sql).toEqual("SELECT 1");
+  });
+
+  it("plans a proposed statement and sends a rejected one back", async () => {
+    const deps = buildDeps({
+      prompt: replies(
+        answer("Try this.", "SELECT total FROM materialize.public.orders"),
+        answer("Try this.", "SELECT id FROM materialize.public.orders"),
+      ),
+      runQuery: vi
+        .fn<AssistantDeps["runQuery"]>()
+        .mockRejectedValueOnce(
+          new McpToolError('column "total" does not exist'),
+        )
+        .mockResolvedValueOnce([["plan"]]),
+    });
+    const result = await askForSql({ question: "order totals", session, deps });
+
+    expect(result.sql).toEqual("SELECT id FROM materialize.public.orders");
+    expect(result.check).toEqual("passed");
+    expect(deps.runQuery).toHaveBeenLastCalledWith(
+      "EXPLAIN SELECT id FROM materialize.public.orders",
+      "quickstart",
+    );
+    expect(promptOf(deps, 1).prompt).toContain(
+      "You proposed: SELECT total FROM materialize.public.orders",
+    );
   });
 
   it("stops repairing and reports the last error", async () => {
+    const prompt = vi.fn<AssistantDeps["prompt"]>(async () =>
+      answer("Try this.", COUNT_ORDERS),
+    );
     const deps = buildDeps({
-      check: vi.fn<AssistantDeps["check"]>(async () => "still wrong"),
-    });
-    const answer = await askForSql({ question: "orders", session, deps });
-
-    expect(deps.prompt).toHaveBeenCalledTimes(MAX_REPAIRS + 1);
-    expect(answer.check).toEqual("failed");
-    expect(answer.checkError).toEqual("still wrong");
-  });
-
-  it("offers the statement unchecked when the check cannot be made", async () => {
-    const deps = buildDeps({
-      check: vi.fn<AssistantDeps["check"]>(async () => {
-        throw new Error("503");
+      prompt,
+      runQuery: vi.fn<AssistantDeps["runQuery"]>(async () => {
+        throw new McpToolError("still wrong");
       }),
     });
-    const answer = await askForSql({ question: "orders", session, deps });
+    const result = await askForSql({ question: "orders", session, deps });
 
-    expect(answer.check).toEqual("skipped");
-    expect(deps.prompt).toHaveBeenCalledTimes(1);
+    expect(prompt).toHaveBeenCalledTimes(MAX_REPAIRS + 1);
+    expect(result.check).toEqual("failed");
+    expect(result.checkError).toEqual("still wrong");
   });
 
-  it("does not check a statement that cannot be planned on its own", async () => {
+  it("does not plan a proposal that cannot be planned on its own", async () => {
     const deps = buildDeps({
-      prompt: vi.fn<AssistantDeps["prompt"]>(async () =>
-        reply("DROP TABLE materialize.public.orders"),
+      prompt: replies(
+        answer("Run this.", "DROP TABLE materialize.public.orders"),
       ),
     });
-    const answer = await askForSql({ question: "drop orders", session, deps });
+    const result = await askForSql({ question: "drop orders", session, deps });
 
-    expect(answer.check).toEqual("skipped");
-    expect(deps.check).not.toHaveBeenCalled();
-  });
-
-  it("returns only the explanation when the model writes no statement", async () => {
-    const deps = buildDeps({
-      prompt: vi.fn<AssistantDeps["prompt"]>(async () =>
-        reply("", "Nothing listed holds that."),
-      ),
-    });
-    expect(await askForSql({ question: "weather", session, deps })).toEqual({
-      explanation: "Nothing listed holds that.",
-      check: "skipped",
-    });
+    expect(result.check).toEqual("skipped");
+    expect(deps.runQuery).not.toHaveBeenCalled();
   });
 });
 
 describe("explainError", () => {
   it("gives the model the statement, the error and the relation it names", async () => {
     const deps = buildDeps({
-      prompt: vi.fn<AssistantDeps["prompt"]>(async () =>
-        reply("SELECT id FROM materialize.public.orders", "No such column."),
+      prompt: replies(
+        answer("No such column.", "SELECT id FROM materialize.public.orders"),
       ),
     });
-    const answer = await explainError({
+    const result = await explainError({
       command: "SELECT idd FROM orders;",
       error: {
         message: 'column "idd" does not exist',
@@ -218,12 +308,13 @@ describe("explainError", () => {
       deps,
     });
 
-    expect(answer).toEqual({
+    expect(result).toEqual({
       explanation: "No such column.",
       sql: "SELECT id FROM materialize.public.orders",
       check: "passed",
+      lookups: [],
     });
-    const request = vi.mocked(deps.prompt).mock.calls[0][0].prompt;
+    const request = promptOf(deps, 0).prompt;
     expect(request).toContain("SELECT idd FROM orders;");
     expect(request).toContain(
       'column "idd" does not exist Hint: Did you mean id?',
