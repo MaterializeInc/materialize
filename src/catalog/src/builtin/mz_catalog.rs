@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use mz_catalog_protos::objects::CatalogItemType;
+use mz_orchestrator::{CpuLimit, DiskLimit, MemoryLimit};
 use mz_pgrepr::oid;
 use mz_repr::namespaces::MZ_CATALOG_SCHEMA;
 use mz_repr::{RelationDesc, SemanticType, SqlScalarType};
@@ -3226,7 +3227,7 @@ pub static MZ_CLUSTER_REPLICAS: LazyLock<BuiltinMaterializedView> = LazyLock::ne
         //
         // `disk` mirrors `cluster_replica_size_has_disk`, joining
         // `mz_cluster_replica_size_internal` for both `swap_enabled` and
-        // `disk_bytes`. The catalog populates that table for every size
+        // `disk_bytes`. That view has a row for every size
         // (including ones flagged `disabled`), so a managed replica pinned to
         // a disabled size still resolves correctly. If a row is somehow
         // missing, the COALESCEs resolve `disk` to `false` (treating an
@@ -3306,17 +3307,17 @@ LEFT JOIN mz_internal.mz_cluster_replica_size_internal internal
     }
 });
 
-pub static MZ_CLUSTER_REPLICA_SIZES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_CLUSTER_REPLICA_SIZES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_cluster_replica_sizes",
     schema: MZ_CATALOG_SCHEMA,
-    oid: oid::TABLE_MZ_CLUSTER_REPLICA_SIZES_OID,
+    oid: oid::VIEW_MZ_CLUSTER_REPLICA_SIZES_OID,
     desc: RelationDesc::builder()
         .with_column("size", SqlScalarType::String.nullable(false))
         .with_column("processes", SqlScalarType::UInt64.nullable(false))
         .with_column("workers", SqlScalarType::UInt64.nullable(false))
         .with_column("cpu_nano_cores", SqlScalarType::UInt64.nullable(false))
         .with_column("memory_bytes", SqlScalarType::UInt64.nullable(false))
-        .with_column("disk_bytes", SqlScalarType::UInt64.nullable(true))
+        .with_column("disk_bytes", SqlScalarType::UInt64.nullable(false))
         .with_column(
             "credits_per_hour",
             SqlScalarType::Numeric { max_scale: None }.nullable(false),
@@ -3345,7 +3346,29 @@ pub static MZ_CLUSTER_REPLICA_SIZES: LazyLock<BuiltinTable> = LazyLock::new(|| B
             "Whether the size is disabled. Existing replicas keep running on a disabled size, but new clusters and replicas cannot choose it.",
         ),
     ]),
-    is_retained_metrics_object: true,
+    // A size without a CPU, memory or disk limit gets an invented one. That
+    // only happens outside production, for example with the process
+    // orchestrator.
+    sql: Box::leak(
+        format!(
+            "
+SELECT
+    COALESCE(data->'value'->>'name', '') AS size,
+    COALESCE((data->'value'->>'scale')::uint8, 0::uint8) AS processes,
+    COALESCE((data->'value'->>'workers')::uint8, 0::uint8) AS workers,
+    COALESCE((data->'value'->>'cpu_limit')::uint8, {cpu_nano_cores}::uint8) AS cpu_nano_cores,
+    COALESCE((data->'value'->>'memory_limit')::uint8, {memory_bytes}::uint8) AS memory_bytes,
+    COALESCE((data->'value'->>'disk_limit')::uint8, {disk_bytes}::uint8) AS disk_bytes,
+    COALESCE((data->'value'->>'credits_per_hour')::numeric, 0::numeric) AS credits_per_hour,
+    COALESCE((data->'value'->>'disabled')::bool, false) AS disabled
+FROM mz_internal.mz_catalog_state
+WHERE kind = 'ClusterReplicaSize'",
+            cpu_nano_cores = CpuLimit::MAX.as_nanocpus(),
+            memory_bytes = MemoryLimit::MAX.0.as_u64(),
+            disk_bytes = DiskLimit::ARBITRARY.0.as_u64(),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "replica_size",
