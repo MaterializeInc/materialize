@@ -15,7 +15,9 @@ See [Monitoring freshness status](/ingest-data/monitoring-data-ingestion/#monito
 ### Row-level security
 
 Tables that use [row-level security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security)
-are not supported. Ingesting them can produce incorrect results.
+are not supported. A security policy can filter rows out of the initial
+snapshot, but it does not apply to the changes that Materialize reads from CDC,
+so ingesting such a table can produce incorrect results.
 
 ### Capture Instance Selection
 
