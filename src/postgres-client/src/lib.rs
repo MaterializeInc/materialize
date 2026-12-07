@@ -641,14 +641,17 @@ mod tests {
         })
     }
 
-    /// Opens an IAM-mode client against the Postgres/CRDB the environment points at, with a
-    /// fake token source that fails its first `failures` calls. Returns `None` on unconfigured
-    /// environments.
+    /// Opens an IAM-mode client against the PostgreSQL at `POSTGRES_URL`, with a fake token
+    /// source that fails its first `failures` calls. Returns `None` if `POSTGRES_URL` is unset.
     ///
-    /// The URL's password is moved out of the connection config and into the fake, so on a
-    /// server that checks passwords the login only succeeds if the token is sent as the password.
+    /// The URL's password is moved out of the connection config and into the fake. In CI,
+    /// `POSTGRES_URL` reaches a server that checks passwords (`test/postgres/pg_hba.conf`), so the
+    /// login only succeeds if the token is sent as the password.
+    ///
+    /// NOTE: the metadata store URL that the other tests here use logs in as `root`, which CI's
+    /// CockroachDB (`--insecure`) and PostgreSQL (`trust`) accept with any password.
     fn open_with_fake_token(failures: usize) -> Option<(PostgresClient, Arc<AtomicUsize>)> {
-        let url = std::env::var("MZ_PERSIST_EXTERNAL_STORAGE_TEST_POSTGRES_URL").ok()?;
+        let url = std::env::var("POSTGRES_URL").ok()?;
         let config = test_config(&url);
         let with_password = parse_config(&config.url).expect("valid config");
         let token = String::from_utf8(with_password.get_password().unwrap_or(b"token").to_vec())
