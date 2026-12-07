@@ -171,7 +171,7 @@ Major versions are not skipped, and downgrades are not supported.
 ## Other clouds
 
 BYOC is in development, on GCP first with AWS to follow; Azure is on the
-roadmap. See [BYOC on GCP](/byoc/byoc-gcp-draft/).
+roadmap. See [BYOC on GCP](/byoc/gcp/).
 
 ## Need help?
 
