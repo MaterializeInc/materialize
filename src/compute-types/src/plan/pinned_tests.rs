@@ -144,6 +144,7 @@ fn mv_info() -> MaterializedViewInfo {
         desc: asserted_mv_desc(),
         non_null_assertions: vec![0],
         refresh_schedule: Some(schedule()),
+        freeze: None,
     }
 }
 
@@ -156,6 +157,7 @@ fn mv_sink(from: GlobalId) -> ComputeSinkDesc {
         connection: ComputeSinkConnection::MaterializedView(MaterializedViewSinkConnection {
             value_desc: asserted,
             storage_metadata: (),
+            freeze: None,
         }),
         with_snapshot: true,
         up_to: Antichain::new(),

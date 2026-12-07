@@ -18,6 +18,7 @@ use mz_compute_types::plan::reduce::ReducePlan;
 use mz_compute_types::plan::scalar::LirScalarExpr;
 use mz_compute_types::plan::top_k::TopKPlan;
 use mz_compute_types::plan::{LirRelationExpr, LirRelationNode};
+use mz_compute_types::sinks::ComputeSinkConnection;
 use mz_controller_types::ClusterId;
 use mz_expr::MfpPlan;
 use mz_ore::metrics::MetricsRegistry;
@@ -120,6 +121,7 @@ fn optimize_materialized_view(
         mv.desc.latest().iter_names().cloned().collect(),
         mv.non_null_assertions.clone(),
         mv.refresh_schedule.clone(),
+        mv.freeze.clone(),
         debug_name,
         config,
         metrics,
@@ -311,6 +313,52 @@ async fn refresh_every_materialized_view_round_trips() {
             df_desc.sink_exports[&mv.global_id_writes()].refresh_schedule,
             mv.refresh_schedule
         );
+
+        assert_round_trips(&catalog, df_desc);
+    })
+    .await
+}
+
+#[mz_ore::test(tokio::test)]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `TLS_client_method`
+async fn tumble_materialized_view_round_trips() {
+    Catalog::with_debug(|mut catalog| async move {
+        catalog
+            .system_config_mut()
+            .set("enable_tumble_windows", VarInput::Flat("on"))
+            .expect("flag exists");
+        create_item(
+            &mut catalog,
+            1,
+            "events",
+            "CREATE TABLE \"materialize\".\"public\".\"events\" (\"ts\" timestamptz, \"v\" int4)",
+        )
+        .await;
+        let CatalogItem::MaterializedView(mv) = create_item(
+            &mut catalog,
+            2,
+            "mv",
+            "CREATE MATERIALIZED VIEW \"materialize\".\"public\".\"mv\" \
+             IN CLUSTER \"quickstart\" AS SELECT * FROM TUMBLE(\
+             TABLE \"materialize\".\"public\".\"events\", DESCRIPTOR(\"ts\"), \
+             SIZE => INTERVAL '1 minute') AS \"w\" \
+             PER PANE (SELECT \"w\".\"start\" AS \"pane_start\", sum(\"v\") AS \"total\" \
+             FROM \"materialize\".\"public\".\"events\") AS OF 0",
+        )
+        .await
+        else {
+            panic!("expected a materialized view");
+        };
+        assert!(mv.freeze.is_some(), "the item freezes its panes");
+        let catalog = Arc::new(catalog);
+        let df_desc = optimize_materialized_view(&catalog, &mv, "mv".to_string(), BTreeSet::new());
+
+        let ComputeSinkConnection::MaterializedView(sink) =
+            &df_desc.sink_exports[&mv.global_id_writes()].connection
+        else {
+            panic!("expected a materialized view sink");
+        };
+        assert_eq!(sink.freeze, mv.freeze);
 
         assert_round_trips(&catalog, df_desc);
     })

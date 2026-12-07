@@ -1179,6 +1179,7 @@ mod tests {
                     ComputeSinkConnection::MaterializedView(MaterializedViewSinkConnection {
                         value_desc: RelationDesc::empty(),
                         storage_metadata: Default::default(),
+                        freeze: None,
                     })
                 };
                 let desc = ComputeSinkDesc {

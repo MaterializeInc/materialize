@@ -1376,6 +1376,14 @@ impl<'a> NameResolver<'a> {
         id
     }
 
+    /// Ends the scope of the CTE `name`, restoring the binding it shadowed, if any.
+    fn restore_cte(&mut self, name: String, shadowed: Option<LocalId>) {
+        match shadowed {
+            Some(id) => self.ctes.insert(name, id),
+            None => self.ctes.remove(&name),
+        };
+    }
+
     fn resolve_data_type(&mut self, data_type: RawDataType) -> Result<ResolvedDataType, PlanError> {
         self.resolve_data_type_inner(data_type, true)
     }
@@ -1808,16 +1816,8 @@ impl<'a> Fold<Raw, Aug> for NameResolver<'a> {
                 .collect(),
         };
 
-        // Restore the old values of the CTEs.
-        for (name, value) in shadowed_cte_ids.iter() {
-            match value {
-                Some(value) => {
-                    self.ctes.insert(name.to_string(), value.clone());
-                }
-                None => {
-                    self.ctes.remove(name);
-                }
-            };
+        for (name, shadowed) in shadowed_cte_ids {
+            self.restore_cte(name, shadowed);
         }
 
         result
@@ -2311,6 +2311,45 @@ impl<'a> Fold<Raw, Aug> for NameResolver<'a> {
                 join: Box::new(self.fold_table_with_joins(*join)),
                 alias: alias.map(|alias| self.fold_table_alias(alias)),
             },
+            Tumble(mz_sql_parser::ast::Tumble {
+                input,
+                pane_alias,
+                pane_id: (),
+                time_column,
+                size,
+                offset,
+                close_delay,
+                window_alias,
+                body,
+            }) => {
+                // The pane binding takes the input's unqualified name unless aliased, and is in
+                // scope only inside the body, where it shadows catalog items like a CTE.
+                let pane_name = normalize::ident(match &pane_alias {
+                    Some(alias) => alias.clone(),
+                    None => input
+                        .name()
+                        .0
+                        .last()
+                        .expect("item names are non-empty")
+                        .clone(),
+                });
+                let input = self.fold_item_name(input);
+                let pane_id = self.allocate_cte_id();
+                let shadowed_id = self.ctes.insert(pane_name.clone(), pane_id);
+                let body = Box::new(self.fold_query(*body));
+                self.restore_cte(pane_name, shadowed_id);
+                Tumble(mz_sql_parser::ast::Tumble {
+                    input,
+                    pane_alias,
+                    pane_id,
+                    time_column,
+                    size,
+                    offset,
+                    close_delay,
+                    window_alias,
+                    body,
+                })
+            }
         }
     }
 
