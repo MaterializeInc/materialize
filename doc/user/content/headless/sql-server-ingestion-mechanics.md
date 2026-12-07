@@ -14,11 +14,8 @@ See [Monitoring freshness status](/ingest-data/monitoring-data-ingestion/#monito
 
 ### Row-level security
 
-Materialize does not detect SQL Server
-[row-level security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security)
-policies. Ensure that a policy's filter predicate returns all rows for the
-Materialize user. Otherwise, the initial snapshot silently omits the filtered
-rows, while later changes to those rows are still replicated.
+If a table uses [row-level security](https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security),
+the Materialize user must have access to the full table.
 
 ### Capture Instance Selection
 

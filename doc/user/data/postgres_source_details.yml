@@ -201,14 +201,9 @@
 
 - name: postgres-row-level-security
   content: |
-    If a table has a [row-level security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
-    policy for `SELECT` or `ALL` that applies to the Materialize user, the user
-    must have the `BYPASSRLS` attribute. Otherwise, the source fails with the
-    error `one or more tables requires BYPASSRLS`.
-
-    ```postgres
-    ALTER ROLE materialize BYPASSRLS;
-    ```
+    If a table uses [row-level security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html),
+    the Materialize user must have access to the full table, which requires the
+    `BYPASSRLS` attribute.
 
 - name: postgres-considerations
   content: |
