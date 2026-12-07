@@ -60,9 +60,18 @@ function shouldNavigateNext(event: EditorEvent) {
 type ShellProps = {
   /** "dropdown" drops the header and tutorial, for embedding outside the Shell page. */
   variant?: "page" | "dropdown";
+  /**
+   * Whether this shell renders the plan insights drawer and the easter egg
+   * audio. Both follow shell state shared by every mounted shell, so exactly
+   * one mounted shell should render them.
+   */
+  rendersSharedOverlays?: boolean;
 };
 
-const Shell = ({ variant = "page" }: ShellProps) => {
+const Shell = ({
+  variant = "page",
+  rendersSharedOverlays = true,
+}: ShellProps) => {
   const isPage = variant === "page";
   const [shellState, setShellState] = useAtom(shellStateAtom);
 
@@ -361,9 +370,9 @@ const Shell = ({ variant = "page" }: ShellProps) => {
           }}
           finalFocusRef={shellPromptRef}
         />
-        <PlanInsightsDrawer />
+        {rendersSharedOverlays && <PlanInsightsDrawer />}
       </PageTheme>
-      {shellState.crtEnabled && <Audio />}
+      {rendersSharedOverlays && shellState.crtEnabled && <Audio />}
     </Grid>
   );
 };

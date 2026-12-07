@@ -10,10 +10,12 @@
 import { Box, Flex, Slide, Text } from "@chakra-ui/react";
 import { useAtom } from "jotai";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useMatch } from "react-router-dom";
 
 import { CodeMirrorProvider } from "~/components/CommandBlock";
 import pixelMark from "~/img/materialize-mark-8bit.png";
 import { QUAKE_CONSOLE_Z_INDEX } from "~/layouts/zIndex";
+import { SHELL_SLUG } from "~/platform/routeHelpers";
 import { currentRegionIdAtom } from "~/store/environments";
 
 import { isQuakeConsoleHotkey } from "./quakeConsoleHotkey";
@@ -35,6 +37,8 @@ const SLIDE_TRANSITION = {
 const QuakeConsole = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [currentRegionId] = useAtom(currentRegionIdAtom);
+  const isOnShellPage =
+    useMatch(`/regions/:regionSlug/${SHELL_SLUG}/*`) !== null;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
@@ -111,7 +115,12 @@ const QuakeConsole = () => {
             {/* Remount when the region changes to clear any local state */}
             <ShellVirtualizedListProvider key={currentRegionId}>
               <CodeMirrorProvider>
-                <Shell variant="dropdown" />
+                <Shell
+                  variant="dropdown"
+                  // The Shell page's own shell is mounted underneath and
+                  // already renders them.
+                  rendersSharedOverlays={!isOnShellPage}
+                />
               </CodeMirrorProvider>
             </ShellVirtualizedListProvider>
           </Flex>

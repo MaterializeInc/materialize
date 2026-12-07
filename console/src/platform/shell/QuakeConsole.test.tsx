@@ -15,7 +15,12 @@ import { renderComponent } from "~/test/utils";
 import QuakeConsole from "./QuakeConsole";
 
 vi.mock("./Shell", () => ({
-  default: () => <textarea data-testid="shell-stub" />,
+  default: ({ rendersSharedOverlays }: { rendersSharedOverlays: boolean }) => (
+    <textarea
+      data-testid="shell-stub"
+      data-renders-shared-overlays={rendersSharedOverlays}
+    />
+  ),
 }));
 
 const pressHotkey = () =>
@@ -58,11 +63,26 @@ describe("QuakeConsole", () => {
     );
   });
 
-  it("drops down on the Shell page too", async () => {
+  it("drops down on the Shell page too, leaving the shared overlays to the page's shell", async () => {
     await renderComponent(<QuakeConsole />, {
       initialRouterEntries: ["/regions/aws-us-east-1/shell"],
     });
     pressHotkey();
     expect(await screen.findByTestId("quake-console")).toBeVisible();
+    expect(screen.getByTestId("shell-stub")).toHaveAttribute(
+      "data-renders-shared-overlays",
+      "false",
+    );
+  });
+
+  it("renders the shared overlays itself on other pages", async () => {
+    await renderComponent(<QuakeConsole />, {
+      initialRouterEntries: ["/regions/aws-us-east-1/clusters"],
+    });
+    pressHotkey();
+    expect(await screen.findByTestId("shell-stub")).toHaveAttribute(
+      "data-renders-shared-overlays",
+      "true",
+    );
   });
 });
