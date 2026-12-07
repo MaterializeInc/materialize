@@ -778,6 +778,13 @@ impl Coordinator {
         session: &Session,
         plan: plan::CommentPlan,
     ) -> Result<ExecuteResponse, AdapterError> {
+        let current = self
+            .catalog()
+            .state()
+            .get_comment(plan.object_id, plan.sub_component);
+        if current == plan.comment.as_deref() {
+            return Ok(ExecuteResponse::Comment);
+        }
         let op = catalog::Op::Comment {
             object_id: plan.object_id,
             sub_component: plan.sub_component,
