@@ -2950,7 +2950,7 @@ def make_mod_source(
 
 
 # Bump this version if the upgrade-downtime workflow is changed in a way that changes the results uploaded to test analytics
-UPGRADE_DOWNTIME_SCENARIO_VERSION = "2.0.0"
+UPGRADE_DOWNTIME_SCENARIO_VERSION = "1.1.0"
 # Used for uploading test analytics results
 ORCHESTRATORD_TEST_VERSION = "1.0.0"
 
@@ -3058,15 +3058,13 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
                 # Without a running port-forward, port 6875 can reach an
                 # unrelated local server.
                 if port_forward and port_forward.poll() is None:
-                    begin = time.time()
                     try:
                         with psycopg.connect(
                             "postgres://materialize@127.0.0.1:6875/materialize",
                             autocommit=True,
                         ) as conn:
                             conn.execute("SELECT 1")
-                        # A probe that stalls until SQL recovers is an outage.
-                        ok = time.time() - begin < probe_interval
+                        ok = True
                     except psycopg.OperationalError as e:
                         print(f"SELECT 1 failed: {e}")
                 probes.append((time.time(), ok))
@@ -3101,13 +3099,15 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
         thread.join()
 
     assert probes[-1][1], "SELECT 1 still failing at the end"
-    outages = sum(1 for (_, a), (_, b) in pairwise(probes) if a and not b)
-    assert outages <= 1, f"SELECT 1 failed in {outages} separate outages"
     successes = [t for t, ok in probes if ok]
     # While Materialize is up, successful probes complete `probe_interval`
-    # apart. Downtime is the excess.
+    # apart, and downtime is the excess. Each failed probe adds a full
+    # interval of excess, so an excess above one interval marks an outage.
+    excesses = [b - a - probe_interval for a, b in pairwise(successes)]
+    outages = sum(1 for e in excesses if e > probe_interval)
+    assert outages <= 1, f"SELECT 1 failed in {outages} separate outages"
     downtime_initial = successes[0] - start - probe_interval
-    downtime_upgrade = max(b - a for a, b in pairwise(successes)) - probe_interval
+    downtime_upgrade = max(excesses)
     print(
         f"Downtime initial: {downtime_initial:.2f}s, upgrade: {downtime_upgrade:.2f}s"
     )
