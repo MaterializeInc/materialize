@@ -2950,7 +2950,7 @@ def make_mod_source(
 
 
 # Bump this version if the upgrade-downtime workflow is changed in a way that changes the results uploaded to test analytics
-UPGRADE_DOWNTIME_SCENARIO_VERSION = "1.0.0"
+UPGRADE_DOWNTIME_SCENARIO_VERSION = "2.0.0"
 # Used for uploading test analytics results
 ORCHESTRATORD_TEST_VERSION = "1.0.0"
 
@@ -3013,6 +3013,11 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
     # Completion time and outcome of each `SELECT 1` through balancerd.
     probes: list[tuple[float, bool]] = []
 
+    def stop_port_forward(port_forward: subprocess.Popen | None) -> None:
+        if port_forward and port_forward.poll() is None:
+            os.killpg(os.getpgid(port_forward.pid), signal.SIGTERM)
+            port_forward.wait()
+
     def probe() -> None:
         port_forward = None
         try:
@@ -3047,24 +3052,27 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
                         # balancerd can take a bit to start up
                         pass
                 time.sleep(probe_interval)
-                try:
-                    with psycopg.connect(
-                        "postgres://materialize@127.0.0.1:6875/materialize",
-                        autocommit=True,
-                    ) as conn:
-                        conn.execute("SELECT 1")
-                    probes.append((time.time(), True))
-                except psycopg.OperationalError as e:
-                    print(f"SELECT 1 failed: {e}")
-                    probes.append((time.time(), False))
+                ok = False
+                # Without a running port-forward, port 6875 can reach an
+                # unrelated local server.
+                if port_forward and port_forward.poll() is None:
+                    try:
+                        with psycopg.connect(
+                            "postgres://materialize@127.0.0.1:6875/materialize",
+                            autocommit=True,
+                        ) as conn:
+                            conn.execute("SELECT 1")
+                        ok = True
+                    except psycopg.OperationalError as e:
+                        print(f"SELECT 1 failed: {e}")
+                probes.append((time.time(), ok))
+                if not ok:
                     # `kubectl port-forward` exits if the balancerd pod is not
                     # running yet, so start it again.
-                    if port_forward:
-                        os.killpg(os.getpgid(port_forward.pid), signal.SIGTERM)
+                    stop_port_forward(port_forward)
                     port_forward = None
         finally:
-            if port_forward:
-                os.killpg(os.getpgid(port_forward.pid), signal.SIGTERM)
+            stop_port_forward(port_forward)
 
     definition = setup(c, args)
     init(definition)
@@ -3072,19 +3080,25 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
     start = time.time()
     thread = PropagatingThread(target=probe)
     thread.start()
-    while not any(ok for _, ok in probes):
-        assert time.time() - start < 120, "SELECT 1 never succeeded before the rollout"
-        time.sleep(1)
-    request = str(uuid.uuid4())
-    if definition["materialize"]["apiVersion"] == "materialize.cloud/v1alpha1":
-        definition["materialize"]["spec"]["requestRollout"] = request
-    definition["materialize"]["spec"]["forceRollout"] = request
-    run(definition, False)
-    time.sleep(120)  # some time to make sure there is no downtime later
-    running = False
-    thread.join()
+    try:
+        while not any(ok for _, ok in probes):
+            assert (
+                time.time() - start < 120
+            ), "SELECT 1 never succeeded before the rollout"
+            time.sleep(1)
+        request = str(uuid.uuid4())
+        if definition["materialize"]["apiVersion"] == "materialize.cloud/v1alpha1":
+            definition["materialize"]["spec"]["requestRollout"] = request
+        definition["materialize"]["spec"]["forceRollout"] = request
+        run(definition, False)
+        time.sleep(120)  # some time to make sure there is no downtime later
+    finally:
+        running = False
+        thread.join()
 
     assert probes[-1][1], "SELECT 1 still failing at the end"
+    outages = sum(1 for (_, a), (_, b) in pairwise(probes) if a and not b)
+    assert outages <= 1, f"SELECT 1 failed in {outages} separate outages"
     successes = [t for t, ok in probes if ok]
     # While Materialize is up, successful probes complete `probe_interval`
     # apart. Downtime is the excess.
