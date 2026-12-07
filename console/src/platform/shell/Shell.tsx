@@ -22,7 +22,6 @@ import { useCancelQuery } from "~/queries/cancelQuery";
 import { exhaustiveGuard } from "~/util";
 import { FocusableElement } from "~/utils/focusableElement";
 
-import { isLocalModelOffered, useLocalModel } from "./assistant/localModel";
 import { useAssistant } from "./assistant/useAssistant";
 import { TUTORIAL_WIDTH } from "./constants";
 import { Audio } from "./EasterEgg";
@@ -83,7 +82,6 @@ const Shell = () => {
   const { track } = useSegment();
 
   const assistant = useAssistant();
-  const isAssistantOffered = isLocalModelOffered(useLocalModel().status);
 
   const cancelQuery = () => {
     const { connectionId } = shellState;
@@ -229,7 +227,7 @@ const Shell = () => {
                   ],
                 }),
               ),
-            display: isAssistantOffered,
+            display: true,
             description: ASK_DESCRIPTION,
           },
         ],
@@ -242,13 +240,7 @@ const Shell = () => {
           },
         ],
       ]),
-    [
-      clearHistory,
-      commitToHistory,
-      isAssistantOffered,
-      setShellState,
-      showHelp,
-    ],
+    [clearHistory, commitToHistory, setShellState, showHelp],
   );
 
   const {
