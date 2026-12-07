@@ -3044,6 +3044,8 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
                                 f"pod/{balancerd_name}",
                                 "-n",
                                 "materialize-environment",
+                                "--address",
+                                "127.0.0.1",
                                 "6875:6875",
                             ],
                             preexec_fn=os.setpgrp,
@@ -3056,13 +3058,15 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
                 # Without a running port-forward, port 6875 can reach an
                 # unrelated local server.
                 if port_forward and port_forward.poll() is None:
+                    begin = time.time()
                     try:
                         with psycopg.connect(
                             "postgres://materialize@127.0.0.1:6875/materialize",
                             autocommit=True,
                         ) as conn:
                             conn.execute("SELECT 1")
-                        ok = True
+                        # A probe that stalls until SQL recovers is an outage.
+                        ok = time.time() - begin < probe_interval
                     except psycopg.OperationalError as e:
                         print(f"SELECT 1 failed: {e}")
                 probes.append((time.time(), ok))
