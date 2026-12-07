@@ -56,4 +56,4 @@ LLMs should be used in support of developing that document. Here are some exampl
 
 LLMs like to create design docs that are used as a guide to make a series of changes.  These temporary design docs act as a guide for LLMs. They are generally added as the first PR in a stack, and then removed by the final PR.  These are not meant for human consumption.
 
-Our guidance for LLMs should put these temporary design documents in a separate folder that doesn’t trigger slack notifications in `#rnd-design-docs` (e.g. `/llm/plan`).
+[`AGENTS.md`](../../../AGENTS.md) directs agents to write these temporary design documents to `llm/plan/`. Only new Markdown files directly in `doc/developer/design/` trigger Slack notifications in `#rnd-design-docs`, and plans in `llm/plan/` do not.
