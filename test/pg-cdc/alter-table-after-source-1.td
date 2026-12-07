@@ -165,6 +165,12 @@ INSERT INTO add_columns VALUES (2, 'ab');
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE remove_column DROP COLUMN f2;
 
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'remove_column' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
+
 # TODO: Back to contains:altered when https://linear.app/materializeinc/issue/SS-295 is fixed
 ! SELECT * from remove_column;
 regex:(altered|incompatible schema change)
@@ -179,6 +185,12 @@ regex:(altered|incompatible schema change)
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE alter_column ALTER COLUMN f2 TYPE CHAR(2);
 
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_column' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
+
 ! SELECT * from alter_column;
 regex:incompatible schema change on public\.alter_column \(oid \d+\): the type of column "f2" changed upstream
 
@@ -191,6 +203,12 @@ regex:incompatible schema change on public\.alter_column \(oid \d+\): the type o
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE alter_drop_nullability ALTER COLUMN f1 DROP NOT NULL;
+
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_drop_nullability' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
 
 ! SELECT * FROM alter_drop_nullability WHERE f1 IS NOT NULL;
 regex:incompatible schema change on public\.alter_drop_nullability \(oid \d+\): the NOT NULL constraint on column "f1" was dropped upstream
@@ -224,6 +242,12 @@ INSERT INTO alter_add_nullability VALUES (1);
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE alter_drop_pk DROP CONSTRAINT alter_drop_pk_pkey;
+
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_drop_pk' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
 
 ! SELECT f1 FROM alter_drop_pk;
 regex:incompatible schema change on public\.alter_drop_pk \(oid \d+\): PRIMARY KEY constraint "alter_drop_pk_pkey" \(f1\) was dropped upstream
@@ -260,6 +284,12 @@ ALTER TABLE alter_cycle_pk DROP CONSTRAINT alter_cycle_pk_pkey;
 ALTER TABLE alter_cycle_pk ADD PRIMARY KEY(f1);
 COMMIT;
 
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_cycle_pk' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
+
 ! SELECT * FROM alter_cycle_pk;
 regex:incompatible schema change on public\.alter_cycle_pk \(oid \d+\): PRIMARY KEY constraint "alter_cycle_pk_pkey" \(f1\) was renamed or recreated upstream
 hint:EXCLUDE CONSTRAINTS ('alter_cycle_pk_pkey')
@@ -291,6 +321,12 @@ INSERT INTO alter_cycle_pk_off VALUES (1);
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE alter_drop_unique DROP CONSTRAINT alter_drop_unique_f1_key;
 
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_drop_unique' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
+
 ! SELECT f1 FROM alter_drop_unique;
 regex:incompatible schema change on public\.alter_drop_unique \(oid \d+\): UNIQUE constraint "alter_drop_unique_f1_key" \(f1\) was dropped upstream
 hint:WITH (EXCLUDE CONSTRAINTS ('alter_drop_unique_f1_key')) before the upstream drop
@@ -309,6 +345,12 @@ true
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE alter_rename_unique RENAME CONSTRAINT alter_rename_unique_f1_key TO alter_rename_unique_f1_key_v2;
+
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_rename_unique' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
 
 ! SELECT f1 FROM alter_rename_unique;
 regex:incompatible schema change on public\.alter_rename_unique \(oid \d+\): UNIQUE constraint "alter_rename_unique_f1_key" \(f1\) was renamed or recreated upstream
@@ -339,6 +381,12 @@ ab
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE alter_extend_column ALTER COLUMN f1 TYPE VARCHAR(20);
 
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_extend_column' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
+
 ! SELECT * FROM alter_extend_column;
 regex:incompatible schema change on public\.alter_extend_column \(oid \d+\): the type of column "f1" changed upstream
 
@@ -350,6 +398,12 @@ regex:incompatible schema change on public\.alter_extend_column \(oid \d+\): the
 
 $ postgres-execute connection=postgres://postgres:postgres@postgres
 ALTER TABLE alter_decimal ALTER COLUMN f1 TYPE DECIMAL(6,1);
+
+> SELECT count(*) > 0 FROM mz_internal.mz_source_status_history h JOIN mz_tables t ON h.source_id = t.id WHERE t.name = 'alter_decimal' AND h.status = 'stalled'
+true
+
+$ postgres-execute connection=postgres://postgres:postgres@postgres
+SELECT pg_logical_emit_message(false, 'mz', '');
 
 ! SELECT * FROM alter_decimal;
 regex:incompatible schema change on public\.alter_decimal \(oid \d+\): the type of column "f1" changed upstream
