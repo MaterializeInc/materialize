@@ -3093,6 +3093,7 @@
   "MzTypeName": "UNITSTRUCT",
   "MzValidatePrivileges": "UNITSTRUCT",
   "MzValidateRolePrivilege": "UNITSTRUCT",
+  "MzWebhookUrl": "UNITSTRUCT",
   "NegFloat32": "UNITSTRUCT",
   "NegFloat64": "UNITSTRUCT",
   "NegInt16": "UNITSTRUCT",
@@ -5699,6 +5700,11 @@
       "MapBuild": {
         "NEWTYPE": {
           "TYPENAME": "MapBuild"
+        }
+      },
+      "MzWebhookUrl": {
+        "NEWTYPE": {
+          "TYPENAME": "MzWebhookUrl"
         }
       },
       "Or": {
