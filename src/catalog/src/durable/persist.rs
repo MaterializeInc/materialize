@@ -11,7 +11,7 @@
 mod tests;
 
 use std::cmp::max;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -1090,35 +1090,35 @@ impl UnopenedPersistCatalogState {
         let snapshot: Vec<_> = snapshot
             .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
             .collect();
-        if skipped_audit_log_updates != Diff::ZERO && soft_assertions_enabled() {
-            let (full, _) = snapshot_binary(&mut read_handle, as_of, &metrics, false).await;
-            let full: Vec<_> = full
-                .filter(|update| !update.kind.is_audit_log())
-                .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
-                .sorted()
-                .collect();
-            let fetched: Vec<_> = snapshot
-                .iter()
-                .filter(|(kind, _, _)| !kind.is_audit_log())
-                .cloned()
-                .sorted()
-                .collect();
-            soft_assert_eq_or_log!(
-                fetched,
-                full,
-                "skipped a part that holds updates other than audit log updates"
-            );
-        }
-        let listen = read_handle
-            .listen(Antichain::from_elem(as_of))
-            .await
-            .expect("invalid usage");
         info!(
             "startup: envd serve: catalog init: snapshot complete in {:?}, skipped {} audit log \
              updates",
             snapshot_start.elapsed(),
             skipped_audit_log_updates,
         );
+        if skipped_audit_log_updates != Diff::ZERO && soft_assertions_enabled() {
+            let (full, _) = snapshot_binary(&mut read_handle, as_of, &metrics, false).await;
+            let full: BTreeSet<_> = full
+                .filter(|update| !update.kind.is_audit_log())
+                .map(|StateUpdate { kind, ts, diff }| (kind, ts, diff))
+                .collect();
+            let fetched: BTreeSet<_> = snapshot
+                .iter()
+                .filter(|(kind, _, _)| !kind.is_audit_log())
+                .cloned()
+                .collect();
+            let missing: Vec<_> = full.difference(&fetched).collect();
+            let unexpected: Vec<_> = fetched.difference(&full).collect();
+            soft_assert_or_log!(
+                missing.is_empty() && unexpected.is_empty(),
+                "skipped a part that holds updates other than audit log updates: missing \
+                 {missing:?}, unexpected {unexpected:?}"
+            );
+        }
+        let listen = read_handle
+            .listen(Antichain::from_elem(as_of))
+            .await
+            .expect("invalid usage");
 
         let mut handle = UnopenedPersistCatalogState {
             // Unopened catalogs are always writeable until they're opened in an explicit mode.
@@ -2176,6 +2176,8 @@ fn audit_log_only_part_len(stats: &PartStats) -> Option<usize> {
         return None;
     };
     let audit_log_kind = StateUpdateKindJson::audit_log_kind();
+    // The bounds only describe the rows that have a `kind`, so the `kind.len` check is what makes
+    // them hold for every row.
     let only_audit_log = errors.none == len
         && kind.len == len
         && bounds.lower == audit_log_kind

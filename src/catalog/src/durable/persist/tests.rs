@@ -374,6 +374,19 @@ fn test_audit_log_only_part_len() {
         audit_log_only_part_len(&part_stats(&[audit_log(1), error])),
         None
     );
+    // A row without a `kind`, and a row whose `kind` sorts before the audit log's.
+    let raw =
+        |json: serde_json::Value| -> SourceData { StateUpdateKindJson::from_serde(json).into() };
+    let no_kind = raw(serde_json::json!({"key": 1}));
+    assert_eq!(
+        audit_log_only_part_len(&part_stats(&[audit_log(1), no_kind])),
+        None
+    );
+    let lower_kind = raw(serde_json::json!({"kind": "AAA"}));
+    assert_eq!(
+        audit_log_only_part_len(&part_stats(&[audit_log(1), lower_kind])),
+        None
+    );
 
     let mut trimmed = part_stats(&[audit_log(1), audit_log(2)]);
     let ColumnStatKinds::Struct(ok) = &mut trimmed.key.cols.get_mut("ok").expect("ok").values
