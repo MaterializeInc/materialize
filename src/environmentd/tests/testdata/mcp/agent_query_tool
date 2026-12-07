@@ -45,49 +45,49 @@ mcp-agent
 {"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"CREATE TABLE evil (id int)"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":20,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":20,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # DROP TABLE should be rejected.
 mcp-agent
 {"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"DROP TABLE IF EXISTS evil"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":21,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":21,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # INSERT should be rejected.
 mcp-agent
 {"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"INSERT INTO evil VALUES (1)"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":22,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":22,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # DELETE should be rejected.
 mcp-agent
 {"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"DELETE FROM evil"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":23,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":23,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # UPDATE should be rejected.
 mcp-agent
 {"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"UPDATE evil SET id = 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":24,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":24,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # ALTER should be rejected.
 mcp-agent
 {"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"ALTER TABLE evil ADD COLUMN name text"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":25,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":25,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # GRANT should be rejected.
 mcp-agent
 {"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"GRANT ALL ON SYSTEM TO evil_user"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":26,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":26,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # =============================================================================
 # query tool - multi-statement rejected
@@ -98,14 +98,14 @@ mcp-agent
 {"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"SELECT 1; SELECT 2"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":30,"error":{"code":-32602,"message":"Query validation failed: Only one query allowed at a time. Found 2 statements.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":30,"result":{"content":[{"type":"text","text":"Query validation failed: Only one query allowed at a time. Found 2 statements."}],"isError":true}}
 
 # SELECT followed by DDL should be rejected (multi-statement).
 mcp-agent
 {"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"SELECT 1; DROP TABLE evil"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":31,"error":{"code":-32602,"message":"Query validation failed: Only one query allowed at a time. Found 2 statements.","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":31,"result":{"content":[{"type":"text","text":"Query validation failed: Only one query allowed at a time. Found 2 statements."}],"isError":true}}
 
 # =============================================================================
 # query tool - empty query
@@ -116,14 +116,14 @@ mcp-agent
 {"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":""}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":32,"error":{"code":-32602,"message":"Query validation failed: Empty query","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":32,"result":{"content":[{"type":"text","text":"Query validation failed: Empty query"}],"isError":true}}
 
 # Whitespace-only query should be rejected.
 mcp-agent
 {"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"   "}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":33,"error":{"code":-32602,"message":"Query validation failed: Empty query","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":33,"result":{"content":[{"type":"text","text":"Query validation failed: Empty query"}],"isError":true}}
 
 # =============================================================================
 # query tool - syntax errors
@@ -134,7 +134,7 @@ mcp-agent
 {"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"quickstart","sql_query":"SUBSCRIBE (SELECT 1)"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":34,"error":{"code":-32602,"message":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":34,"result":{"content":[{"type":"text","text":"Query validation failed: Only SELECT, SHOW, and EXPLAIN statements are allowed"}],"isError":true}}
 
 # An explicitly empty cluster is rejected up front. Omitting it is valid and
 # reads on the session's default cluster (DEX-71).
@@ -142,7 +142,7 @@ mcp-agent
 {"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"query","arguments":{"cluster":"   ","sql_query":"SELECT 1"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":35,"error":{"code":-32602,"message":"Query validation failed: cluster must not be empty or whitespace-only","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":35,"result":{"content":[{"type":"text","text":"Query validation failed: cluster must not be empty or whitespace-only"}],"isError":true}}
 
 # Omitting `cluster` leaves the session's default cluster in place.
 mcp-agent

@@ -75,7 +75,7 @@ mcp-agent
 {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_data_product_details","arguments":{"name":"nonexistent_product"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":11,"error":{"code":-32602,"message":"Data product not found: nonexistent_product","data":{"error_type":"DataProductNotFound"}}}
+{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product"}],"isError":true}}
 
 # =============================================================================
 # read_data_product - nonexistent product
@@ -86,7 +86,7 @@ mcp-agent
 {"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_data_product","arguments":{"name":"nonexistent_product"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":12,"error":{"code":-32602,"message":"Data product not found: nonexistent_product","data":{"error_type":"DataProductNotFound"}}}
+{"jsonrpc":"2.0","id":12,"result":{"content":[{"type":"text","text":"Data product not found: nonexistent_product"}],"isError":true}}
 
 # =============================================================================
 # query tool - off for this file
@@ -177,4 +177,4 @@ mcp-agent
 {"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"read_data_product","arguments":{"name":"users\"; DROP TABLE users; --"}}}
 ----
 200 OK
-{"jsonrpc":"2.0","id":41,"error":{"code":-32602,"message":"Query validation failed: Invalid data product name: users\"; DROP TABLE users; --. Expected a valid object name, e.g. '\"database\".\"schema\".\"name\"' or 'my_view'","data":{"error_type":"ValidationError"}}}
+{"jsonrpc":"2.0","id":41,"result":{"content":[{"type":"text","text":"Query validation failed: Invalid data product name: users\"; DROP TABLE users; --. Expected a valid object name, e.g. '\"database\".\"schema\".\"name\"' or 'my_view'"}],"isError":true}}

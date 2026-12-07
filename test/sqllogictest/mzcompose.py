@@ -931,6 +931,7 @@ def compileFastSltConfig() -> SltRunConfig:
         "test/sqllogictest/cockroach/pgoidtype.slt",
         "test/sqllogictest/cockroach/postgres_jsonb.slt",
         "test/sqllogictest/cockroach/postgresjoin.slt",
+        "test/sqllogictest/cockroach/prepare.slt",
         "test/sqllogictest/cockroach/privilege_builtins.slt",
         "test/sqllogictest/cockroach/privileges_comments.slt",
         "test/sqllogictest/cockroach/propagate_input_ordering.slt",

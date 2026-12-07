@@ -3144,6 +3144,13 @@ impl CatalogState {
         Self::comment_id_to_item_id(id).map(|id| self.get_entry(&id))
     }
 
+    pub fn get_comment(&self, id: CommentObjectId, sub_component: Option<usize>) -> Option<&str> {
+        self.comments
+            .get_object_comments(id)
+            .and_then(|comments| comments.get(&sub_component))
+            .map(String::as_str)
+    }
+
     pub fn comment_id_to_audit_log_name(
         &self,
         id: CommentObjectId,

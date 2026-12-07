@@ -65,6 +65,7 @@ class SqlServer(Service):
                     f"\"$$SQLCMD\" -b -C -S localhost -U sa -P '{sa_password}' "
                     f'-Q "{ready_query}"'
                 ),
+                "interval": "1s",
                 # Recovering can take a while
                 "start_period": "300s",
             },
