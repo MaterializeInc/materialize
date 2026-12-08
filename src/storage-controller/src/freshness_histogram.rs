@@ -201,8 +201,10 @@ impl Control {
 
     /// The control records that are present.
     ///
-    /// Each lookup below takes the maximum over duplicates. A commit replaces
-    /// every row it supersedes, so duplicates heal on the next move.
+    /// Each lookup below takes the maximum over duplicates. A flush retracts
+    /// every watermark row it supersedes, so duplicate watermarks heal on the
+    /// next move. An expiration retracts one frontier row, so a duplicate
+    /// frontier stays, hidden by the maximum.
     fn records(&self) -> impl Iterator<Item = Record> + '_ {
         self.rows
             .iter()
@@ -507,6 +509,10 @@ impl<'a> Writer<'a> {
 
     /// The latest time at which a scan sees the state [`Self::gc_window`]
     /// chose its window from.
+    ///
+    /// The shard stays readable at this time until the next sync: the
+    /// subscription's reader holds its since one batch behind its progress.
+    /// A scan that opens its reader later than that fails and is retried.
     fn gc_as_of(&self) -> Timestamp {
         self.upper
             .step_back()
