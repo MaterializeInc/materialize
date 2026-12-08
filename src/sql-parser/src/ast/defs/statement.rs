@@ -301,14 +301,18 @@ impl StatementKind {
     }
 
     /// Whether this kind of statement can carry sensitive material that we
-    /// redact from logged SQL text (and error messages): secret values, or
-    /// bulk/PII user data in `INSERT`/`UPDATE`/`EXECUTE`. A superset of
-    /// [`Self::is_secret`].
+    /// redact from logged SQL text (and error messages): secret values, role
+    /// passwords in `CREATE`/`ALTER ROLE`, or bulk/PII user data in
+    /// `INSERT`/`UPDATE`/`EXECUTE`. A superset of [`Self::is_secret`].
     pub fn is_sensitive(&self) -> bool {
         self.is_secret()
             || matches!(
                 self,
-                StatementKind::Insert | StatementKind::Update | StatementKind::Execute
+                StatementKind::CreateRole
+                    | StatementKind::AlterRole
+                    | StatementKind::Insert
+                    | StatementKind::Update
+                    | StatementKind::Execute
             )
     }
 }
