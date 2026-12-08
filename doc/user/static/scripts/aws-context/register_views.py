@@ -123,12 +123,15 @@ if not products:
     )
 
 views = [q[len(prefix) :].strip('"') for q in products]
-skill_id = f"skill:materialize-live-query:{db}.{schema}"
+skill_key = f"materialize-live-query-{db}-{schema}"
+# AWS Context stores a skill under contextSkill:<skillId>. Under any other node
+# ID, the skill that search returns has no APPLIES_TO edges to traverse.
+skill_id = f"contextSkill:{skill_key}"
 ops = [
     put_node(
         skill_id,
         "AWS::CONTEXT::SKILL",
-        skillId=f"materialize-live-query-{db}-{schema}",
+        skillId=skill_key,
         name=f"Query {args.schema} live in Materialize",
         whenToUse=(
             f"When a question needs current data from any {args.schema} "

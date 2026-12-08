@@ -333,9 +333,10 @@ follow them:
   Step 2, with the view's fully qualified name as the table name, so views of
   the same name in different schemas stay distinct. No Glue table has to
   exist.
-- Table IDs must be `glueTable:<URL-encoded table ARN>` and column IDs
-  `glueColumn:<URL-encoded table ARN>:<column>`. AWS Context rejects or
-  rewrites other IDs, and the links between tables and columns then break.
+- Table IDs must be `glueTable:<URL-encoded table ARN>`, column IDs
+  `glueColumn:<URL-encoded table ARN>:<column>`, and skill IDs
+  `contextSkill:<skillId>`. AWS Context rejects or rewrites other IDs, and the
+  links between entities then break.
 
 The change set is `PUBLISHED` when it applies at once. It is `PENDING` when a
 curation policy on the agent context holds it for review, and `--approve` then
