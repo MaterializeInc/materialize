@@ -31,7 +31,7 @@ locals {
   generic_vm_sizes     = ["Standard_D4ps_v6"]
 
   database_config = {
-    sku_name                      = "GP_Standard_D2s_v3"
+    sku_name                      = "GP_Standard_D2ds_v5"
     postgres_version              = "15"
     storage_mb                    = 32768
     backup_retention_days         = 7
