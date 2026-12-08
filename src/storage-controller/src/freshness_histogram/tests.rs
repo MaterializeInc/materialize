@@ -24,7 +24,7 @@ use mz_persist_client::metrics::Metrics;
 use mz_persist_client::rpc::PubSubClientConnection;
 use mz_persist_client::{Diagnostics, PersistClient, ShardId};
 use mz_persist_types::codec_impls::UnitSchema;
-use mz_storage_client::freshness_histogram::{DAY_MS, MINUTE_MS};
+use mz_storage_client::freshness_histogram::{DAY_MS, HOUR_MS, MINUTE_MS};
 use proptest::prelude::*;
 use proptest::strategy::Union;
 
@@ -161,11 +161,11 @@ impl Store {
     }
 }
 
-fn policy(minute_retention_ms: u64, day_retention_ms: u64) -> Policy {
+fn policy(minute_retention_ms: u64, hour_retention_ms: u64) -> Policy {
     Policy {
         flush_interval: Duration::ZERO,
         minute_retention_ms,
-        day_retention_ms,
+        hour_retention_ms,
     }
 }
 
@@ -258,7 +258,7 @@ async fn racing_writers_count_each_second_once() {
         .map(|second| ("a".to_owned(), second))
         .collect();
     assert_eq!(counted(&contents, Resolution::Minute), expected);
-    assert_eq!(counted(&contents, Resolution::Day), expected);
+    assert_eq!(counted(&contents, Resolution::Hour), expected);
 
     // Both keep the seconds the watermark has not reached, and whoever
     // flushes first next time wins those.
@@ -307,14 +307,14 @@ async fn joining_writer_does_not_close_seconds_it_did_not_sample() {
     let flushed = a.flush(&mut pending_a, &policy, 250 * SECOND_MS).await;
     assert!(flushed.unwrap());
     let contents = store.contents().await;
-    assert_eq!(counted(&contents, Resolution::Day).len(), 245 - 195);
+    assert_eq!(counted(&contents, Resolution::Hour).len(), 245 - 195);
 
     // The watermark is past `b`'s start, so `b` flushes like any other.
     let flushed = b.flush(&mut pending_b, &policy, 255 * SECOND_MS).await;
     assert!(flushed.unwrap());
     let contents = store.contents().await;
     assert_eq!(watermark(&contents), [250 * SECOND_MS]);
-    assert_eq!(counted(&contents, Resolution::Day).len(), 250 - 195);
+    assert_eq!(counted(&contents, Resolution::Hour).len(), 250 - 195);
 
     // Without another writer, a new one takes over after two flush intervals.
     let mut c = store.writer(300 * SECOND_MS).await;
@@ -367,7 +367,7 @@ async fn watermark_survives_clock_rollback_and_restart() {
             .unwrap()
     );
     let contents = store.contents().await;
-    assert_eq!(counted(&contents, Resolution::Day), [("x".to_owned(), 96)]);
+    assert_eq!(counted(&contents, Resolution::Hour), [("x".to_owned(), 96)]);
 }
 
 #[mz_ore::test(tokio::test)]
@@ -430,7 +430,7 @@ async fn expiration_retracts_each_window_once() {
         seconds
     };
     assert_eq!(seconds(Resolution::Minute), [270]);
-    assert_eq!(seconds(Resolution::Day), [30, 90, 150, 210, 270]);
+    assert_eq!(seconds(Resolution::Hour), [30, 90, 150, 210, 270]);
     assert_eq!(frontiers(&contents, Resolution::Minute), [4 * MINUTE_MS]);
     a.sync().await.unwrap();
     assert_eq!(a.gc_window(&policy, now), None);
@@ -452,7 +452,7 @@ async fn duplicate_and_unknown_control_rows_do_not_stop_the_writer() {
     let mut unknown = Row::default();
     unknown.packer().extend(
         Record::Frontier {
-            resolution: Resolution::Day,
+            resolution: Resolution::Hour,
             start_ms: 0,
         }
         .to_row()
@@ -544,7 +544,7 @@ async fn task_commits_what_it_is_sent_and_stays_quiet_when_read_only() {
     let (sender, task, shutdown) = run(false).await;
     sender.send(vec![observation(1, 90 * SECOND_MS, "w@90")]);
     tokio::time::timeout(Duration::from_secs(30), async {
-        while counted(&store.contents().await, Resolution::Day).is_empty() {
+        while counted(&store.contents().await, Resolution::Hour).is_empty() {
             // A writer that just started leaves the watermark alone for a
             // while, measured on this clock.
             clock.fetch_add(SECOND_MS, Ordering::SeqCst);
@@ -603,7 +603,7 @@ fn command() -> impl Strategy<Value = Command> {
                 .prop_map(|ms| Command::Advance { ms })
                 .boxed(),
         ),
-        (1, Just(Command::Advance { ms: DAY_MS }).boxed()),
+        (1, Just(Command::Advance { ms: HOUR_MS }).boxed()),
         (
             3,
             (0..2usize)
@@ -711,7 +711,7 @@ struct Participant {
 
 async fn run(commands: &[Command]) {
     let store = Store::new();
-    let policy = policy(2 * MINUTE_MS, 2 * DAY_MS);
+    let policy = policy(2 * MINUTE_MS, 2 * HOUR_MS);
     let mut now = 10 * DAY_MS;
     let mut participants = Vec::new();
     for skew in [0, 7 * SECOND_MS] {

@@ -25,7 +25,8 @@ use tokio::sync::mpsc;
 
 pub const SECOND_MS: u64 = 1_000;
 pub const MINUTE_MS: u64 = 60 * SECOND_MS;
-pub const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+pub const HOUR_MS: u64 = 60 * MINUTE_MS;
+pub const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// The schema of `mz_internal.mz_freshness_histogram_raw`.
 ///
@@ -59,17 +60,20 @@ pub struct Observation {
     pub labels: BTreeMap<&'static str, String>,
 }
 
+/// Lags below this many milliseconds share one bucket.
+const BUCKET_FLOOR_MS: u64 = 16;
+
 /// Returns the `[lower, upper)` millisecond bucket containing `lag_ms`.
 ///
-/// Buckets are 100ms wide below 10s. From 10s on they keep two significant
-/// decimal digits: 1s wide up to 100s, 10s wide up to 1000s, and so on. Every
-/// bound is therefore a multiple of 100ms, and thresholds like 500ms, 1s, 5s,
-/// or 30s are answerable without interpolation.
+/// Every power of two of milliseconds is split into 8 buckets of equal width,
+/// so a bucket is at most an eighth as wide as its lower bound. Lags below
+/// 16ms share one bucket.
 pub fn bucket_bounds(lag_ms: u64) -> (u64, u64) {
-    let mut width = 100;
-    while lag_ms / width >= 100 {
-        width *= 10;
+    if lag_ms < BUCKET_FLOOR_MS {
+        return (0, BUCKET_FLOOR_MS);
     }
+    // At least 2, because of the floor.
+    let width = (1u64 << lag_ms.ilog2()) / 8;
     let lower = lag_ms - lag_ms % width;
     // Saturates only for lags within one bucket of `u64::MAX` milliseconds.
     (lower, lower.saturating_add(width))
@@ -79,16 +83,16 @@ pub fn bucket_bounds(lag_ms: u64) -> (u64, u64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Resolution {
     Minute,
-    Day,
+    Hour,
 }
 
 impl Resolution {
-    pub const ALL: [Resolution; 2] = [Resolution::Minute, Resolution::Day];
+    pub const ALL: [Resolution; 2] = [Resolution::Minute, Resolution::Hour];
 
     pub fn width_ms(self) -> u64 {
         match self {
             Resolution::Minute => MINUTE_MS,
-            Resolution::Day => DAY_MS,
+            Resolution::Hour => HOUR_MS,
         }
     }
 
@@ -101,7 +105,7 @@ impl Resolution {
     pub fn count_kind(self) -> &'static str {
         match self {
             Resolution::Minute => "minute",
-            Resolution::Day => "day",
+            Resolution::Hour => "hour",
         }
     }
 
@@ -109,7 +113,7 @@ impl Resolution {
     pub fn frontier_kind(self) -> &'static str {
         match self {
             Resolution::Minute => "minute_frontier",
-            Resolution::Day => "day_frontier",
+            Resolution::Hour => "hour_frontier",
         }
     }
 }
@@ -339,18 +343,17 @@ mod tests {
     use super::*;
 
     #[mz_ore::test]
-    fn round_thresholds_are_bucket_bounds() {
+    fn buckets_split_each_power_of_two_in_eight() {
         for (lag, expected) in [
-            (0, (0, 100)),
-            (99, (0, 100)),
-            (100, (100, 200)),
-            (4_999, (4_900, 5_000)),
-            (5_000, (5_000, 5_100)),
-            (9_999, (9_900, 10_000)),
-            (10_000, (10_000, 11_000)),
-            (99_999, (99_000, 100_000)),
-            (100_000, (100_000, 110_000)),
-            (86_400_000, (86_000_000, 87_000_000)),
+            (0, (0, 16)),
+            (15, (0, 16)),
+            (16, (16, 18)),
+            (31, (30, 32)),
+            (1_000, (960, 1_024)),
+            (1_024, (1_024, 1_152)),
+            (5_000, (4_608, 5_120)),
+            (60_000, (57_344, 61_440)),
+            (86_400_000, (83_886_080, 92_274_688)),
         ] {
             assert_eq!(bucket_bounds(lag), expected, "lag {lag}");
         }
@@ -359,11 +362,23 @@ mod tests {
     #[mz_ore::test]
     fn buckets_are_contiguous() {
         let mut lower = 0;
+        let mut buckets = 0;
         while lower < 10 * DAY_MS {
             let (actual_lower, upper) = bucket_bounds(lower);
             assert_eq!(actual_lower, lower);
             assert!(upper > lower);
             assert_eq!(bucket_bounds(upper - 1), (lower, upper));
+            if lower >= BUCKET_FLOOR_MS {
+                assert!(
+                    (upper - lower) * 8 <= lower,
+                    "bucket at {lower} is too wide"
+                );
+                // Eight buckets end exactly at the next power of two.
+                if lower.is_power_of_two() {
+                    assert_eq!(buckets % 8, 0, "power of two {lower} is off the grid");
+                }
+                buckets += 1;
+            }
             lower = upper;
         }
         assert_eq!(bucket_bounds(u64::MAX).1, u64::MAX);
@@ -379,14 +394,14 @@ mod tests {
         };
         let records = [
             Record::count(Resolution::Minute, &observation(Some(1_234)), MINUTE_MS),
-            Record::count(Resolution::Day, &observation(None), DAY_MS),
+            Record::count(Resolution::Hour, &observation(None), HOUR_MS),
             Record::Watermark {
                 scope: "s".to_owned(),
                 closed_before_ms: 5 * SECOND_MS,
             },
             Record::Frontier {
-                resolution: Resolution::Day,
-                start_ms: 3 * DAY_MS,
+                resolution: Resolution::Hour,
+                start_ms: 3 * HOUR_MS,
             },
         ];
         for record in records {
