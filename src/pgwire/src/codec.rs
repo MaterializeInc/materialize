@@ -14,14 +14,12 @@
 //!
 //! [1]: https://www.postgresql.org/docs/11/protocol-message-formats.html
 
-use std::mem;
 use std::net::IpAddr;
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, BytesMut};
-use futures::{FutureExt, SinkExt, TryStreamExt, sink};
+use futures::{SinkExt, TryStreamExt, sink};
 use itertools::Itertools;
-use mz_adapter::session::TransactionCode;
 use mz_adapter_types::connection::ConnectionId;
 use mz_ore::future::OreSinkExt;
 use mz_ore::netio::AsyncReady;
@@ -37,14 +35,15 @@ use tracing::trace;
 
 use crate::message::{BackendMessage, BackendMessageKind, SASLServerFinalMessageKinds};
 
-const MAX_IDLE_BUFFER_CAPACITY: usize = 1 << 20;
+const LARGE_BUFFER_CAPACITY: usize = 1 << 20;
 
-/// Replaces `buf` with a fresh buffer of `capacity` bytes if it is empty and holds an allocation
-/// of at least [`MAX_IDLE_BUFFER_CAPACITY`] bytes, so that an idle connection does not keep the
-/// largest message it ever sent or received.
-fn shrink_if_idle(buf: &mut BytesMut, capacity: usize) {
-    if buf.is_empty() && buf.try_reclaim(MAX_IDLE_BUFFER_CAPACITY) {
-        *buf = BytesMut::with_capacity(capacity);
+/// Moves the contents of `buf` into a fresh buffer of `capacity` bytes, if they fit and `buf`
+/// holds an allocation of at least [`LARGE_BUFFER_CAPACITY`] bytes.
+fn release_if_large(buf: &mut BytesMut, capacity: usize) {
+    if buf.len() <= capacity && buf.try_reclaim(LARGE_BUFFER_CAPACITY) {
+        let mut fresh = BytesMut::with_capacity(capacity);
+        fresh.extend_from_slice(buf);
+        *buf = fresh;
     }
 }
 
@@ -54,7 +53,6 @@ pub struct FramedConn<A> {
     peer_addr: Option<IpAddr>,
     inner: sink::Buffer<Framed<Conn<A>, Codec>, BackendMessage>,
     initial_buffer_capacity: usize,
-    went_idle: bool,
 }
 
 impl<A> FramedConn<A>
@@ -76,7 +74,6 @@ where
             peer_addr,
             initial_buffer_capacity: framed.read_buffer().capacity(),
             inner: framed.buffer(32),
-            went_idle: false,
         }
     }
 
@@ -86,11 +83,6 @@ where
     /// terminates the stream, returns `None`. Returns an error if the client
     /// sends a malformed message or if the connection underlying is broken.
     ///
-    /// If the client has sent nothing since `ReadyForQuery` outside a transaction, first releases
-    /// large buffers left over from the transaction. Releasing them any earlier would make every
-    /// batch of a running query, every page of a portal fetched across `Sync`, or every response
-    /// to pipelined queries regrow them.
-    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. The returned future only holds onto a
@@ -99,24 +91,7 @@ where
     ///
     /// <https://docs.rs/tokio-stream/latest/tokio_stream/trait.StreamExt.html#cancel-safety-1>
     pub async fn recv(&mut self) -> Result<Option<FrontendMessage>, io::Error> {
-        let mut ready = None;
-        if mem::take(&mut self.went_idle) {
-            ready = self.inner.try_next().now_or_never();
-            let capacity = self.initial_buffer_capacity;
-            let framed = self.inner.get_mut();
-            // The decoder consumes a frame's header and reserves its body before the body arrives.
-            if ready.is_none()
-                && framed.read_buffer().is_empty()
-                && matches!(framed.codec().decode_state, DecodeState::Head)
-            {
-                shrink_if_idle(framed.read_buffer_mut(), capacity);
-                shrink_if_idle(framed.write_buffer_mut(), capacity);
-            }
-        }
-        let message = match ready {
-            Some(message) => message?,
-            None => self.inner.try_next().await?,
-        };
+        let message = self.inner.try_next().await?;
         match &message {
             Some(message) => trace!("cid={} recv_name={}", self.conn_id, message.name()),
             None => trace!("cid={} recv=<eof>", self.conn_id),
@@ -142,12 +117,6 @@ where
             self.conn_id,
             BackendMessageKind::from(&message)
         );
-        if matches!(
-            message,
-            BackendMessage::ReadyForQuery(TransactionCode::Idle)
-        ) {
-            self.went_idle = true;
-        }
         self.inner.enqueue(message).await
     }
 
@@ -172,6 +141,24 @@ where
     /// Flushes all outstanding messages.
     pub async fn flush(&mut self) -> Result<(), io::Error> {
         self.inner.flush().await
+    }
+
+    /// Replaces the read buffer and the write buffer with a fresh buffer of `Framed`'s initial
+    /// capacity each, if the buffer holds an allocation of at least [`LARGE_BUFFER_CAPACITY`]
+    /// bytes and its contents fit the fresh one. Unread and unsent bytes carry over.
+    ///
+    /// `Framed` never shrinks its buffers, so without this a connection keeps the largest
+    /// message it ever received or sent until it closes. The next large message regrows a
+    /// released buffer, so calling this between the messages of a response makes every large
+    /// row regrow the write buffer.
+    pub fn release_large_buffers(&mut self) {
+        let capacity = self.initial_buffer_capacity;
+        let framed = self.inner.get_mut();
+        // The decoder consumes a frame's header and reserves its body before the body arrives.
+        if matches!(framed.codec().decode_state, DecodeState::Head) {
+            release_if_large(framed.read_buffer_mut(), capacity);
+        }
+        release_if_large(framed.write_buffer_mut(), capacity);
     }
 
     /// Injects state that affects how certain backend messages are encoded.
@@ -972,7 +959,8 @@ fn decode_copy_fail(mut buf: Cursor) -> Result<FrontendMessage, io::Error> {
 
 #[cfg(test)]
 mod test {
-    use tokio::io::{AsyncWriteExt, DuplexStream};
+    use futures::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
 
@@ -985,20 +973,12 @@ mod test {
         msg
     }
 
-    async fn ready(conn: &mut FramedConn<DuplexStream>, code: TransactionCode) {
-        conn.send(BackendMessage::ReadyForQuery(code))
-            .await
-            .unwrap();
-        conn.flush().await.unwrap();
-    }
-
     /// Returns a client and a connection whose read and write buffers each grew past 2 MiB
     /// serving a query.
     async fn conn_after_large_query() -> (DuplexStream, FramedConn<DuplexStream>) {
         let (mut client, server) = tokio::io::duplex(4 << 20);
         let mut conn = FramedConn::new(ConnectionId::Static(1), None, Conn::Unencrypted(server));
         conn.allow_post_auth_frames();
-        ready(&mut conn, TransactionCode::Idle).await;
         client
             .write_all(&query(&"x".repeat(2 << 20)))
             .await
@@ -1014,53 +994,98 @@ mod test {
 
     /// Returns whether the read and write buffers hold large allocations.
     ///
-    /// NOTE: `try_reclaim` moves a buffer's start, which changes what a later shrink sees, so
-    /// call this once per connection, after everything it checks.
+    /// NOTE: The probe reclaims both buffers, which would hide a release that fails to. Call it
+    /// only after the release under test.
     fn large_allocations(conn: &mut FramedConn<DuplexStream>) -> (bool, bool) {
         let framed = conn.inner.get_mut();
         (
-            framed
-                .read_buffer_mut()
-                .try_reclaim(MAX_IDLE_BUFFER_CAPACITY),
-            framed
-                .write_buffer_mut()
-                .try_reclaim(MAX_IDLE_BUFFER_CAPACITY),
+            framed.read_buffer_mut().try_reclaim(LARGE_BUFFER_CAPACITY),
+            framed.write_buffer_mut().try_reclaim(LARGE_BUFFER_CAPACITY),
         )
     }
 
     #[mz_ore::test(tokio::test)]
-    async fn test_idle_connection_drops_large_buffers() {
+    async fn test_release_drops_large_buffers() {
         let (_client, mut conn) = conn_after_large_query().await;
-        ready(&mut conn, TransactionCode::Idle).await;
-        assert!(conn.recv().now_or_never().is_none());
+        assert_eq!(large_allocations(&mut conn), (true, true));
+        let (_client, mut conn) = conn_after_large_query().await;
+        conn.release_large_buffers();
         assert_eq!(large_allocations(&mut conn), (false, false));
     }
 
     #[mz_ore::test(tokio::test)]
-    async fn test_open_transaction_keeps_large_buffers() {
-        let (_client, mut conn) = conn_after_large_query().await;
-        ready(&mut conn, TransactionCode::InTransaction).await;
-        assert!(conn.recv().now_or_never().is_none());
-        assert_eq!(large_allocations(&mut conn), (true, true));
+    async fn test_release_drops_read_buffer_with_queued_flush() {
+        // For example, psycopg ends a pipeline with `Sync` and then `Flush`. Nothing answers the
+        // `Flush` with a `ReadyForQuery`, so the release at the `Sync` is the last one.
+        let (mut client, mut conn) = conn_after_large_query().await;
+        client.write_all(b"S\0\0\0\x04H\0\0\0\x04").await.unwrap();
+        let received = conn.recv().await.unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Sync)));
+        conn.release_large_buffers();
+        let received = conn.recv().now_or_never().expect("queued").unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Flush)));
+        assert_eq!(large_allocations(&mut conn), (false, false));
     }
 
     #[mz_ore::test(tokio::test)]
-    async fn test_arriving_request_keeps_large_buffers() {
+    async fn test_release_keeps_arriving_request() {
         let msg = query("SELECT 1");
-        // The decoder still waits for the header, or has consumed it and waits for the body.
-        for split in [3, 5] {
+        // (bytes that arrive before the release, whether the read buffer stays large)
+        let cases = [
+            // Part of the header, which moves to the fresh buffer.
+            (3, false),
+            // The decoder has consumed the header and reserved the body.
+            (5, true),
+        ];
+        for (split, read_large) in cases {
             let (mut client, mut conn) = conn_after_large_query().await;
-            ready(&mut conn, TransactionCode::Idle).await;
             client.write_all(&msg[..split]).await.unwrap();
             assert!(conn.recv().now_or_never().is_none());
+            conn.release_large_buffers();
             client.write_all(&msg[split..]).await.unwrap();
             let received = conn.recv().await.unwrap();
             assert!(matches!(received, Some(FrontendMessage::Query { sql }) if sql == "SELECT 1"));
             assert_eq!(
                 large_allocations(&mut conn),
-                (true, true),
+                (read_large, false),
                 "split at {split}"
             );
         }
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_release_keeps_queued_large_request() {
+        let (mut client, mut conn) = conn_after_large_query().await;
+        // Decoding the first request reclaims the allocation, so the read that completes it also
+        // takes in all of the second, which is more than a fresh buffer holds.
+        let mut requests = query(&"x".repeat(10_000));
+        requests.extend_from_slice(&query(&"y".repeat(100_000)));
+        client.write_all(&requests).await.unwrap();
+        let received = conn.recv().await.unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Query { .. })));
+        conn.release_large_buffers();
+        let received = conn.recv().now_or_never().expect("queued").unwrap();
+        assert!(matches!(received, Some(FrontendMessage::Query { sql }) if sql.len() == 100_000));
+        assert_eq!(large_allocations(&mut conn), (true, false));
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn test_release_keeps_unflushed_messages() {
+        let (mut client, mut conn) = conn_after_large_query().await;
+        let mut sink = vec![0; 1 << 20];
+        while let Some(n) = client.read(&mut sink).now_or_never() {
+            assert!(n.unwrap() > 0);
+        }
+        // Queueing the second message encodes the first into the write buffer.
+        conn.send(BackendMessage::ParseComplete).await.unwrap();
+        conn.send(BackendMessage::BindComplete).await.unwrap();
+        conn.release_large_buffers();
+        conn.flush().await.unwrap();
+        let n = client
+            .read(&mut sink)
+            .now_or_never()
+            .expect("flushed")
+            .unwrap();
+        assert_eq!(&sink[..n], b"1\0\0\0\x042\0\0\0\x04");
     }
 }
