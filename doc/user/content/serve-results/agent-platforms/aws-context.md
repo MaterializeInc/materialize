@@ -447,8 +447,7 @@ instructions.
 
 - AWS Context only describes these views. Its own query features,
   `ExecuteSql` and agentic retrieval, cannot read them, so the agent must
-  query through the `materialize-agent` MCP server. The table descriptions and
-  the skill say so.
+  query through the `materialize-agent` MCP server.
 - Materialize controls data access, through the grants on the service
   account. AWS Context controls metadata access: anyone who can read the agent
   context sees every registered view's name, comments and columns.
