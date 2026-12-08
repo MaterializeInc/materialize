@@ -29,6 +29,8 @@ size](/sql/create-cluster/#available-sizes). A sink keeps up when it finishes
 each commit before the next commit interval ends. A sink that falls behind
 loses no data, but its lag and memory use grow until the load drops.
 
+![Bar chart of the highest write rate one Iceberg sink kept up with, by sink cluster size. Throughput rises from 2.1 MB/s on 25cc to 163.5 MB/s (1.81M rows per second) on 1600cc. Dashed outlines show the rate at which each size fell behind.](/images/export-data/iceberg-sink-throughput.svg)
+
 | Sink cluster | CPUs | Rows per second kept up | MB/s | MB/s per CPU | Fell behind at |
 |--------------|------|-------------------------|------|--------------|----------------|
 | `25cc`       | 0.5  | 38,600 [^1]             | 2.1  | 4.2          | Not reached    |
