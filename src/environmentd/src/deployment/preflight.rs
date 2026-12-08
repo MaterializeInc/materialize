@@ -41,6 +41,7 @@ pub struct CatchupConfig {
     pub deploy_generation: u64,
     pub deployment_state: DeploymentState,
     pub catalog_metrics: Arc<Metrics>,
+    pub skip_audit_log_parts: bool,
     pub caught_up_max_wait: Duration,
     pub ddl_check_interval: Duration,
     pub panic_after_timeout: bool,
@@ -102,6 +103,7 @@ pub fn spawn_catchup(
         deploy_generation,
         deployment_state,
         catalog_metrics,
+        skip_audit_log_parts,
         caught_up_max_wait,
         ddl_check_interval,
         panic_after_timeout,
@@ -165,6 +167,7 @@ pub fn spawn_catchup(
                             environment_id.clone(),
                             deploy_generation,
                             Arc::clone(&catalog_metrics),
+                            skip_audit_log_parts,
                             bootstrap_args.clone(),
                             &initial_user_items,
                             &initial_user_replicas,
@@ -183,6 +186,7 @@ pub fn spawn_catchup(
                     environment_id.clone(),
                     deploy_generation,
                     Arc::clone(&catalog_metrics),
+                    skip_audit_log_parts,
                     bootstrap_args.clone(),
                     &initial_user_items,
                     &initial_user_replicas,
@@ -219,6 +223,7 @@ pub fn spawn_catchup(
             &environment_id,
             deploy_generation,
             Arc::clone(&catalog_metrics),
+            skip_audit_log_parts,
         )
         .await;
 
@@ -238,6 +243,7 @@ async fn openable_catalog(
     environment_id: &EnvironmentId,
     deploy_generation: u64,
     catalog_metrics: Arc<Metrics>,
+    skip_audit_log_parts: bool,
 ) -> Box<dyn OpenableDurableCatalogState> {
     mz_catalog::durable::persist_backed_catalog_state(
         persist_client,
@@ -245,6 +251,11 @@ async fn openable_catalog(
         BUILD_INFO.semver_version(),
         Some(deploy_generation),
         catalog_metrics,
+        if skip_audit_log_parts {
+            mz_catalog::durable::AuditLogParts::Skip
+        } else {
+            mz_catalog::durable::AuditLogParts::Fetch
+        },
     )
     .await
     .expect("incompatible catalog/persist version")
@@ -258,6 +269,7 @@ async fn check_ddl_changes(
     environment_id: EnvironmentId,
     deploy_generation: u64,
     catalog_metrics: Arc<Metrics>,
+    skip_audit_log_parts: bool,
     bootstrap_args: BootstrapArgs,
     initial_user_items: &BTreeSet<CatalogItemId>,
     initial_user_replicas: &BTreeSet<ReplicaId>,
@@ -267,6 +279,7 @@ async fn check_ddl_changes(
         &environment_id,
         deploy_generation,
         catalog_metrics,
+        skip_audit_log_parts,
     )
     .await;
 
@@ -456,6 +469,7 @@ mod tests {
             deploy_generation: 1,
             deployment_state,
             catalog_metrics: metrics,
+            skip_audit_log_parts: true,
             caught_up_max_wait: Duration::from_secs(1),
             ddl_check_interval: Duration::from_millis(10),
             panic_after_timeout: false,

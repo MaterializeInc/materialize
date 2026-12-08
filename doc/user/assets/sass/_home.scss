@@ -124,10 +124,6 @@
 .content.content--home {
     flex: 4;
     max-width: 1120px;
-
-    p {
-        max-width: 72ch;
-    }
 }
 
 // Proof panels use two type sizes: --sm for metadata and --base for the rest.
@@ -144,8 +140,6 @@
     }
 
     &__text {
-        max-width: 72ch;
-
         p:first-child {
             margin-top: 0;
         }

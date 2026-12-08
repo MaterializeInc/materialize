@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use mz_adapter_types::compaction::CompactionWindow;
+use mz_catalog_protos::objects::CatalogItemType;
 use mz_pgrepr::oid;
 use mz_repr::adt::mz_acl_item::MzAclItem;
 use mz_repr::namespaces::MZ_INTERNAL_SCHEMA;
@@ -34,6 +35,7 @@ use mz_storage_client::statistics::{MZ_SINK_STATISTICS_RAW_DESC, MZ_SOURCE_STATI
 
 use crate::memory::objects::DataSourceDesc;
 
+use super::builtin::gid_mapping_object_type;
 use super::{
     ANALYTICS_SELECT, BuiltinConnection, BuiltinIndex, BuiltinMaterializedView, BuiltinSource,
     BuiltinTable, BuiltinView, Cardinality, LinkProperties, MONITOR_REDACTED_SELECT,
@@ -1054,11 +1056,11 @@ WHERE data->>'kind' = 'Cluster'
     });
 
 /// PostgreSQL-specific metadata about types that doesn't make sense to expose
-/// in the `mz_types` table as part of our public, stable API.
-pub static MZ_TYPE_PG_METADATA: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+/// in `mz_types` as part of our public, stable API.
+pub static MZ_TYPE_PG_METADATA: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_type_pg_metadata",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_TYPE_PG_METADATA_OID,
+    oid: oid::VIEW_MZ_TYPE_PG_METADATA_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("typinput", SqlScalarType::Oid.nullable(false))
@@ -1071,21 +1073,38 @@ pub static MZ_TYPE_PG_METADATA: LazyLock<BuiltinTable> = LazyLock::new(|| Builti
         .with_column("typlen", SqlScalarType::Int16.nullable(true))
         .finish(),
     column_comments: BTreeMap::new(),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+SELECT m.id, t.typinput, t.typreceive, t.typsend, t.typlen
+FROM mz_internal.mz_builtin_types t
+JOIN mz_internal.mz_builtin_object_mappings m
+    ON m.schema_name = t.schema_name AND m.name = t.name AND m.object_type = {object_type}
+WHERE t.typinput IS NOT NULL AND t.typreceive IS NOT NULL AND t.typsend IS NOT NULL",
+            object_type = gid_mapping_object_type(CatalogItemType::Type),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: None,
 });
-pub static MZ_AGGREGATES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_AGGREGATES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_aggregates",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_AGGREGATES_OID,
+    oid: oid::VIEW_MZ_AGGREGATES_OID,
     desc: RelationDesc::builder()
         .with_column("oid", SqlScalarType::Oid.nullable(false))
         .with_column("agg_kind", SqlScalarType::String.nullable(false))
         .with_column("agg_num_direct_args", SqlScalarType::Int16.nullable(false))
+        .with_key(vec![0])
         .finish(),
     column_comments: BTreeMap::new(),
-    is_retained_metrics_object: false,
+    // TODO(database-issues#1064): Support ordered-set aggregate functions,
+    // which have an agg_kind of 'o' and direct arguments.
+    sql: "
+SELECT oid, 'n' AS agg_kind, 0::int2 AS agg_num_direct_args
+FROM mz_internal.mz_builtin_functions
+WHERE kind = 'aggregate'",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "aggregate",
@@ -1861,27 +1880,31 @@ pub static MZ_STATEMENT_EXECUTION_HISTORY_REDACTED: LazyLock<BuiltinView> = Lazy
         .with_column("result_size", SqlScalarType::Int64.nullable(true))
         .with_column("rows_returned", SqlScalarType::Int64.nullable(true))
         .with_column("execution_strategy", SqlScalarType::String.nullable(true))
+        .with_column("throttled_count", SqlScalarType::UInt64.nullable(true))
         .finish(),
     column_comments: BTreeMap::new(),
     sql: "
 SELECT id, prepared_statement_id, sample_rate, cluster_id, application_name,
 cluster_name, database_name, search_path, transaction_isolation, execution_timestamp, transaction_id,
 transient_index_id, mz_version, began_at, finished_at, finished_status,
-result_size, rows_returned, execution_strategy
+result_size, rows_returned, execution_strategy, throttled_count
 FROM mz_internal.mz_statement_execution_history",
     access: vec![SUPPORT_SELECT, ANALYTICS_SELECT, MONITOR_REDACTED_SELECT, MONITOR_SELECT],
     ontology: None,
 }
 });
 
-pub static MZ_PREPARED_STATEMENT_HISTORY: LazyLock<BuiltinSource> =
-    LazyLock::new(|| BuiltinSource {
+pub static MZ_PREPARED_STATEMENT_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| {
+    BuiltinSource {
         name: "mz_prepared_statement_history",
         schema: MZ_INTERNAL_SCHEMA,
         oid: oid::SOURCE_MZ_PREPARED_STATEMENT_HISTORY_OID,
         data_source: IntrospectionType::PreparedStatementHistory.into(),
         desc: MZ_PREPARED_STATEMENT_HISTORY_DESC.clone(),
-        column_comments: BTreeMap::new(),
+        column_comments: BTreeMap::from_iter([(
+            "throttled_count",
+            "No longer written. `NULL` for prepared statements logged by this version or later, older rows keep the count recorded when they were logged. Throttled executions are counted in `mz_internal.mz_statement_execution_history.throttled_count`.",
+        )]),
         is_retained_metrics_object: false,
         access: vec![
             SUPPORT_SELECT,
@@ -1890,7 +1913,8 @@ pub static MZ_PREPARED_STATEMENT_HISTORY: LazyLock<BuiltinSource> =
             MONITOR_SELECT,
         ],
         ontology: None,
-    });
+    }
+});
 
 pub static MZ_SQL_TEXT: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
     name: "mz_sql_text",
@@ -2065,7 +2089,8 @@ SELECT mseh.id AS execution_id, sample_rate, cluster_id, application_name, clust
 transaction_isolation, execution_timestamp, transient_index_id, params, mz_version, began_at, finished_at, finished_status,
 error_message, result_size, rows_returned, execution_strategy, transaction_id,
 mpsh.id AS prepared_statement_id, sql_hash, mpsh.name AS prepared_statement_name,
-mpsh.session_id, prepared_at, statement_type, throttled_count,
+mpsh.session_id, prepared_at, statement_type,
+COALESCE(mseh.throttled_count, mpsh.throttled_count, 0::uint8) AS throttled_count,
 connected_at, initial_application_name, authenticated_user
 FROM mz_internal.mz_statement_execution_history mseh,
      mz_internal.mz_prepared_statement_history mpsh,

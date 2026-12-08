@@ -200,17 +200,17 @@ def nightly_steps_with_changed_tests() -> list[str]:
     template = "ci/nightly/pipeline.template.yml"
     repo = mzbuild.Repository(Path("."))
     with open(template) as f:
-        # Left out: steps limited to opted-in branches, disabled steps, and
-        # steps using shared external resources or real AWS resources, which a
-        # cancelled build can leak.
+        # Left out: disabled steps and steps limited to main and release
+        # branches, such as the paid Antithesis run. A step that a branch name
+        # opts into, such as with `*terraform*`, is opted into by a change to
+        # its test code too.
         candidates = {
             step["id"]: step
             for step in steps(yaml.safe_load(f))
             if "id" in step
-            and not {"branches", "skip", "concurrency_group"} & step.keys()
-            and not any(
-                "./ci/plugins/scratch-aws-access" in plugin
-                for plugin in step.get("plugins", [])
+            and "skip" not in step
+            and not (
+                "branches" in step and set(step["branches"].split()) <= {"main", "v*.*"}
             )
         }
     compositions = {
@@ -1260,6 +1260,10 @@ def trim_test_selection_name(pipeline: Any, steps_to_run: set[str]) -> None:
             and not step.get("async")
         ):
             step["skip"] = True
+        elif ident in steps_to_run:
+            # A selected step runs on any branch, including the `-auto` branch
+            # of a PR's Nightly build.
+            step.pop("branches", None)
 
 
 def skip_all_steps(pipeline: Any) -> None:

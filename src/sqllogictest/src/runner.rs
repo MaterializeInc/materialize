@@ -1300,6 +1300,7 @@ impl<'a> RunnerInner<'a> {
         let catalog_config = CatalogConfig {
             persist_clients: Arc::clone(&persist_clients),
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
+            skip_audit_log_parts: true,
         };
         let system_dyncfgs = Arc::clone(&persist_clients.cfg().configs);
         let server_config = mz_environmentd::Config {
@@ -1421,7 +1422,8 @@ impl<'a> RunnerInner<'a> {
         let (password_server_addr_tx, password_server_addr_rx) = oneshot::channel();
         let (internal_http_server_addr_tx, internal_http_server_addr_rx) = oneshot::channel();
         let (shutdown_trigger, shutdown_trigger_rx) = trigger::channel();
-        let server_thread = thread::spawn(|| {
+        let persist_clients = Arc::clone(&server_config.controller.persist_clients);
+        let server_thread = thread::spawn(move || {
             let runtime = match Runtime::new() {
                 Ok(runtime) => runtime,
                 Err(e) => {
@@ -1453,6 +1455,13 @@ impl<'a> RunnerInner<'a> {
                 .send(server.http_listener_handles["internal"].local_addr)
                 .expect("receiver should not drop first");
             runtime.block_on(shutdown_trigger_rx);
+            drop(server);
+            drop(runtime);
+            // Dropping persist's isolated runtime doesn't wait for its threads, which can then
+            // still be opening TLS connections to the metadata store when libc's `exit` runs
+            // AWS-LC's destructors. That currently aborts the process, but might change in the
+            // future, see https://github.com/aws/aws-lc/issues/3818
+            persist_clients.shutdown_isolated_runtime(Duration::from_secs(10));
         });
         let server_addr = server_addr_rx.await??;
         let internal_server_addr = internal_server_addr_rx.await?;

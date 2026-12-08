@@ -54,6 +54,10 @@ export type UpdateObjectExplorerStateAction = {
   payload: Partial<ObjectExplorerState>;
 };
 
+export type ClearNavigateToAction = {
+  type: "clearNavigateTo";
+};
+
 export type SetNodeExpandedAction = {
   type: "setNodeExpanded";
   setCallback: (prev: boolean) => boolean;
@@ -96,6 +100,7 @@ export function objectExplorerReducer(
   action:
     | UpdateObjectTypeFilterAction
     | UpdateObjectExplorerStateAction
+    | ClearNavigateToAction
     | SetNodeExpandedAction,
 ): ObjectExplorerState {
   switch (action.type) {
@@ -111,6 +116,9 @@ export function objectExplorerReducer(
         ...state,
         ...action.payload,
       });
+    }
+    case "clearNavigateTo": {
+      return { ...state, navigateTo: undefined };
     }
     case "setNodeExpanded": {
       const newExpandedSet = new Set(state.expandedNodes.keys());
@@ -143,11 +151,11 @@ export function objectExplorerReducer(
       } else {
         newExpandedSet.delete(action.key);
       }
-      return buildTreeWithFilters({
+      return {
         ...state,
         expandedNodes: newExpandedSet,
         navigateTo,
-      });
+      };
     }
   }
 }

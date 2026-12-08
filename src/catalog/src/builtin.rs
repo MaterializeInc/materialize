@@ -1211,20 +1211,20 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::MaterializedView(&MZ_KAFKA_SOURCE_TABLES),
         Builtin::MaterializedView(&MZ_SINKS),
         Builtin::MaterializedView(&MZ_VIEWS),
-        Builtin::Table(&MZ_TYPES),
-        Builtin::Table(&MZ_TYPE_PG_METADATA),
-        Builtin::Table(&MZ_ARRAY_TYPES),
-        Builtin::Table(&MZ_BASE_TYPES),
-        Builtin::Table(&MZ_LIST_TYPES),
-        Builtin::Table(&MZ_MAP_TYPES),
+        Builtin::View(&MZ_TYPES),
+        Builtin::View(&MZ_TYPE_PG_METADATA),
+        Builtin::View(&MZ_ARRAY_TYPES),
+        Builtin::View(&MZ_BASE_TYPES),
+        Builtin::View(&MZ_LIST_TYPES),
+        Builtin::View(&MZ_MAP_TYPES),
         Builtin::MaterializedView(&MZ_ROLES),
         Builtin::Table(&MZ_ROLE_AUTH),
         Builtin::MaterializedView(&MZ_ROLE_MEMBERS),
         Builtin::MaterializedView(&MZ_ROLE_PARAMETERS),
-        Builtin::Table(&MZ_PSEUDO_TYPES),
-        Builtin::Table(&MZ_FUNCTIONS),
-        Builtin::Table(&MZ_OPERATORS),
-        Builtin::Table(&MZ_AGGREGATES),
+        Builtin::View(&MZ_PSEUDO_TYPES),
+        Builtin::View(&MZ_FUNCTIONS),
+        Builtin::View(&MZ_OPERATORS),
+        Builtin::View(&MZ_AGGREGATES),
         Builtin::Table(&MZ_CLUSTER_REPLICA_SIZES),
         Builtin::Table(&MZ_CLUSTER_REPLICA_SIZE_INTERNAL),
         Builtin::MaterializedView(&MZ_CLUSTERS),
@@ -1539,6 +1539,8 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
         Builtin::Index(&MZ_CONNECTIONS_IND),
         Builtin::Index(&MZ_TABLES_IND),
         Builtin::Index(&MZ_TYPES_IND),
+        Builtin::Index(&MZ_FUNCTIONS_IND),
+        Builtin::Index(&MZ_OPERATORS_IND),
         Builtin::Index(&MZ_OBJECTS_IND),
         Builtin::Index(&MZ_COLUMNS_IND),
         Builtin::Index(&MZ_SECRETS_IND),
@@ -1572,7 +1574,8 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
     // themselves. The real ones are built below.
     {
         let ontology_preview = ontology::generate_views(&builtin_items);
-        let builtin_reporter_preview: Vec<_> = builtin::builtins(&builtin_items).collect();
+        let builtin_reporter_preview: Vec<_> =
+            builtin::builtins(&builtin_types, &builtin_funcs, &builtin_items).collect();
         let generator_input: Vec<_> = builtin_types
             .iter()
             .chain(builtin_funcs.iter())
@@ -1599,7 +1602,8 @@ pub static BUILTINS_STATIC: LazyLock<Vec<Builtin<NameReference>>> = LazyLock::ne
 
     // Generate builtin relations reporting builtin objects last, since they need a complete view
     // of all other builtins.
-    let mut builtin_builtins = builtin::builtins(&builtin_items).collect();
+    let mut builtin_builtins =
+        builtin::builtins(&builtin_types, &builtin_funcs, &builtin_items).collect();
 
     // Construct the full list of builtins, retaining dependency order.
     let mut builtins = Vec::new();

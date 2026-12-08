@@ -303,6 +303,19 @@ contains: could not evaluate secret value
 > SELECT error_message FROM mz_internal.mz_recent_activity_log WHERE statement_type = 'create_secret' AND finished_status = 'error';
 "<error redacted for secret statement>"
 
+# Test that role passwords are redacted.
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM SET enable_password_auth = true
+
+> CREATE ROLE password_role PASSWORD 'S3cret_pw'
+
+> ALTER ROLE password_role WITH PASSWORD 'An0ther_pw'
+
+> SELECT sql FROM mz_internal.mz_recent_activity_log WHERE statement_type IN ('create_role', 'alter_role') AND sql LIKE '%password_role%';
+"ALTER ROLE password_role PASSWORD '<REDACTED>'"
+"CREATE ROLE password_role PASSWORD '<REDACTED>'"
+
 # Test that UPDATE redacts values.
 
 > RESET cluster

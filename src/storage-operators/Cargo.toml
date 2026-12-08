@@ -44,6 +44,7 @@ parquet.workspace = true
 reqwest.workspace = true
 sentry.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 smallvec = { workspace = true, features = ["union"] }
 timely.workspace = true
 thiserror.workspace = true

@@ -10,11 +10,13 @@
 //! Async runtime extensions.
 
 use std::future::Future;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use mz_ore::metrics::{MetricsRegistry, register_runtime_metrics};
 use mz_ore::task::{JoinHandle, RuntimeExt};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 
 /// A reasonable number of threads to use in tests: enough to reproduce nontrivial
 /// orderings if necessary and avoid blocking, but not too many.
@@ -43,7 +45,8 @@ pub const TEST_THREADS: usize = 4;
 /// [1]: <https://github.com/MaterializeInc/materialize/pull/13955>
 #[derive(Debug)]
 pub struct IsolatedRuntime {
-    inner: Option<Runtime>,
+    handle: Option<Handle>,
+    runtime: Mutex<Option<Runtime>>,
 }
 
 impl IsolatedRuntime {
@@ -66,7 +69,8 @@ impl IsolatedRuntime {
             .expect("known to be valid");
         register_runtime_metrics("persist", runtime.metrics(), metrics);
         IsolatedRuntime {
-            inner: Some(runtime),
+            handle: Some(runtime.handle().clone()),
+            runtime: Mutex::new(Some(runtime)),
         }
     }
 
@@ -81,7 +85,10 @@ impl IsolatedRuntime {
     /// This is useful for simulation tests where we don't want to spawn additional threads and/or
     /// tokio runtimes.
     pub fn new_disabled() -> Self {
-        IsolatedRuntime { inner: None }
+        IsolatedRuntime {
+            handle: None,
+            runtime: Mutex::new(None),
+        }
     }
 
     /// Spawns a task onto this runtime.
@@ -95,10 +102,22 @@ impl IsolatedRuntime {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        if let Some(runtime) = &self.inner {
-            runtime.spawn_named(name, fut)
+        if let Some(handle) = &self.handle {
+            handle.spawn_named(name, fut)
         } else {
             mz_ore::task::spawn(name, fut)
+        }
+    }
+
+    /// Shuts down the runtime and waits up to `timeout` for its threads to
+    /// exit.
+    ///
+    /// Unfinished tasks and tasks spawned afterwards are dropped, so awaiting
+    /// them never returns. Panics when called from an asynchronous context.
+    pub fn shutdown_timeout(&self, timeout: Duration) {
+        let runtime = self.runtime.lock().expect("lock poisoned").take();
+        if let Some(runtime) = runtime {
+            runtime.shutdown_timeout(timeout);
         }
     }
 }
@@ -108,7 +127,7 @@ impl Drop for IsolatedRuntime {
         // We don't need to worry about `shutdown_background` leaking
         // blocking tasks (i.e., tasks spawned with `spawn_blocking`) because
         // the `IsolatedRuntime` wrapper prevents access to `spawn_blocking`.
-        if let Some(runtime) = self.inner.take() {
+        if let Some(runtime) = self.runtime.get_mut().expect("lock poisoned").take() {
             runtime.shutdown_background();
         }
     }

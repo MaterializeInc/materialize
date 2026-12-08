@@ -2168,7 +2168,11 @@ where
         self.send_parameter_statuses(reverted_parameters).await?;
         let txn_state = self.adapter_client.session().transaction().into();
         self.send(BackendMessage::ReadyForQuery(txn_state)).await?;
-        self.flush().await
+        let state = self.flush().await?;
+        // The connection may now sit unused in a pool, so give back buffers that grew for a large
+        // message. The next statement that needs one pays to regrow it.
+        self.conn.release_large_buffers();
+        Ok(state)
     }
 
     #[allow(clippy::too_many_arguments)]
