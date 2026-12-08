@@ -81,8 +81,8 @@ starts.
   and loading items into the in-memory catalog (17.9s in env A).
 * A check on every production boot, left as a follow-up. Soft assertions are
   off in production, so a boot does not verify its skip. Each release candidate
-  checks every catalog (see the release gate under Testing), but not the parts
-  written after that check. A follow-up can compare a sample of boots against a
+  checks every Cloud catalog (see the release gate under Testing), but not
+  self-managed catalogs or the parts written after that check. A follow-up can compare a sample of boots against a
   full snapshot, as `persist_stats_audit_percent` does for filter pushdown.
 
 ## Solution Proposal
@@ -252,7 +252,7 @@ their snapshot.
   updates`.
 * Release gate: the release process already runs `catalog-debug upgrade-check`
   against every staging and production environment for each release
-  candidate. `upgrade-check` passes `SkipAndVerify`, so it compares each
+  candidate. Self-managed upgrades don't run it. `upgrade-check` passes `SkipAndVerify`, so it compares each
   catalog's skipped snapshot with a full one and fails on any difference. Its
   `catalog init: snapshot complete` line shows how many audit-log updates each
   catalog skipped. The benchmark uses synthetic data, so it cannot show that
