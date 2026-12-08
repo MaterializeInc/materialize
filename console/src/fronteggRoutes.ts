@@ -22,6 +22,11 @@ export function getIsFronteggRoute(pathname: string) {
 /**
  * Routes that Frontegg's login box leaves out when it decides whether a
  * post-sign-in redirect is to one of its own pages.
+ *
+ * This mirrors the login box's `onRedirectTo` as of Frontegg 7.138.0. That
+ * code isn't in any npm package: `@frontegg/js` loads it at runtime from
+ * `assets.frontegg.com/admin-box/<version>/login-box/`. Re-check this list
+ * and `isFronteggAuthRoutePrefix` when upgrading Frontegg.
  */
 const ROUTES_SKIPPED_BY_LOGIN_BOX: ReadonlySet<string> = new Set([
   "authenticatedUrl",
