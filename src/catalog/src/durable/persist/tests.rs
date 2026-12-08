@@ -338,9 +338,12 @@ fn test_verify_skipped_parts() {
     .expect("only audit log updates were skipped");
     let err =
         verify_skipped_parts(&[], [update(setting_kind())]).expect_err("a setting was skipped");
-    assert!(err.to_string().contains("missing"), "{err}");
+    assert!(err.to_string().contains(r#"missing [("Setting""#), "{err}");
     let err = verify_skipped_parts(&fetched, []).expect_err("a setting was added");
-    assert!(err.to_string().contains("unexpected"), "{err}");
+    assert!(
+        err.to_string().contains(r#"unexpected [("Setting""#),
+        "{err}"
+    );
 }
 
 fn part_stats(rows: &[SourceData]) -> PartStats {

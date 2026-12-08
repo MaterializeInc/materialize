@@ -1006,7 +1006,6 @@ impl UnopenedPersistCatalogState {
     ///
     /// All usages of the persist catalog must go through this function. That includes the
     /// catalog-debug tool, the adapter's catalog, etc.
-    ///
     #[mz_ore::instrument]
     pub(crate) async fn new(
         persist_client: PersistClient,
@@ -2167,8 +2166,15 @@ fn verify_skipped_parts(
         .filter(|(kind, _, _)| !kind.is_audit_log())
         .cloned()
         .collect();
-    let missing: Vec<_> = full.difference(&fetched).collect();
-    let unexpected: Vec<_> = fetched.difference(&full).collect();
+    // With soft assertions off, the updates print redacted, but their kinds don't.
+    let missing: Vec<_> = full
+        .difference(&fetched)
+        .map(|update| (update.0.kind(), update))
+        .collect();
+    let unexpected: Vec<_> = fetched
+        .difference(&full)
+        .map(|update| (update.0.kind(), update))
+        .collect();
     if missing.is_empty() && unexpected.is_empty() {
         Ok(())
     } else {

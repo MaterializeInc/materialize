@@ -276,7 +276,6 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         Action::UpgradeCheck {
             secrets,
             cluster_replica_sizes,
-            ..
         } => {
             let cluster_replica_sizes =
                 ClusterReplicaSizeMap::parse_from_str(&cluster_replica_sizes, false)
