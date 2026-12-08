@@ -699,6 +699,67 @@ class CargoPreImage(PreImage):
         return ",".join(flags)
 
 
+def sccache_env(rd: RepositoryDetails) -> dict[str, str]:
+    """Environment that routes rustc through sccache's S3 cache, if any.
+
+    Empty outside the ci-builder, without `SCCACHE_BUCKET`, for tag builds and
+    for the release profile, so a release never links objects that another
+    build wrote to the shared cache.
+    """
+    if (
+        "MZ_DEV_CI_BUILDER" not in os.environ
+        or not os.getenv("SCCACHE_BUCKET")
+        or ui.env_is_truthy("BUILDKITE_TAG")
+        or rd.profile == Profile.RELEASE
+    ):
+        return {}
+    env = {
+        "RUSTC_WRAPPER": "sccache",
+        "SCCACHE_ALLOW_INCREMENTAL": "cache",
+        # With `--network host` the default TCP port is shared by every
+        # container on the agent, so a build could use another checkout's server.
+        "SCCACHE_SERVER_UDS": "/tmp/sccache.sock",
+        # Compile locally if the server can't start, e.g. without bucket access.
+        "SCCACHE_IGNORE_SERVER_IO_ERROR": "1",
+        "CMAKE_C_COMPILER_LAUNCHER": "sccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "sccache",
+    }
+    target = xcompile.target(rd.arch).replace("-", "_")
+    env[f"CFLAGS_{target}"] = "-g1"
+    env[f"CXXFLAGS_{target}"] = "-g1"
+    if int(os.getenv("BUILDKITE_RETRY_COUNT") or "0") > 0:
+        env["SCCACHE_RECACHE"] = "1"
+    return env
+
+
+def remove_incremental_state(rd: RepositoryDetails) -> None:
+    """Delete rustc's incremental state, so that sccache uploads only what a
+    compile from scratch produces.
+
+    A cache miss reuses the local incremental state, and stale state can make
+    rustc produce a bad rlib, which every later build with the same inputs
+    would then fetch.
+    """
+    target = rd.root / "target-xcompile"
+    for path in [*target.glob("*/incremental"), *target.glob("*/*/incremental")]:
+        shutil.rmtree(path)
+
+
+def remove_sccache_cmake_caches(rd: RepositoryDetails) -> None:
+    """Delete the CMake caches of build scripts configured with sccache.
+
+    CMake keeps the compiler launcher of its first configure, so a build without
+    sccache would still compile through it and fail on `CARGO_INCREMENTAL`.
+    """
+    target = rd.root / "target-xcompile"
+    for path in [
+        *target.glob("*/build/*/out/build/CMakeCache.txt"),
+        *target.glob("*/*/build/*/out/build/CMakeCache.txt"),
+    ]:
+        if "COMPILER_LAUNCHER:STRING=sccache" in path.read_text(errors="replace"):
+            path.unlink()
+
+
 class CargoBuild(CargoPreImage):
     """A `PreImage` action that builds a single binary with Cargo.
 
@@ -800,6 +861,7 @@ class CargoBuild(CargoPreImage):
             extra_env = {**extra_env, "AWS_LC_SYS_NO_JITTER_ENTROPY": "1"}
             features = [*(features or []), "mz-ore/antithesis"]
 
+        extra_env = {**extra_env, **sccache_env(rd)}
         cargo_build = rd.build(
             "build", channel=None, rustflags=rustflags, extra_env=extra_env
         )
@@ -859,7 +921,19 @@ class CargoBuild(CargoPreImage):
             rd, list(bins), list(examples), list(features) if features else None
         )
 
-        run_and_detect_retryable_build_failure(cargo_build, cwd=rd.root)
+        sccache = sccache_env(rd)
+        if sccache:
+            remove_incremental_state(rd)
+        else:
+            remove_sccache_cmake_caches(rd)
+        try:
+            run_and_detect_retryable_build_failure(cargo_build, cwd=rd.root)
+        finally:
+            if sccache:
+                ui.section("sccache stats")
+                subprocess.run(
+                    ["sccache", "--show-stats"], env={**os.environ, **sccache}
+                )
 
         # Re-run with JSON-formatted messages and capture the output so we can
         # later analyze the build artifacts in `run`. This should be nearly

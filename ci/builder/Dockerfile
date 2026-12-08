@@ -489,6 +489,18 @@ RUN arch_zizmor=$(echo "$ARCH_GCC" | sed -e "s/amd64/x86_64/") \
     && mv zizmor /usr/local/bin \
     && rm zizmor.tar.gz
 
+# renovate: datasource=github-release-attachments depName=mozilla/sccache
+ARG SCCACHE_AMD64=v0.21.0@178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
+# renovate: datasource=github-release-attachments depName=mozilla/sccache
+ARG SCCACHE_ARM64=v0.21.0@3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918
+
+RUN SCCACHE_VERSION=${SCCACHE_AMD64%@*} \
+    && curl -fsSL https://github.com/mozilla/sccache/releases/download/${SCCACHE_VERSION}/sccache-${SCCACHE_VERSION}-$ARCH_GCC-unknown-linux-musl.tar.gz > sccache.tar.gz \
+    && if [ $ARCH_GCC = x86_64 ]; then echo "${SCCACHE_AMD64#*@} sccache.tar.gz" | sha256sum --check; fi \
+    && if [ $ARCH_GCC = aarch64 ]; then echo "${SCCACHE_ARM64#*@} sccache.tar.gz" | sha256sum --check; fi \
+    && tar -xzf sccache.tar.gz -C /usr/local/bin --strip-components=1 sccache-${SCCACHE_VERSION}-$ARCH_GCC-unknown-linux-musl/sccache \
+    && rm sccache.tar.gz
+
 # Install a pinned libduckdb for libduckdb-sys to link against via
 # `DUCKDB_LIB_DIR`, so builds don't download it. The testdrive image copies it
 # from here (`builder-files` in src/testdrive/ci/mzbuild.yml). The version must
