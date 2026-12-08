@@ -14,6 +14,6 @@ aliases:
 
 Pattern | Description
 --------|------------
-[Live business objects](/fundamentals/architecture-patterns/live-business-objects/) | Turn data siloed across microservices into business objects that Materialize keeps fresh and serves to agents and apps.
+[Live business objects for context layers](/fundamentals/architecture-patterns/live-business-objects/) | Turn data siloed across microservices into business objects that Materialize keeps fresh and serves to agents and apps.
 [Interactive vector search pipelines](/fundamentals/architecture-patterns/search-index/) | Keep a vector or hybrid search index up to date, and re-embed only the documents whose text changed.
 [Query offload](/fundamentals/architecture-patterns/query-offload/) | Move expensive, repeated reads off your primary database and serve them from an index in Materialize.

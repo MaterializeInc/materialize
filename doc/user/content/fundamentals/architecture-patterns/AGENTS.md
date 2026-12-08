@@ -15,7 +15,7 @@ Copy the structure of `live-business-objects.md`:
    pattern does and how Materialize does it, and the example the page uses.
 1. `## Get started` with two tabs, in this order: **Agent prompt**, then
    **Reference repo**. See "The agent prompt" and "The reference repo" below.
-1. `## When to use <pattern>`: three bullets.
+1. `## When to use this pattern`: three bullets.
 1. `## Architecture`: the diagram, then a numbered list with one step per
    stage in the diagram.
 1. One `##` section per step, each with the SQL for that step.

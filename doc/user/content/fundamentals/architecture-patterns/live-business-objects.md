@@ -4,7 +4,7 @@ description: "Turn data siloed across microservices into business objects, such 
 menu:
   main:
     parent: architecture-patterns
-    name: "Live business objects"
+    name: "Live business objects for context layers"
     weight: 5
     identifier: 'architecture-patterns-live-business-objects'
 aliases:
@@ -59,11 +59,12 @@ docker compose up --build
 {{< /tab >}}
 {{< /tabs >}}
 
-## When to use live business objects
+## When to use this pattern
 
 Use this pattern when:
 
-- The data behind one business object lives in several services or databases.
+- The data behind one business object is siloed across microservices, each
+  with its own database.
 - Agents or apps need the whole object, fresh, to decide what to do next.
 - Several teams or agents need the same definition of the object.
 
