@@ -10,11 +10,13 @@
 import {
   chakra,
   FormControl,
+  FormLabel,
   HStack,
   Input,
   ListItem,
   ModalBody,
   ModalContent,
+  SimpleGrid,
   Switch,
   UnorderedList,
   useSteps,
@@ -30,7 +32,6 @@ import {
   FormContainer,
   FormSection,
   FormTopBar,
-  LabeledInput,
   WizardStep,
 } from "~/components/formComponentsV2";
 import { Modal } from "~/components/Modal";
@@ -49,6 +50,13 @@ import {
   useNewByocStackForm,
 } from "./newStackForm";
 import { useCreateByocStack } from "./queries";
+import {
+  MonoInput,
+  SetupContainer,
+  SetupField,
+  SetupStep,
+  SetupSteps,
+} from "./setupComponents";
 
 const STEPS: WizardStep[] = [
   { id: "prerequisites", label: "Prerequisites" },
@@ -121,12 +129,13 @@ const PrerequisitesStep = () => (
 const NameSection = ({ form }: FormProp) => {
   const { formState, register } = form;
   return (
-    <FormSection caption="Step 1" title="Name your stack">
-      <FormControl isInvalid={!!formState.errors.displayName} isRequired>
-        <LabeledInput
+    <SetupStep number={1} title="Name your stack">
+      <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
+        <SetupField
           label="Display name"
           message="How the stack appears in the console."
           error={formState.errors.displayName?.message}
+          isRequired
         >
           <Input
             {...register("displayName", {
@@ -137,15 +146,14 @@ const NameSection = ({ form }: FormProp) => {
             variant={formState.errors.displayName ? "error" : "default"}
             autoFocus
           />
-        </LabeledInput>
-      </FormControl>
-      <FormControl isInvalid={!!formState.errors.namePrefix} isRequired>
-        <LabeledInput
+        </SetupField>
+        <SetupField
           label="Name prefix"
           message="Starts the name of every resource the stack creates in your project."
           error={formState.errors.namePrefix?.message}
+          isRequired
         >
-          <Input
+          <MonoInput
             {...register("namePrefix", {
               required: "Name prefix is required.",
               pattern: {
@@ -157,23 +165,24 @@ const NameSection = ({ form }: FormProp) => {
             placeholder="analytics"
             variant={formState.errors.namePrefix ? "error" : "default"}
           />
-        </LabeledInput>
-      </FormControl>
-    </FormSection>
+        </SetupField>
+      </SimpleGrid>
+    </SetupStep>
   );
 };
 
 const LocationSection = ({ form }: FormProp) => {
   const { formState, register } = form;
   return (
-    <FormSection caption="Step 2" title="Choose where it runs">
-      <FormControl isInvalid={!!formState.errors.projectId} isRequired>
-        <LabeledInput
+    <SetupStep number={2} title="Choose where it runs">
+      <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
+        <SetupField
           label="GCP project ID"
           message="The dedicated project you prepared."
           error={formState.errors.projectId?.message}
+          isRequired
         >
-          <Input
+          <MonoInput
             {...register("projectId", {
               required: "Project ID is required.",
               pattern: {
@@ -185,15 +194,14 @@ const LocationSection = ({ form }: FormProp) => {
             placeholder="analytics-byoc"
             variant={formState.errors.projectId ? "error" : "default"}
           />
-        </LabeledInput>
-      </FormControl>
-      <FormControl isInvalid={!!formState.errors.region} isRequired>
-        <LabeledInput
+        </SetupField>
+        <SetupField
           label="Region"
           message="The GCP region to deploy the stack in."
           error={formState.errors.region?.message}
+          isRequired
         >
-          <Input
+          <MonoInput
             {...register("region", {
               required: "Region is required.",
               pattern: {
@@ -204,9 +212,9 @@ const LocationSection = ({ form }: FormProp) => {
             placeholder="us-central1"
             variant={formState.errors.region ? "error" : "default"}
           />
-        </LabeledInput>
-      </FormControl>
-    </FormSection>
+        </SetupField>
+      </SimpleGrid>
+    </SetupStep>
   );
 };
 
@@ -214,16 +222,17 @@ const NetworkSection = ({ form }: FormProp) => {
   const { formState, register, watch } = form;
   const customNetworkRanges = watch("customNetworkRanges");
   return (
-    <FormSection
-      caption="Step 3"
+    <SetupStep
+      number={3}
       title="Network ranges"
       description="Materialize chooses the stack's network ranges unless you set them. Set them only if you'll connect this network to your other networks and need to avoid their ranges."
     >
       <FormControl>
-        <HStack>
-          <LabeledInput label="Custom network ranges" inputBoxProps={{ mt: 0 }}>
-            <Switch {...register("customNetworkRanges")} />
-          </LabeledInput>
+        <HStack spacing={3}>
+          <FormLabel m={0} textStyle="text-ui-med">
+            Custom network ranges
+          </FormLabel>
+          <Switch {...register("customNetworkRanges")} />
         </HStack>
       </FormControl>
       {customNetworkRanges && (
@@ -233,23 +242,24 @@ const NetworkSection = ({ form }: FormProp) => {
             showLabel={false}
             message="These ranges are hard to change after the stack is created. Leave a range empty to let Materialize choose it."
           />
-          {NETWORK_RANGE_INPUTS.map(({ field, label, message }) => (
-            <FormControl key={field} isInvalid={!!formState.errors[field]}>
-              <LabeledInput
+          <SimpleGrid columns={{ base: 1, md: 2 }} spacing={4}>
+            {NETWORK_RANGE_INPUTS.map(({ field, label, message }) => (
+              <SetupField
+                key={field}
                 label={label}
                 message={message}
                 error={formState.errors[field]?.message}
               >
-                <Input
+                <MonoInput
                   {...register(field, networkRangeRules(field))}
                   variant={formState.errors[field] ? "error" : "default"}
                 />
-              </LabeledInput>
-            </FormControl>
-          ))}
+              </SetupField>
+            ))}
+          </SimpleGrid>
         </>
       )}
-    </FormSection>
+    </SetupStep>
   );
 };
 
@@ -257,14 +267,14 @@ const ConfigureStep = ({
   form,
   generalFormError,
 }: FormProp & { generalFormError?: string }) => (
-  <FormContainer>
-    <NameSection form={form} />
-    <LocationSection form={form} />
-    <NetworkSection form={form} />
-    {generalFormError && (
-      <Alert variant="error" minWidth="100%" message={generalFormError} />
-    )}
-  </FormContainer>
+  <SetupContainer>
+    <SetupSteps>
+      <NameSection form={form} />
+      <LocationSection form={form} />
+      <NetworkSection form={form} />
+    </SetupSteps>
+    {generalFormError && <Alert variant="error" message={generalFormError} />}
+  </SetupContainer>
 );
 
 const NewByocStackContent = () => {
