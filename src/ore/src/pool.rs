@@ -316,6 +316,12 @@ pub struct PoolStats {
     pub spill_cancelled: u64,
     /// Entries currently queued for or being processed by spill threads.
     pub spill_in_flight: u64,
+    /// Spill threads taking evictions: those spawned, or zero while
+    /// evictions run inline.
+    pub spill_threads: u64,
+    /// Uncompressed bytes of chunks that spill threads evicted, releasing
+    /// their resident form.
+    pub spill_evicted_bytes: u64,
     /// Inserts that fell back to the heap because their size class had no
     /// free slot (the live set outgrew the class reservation). Heap-backed
     /// chunks behave like oversize ones: always resident, never paged.
@@ -428,6 +434,7 @@ struct Counters {
     inserts: AtomicU64,
     spill_scheduled: AtomicU64,
     spill_cancelled: AtomicU64,
+    spill_evicted_bytes: AtomicU64,
     slot_exhausted_fallbacks: AtomicU64,
     oversize_payloads: AtomicU64,
     frees: AtomicU64,
@@ -1182,6 +1189,12 @@ impl Pool {
             spill_scheduled: c.spill_scheduled.load(Ordering::Relaxed),
             spill_cancelled: c.spill_cancelled.load(Ordering::Relaxed),
             spill_in_flight: self.0.spill.in_flight.load(Ordering::Relaxed),
+            spill_threads: if self.0.spill.enabled.load(Ordering::Relaxed) {
+                self.0.spill.threads.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            spill_evicted_bytes: c.spill_evicted_bytes.load(Ordering::Relaxed),
             slot_exhausted_fallbacks: c.slot_exhausted_fallbacks.load(Ordering::Relaxed),
             oversize_payloads: c.oversize_payloads.load(Ordering::Relaxed),
             live_chunks: self.0.live_chunks.load(Ordering::Relaxed),
@@ -1842,6 +1855,9 @@ impl PoolInner {
                 self.counters
                     .evictions_compress
                     .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .spill_evicted_bytes
+                    .fetch_add(u64::cast_from(meta.len_bytes()), Ordering::Relaxed);
                 self.release_resident(meta, &mut state);
                 state.residency = Residency::Evicted;
             }
@@ -4796,6 +4812,28 @@ mod tests {
         for (i, h) in handles.iter().enumerate() {
             assert_eq!(read(h), payload(SMALL, 500 + u64::cast_from(i)));
         }
+        pool.join_spill_threads();
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow
+    fn spill_threads_count_the_bytes_they_evict() {
+        let pool = test_pool(usize::MAX);
+        assert_eq!(pool.stats().spill_threads, 0, "none spawned yet");
+        pool.set_spill_threads(2);
+        assert_eq!(pool.stats().spill_threads, 2);
+        let handle = insert(&pool, &mut payload(SMALL, 1));
+        pool.evict(&handle);
+        pool.quiesce_spill();
+        let stats = pool.stats();
+        assert_eq!(stats.evictions_compress, 1);
+        assert_eq!(
+            stats.spill_evicted_bytes,
+            u64::cast_from(SMALL * WORD_BYTES),
+            "uncompressed bytes, not the extent's"
+        );
+        pool.set_spill_threads(0);
+        assert_eq!(pool.stats().spill_threads, 0, "evictions run inline");
         pool.join_spill_threads();
     }
 

@@ -77,12 +77,11 @@ pub struct AdaptiveBudget {
 }
 
 /// What the controller works from: the configured budget and RSS target as
-/// floors, the pool's spill threads, and the adaptive settings.
+/// floors, and the adaptive settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Params {
     floor_budget: usize,
     floor_rss: usize,
-    spill_threads: usize,
     adaptive: AdaptiveBudget,
 }
 
@@ -121,7 +120,6 @@ pub(super) fn configure(pool: &Pool, cfg: &PoolPagerConfig) {
             let new = Params {
                 floor_budget: cfg.budget_bytes,
                 floor_rss: cfg.rss_target_bytes,
-                spill_threads: cfg.spill_threads,
                 adaptive,
             };
             // Starting from the floors keeps the pool inside its configured
@@ -172,9 +170,8 @@ fn run() {
         let now = Instant::now();
         let stats = pool.stats();
         shed.observe(
-            stats.extent_bytes_written,
-            params.spill_threads > 0
-                && stats.spill_in_flight >= u64::cast_from(params.spill_threads),
+            stats.spill_evicted_bytes,
+            stats.spill_threads > 0 && stats.spill_in_flight >= stats.spill_threads,
             now,
         );
         let rate = shed.bytes_per_sec;
@@ -210,14 +207,17 @@ fn apply(pool: &Pool, budget: usize, rss_target: usize) {
 /// spill threads no interval is saturated, and the rate stays at
 /// [`DEFAULT_SHED_BYTES_PER_SEC`].
 ///
-/// The rate counts compressed extent bytes. A chunk that compresses frees
-/// more RAM than it writes, so this underestimates how fast the pool gives
-/// memory back, which errs toward a smaller ceiling.
+/// The rate counts the uncompressed bytes the spill threads evict, which is
+/// the RAM they free. Compressed extent bytes would undercount compressible
+/// chunks, and a lower rate lowers the ceiling at once, so the pool would
+/// evict for no pressure. Inline evictions and inserts written straight to
+/// an extent do not count either: they run on workers when the spill queue
+/// is full, and a shrink cannot count on workers to evict for it.
 #[derive(Debug)]
 struct ShedRate {
     bytes_per_sec: f64,
-    /// The extent bytes written at the last sample, whether that sample saw
-    /// the spill threads saturated, and when it was taken.
+    /// The bytes the spill threads had evicted at the last sample, whether
+    /// that sample saw them saturated, and when it was taken.
     last: Option<(u64, bool, Instant)>,
 }
 
@@ -236,16 +236,16 @@ impl ShedRate {
     /// it measures.
     const WEIGHT: f64 = 0.1;
 
-    /// Records that `written` extent bytes have been written by `now`.
-    fn observe(&mut self, written: u64, saturated: bool, now: Instant) {
-        if let Some((prev_written, prev_saturated, prev_at)) = self.last {
+    /// Records that the spill threads have evicted `evicted` bytes by `now`.
+    fn observe(&mut self, evicted: u64, saturated: bool, now: Instant) {
+        if let Some((prev_evicted, prev_saturated, prev_at)) = self.last {
             let secs = now.duration_since(prev_at).as_secs_f64();
             if prev_saturated && saturated && secs > 0.0 {
-                let measured = f64::cast_lossy(written.saturating_sub(prev_written)) / secs;
+                let measured = f64::cast_lossy(evicted.saturating_sub(prev_evicted)) / secs;
                 self.bytes_per_sec += Self::WEIGHT * (measured - self.bytes_per_sec);
             }
         }
-        self.last = Some((written, saturated, now));
+        self.last = Some((evicted, saturated, now));
     }
 }
 
@@ -317,7 +317,6 @@ mod tests {
         Params {
             floor_budget: 20 * GIB,
             floor_rss: 25 * GIB,
-            spill_threads: 2,
             adaptive: AdaptiveBudget {
                 ram_bytes: 100 * GIB,
                 target_fraction: 0.8,
