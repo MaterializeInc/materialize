@@ -566,24 +566,32 @@ impl<T: AstInfo> TableWithJoins<T> {
     }
 }
 
-/// A table name or a parenthesized subquery with an optional alias
+/// One relation of a `FROM` clause, with an optional alias.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TableFactor<T: AstInfo> {
+    /// A relation referenced by name, such as a table, a view or a CTE.
     Table {
         name: T::ItemName,
         alias: Option<TableAlias>,
     },
+    /// A function call, as in `FROM generate_series(1, 3)`. Its arguments can
+    /// reference columns of preceding `FROM` items, with or without `LATERAL`.
     Function {
         function: Function<T>,
         alias: Option<TableAlias>,
         with_ordinality: bool,
     },
+    /// `ROWS FROM (f(...), g(...))`: the results of several function calls,
+    /// side by side.
     RowsFrom {
         functions: Vec<Function<T>>,
         alias: Option<TableAlias>,
         with_ordinality: bool,
     },
+    /// A subquery, also called a derived table, as in `FROM (SELECT ...) AS t`.
     Derived {
+        /// Whether the subquery can reference columns of preceding `FROM`
+        /// items (`LATERAL`).
         lateral: bool,
         subquery: Box<Query<T>>,
         alias: Option<TableAlias>,
