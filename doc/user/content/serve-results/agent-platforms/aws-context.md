@@ -64,7 +64,8 @@ The AWS identity that runs the setup needs these permissions:
 - `context:CreateConnection`, `context:CreateAgentContext`,
   `context:GetAgentContext`, `context:CreateChangeSet`,
   `context:GetChangeSet`, `context:ListCurationProposals`,
-  `context:AcceptCurationProposal` and `context:SearchAgentContext`.
+  `context:AcceptCurationProposal`, `context:SearchAgentContext` and
+  `context:TraverseAgentContext`.
 
 The identity that runs the agent needs `context:SearchAgentContext`,
 `context:TraverseAgentContext`, and `bedrock:InvokeModel` on the model.
@@ -343,7 +344,9 @@ accepts the matching curation proposal. Leave `--approve` off if someone else
 should review changes, and approve them in the AWS Context console. The script
 writes at most 1000 operations per change set. Without `--approve`, it stops
 after the first change set that is held for review, because later change sets
-link to entities in it. Approve it, then rerun the script to write the rest.
+link to entities in it, and prints the offset to resume from. Approve the change
+set, then rerun the script with `--start-at <offset>` to write the rest. The
+offset holds only if the views have not changed between the two runs.
 
 New entities show up in search within a minute or so. To check that the views
 are searchable:
@@ -451,20 +454,21 @@ while True:
         maxResults=100,
         **kwargs,
     )
-    for item in r.get("items", []):
-        props = item["properties"]
-        if props["nodeType"]["stringValue"] == "AWS::CONTEXT::COLUMN":
-            node_ids.append(f"glueColumn:{enc}:{props['name']['stringValue']}")
+    node_ids += [item["nodeId"] for item in r.get("items", [])]
     if not r.get("nextToken"):
         break
     kwargs = {"nextToken": r["nextToken"]}
 
-ctx.create_change_set(
+cs = ctx.create_change_set(
     agentContextId=agent_context_id,
     operations=[{"delete": {"entity": {"nodeId": n}}} for n in node_ids],
 )
-print(f"deleted {view} and {len(node_ids) - 1} columns")
+print(f"change set {cs['id']} deletes {view} and {len(node_ids) - 1} columns")
+print(f"status: {cs['status']}")
 ```
+
+Under a curation policy the delete change set is `PENDING`, and the view stays
+in the agent context until someone approves it in the AWS Context console.
 
 ### Use other MCP clients
 

@@ -24,7 +24,7 @@ Usage:
     --agent-context-id ac-... \
     --glue-database materialize \
     --schema core.public \
-    [--approve]
+    [--approve] [--start-at N]
 """
 
 import argparse
@@ -50,6 +50,12 @@ p.add_argument(
     help="Materialize database.schema to register, e.g. core.public",
 )
 p.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
+p.add_argument(
+    "--start-at",
+    type=int,
+    default=0,
+    help="Operation offset to resume from, as printed by an earlier run",
+)
 p.add_argument(
     "--approve",
     action="store_true",
@@ -198,7 +204,7 @@ for quoted, view in zip(products, views):
 
 print(f"{len(products)} views, {len(ops)} operations")
 
-for i in range(0, len(ops), 1000):
+for i in range(args.start_at, len(ops), 1000):
     cs = ctx.create_change_set(
         agentContextId=args.agent_context_id,
         operations=ops[i : i + 1000],
@@ -210,7 +216,7 @@ for i in range(0, len(ops), 1000):
         if i + 1000 < len(ops):
             sys.exit(
                 f"change set {cs['id']} is held for review. Approve it, "
-                "then rerun to write the remaining operations."
+                f"then rerun with --start-at {i + 1000}."
             )
         continue
 
