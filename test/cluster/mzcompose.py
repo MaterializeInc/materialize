@@ -5097,7 +5097,7 @@ def workflow_test_drop_cluster_during_registered_peeks(c: Composition) -> None:
         # but it means the end-of-execution ownership handoff regressed.
         logs = c.invoke("logs", "materialized", capture=True)
         assert (
-            "duplicate end_statement_execution" not in logs.stdout
+            "duplicate end of statement execution" not in logs.stdout
         ), "statement execution was ended twice; end-of-execution ownership handoff regressed"
 
 
@@ -5228,7 +5228,7 @@ def registered_fast_peek_during_ddl(
         # survives it, but it means the ownership handoff regressed.
         logs = c.invoke("logs", "materialized", capture=True)
         assert (
-            "duplicate end_statement_execution" not in logs.stdout
+            "duplicate end of statement execution" not in logs.stdout
         ), "statement execution was ended twice; end-of-execution ownership handoff regressed"
 
 
@@ -5333,7 +5333,7 @@ def workflow_test_drop_index_during_subscribe_sequencing(c: Composition) -> None
         # (the frontend logs the error end; the coordinator defuses its guard).
         logs = c.invoke("logs", "materialized", capture=True)
         assert (
-            "duplicate end_statement_execution" not in logs.stdout
+            "duplicate end of statement execution" not in logs.stdout
         ), "statement execution was ended twice; end-of-execution ownership handoff regressed"
 
 
