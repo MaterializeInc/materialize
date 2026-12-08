@@ -8,13 +8,89 @@
 # by the Apache License, Version 2.0.
 
 import os
+import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
-from materialize import ci_util, git, mzbuild
+import boto3
+
+from materialize import ci_util, git, mzbuild, spawn
 from materialize.mz_version import MzVersion
 from materialize.rustc_flags import Sanitizer
 from materialize.version_list import get_all_mz_versions
 from materialize.xcompile import Arch
+
+# Release images are signed only when this is set, with the KMS key below,
+# using credentials from exchanging the job's Buildkite OIDC token for this role.
+SIGNING_ROLE_ARN_ENV = "MZ_IMAGE_SIGNING_ROLE_ARN"
+SIGNING_KEY = "awskms:///arn:aws:kms:us-east-1:834237029485:alias/release-image-signing"
+
+
+def _signing_env(role_arn: str) -> dict[str, str]:
+    token = subprocess.check_output(
+        ["buildkite-agent", "oidc", "request-token", "--audience", "sts.amazonaws.com"],
+        text=True,
+    ).strip()
+    creds = boto3.client("sts", region_name="us-east-1").assume_role_with_web_identity(
+        RoleArn=role_arn,
+        RoleSessionName=f"buildkite-{os.environ['BUILDKITE_JOB_ID']}"[:64],
+        WebIdentityToken=token,
+        DurationSeconds=3600,
+    )["Credentials"]
+    return {
+        **os.environ,
+        "AWS_ACCESS_KEY_ID": creds["AccessKeyId"],
+        "AWS_SECRET_ACCESS_KEY": creds["SecretAccessKey"],
+        "AWS_SESSION_TOKEN": creds["SessionToken"],
+        "AWS_REGION": "us-east-1",
+    }
+
+
+def sign_images(
+    tag: str, dependency_sets: Iterable[Iterable[mzbuild.ResolvedImage]]
+) -> None:
+    role_arn = os.environ.get(SIGNING_ROLE_ARN_ENV)
+    if not role_arn:
+        print(f"--- {SIGNING_ROLE_ARN_ENV} not set, not signing images")
+        return
+    print(f"--- Signing images with Docker tag {tag}")
+    env = _signing_env(role_arn)
+    names = []
+    for images in zip(*dependency_sets):
+        name = images[0].image.docker_name(tag)
+        names.append(name)
+        if os.getenv("GITHUB_GHCR_TOKEN"):
+            names.append(f"{mzbuild.GHCR_PREFIX}{name}")
+    for name in names:
+        # Sign the digest, not the tag, so a tag moved later cannot inherit the
+        # signature. `--recursive` also signs each per-arch manifest, which is
+        # what a verifier sees when a pod pins a platform digest.
+        digest = spawn.capture(
+            [
+                "docker",
+                "buildx",
+                "imagetools",
+                "inspect",
+                name,
+                "--format",
+                "{{.Manifest.Digest}}",
+            ]
+        ).strip()
+        repo = name.rsplit(":", 1)[0]
+        spawn.run_with_retries(
+            lambda: spawn.runv(
+                [
+                    "cosign",
+                    "sign",
+                    "--yes",
+                    "--recursive",
+                    "--key",
+                    SIGNING_KEY,
+                    f"{repo}@{digest}",
+                ],
+                env=env,
+            )
+        )
 
 
 def main() -> None:
@@ -51,6 +127,8 @@ def main() -> None:
     if buildkite_tag:
         # On tag builds, always tag the images as such.
         mzbuild.publish_multiarch_images(buildkite_tag, deps)
+        # `latest`, if pushed below, points at the same digests.
+        sign_images(buildkite_tag, deps)
 
         # Also tag the images as `latest` if this is the latest version.
         version = MzVersion.parse_mz(buildkite_tag)
