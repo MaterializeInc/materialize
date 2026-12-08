@@ -334,14 +334,13 @@ where
     // print all available digits, which is rather verbose.
     //
     // Note that we have to fix up zmij's formatting in a few cases to match
-    // PostgreSQL. PostgreSQL spells out "Infinity" in full, never emits a
-    // trailing ".0", and emits a negative sign for negative zero.
+    // PostgreSQL. PostgreSQL spells out "Infinity" in full and never emits a
+    // trailing ".0".
 
     match f.classify() {
         FpCategory::Infinite if f.is_sign_negative() => buf.write_str("-Infinity"),
         FpCategory::Infinite => buf.write_str("Infinity"),
         FpCategory::Nan => buf.write_str("NaN"),
-        FpCategory::Zero if f.is_sign_negative() => buf.write_str("-0"),
         _ => {
             mz_ore::soft_assert_no_log!(f.is_finite());
             let mut zmij_buf = zmij::Buffer::new();
