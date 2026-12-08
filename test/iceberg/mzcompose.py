@@ -969,6 +969,16 @@ def workflow_large_upsert_batch(c: Composition) -> None:
     )
 
 
+def workflow_row_batches(c: Composition) -> None:
+    key = _setup(c)
+
+    c.run_testdrive_files(
+        f"--var=s3-access-key={key}",
+        "--var=aws-endpoint=minio:9000",
+        "row-batches.td",
+    )
+
+
 def workflow_range_noncanonical(c: Composition) -> None:
     """Regression test for database-issues#11330: COPY FROM PARQUET must
     canonicalize range values reconstructed from external Parquet, otherwise
