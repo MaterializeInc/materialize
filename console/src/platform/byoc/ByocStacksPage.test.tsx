@@ -37,6 +37,9 @@ describe("ByocStacksPage", () => {
     ]);
 
     const waiting = await screen.findByRole("row", { name: /Analytics/ });
+    expect(
+      within(waiting).getByRole("link", { name: "Analytics" }),
+    ).toHaveAttribute("href", "/byoc/byoc-1");
     expect(within(waiting).getByText("byoc-1")).toBeVisible();
     expect(within(waiting).getByText("GCP")).toBeVisible();
     expect(within(waiting).getByText("Waiting for access grant")).toBeVisible();

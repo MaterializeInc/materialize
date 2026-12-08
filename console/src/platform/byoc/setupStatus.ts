@@ -7,7 +7,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-import { millisecondsInHour } from "date-fns/constants";
+import { millisecondsInHour, millisecondsInMinute } from "date-fns/constants";
 
 import { ByocStack, Region } from "~/api/cloudGlobalApi";
 import { OpenApiFetchError } from "~/api/OpenApiFetchError";
@@ -17,6 +17,20 @@ import { OpenApiFetchError } from "~/api/OpenApiFetchError";
  * than expected. Cloud's BYOC e2e test waits 7200 s for a stack to be Ready.
  */
 export const STACK_PROVISIONING_EXPECTED_MS = 2 * millisecondsInHour;
+
+/**
+ * How often a view re-derives stack statuses from the clock. A refetch
+ * re-renders only when a stack changes, so without it a stack never turns
+ * "slow" while the view stays open.
+ */
+export const STATUS_CLOCK_MS = millisecondsInMinute;
+
+/** The cloud a stack runs in, and the project or account that holds it. */
+export function stackLocation(stack: ByocStack) {
+  return "gcp" in stack.cloud
+    ? { cloud: "GCP", noun: "project", id: stack.cloud.gcp.projectId }
+    : { cloud: "AWS", noun: "account", id: stack.cloud.aws.accountId };
+}
 
 /** The setup screens' message for a stack that failed to load. */
 export function stackLoadErrorMessage(error: unknown) {
