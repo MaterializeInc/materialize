@@ -26,11 +26,7 @@ import { useFlags } from "~/hooks/useFlags";
 import { MaterializeTheme } from "~/theme";
 
 import { JOTAI_DEBOUNCE_WAIT_MS } from "./constants";
-import {
-  getTotalHeight,
-  registerHeightCache,
-  seedHeightCache,
-} from "./heightByListItem";
+import heightByListItemIndex, { getTotalHeight } from "./heightByListItem";
 import HistoryOutput from "./HistoryOutput";
 import { isScrollAtBottom } from "./scrollPosition";
 import { historyIdsAtom, shellStateAtom } from "./store/shell";
@@ -113,11 +109,6 @@ export const ShellVirtualizedListProvider = ({
 }: PropsWithChildren) => {
   const flags = useFlags();
   const keepAutoscrollOnFeatureFlag = flags["keep-autoscroll-on-1364"];
-  const [heightByListItemIndex] = useState(seedHeightCache);
-  useEffect(
-    () => registerHeightCache(heightByListItemIndex),
-    [heightByListItemIndex],
-  );
   const listRef = useRef<ShellListHandle>(null);
 
   const shouldAutoScrollRef = useRef<boolean>(false);
@@ -152,20 +143,12 @@ export const ShellVirtualizedListProvider = ({
         numListItemsSinceLastUpdate: heightByListItemIndex.size,
       };
     },
-    [heightByListItemIndex],
+    [],
   );
 
-  const getSize = useCallback(
-    (index: number) => {
-      return heightByListItemIndex.get(index) ?? 0;
-    },
-    [heightByListItemIndex],
-  );
-
-  const getTotalSize = useCallback(
-    () => getTotalHeight(heightByListItemIndex),
-    [heightByListItemIndex],
-  );
+  const getSize = useCallback((index: number) => {
+    return heightByListItemIndex.get(index) ?? 0;
+  }, []);
 
   const scrollToBottom = useCallback((scrollBehavior: ScrollBehavior) => {
     /**
@@ -234,23 +217,19 @@ export const ShellVirtualizedListProvider = ({
     return !!domEl && isScrollAtBottom(domEl);
   }, []);
 
-  const setSize = useCallback(
-    (index: number, newSize: number) => {
-      const oldSize = heightByListItemIndex.get(index);
+  const setSize = useCallback((index: number, newSize: number) => {
+    const oldSize = heightByListItemIndex.get(index);
 
-      if (oldSize !== newSize) {
-        heightByListItemIndex.set(index, newSize);
-        listRef.current?.resetRowHeights();
-      }
-    },
-    [heightByListItemIndex],
-  );
+    if (oldSize !== newSize) {
+      heightByListItemIndex.set(index, newSize);
+      listRef.current?.resetRowHeights();
+    }
+  }, []);
 
   return (
     <ShellVirtualizedListContext.Provider
       value={{
         getSize,
-        getTotalSize,
         scrollToBottom: requestScrollToBottom,
         isScrolledToBottom,
         onRowsRendered,
@@ -270,7 +249,6 @@ const ShellVirtualizedList = (props: BoxProps) => {
   const {
     listRef,
     getSize,
-    getTotalSize,
     isScrolledToBottom,
     shouldAutoScroll,
     setShouldAutoScroll,
@@ -347,7 +325,7 @@ const ShellVirtualizedList = (props: BoxProps) => {
                 lastScrollTopRef.current = scrollTop;
                 updateShouldAutoScroll(isBackwardScroll);
               }}
-              defaultScrollOffset={getTotalSize()}
+              defaultScrollOffset={getTotalHeight(heightByListItemIndex)}
               overscanCount={OVERSCAN_COUNT}
             />
           );

@@ -18,7 +18,6 @@ export type ShellListHandle = {
 
 export type ShellVirtualizedListContextData = {
   getSize: (index: number) => number;
-  getTotalSize: () => number;
   scrollToBottom: () => void;
   isScrolledToBottom: () => boolean;
   setSize: (index: number, newSize: number) => void;

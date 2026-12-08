@@ -60,18 +60,9 @@ function shouldNavigateNext(event: EditorEvent) {
 type ShellProps = {
   /** "dropdown" drops the header and tutorial, for embedding outside the Shell page. */
   variant?: "page" | "dropdown";
-  /**
-   * Whether this shell renders the plan insights drawer and the easter egg
-   * audio. Both follow shell state shared by every mounted shell, so exactly
-   * one mounted shell should render them.
-   */
-  rendersSharedOverlays?: boolean;
 };
 
-const Shell = ({
-  variant = "page",
-  rendersSharedOverlays = true,
-}: ShellProps) => {
+const Shell = ({ variant = "page" }: ShellProps) => {
   const isPage = variant === "page";
   const [shellState, setShellState] = useAtom(shellStateAtom);
 
@@ -133,13 +124,12 @@ const Shell = ({
 
   // Scroll to the bottom whenever we update the Shell's history list.
   useEffect(() => {
-    const onUpdateHistory = () => scrollToBottom();
-    on(shellWsEmitterEvents.UPDATE_HISTORY, onUpdateHistory);
+    on(shellWsEmitterEvents.UPDATE_HISTORY, () => {
+      scrollToBottom();
+    });
 
     return () => {
-      // NOTE: Without the handler, `off` removes every listener for the
-      // event, including the one of another mounted Shell.
-      off(shellWsEmitterEvents.UPDATE_HISTORY, onUpdateHistory);
+      off(shellWsEmitterEvents.UPDATE_HISTORY);
     };
   }, [on, off, scrollToBottom]);
 
@@ -370,9 +360,9 @@ const Shell = ({
           }}
           finalFocusRef={shellPromptRef}
         />
-        {rendersSharedOverlays && <PlanInsightsDrawer />}
+        <PlanInsightsDrawer />
       </PageTheme>
-      {rendersSharedOverlays && shellState.crtEnabled && <Audio />}
+      {shellState.crtEnabled && <Audio />}
     </Grid>
   );
 };

@@ -29,10 +29,14 @@ const SLIDE_TRANSITION = {
   ease: "linear",
 } as const;
 
+// The Shell page's prompt is its only editable CodeMirror editor.
+const SHELL_PAGE_PROMPT_SELECTOR =
+  '[data-testid="shell"] .cm-content[contenteditable="true"]';
+
 /**
  * A SQL shell that drops down over any page, in the style of the Quake console.
- * It shares its session and history with the Shell page, and works on top of
- * that page too.
+ * It shares its session and history with the Shell page. On that page the
+ * hotkey focuses the page's own prompt, so only one shell is ever mounted.
  */
 const QuakeConsole = () => {
   const [isOpen, setIsOpen] = useState(false);
@@ -43,6 +47,10 @@ const QuakeConsole = () => {
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
   const toggle = useCallback(() => {
+    if (isOnShellPage) {
+      document.querySelector<HTMLElement>(SHELL_PAGE_PROMPT_SELECTOR)?.focus();
+      return;
+    }
     if (isOpen) {
       returnFocusRef.current?.focus();
     } else {
@@ -52,7 +60,7 @@ const QuakeConsole = () => {
           : null;
     }
     setIsOpen(!isOpen);
-  }, [isOpen]);
+  }, [isOpen, isOnShellPage]);
 
   useEffect(() => {
     // Bubble phase, so the editor gets Escape first and can spend it on
@@ -76,6 +84,16 @@ const QuakeConsole = () => {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isOpen, toggle]);
+
+  // Navigating to the Shell page with the panel open closes it.
+  if (isOnShellPage && isOpen) {
+    setIsOpen(false);
+  }
+  // NOTE: No exit animation here. The panel's shell has to be gone before the
+  // page's shell mounts, because they share module-level state.
+  if (isOnShellPage) {
+    return null;
+  }
 
   return (
     <Slide
@@ -121,12 +139,7 @@ const QuakeConsole = () => {
             {/* Remount when the region changes to clear any local state */}
             <ShellVirtualizedListProvider key={currentRegionId}>
               <CodeMirrorProvider>
-                <Shell
-                  variant="dropdown"
-                  // The Shell page's own shell is mounted underneath and
-                  // already renders them.
-                  rendersSharedOverlays={!isOnShellPage}
-                />
+                <Shell variant="dropdown" />
               </CodeMirrorProvider>
             </ShellVirtualizedListProvider>
           </Flex>
