@@ -335,6 +335,10 @@ pub struct PoolStats {
     pub live_chunks: u64,
     /// Uncompressed bytes of currently resident chunks (including oversize).
     pub resident_bytes: u64,
+    /// The part of `resident_bytes` held as typed bodies, which live on the
+    /// global allocator's heap and not in the pool's own mappings. Counted
+    /// at serialized size, which approximates the body's heap footprint.
+    pub typed_resident_bytes: u64,
     /// Uncompressed bytes of live oversize chunks.
     pub oversize_bytes: u64,
     /// Class bytes of free slots currently kept warm (pages resident for
@@ -445,6 +449,7 @@ struct Counters {
     extent_bytes_written_by_band: [AtomicU64; DEPTH_BANDS],
     extent_bytes_read_by_band: [AtomicU64; DEPTH_BANDS],
     resident_bytes: AtomicU64,
+    typed_resident_bytes: AtomicU64,
     oversize_bytes: AtomicU64,
     warm_bytes: AtomicU64,
     warm_reuses: AtomicU64,
@@ -1071,6 +1076,10 @@ impl Pool {
             None,
         );
         meta.state().typed = Some(body);
+        inner
+            .counters
+            .typed_resident_bytes
+            .fetch_add(u64::cast_from(len_bytes), Ordering::Relaxed);
         let meta = Arc::new(meta);
         inner.live_chunks.fetch_add(1, Ordering::Relaxed);
         inner
@@ -1174,6 +1183,7 @@ impl Pool {
                 .each_ref()
                 .map(|b| b.load(Ordering::Relaxed)),
             resident_bytes: c.resident_bytes.load(Ordering::Relaxed),
+            typed_resident_bytes: c.typed_resident_bytes.load(Ordering::Relaxed),
             oversize_bytes: c.oversize_bytes.load(Ordering::Relaxed),
             warm_bytes: c.warm_bytes.load(Ordering::Relaxed),
             warm_reuses: c.warm_reuses.load(Ordering::Relaxed),
@@ -1876,9 +1886,13 @@ impl PoolInner {
             self.release_slot(meta, state);
         } else if let Some(body) = state.typed.take() {
             drop(body);
+            let len_bytes = u64::cast_from(meta.len_bytes());
             self.counters
                 .resident_bytes
-                .fetch_sub(u64::cast_from(meta.len_bytes()), Ordering::Relaxed);
+                .fetch_sub(len_bytes, Ordering::Relaxed);
+            self.counters
+                .typed_resident_bytes
+                .fetch_sub(len_bytes, Ordering::Relaxed);
         }
     }
 
@@ -3086,9 +3100,13 @@ impl ChunkHandle {
                 | Residency::Oversize => None,
             };
             if body.is_some() {
+                let len_bytes = u64::cast_from(self.meta.len_bytes());
                 pool.counters
                     .resident_bytes
-                    .fetch_sub(u64::cast_from(self.meta.len_bytes()), Ordering::Relaxed);
+                    .fetch_sub(len_bytes, Ordering::Relaxed);
+                pool.counters
+                    .typed_resident_bytes
+                    .fetch_sub(len_bytes, Ordering::Relaxed);
                 // Mark the chunk dead before the lock drops. Eager backing
                 // otherwise sees an `UnbackedResident` chunk with no body,
                 // moves it to `WriteInFlight`, and the spill thread panics
@@ -5114,6 +5132,22 @@ mod tests {
         assert_eq!(stats.resident_bytes, 0);
         pool.poison_free_slots();
         assert_eq!(read(&handle), orig);
+    }
+
+    #[mz_ore::test]
+    fn typed_resident_bytes_track_typed_bodies() {
+        let pool = test_pool(usize::MAX);
+        let small = u64::cast_from(SMALL * WORD_BYTES);
+        let typed = insert_typed(&pool, payload(SMALL, 807));
+        let taken = insert_typed(&pool, payload(SMALL, 808));
+        let slotted = insert(&pool, &mut payload(SMALL, 809));
+        let stats = pool.stats();
+        assert_eq!(stats.resident_bytes, 3 * small);
+        assert_eq!(stats.typed_resident_bytes, 2 * small, "slots are not typed");
+        let _body = taken.take_typed().expect("resident and unqueued");
+        pool.evict(&typed);
+        drop(slotted);
+        assert_eq!(pool.stats().typed_resident_bytes, 0);
     }
 
     #[mz_ore::test]

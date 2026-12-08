@@ -38,9 +38,10 @@
 //! controller measures it (see [`ShedRate`]).
 //!
 //! The pool's slots and extents are mappings of its own, so the global
-//! allocator does not count them, and the heap reading excludes the pool.
-//! Pool chunks that fall back to the heap count twice, which errs toward a
-//! smaller budget.
+//! allocator does not count them. Its typed chunks keep their bodies on the
+//! heap, and the controller subtracts the pool's count of them from the heap
+//! reading. Pool chunks that fall back to the heap count twice, which errs
+//! toward a smaller budget.
 //!
 //! TODO: remove once arrangements allocate through the pool, which makes the
 //! pool's own accounting cover the memory this reads from the allocator.
@@ -176,7 +177,15 @@ fn run() {
         let Some(pool) = super::global_pool_peek() else {
             continue;
         };
-        let heap = HEAP_SOURCE.get().and_then(|read| read());
+        let stats = pool.stats();
+        // Typed pool chunks keep their bodies on the heap. Counted there too,
+        // they would shrink the budget by their own size and settle the pool
+        // at about half the room it has.
+        let typed = usize::cast_from(stats.typed_resident_bytes);
+        let heap = HEAP_SOURCE
+            .get()
+            .and_then(|read| read())
+            .map(|heap| heap.saturating_sub(typed));
         // Applied under the lock, so a concurrent switch to the static budget
         // cannot be overwritten by a value computed before it.
         let shared = SHARED.lock().expect("lock poisoned");
@@ -192,7 +201,6 @@ fn run() {
             continue;
         };
         HEAP_BYTES.store(u64::cast_from(heap.unwrap_or(0)), Ordering::Relaxed);
-        let stats = pool.stats();
         let next = controller.step(
             &params,
             heap,
