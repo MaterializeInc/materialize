@@ -22,30 +22,29 @@ CPU.
 For the full methodology and results, see the [Iceberg sink performance
 whitepaper](https://materialize.com/whitepapers/iceberg-sink-performance/).
 
-### Maximum throughput by cluster size
+### Throughput by cluster size
 
-The highest steady rate a single sink kept up with on each [cluster
-size](/sql/create-cluster/#available-sizes). A sink keeps up when it finishes
-each commit before the next commit interval ends. A sink that falls behind
-loses no data, but its lag and memory use grow until the load drops.
+Throughput is the highest steady rate, in rows per second, that a single sink
+kept up with on each [cluster size](/sql/create-cluster/#available-sizes). A
+sink keeps up when it finishes each commit before the next commit interval
+ends. A sink that falls behind loses no data, but its lag and memory use grow
+until the load drops.
 
-![Bar chart of the highest write rate one Iceberg sink kept up with, by sink cluster size. Throughput rises from 2.1 MB/s on 25cc to 163.5 MB/s (1.81M rows per second) on 1600cc. Dashed outlines show the rate at which each size fell behind.](/images/export-data/iceberg-sink-throughput.svg)
+![Bar chart of Iceberg sink throughput by sink cluster size, in rows per second. Throughput rises from 38.6K rows per second on 25cc to 1.81M rows per second on 1600cc.](/images/export-data/iceberg-sink-throughput.svg)
 
-| Sink cluster | CPUs | Rows per second kept up | MB/s | MB/s per CPU | Fell behind at |
-|--------------|------|-------------------------|------|--------------|----------------|
-| `25cc`       | 0.5  | 38,600 [^1]             | 2.1  | 4.2          | Not reached    |
-| `50cc`       | 1    | 28,200 [^1] [^2]        | 1.6  | 1.6          | 55,600 rows/s  |
-| `100cc`      | 2    | 84,100                  | 7.2  | 3.6          | 112,000 rows/s |
-| `200cc`      | 4    | 224,000                 | 19.5 | 4.9          | 333,000 rows/s |
-| `300cc`      | 6    | 334,000                 | 28.9 | 4.8          | 446,000 rows/s |
-| `400cc`      | 8    | 447,000                 | 38.9 | 4.9          | 673,000 rows/s |
-| `600cc`      | 12   | 899,000                 | 83.0 | 6.9          | 1.14M rows/s   |
-| `800cc`      | 16   | 1.12M                   | 98.5 | 6.2          | 1.37M rows/s   |
-| `1600cc`     | 31   | 1.81M                   | 163.5 | 5.3         | Not reached    |
+| Sink cluster | CPUs | Throughput (rows per second) |
+|--------------|------|------------------------------|
+| `25cc`       | 0.5  | 38,600 [^1]                  |
+| `50cc`       | 1    | 28,200 [^1] [^2]             |
+| `100cc`      | 2    | 84,100                       |
+| `200cc`      | 4    | 224,000                      |
+| `300cc`      | 6    | 334,000                      |
+| `400cc`      | 8    | 447,000                      |
+| `600cc`      | 12   | 899,000                      |
+| `800cc`      | 16   | 1.12M                        |
+| `1600cc`     | 31   | 1.81M                        |
 
-Rows are about 90 bytes as committed to Iceberg. Each size's true limit lies
-between the rate it kept up with and the rate at which it fell behind.
-
+Rows are about 90 bytes as committed to Iceberg.
 
 ### Size a cluster for an Iceberg sink
 
