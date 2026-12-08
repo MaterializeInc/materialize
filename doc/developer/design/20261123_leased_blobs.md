@@ -130,12 +130,13 @@ The lease shard is a dedicated persist shard.[^lease-shard-id]
 
 [^lease-shard-id]: Its id is a catalog setting, like `EXPRESSION_CACHE_SHARD_KEY`.
 
-Each row is `lease -> (debug, fence_timeout, renewal, state)`:
+Each row is `lease -> (debug, build, fence_timeout, renewal, state)`:
 
-- `debug` names the purpose and creating build, and holds the holder's wall-clock time of its last renewal.
+- `debug` names the purpose, and holds the holder's wall-clock time of its last renewal.
+- `build` is the holder's build version, fixed at create.
 - `fence_timeout` is the holder's `persist_lease_fence_timeout` (Section 6.3), fixed at create.
 - `renewal` is a counter each renewal bumps.
-- `state` moves one way, `live` then `expired`.
+- `state` moves one way, `live` then `expired`. `expired` records the observer's wall-clock time.
 
 A change reads the current rows (a snapshot at the upper), then appends a retraction of the old row
 and an insert of the new one with `compare_and_append` at that upper. If another write that

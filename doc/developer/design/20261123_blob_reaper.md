@@ -13,8 +13,8 @@ is in the middle of writing a batch will leak the blobs.
 
 A *blob reaper* is a backstop that finds blobs nothing will ever use and deletes them.
 
-To do so, we walk the bucket and apply **deletion rules** to each key, and delete
-once the rule has held for a minimum time.[^policy]
+To do so, we walk the bucket, apply **deletion rules** to each key, and delete a key once the
+rules have held for it for a minimum time.[^policy]
 
 [^policy]: What happens to a key the rules match is a policy choice. The reaper need not delete it
 outright: it could move it aside (a quarantine prefix, or a cheaper storage class) and alert,
@@ -90,15 +90,20 @@ or link it into a shard? To answer, a set of rules reads the
 shard's state in consensus, or the lease shard for keys under `leased/`.
 A key no process can use is a *candidate* for deletion.
 
-The reaper then notes when it first saw each candidate and deletes it only once it has stayed a
-candidate for a minimum time. That information, and how far the walk has got, are kept
-durably in a *journal*, so the reaper can stop and resume.
+A blob becomes a candidate at a recorded moment: when its shard is upgraded past the blob's
+writer, when the shard is tombstoned, when the blob's lease expires, or, for a shard not in
+consensus, when the last lease at the writer's build expires. The reaper deletes a
+candidate only once that moment is a minimum time in the past.
+
+So a candidate can be judged and deleted in one visit, and the reaper never has to
+remember what it saw. How far the walk has got is kept durably in a
+*journal*, so the reaper can stop and resume.
 
 This splits the reaper into a few parts.
 
 1. **Walker.** Splits the key space into fixed units and visits them in order.
 2. **Rules.** Judge the blob as whether to keep or mark as a candidate for deletion.
-3. **Journal.** A persist shard holding the cursor and when each candidate was first seen.
+3. **Journal.** A persist shard holding the cursor.
 4. **Deleter.** Rate-limited physical deletion.
 
 
@@ -108,24 +113,32 @@ This splits the reaper into a few parts.
 
 The rules take one unit's listing (Section 6.2), grouped by shard (or by lease, under `leased/`), plus
 blob and consensus access, and decide for each blob whether to keep it or make it a candidate.
-Candidates are deleted once it has stayed a candidate for `--min-age`.
+A candidate is deleted once its wait, counted from a time on record, reaches `--min-age`. Section
+6.4 says when each rule's wait starts.
 
 The rules themselves are defined in Section 6.4.
 
 ### 6.2 The walk
 
-The walker splits `s` into units by shard id prefix[^split], and `leased/` the same way by lease
-uuid, and visits them in order, wrapping after the last. One full pass over every unit is a *lap*.
+Every shard key starts with its shard id, which prints as `s<uuid>`. The walker splits these keys
+into units by the leading hex characters of the shard id[^split], and `leased/` the same way by
+lease uuid, and visits them in order, wrapping after the last. One full pass over every unit is a
+*lap*.
 
 [^split]: The first `--unit-hex-chars` hex characters of the shard id (default 3: 4096 units,
 `s000` through `sfff`).
 
+A visit to one unit `u`, which is one key prefix such as `s3fa` or the matching lease uuid prefix
+under `leased/`:
+
 1. List every key under `u`.
 2. Apply the rules to the unit.
-3. For each candidate, look up when it was first seen.
-    a. Not seen before: record it as first seen now.
-    b. First seen at least `--min-age` ago: delete the blob.
-4. Append the row changes and the cursor move to the journal.
+3. Delete each candidate whose wait started at least `--min-age` ago.[^wall-clock] Others are
+   judged again next lap.
+4. Append the cursor move to the journal.
+
+[^wall-clock]: Wait start times are wall-clock times from the process that committed them,
+compared with the reaper's clock. Clock skew might shift this, but doesn't make it unsafe.
 
 Reading state and deleting aren't atomic. That's safe because once a blob is a candidate it stays
 one: a writer that can't commit now never can, and an expired lease stays expired.
@@ -140,22 +153,8 @@ with `CATALOG_SEED = 1` and seeds 2-4 reserved. The journal takes seed 5,
 and `shard_id` moves into persist so `persistcli`, which can't depend on
 the catalog, can call it.
 
-The journal holds two kinds of row:
-
-| Row | Live count | Meaning |
-|---|---|---|
-| `Cursor { unit }` | exactly 1 | next unit to visit |
-| `FirstSeen { group, at }` | one per group with candidates | when this group first became a candidate[^group] |
-
-[^group]: Kept per group of candidates, not per blob, to keep the journal small: per shard and
-writer version for parts, per shard for rollups and for shards not in consensus, and per lease. A
-blob that joins a group later inherits the group's first-seen time.
-
-The journal never stores verdicts, so every delete rests on state read in that visit. A stale or
-lost journal can delay a delete but never justify one.[^wall-clock]
-
-[^wall-clock]: `at` is wall-clock time, since runs on different hosts must agree on it.
-Clock skew shifts a delete by minutes, but doesn't make it unsafe.
+The journal holds one row, a cursor naming the next unit to visit, so a stale or lost journal
+only moves where the walk resumes.
 
 Each visit commits with one `compare_and_append`, so two reapers running at once can't both
 commit a visit; the loser exits. Concurrent reaping is safe because each reaper deletes only what
@@ -163,8 +162,8 @@ its own fresh verdicts prove, given the same inputs.
 
 Crash safety:
 
-- **Missing row** (journal reset, or a candidate forgotten and seen again): its wait
-  restarts. A delete comes later.
+- **Journal reset:** the walk restarts from the first unit. No wait restarts, since wait start
+  times live in shard state and the lease shard.
 - **Crash between deletes and the append:** the next visit tries the delete again,
 and deleting a missing key succeeds.
 - **Crash mid-unit:** the cursor didn't move, so the unit is redone.
@@ -189,6 +188,11 @@ reads is in neither, and its parts look like candidates.
 [^rule-3-scope]: For a txn-wal data shard, use the older of its and the txns shard's
 `applier_version`. Leaks at a live shard's current version wait for its next upgrade.
 
+**When the wait starts.** At the commit time of the first live state of `X` past `v`, or of its
+tombstone. If the upgrade predates every live state, then the wait starts after the real upgrade,
+which only delays the delete. For a txn-wal data shard, take the later of its and the txns shard's
+times.
+
 `w<uuid>` keys are kept. If `X`'s state names a hollow run that is missing from the blob, `X`'s
 unreferenced keys are kept, since its reachable set is incomplete.
 
@@ -199,7 +203,8 @@ pointer, through txn-wal (rule 2). `--min-age` is a backstop against a missed ki
 
 **Rollups.** A rollup `s<X>/v<seqno>/r<id>` is a candidate if no live state of `X` names it and
 its seqno is below the oldest rollup in `X`'s current state, or `X` already records a different
-rollup at that seqno.[^add-rollup]
+rollup at that seqno.[^add-rollup] Its wait starts at the commit time of the oldest live state in
+which that already holds.
 
 [^add-rollup]: `add_rollup` refuses exactly those (`internal/state.rs:1433-1463`), and the oldest
 rollup only moves up, so once a rollup can't be added it never can, tombstoned or not.
@@ -237,16 +242,21 @@ often.
 
 #### 6.4.3 Shards, case B: shard not in consensus
 
-Every key under `s<X>/` is a candidate if every writer is gone: each part's `v`, and each rollup's
-writer version, is older than the oldest build still running. Rollup keys have no version, so the
-rules fetch it from the file.
+Every key under `s<X>/` is a candidate if every writer is gone: no live lease (Section 6.4.4) is
+held by a build at or below each part's `v` and each rollup's writer version. Rollup keys have no
+version, so the rules fetch it from the file. The wait starts at the latest expiry among the
+leases held by those builds.[^pre-lease]
 
-If `X` appears in consensus before its wait passes, it is judged under case A instead, and its
-wait starts over.
+[^pre-lease]: Builds from before leases hold none. For those, use the catalog shard as a case A
+shard: a build is gone once the catalog's `applier_version` passes it, since older envds halt on
+reading it.
+
+If `X` appears in consensus, it is judged under case A instead.
 
 **Why it's safe.** No state names these blobs, so the only pointers are in the memory of the
-processes that wrote them: the stash's clusterd and envd, or the shard's creator. A writer build
-older than the oldest running one means an upgrade has finished and those processes are gone.[^complete-consensus]
+processes that wrote them: the stash's clusterd and envd, or the shard's creator. Every envd holds a
+lease, and its clusterds run its build, so no live lease at or below the writer's build means
+those processes are gone.[^complete-consensus]
 
 [^complete-consensus]: This assumes consensus is complete. A wrong or restored-from-backup
 consensus would make real shards look absent, but they would not be discoverable.
@@ -254,8 +264,8 @@ consensus would make real shards look absent, but they would not be discoverable
 #### 6.4.4 Leased
 
 The [leased blobs design](20261123_leased_blobs.md) decides when a lease's prefix may go; these rules apply it. The rules read the
-lease shard: a key under an `expired` lease is a candidate, and a key under a
-lease with no row is kept. They never write the lease shard.
+lease shard: a key under an `expired` lease is a candidate, and its wait starts at the expiry time
+the row records. A key under a lease with no row is kept. They never write the lease shard.
 
 ### 6.5 Interface: `persistcli admin reap-orphans`
 
@@ -267,7 +277,6 @@ commands, it changes nothing without `--commit`.
 | `--blob-url`, `--consensus-url` | the environment's storage |
 | `--organization-id` | derives the journal shard id |
 | `--txns-shard` | for case A rule 2 |
-| `--oldest-live-version` | the floor for case B |
 | `--lease-shard` | for the `leased/` rules |
 | `--commit` | delete. Without it: journal and report only. |
 | `--shard` (repeatable) | only these shards[^shard] |
@@ -275,12 +284,11 @@ commands, it changes nothing without `--commit`.
 
 A rule whose input is missing marks nothing as a candidate.
 
-[^shard]: The cursor doesn't move, but first-seen times are shared with full laps. Useful for
-cleaning a known shard or testing a rule.
+[^shard]: The cursor doesn't move. Useful for cleaning a known shard or testing a rule.
 
 ### 6.6 Later: a reaper service
 
 In a Materialize where persist's background work (compaction, GC,
 reaping) is split out of envd and clusterd into its own components, the reaper is one of them: the
-same module walking forever. It already needs only blob, consensus and three inputs, the txns shard
-id, the lease shard id and the oldest running build, so it can move there unchanged.
+same module walking forever. It already needs only blob, consensus and two inputs, the txns shard
+id and the lease shard id, so it can move there unchanged.
