@@ -455,8 +455,10 @@ impl Session {
             }
         } else if stmts > 1 {
             // An unsynced extended-protocol message leaves the session `Started`. Kept that way,
-            // each statement of a multi-statement query runs as if it were alone, and a second
-            // DDL tries to take the DDL lock that the first one still holds.
+            // the statements of a multi-statement query do not run as one implicit transaction.
+            // For example, a second DDL tries to take the DDL lock the first one still holds, and
+            // two reads that pick different timestamps fail an `assert_eq!` in
+            // `TransactionStatus::add_ops`.
             self.transaction = match std::mem::take(&mut self.transaction) {
                 TransactionStatus::Started(txn) => TransactionStatus::InTransactionImplicit(txn),
                 other => other,
@@ -1244,9 +1246,9 @@ pub enum TransactionStatus {
     /// may be upgraded into multi-statement implicit query (see [`Self::InTransactionImplicit`]).
     /// Additionally, some statements may trigger an eager commit of the implicit transaction,
     /// see: <https://git.postgresql.org/gitweb/?p=postgresql.git&a=commitdiff&h=f92944137>. In
-    /// Materialize we upgrade it the same way (see [`Session::start_transaction_implicit`]),
-    /// but eagerly commit it unless it can take on further statements of the same pipeline,
-    /// see [`Self::may_span_pipeline`].
+    /// Materialize an extended-protocol pipeline does not upgrade it. We eagerly commit it unless
+    /// it can take on further statements of the same pipeline, see [`Self::may_span_pipeline`].
+    /// A multi-statement query does upgrade it (see [`Session::start_transaction_implicit`]).
     Started(Transaction),
     /// Currently in a transaction issued from a `BEGIN`. Matches `TBLOCK_INPROGRESS`.
     InTransaction(Transaction),
