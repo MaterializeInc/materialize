@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure};
+use anyhow::anyhow;
 use mz_expr::ResultSpec;
 use mz_persist_client::batch::ProtoBatch;
 use mz_persist_client::read::LazyPartStats;
@@ -105,15 +105,15 @@ pub(super) async fn build(
                 tokio::task::yield_now().await;
             }
             let row = data.0.map_err(|e| anyhow!("{e}"))?;
-            // NOTE: Skipping parts leaves rows outside the window only partly
-            // consolidated. Rows inside it are consolidated, because every
-            // part that can hold one was fetched.
+            // NOTE: The cursor may return a row's updates unconsolidated, and
+            // a negative diff among them is fine. Negating every update of
+            // the window negates the window, as long as every part that can
+            // hold one of its rows was fetched.
             let in_window = Record::count_period_start(&row, window.resolution)
                 .is_some_and(|start| window.contains(start));
             if !in_window || diff == 0 {
                 continue;
             }
-            ensure!(diff > 0, "negative histogram count: {row:?} {diff}");
             builder.add(&SourceData(Ok(row)), &(), &-diff).await;
         }
         tokio::task::yield_now().await;
