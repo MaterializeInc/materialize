@@ -331,6 +331,7 @@ case "$cmd" in
                 --env GITHUB_TOKEN
                 --env GITHUB_GHCR_TOKEN
                 --env MZ_IMAGE_SIGNING_ROLE_ARN
+                --env MZ_IMAGE_SIGNING_DEV_ROLE_ARN
                 --env GPG_KEY
                 --env LAUNCHDARKLY_API_TOKEN
                 --env LAUNCHDARKLY_SDK_KEY

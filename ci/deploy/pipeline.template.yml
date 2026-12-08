@@ -26,7 +26,7 @@ steps:
     concurrency_group: deploy/devsite
 
   - id: deploy-malware-scan
-    label: ":mag: ClamAV scan of release images"
+    label: ":mag: ClamAV scan of customer-facing images"
     command: bin/ci-builder run stable bin/pyactivate -m ci.deploy.malware_scan
     timeout_in_minutes: 60
     artifact_paths: [malware-scan/*.log]
@@ -36,8 +36,8 @@ steps:
   - id: deploy-docker
     label: ":rocket: :docker:"
     command: bin/ci-builder run stable bin/pyactivate -m ci.deploy.docker
-    # Release images are only tagged once the scan passes. It is a no-op on
-    # non-release builds.
+    # Scanned images are only tagged, from the digests the scan passed, once
+    # it passes.
     depends_on: deploy-malware-scan
     timeout_in_minutes: 30
     agents:

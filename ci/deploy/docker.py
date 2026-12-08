@@ -22,11 +22,15 @@ from materialize.rustc_flags import Sanitizer
 from materialize.version_list import get_all_mz_versions
 from materialize.xcompile import Arch
 
-# Release images are signed only when this is set, with each KMS key alias
-# below in the role's account, using credentials from exchanging the job's
-# Buildkite OIDC token for the role. i2 sets it in the agents' environment.
-SIGNING_ROLE_ARN_ENV = "MZ_IMAGE_SIGNING_ROLE_ARN"
-SIGNING_KEY_ALIASES = ("release-image-signing", "release-image-signing-p384")
+# Images are signed only when the role ARN variable is set, with each KMS key
+# alias in the role's account, using credentials from exchanging the job's
+# Buildkite OIDC token for the role. i2 sets both variables in the agents'
+# environment. Main-branch images use a key customers do not trust.
+RELEASE_SIGNING = (
+    "MZ_IMAGE_SIGNING_ROLE_ARN",
+    ("release-image-signing", "release-image-signing-p384"),
+)
+DEV_SIGNING = ("MZ_IMAGE_SIGNING_DEV_ROLE_ARN", ("image-signing-dev",))
 SIGNING_REGION = "us-east-1"
 MALWARE_SCAN_PREDICATE_TYPE = "https://materialize.com/attestations/malware-scan/v1"
 
@@ -84,23 +88,27 @@ def _sign(ref: str, keys: list[str], env: dict[str, str], *args: str) -> None:
 
 
 def sign_images(
-    tag: str, deps: dict[str, mzbuild.DependencySet], refs: dict[str, str]
+    tag: str,
+    deps: dict[str, mzbuild.DependencySet],
+    refs: dict[str, str],
+    signing: tuple[str, tuple[str, ...]],
 ) -> None:
     """Sign the release index of each scanned image and attest its scan.
 
     Only scanned images are signed. Test images also get release tags, but
     customers should not be able to verify them as Materialize releases.
     """
-    role_arn = os.environ.get(SIGNING_ROLE_ARN_ENV)
+    role_env, aliases = signing
+    role_arn = os.environ.get(role_env)
     if not role_arn:
-        print(f"--- {SIGNING_ROLE_ARN_ENV} not set, not signing images")
+        print(f"--- {role_env} not set, not signing images")
         return
     print(f"--- Signing images with Docker tag {tag}")
     env = _signing_env(role_arn)
     account = role_arn.split(":")[4]
     keys = [
         f"awskms:///arn:aws:kms:{SIGNING_REGION}:{account}:alias/{alias}"
-        for alias in SIGNING_KEY_ALIASES
+        for alias in aliases
     ]
     prefixes = [""]
     if os.getenv("GITHUB_GHCR_TOKEN"):
@@ -204,16 +212,16 @@ def main() -> None:
         for repo in repos
     ]
 
+    # Scanned images are published from the digests the scan passed, not their
+    # mzbuild tags.
+    arch_deps = {repo.rd.arch.go_str(): d for repo, d in zip(repos, deps, strict=True)}
+    refs = scanned_refs(arch_deps)
+
     if buildkite_tag:
-        # On tag builds, always tag the images as such. Scanned images are
-        # published from the digests the scan passed, not their mzbuild tags.
-        arch_deps = {
-            repo.rd.arch.go_str(): d for repo, d in zip(repos, deps, strict=True)
-        }
-        refs = scanned_refs(arch_deps)
+        # On tag builds, always tag the images as such.
         mzbuild.publish_multiarch_images(buildkite_tag, deps, refs)
         # `latest`, if pushed below, points at the same digests.
-        sign_images(buildkite_tag, arch_deps, refs)
+        sign_images(buildkite_tag, arch_deps, refs, RELEASE_SIGNING)
 
         # Also tag the images as `latest` if this is the latest version.
         version = MzVersion.parse_mz(buildkite_tag)
@@ -222,12 +230,13 @@ def main() -> None:
             mzbuild.publish_multiarch_images("latest", deps, refs)
     else:
         mz_version = ci_util.get_mz_version()
-        mzbuild.publish_multiarch_images("unstable", deps)
+        mzbuild.publish_multiarch_images("unstable", deps, refs)
         # Ideally we'd use SemVer metadata (e.g., `v1.0.0+metadata`), but `+`
         # is not a valid character in Docker tags, so we use `--` instead.
-        mzbuild.publish_multiarch_images(
-            f'v{mz_version}--main.g{git.rev_parse("HEAD")}', deps
-        )
+        main_tag = f'v{mz_version}--main.g{git.rev_parse("HEAD")}'
+        mzbuild.publish_multiarch_images(main_tag, deps, refs)
+        # `unstable` points at the same digests.
+        sign_images(main_tag, arch_deps, refs, DEV_SIGNING)
 
         # Sync image descriptions to Docker Hub. The image descriptions are the
         # same across architectures, so we arbitrarily choose the first
