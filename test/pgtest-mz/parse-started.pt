@@ -68,3 +68,27 @@ BindComplete
 DataRow {"fields":["1"]}
 CommandComplete {"tag":"SELECT 1"}
 ReadyForQuery {"status":"I"}
+
+# The statements of a simple query that follows an unsynced Parse must share
+# one timestamp too. The Parse leaves the session in a single-statement
+# transaction, and the sleep moves the global timestamp forward between the
+# first and the last read.
+send
+Parse {"query": "SELECT 1"}
+Query {"query": "SELECT 1 FROM pg_type LIMIT 1; SELECT mz_unsafe.mz_sleep(1) FROM pg_type LIMIT 1; SELECT 1 FROM pg_type LIMIT 1"}
+----
+
+until
+ReadyForQuery
+----
+ParseComplete
+RowDescription {"fields":[{"name":"?column?"}]}
+DataRow {"fields":["1"]}
+CommandComplete {"tag":"SELECT 1"}
+RowDescription {"fields":[{"name":"?column?"}]}
+DataRow {"fields":["NULL"]}
+CommandComplete {"tag":"SELECT 1"}
+RowDescription {"fields":[{"name":"?column?"}]}
+DataRow {"fields":["1"]}
+CommandComplete {"tag":"SELECT 1"}
+ReadyForQuery {"status":"I"}
