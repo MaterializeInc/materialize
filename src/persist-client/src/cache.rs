@@ -161,6 +161,12 @@ impl PersistClientCache {
         self.metrics.shards.shard(shard_id, name)
     }
 
+    /// Shuts down the isolated runtime that this cache's clients share, see
+    /// [`IsolatedRuntime::shutdown_timeout`].
+    pub fn shutdown_isolated_runtime(&self, timeout: Duration) {
+        self.isolated_runtime.shutdown_timeout(timeout);
+    }
+
     /// Clears the state cache, allowing for tests with disconnected states.
     ///
     /// Only exposed for testing.

@@ -1173,7 +1173,10 @@ statement ok
 RESET cluster_replica
 
 statement ok
-SELECT mz_unsafe.mz_sleep(4)
+SET cluster = quickstart
+
+statement ok
+SELECT mz_unsafe.mz_sleep(10)
 
 statement ok
 BEGIN
