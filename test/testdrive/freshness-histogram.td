@@ -32,28 +32,28 @@ ALTER SYSTEM SET freshness_histogram_flush_interval = '1s'
     o.name,
     h.period,
     h.period_start + h.period = h.period_end,
-    date_trunc(CASE h.period WHEN INTERVAL '1 minute' THEN 'minute' ELSE 'day' END,
+    date_trunc(CASE h.period WHEN INTERVAL '1 minute' THEN 'minute' ELSE 'hour' END,
                h.period_start) = h.period_start
   FROM mz_internal.mz_freshness_histogram h
   JOIN mz_objects o ON o.id = h.object_id
   WHERE o.name LIKE 'fh\_%'
 fh_idx      00:01:00  true  true
-fh_idx      "1 day"   true  true
+fh_idx      01:00:00  true  true
 fh_mv       00:01:00  true  true
-fh_mv       "1 day"   true  true
+fh_mv       01:00:00  true  true
 fh_src      00:01:00  true  true
-fh_src      "1 day"   true  true
+fh_src      01:00:00  true  true
 fh_src_tbl  00:01:00  true  true
-fh_src_tbl  "1 day"   true  true
+fh_src_tbl  01:00:00  true  true
 fh_tbl      00:01:00  true  true
-fh_tbl      "1 day"   true  true
+fh_tbl      01:00:00  true  true
 
 # Both resolutions count the same samples. Nothing here is old enough to
 # expire, and a query reads both at one timestamp.
 
 > SELECT o.name,
     sum(h.count) FILTER (WHERE h.period = INTERVAL '1 minute')
-      = sum(h.count) FILTER (WHERE h.period = INTERVAL '1 day')
+      = sum(h.count) FILTER (WHERE h.period = INTERVAL '1 hour')
   FROM mz_internal.mz_freshness_histogram h
   JOIN mz_objects o ON o.id = h.object_id
   WHERE o.name LIKE 'fh\_%'
@@ -76,11 +76,15 @@ fh_tbl      true
   )
 true
 
-# Buckets are 100ms wide below 10s, and all bounds are multiples of 100ms.
+# From 16ms on, a bucket is at most an eighth as wide as its lower bound, and
+# its bounds are multiples of its width.
 
 > SELECT
-    bool_and(upper_bound_ms - lower_bound_ms = 100) FILTER (WHERE lower_bound_ms < 10000),
-    bool_and(lower_bound_ms % 100 = 0 AND upper_bound_ms % 100 = 0),
+    coalesce(bool_and(upper_bound_ms = 16) FILTER (WHERE lower_bound_ms = 0), true),
+    bool_and(
+      (upper_bound_ms - lower_bound_ms) * 8 <= lower_bound_ms
+      AND lower_bound_ms % (upper_bound_ms - lower_bound_ms) = 0
+    ) FILTER (WHERE lower_bound_ms > 0),
     bool_and(lower_bound_ms < upper_bound_ms)
   FROM mz_internal.mz_freshness_histogram
   WHERE lower_bound_ms IS NOT NULL
@@ -91,7 +95,7 @@ true true true
 > SELECT o.name, sum(h.count) FILTER (WHERE h.upper_bound_ms <= 20000) > 0
   FROM mz_internal.mz_freshness_histogram h
   JOIN mz_objects o ON o.id = h.object_id
-  WHERE o.name LIKE 'fh\_%' AND h.period = INTERVAL '1 day'
+  WHERE o.name LIKE 'fh\_%' AND h.period = INTERVAL '1 hour'
   GROUP BY o.name
 fh_idx      true
 fh_mv       true

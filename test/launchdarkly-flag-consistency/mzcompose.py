@@ -302,9 +302,9 @@ KNOWN_MISSING_FROM_LD: set[str] = set("""
     enable_unlimited_retain_history
     enable_will_distinct_propagation
     enable_with_ordinality_legacy_fallback
-    freshness_histogram_day_retention_interval
     freshness_histogram_enabled
     freshness_histogram_flush_interval
+    freshness_histogram_hour_retention_interval
     freshness_histogram_minute_retention_interval
     grpc_client_connect_timeout
     hydration_history_collection_interval

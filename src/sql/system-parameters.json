@@ -1886,15 +1886,6 @@
       "dyncfg": false
     },
     {
-      "name": "freshness_histogram_day_retention_interval",
-      "typeName": "duration",
-      "default": "30 d",
-      "description": "How long to keep a per-day freshness histogram after its day ends.",
-      "scope": "environment",
-      "userVisible": false,
-      "dyncfg": true
-    },
-    {
       "name": "freshness_histogram_enabled",
       "typeName": "boolean",
       "default": "on",
@@ -1908,6 +1899,15 @@
       "typeName": "duration",
       "default": "1 min",
       "description": "How often the freshness histogram writer commits the samples it has collected.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
+      "name": "freshness_histogram_hour_retention_interval",
+      "typeName": "duration",
+      "default": "30 d",
+      "description": "How long to keep a per-hour freshness histogram after its hour ends.",
       "scope": "environment",
       "userVisible": false,
       "dyncfg": true

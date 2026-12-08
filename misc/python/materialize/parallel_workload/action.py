@@ -3467,7 +3467,7 @@ class FlipFlagsAction(Action):
             "freshness_histogram_enabled",
             "freshness_histogram_flush_interval",
             "freshness_histogram_minute_retention_interval",
-            "freshness_histogram_day_retention_interval",
+            "freshness_histogram_hour_retention_interval",
             "enable_timely_zero_copy",
             "enable_timely_zero_copy_lgalloc",
             "timely_zero_copy_limit",

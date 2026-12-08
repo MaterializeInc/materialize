@@ -9725,7 +9725,7 @@ EXPLAIN SELECT * FROM "mz_internal"."mz_freshness_histogram";
 Explained Query:
   →Map/Filter/Project
     Project: #0, #1, #8, #3..=#7
-    Map: case when (#2{kind} = "minute") then 00:01:00 else 1 day end
+    Map: case when (#2{kind} = "minute") then 00:01:00 else 01:00:00 end
       →Accumulable GroupAggregate
         Simple aggregates: count(*)
         Key:
@@ -9733,7 +9733,7 @@ Explained Query:
         →Read mz_internal.mz_freshness_histogram_raw
 
 Source mz_internal.mz_freshness_histogram_raw
-  filter=(((#0{kind} = "day") OR (#0{kind} = "minute")))
+  filter=(((#0{kind} = "hour") OR (#0{kind} = "minute")))
 
 Target cluster: mz_catalog_server
 

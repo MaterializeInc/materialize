@@ -169,14 +169,14 @@ mod tests {
         for (rows, expected) in [
             (vec![(Resolution::Minute, 0)], false),
             (vec![(Resolution::Minute, 3 * MINUTE_MS)], false),
-            (vec![(Resolution::Day, 0)], false),
+            (vec![(Resolution::Hour, 0)], false),
             (vec![(Resolution::Minute, MINUTE_MS)], true),
             (
                 vec![(Resolution::Minute, 0), (Resolution::Minute, 3 * MINUTE_MS)],
                 true,
             ),
             (
-                vec![(Resolution::Day, 0), (Resolution::Minute, MINUTE_MS)],
+                vec![(Resolution::Hour, 0), (Resolution::Minute, MINUTE_MS)],
                 true,
             ),
         ] {

@@ -3640,7 +3640,7 @@ pub static MZ_FRESHNESS_HISTOGRAM: LazyLock<BuiltinView> = LazyLock::new(|| Buil
         ("period_end", "The exclusive end of the period."),
         (
             "period",
-            "The resolution of the histogram: `1 minute` or `1 day`. Both resolutions count the same samples, so aggregate over one of them.",
+            "The resolution of the histogram: `1 minute` or `1 hour`. Both resolutions count the same samples, so aggregate over one of them.",
         ),
         (
             "object_id",
@@ -3668,14 +3668,14 @@ pub static MZ_FRESHNESS_HISTOGRAM: LazyLock<BuiltinView> = LazyLock::new(|| Buil
 SELECT
     period_start,
     period_end,
-    CASE kind WHEN 'minute' THEN INTERVAL '1 minute' ELSE INTERVAL '1 day' END AS period,
+    CASE kind WHEN 'minute' THEN INTERVAL '1 minute' ELSE INTERVAL '1 hour' END AS period,
     object_id,
     lower_bound_ms,
     upper_bound_ms,
     labels,
     count(*) AS count
 FROM mz_internal.mz_freshness_histogram_raw
-WHERE kind IN ('minute', 'day')
+WHERE kind IN ('minute', 'hour')
 GROUP BY period_start, period_end, kind, object_id, lower_bound_ms, upper_bound_ms, labels",
     access: vec![PUBLIC_SELECT],
     ontology: None,

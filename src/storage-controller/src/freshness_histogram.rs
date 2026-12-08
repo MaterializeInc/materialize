@@ -49,7 +49,7 @@ use mz_storage_client::freshness_histogram::{
 use mz_storage_client::metrics::FreshnessHistogramMetrics;
 use mz_storage_types::StorageDiff;
 use mz_storage_types::dyncfgs::{
-    FRESHNESS_HISTOGRAM_DAY_RETENTION_INTERVAL, FRESHNESS_HISTOGRAM_FLUSH_INTERVAL,
+    FRESHNESS_HISTOGRAM_FLUSH_INTERVAL, FRESHNESS_HISTOGRAM_HOUR_RETENTION_INTERVAL,
     FRESHNESS_HISTOGRAM_MINUTE_RETENTION_INTERVAL,
 };
 use mz_storage_types::sources::SourceData;
@@ -85,7 +85,7 @@ const ADMISSION_GRACE_MS: u64 = 5 * SECOND_MS;
 const QUEUE_CAPACITY: usize = 1024;
 
 /// The most expired periods a single scan retracts, per resolution.
-const GC_MAX_PERIODS: [(Resolution, u64); 2] = [(Resolution::Minute, 60), (Resolution::Day, 1)];
+const GC_MAX_PERIODS: [(Resolution, u64); 2] = [(Resolution::Minute, 60), (Resolution::Hour, 24)];
 
 /// How often a write is tried per tick before it waits for the next one.
 ///
@@ -101,7 +101,7 @@ const RESTART_BACKOFF: Duration = Duration::from_secs(10);
 struct Policy {
     flush_interval: Duration,
     minute_retention_ms: u64,
-    day_retention_ms: u64,
+    hour_retention_ms: u64,
 }
 
 impl Policy {
@@ -110,7 +110,7 @@ impl Policy {
         Self {
             flush_interval: FRESHNESS_HISTOGRAM_FLUSH_INTERVAL.get(config),
             minute_retention_ms: millis(FRESHNESS_HISTOGRAM_MINUTE_RETENTION_INTERVAL.get(config)),
-            day_retention_ms: millis(FRESHNESS_HISTOGRAM_DAY_RETENTION_INTERVAL.get(config)),
+            hour_retention_ms: millis(FRESHNESS_HISTOGRAM_HOUR_RETENTION_INTERVAL.get(config)),
         }
     }
 
@@ -118,7 +118,7 @@ impl Policy {
     fn retained_from(&self, resolution: Resolution, now: u64) -> u64 {
         let retention = match resolution {
             Resolution::Minute => self.minute_retention_ms,
-            Resolution::Day => self.day_retention_ms,
+            Resolution::Hour => self.hour_retention_ms,
         };
         // A period expires `retention` after its end, so the period that
         // contains `now - retention` is the oldest one still retained.
