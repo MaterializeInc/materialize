@@ -26,7 +26,7 @@ Materialize to handle:
 Turn the data siloed across your microservices into business objects that
 agents and apps can use, kept up to date as the data changes.
 {{< /card >}}
-{{< card title="Proactive agents" >}}
+{{< card title="Proactive agents" href="/fundamentals/architecture-patterns/proactive-agents/" >}}
 Define business events in SQL. Materialize pushes each one the moment it
 happens, so agents wake up when the business needs them instead of polling.
 {{< /card >}}
