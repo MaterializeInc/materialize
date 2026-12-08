@@ -1,12 +1,14 @@
 ---
-title: "Use AWS Context with the MCP server for agents"
+title: "AWS Context"
 description: "Let an agent on Amazon Bedrock find Materialize views through AWS Context and query them live through the materialize-agent MCP server."
 mermaid: true
+aliases:
+  - /developer-tools/mcp-server/mcp-agent-aws-context/
 menu:
   main:
-    parent: "mcp-server-agent"
-    name: "Use with AWS Context"
-    weight: 5
+    parent: "agent-platforms"
+    name: "AWS Context"
+    weight: 10
 ---
 
 [AWS Context](https://docs.aws.amazon.com/context/latest/userguide/what-is-service.html)
