@@ -11,37 +11,55 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import React from "react";
-import { Route, Routes } from "react-router-dom";
+import { Route, Routes, useNavigate } from "react-router-dom";
 
-import { CreateByocStackRequest } from "~/api/cloudGlobalApi";
+import { ByocStackGrant, CreateByocStackRequest } from "~/api/cloudGlobalApi";
 import {
   buildByocStack,
+  buildByocStackResponse,
   buildByocStacksResponse,
   buildCreateByocStackResponse,
+  buildGrantByocStackResponse,
 } from "~/api/mocks/cloudGlobalApiHandlers";
+import { buildCreateRegionResponse } from "~/api/mocks/cloudRegionApiHandlers";
 import server from "~/api/mocks/server";
 import { renderComponent, RenderWithPathname } from "~/test/utils";
 
 import { ByocRoutes } from "./ByocRoutes";
 
-const renderWizard = async (
-  createResponse: Parameters<typeof buildCreateByocStackResponse>[0] = {},
-) => {
-  server.use(
-    buildByocStacksResponse(),
-    buildCreateByocStackResponse(createResponse),
-  );
-  const result = await renderComponent(
+const GRANT: ByocStackGrant = {
+  deployerServiceAccountEmail:
+    "analytics-deployer@analytics-byoc.iam.gserviceaccount.com",
+  workloadIdentityProvider:
+    "projects/123/locations/global/workloadIdentityPools/analytics-materialize/providers/analytics-deployer",
+};
+
+const renderAt = async (path: string) => {
+  await renderComponent(
     <RenderWithPathname>
       <Routes>
         <Route path="byoc/*" element={<ByocRoutes />} />
       </Routes>
     </RenderWithPathname>,
-    { initialRouterEntries: ["/byoc/new"] },
+    { initialRouterEntries: [path] },
   );
-  const user = userEvent.setup();
+  return userEvent.setup();
+};
+
+const renderWizard = async () => {
+  const user = await renderAt("/byoc/new");
   await user.click(await screen.findByRole("button", { name: /Continue/ }));
-  return { ...result, user };
+  return { user };
+};
+
+/** Configure creates the stack, so its button is the one that advances. */
+const createStackButton = () =>
+  screen.getByRole("button", { name: /Continue/ });
+
+/** Stands in for the browser's Back button. */
+const HistoryBack = () => {
+  const navigate = useNavigate();
+  return <button onClick={() => navigate(-1)}>History back</button>;
 };
 
 const fillConfiguration = async (user: ReturnType<typeof userEvent.setup>) => {
@@ -51,29 +69,188 @@ const fillConfiguration = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.type(screen.getByLabelText(/Region/), "us-central1");
 };
 
+const fillGrant = async (
+  user: ReturnType<typeof userEvent.setup>,
+  grant: ByocStackGrant,
+) => {
+  await user.type(
+    await screen.findByLabelText(/Deployer service account/),
+    grant.deployerServiceAccountEmail,
+  );
+  await user.type(
+    screen.getByLabelText(/Workload identity provider/),
+    grant.workloadIdentityProvider,
+  );
+  await user.click(screen.getByRole("button", { name: /Grant access/ }));
+};
+
 describe("NewByocStack", () => {
-  it("creates a GCP stack and returns to the stack list", async () => {
-    const { user } = await renderWizard();
-    let request: CreateByocStackRequest | undefined;
+  beforeEach(() => {
     server.use(
-      http.post("*/api/stack", async ({ request: received }) => {
-        request = (await received.json()) as CreateByocStackRequest;
+      buildByocStacksResponse(),
+      buildByocStackResponse(),
+      buildCreateByocStackResponse(),
+      buildGrantByocStackResponse(),
+      buildCreateRegionResponse(),
+    );
+  });
+
+  it("creates a stack, grants access and starts its environment", async () => {
+    let created: CreateByocStackRequest | undefined;
+    server.use(
+      http.post("*/api/stack", async ({ request }) => {
+        created = (await request.json()) as CreateByocStackRequest;
         return HttpResponse.json(buildByocStack(), { status: 201 });
       }),
     );
+    const { user } = await renderWizard();
 
     await fillConfiguration(user);
-    await user.click(screen.getByRole("button", { name: /Create stack/ }));
+    await user.click(createStackButton());
 
-    await waitFor(() =>
-      expect(screen.getByTestId("pathname")).toHaveTextContent(/^\/byoc$/),
-    );
-    expect(request).toEqual({
+    expect(await screen.findByText("Apply the access grant")).toBeVisible();
+    expect(created).toEqual({
       displayName: "Analytics",
       namePrefix: "analytics",
       region: "us-central1",
       cloud: { gcp: { projectId: "analytics-byoc" } },
     });
+    expect(document.body).toHaveTextContent(
+      `external_id = "${buildByocStack().externalId}"`,
+    );
+
+    await fillGrant(user, GRANT);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("pathname")).toHaveTextContent(/^\/byoc$/),
+    );
+    expect(
+      await screen.findByText(
+        "Access granted. Materialize is deploying your stack.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("resumes at the grant step for a stack waiting for its grant", async () => {
+    await renderAt("/byoc/new?stack=byoc-1");
+
+    expect(await screen.findByText("Apply the access grant")).toBeVisible();
+    expect(document.body).toHaveTextContent('project_id = "analytics-byoc"');
+  });
+
+  it("explains a deployer service account from another project", async () => {
+    const user = await renderAt("/byoc/new?stack=byoc-1");
+
+    await user.type(
+      await screen.findByLabelText(/Deployer service account/),
+      "analytics-deployer@other-project.iam.gserviceaccount.com",
+    );
+    await user.tab();
+
+    expect(
+      await screen.findByText(/a service account in project analytics-byoc/),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: /Grant access/ })).toBeDisabled();
+  });
+
+  it("goes back to the stack list from the grant step", async () => {
+    const user = await renderAt("/byoc/new?stack=byoc-1");
+
+    await user.click(await screen.findByRole("button", { name: "Back" }));
+
+    expect(screen.getByTestId("pathname")).toHaveTextContent(/^\/byoc$/);
+  });
+
+  it("doesn't ask for a grant a stack already has", async () => {
+    server.use(
+      buildByocStackResponse({
+        payload: buildByocStack({
+          cloud: { gcp: { projectId: "analytics-byoc", awaitingGrant: false } },
+        }),
+      }),
+    );
+    await renderAt("/byoc/new?stack=byoc-1");
+
+    expect(
+      await screen.findByText("This stack isn't waiting for an access grant."),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: /Grant access/ })).toBeDisabled();
+  });
+
+  it("doesn't ask for a grant for a stack being deleted", async () => {
+    server.use(
+      buildByocStackResponse({
+        payload: buildByocStack({ phase: "Deleting" }),
+      }),
+    );
+    await renderAt("/byoc/new?stack=byoc-1");
+
+    expect(
+      await screen.findByText("This stack isn't waiting for an access grant."),
+    ).toBeVisible();
+  });
+
+  it("says when the stack to grant doesn't exist", async () => {
+    server.use(buildByocStackResponse({ status: 404 }));
+    await renderAt("/byoc/new?stack=byoc-404");
+
+    expect(await screen.findByText("This stack doesn't exist.")).toBeVisible();
+  });
+
+  it("trims outputs pasted with trailing whitespace", async () => {
+    let granted: ByocStackGrant | undefined;
+    server.use(
+      http.post("*/api/stack/:name/grant", async ({ request }) => {
+        granted = (await request.json()) as ByocStackGrant;
+        return HttpResponse.json(buildByocStack());
+      }),
+    );
+    const user = await renderAt("/byoc/new?stack=byoc-1");
+
+    await fillGrant(user, {
+      deployerServiceAccountEmail: `${GRANT.deployerServiceAccountEmail}  `,
+      workloadIdentityProvider: `${GRANT.workloadIdentityProvider} `,
+    });
+
+    await waitFor(() => expect(granted).toEqual(GRANT));
+  });
+
+  it("moves on to the stack list when its environment can't be created", async () => {
+    server.use(buildCreateRegionResponse("enablement-pending", 500));
+    const user = await renderAt("/byoc/new?stack=byoc-1");
+
+    await fillGrant(user, GRANT);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("pathname")).toHaveTextContent(/^\/byoc$/),
+    );
+    expect(
+      await screen.findByText(/environment couldn't be created/),
+    ).toBeInTheDocument();
+  });
+
+  it("doesn't return to the create form on browser Back", async () => {
+    await renderComponent(
+      <RenderWithPathname>
+        <Routes>
+          <Route path="byoc/*" element={<ByocRoutes />} />
+        </Routes>
+        <HistoryBack />
+      </RenderWithPathname>,
+      { initialRouterEntries: ["/byoc", "/byoc/new"] },
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Continue/ }));
+    await fillConfiguration(user);
+    await user.click(createStackButton());
+    expect(await screen.findByText("Apply the access grant")).toBeVisible();
+
+    // The wizard's modal hides everything outside it from the a11y tree.
+    await user.click(
+      screen.getByRole("button", { name: "History back", hidden: true }),
+    );
+
+    expect(screen.getByTestId("pathname")).toHaveTextContent(/^\/byoc$/);
   });
 
   it("explains an invalid name prefix before submitting", async () => {
@@ -87,7 +264,7 @@ describe("NewByocStack", () => {
     expect(
       await screen.findByText(/Use 2 to 15 lowercase letters/),
     ).toBeVisible();
-    expect(screen.getByRole("button", { name: /Create stack/ })).toBeDisabled();
+    expect(createStackButton()).toBeDisabled();
   });
 
   it("flags overlapping network ranges until the other range is fixed", async () => {
@@ -100,7 +277,7 @@ describe("NewByocStack", () => {
     await user.tab();
 
     expect(await screen.findByText("Overlaps the subnet range.")).toBeVisible();
-    expect(screen.getByRole("button", { name: /Create stack/ })).toBeDisabled();
+    expect(createStackButton()).toBeDisabled();
 
     await user.clear(screen.getByLabelText(/Subnet range/));
     await user.type(screen.getByLabelText(/Subnet range/), "172.16.0.0/20");
@@ -109,14 +286,15 @@ describe("NewByocStack", () => {
     await waitFor(() =>
       expect(screen.queryByText(/^Overlaps the/)).not.toBeInTheDocument(),
     );
-    expect(screen.getByRole("button", { name: /Create stack/ })).toBeEnabled();
+    expect(createStackButton()).toBeEnabled();
   });
 
   it("says why the stack couldn't be created", async () => {
-    const { user } = await renderWizard({ status: 403 });
+    server.use(buildCreateByocStackResponse({ status: 403 }));
+    const { user } = await renderWizard();
 
     await fillConfiguration(user);
-    await user.click(screen.getByRole("button", { name: /Create stack/ }));
+    await user.click(createStackButton());
 
     expect(
       await screen.findByText("Your account can't create stacks yet."),

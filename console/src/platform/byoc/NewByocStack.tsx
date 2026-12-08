@@ -21,7 +21,7 @@ import {
 } from "@chakra-ui/react";
 import React, { useState } from "react";
 import { UseFormReturn } from "react-hook-form";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
 import Alert from "~/components/Alert";
 import { CodeBlock } from "~/components/copyableComponents";
@@ -34,9 +34,9 @@ import {
   WizardStep,
 } from "~/components/formComponentsV2";
 import { Modal } from "~/components/Modal";
-import { useToast } from "~/hooks/useToast";
 import { BYOC_PATH } from "~/platform/routeHelpers";
 
+import { ByocGrantFlow } from "./ByocGrantFlow";
 import {
   buildCreateStackRequest,
   createStackErrorMessage,
@@ -53,6 +53,7 @@ import { useCreateByocStack } from "./queries";
 const STEPS: WizardStep[] = [
   { id: "prerequisites", label: "Prerequisites" },
   { id: "configure", label: "Configure stack" },
+  { id: "grant", label: "Grant access" },
 ];
 
 // NOTE: copied from the GCP grant module's README in the cloud repo, which
@@ -121,7 +122,11 @@ const PrerequisitesStep = () => (
 const NameSection = ({ form }: FormProp) => {
   const { formState, register } = form;
   return (
-    <FormSection caption="Step 1" title="Name your stack">
+    <FormSection
+      caption="Step 1"
+      title="Name your stack"
+      description="Nothing is deployed in your project until you grant access in the next step."
+    >
       <FormControl isInvalid={!!formState.errors.displayName} isRequired>
         <LabeledInput
           label="Display name"
@@ -267,9 +272,11 @@ const ConfigureStep = ({
   </FormContainer>
 );
 
-const NewByocStackContent = () => {
-  const navigate = useNavigate();
-  const toast = useToast();
+const CreateStackFlow = ({
+  onCreate,
+}: {
+  onCreate: (stackName: string) => void;
+}) => {
   const wizardSteps = useSteps({ index: 0, count: STEPS.length });
   const form = useNewByocStackForm();
   const { mutateAsync: createStack, isPending } = useCreateByocStack();
@@ -279,13 +286,11 @@ const NewByocStackContent = () => {
   const handleCreate = async (state: NewByocStackFormState) => {
     setGeneralFormError(undefined);
     try {
-      await createStack(buildCreateStackRequest(state));
+      const stack = await createStack(buildCreateStackRequest(state));
+      onCreate(stack.name);
     } catch (error) {
       setGeneralFormError(createStackErrorMessage(error));
-      return;
     }
-    toast({ description: "Stack created. It's waiting for its access grant." });
-    navigate(BYOC_PATH);
   };
 
   return (
@@ -307,6 +312,25 @@ const NewByocStackContent = () => {
         {...wizardSteps}
       />
     </chakra.form>
+  );
+};
+
+/**
+ * Like Create Source's `connectionId`, the `stack` search parameter carries
+ * the created stack to the grant step, so a reload or the stack list's
+ * "Continue setup" link resumes there.
+ */
+const NewByocStackContent = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const stackName = searchParams.get("stack");
+  return stackName ? (
+    <ByocGrantFlow stackName={stackName} steps={STEPS} />
+  ) : (
+    <CreateStackFlow
+      // Replace, so browser Back can't return to a form that creates another
+      // stack.
+      onCreate={(name) => setSearchParams({ stack: name }, { replace: true })}
+    />
   );
 };
 

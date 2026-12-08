@@ -10,12 +10,20 @@
 import { millisecondsInHour } from "date-fns/constants";
 
 import { ByocStack, Region } from "~/api/cloudGlobalApi";
+import { OpenApiFetchError } from "~/api/OpenApiFetchError";
 
 /**
  * How long a new stack can provision before setup says it's taking longer
  * than expected. Cloud's BYOC e2e test waits 7200 s for a stack to be Ready.
  */
 export const STACK_PROVISIONING_EXPECTED_MS = 2 * millisecondsInHour;
+
+/** The setup screens' message for a stack that failed to load. */
+export function stackLoadErrorMessage(error: unknown) {
+  return error instanceof OpenApiFetchError && error.status === 404
+    ? "This stack doesn't exist."
+    : "There was an error loading this stack.";
+}
 
 export type ByocStackStatus =
   | "awaitingGrant"
