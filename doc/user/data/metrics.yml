@@ -716,6 +716,12 @@ metrics:
     while the budget is static.
   source: src/timely-util/src/pool_config/metrics.rs
   visibility: internal
+- name: mz_column_pool_adaptive_shed_bytes_per_second
+  help: >-
+    The rate the adaptive budget last assumed the buffer pool evicts at, measured
+    while its spill threads are saturated, 0 while the budget is static.
+  source: src/timely-util/src/pool_config/metrics.rs
+  visibility: internal
 - name: mz_column_pool_admissions_budget_total
   help: >-
     Evicted chunks re-admitted to compressed-but-resident by an admitting read out

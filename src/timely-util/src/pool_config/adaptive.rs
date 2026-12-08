@@ -33,7 +33,9 @@
 //! eviction runs at a bounded rate. Memory it cannot evict in time the kernel
 //! swaps instead, whatever pages it picks. So the ceiling is also capped at
 //! what the spill threads can evict within the shed window, and the target
-//! grows no faster than they evict. It shrinks at once.
+//! grows no faster than they evict. It shrinks at once. The eviction rate
+//! depends on the replica's disk and on what else shares it, so the
+//! controller measures it (see [`ShedRate`]).
 //!
 //! The pool's slots and extents are mappings of its own, so the global
 //! allocator does not count them, and the heap reading excludes the pool.
@@ -55,9 +57,11 @@ use super::PoolPagerConfig;
 /// How often the controller reads the heap and retunes the pool.
 const INTERVAL: Duration = Duration::from_millis(250);
 
-/// Bytes one spill thread evicts per second. On staging, an MV sink spilling
-/// on M.1-medium wrote extents at about 600 MB/s with two spill threads.
-const SHED_BYTES_PER_THREAD: usize = 256 << 20;
+/// Bytes per second the pool is assumed to evict at until it has measured its
+/// own rate. On staging, an MV sink spilling on M.1-medium wrote extents at
+/// about 600 MB/s with two spill threads. The threads share one disk, so this
+/// does not scale with the thread count.
+const DEFAULT_SHED_BYTES_PER_SEC: usize = 512 << 20;
 
 /// Settings for the adaptive budget. See the module docs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,12 +77,12 @@ pub struct AdaptiveBudget {
 }
 
 /// What the controller works from: the configured budget and RSS target as
-/// floors, the rate the pool can evict at, and the adaptive settings.
+/// floors, the pool's spill threads, and the adaptive settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Params {
     floor_budget: usize,
     floor_rss: usize,
-    shed_bytes_per_sec: usize,
+    spill_threads: usize,
     adaptive: AdaptiveBudget,
 }
 
@@ -95,6 +99,8 @@ pub(super) static BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(super) static RSS_TARGET_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The heap bytes the controller last read, zero while it is not running.
 pub(super) static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The eviction rate the controller last used, zero while it is not running.
+pub(super) static SHED_BYTES_PER_SEC: AtomicU64 = AtomicU64::new(0);
 
 /// Registers how the process reads the bytes its heap holds. The first
 /// registration wins. Without one the adaptive budget stays at its floor.
@@ -112,12 +118,10 @@ pub(super) fn configure(pool: &Pool, cfg: &PoolPagerConfig) {
             apply(pool, cfg.budget_bytes, cfg.rss_target_bytes);
         }
         Some(adaptive) => {
-            // Without spill threads, workers evict inline at about one
-            // thread's rate.
             let new = Params {
                 floor_budget: cfg.budget_bytes,
                 floor_rss: cfg.rss_target_bytes,
-                shed_bytes_per_sec: SHED_BYTES_PER_THREAD.saturating_mul(cfg.spill_threads.max(1)),
+                spill_threads: cfg.spill_threads,
                 adaptive,
             };
             // Starting from the floors keeps the pool inside its configured
@@ -148,6 +152,7 @@ fn run() {
     // The limits last applied and when, starting from the floors `configure`
     // applies.
     let mut applied: Option<((usize, usize), Instant)> = None;
+    let mut shed = ShedRate::default();
     loop {
         std::thread::sleep(INTERVAL);
         let Some(pool) = super::global_pool_peek() else {
@@ -160,16 +165,26 @@ fn run() {
         let Some(params) = *params else {
             applied = None;
             HEAP_BYTES.store(0, Ordering::Relaxed);
+            SHED_BYTES_PER_SEC.store(0, Ordering::Relaxed);
             continue;
         };
         HEAP_BYTES.store(u64::cast_from(heap.unwrap_or(0)), Ordering::Relaxed);
         let now = Instant::now();
+        let stats = pool.stats();
+        shed.observe(
+            stats.extent_bytes_written,
+            params.spill_threads > 0
+                && stats.spill_in_flight >= u64::cast_from(params.spill_threads),
+            now,
+        );
+        let rate = shed.bytes_per_sec;
+        SHED_BYTES_PER_SEC.store(u64::cast_lossy(rate), Ordering::Relaxed);
         let (prev, since) = *applied.get_or_insert(((params.floor_budget, params.floor_rss), now));
         let target = match heap {
-            Some(heap) => limits(&params, heap),
+            Some(heap) => limits(&params, heap, rate),
             None => (params.floor_budget, params.floor_rss),
         };
-        let next = damped(&params, target, prev.1, now.duration_since(since));
+        let next = damped(&params, target, prev.1, now.duration_since(since), rate);
         if moved(prev, next, step_bytes(params.adaptive.ram_bytes)) {
             apply(&pool, next.0, next.1);
             applied = Some((next, now));
@@ -186,12 +201,60 @@ fn apply(pool: &Pool, budget: usize, rss_target: usize) {
     RSS_TARGET_BYTES.store(u64::cast_from(rss_target), Ordering::Relaxed);
 }
 
+/// The eviction rate of the pool, smoothed over the controller's intervals in
+/// which the spill threads were saturated.
+///
+/// Rates from other intervals measure how much there was to evict, not how
+/// fast the pool can evict. An interval counts as saturated when the spill
+/// queue held at least one entry per thread at both of its ends. Without
+/// spill threads no interval is saturated, and the rate stays at
+/// [`DEFAULT_SHED_BYTES_PER_SEC`].
+///
+/// The rate counts compressed extent bytes. A chunk that compresses frees
+/// more RAM than it writes, so this underestimates how fast the pool gives
+/// memory back, which errs toward a smaller ceiling.
+#[derive(Debug)]
+struct ShedRate {
+    bytes_per_sec: f64,
+    /// The extent bytes written at the last sample, whether that sample saw
+    /// the spill threads saturated, and when it was taken.
+    last: Option<(u64, bool, Instant)>,
+}
+
+impl Default for ShedRate {
+    fn default() -> Self {
+        ShedRate {
+            bytes_per_sec: f64::cast_lossy(DEFAULT_SHED_BYTES_PER_SEC),
+            last: None,
+        }
+    }
+}
+
+impl ShedRate {
+    /// Weight of each saturated interval in the rate. At one interval per
+    /// [`INTERVAL`], 3 s of saturation moves the rate 70% of the way to what
+    /// it measures.
+    const WEIGHT: f64 = 0.1;
+
+    /// Records that `written` extent bytes have been written by `now`.
+    fn observe(&mut self, written: u64, saturated: bool, now: Instant) {
+        if let Some((prev_written, prev_saturated, prev_at)) = self.last {
+            let secs = now.duration_since(prev_at).as_secs_f64();
+            if prev_saturated && saturated && secs > 0.0 {
+                let measured = f64::cast_lossy(written.saturating_sub(prev_written)) / secs;
+                self.bytes_per_sec += Self::WEIGHT * (measured - self.bytes_per_sec);
+            }
+        }
+        self.last = Some((written, saturated, now));
+    }
+}
+
 /// The budget and RSS target for a heap holding `heap` bytes, before damping,
-/// with the ceiling capped by the shed window (see the module docs).
-fn limits(params: &Params, heap: usize) -> (usize, usize) {
+/// with the ceiling capped by what the pool evicts at `shed` bytes per second
+/// within the shed window.
+fn limits(params: &Params, heap: usize, shed: f64) -> (usize, usize) {
     let ram = f64::cast_lossy(params.adaptive.ram_bytes);
-    let sheddable =
-        f64::cast_lossy(params.shed_bytes_per_sec) * params.adaptive.shed_window.as_secs_f64();
+    let sheddable = shed * params.adaptive.shed_window.as_secs_f64();
     let ceiling = usize::cast_lossy(ram * params.adaptive.ceiling_fraction)
         .min(
             params
@@ -213,17 +276,18 @@ fn budget_for(params: &Params, rss: usize) -> usize {
 
 /// The limits to apply next, moving from an RSS target of `prev_rss` applied
 /// `elapsed` ago towards `target`: a shrink at once, growth by at most what
-/// the spill threads evict in `elapsed`.
+/// the pool evicts at `shed` bytes per second in `elapsed`.
 fn damped(
     params: &Params,
     target: (usize, usize),
     prev_rss: usize,
     elapsed: Duration,
+    shed: f64,
 ) -> (usize, usize) {
     if target.1 <= prev_rss {
         return target;
     }
-    let grown = f64::cast_lossy(params.shed_bytes_per_sec) * elapsed.as_secs_f64();
+    let grown = shed * elapsed.as_secs_f64();
     let rss = target
         .1
         .min(prev_rss.saturating_add(usize::cast_lossy(grown)));
@@ -248,13 +312,12 @@ mod tests {
     const GIB: usize = 1 << 30;
 
     /// A 100 GiB replica with budget 0.2 and RSS target 0.25 as floors,
-    /// target 0.8 and ceiling 0.6. Spill threads that
-    /// shed 2 GiB/s over a 30 s window leave the ceiling in charge.
+    /// target 0.8 and ceiling 0.6, and a 30 s shed window.
     fn params() -> Params {
         Params {
             floor_budget: 20 * GIB,
             floor_rss: 25 * GIB,
-            shed_bytes_per_sec: 2 * GIB,
+            spill_threads: 2,
             adaptive: AdaptiveBudget {
                 ram_bytes: 100 * GIB,
                 target_fraction: 0.8,
@@ -264,11 +327,19 @@ mod tests {
         }
     }
 
+    /// `gib` GiB per second.
+    fn gib_per_sec(gib: f64) -> f64 {
+        gib * f64::cast_lossy(GIB)
+    }
+
+    /// Shedding 60 GiB within the 30 s window leaves the ceiling in charge.
+    fn shed() -> f64 {
+        gib_per_sec(2.0)
+    }
+
     #[mz_ore::test]
     fn sheds_cap_the_ceiling() {
-        let mut params = params();
-        params.shed_bytes_per_sec = GIB / 2;
-        let (budget, rss) = limits(&params, 0);
+        let (budget, rss) = limits(&params(), 0, gib_per_sec(0.5));
         assert_eq!(rss, 40 * GIB, "the floor plus 15 GiB shed in 30 s");
         assert_eq!(budget, 35 * GIB);
     }
@@ -276,14 +347,14 @@ mod tests {
     #[mz_ore::test]
     fn grows_no_faster_than_it_sheds() {
         let params = params();
-        let target = limits(&params, 0);
+        let target = limits(&params, 0, shed());
         assert_eq!(
-            damped(&params, target, 25 * GIB, Duration::from_secs(5)),
+            damped(&params, target, 25 * GIB, Duration::from_secs(5), shed()),
             (30 * GIB, 35 * GIB),
             "5 s at 2 GiB/s grows the target by 10 GiB"
         );
         assert_eq!(
-            damped(&params, target, 25 * GIB, Duration::from_secs(60)),
+            damped(&params, target, 25 * GIB, Duration::from_secs(60), shed()),
             target,
             "growth stops at the target"
         );
@@ -292,16 +363,55 @@ mod tests {
     #[mz_ore::test]
     fn shrinks_at_once() {
         let params = params();
-        let target = limits(&params, 70 * GIB);
+        let target = limits(&params, 70 * GIB, shed());
         assert_eq!(
-            damped(&params, target, 60 * GIB, Duration::ZERO),
+            damped(&params, target, 60 * GIB, Duration::ZERO, shed()),
             (20 * GIB, 25 * GIB)
         );
     }
 
     #[mz_ore::test]
+    fn shed_rate_starts_at_the_default() {
+        let rate = ShedRate::default();
+        assert_eq!(
+            rate.bytes_per_sec,
+            f64::cast_lossy(DEFAULT_SHED_BYTES_PER_SEC)
+        );
+    }
+
+    #[mz_ore::test]
+    fn shed_rate_learns_from_saturated_intervals() {
+        let mut rate = ShedRate::default();
+        let start = Instant::now();
+        let mut written = 0;
+        for i in 0..=100 {
+            rate.observe(written, true, start + INTERVAL * i);
+            written += u64::cast_from(GIB / 4);
+        }
+        let measured = rate.bytes_per_sec / gib_per_sec(1.0);
+        assert!(
+            (measured - 1.0).abs() < 0.01,
+            "a GiB per second, measured {measured} GiB/s"
+        );
+    }
+
+    #[mz_ore::test]
+    fn shed_rate_ignores_unsaturated_intervals() {
+        let mut rate = ShedRate::default();
+        let start = Instant::now();
+        // Saturated at only one end of each interval.
+        for i in 0..=100 {
+            rate.observe(u64::cast_from(i) * 1024, i % 2 == 0, start + INTERVAL * i);
+        }
+        assert_eq!(
+            rate.bytes_per_sec,
+            f64::cast_lossy(DEFAULT_SHED_BYTES_PER_SEC)
+        );
+    }
+
+    #[mz_ore::test]
     fn grows_into_headroom() {
-        let (budget, rss) = limits(&params(), 30 * GIB);
+        let (budget, rss) = limits(&params(), 30 * GIB, shed());
         assert_eq!(rss, 50 * GIB, "target 80 GiB minus a 30 GiB heap");
         assert_eq!(
             budget,
@@ -312,7 +422,7 @@ mod tests {
 
     #[mz_ore::test]
     fn stops_at_the_ceiling() {
-        let (budget, rss) = limits(&params(), 0);
+        let (budget, rss) = limits(&params(), 0, shed());
         assert_eq!(rss, 60 * GIB, "an empty heap still leaves 40% of RAM to it");
         assert_eq!(budget, 55 * GIB);
     }
@@ -321,7 +431,7 @@ mod tests {
     fn never_goes_below_the_floors() {
         for heap in [70 * GIB, 80 * GIB, 200 * GIB] {
             assert_eq!(
-                limits(&params(), heap),
+                limits(&params(), heap, shed()),
                 (20 * GIB, 25 * GIB),
                 "a {} GiB heap leaves the configured limits",
                 heap / GIB
@@ -333,7 +443,7 @@ mod tests {
     fn a_ceiling_below_the_floor_keeps_the_floor() {
         let mut params = params();
         params.adaptive.ceiling_fraction = 0.1;
-        assert_eq!(limits(&params, 0), (20 * GIB, 25 * GIB));
+        assert_eq!(limits(&params, 0, shed()), (20 * GIB, 25 * GIB));
     }
 
     #[mz_ore::test]
