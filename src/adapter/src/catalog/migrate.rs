@@ -29,6 +29,7 @@ use mz_sql::ast::{
 use mz_sql::catalog::{CatalogItemType, SessionCatalog};
 use mz_sql::names::{FullItemName, QualifiedItemName};
 use mz_sql::normalize;
+use mz_sql::plan::TryFromValue;
 use mz_sql::session::vars::{FORCE_SOURCE_TABLE_SYNTAX, Var, VarInput};
 use mz_sql_parser::ast::{Raw, Statement};
 use mz_storage_client::controller::StorageTxn;
@@ -495,10 +496,7 @@ fn rewrite_sources_to_tables(
                         .iter()
                         .find(|o| matches!(o.name, KafkaSourceConfigOptionName::Topic))
                         .expect("kafka sources must have a topic");
-                    let topic = match &topic_option.value {
-                        Some(WithOptionValue::Value(Value::String(topic))) => topic,
-                        _ => unreachable!("topic must be a string"),
-                    };
+                    let topic = String::try_from_value(topic_option.value.clone())?;
                     let external_reference = UnresolvedItemName::qualified(&[Ident::new(topic)?]);
 
                     let new_source_stmt =
@@ -1268,7 +1266,6 @@ fn rewrite_interval_option_floor_1s(
     label: &str,
 ) -> Result<(), anyhow::Error> {
     use mz_sql::ast::{Value, WithOptionValue};
-    use mz_sql::plan::TryFromValue;
 
     let dur = Duration::try_from_value(value.clone())
         .map_err(|e| anyhow::anyhow!("invalid value for {label}: {value:?}: {e}"))?;
