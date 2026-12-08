@@ -1526,6 +1526,15 @@
       "dyncfg": true
     },
     {
+      "name": "enable_password_rehash_on_login",
+      "typeName": "boolean",
+      "default": "off",
+      "description": "Whether a successful cleartext password login rehashes the role's stored password when it was hashed with fewer iterations than scram_iterations.",
+      "scope": "environment",
+      "userVisible": false,
+      "dyncfg": true
+    },
+    {
       "name": "enable_paused_cluster_readhold_downgrade",
       "typeName": "boolean",
       "default": "on",

@@ -433,6 +433,11 @@ def get_variable_system_parameters(
             ["true", "false"],
         ),
         VariableSystemParameter(
+            "enable_password_rehash_on_login",
+            "true",
+            ["true", "false"],
+        ),
+        VariableSystemParameter(
             "enable_simplify_from_less_existence",
             "true",
             ["true", "false"],

@@ -20,6 +20,13 @@ pub const ALLOW_USER_SESSIONS: Config<bool> = Config::new(
     ParameterScope::Environment,
 );
 
+pub const ENABLE_PASSWORD_REHASH_ON_LOGIN: Config<bool> = Config::new(
+    "enable_password_rehash_on_login",
+    false,
+    "Whether a successful cleartext password login rehashes the role's stored password when it was hashed with fewer iterations than scram_iterations.",
+    ParameterScope::Environment,
+);
+
 // Slightly awkward with the WITH prefix, but we can't start with a 0..
 pub const WITH_0DT_DEPLOYMENT_MAX_WAIT: Config<Duration> = Config::new(
     "with_0dt_deployment_max_wait",
@@ -549,6 +556,7 @@ pub const DEFAULT_HYDRATION_BURST_LINGER: Config<Duration> = Config::new(
 pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
     configs
         .add(&ALLOW_USER_SESSIONS)
+        .add(&ENABLE_PASSWORD_REHASH_ON_LOGIN)
         .add(&CLUSTER_CONTROLLER_TICK_INTERVAL)
         .add(&ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE)
         .add(&CLUSTER_RECONFIGURATION_ALLOWED_LAG)

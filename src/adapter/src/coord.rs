@@ -241,6 +241,7 @@ mod info_metrics;
 mod introspection;
 mod message_handler;
 mod metric_sink;
+mod password_rehash;
 mod privatelink_status;
 mod sql;
 mod validity;
@@ -469,6 +470,8 @@ pub enum Message {
     /// coordinator message loop from the catalog and live controller signals.
     /// See [`cluster_controller`].
     ClusterControllerRequest(cluster_controller::ClusterControllerRequest),
+    /// A rehashed role password, ready to store. See [`password_rehash`].
+    RolePasswordRehashed(password_rehash::RolePasswordRehash),
 }
 
 impl Message {
@@ -574,6 +577,7 @@ impl Message {
             Message::DrainStatementLog => "drain_statement_log",
             Message::PrivateLinkVpcEndpointEvents(_) => "private_link_vpc_endpoint_events",
             Message::ClusterControllerRequest(_) => "cluster_controller_request",
+            Message::RolePasswordRehashed(_) => "role_password_rehashed",
             Message::DeferredStatementReady => "deferred_statement_ready",
         }
     }
@@ -1947,6 +1951,9 @@ pub struct Coordinator {
     /// Only present during 0dt deployment, while in read-only mode, and taken
     /// by [`Coordinator::spawn_caught_up_check_task`].
     caught_up_check: Option<CaughtUpCheckContext>,
+
+    /// Permits for in-flight password rehashes. See [`password_rehash`].
+    password_rehash_permits: Arc<Semaphore>,
 
     /// The metrics registry, handed to the catalog info-metrics background task
     /// so it can register and own its `*_info` series.
@@ -5099,6 +5106,9 @@ pub fn serve(
                     webhook_concurrency_limit,
                     timestamp_oracle_config,
                     caught_up_check: clusters_caught_up_check,
+                    password_rehash_permits: Arc::new(Semaphore::new(
+                        password_rehash::MAX_IN_FLIGHT_PASSWORD_REHASHES,
+                    )),
                     installed_watch_sets: BTreeMap::new(),
                     connection_watch_sets: BTreeMap::new(),
                     cluster_replica_statuses: ClusterReplicaStatuses::new(),
