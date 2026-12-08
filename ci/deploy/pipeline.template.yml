@@ -40,8 +40,6 @@ steps:
     # non-release builds.
     depends_on: deploy-malware-scan
     timeout_in_minutes: 30
-    env:
-      MZ_IMAGE_SIGNING_ROLE_ARN: arn:aws:iam::834237029485:role/release-image-signing
     agents:
       queue: linux-x86_64-small
     retry:

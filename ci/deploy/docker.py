@@ -22,13 +22,12 @@ from materialize.rustc_flags import Sanitizer
 from materialize.version_list import get_all_mz_versions
 from materialize.xcompile import Arch
 
-# Release images are signed only when this is set, with each KMS key below,
-# using credentials from exchanging the job's Buildkite OIDC token for this role.
+# Release images are signed only when this is set, with each KMS key alias
+# below in the role's account, using credentials from exchanging the job's
+# Buildkite OIDC token for the role. i2 sets it in the agents' environment.
 SIGNING_ROLE_ARN_ENV = "MZ_IMAGE_SIGNING_ROLE_ARN"
-SIGNING_KEYS = [
-    f"awskms:///arn:aws:kms:us-east-1:834237029485:alias/{alias}"
-    for alias in ("release-image-signing", "release-image-signing-p384")
-]
+SIGNING_KEY_ALIASES = ("release-image-signing", "release-image-signing-p384")
+SIGNING_REGION = "us-east-1"
 MALWARE_SCAN_PREDICATE_TYPE = "https://materialize.com/attestations/malware-scan/v1"
 
 
@@ -37,18 +36,22 @@ def _signing_env(role_arn: str) -> dict[str, str]:
         ["buildkite-agent", "oidc", "request-token", "--audience", "sts.amazonaws.com"],
         text=True,
     ).strip()
-    creds = boto3.client("sts", region_name="us-east-1").assume_role_with_web_identity(
+    creds = boto3.client(
+        "sts", region_name=SIGNING_REGION
+    ).assume_role_with_web_identity(
         RoleArn=role_arn,
         RoleSessionName=f"buildkite-{os.environ['BUILDKITE_JOB_ID']}"[:64],
         WebIdentityToken=token,
         DurationSeconds=3600,
-    )["Credentials"]
+    )[
+        "Credentials"
+    ]
     return {
         **os.environ,
         "AWS_ACCESS_KEY_ID": creds["AccessKeyId"],
         "AWS_SECRET_ACCESS_KEY": creds["SecretAccessKey"],
         "AWS_SESSION_TOKEN": creds["SessionToken"],
-        "AWS_REGION": "us-east-1",
+        "AWS_REGION": SIGNING_REGION,
     }
 
 
@@ -94,6 +97,11 @@ def sign_images(
         return
     print(f"--- Signing images with Docker tag {tag}")
     env = _signing_env(role_arn)
+    account = role_arn.split(":")[4]
+    keys = [
+        f"awskms:///arn:aws:kms:{SIGNING_REGION}:{account}:alias/{alias}"
+        for alias in SIGNING_KEY_ALIASES
+    ]
     prefixes = [""]
     if os.getenv("GITHUB_GHCR_TOKEN"):
         prefixes.append(mzbuild.GHCR_PREFIX)
@@ -137,7 +145,7 @@ def sign_images(
                 )
             # `--recursive` also signs each per-arch manifest, which is what
             # a verifier sees when a pod pins a platform digest.
-            _sign(f"{repo_name}@{digest}", SIGNING_KEYS, env, "sign", "--recursive")
+            _sign(f"{repo_name}@{digest}", keys, env, "sign", "--recursive")
             with tempfile.NamedTemporaryFile("w", suffix=".json") as predicate:
                 json.dump(
                     {
@@ -155,7 +163,7 @@ def sign_images(
                 for d in [digest, *scanned.values()]:
                     _sign(
                         f"{repo_name}@{d}",
-                        SIGNING_KEYS,
+                        keys,
                         env,
                         "attest",
                         "--type",
