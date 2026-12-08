@@ -627,9 +627,8 @@ def backup_restore_mysql(c: Composition) -> None:
 
     run_testdrive_files(c, "verify-mysql-select.td")
 
-    # TODO: SS-405: one of the two following commands must succeed
-    # run_testdrive_files(c, "verify-rows-after-restore-t1.td")
-    # run_testdrive_files(c, "verify-source-failed.td")
+    # The restore drops and recreates each table, which errors the source.
+    run_testdrive_files(c, "verify-source-failed.td")
 
 
 def create_source_after_logs_expiration(
