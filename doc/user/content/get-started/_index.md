@@ -11,24 +11,9 @@ aliases:
 
 {{% include-headless "/headless/materialize-intro/intro" %}}
 
-In this quickstart, you build two live data products on simulated data from
-three source systems. A reliability team joins the sources into the health of
-every sensor. An operations team then reuses that view to track each site.
-Specifically, you:
-
-- Simulate live data from three sources that update every second.
-- Create a [materialized view](/fundamentals/concepts/views/#materialized-views)
-  that joins the sources. Materialize keeps it up to date incrementally as the
-  data changes.
-- Subscribe to the view to watch its results change.
-- Index the view and look up one row, the way an agent or app would.
-- Build a second materialized view on top of the first, the way another team
-  reuses a data product, and check that the two views stay consistent.
-
-{{< highlight-diagram src="images/quickstart_architecture.svg" >}}
-
-You can have your coding agent do all of this for you, or build it yourself step
-by step.
+In this quickstart, you build live data products on simulated data. Your
+coding agent can build them for you, or you can [build them
+yourself](#build-it-yourself) step by step.
 
 ## Use your coding agent
 
@@ -39,7 +24,7 @@ machine. Copy this prompt into your agent:
 {{< agent-setup-prompt >}}
 
 The agent works through the same steps as [Build it
-yourself](#build-it-yourself), on data that looks like yours:
+yourself](#build-it-yourself), on simulated data that looks like yours:
 
 1. It installs the [Materialize agent
    skills](/developer-tools/mcp-server/coding-agent-skills/) and starts the
@@ -58,6 +43,22 @@ yourself](#build-it-yourself), on data that looks like yours:
 1. It asks whether you want to connect your real data.
 
 ## Build it yourself
+
+In this walkthrough, you build two live data products on simulated data from
+three source systems. A reliability team joins the sources into the health of
+every sensor. An operations team then reuses that view to track each site.
+Specifically, you:
+
+- Simulate live data from three sources that update every second.
+- Create a [materialized view](/fundamentals/concepts/views/#materialized-views)
+  that joins the sources. Materialize keeps it up to date incrementally as the
+  data changes.
+- Subscribe to the view to watch its results change.
+- Index the view and look up one row, the way an agent or app would.
+- Build a second materialized view on top of the first, the way another team
+  reuses a data product, and check that the two views stay consistent.
+
+{{< highlight-diagram src="images/quickstart_architecture.svg" >}}
 
 ### Before you begin
 
