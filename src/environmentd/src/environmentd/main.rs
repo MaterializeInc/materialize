@@ -364,6 +364,9 @@ pub struct Args {
     /// transition of power from the prior generation.
     #[clap(long, env = "DEPLOY_GENERATION", default_value = "0")]
     deploy_generation: u64,
+    /// Fetch every catalog part at startup, including parts that hold only audit log entries.
+    #[clap(long, env = "CATALOG_DISABLE_AUDIT_LOG_SKIP")]
+    catalog_disable_audit_log_skip: bool,
 
     /// Can be provided in place of both persist_consensus_url and
     /// timestamp_oracle_url in order to point both at the same backend
@@ -1147,6 +1150,7 @@ fn run(mut args: Args) -> Result<(), anyhow::Error> {
         let catalog_config = CatalogConfig {
             persist_clients,
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry)),
+            skip_audit_log_parts: !args.catalog_disable_audit_log_skip,
         };
         let server = listeners
             .serve(crate::Config {
