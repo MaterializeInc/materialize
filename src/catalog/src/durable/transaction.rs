@@ -1933,6 +1933,32 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// Replaces the password hash of role `id` with `new_hash` if the role's current hash is
+    /// `expected_hash`. Returns whether the hash was replaced.
+    ///
+    /// `new_hash` must be a hash of the same password. `updated_at` records when the password
+    /// last changed, so it is left as is.
+    pub fn replace_role_password_hash(
+        &mut self,
+        id: RoleId,
+        expected_hash: &str,
+        new_hash: String,
+    ) -> Result<bool, CatalogError> {
+        let key = RoleAuthKey { role_id: id };
+        let Some(current) = self.role_auth.get(&key) else {
+            return Ok(false);
+        };
+        if current.password_hash.as_deref() != Some(expected_hash) {
+            return Ok(false);
+        }
+        let value = RoleAuthValue {
+            password_hash: Some(new_hash),
+            updated_at: current.updated_at,
+        };
+        self.role_auth.update_by_key(key, value, self.op_id)?;
+        Ok(true)
+    }
+
     /// Updates all [`Role`]s with ids matching the keys of `roles` in the transaction, to the
     /// corresponding value in `roles`.
     ///
