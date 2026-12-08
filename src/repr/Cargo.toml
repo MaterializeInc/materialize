@@ -65,7 +65,6 @@ postgres-protocol.workspace = true
 prost.workspace = true
 regex.workspace = true
 regex-syntax.workspace = true
-ryu.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision", "preserve_order"] }
@@ -80,6 +79,7 @@ proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
+zmij.workspace = true
 
 # for the tracing feature
 tracing-subscriber = { workspace = true, optional = true }
