@@ -20,10 +20,13 @@ from materialize.rustc_flags import Sanitizer
 from materialize.version_list import get_all_mz_versions
 from materialize.xcompile import Arch
 
-# Release images are signed only when this is set, with the KMS key below,
+# Release images are signed only when this is set, with each KMS key below,
 # using credentials from exchanging the job's Buildkite OIDC token for this role.
 SIGNING_ROLE_ARN_ENV = "MZ_IMAGE_SIGNING_ROLE_ARN"
-SIGNING_KEY = "awskms:///arn:aws:kms:us-east-1:834237029485:alias/release-image-signing"
+SIGNING_KEYS = [
+    f"awskms:///arn:aws:kms:us-east-1:834237029485:alias/{alias}"
+    for alias in ("release-image-signing", "release-image-signing-p384")
+]
 
 
 def _signing_env(role_arn: str) -> dict[str, str]:
@@ -77,20 +80,21 @@ def sign_images(
             ]
         ).strip()
         repo = name.rsplit(":", 1)[0]
-        spawn.run_with_retries(
-            lambda: spawn.runv(
-                [
-                    "cosign",
-                    "sign",
-                    "--yes",
-                    "--recursive",
-                    "--key",
-                    SIGNING_KEY,
-                    f"{repo}@{digest}",
-                ],
-                env=env,
+        for key in SIGNING_KEYS:
+            spawn.run_with_retries(
+                lambda: spawn.runv(
+                    [
+                        "cosign",
+                        "sign",
+                        "--yes",
+                        "--recursive",
+                        "--key",
+                        key,
+                        f"{repo}@{digest}",
+                    ],
+                    env=env,
+                )
             )
-        )
 
 
 def main() -> None:
