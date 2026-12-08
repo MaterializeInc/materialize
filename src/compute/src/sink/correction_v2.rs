@@ -1694,9 +1694,8 @@ impl<D: Data> Cursor<D> {
 /// All updates in a chunk are sorted by (time, data) and consolidated.
 ///
 /// Chunks are immutable once created. They are produced by [`ChunkBuilder`], which mints a
-/// new chunk whenever its in-progress columnar container reaches a fixed serialized byte
-/// boundary (~2 MiB, matching the ship granularity used elsewhere in the codebase), so each
-/// chunk corresponds to a single, predictably sized allocation.
+/// new chunk once its in-progress columnar container nears [`CHUNK_BYTES`], so each chunk
+/// corresponds to a single, predictably sized allocation.
 struct Chunk<D: Data> {
     /// The body in the buffer pool, which may spill it.
     ///
@@ -1925,9 +1924,9 @@ impl<D: Data> Chunk<D> {
 struct ChunkBuilder<D: Data> {
     /// The updates pushed since the last mint.
     current: ColumnBody<(D, Timestamp, Diff)>,
-    /// The serialized length of `current`, as of the last push.
+    /// The serialized length of `current`, as of the last push or mint.
     len: usize,
-    /// The most a single push has grown a body's serialized length.
+    /// The most a single push has grown a body's serialized length, up to [`MAX_MARGIN`].
     max_step: usize,
     /// The generational depth minted chunks carry.
     depth: u8,
@@ -1942,12 +1941,20 @@ struct ChunkBuilder<D: Data> {
 /// unused on staging.
 const CHUNK_BYTES: usize = 2 << 20;
 
+/// The most room a chunk leaves for its next update.
+///
+/// Without a bound, one update as wide as a chunk would make every later chunk from the builder
+/// hold a single update. With it, chunks fill to at least 90% of [`CHUNK_BYTES`], and an update
+/// wider than this can carry one chunk into the next size class.
+const MAX_MARGIN: usize = CHUNK_BYTES / 10;
+
 impl<D: Data> ChunkBuilder<D> {
     /// A builder whose chunks are minted at the given generational depth.
     fn at_depth(depth: u8) -> Self {
+        let current = ColumnBody::default();
         Self {
-            current: Default::default(),
-            len: 0,
+            len: current.length_in_bytes(),
+            current,
             max_step: 0,
             depth,
         }
@@ -1967,14 +1974,16 @@ impl<D: Data> ChunkBuilder<D> {
     {
         PushInto::push_into(&mut self.current, item);
         // Measuring the length walks the body's slice lengths, so it costs per push, not per
-        // byte. An update wider than any before it can still carry a chunk past `CHUNK_BYTES`,
+        // byte. An update wider than the margin can still carry a chunk past `CHUNK_BYTES`,
         // into the next size class.
         let len = self.current.length_in_bytes();
-        self.max_step = self.max_step.max(len - self.len);
+        self.max_step = self.max_step.max(len - self.len).min(MAX_MARGIN);
         self.len = len;
         if len + self.max_step > CHUNK_BYTES {
-            self.len = 0;
-            Some(Chunk::mint(&mut self.current, self.depth))
+            let chunk = Chunk::mint(&mut self.current, self.depth);
+            // An empty body still serializes its header, which is no part of any push's step.
+            self.len = self.current.length_in_bytes();
+            Some(chunk)
         } else {
             None
         }
@@ -2200,7 +2209,7 @@ mod tests {
     #[mz_ore::test]
     #[cfg_attr(miri, ignore)] // too slow: crossing the ~2 MiB mint boundary needs ~200k updates
     fn chain_builder_roundtrips_across_mint_boundary() {
-        // A single `mint()` fires near the ~2 MiB (`SHIP_WORDS`) serialized boundary. With
+        // A single `mint()` fires near the 2 MiB (`CHUNK_BYTES`) serialized boundary. With
         // three 8-byte columns per update that's tens of thousands of updates; pushing 200k
         // comfortably forces multiple mints.
         let count = 200_000_u64;
@@ -2259,6 +2268,33 @@ mod tests {
             assert!(
                 bytes > CHUNK_BYTES - CHUNK_BYTES / 100,
                 "chunk of {bytes} bytes leaves more than 1% of the size class unused",
+            );
+        }
+    }
+
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow: filling a chunk needs tens of thousands of updates
+    fn a_wide_update_does_not_shrink_later_chunks() {
+        let mut builder = ChunkBuilder::<String>::at_depth(0);
+        let mut chunks = Vec::new();
+        let wide = "x".repeat(CHUNK_BYTES);
+        chunks.extend(builder.push(&(wide, Timestamp::new(0), Diff::ONE)));
+        for t in 1..300_000_u64 {
+            let d = "x".repeat(usize::try_from(t % 64).expect("fits"));
+            chunks.extend(builder.push(&(d, Timestamp::new(t), Diff::ONE)));
+        }
+        let (wide, later) = chunks.split_first().expect("the wide update mints a chunk");
+        assert_eq!(wide.len, 1, "the wide update ships alone");
+        assert!(
+            later.len() > 2,
+            "expected several later chunks, got {}",
+            later.len()
+        );
+        for chunk in later {
+            let bytes = chunk.body_words * std::mem::size_of::<u64>();
+            assert!(
+                bytes > CHUNK_BYTES - MAX_MARGIN && bytes <= CHUNK_BYTES,
+                "a later chunk of {bytes} bytes falls outside the bounded margin"
             );
         }
     }
