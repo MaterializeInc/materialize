@@ -338,9 +338,8 @@ impl PreparedStatementLoggingInfo {
     ) -> Self {
         let kind = stmt.map(StatementKind::from);
         let sql = match kind {
-            // Redact the SQL text of statements that can carry sensitive material:
-            // secret values (`CREATE`/`ALTER SECRET`), or bulk/PII user data
-            // (`INSERT`/`UPDATE`/`EXECUTE`). See `StatementKind::is_sensitive`.
+            // Redact the SQL text of statements that can carry sensitive
+            // material. See `StatementKind::is_sensitive`.
             Some(kind) if kind.is_sensitive() => {
                 stmt.map(|s| s.to_ast_string_redacted()).unwrap_or_default()
             }
