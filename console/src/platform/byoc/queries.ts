@@ -31,6 +31,8 @@ import {
   listByocStacks,
 } from "~/api/cloudGlobalApi";
 
+import { deriveByocEnvironmentStatus, isStackNotFound } from "./setupStatus";
+
 /** The global API serves a stack's environment as region `byoc/<stack name>`. */
 const BYOC_CLOUD_PROVIDER = "byoc";
 
@@ -63,7 +65,7 @@ export function useByocStacks() {
   });
 }
 
-/** A BYOC stack, polled until it is Ready. */
+/** A BYOC stack, polled until it is Ready or gone. */
 export function useByocStack(name: string) {
   return useQuery({
     queryKey: byocQueryKeys.stack(name),
@@ -73,11 +75,13 @@ export function useByocStack(name: string) {
       return response.data;
     },
     refetchInterval: (query) =>
-      query.state.data?.phase === "Ready" ? false : SETUP_POLL_INTERVAL_MS,
+      query.state.data?.phase === "Ready" || isStackNotFound(query.state.error)
+        ? false
+        : SETUP_POLL_INTERVAL_MS,
   });
 }
 
-/** A BYOC stack's environment, polled until it is enabled. */
+/** A BYOC stack's environment, polled until it is running. */
 export function useByocEnvironment(stackName: string) {
   return useQuery({
     queryKey: byocQueryKeys.environment(stackName),
@@ -87,7 +91,8 @@ export function useByocEnvironment(stackName: string) {
       return response.data;
     },
     refetchInterval: (query) =>
-      query.state.data?.regionState === "enabled"
+      query.state.data &&
+      deriveByocEnvironmentStatus(query.state.data) === "ready"
         ? false
         : SETUP_POLL_INTERVAL_MS,
   });

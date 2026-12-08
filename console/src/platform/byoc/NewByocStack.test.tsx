@@ -34,6 +34,10 @@ const GRANT: ByocStackGrant = {
     "projects/123/locations/global/workloadIdentityPools/analytics-materialize/providers/analytics-deployer",
 };
 
+const GRANTED = buildByocStack({
+  cloud: { gcp: { projectId: "analytics-byoc", awaitingGrant: false } },
+});
+
 const renderAt = async (path: string) => {
   await renderComponent(
     <RenderWithPathname>
@@ -119,16 +123,20 @@ describe("NewByocStack", () => {
       `external_id = "${buildByocStack().externalId}"`,
     );
 
+    server.use(buildByocStackResponse({ payload: GRANTED }));
     await fillGrant(user, GRANT);
 
     await waitFor(() =>
-      expect(screen.getByTestId("pathname")).toHaveTextContent(/^\/byoc$/),
+      expect(screen.getByTestId("pathname")).toHaveTextContent(
+        /^\/byoc\/byoc-1$/,
+      ),
     );
     expect(
       await screen.findByText(
         "Access granted. Materialize is deploying your stack.",
       ),
     ).toBeInTheDocument();
+    expect(await screen.findByText("Deploying your stack")).toBeVisible();
   });
 
   it("resumes at the grant step for a stack waiting for its grant", async () => {
@@ -215,18 +223,25 @@ describe("NewByocStack", () => {
     await waitFor(() => expect(granted).toEqual(GRANT));
   });
 
-  it("moves on to the stack list when its environment can't be created", async () => {
+  it("moves on to the stack page when its environment can't be created", async () => {
     server.use(buildCreateRegionResponse("enablement-pending", 500));
     const user = await renderAt("/byoc/new?stack=byoc-1");
+    await screen.findByLabelText(/Deployer service account/);
+    server.use(buildByocStackResponse({ payload: GRANTED }));
 
     await fillGrant(user, GRANT);
 
     await waitFor(() =>
-      expect(screen.getByTestId("pathname")).toHaveTextContent(/^\/byoc$/),
+      expect(screen.getByTestId("pathname")).toHaveTextContent(
+        /^\/byoc\/byoc-1$/,
+      ),
     );
     expect(
       await screen.findByText(/environment couldn't be created/),
     ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Create environment" }),
+    ).toBeVisible();
   });
 
   it("doesn't return to the create form on browser Back", async () => {

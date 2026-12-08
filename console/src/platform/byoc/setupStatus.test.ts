@@ -9,7 +9,7 @@
 
 import { millisecondsInMinute } from "date-fns/constants";
 
-import { ByocStack, Region } from "~/api/cloudGlobalApi";
+import { ByocStack, Region, RegionInfo } from "~/api/cloudGlobalApi";
 
 import {
   ByocEnvironmentStatus,
@@ -24,6 +24,12 @@ const RECENTLY = new Date(NOW.getTime() - millisecondsInMinute).toISOString();
 const LONG_AGO = new Date(
   NOW.getTime() - STACK_PROVISIONING_EXPECTED_MS - millisecondsInMinute,
 ).toISOString();
+
+const regionInfo = (upToDate: RegionInfo["upToDate"]): RegionInfo => ({
+  resolvable: false,
+  upToDate,
+  enabledAt: NOW.toISOString(),
+});
 
 const stack = (overrides: Partial<ByocStack>): ByocStack => ({
   name: "byoc-1",
@@ -49,9 +55,23 @@ describe("deriveByocStackStatus", () => {
     ],
     ["a new stack applying", "provisioning", {}],
     [
-      "a failing apply, even one that is past the expected time",
+      "a failing first deploy",
       "retrying",
+      { failureMessage: "terraform error" },
+    ],
+    [
+      "a failing first deploy past the expected time",
+      "slow",
       { failureMessage: "terraform error", createdAt: LONG_AGO },
+    ],
+    [
+      "a failing update, however old it is",
+      "retrying",
+      {
+        failureMessage: "terraform error",
+        appliedCommit: "abc123",
+        createdAt: LONG_AGO,
+      },
     ],
     [
       "a new stack applying past the expected time",
@@ -73,14 +93,27 @@ describe("deriveByocStackStatus", () => {
 });
 
 describe("deriveByocEnvironmentStatus", () => {
-  it.each<[Region["regionState"], ByocEnvironmentStatus]>([
-    ["disabled", "notCreated"],
-    ["enablement-pending", "pending"],
-    ["enabled", "ready"],
-    ["deletion-pending", "deleting"],
-    ["soft-deleted", "deleting"],
-  ])("reports an environment in state %s as %s", (regionState, expected) => {
-    const environment = { regionState } as Region;
+  it.each<[string, ByocEnvironmentStatus, Region]>([
+    ["not created", "notCreated", { regionState: "disabled" }],
+    ["pending", "pending", { regionState: "enablement-pending" }],
+    [
+      "enabled but still applying",
+      "pending",
+      { regionState: "enabled", regionInfo: regionInfo("Unknown") },
+    ],
+    [
+      "enabled with a failed apply",
+      "pending",
+      { regionState: "enabled", regionInfo: regionInfo("False") },
+    ],
+    [
+      "enabled and applied",
+      "ready",
+      { regionState: "enabled", regionInfo: regionInfo("True") },
+    ],
+    ["being deleted", "deleting", { regionState: "deletion-pending" }],
+    ["soft-deleted", "deleting", { regionState: "soft-deleted" }],
+  ])("reports an environment that is %s as %s", (_, expected, environment) => {
     expect(deriveByocEnvironmentStatus(environment)).toBe(expected);
   });
 });
