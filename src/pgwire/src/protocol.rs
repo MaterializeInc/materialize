@@ -42,6 +42,7 @@ use mz_ore::str::StrExt;
 use mz_ore::{assert_none, assert_ok, instrument, soft_assert_eq_or_log, soft_assert_or_log};
 use mz_pgcopy::{
     CopyCsvFormatParams, CopyFormatParams, CopyTextFormatParams, csv_blank_line_is_record,
+    ends_with_escape,
 };
 use mz_pgwire_common::{
     ConnectionCounter, Cursor, ErrorResponse, Format, FrontendMessage, Severity, VERSION_3,
@@ -3591,13 +3592,14 @@ enum FetchResult {
 const MAX_BLANK_RECORDS_PER_BATCH: usize = 1 << 20;
 
 #[derive(Debug)]
-struct CopyRowScanner<'a> {
+struct CopyRowScanner {
     scan_pos: usize,
     last_row_end: Option<usize>,
     end_marker_end: Option<usize>,
     // Start of the current CSV record, including any bytes read in prior messages.
     record_start: usize,
-    text: Option<&'a CopyTextFormatParams<'a>>,
+    // Whether a backslash before an LF keeps the LF in the row.
+    text_escapes: bool,
     csv: Option<CsvScanState>,
 }
 
@@ -3616,8 +3618,8 @@ struct CsvScanState {
     batch_ends: Vec<usize>,
 }
 
-impl<'a> CopyRowScanner<'a> {
-    fn new(params: &'a CopyFormatParams<'a>, column_count: usize) -> Self {
+impl CopyRowScanner {
+    fn new(params: &CopyFormatParams<'_>, column_count: usize) -> Self {
         let csv = match params {
             CopyFormatParams::Csv(params) => Some(CsvScanState {
                 reader: params.reader(),
@@ -3641,10 +3643,7 @@ impl<'a> CopyRowScanner<'a> {
             last_row_end: None,
             end_marker_end: None,
             record_start: 0,
-            text: match params {
-                CopyFormatParams::Text(p) if p.delimiter != b'\\' => Some(p),
-                _ => None,
-            },
+            text_escapes: matches!(params, CopyFormatParams::Text(p) if p.delimiter != b'\\'),
             csv,
         }
     }
@@ -3719,25 +3718,19 @@ impl<'a> CopyRowScanner<'a> {
             }
         } else {
             let mut row_start = self.last_row_end.unwrap_or(0);
-            for (offset, b) in data[self.scan_pos..].iter().enumerate() {
-                if *b == b'\n' {
-                    let row_end = self.scan_pos + offset + 1;
-                    let row = &data[row_start..row_end];
-                    let end_marker = self.end_marker_end.is_none() && row.starts_with(br"\.");
-                    if !end_marker
-                        && self
-                            .text
-                            .is_some_and(|text| text.escapes_newline(&row[..row.len() - 1]))
-                    {
-                        continue;
-                    }
-                    self.last_row_end = Some(row_end);
-                    if end_marker {
-                        self.end_marker_end = Some(row_end);
-                        break;
-                    }
-                    row_start = row_end;
+            for offset in memchr::memchr_iter(b'\n', &data[self.scan_pos..]) {
+                let row_end = self.scan_pos + offset + 1;
+                let row = &data[row_start..row_end];
+                let end_marker = self.end_marker_end.is_none() && row.starts_with(br"\.");
+                if !end_marker && self.text_escapes && ends_with_escape(&row[..row.len() - 1]) {
+                    continue;
                 }
+                self.last_row_end = Some(row_end);
+                if end_marker {
+                    self.end_marker_end = Some(row_end);
+                    break;
+                }
+                row_start = row_end;
             }
         }
 
@@ -3929,17 +3922,14 @@ mod test {
 
     #[mz_ore::test]
     fn test_copy_text_row_boundaries() {
-        for (null, delimiter, row) in [
-            ("NULL", b'\t', &b"NULLsuffix\\\ncontinued\\\\\n"[..]),
-            (r"X\", b'\t', b"a\tX\\\n"),
-            (r"X\", b'\t', b"a\\\tX\\\ncontinued\n"),
-            (r"X\", b'\t', b"a\\\nX\\\ncontinued\n"),
-            (r"X\", b'\t', b"a\\\nb\tX\\\n"),
-            (r"A\|B|A\", b'|', b"A\\|B|A\\|B|A\\\ntail\n"),
+        for (delimiter, row) in [
+            (b'\t', &b"NULLsuffix\\\ncontinued\\\\\n"[..]),
+            (b'\t', b"a\\\tb\\\nc\\\ncontinued\n"),
+            (b'\\', b"a\\\n"),
         ] {
             let params = CopyFormatParams::Text(CopyTextFormatParams {
-                null: null.into(),
                 delimiter,
+                ..Default::default()
             });
             let mut scanner = CopyRowScanner::new(&params, 1);
             for end in 1..=row.len() {

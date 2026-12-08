@@ -339,9 +339,18 @@ ReadyForQuery {"status":"I"}
 send
 Query {"query": "COPY t FROM STDIN WITH (NULL 'a\nb')"}
 Query {"query": "COPY t FROM STDIN WITH (NULL 'a\rb')"}
+Query {"query": "COPY t FROM STDIN WITH (NULL 'a\\')"}
+Query {"query": "COPY t FROM STDIN WITH (DELIMITER '\n')"}
+Query {"query": "COPY t FROM STDIN WITH (DELIMITER '\r')"}
 ----
 
 until err_field_typs=M
+ErrorResponse
+ReadyForQuery
+ErrorResponse
+ReadyForQuery
+ErrorResponse
+ReadyForQuery
 ErrorResponse
 ReadyForQuery
 ErrorResponse
@@ -350,6 +359,12 @@ ReadyForQuery
 ErrorResponse {"fields":[{"typ":"M","value":"COPY null representation cannot use newline or carriage return"}]}
 ReadyForQuery {"status":"I"}
 ErrorResponse {"fields":[{"typ":"M","value":"COPY null representation cannot use newline or carriage return"}]}
+ReadyForQuery {"status":"I"}
+ErrorResponse {"fields":[{"typ":"M","value":"COPY null representation cannot end with an unescaped backslash"}]}
+ReadyForQuery {"status":"I"}
+ErrorResponse {"fields":[{"typ":"M","value":"COPY delimiter cannot be newline or carriage return"}]}
+ReadyForQuery {"status":"I"}
+ErrorResponse {"fields":[{"typ":"M","value":"COPY delimiter cannot be newline or carriage return"}]}
 ReadyForQuery {"status":"I"}
 
 send

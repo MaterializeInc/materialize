@@ -163,7 +163,6 @@ pub struct CopyTextFormatParser<'a> {
     position: usize,
     column_delimiter: u8,
     null_string: &'a str,
-    check_cr_prefixes: bool,
     buffer: Vec<u8>,
 }
 
@@ -174,9 +173,6 @@ impl<'a> CopyTextFormatParser<'a> {
             position: 0,
             column_delimiter,
             null_string,
-            // A marker can span several columns. Skip the CR probe across them on CR-free input.
-            check_cr_prefixes: !null_string.is_empty()
-                && (!null_string.as_bytes().contains(&column_delimiter) || data.contains(&b'\r')),
             buffer: Vec::new(),
         }
     }
@@ -272,14 +268,25 @@ impl<'a> CopyTextFormatParser<'a> {
     }
 
     pub fn consume_raw_value(&mut self) -> Result<Option<&[u8]>, io::Error> {
-        let data = &self.data[self.position..];
         let marker = self.null_string.as_bytes();
-        if let Some((prefix, rest)) = data.split_at_checked(marker.len()) {
-            let boundary = matches!(rest, [] | [b'\n', ..])
-                || rest.first() == Some(&self.column_delimiter)
-                || (marker.is_empty() && self.is_end_of_copy_marker());
-            if (boundary || self.check_cr_prefixes) && prefix == marker {
-                if boundary {
+        // NOTE: An empty marker stays out of the comparison below. A zero-length compare costs
+        // about 30 ns per NULL field, where glibc's memcmp does a masked load from an empty
+        // `String`'s dangling pointer.
+        if marker.is_empty() {
+            if self.is_column_delimiter()
+                || self.is_end_of_line()
+                || self.is_end_of_copy_marker()
+                || self.is_eof()
+            {
+                return Ok(None);
+            }
+        } else {
+            let data = &self.data[self.position..];
+            if let Some((prefix, rest)) = data.split_at_checked(marker.len())
+                && prefix == marker
+            {
+                if matches!(rest, [] | [b'\n', ..]) || rest.first() == Some(&self.column_delimiter)
+                {
                     self.consume_n(marker.len());
                     return Ok(None);
                 }
@@ -578,41 +585,11 @@ impl<'a> Default for CopyTextFormatParams<'a> {
     }
 }
 
-fn ends_with_escape(bytes: &[u8]) -> bool {
+/// Whether `bytes` ends in an odd number of backslashes. The text format then reads the next
+/// byte as escaped, unless the delimiter is a backslash, which is never an escape.
+#[inline]
+pub fn ends_with_escape(bytes: &[u8]) -> bool {
     bytes.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
-}
-
-impl CopyTextFormatParams<'_> {
-    /// Whether a physical LF after these bytes continues the field when text escapes are active.
-    pub fn escapes_newline(&self, row: &[u8]) -> bool {
-        ends_with_escape(row) && !(self.null.ends_with('\\') && self.ends_with_null_field(row))
-    }
-
-    fn ends_with_null_field(&self, row: &[u8]) -> bool {
-        let line = row.rsplit(|&b| b == b'\n').next().unwrap();
-        let Some(prefix) = line.strip_suffix(self.null.as_bytes()) else {
-            return false;
-        };
-        let continued = line.len() < row.len();
-        if prefix.is_empty() {
-            return !continued;
-        }
-        if prefix.last() != Some(&self.delimiter) {
-            return false;
-        }
-        // After an escaped LF the first field continues from the previous line.
-        let mut parser = CopyTextFormatParser::new(line, self.delimiter, &self.null);
-        if continued {
-            parser.null_string = "";
-        }
-        while parser.position < prefix.len() {
-            if parser.consume_raw_value().is_err() || parser.expect_column_delimiter().is_err() {
-                return false;
-            }
-            parser.null_string = &self.null;
-        }
-        parser.position == prefix.len()
-    }
 }
 
 pub fn decode_copy_format_text(
@@ -1051,9 +1028,8 @@ mod tests {
                 Some(Datum::String("NULL\rmore")),
             ),
             ("", b'\t', b"\r\n", Some(Datum::String("\r"))),
-            (r"X\", b'\t', b"X\\\n", Some(Datum::Null)),
-            (r"X\", b'\t', b"X\\\r\n", Some(Datum::String("X\r"))),
-            (r"X\", b'\t', b"X\\\r", Some(Datum::String("X\r"))),
+            ("NULL", b'\t', b"NULL\\\r\n", Some(Datum::String("NULL\r"))),
+            ("NULL", b'\t', b"NULL\\\r", Some(Datum::String("NULL\r"))),
             ("A|B", b'|', b"A|B\n", Some(Datum::Null)),
             (r"\N", b'\t', b"\\N\r\n", None),
             (r"\N", b'\t', b"\\N\rnext\r", None),
