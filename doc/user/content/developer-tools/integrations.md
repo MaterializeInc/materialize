@@ -45,6 +45,10 @@ See also the following integration guides for BI tools:
 - [Tableau](/serve-results/bi-tools/tableau/)
 - [Looker](/serve-results/bi-tools/looker/)
 
+See also the following integration guides for AI agent platforms:
+
+- [AWS Context](/serve-results/agent-platforms/aws-context/)
+
 ## HTTP and WebSocket
 
 - [Connect to Materialize via HTTP](/serve-results/http-api/)

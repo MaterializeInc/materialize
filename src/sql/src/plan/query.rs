@@ -3909,6 +3909,14 @@ fn plan_join(
         }
     }
     let (right, right_scope) = plan_table_factor(&right_qcx, &join.relation)?;
+    // Catches whole-row references such as `t1` in
+    // `t1 RIGHT JOIN LATERAL (SELECT t1)`, which `error_if_referenced` misses.
+    // Rejecting those during name resolution would also reject `pg_typeof(t1)`,
+    // which planning folds to a literal, so existing views using it would fail
+    // to replan at startup.
+    if !kind.can_be_correlated() && right.is_correlated() {
+        sql_bail!("the combining JOIN type must be INNER or LEFT for a LATERAL reference");
+    }
 
     let (expr, scope) = match constraint {
         JoinConstraint::On(expr) => {

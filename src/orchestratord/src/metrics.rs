@@ -206,12 +206,20 @@ pub fn router(registry: MetricsRegistry) -> Router {
 }
 
 #[allow(clippy::unused_async)]
-async fn metrics(Extension(registry): Extension<MetricsRegistry>) -> (StatusCode, Vec<u8>) {
+async fn metrics(
+    Extension(registry): Extension<MetricsRegistry>,
+) -> (StatusCode, [(http::HeaderName, &'static str); 1], Vec<u8>) {
     let mut buf = vec![];
     let encoder = TextEncoder::new();
     let metric_families = registry.gather();
     encoder.encode(&metric_families, &mut buf).unwrap();
-    (StatusCode::OK, buf)
+    // Prometheus 3+ rejects scrapes that lack a recognized Content-Type
+    // unless a fallback_scrape_protocol is configured on the target.
+    (
+        StatusCode::OK,
+        [(http::header::CONTENT_TYPE, prometheus::TEXT_FORMAT)],
+        buf,
+    )
 }
 
 ///   Adds a tracing layer that reports an `INFO` level span per
@@ -464,5 +472,22 @@ mod tests {
         metrics.leadership_acquired();
         metrics.observe_environment(NAMESPACE, NAME, id, Some(1));
         assert_eq!(environment_series(&registry), at_generation_1);
+    }
+
+    #[mz_ore::test(tokio::test)]
+    async fn metrics_endpoint_sets_prometheus_content_type() {
+        use axum::response::IntoResponse;
+
+        let registry = MetricsRegistry::new();
+        let _metrics = Metrics::register_into(&registry);
+        let response = metrics(Extension(registry)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some(prometheus::TEXT_FORMAT),
+        );
     }
 }

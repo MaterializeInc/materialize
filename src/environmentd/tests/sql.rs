@@ -1090,6 +1090,35 @@ fn test_subscribe_fetch_timeout() {
     }
 }
 
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[allow(clippy::disallowed_methods)]
+async fn test_select_fetch_timeout() {
+    let server = test_util::TestHarness::default().start().await;
+    let client = server.connect().await.unwrap();
+
+    client
+        .batch_execute("CREATE TABLE t (i INT8)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO t VALUES (1)")
+        .await
+        .unwrap();
+    client.batch_execute("BEGIN").await.unwrap();
+    // The table's upper never passes this timestamp, so the cursor's peek never answers.
+    client
+        .batch_execute("DECLARE c CURSOR FOR SELECT * FROM t AS OF 9223372036854775807")
+        .await
+        .unwrap();
+
+    let fetch = client.query("FETCH ALL c WITH (TIMEOUT = '1s')", &[]);
+    let rows = tokio::time::timeout(Duration::from_secs(60), fetch)
+        .await
+        .expect("FETCH waited for the peek past its TIMEOUT")
+        .unwrap();
+    assert_eq!(rows.len(), 0);
+}
+
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
 fn test_subscribe_fetch_wait() {

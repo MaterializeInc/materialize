@@ -15,3 +15,8 @@ A nice oneliner for converting from YAML to JSON is:
 ```
 python -c 'import sys,json,yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))'
 ```
+
+`upgrade-check` also checks the audit log part skip that `environmentd` uses at boot. It opens the
+catalog with the skip, and when that skips any part, it also reads the full snapshot and fails if
+the two differ in anything other than audit log entries. The `catalog init: snapshot complete` log
+line reports how many audit log updates were skipped.

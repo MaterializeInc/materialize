@@ -31,6 +31,7 @@ use std::num::FpCategory;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
+use chrono::format::{Item, Numeric as ChronoNumeric, Pad};
 use chrono::offset::{Offset, TimeZone};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use dec::OrderedDecimal;
@@ -45,7 +46,6 @@ use num_traits::Float as NumFloat;
 #[cfg(any(test, feature = "proptest"))]
 use proptest_derive::Arbitrary;
 use regex::bytes::Regex;
-use ryu::Float as RyuFloat;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -327,39 +327,26 @@ where
 fn format_float<F, Fl>(buf: &mut F, f: Fl) -> Nestable
 where
     F: FormatBuffer,
-    Fl: NumFloat + RyuFloat,
+    Fl: NumFloat + zmij::Float,
 {
-    // Use ryu rather than the standard library. ryu uses scientific notation
-    // when possible, which better matches PostgreSQL. The standard library's
-    // `ToString` implementations print all available digits, which is rather
-    // verbose.
+    // Use zmij rather than the standard library. zmij uses scientific notation
+    // when possible and writes positive exponents as e.g. "1e+16", which better
+    // matches PostgreSQL. The standard library's `ToString` implementations
+    // print all available digits, which is rather verbose.
     //
-    // Note that we have to fix up ryu's formatting in a few cases to match
-    // PostgreSQL. PostgreSQL spells out "Infinity" in full, never emits a
-    // trailing ".0", formats positive exponents as e.g. "1e+10" rather than
-    // "1e10", and emits a negative sign for negative zero. If we need to speed
-    // up float formatting, we can look into forking ryu and making these edits
-    // directly, but for now it doesn't seem worth it.
+    // Note that we have to fix up zmij's formatting in a few cases to match
+    // PostgreSQL. PostgreSQL spells out "Infinity" in full and never emits a
+    // trailing ".0".
 
     match f.classify() {
         FpCategory::Infinite if f.is_sign_negative() => buf.write_str("-Infinity"),
         FpCategory::Infinite => buf.write_str("Infinity"),
         FpCategory::Nan => buf.write_str("NaN"),
-        FpCategory::Zero if f.is_sign_negative() => buf.write_str("-0"),
         _ => {
             mz_ore::soft_assert_no_log!(f.is_finite());
-            let mut ryu_buf = ryu::Buffer::new();
-            let mut s = ryu_buf.format_finite(f);
-            if let Some(trimmed) = s.strip_suffix(".0") {
-                s = trimmed;
-            }
-            let mut chars = s.chars().peekable();
-            while let Some(ch) = chars.next() {
-                buf.write_char(ch);
-                if ch == 'e' && chars.peek() != Some(&'-') {
-                    buf.write_char('+');
-                }
-            }
+            let mut zmij_buf = zmij::Buffer::new();
+            let s = zmij_buf.format_finite(f);
+            buf.write_str(s.strip_suffix(".0").unwrap_or(s));
         }
     }
 
@@ -467,6 +454,26 @@ fn parse_date_inner(s: &str, order: DateOrder) -> Result<Date, ParseError> {
     }
 }
 
+/// `%m-%d %H:%M:%S` as parsed chrono format items. Formatting with the
+/// specifier string parses it again on every call.
+const TIMESTAMP_ITEMS: &[Item<'static>] = &[
+    Item::Numeric(ChronoNumeric::Month, Pad::Zero),
+    Item::Literal("-"),
+    Item::Numeric(ChronoNumeric::Day, Pad::Zero),
+    Item::Literal(" "),
+    Item::Numeric(ChronoNumeric::Hour, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(ChronoNumeric::Minute, Pad::Zero),
+    Item::Literal(":"),
+    Item::Numeric(ChronoNumeric::Second, Pad::Zero),
+];
+
+/// The `%m-%d` prefix of [`TIMESTAMP_ITEMS`].
+const DATE_ITEMS: &[Item<'static>] = TIMESTAMP_ITEMS.split_at(3).0;
+
+/// The `%H:%M:%S` suffix of [`TIMESTAMP_ITEMS`].
+const TIME_ITEMS: &[Item<'static>] = TIMESTAMP_ITEMS.split_at(4).1;
+
 /// Writes a [`Date`] to `buf`.
 pub fn format_date<F>(buf: &mut F, d: Date) -> Nestable
 where
@@ -474,7 +481,12 @@ where
 {
     let d: NaiveDate = d.into();
     let (year_ad, year) = d.year_ce();
-    write!(buf, "{:04}-{}", year, d.format("%m-%d"));
+    write!(
+        buf,
+        "{:04}-{}",
+        year,
+        d.format_with_items(DATE_ITEMS.iter())
+    );
     if !year_ad {
         write!(buf, " BC");
         // The ` BC` suffix carries whitespace, which every element escaper
@@ -557,7 +569,7 @@ where
             (_, _wrapped) => (t, MICROS_PER_SECOND - 1),
         },
     };
-    write!(buf, "{}", t.format("%H:%M:%S"));
+    write!(buf, "{}", t.format_with_items(TIME_ITEMS.iter()));
     format_micros(buf, micros);
     Nestable::Yes
 }
@@ -640,7 +652,12 @@ where
 {
     let (ts, micros) = round_to_micros(*ts);
     let (year_ad, year) = ts.year_ce();
-    write!(buf, "{:04}-{}", year, ts.format("%m-%d %H:%M:%S"));
+    write!(
+        buf,
+        "{:04}-{}",
+        year,
+        ts.format_with_items(TIMESTAMP_ITEMS.iter())
+    );
     format_micros(buf, micros);
     if !year_ad {
         write!(buf, " BC");
@@ -716,7 +733,12 @@ where
 {
     let (ts, micros) = round_to_micros(ts.naive_utc());
     let (year_ad, year) = ts.year_ce();
-    write!(buf, "{:04}-{}", year, ts.format("%m-%d %H:%M:%S"));
+    write!(
+        buf,
+        "{:04}-{}",
+        year,
+        ts.format_with_items(TIMESTAMP_ITEMS.iter())
+    );
     format_micros(buf, micros);
     write!(buf, "+00");
     if !year_ad {

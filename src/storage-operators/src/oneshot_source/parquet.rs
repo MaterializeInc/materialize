@@ -242,7 +242,7 @@ impl Serialize for ParquetRowGroup {
             .write(&self.record_batch)
             .map_err(serde::ser::Error::custom)?;
         writer.finish().map_err(serde::ser::Error::custom)?;
-        buf.serialize(serializer)
+        serializer.serialize_bytes(&buf)
     }
 }
 
@@ -251,7 +251,7 @@ impl<'de> Deserialize<'de> for ParquetRowGroup {
     where
         D: serde::Deserializer<'de>,
     {
-        let bytes = <Vec<u8>>::deserialize(deserializer)?;
+        let bytes: Vec<u8> = serde_bytes::deserialize(deserializer)?;
         let reader = arrow_ipc::reader::StreamReader::try_new(bytes.as_slice(), None)
             .map_err(serde::de::Error::custom)?;
 

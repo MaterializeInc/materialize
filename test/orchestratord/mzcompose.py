@@ -30,6 +30,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+from itertools import pairwise
 from typing import Any
 
 import psycopg
@@ -2949,7 +2950,7 @@ def make_mod_source(
 
 
 # Bump this version if the upgrade-downtime workflow is changed in a way that changes the results uploaded to test analytics
-UPGRADE_DOWNTIME_SCENARIO_VERSION = "1.0.0"
+UPGRADE_DOWNTIME_SCENARIO_VERSION = "1.1.0"
 # Used for uploading test analytics results
 ORCHESTRATORD_TEST_VERSION = "1.0.0"
 
@@ -3007,19 +3008,21 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
     )
     args = parser.parse_args()
 
+    probe_interval = 1
     running = True
-    downtimes: list[float] = []
+    # Completion time and outcome of each `SELECT 1` through balancerd.
+    probes: list[tuple[float, bool]] = []
 
-    def measure_downtime() -> None:
-        port_forward_process = None
-        connect_port_forward = True
+    def stop_port_forward(port_forward: subprocess.Popen | None) -> None:
+        if port_forward and port_forward.poll() is None:
+            os.killpg(os.getpgid(port_forward.pid), signal.SIGTERM)
+            port_forward.wait()
+
+    def probe() -> None:
+        port_forward = None
         try:
-            start_time = time.time()
             while running:
-                if connect_port_forward:
-                    if port_forward_process:
-                        os.killpg(os.getpgid(port_forward_process.pid), signal.SIGTERM)
-                        port_forward_process = None
+                if port_forward is None:
                     try:
                         balancerd_name = spawn.capture(
                             [
@@ -3034,75 +3037,89 @@ def workflow_upgrade_downtime(c: Composition, parser: WorkflowArgumentParser) ->
                                 "jsonpath={.items[0].metadata.name}",
                             ]
                         ).strip()
+                        port_forward = subprocess.Popen(
+                            [
+                                "kubectl",
+                                "port-forward",
+                                f"pod/{balancerd_name}",
+                                "-n",
+                                "materialize-environment",
+                                "--address",
+                                "127.0.0.1",
+                                "6875:6875",
+                            ],
+                            preexec_fn=os.setpgrp,
+                        )
                     except subprocess.CalledProcessError:
                         # balancerd can take a bit to start up
-                        time.sleep(1)
-                        continue
-                    port_forward_process = subprocess.Popen(
-                        [
-                            "kubectl",
-                            "port-forward",
-                            f"pod/{balancerd_name}",
-                            "-n",
-                            "materialize-environment",
-                            "6875:6875",
-                        ],
-                        preexec_fn=os.setpgrp,
-                    )
-                    connect_port_forward = False
-                time.sleep(1)
-                try:
-                    with psycopg.connect(
-                        "postgres://materialize@127.0.0.1:6875/materialize",
-                        autocommit=True,
-                    ) as conn:
-                        with conn.cursor() as cur:
-                            cur.execute("SELECT 1")
-                except psycopg.OperationalError:
-                    connect_port_forward = True
-                    continue
-                runtime = time.time() - start_time - 1
-                print(f"Time: {runtime}s")
-                if runtime > 1:
-                    downtimes.append(runtime)
-                start_time = time.time()
+                        pass
+                time.sleep(probe_interval)
+                ok = False
+                # Without a running port-forward, port 6875 can reach an
+                # unrelated local server.
+                if port_forward and port_forward.poll() is None:
+                    try:
+                        with psycopg.connect(
+                            "postgres://materialize@127.0.0.1:6875/materialize",
+                            autocommit=True,
+                        ) as conn:
+                            conn.execute("SELECT 1")
+                        ok = True
+                    except psycopg.OperationalError as e:
+                        print(f"SELECT 1 failed: {e}")
+                probes.append((time.time(), ok))
+                if not ok:
+                    # `kubectl port-forward` exits if the balancerd pod is not
+                    # running yet, so start it again.
+                    stop_port_forward(port_forward)
+                    port_forward = None
         finally:
-            if port_forward_process:
-                os.killpg(os.getpgid(port_forward_process.pid), signal.SIGTERM)
-        if len(downtimes) == 1:
-            downtimes.insert(0, 0)
+            stop_port_forward(port_forward)
 
     definition = setup(c, args)
     init(definition)
     run(definition, False)
-    thread = PropagatingThread(target=measure_downtime)
+    start = time.time()
+    thread = PropagatingThread(target=probe)
     thread.start()
-    time.sleep(10)  # some time to make sure the thread runs fine
-    request = str(uuid.uuid4())
-    if definition["materialize"]["apiVersion"] == "materialize.cloud/v1alpha1":
-        definition["materialize"]["spec"]["requestRollout"] = request
-    definition["materialize"]["spec"]["forceRollout"] = request
-    run(definition, False)
-    time.sleep(120)  # some time to make sure there is no downtime later
-    running = False
-    thread.join()
+    try:
+        while not any(ok for _, ok in probes):
+            assert (
+                time.time() - start < 120
+            ), "SELECT 1 never succeeded before the rollout"
+            time.sleep(1)
+        request = str(uuid.uuid4())
+        if definition["materialize"]["apiVersion"] == "materialize.cloud/v1alpha1":
+            definition["materialize"]["spec"]["requestRollout"] = request
+        definition["materialize"]["spec"]["forceRollout"] = request
+        run(definition, False)
+        time.sleep(120)  # some time to make sure there is no downtime later
+    finally:
+        running = False
+        thread.join()
 
-    assert len(downtimes) == 2, f"Wrong number of downtimes: {downtimes}"
+    assert probes[-1][1], "SELECT 1 still failing at the end"
+    successes = [t for t, ok in probes if ok]
+    # While Materialize is up, successful probes complete `probe_interval`
+    # apart, and downtime is the excess. Each failed probe adds a full
+    # interval of excess, so an excess above one interval marks an outage.
+    excesses = [b - a - probe_interval for a, b in pairwise(successes)]
+    outages = sum(1 for e in excesses if e > probe_interval)
+    assert outages <= 1, f"SELECT 1 failed in {outages} separate outages"
+    downtime_initial = successes[0] - start - probe_interval
+    downtime_upgrade = max(excesses)
+    print(
+        f"Downtime initial: {downtime_initial:.2f}s, upgrade: {downtime_upgrade:.2f}s"
+    )
 
-    test_failed = False
     # TODO: Reduce to 15 s when https://linear.app/materializeinc/issue/DB-106 is fixed
     max_downtime = 120
-    upgrade_downtime = downtimes[-1]
-    if upgrade_downtime > max_downtime:
-        print(
-            f"SELECT 1 after upgrade took more than {max_downtime}s: {upgrade_downtime}s"
-        )
-        test_failed = True
-
     upload_upgrade_downtime_to_test_analytics(
-        c, downtimes[0], downtimes[1], not test_failed
+        c, downtime_initial, downtime_upgrade, downtime_upgrade <= max_downtime
     )
-    assert not test_failed
+    assert (
+        downtime_upgrade <= max_downtime
+    ), f"SELECT 1 after upgrade took more than {max_downtime}s: {downtime_upgrade}s"
 
 
 def workflow_balancer(c: Composition, parser: WorkflowArgumentParser) -> None:
