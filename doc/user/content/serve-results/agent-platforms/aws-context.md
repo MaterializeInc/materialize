@@ -64,8 +64,7 @@ The AWS identity that runs the setup needs these permissions:
 - `context:CreateConnection`, `context:CreateAgentContext`,
   `context:GetAgentContext`, `context:CreateChangeSet`,
   `context:GetChangeSet`, `context:ListCurationProposals`,
-  `context:AcceptCurationProposal`, `context:SearchAgentContext` and
-  `context:TraverseAgentContext`.
+  `context:AcceptCurationProposal` and `context:SearchAgentContext`.
 
 The identity that runs the agent needs `context:SearchAgentContext`,
 `context:TraverseAgentContext`, and `bedrock:InvokeModel` on the model.
@@ -418,57 +417,10 @@ and rerun Step 3.
 ### Keep the agent context current
 
 Rerun `register_views.py` after every deploy that adds, renames or
-re-comments views. Its writes overwrite the existing entities. A new view must
-be a data product, with an index or as a materialized view, and `mcp_agent`
-needs `SELECT` on it before the script can see it.
-
-The script does not remove views that were dropped. To remove one, delete its
-table and column entities. The following script finds the columns by following
-the table's `HAS_COLUMN` edges in AWS Context. Save it as `remove_view.py` and
-run it with the view's fully qualified name, for example
-`python remove_view.py core.public.delivery_risk`:
-
-```python
-import os, sys, urllib.parse, boto3
-
-region, account = os.environ["AWS_REGION"], os.environ["ACCOUNT_ID"]
-agent_context_id = os.environ["AGENT_CONTEXT_ID"]
-view = sys.argv[1]
-ctx = boto3.client("context", region_name=region)
-
-arn = f"arn:aws:glue:{region}:{account}:table/{os.environ['GLUE_DB']}/{view}"
-enc = urllib.parse.quote(arn, safe="")
-table_id = f"glueTable:{enc}"
-
-node_ids = [table_id]
-kwargs = {}
-while True:
-    r = ctx.traverse_agent_context(
-        agentContextId=agent_context_id,
-        nodeId=table_id,
-        traversalStrategy={
-            "direction": "OUTGOING",
-            "maxDepth": 1,
-            "edgeTypes": ["AWS::CONTEXT::HAS_COLUMN"],
-        },
-        maxResults=100,
-        **kwargs,
-    )
-    node_ids += [item["nodeId"] for item in r.get("items", [])]
-    if not r.get("nextToken"):
-        break
-    kwargs = {"nextToken": r["nextToken"]}
-
-cs = ctx.create_change_set(
-    agentContextId=agent_context_id,
-    operations=[{"delete": {"entity": {"nodeId": n}}} for n in node_ids],
-)
-print(f"change set {cs['id']} deletes {view} and {len(node_ids) - 1} columns")
-print(f"status: {cs['status']}")
-```
-
-Under a curation policy the delete change set is `PENDING`, and the view stays
-in the agent context until someone approves it in the AWS Context console.
+re-comments views. Its writes overwrite the existing entities, but it does not
+remove views that were dropped. A new view must be a data product, with an
+index or as a materialized view, and `mcp_agent` needs `SELECT` on it before
+the script can see it.
 
 ### Use other MCP clients
 
