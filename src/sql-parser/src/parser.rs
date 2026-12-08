@@ -8800,7 +8800,7 @@ impl<'a> Parser<'a> {
         Ok(TableWithJoins { relation, joins })
     }
 
-    /// A table name or a parenthesized subquery, followed by optional `[AS] alias`
+    /// Parses a [`TableFactor`].
     fn parse_table_factor(&mut self) -> Result<TableFactor<Raw>, ParserError> {
         // Guard the nested table-factor recursion. `FROM ((((…` descends
         // parse_table_factor -> parse_table_and_joins -> parse_table_factor,
