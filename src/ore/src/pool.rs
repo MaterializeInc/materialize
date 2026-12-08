@@ -1464,8 +1464,7 @@ impl PoolInner {
                 let budget = self.budget_bytes.load(Ordering::Relaxed);
                 let ceiling = budget.saturating_add(insert_slack(budget).max(len));
                 let next = cur.checked_add(len)?;
-                let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
-                (next.saturating_sub(oversize) <= ceiling).then_some(next)
+                (next.saturating_sub(self.unevictable_bytes()) <= ceiling).then_some(next)
             })
             .is_ok()
     }
@@ -1520,8 +1519,19 @@ impl PoolInner {
         self.counters
             .resident_bytes
             .load(Ordering::Relaxed)
-            .saturating_sub(self.counters.oversize_bytes.load(Ordering::Relaxed))
-            .saturating_sub(self.counters.pinned_bytes.load(Ordering::Relaxed))
+            .saturating_sub(self.unevictable_bytes())
+    }
+
+    /// Resident bytes no eviction can release: oversize chunks on the heap
+    /// and pinned chunks. Admission and enforcement both leave them out of
+    /// the budget. Were admission to count them, it would refuse chunks the
+    /// enforcer sees room for, and inserts would compress inline on the
+    /// calling thread with the pool under budget.
+    fn unevictable_bytes(&self) -> u64 {
+        self.counters
+            .oversize_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.counters.pinned_bytes.load(Ordering::Relaxed))
     }
 
     fn enforce_budget_inner(&self) {
@@ -2135,11 +2145,11 @@ impl PoolInner {
             .resident_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 // Loaded inside the closure so a CAS retry sees oversize
-                // frees that landed since the last attempt.
-                let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
+                // and pinned frees that landed since the last attempt.
                 let next = cur.checked_add(len_bytes)?;
-                (next.saturating_sub(oversize) <= self.budget_bytes.load(Ordering::Relaxed))
-                    .then_some(next)
+                (next.saturating_sub(self.unevictable_bytes())
+                    <= self.budget_bytes.load(Ordering::Relaxed))
+                .then_some(next)
             })
             .is_ok();
         if reserved {
@@ -2242,9 +2252,8 @@ impl PoolInner {
                     .resident_bytes
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                         let next = cur.checked_add(admitted_len)?.saturating_sub(victim_len);
-                        let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
                         (next <= cur
-                            || next.saturating_sub(oversize)
+                            || next.saturating_sub(self.unevictable_bytes())
                                 <= self.budget_bytes.load(Ordering::Relaxed))
                         .then_some(next)
                     })
@@ -2286,13 +2295,9 @@ impl PoolInner {
     }
 
     /// Slot bytes reserved above `budget` by insertions that outran
-    /// enforcement, at most [`insert_slack`]. Oversize payloads live on the
-    /// heap and are excluded, as in [`PoolInner::reserve_insert`].
+    /// enforcement, at most [`insert_slack`], over the evictable bytes.
     fn insert_slack_in_use(&self, budget: u64) -> u64 {
-        let resident = self.counters.resident_bytes.load(Ordering::Relaxed);
-        let oversize = self.counters.oversize_bytes.load(Ordering::Relaxed);
-        resident
-            .saturating_sub(oversize)
+        self.evictable_bytes()
             .saturating_sub(budget)
             .min(insert_slack(budget))
     }
@@ -3301,8 +3306,8 @@ impl ChunkHandle {
     /// Lends the chunk's slot out for reads in place, for a consumer that
     /// reads the chunk to the end and then drops it. Returns the handle back
     /// unless the chunk sits in a slot, resident and not being written:
-    /// an evicted, in-flight, typed or oversize chunk is read with
-    /// [`ChunkHandle::take`] instead.
+    /// an evicted, in-flight, typed or oversize chunk, or one whose extent
+    /// is moving to file, is read with [`ChunkHandle::take`] instead.
     ///
     /// Pinning drops any extent copy, since the chunk now leaves the pool
     /// only by being freed.
@@ -3310,8 +3315,13 @@ impl ChunkHandle {
         let pool = &self.meta.pool;
         let words = {
             let mut state = self.meta.state();
+            // A demoting extent stays with its demoter until the commit, which
+            // expects to find it, so the chunk cannot drop its extent and pin.
+            let demoting = state.extent.as_ref().is_some_and(Extent::is_demoting);
             match (state.residency, state.slot) {
-                (Residency::UnbackedResident | Residency::BackedResident, Some(slot)) => {
+                (Residency::UnbackedResident | Residency::BackedResident, Some(slot))
+                    if !demoting =>
+                {
                     if state.residency == Residency::BackedResident {
                         pool.release_extent(&mut state);
                     }
@@ -3850,14 +3860,42 @@ mod tests {
         let len_bytes = u64::cast_from(orig.len() * WORD_BYTES);
         assert_eq!(pool.stats().pinned_bytes, len_bytes);
 
+        // A second, evictable chunk puts the pool over budget, so enforcement
+        // walks the queue past the pinned one.
+        let other = insert(&pool, &mut payload(SMALL, 24));
         pool.set_budget(0);
+        assert_eq!(other.residency(), Residency::Evicted);
+        assert_eq!(pool.stats().evictions_compress, 1, "only the other chunk");
         assert!(!pool.back_step(), "a pinned chunk is not backed");
-        assert_eq!(pool.stats().evictions_compress, 0);
         assert_eq!(pinned.words(), &orig[..], "enforcement left the slot alone");
 
-        drop(pinned);
+        drop((pinned, other));
         let stats = pool.stats();
         assert_eq!((stats.resident_bytes, stats.pinned_bytes), (0, 0));
+    }
+
+    #[mz_ore::test]
+    fn pinned_bytes_leave_the_budget_to_inserts() {
+        let pool = test_pool(4 * SMALL * WORD_BYTES);
+        let pinned: Vec<_> = (0..4)
+            .map(|seed| {
+                insert(&pool, &mut payload(SMALL, 30 + seed))
+                    .into_pinned()
+                    .expect("a resident chunk pins")
+            })
+            .collect();
+        let inserted: Vec<_> = (0..4)
+            .map(|seed| insert(&pool, &mut payload(SMALL, 40 + seed)))
+            .collect();
+        let stats = pool.stats();
+        assert_eq!(stats.direct_extent_inserts, 0, "the budget had room");
+        assert_eq!(stats.evictions_compress, 0);
+        assert!(
+            inserted
+                .iter()
+                .all(|h| h.residency() == Residency::UnbackedResident)
+        );
+        drop((pinned, inserted));
     }
 
     #[mz_ore::test]
