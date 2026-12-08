@@ -85,8 +85,21 @@ struct Params {
     adaptive: AdaptiveBudget,
 }
 
-/// The controller's parameters, `None` while the budget is static.
-static PARAMS: Mutex<Option<Params>> = Mutex::new(None);
+/// What [`configure`] hands the controller.
+#[derive(Debug)]
+struct Shared {
+    /// The controller's parameters, `None` while the budget is static.
+    params: Option<Params>,
+    /// How often [`configure`] has applied the floors itself. The controller
+    /// starts over from the floors when this moves, which it may do without
+    /// the controller ever seeing `params` at `None`.
+    resets: u64,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    params: None,
+    resets: 0,
+});
 
 /// Reads the bytes the heap holds, registered by the binary that owns the
 /// allocator. See [`set_heap_source`].
@@ -110,10 +123,18 @@ pub fn set_heap_source(source: fn() -> Option<usize>) {
 /// Applies `cfg`'s budget and RSS target to `pool`, directly or by handing
 /// them to the controller as floors.
 pub(super) fn configure(pool: &Pool, cfg: &PoolPagerConfig) {
-    let mut params = PARAMS.lock().expect("lock poisoned");
+    let mut shared = SHARED.lock().expect("lock poisoned");
     match cfg.adaptive {
         None => {
-            *params = None;
+            if shared.params.take().is_some() {
+                shared.resets += 1;
+            }
+            // Every worker applies the same configuration, and the first to
+            // apply a shrink runs the enforcement pass. Under the lock, the
+            // other workers would wait that pass out. The controller sees
+            // `None` once the lock is released, so it applies nothing after
+            // this.
+            drop(shared);
             apply(pool, cfg.budget_bytes, cfg.rss_target_bytes);
         }
         Some(adaptive) => {
@@ -124,10 +145,11 @@ pub(super) fn configure(pool: &Pool, cfg: &PoolPagerConfig) {
             };
             // Starting from the floors keeps the pool inside its configured
             // budget until the first heap reading.
-            if params.is_none() {
+            if shared.params.is_none() {
                 apply(pool, new.floor_budget, new.floor_rss);
+                shared.resets += 1;
             }
-            *params = Some(new);
+            shared.params = Some(new);
             start();
         }
     }
@@ -147,10 +169,8 @@ fn start() {
 }
 
 fn run() {
-    // The limits last applied and when, starting from the floors `configure`
-    // applies.
-    let mut applied: Option<((usize, usize), Instant)> = None;
-    let mut shed = ShedRate::default();
+    let mut controller = Controller::default();
+    let mut resets = 0;
     loop {
         std::thread::sleep(INTERVAL);
         let Some(pool) = super::global_pool_peek() else {
@@ -159,32 +179,76 @@ fn run() {
         let heap = HEAP_SOURCE.get().and_then(|read| read());
         // Applied under the lock, so a concurrent switch to the static budget
         // cannot be overwritten by a value computed before it.
-        let params = PARAMS.lock().expect("lock poisoned");
-        let Some(params) = *params else {
-            applied = None;
+        let shared = SHARED.lock().expect("lock poisoned");
+        if shared.resets != resets {
+            resets = shared.resets;
+            controller.applied = None;
+        }
+        let Some(params) = shared.params else {
+            // An interval spanning the time off would average over it.
+            controller.shed.last = None;
             HEAP_BYTES.store(0, Ordering::Relaxed);
             SHED_BYTES_PER_SEC.store(0, Ordering::Relaxed);
             continue;
         };
         HEAP_BYTES.store(u64::cast_from(heap.unwrap_or(0)), Ordering::Relaxed);
-        let now = Instant::now();
         let stats = pool.stats();
-        shed.observe(
+        let next = controller.step(
+            &params,
+            heap,
             stats.spill_evicted_bytes,
             stats.spill_threads > 0 && stats.spill_in_flight >= stats.spill_threads,
-            now,
+            Instant::now(),
         );
-        let rate = shed.bytes_per_sec;
-        SHED_BYTES_PER_SEC.store(u64::cast_lossy(rate), Ordering::Relaxed);
-        let (prev, since) = *applied.get_or_insert(((params.floor_budget, params.floor_rss), now));
+        SHED_BYTES_PER_SEC.store(
+            u64::cast_lossy(controller.shed.bytes_per_sec),
+            Ordering::Relaxed,
+        );
+        if let Some((budget, rss_target)) = next {
+            apply(&pool, budget, rss_target);
+        }
+    }
+}
+
+/// The controller's state between ticks.
+#[derive(Debug, Default)]
+struct Controller {
+    /// The limits last applied, starting from the floors `configure` applies,
+    /// and since when the target may have grown from them.
+    applied: Option<((usize, usize), Instant)>,
+    shed: ShedRate,
+}
+
+impl Controller {
+    /// The limits to apply at `now`, if they moved enough to be worth it.
+    fn step(
+        &mut self,
+        params: &Params,
+        heap: Option<usize>,
+        evicted: u64,
+        saturated: bool,
+        now: Instant,
+    ) -> Option<(usize, usize)> {
+        self.shed.observe(evicted, saturated, now);
+        let rate = self.shed.bytes_per_sec;
+        let (prev, since) = *self
+            .applied
+            .get_or_insert(((params.floor_budget, params.floor_rss), now));
         let target = match heap {
-            Some(heap) => limits(&params, heap, rate),
+            Some(heap) => limits(params, heap, rate),
             None => (params.floor_budget, params.floor_rss),
         };
-        let next = damped(&params, target, prev.1, now.duration_since(since), rate);
+        let next = damped(params, target, prev.1, now.duration_since(since), rate);
         if moved(prev, next, step_bytes(params.adaptive.ram_bytes)) {
-            apply(&pool, next.0, next.1);
-            applied = Some((next, now));
+            self.applied = Some((next, now));
+            Some(next)
+        } else {
+            // Growth may only accrue while there is room to grow into, or
+            // the target would jump after a quiet spell.
+            if target.1 <= prev.1 {
+                self.applied = Some((prev, now));
+            }
+            None
         }
     }
 }
@@ -366,6 +430,32 @@ mod tests {
         assert_eq!(
             damped(&params, target, 60 * GIB, Duration::ZERO, shed()),
             (20 * GIB, 25 * GIB)
+        );
+    }
+
+    #[mz_ore::test]
+    fn growth_does_not_accrue_while_there_is_no_room() {
+        let params = params();
+        let mut controller = Controller::default();
+        let start = Instant::now();
+        let full = Some(70 * GIB);
+        assert_eq!(controller.step(&params, full, 0, false, start), None);
+        let quiet = start + Duration::from_secs(600);
+        assert_eq!(controller.step(&params, full, 0, false, quiet), None);
+        // The heap empties: growth starts from the floor and accrues at the
+        // default rate from the last tick, not from the start.
+        let mut at = quiet;
+        let mut applied = None;
+        while applied.is_none() {
+            at += INTERVAL;
+            applied = controller.step(&params, Some(0), 0, false, at);
+        }
+        let grown = applied.expect("applied").1 - 25 * GIB;
+        let allowed =
+            f64::cast_lossy(DEFAULT_SHED_BYTES_PER_SEC) * at.duration_since(quiet).as_secs_f64();
+        assert!(
+            f64::cast_lossy(grown) <= allowed,
+            "grew {grown} bytes, more than the {allowed} the rate allows since growth began"
         );
     }
 
