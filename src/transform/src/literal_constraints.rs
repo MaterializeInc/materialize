@@ -476,8 +476,9 @@ impl LiteralConstraints {
         if or_args.len() == 0 {
             return Ok(false);
         }
-        // Inverts all casts, so that `e = 5` and `e::bigint = 0` constrain the same expression,
-        // unless one of them is impossible.
+        // Inverts all casts, so that `s::int = 5` and `s::int::bigint = 0` constrain the same
+        // expression. The inversion stops early at a cast whose inverse fails on the literal. Such
+        // an equality is impossible, which the first check below detects.
         let invert_all_casts = |e: &MirScalarExpr| {
             let mut e = e.invert_casts_on_expr_eq_literal();
             loop {
