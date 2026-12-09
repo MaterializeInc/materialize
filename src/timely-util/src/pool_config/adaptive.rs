@@ -48,7 +48,7 @@
 //! TODO: remove once arrangements allocate through the pool, which makes the
 //! pool's own accounting cover the memory this reads from the allocator.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -93,16 +93,23 @@ struct Params {
 struct Shared {
     /// The controller's parameters, `None` while the budget is static.
     params: Option<Params>,
-    /// How often [`configure`] has applied the floors itself. The controller
-    /// starts over from the floors when this moves, which it may do without
-    /// the controller ever seeing `params` at `None`.
+    /// How often [`configure`] has reset the pool to its floors or its static
+    /// limits. The controller starts over from the floors when this moves,
+    /// which it may do without the controller ever seeing `params` at `None`.
     resets: u64,
+    /// Limits a reset left for the controller to apply. While this is set,
+    /// workers leave applying limits to the controller.
+    pending: Option<(usize, usize)>,
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     params: None,
     resets: 0,
+    pending: None,
 });
+
+/// Whether the controller thread is running.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Reads the bytes the heap holds, registered by the binary that owns the
 /// allocator. See [`set_heap_source`].
@@ -126,19 +133,48 @@ pub fn set_heap_source(source: fn() -> Option<usize>) {
 /// Applies `cfg`'s budget and RSS target to `pool`, directly or by handing
 /// them to the controller as floors.
 pub(super) fn configure(pool: &Pool, cfg: &PoolPagerConfig) {
-    let mut shared = SHARED.lock().expect("lock poisoned");
+    configure_in(
+        &SHARED,
+        RUNNING.load(Ordering::Relaxed),
+        cfg,
+        |budget, rss| apply(pool, budget, rss),
+    );
+    if cfg.adaptive.is_some() {
+        start();
+    }
+}
+
+/// As [`configure`], against `shared` and with `apply` applying limits to the
+/// pool, while the controller is or is not `running`.
+fn configure_in(
+    shared: &Mutex<Shared>,
+    running: bool,
+    cfg: &PoolPagerConfig,
+    apply: impl FnOnce(usize, usize),
+) {
+    let mut shared = shared.lock().expect("lock poisoned");
+    // A reset from the adaptive limits can evict most of the pool, and the
+    // thread that applies it runs the enforcement pass, which on a worker
+    // stalls its dataflows until the pass ends. So while the controller runs,
+    // it applies resets on its own thread.
     match cfg.adaptive {
         None => {
+            let limits = (cfg.budget_bytes, cfg.rss_target_bytes);
             if shared.params.take().is_some() {
                 shared.resets += 1;
+                if running {
+                    shared.pending = Some(limits);
+                }
+            }
+            if let Some(pending) = shared.pending.as_mut() {
+                *pending = limits;
+                return;
             }
             // Every worker applies the same configuration, and the first to
             // apply a shrink runs the enforcement pass. Under the lock, the
-            // other workers would wait that pass out. The controller sees
-            // `None` once the lock is released, so it applies nothing after
-            // this.
+            // other workers would wait that pass out.
             drop(shared);
-            apply(pool, cfg.budget_bytes, cfg.rss_target_bytes);
+            apply(limits.0, limits.1);
         }
         Some(adaptive) => {
             let new = Params {
@@ -149,13 +185,33 @@ pub(super) fn configure(pool: &Pool, cfg: &PoolPagerConfig) {
             // Starting from the floors keeps the pool inside its configured
             // budget until the first heap reading.
             if shared.params.is_none() {
-                apply(pool, new.floor_budget, new.floor_rss);
                 shared.resets += 1;
+                let floors = (new.floor_budget, new.floor_rss);
+                if running {
+                    shared.pending = Some(floors);
+                } else {
+                    apply(floors.0, floors.1);
+                }
             }
             shared.params = Some(new);
-            start();
         }
     }
+}
+
+/// Applies the limits a reset left to the controller, if any, and returns
+/// whether there were any.
+fn apply_pending(shared: &Mutex<Shared>, apply: impl FnOnce(usize, usize)) -> bool {
+    let Some(limits) = shared.lock().expect("lock poisoned").pending else {
+        return false;
+    };
+    // Outside the lock, which workers take to apply a configuration.
+    apply(limits.0, limits.1);
+    let mut shared = shared.lock().expect("lock poisoned");
+    // A reset meanwhile replaced the limits, and the next tick applies those.
+    if shared.pending == Some(limits) {
+        shared.pending = None;
+    }
+    true
 }
 
 /// Starts the controller thread once per process.
@@ -165,8 +221,11 @@ fn start() {
         let spawned = std::thread::Builder::new()
             .name("pool-adaptive-budget".into())
             .spawn(run);
-        if let Err(err) = spawned {
-            tracing::warn!(%err, "adaptive pool budget unavailable; the budget stays at its floor");
+        match spawned {
+            Ok(_) => RUNNING.store(true, Ordering::Relaxed),
+            Err(err) => {
+                tracing::warn!(%err, "adaptive pool budget unavailable; the budget stays at its floor")
+            }
         }
     });
 }
@@ -179,6 +238,9 @@ fn run() {
         let Some(pool) = super::global_pool_peek() else {
             continue;
         };
+        if apply_pending(&SHARED, |budget, rss| apply(&pool, budget, rss)) {
+            continue;
+        }
         // Held through the reads and the apply, so a concurrent switch to the
         // static budget cannot be overwritten by a value computed before it.
         let shared = SHARED.lock().expect("lock poisoned");
@@ -585,5 +647,74 @@ mod tests {
         assert!(moved(prev, (40 * GIB - step, 45 * GIB), step));
         assert!(moved(prev, (40 * GIB, 45 * GIB + step), step));
         assert_eq!(step_bytes(GIB), 64 << 20, "small replicas step by 64 MiB");
+    }
+
+    /// A pool config at `budget` and `rss` GiB, adaptive or not.
+    fn config(budget: usize, rss: usize, adaptive: bool) -> PoolPagerConfig {
+        PoolPagerConfig {
+            budget_bytes: budget * GIB,
+            spill_threads: 2,
+            eager_backing: false,
+            rss_target_bytes: rss * GIB,
+            adaptive: adaptive.then_some(params().adaptive),
+            file_release_interval: Duration::ZERO,
+            file_release_bytes: 0,
+        }
+    }
+
+    fn worker_must_not_apply(budget: usize, rss: usize) {
+        panic!("a worker applied ({budget}, {rss}) while the controller runs");
+    }
+
+    #[mz_ore::test]
+    fn the_controller_applies_resets_while_it_runs() {
+        let shared = Mutex::new(Shared {
+            params: None,
+            resets: 0,
+            pending: None,
+        });
+        let mut applied = Vec::new();
+        configure_in(&shared, false, &config(20, 25, true), |b, r| {
+            applied.push((b, r))
+        });
+        assert_eq!(
+            applied,
+            [(20 * GIB, 25 * GIB)],
+            "before the controller runs"
+        );
+
+        for _ in 0..4 {
+            configure_in(&shared, true, &config(20, 25, false), worker_must_not_apply);
+        }
+        // A worker switches the budget off again, with other limits, while the
+        // controller applies the first switch.
+        let applying = apply_pending(&shared, |b, r| {
+            applied.push((b, r));
+            configure_in(&shared, true, &config(10, 12, false), worker_must_not_apply);
+        });
+        assert!(applying);
+        assert!(apply_pending(&shared, |b, r| applied.push((b, r))));
+        assert!(!apply_pending(&shared, worker_must_not_apply));
+        assert_eq!(
+            applied[1..],
+            [(20 * GIB, 25 * GIB), (10 * GIB, 12 * GIB)],
+            "the controller applies both, the later last"
+        );
+
+        configure_in(&shared, true, &config(8, 10, false), |b, r| {
+            applied.push((b, r))
+        });
+        assert_eq!(
+            applied.last(),
+            Some(&(8 * GIB, 10 * GIB)),
+            "once the budget is static, workers apply its limits"
+        );
+        configure_in(&shared, true, &config(20, 25, true), worker_must_not_apply);
+        assert!(apply_pending(&shared, |b, r| applied.push((b, r))));
+        assert_eq!(
+            applied.last(),
+            Some(&(20 * GIB, 25 * GIB)),
+            "switching back on resets to the floors on the controller"
+        );
     }
 }
