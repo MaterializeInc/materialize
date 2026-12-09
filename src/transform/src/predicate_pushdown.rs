@@ -271,6 +271,14 @@ impl PredicatePushdown {
                                         &mut predicate,
                                         &input_type.column_types,
                                     )
+                                    // Skip the translation when either side is a runtime constant (empty support,
+                                    // such as `current_schema()`). The `Join` arm's runtime-constant case would
+                                    // lower the equivalence to the filter `expr = constant`. When the constant is
+                                    // NULL at runtime, that filter drops the rows where both sides are NULL. Kept
+                                    // as a predicate, it still goes whole to the one input it references.
+                                    .filter(|(e1, e2)| {
+                                        !e1.support().is_empty() && !e2.support().is_empty()
+                                    })
                                 {
                                     // Also translate into join variable constraints:
                                     // 3) `((nonliteral1 = nonliteral2) || (nonliteral
@@ -1154,7 +1162,8 @@ impl PredicatePushdown {
     /// If `s` is of the form
     /// `(isnull(expr1) && isnull(expr2)) || (expr1 = expr2)`, or
     /// `(decompose_is_null(expr1) && decompose_is_null(expr2)) || (expr1 = expr2)`,
-    /// extract `expr1` and `expr2`.
+    /// extract `expr1` and `expr2`. The `expr1 = expr2` disjunct may also carry the conjuncts
+    /// `!isnull(expr1) && !isnull(expr2)`.
     fn extract_equal_or_both_null(
         s: &mut MirScalarExpr,
         column_types: &[ReprColumnType],
@@ -1181,6 +1190,33 @@ impl PredicatePushdown {
         column_types: &[ReprColumnType],
     ) -> Option<(MirScalarExpr, MirScalarExpr)> {
         use mz_expr::BinaryFunc;
+        if let MirScalarExpr::CallVariadic {
+            func: VariadicFunc::And(_),
+            exprs,
+        } = or_arg2
+        {
+            let eq = exprs.iter().find(|e| {
+                matches!(
+                    e,
+                    MirScalarExpr::CallBinary {
+                        func: BinaryFunc::Eq(_),
+                        ..
+                    }
+                )
+            })?;
+            let (lhs, rhs) = Self::extract_equal_or_both_null_inner(or_arg1, eq, column_types)?;
+            let eq_not_null = MirScalarExpr::call_variadic(
+                And,
+                vec![
+                    eq.clone(),
+                    lhs.clone().call_is_null().not(),
+                    rhs.clone().call_is_null().not(),
+                ],
+            );
+            return (Self::extract_reduced_conjunction_terms(eq_not_null, column_types)
+                == Self::extract_reduced_conjunction_terms(or_arg2.clone(), column_types))
+            .then_some((lhs, rhs));
+        }
         if let MirScalarExpr::CallBinary {
             func: BinaryFunc::Eq(_),
             expr1: eq_lhs,
