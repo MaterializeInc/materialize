@@ -1245,6 +1245,33 @@ SELECT to_jsonb((1,2,'hello',NULL,NULL))
 ----
 {"f1":1,"f2":2,"f3":"hello","f4":null,"f5":null}
 
+# A NULL record converts to SQL NULL, and to JSON null inside an array or record.
+
+query B
+SELECT to_jsonb((SELECT row(true) WHERE false)) IS NULL
+----
+true
+
+query T
+SELECT to_jsonb(array[(SELECT row(true) WHERE false)])
+----
+[null]
+
+query T
+SELECT to_jsonb(row((SELECT row(true) WHERE false), row(NULL::bool)))
+----
+{"f1":null,"f2":{"f1":null}}
+
+# The record of a row with only NOT NULL columns converts to a NOT NULL value.
+
+statement ok
+CREATE VIEW to_jsonb_row AS SELECT to_jsonb(t) AS j FROM (SELECT 1 AS a) t
+
+query B
+SELECT c.nullable FROM mz_columns c JOIN mz_views v ON c.id = v.id WHERE v.name = 'to_jsonb_row'
+----
+false
+
 ## jsonb_array_elements
 
 query T rowsort

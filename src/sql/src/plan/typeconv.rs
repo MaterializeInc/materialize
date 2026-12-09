@@ -1348,7 +1348,18 @@ pub fn to_jsonb(ecx: &ExprContext, expr: HirScalarExpr) -> Result<HirScalarExpr,
                         .call_unary(UnaryFunc::RecordGet(func::RecordGet(i))),
                 )?);
             }
-            HirScalarExpr::call_variadic(JsonbBuildObject, exprs)
+            let object = HirScalarExpr::call_variadic(JsonbBuildObject, exprs);
+            // Guarding a non-nullable record would make e.g. `to_jsonb(t)`
+            // nullable even when every column of `t` is NOT NULL.
+            if ecx.column_type(&expr).nullable {
+                HirScalarExpr::if_then_else(
+                    expr.call_is_null(),
+                    HirScalarExpr::literal_null(Jsonb),
+                    object,
+                )
+            } else {
+                object
+            }
         }
         ref ty @ List {
             ref element_type, ..
