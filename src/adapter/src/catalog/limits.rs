@@ -241,6 +241,7 @@ impl CatalogState {
                     | CatalogItem::MetricSink(_) => {}
                 },
                 Op::AlterRole { .. }
+                | Op::RehashRolePassword { .. }
                 | Op::AlterRetainHistory { .. }
                 | Op::AlterSourceTimestampInterval { .. }
                 | Op::AlterNetworkPolicy { .. }
