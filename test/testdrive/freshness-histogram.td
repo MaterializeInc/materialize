@@ -76,19 +76,23 @@ fh_tbl      true
   )
 true
 
-# From 16ms on, a bucket is at most an eighth as wide as its lower bound, and
-# its bounds are multiples of its width.
+# From 10ms on, a bucket is at most an eighth as wide as its lower bound. From
+# 1s on, its bounds are multiples of 125ms and of its width.
 
 > SELECT
-    coalesce(bool_and(upper_bound_ms = 16) FILTER (WHERE lower_bound_ms = 0), true),
-    bool_and(
-      (upper_bound_ms - lower_bound_ms) * 8 <= lower_bound_ms
-      AND lower_bound_ms % (upper_bound_ms - lower_bound_ms) = 0
-    ) FILTER (WHERE lower_bound_ms > 0),
+    coalesce(bool_and(upper_bound_ms = 10) FILTER (WHERE lower_bound_ms = 0), true),
+    bool_and((upper_bound_ms - lower_bound_ms) * 8 <= lower_bound_ms)
+      FILTER (WHERE lower_bound_ms > 0),
+    coalesce(
+      bool_and(
+        lower_bound_ms % 125 = 0
+        AND lower_bound_ms % (upper_bound_ms - lower_bound_ms) = 0
+      ) FILTER (WHERE lower_bound_ms >= 1000),
+      true),
     bool_and(lower_bound_ms < upper_bound_ms)
   FROM mz_internal.mz_freshness_histogram
   WHERE lower_bound_ms IS NOT NULL
-true true true
+true true true true
 
 # The fraction of samples below a threshold is a filter on the upper bound.
 

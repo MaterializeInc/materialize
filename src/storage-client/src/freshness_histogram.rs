@@ -60,21 +60,41 @@ pub struct Observation {
     pub labels: BTreeMap<&'static str, String>,
 }
 
-/// Lags below this many milliseconds share one bucket.
-const BUCKET_FLOOR_MS: u64 = 16;
+/// Bucket widths below one second, as `(range start, width)` in milliseconds,
+/// ascending. A range ends where the next one starts, the last one at 1s.
+///
+/// Halving below 1s the way buckets double above it would need fractional
+/// milliseconds, so these are round steps that keep every bucket at most an
+/// eighth as wide as its lower bound.
+const SUBSECOND_BUCKETS: [(u64, u64); 7] = [
+    (0, 10),
+    (10, 1),
+    (20, 2),
+    (50, 5),
+    (100, 10),
+    (200, 25),
+    (500, 50),
+];
 
 /// Returns the `[lower, upper)` millisecond bucket containing `lag_ms`.
 ///
-/// Every power of two of milliseconds is split into 8 buckets of equal width,
-/// so a bucket is at most an eighth as wide as its lower bound. Lags below
-/// 16ms share one bucket.
+/// From 1s on, every doubling of the lag is split into 8 buckets of equal
+/// width: 125ms wide from 1s to 2s, 250ms wide from 2s to 4s, and so on. That
+/// makes 1s, 2s, 5s, 10s, 30s, 60s, and 2min bucket bounds. Below 1s the
+/// widths are round numbers of milliseconds, and lags below 10ms share one
+/// bucket. From 10ms on, a bucket is at most an eighth as wide as its lower
+/// bound.
 pub fn bucket_bounds(lag_ms: u64) -> (u64, u64) {
-    if lag_ms < BUCKET_FLOOR_MS {
-        return (0, BUCKET_FLOOR_MS);
-    }
-    // At least 2, because of the floor.
-    let width = (1u64 << lag_ms.ilog2()) / 8;
-    let lower = lag_ms - lag_ms % width;
+    let (start, width) = if lag_ms < SECOND_MS {
+        *SUBSECOND_BUCKETS
+            .iter()
+            .rfind(|(start, _)| *start <= lag_ms)
+            .expect("ranges start at zero")
+    } else {
+        let doubling = (lag_ms / SECOND_MS).ilog2();
+        (SECOND_MS << doubling, (SECOND_MS / 8) << doubling)
+    };
+    let lower = lag_ms - (lag_ms - start) % width;
     // Saturates only for lags within one bucket of `u64::MAX` milliseconds.
     (lower, lower.saturating_add(width))
 }
@@ -343,41 +363,54 @@ mod tests {
     use super::*;
 
     #[mz_ore::test]
-    fn buckets_split_each_power_of_two_in_eight() {
+    fn round_thresholds_are_bucket_bounds() {
         for (lag, expected) in [
-            (0, (0, 16)),
-            (15, (0, 16)),
-            (16, (16, 18)),
-            (31, (30, 32)),
-            (1_000, (960, 1_024)),
-            (1_024, (1_024, 1_152)),
-            (5_000, (4_608, 5_120)),
-            (60_000, (57_344, 61_440)),
-            (86_400_000, (83_886_080, 92_274_688)),
+            (0, (0, 10)),
+            (9, (0, 10)),
+            (10, (10, 11)),
+            (49, (48, 50)),
+            (100, (100, 110)),
+            (249, (225, 250)),
+            (250, (250, 275)),
+            (500, (500, 550)),
+            (999, (950, 1_000)),
+            (1_000, (1_000, 1_125)),
+            (1_999, (1_875, 2_000)),
+            (5_000, (5_000, 5_500)),
+            (10_000, (10_000, 11_000)),
+            (30_000, (30_000, 32_000)),
+            (60_000, (60_000, 64_000)),
+            (120_000, (120_000, 128_000)),
+            (300_000, (288_000, 320_000)),
         ] {
             assert_eq!(bucket_bounds(lag), expected, "lag {lag}");
         }
     }
 
     #[mz_ore::test]
-    fn buckets_are_contiguous() {
+    fn buckets_are_contiguous_and_narrow() {
         let mut lower = 0;
-        let mut buckets = 0;
+        let mut since_doubling = 0;
         while lower < 10 * DAY_MS {
             let (actual_lower, upper) = bucket_bounds(lower);
             assert_eq!(actual_lower, lower);
             assert!(upper > lower);
             assert_eq!(bucket_bounds(upper - 1), (lower, upper));
-            if lower >= BUCKET_FLOOR_MS {
+            if lower >= 10 {
                 assert!(
                     (upper - lower) * 8 <= lower,
                     "bucket at {lower} is too wide"
                 );
-                // Eight buckets end exactly at the next power of two.
-                if lower.is_power_of_two() {
-                    assert_eq!(buckets % 8, 0, "power of two {lower} is off the grid");
+            }
+            if lower >= SECOND_MS {
+                let doubling = (lower / SECOND_MS).is_power_of_two() && lower % SECOND_MS == 0;
+                if doubling && lower > SECOND_MS {
+                    assert_eq!(since_doubling, 8, "buckets below {lower}");
                 }
-                buckets += 1;
+                if doubling {
+                    since_doubling = 0;
+                }
+                since_doubling += 1;
             }
             lower = upper;
         }
