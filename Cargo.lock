@@ -5428,9 +5428,9 @@ dependencies = [
 
 [[package]]
 name = "k8s-controller"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24521d5a1ad4dfc6a7f6d9a7758919b5d2402ce03554ccfe55b3ca208b4e10e8"
+checksum = "bd95dbc5c2bcc66ae5a0ded1009649d7db740b2183af4a37fffbd7ab171bb390"
 dependencies = [
  "async-trait",
  "futures",
