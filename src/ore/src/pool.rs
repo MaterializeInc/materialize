@@ -1204,11 +1204,7 @@ impl Pool {
             spill_scheduled: c.spill_scheduled.load(Ordering::Relaxed),
             spill_cancelled: c.spill_cancelled.load(Ordering::Relaxed),
             spill_in_flight: self.0.spill.in_flight.load(Ordering::Relaxed),
-            spill_evictions_in_flight: self
-                .0
-                .spill
-                .evictions_in_flight
-                .load(Ordering::Relaxed),
+            spill_evictions_in_flight: self.0.spill.evictions_in_flight.load(Ordering::Relaxed),
             spill_threads: if self.0.spill.enabled.load(Ordering::Relaxed) {
                 self.0.spill.threads.load(Ordering::Relaxed)
             } else {

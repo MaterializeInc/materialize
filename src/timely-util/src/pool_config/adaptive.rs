@@ -177,17 +177,8 @@ fn run() {
         let Some(pool) = super::global_pool_peek() else {
             continue;
         };
-        let stats = pool.stats();
-        // Typed pool chunks keep their bodies on the heap. Counted there too,
-        // they would shrink the budget by their own size and settle the pool
-        // at about half the room it has.
-        let typed = usize::cast_from(stats.typed_resident_bytes);
-        let heap = HEAP_SOURCE
-            .get()
-            .and_then(|read| read())
-            .map(|heap| heap.saturating_sub(typed));
-        // Applied under the lock, so a concurrent switch to the static budget
-        // cannot be overwritten by a value computed before it.
+        // Held through the reads and the apply, so a concurrent switch to the
+        // static budget cannot be overwritten by a value computed before it.
         let shared = SHARED.lock().expect("lock poisoned");
         if shared.resets != resets {
             resets = shared.resets;
@@ -200,6 +191,15 @@ fn run() {
             SHED_BYTES_PER_SEC.store(0, Ordering::Relaxed);
             continue;
         };
+        let stats = pool.stats();
+        // Typed pool chunks keep their bodies on the heap. Counted there too,
+        // they would shrink the budget by their own size and settle the pool
+        // at about half the room it has.
+        let typed = usize::cast_from(stats.typed_resident_bytes);
+        let heap = HEAP_SOURCE
+            .get()
+            .and_then(|read| read())
+            .map(|heap| heap.saturating_sub(typed));
         HEAP_BYTES.store(u64::cast_from(heap.unwrap_or(0)), Ordering::Relaxed);
         let next = controller.step(
             &params,

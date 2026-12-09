@@ -509,18 +509,16 @@ impl ComputeState {
                 let cgroup_limited = mz_ore::memory::cgroup_memory_limit_bytes().is_some();
                 let adaptive_enabled = COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET.get(config);
                 if adaptive_enabled && !cgroup_limited {
-                    debug!("adaptive pool budget: no cgroup memory limit, keeping the static budget");
+                    debug!(
+                        "adaptive pool budget: no cgroup memory limit, keeping the static budget"
+                    );
                 }
-                let adaptive =
-                    (adaptive_enabled && cgroup_limited)
-                        .then(|| AdaptiveBudget {
-                            ram_bytes: ram,
-                            target_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION
-                                .get(config),
-                            ceiling_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION
-                                .get(config),
-                            shed_window: COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW.get(config),
-                        });
+                let adaptive = (adaptive_enabled && cgroup_limited).then(|| AdaptiveBudget {
+                    ram_bytes: ram,
+                    target_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION.get(config),
+                    ceiling_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_CEILING_FRACTION.get(config),
+                    shed_window: COLUMN_PAGED_BATCHER_ADAPTIVE_SHED_WINDOW.get(config),
+                });
 
                 // The file store lives in its own subdirectory so its files
                 // cannot collide with other scratch users. It sizes itself to
