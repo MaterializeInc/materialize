@@ -257,6 +257,28 @@ fn insert_slack(budget: u64) -> u64 {
     budget / 8
 }
 
+/// The most bytes warm free slots may hold under `budget`: an eighth of it,
+/// clamped at 1 GiB. The fraction sizes fault amortization at small budgets;
+/// the clamp keeps large budgets from parking gigabytes of idle warm slots no
+/// fault rate could justify. The RSS target holds the warm slots, so they
+/// take their share of the gap above the budget before the compressed tier.
+pub fn warm_cap(budget: u64) -> u64 {
+    (budget / 8).min(WARM_CAP_MAX)
+}
+
+const WARM_CAP_MAX: u64 = 1 << 30;
+
+/// The largest budget that, with its [`warm_cap`], fits in `bytes`.
+pub fn budget_with_warm_cap_within(bytes: u64) -> u64 {
+    // Below the clamp, a budget of 8k + j bytes, j < 8, has a warm cap of k.
+    if bytes <= 9 * WARM_CAP_MAX {
+        let k = bytes / 9;
+        8 * k + (bytes - 9 * k).min(7)
+    } else {
+        bytes - WARM_CAP_MAX
+    }
+}
+
 /// Residency state of a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Residency {
@@ -1946,12 +1968,8 @@ impl PoolInner {
             .fetch_sub(u64::cast_from(meta.len_bytes()), Ordering::Relaxed);
     }
 
-    /// The warm pool's byte ceiling: an eighth of the budget, clamped at an
-    /// absolute maximum. The fraction sizes fault amortization at small
-    /// budgets; the clamp keeps large budgets from parking gigabytes of idle
-    /// warm slots no fault rate could justify.
     fn warm_cap(&self) -> u64 {
-        (self.budget_bytes.load(Ordering::Relaxed) / 8).min(1 << 30)
+        warm_cap(self.budget_bytes.load(Ordering::Relaxed))
     }
 
     /// Cools warm free slots until `warm_bytes` falls to the warm cap. A
@@ -5248,6 +5266,36 @@ mod tests {
         assert_eq!(handle.residency(), Residency::Oversize);
         assert!(!handle.is_typed());
         assert_eq!(read(&handle), orig);
+    }
+
+    #[mz_ore::test]
+    fn budget_with_warm_cap_within_is_the_largest_that_fits() {
+        let gib = 1_u64 << 30;
+        let edges = [
+            0,
+            1,
+            7,
+            8,
+            9,
+            17,
+            18,
+            100 << 20,
+            9 * gib - 1,
+            9 * gib,
+            9 * gib + 1,
+        ];
+        for bytes in edges.into_iter().chain((0..2_000).map(|i| i * 7_919_993)) {
+            let budget = budget_with_warm_cap_within(bytes);
+            assert!(
+                budget + warm_cap(budget) <= bytes,
+                "{budget} overfills {bytes}"
+            );
+            assert!(
+                budget + 1 + warm_cap(budget + 1) > bytes,
+                "{} also fits in {bytes}",
+                budget + 1
+            );
+        }
     }
 }
 

@@ -22,8 +22,8 @@
 //! pool, and lets the pool's RSS target grow to `target × RAM − heap`, between
 //! the configured target as a floor and `ceiling × RAM`.
 //!
-//! The budget follows the RSS target, below it by the configured gap that
-//! holds the compressed tier. Growing only the RSS target, with the budget at
+//! The budget follows the RSS target, below it by the pool's warm slots and
+//! the compressed tier's capacity at the floors. Growing only the RSS target, with the budget at
 //! its floor, leaves MV sinks where they were: their chunks are stored
 //! unencoded and skip the compressed tier, so past the budget they still page
 //! out. On staging, a sink under that scheme wrote as much to its extents as
@@ -53,7 +53,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mz_ore::cast::{CastFrom, CastLossy};
-use mz_ore::pool::Pool;
+use mz_ore::pool::{self, Pool};
 
 use super::PoolPagerConfig;
 
@@ -406,11 +406,15 @@ fn limits(params: &Params, heap: usize, shed: f64, prev_rss: usize) -> (usize, u
     (budget_for(params, rss), rss)
 }
 
-/// The budget under an RSS target of `rss`: the configured gap that holds the
-/// compressed tier below `rss`, and never below the floor.
+/// The budget under an RSS target of `rss`: the largest that leaves the
+/// compressed tier the capacity it has at the floors, and never below the
+/// floor.
 fn budget_for(params: &Params, rss: usize) -> usize {
-    let tier = params.floor_rss.saturating_sub(params.floor_budget);
-    rss.saturating_sub(tier).max(params.floor_budget)
+    let floor_budget = u64::cast_from(params.floor_budget);
+    let tier = u64::cast_from(params.floor_rss)
+        .saturating_sub(floor_budget.saturating_add(pool::warm_cap(floor_budget)));
+    let budget = pool::budget_with_warm_cap_within(u64::cast_from(rss).saturating_sub(tier));
+    usize::cast_from(budget).max(params.floor_budget)
 }
 
 /// The limits to apply next, moving from an RSS target of `prev_rss` applied
@@ -647,6 +651,32 @@ mod tests {
         assert!(moved(prev, (40 * GIB - step, 45 * GIB), step));
         assert!(moved(prev, (40 * GIB, 45 * GIB + step), step));
         assert_eq!(step_bytes(GIB), 64 << 20, "small replicas step by 64 MiB");
+    }
+
+    #[mz_ore::test]
+    fn growth_keeps_the_compressed_tier_on_small_replicas() {
+        let ram = 4 * GIB;
+        let params = Params {
+            floor_budget: ram / 5,
+            floor_rss: ram / 4,
+            adaptive: AdaptiveBudget {
+                ram_bytes: ram,
+                ..params().adaptive
+            },
+        };
+        let tier = |budget: usize, rss: usize| {
+            let budget = u64::cast_from(budget);
+            u64::cast_from(rss) - budget - pool::warm_cap(budget)
+        };
+        let at_floors = tier(params.floor_budget, params.floor_rss);
+        assert!(at_floors > 0);
+        let rss = ram / 100 * 85;
+        let budget = budget_for(&params, rss);
+        let grown = tier(budget, rss);
+        assert!(
+            grown >= at_floors && grown < at_floors + 8,
+            "{grown} bytes of compressed tier at the ceiling, {at_floors} at the floors"
+        );
     }
 
     /// A pool config at `budget` and `rss` GiB, adaptive or not.
