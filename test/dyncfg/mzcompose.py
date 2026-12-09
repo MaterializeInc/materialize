@@ -281,7 +281,7 @@ def workflow_default(c: Composition) -> None:
             # the document as a flat map would prune every override. testdrive
             # retries until a result matches, so these assertions hold only
             # because the sleep gave the sync loop time to apply the document.
-            broken_rules = list(system_params_3["rules"])
+            broken_rules: list[dict[str, Any]] = list(system_params_3["rules"])
             broken_rules[2] = {
                 **broken_rules[2],
                 "clauses": [
@@ -354,7 +354,7 @@ def workflow_default(c: Composition) -> None:
                     "values": ["dyncfg_scoped"],
                 }
             ]
-            widened_rules = list(system_params_3["rules"])
+            widened_rules: list[dict[str, Any]] = list(system_params_3["rules"])
             widened_rules[1] = {**widened_rules[1], "clauses": widened}
             widened_rules[2] = {**widened_rules[2], "clauses": widened}
             system_params_4: dict[str, Any] = {
