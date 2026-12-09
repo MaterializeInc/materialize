@@ -862,8 +862,6 @@ either natural language or SQL:
 
 ## Related pages
 
-- [Use AWS Context with the MCP server for
-  agents](/serve-results/agent-platforms/aws-context/)
 - [Use an ontology table](/transform-data/patterns/ontology/)
 - [`materialize-agent` MCP Server available
   tools](/developer-tools/mcp-server/mcp-agent-tools/)
