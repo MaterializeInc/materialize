@@ -211,7 +211,7 @@ pub struct Args {
     #[clap(long = "gcp-host-maintenance-watched-node-pool")]
     gcp_host_maintenance_watched_node_pools: Vec<String>,
     /// Ask GKE to start the host maintenance of a node early, once its
-    /// environmentd and clusterd pods have been moved away.
+    /// Materialize pods have been moved away.
     #[clap(long)]
     gcp_host_maintenance_start_maintenance: bool,
 

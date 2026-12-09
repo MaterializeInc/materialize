@@ -41,6 +41,14 @@ rules:
   # Cordoning nodes ahead of host maintenance.
   - patch
   {{- end }}
+{{- if and (eq .Values.operator.cloudProvider.type "gcp") .Values.operator.cloudProvider.providers.gcp.hostMaintenanceRolloutTrigger.enabled }}
+# Moving balancerd and console pods off nodes ahead of host maintenance.
+- apiGroups: [""]
+  resources:
+  - pods/eviction
+  verbs:
+  - create
+{{- end }}
 - apiGroups: ["events.k8s.io"]
   resources:
   - events

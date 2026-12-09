@@ -23,8 +23,12 @@
 //!   * Each Materialize instance with environmentd or clusterd pods on those
 //!     nodes gets a forced rollout.
 //!
-//!   * Optionally, once a node this module cordoned no longer runs any such
-//!     pods, GKE is asked to perform the maintenance immediately, so the
+//!   * Balancerd and console pods on those nodes are evicted. Nothing drains
+//!     the node before the VM is terminated, so they would otherwise all go
+//!     down with it.
+//!
+//!   * Optionally, once a node this module cordoned no longer runs any of
+//!     these pods, GKE is asked to perform the maintenance immediately, so the
 //!     node is not left cordoned until the scheduled time.
 //!
 //!   * Nodes this module cordoned are uncordoned once they have rebooted, or
@@ -44,13 +48,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use k8s_openapi::api::core::v1::Node;
+use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::{
     Api, Client, ResourceExt,
-    api::{ListParams, Patch, PatchParams},
+    api::{EvictParams, ListParams, Patch, PatchParams},
 };
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::gcp_node_upgrade::{GKE_NODE_POOL_LABEL, instances_on_nodes, maybe_trigger_rollout};
 
@@ -64,6 +68,10 @@ const ACTIVE_MAINTENANCE_LABEL: &str = "cloud.google.com/active-node-maintenance
 /// Asks GKE to start an already scheduled host maintenance immediately.
 const PERFORM_MAINTENANCE_LABEL: &str = "cloud.google.com/perform-maintenance";
 
+/// Label selector matching the pods a rollout does not move: balancerd and
+/// console pods, which belong to deployments.
+const STATELESS_POD_SELECTOR: &str = "app.kubernetes.io/managed-by=materialize-operator,app.kubernetes.io/name in (balancerd,console)";
+
 /// Marks the nodes cordoned by this module, so that it only ever uncordons
 /// nodes it cordoned itself. Its value is the node's boot ID at the time,
 /// which is how a reboot is detected.
@@ -74,7 +82,7 @@ pub struct Config {
     /// The node pools to watch. When empty, all node pools are watched.
     pub watched_node_pools: Vec<String>,
     /// Whether to ask GKE to start the maintenance of a node as soon as it
-    /// no longer runs any environmentd or clusterd pods.
+    /// no longer runs any Materialize pods.
     pub start_maintenance: bool,
     /// How often to check the nodes.
     pub scan_interval: Duration,
@@ -307,7 +315,7 @@ async fn scan(client: &Client, config: &Config, state: &mut State) -> Result<(),
     });
     let mut occupied_nodes = BTreeSet::new();
     for (instance, nodes) in &instances {
-        occupied_nodes.extend(nodes);
+        occupied_nodes.extend(nodes.iter().cloned());
         let (namespace, name) = instance;
         let attempts = state.max_attempts(instance, nodes);
         match maybe_trigger_rollout(
@@ -337,6 +345,14 @@ async fn scan(client: &Client, config: &Config, state: &mut State) -> Result<(),
         }
     }
 
+    match evict_stateless_pods(client, &cordoned_nodes).await {
+        Ok(nodes) => occupied_nodes.extend(nodes),
+        Err(e) => {
+            warn!("failed to evict balancerd and console pods: {e:#}");
+            return Ok(());
+        }
+    }
+
     // One node at a time, since GKE evicts everything else on the node.
     if config.start_maintenance && !maintenance_started {
         let empty_node = cordoned_by_us
@@ -346,7 +362,7 @@ async fn scan(client: &Client, config: &Config, state: &mut State) -> Result<(),
         if let Some(name) = empty_node {
             info!(
                 node = name,
-                "starting host maintenance: node runs no environmentd or clusterd pods"
+                "starting host maintenance: node runs no Materialize pods"
             );
             if let Err(e) = start_maintenance(&node_api, &name).await {
                 warn!(node = name, "failed to start host maintenance: {e:#}");
@@ -355,6 +371,50 @@ async fn scan(client: &Client, config: &Config, state: &mut State) -> Result<(),
     }
 
     Ok(())
+}
+
+/// Evicts the balancerd and console pods on the given nodes, and returns the
+/// nodes still running any. Their PodDisruptionBudgets refuse evictions that
+/// would take down more than one pod of a deployment at a time; those are
+/// retried on the next scan.
+async fn evict_stateless_pods(
+    client: &Client,
+    nodes: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, kube::Error> {
+    let mut occupied_nodes = BTreeSet::new();
+    if nodes.is_empty() {
+        return Ok(occupied_nodes);
+    }
+    let pods = Api::<Pod>::all(client.clone())
+        .list(&ListParams::default().labels(STATELESS_POD_SELECTOR))
+        .await?;
+    for pod in pods.items {
+        let Some(node_name) = pod.spec.as_ref().and_then(|spec| spec.node_name.clone()) else {
+            continue;
+        };
+        if !nodes.contains(&node_name) {
+            continue;
+        }
+        let name = pod.name_any();
+        if pod.metadata.deletion_timestamp.is_none() {
+            let pod_api: Api<Pod> =
+                Api::namespaced(client.clone(), &pod.namespace().unwrap_or_default());
+            match pod_api.evict(&name, &EvictParams::default()).await {
+                Ok(_) => info!(
+                    pod = name,
+                    node = node_name,
+                    "evicted pod: host maintenance is scheduled for its node"
+                ),
+                Err(e) => debug!(
+                    pod = name,
+                    node = node_name,
+                    "could not evict pod yet: {e:#}"
+                ),
+            }
+        }
+        occupied_nodes.insert(node_name);
+    }
+    Ok(occupied_nodes)
 }
 
 async fn cordon(node_api: &Api<Node>, node: &Node) -> Result<(), kube::Error> {
