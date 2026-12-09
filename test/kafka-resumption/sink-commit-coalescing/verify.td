@@ -15,4 +15,6 @@
 
 > DROP SINK coalesce_sink CASCADE;
 
+> DROP CONNECTION coalesce_kafka_conn;
+
 > DROP TABLE coalesce_t CASCADE;

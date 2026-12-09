@@ -809,7 +809,13 @@ fn sink_collection<'scope>(
                         // shrinks the queue while a commit takes longer than the input takes
                         // to step. The byte budget bounds how far a transaction grows this
                         // way, for brokers that enforce a transaction timeout.
-                        let coalesce_budget = coalesce_bytes.get();
+                        // NOTE: A step that is not beyond `upper` must not drain. The updates at
+                        // `upper` would commit under a progress record that does not cover them.
+                        let coalesce_budget = if progress.less_equal(&upper) {
+                            0
+                        } else {
+                            coalesce_bytes.get()
+                        };
                         let mut coalesced_bytes = 0;
                         while coalesced_bytes < coalesce_budget {
                             match input.next_sync() {

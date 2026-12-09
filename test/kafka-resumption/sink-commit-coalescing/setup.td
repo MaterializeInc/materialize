@@ -9,12 +9,14 @@
 
 > CREATE TABLE coalesce_t (c1 INT);
 
-> CREATE CONNECTION IF NOT EXISTS kafka_conn TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT);
+# NOTE: The workflow ends with this sink inside a commit, and the open transaction
+# stalls every sink that shares the connection's progress topic.
+> CREATE CONNECTION coalesce_kafka_conn TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT);
 
 > CREATE SINK coalesce_sink
   IN CLUSTER quickstart
   FROM coalesce_t
-  INTO KAFKA CONNECTION kafka_conn (TOPIC 'coalesce-sink-${testdrive.seed}')
+  INTO KAFKA CONNECTION coalesce_kafka_conn (TOPIC 'coalesce-sink-${testdrive.seed}')
   FORMAT JSON
   ENVELOPE DEBEZIUM
 

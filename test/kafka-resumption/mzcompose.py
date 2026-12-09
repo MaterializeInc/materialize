@@ -148,6 +148,8 @@ def workflow_sink_commit_coalescing(
             additional_system_parameter_defaults={
                 "kafka_sink_transaction_coalesce_bytes": "134217728"
             },
+            default_replication_factor=2,
+            support_external_clusterd=True,
         )
     ):
         c.up(*(["materialized"] + get_kafka_services(args.redpanda)))
