@@ -622,14 +622,13 @@ impl<T: TimestampLike> CheckedTimestamp<T> {
         self.t.checked_sub_signed(rhs)
     }
 
-    /// Returns the difference between `self` and the provided [`CheckedTimestamp`] as a number of
-    /// "unit"s.
+    /// Returns the number of `unit` boundaries crossed from `other` to `self`, negative if `self`
+    /// is earlier. Weeks start on Monday.
     ///
     /// Note: used for `DATEDIFF(...)`, which isn't a Postgres function, but is in a number of
     /// other databases.
     pub fn diff_as(&self, other: &Self, unit: DateTimePart) -> Result<i64, TimestampError> {
         const QUARTERS_PER_YEAR: i64 = 4;
-        const DAYS_PER_WEEK: i64 = 7;
 
         fn diff_inner<U>(
             a: &CheckedTimestamp<U>,
@@ -665,31 +664,31 @@ impl<T: TimestampLike> CheckedTimestamp<T> {
                     months.checked_add(diff)
                 }
                 DateTimePart::Week => {
-                    let diff = a.clone() - b.clone();
-                    diff.num_days().checked_div(DAYS_PER_WEEK)
+                    let diff = a.truncate_week().ok()? - b.truncate_week().ok()?;
+                    Some(diff.num_weeks())
                 }
                 DateTimePart::Day => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_day() - b.truncate_day();
                     Some(diff.num_days())
                 }
                 DateTimePart::Hour => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_hour() - b.truncate_hour();
                     Some(diff.num_hours())
                 }
                 DateTimePart::Minute => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_minute() - b.truncate_minute();
                     Some(diff.num_minutes())
                 }
                 DateTimePart::Second => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_second() - b.truncate_second();
                     Some(diff.num_seconds())
                 }
                 DateTimePart::Milliseconds => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_milliseconds() - b.truncate_milliseconds();
                     Some(diff.num_milliseconds())
                 }
                 DateTimePart::Microseconds => {
-                    let diff = a.clone() - b.clone();
+                    let diff = a.truncate_microseconds() - b.truncate_microseconds();
                     diff.num_microseconds()
                 }
             }
