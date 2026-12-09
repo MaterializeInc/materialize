@@ -2361,7 +2361,8 @@ impl HirRelationExpr {
 
     /// Replaces parameter references in the expression with the corresponding datum from `params`.
     /// Additionally, it simplifies OFFSET clauses to constants after parameter binding, and checks
-    /// them for non-negativity.
+    /// them for non-negativity. `datums` is `params.datums` unpacked, see
+    /// [`HirScalarExpr::bind_parameters_and_simplify_offset`].
     ///
     /// This walks the entire `HirRelationExpr` tree, including subqueries nested inside scalar
     /// expressions: `visit_scalar_expressions_mut` covers the scalar expressions held directly
@@ -2373,10 +2374,11 @@ impl HirRelationExpr {
         scx: &StatementContext,
         lifetime: QueryLifetime,
         params: &Params,
+        datums: &[Datum],
     ) -> Result<(), PlanError> {
         #[allow(deprecated)]
         self.visit_scalar_expressions_mut(0, &mut |e: &mut HirScalarExpr, _: usize| {
-            e.bind_parameters_and_simplify_offset(scx, lifetime, params)
+            e.bind_parameters_and_simplify_offset(scx, lifetime, params, datums)
         })?;
 
         // OFFSET clauses in `expr` should become constants with the above binding of parameters.
@@ -3604,6 +3606,10 @@ impl HirScalarExpr {
     /// Additionally, it simplifies OFFSET clauses to constants after parameter binding, and checks
     /// them for non-negativity.
     ///
+    /// `datums` is `params.datums` unpacked, once per statement by callers that bind several
+    /// expressions. Indexing the packed `Row` instead decodes every datum before the parameter,
+    /// which is quadratic in the number of parameters.
+    ///
     /// This handles subqueries nested inside `self` by calling back into
     /// [`HirRelationExpr::bind_parameters_and_simplify_offset`] on each direct subquery; that
     /// relation-level function in turn calls back here for the scalar expressions it holds, so
@@ -3613,14 +3619,15 @@ impl HirScalarExpr {
         scx: &StatementContext,
         lifetime: QueryLifetime,
         params: &Params,
+        datums: &[Datum],
     ) -> Result<(), PlanError> {
         // First, rewrite each `Parameter` node to a literal. This walks only the scalar tree;
         // it does not yet descend into subqueries.
         self.try_visit_mut_post(&mut |e: &mut HirScalarExpr| {
             if let HirScalarExpr::Parameter(n, name) = e {
-                let datum = match params.datums.iter().nth(*n - 1) {
+                let datum = match datums.get(*n - 1) {
                     None => return Err(PlanError::UnknownParameter(*n)),
-                    Some(datum) => datum,
+                    Some(datum) => *datum,
                 };
                 let scalar_type = &params.execute_types[*n - 1];
                 let row = Row::pack([datum]);
@@ -3648,7 +3655,7 @@ impl HirScalarExpr {
         // Then descend into any subqueries; the relation-side `bind_parameters_and_simplify_offset`
         // handles corecursion back into scalars.
         self.try_visit_direct_subqueries_mut(|r: &mut HirRelationExpr| {
-            r.bind_parameters_and_simplify_offset(scx, lifetime, params)
+            r.bind_parameters_and_simplify_offset(scx, lifetime, params, datums)
         })
     }
 
