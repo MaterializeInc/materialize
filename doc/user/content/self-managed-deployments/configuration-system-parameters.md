@@ -453,7 +453,11 @@ other context kind.
   per cluster when a dataflow is planned, so it must resolve identically for
   every replica of that cluster. A `replica` rule that supplies one has that
   parameter ignored, with a warning naming the rule and the parameter.
-  Replica-scoped parameters can be set by either kind of rule.
+- **A replica-scoped parameter cannot be set by a `cluster` rule.** A `cluster`
+  rule selects clusters, never their replicas, so a `cluster` rule that supplies
+  a replica-scoped parameter has that parameter ignored, with a warning naming
+  the rule and the parameter. To set one for every replica of a cluster, write a
+  `replica` rule whose clauses name only cluster attributes.
 - **A structurally invalid ConfigMap is rejected as a whole.** Any of the
   following makes Materialize ignore the entire document, including
   `globalParameters`:
@@ -495,9 +499,11 @@ other context kind.
   valid ConfigMap says so. Removing an override means editing the file, not
   breaking it.
 - **On first boot, a ConfigMap that is invalid or targets another release stops
-  `environmentd` from starting.** Until an environment has synced its
-  configuration once, there are no values to keep, so applying nothing would
-  start it on compiled-in defaults instead of the configuration you wrote.
+  `environmentd` from starting.** This holds for the flat format too, where
+  invalid means a document that is not a JSON object. Until an environment has
+  synced its configuration once, there are no values to keep, so applying
+  nothing would start it on compiled-in defaults instead of the configuration
+  you wrote.
   `environmentd` exits with an error naming the file and either both releases or
   the defect, for example `refusing to boot on compiled-in defaults, as no system
   configuration has been synced yet: system parameter sync file

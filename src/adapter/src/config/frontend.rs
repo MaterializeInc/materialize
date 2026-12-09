@@ -885,15 +885,27 @@ impl SystemParameterFrontend {
                     ));
                     continue;
                 };
-                // A cluster-scoped parameter resolves only through the cluster
-                // pass, which never consults a replica rule.
-                if scope == ParameterScope::Cluster && rule.context_kind == ContextKind::Replica {
-                    diagnostics.push(format!(
-                        "ignoring {param_name} for {position} in the system parameter sync file: \
-                         {param_name} is cluster-scoped, so it cannot be supplied through a \
-                         rule of contextKind \"replica\""
-                    ));
-                    continue;
+                // A parameter resolves only through the pass of its own scope,
+                // and each pass consults only the rules of its context kind.
+                match (scope, rule.context_kind) {
+                    (ParameterScope::Cluster, ContextKind::Replica) => {
+                        diagnostics.push(format!(
+                            "ignoring {param_name} for {position} in the system parameter sync \
+                             file: {param_name} is cluster-scoped, so it cannot be supplied \
+                             through a rule of contextKind \"replica\""
+                        ));
+                        continue;
+                    }
+                    (ParameterScope::Replica, ContextKind::Cluster) => {
+                        diagnostics.push(format!(
+                            "ignoring {param_name} for {position} in the system parameter sync \
+                             file: {param_name} is replica-scoped, so it cannot be supplied \
+                             through a rule of contextKind \"cluster\", use a rule of \
+                             contextKind \"replica\" with clauses on cluster attributes instead"
+                        ));
+                        continue;
+                    }
+                    _ => {}
                 }
                 // `null` expresses no opinion rather than a value, so there is
                 // nothing to parse.

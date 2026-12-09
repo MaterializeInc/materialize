@@ -970,6 +970,48 @@ fn test_cluster_coherence_guard() {
     );
 }
 
+/// A replica-local parameter is resolved only by the replica pass, which never
+/// consults a `cluster` rule, so a `cluster` rule cannot supply one. A `replica`
+/// rule with clauses on cluster attributes is how to target every replica of a
+/// cluster, see [`test_file_replica_rule_targeted_by_cluster`].
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `decNumberFromInt32` on OS `linux`
+fn test_replica_param_on_cluster_rule_ignored() {
+    let params = SynchronizedParameters::default();
+    let file = parse(&format!(
+        r#"{{
+            "version": 2,
+            "release": "v0.0.0+dummy",
+            "rules": [{{
+                "contextKind": "cluster",
+                "clauses": [
+                    {{"attribute": "cluster_name", "op": "in", "values": ["analytics"]}}
+                ],
+                "parameters": {{"{REPLICA_PARAM}": false}}
+            }}]
+        }}"#
+    ));
+
+    assert_eq!(
+        replica_overrides(
+            &file,
+            &params,
+            &[REPLICA_PARAM],
+            &[replica_ctx(1, "analytics", 1, "r1")]
+        ),
+        BTreeMap::new()
+    );
+    assert_eq!(
+        file_frontend().scoped_rule_diagnostics(&file, &params),
+        vec![format!(
+            "ignoring {REPLICA_PARAM} for rules[0] in the system parameter sync file: \
+             {REPLICA_PARAM} is replica-scoped, so it cannot be supplied through a rule of \
+             contextKind \"cluster\", use a rule of contextKind \"replica\" with clauses on \
+             cluster attributes instead"
+        )]
+    );
+}
+
 /// A pattern does not change which rule decides a parameter: the first rule
 /// that matches still wins. Two patterns of which one is the narrower is the
 /// shape that makes this the natural way to write an exception.
