@@ -268,20 +268,13 @@ Explained Query:
       Project (#0..=#2) // { arity: 3 }
         Join on=(#2 = #3) type=differential // { arity: 4 }
           implementation
-            %1[#0]UK » %0:l2[#2]K
+            %1[#0]UKA » %0:l2[#2]K
           Get l2 // { arity: 3 }
           ArrangeBy keys=[[#0]] // { arity: 1 }
-            Constant // { arity: 1 }
-              - ("0")
-              - ("1")
-              - ("2")
-              - ("3")
-              - ("4")
-              - ("5")
-              - ("6")
-              - ("7")
-              - ("8")
-              - ("9")
+            Distinct project=[#0] // { arity: 1 }
+              Project (#2) // { arity: 1 }
+                Filter ((#2 = "0") OR (#2 = "1") OR (#2 = "2") OR (#2 = "3") OR (#2 = "4") OR (#2 = "5") OR (#2 = "6") OR (#2 = "7") OR (#2 = "8") OR (#2 = "9")) // { arity: 3 }
+                  Get l1 // { arity: 3 }
     cte l4 =
       Distinct project=[#0] // { arity: 1 }
         Project (#2) // { arity: 1 }
@@ -295,11 +288,8 @@ Explained Query:
           ArrangeBy keys=[[#0]] // { arity: 1 }
             Union // { arity: 1 }
               Negate // { arity: 1 }
-                Distinct project=[#0] // { arity: 1 }
-                  Project (#0) // { arity: 1 }
-                    Filter (#0{symbol} = #1{right_col0_2}) // { arity: 2 }
-                      FlatMap wrap1("0", "1", "2", "3", "4", "5", "6", "7", "8", "9") // { arity: 2 }
-                        Get l4 // { arity: 1 }
+                Filter ((#0{symbol} = "0") OR (#0{symbol} = "1") OR (#0{symbol} = "2") OR (#0{symbol} = "3") OR (#0{symbol} = "4") OR (#0{symbol} = "5") OR (#0{symbol} = "6") OR (#0{symbol} = "7") OR (#0{symbol} = "8") OR (#0{symbol} = "9")) // { arity: 1 }
+                  Get l4 // { arity: 1 }
               Get l4 // { arity: 1 }
     cte l6 =
       ArrangeBy keys=[[]] // { arity: 1 }
