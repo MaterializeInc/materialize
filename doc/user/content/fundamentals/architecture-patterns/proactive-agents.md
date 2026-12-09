@@ -87,7 +87,7 @@ CREATE TABLE shipments FROM SOURCE ops (REFERENCE public.shipments);
 Define a view with everything the agent reads before it acts. Here, that is the
 customer's tier, the carrier, and the best alternative carrier. Index it so the
 agent's lookups are fast. For more on modeling context, see
-[Live context graph](/fundamentals/architecture-patterns/live-context-graph/).
+[Live business objects for context layers](/fundamentals/architecture-patterns/live-business-objects/).
 
 ```mzsql
 CREATE VIEW shipment_context AS
@@ -194,7 +194,7 @@ emits a tombstone for it.
 
 ## Learn more
 
-- [Live context graph](/fundamentals/architecture-patterns/live-context-graph/):
+- [Live business objects for context layers](/fundamentals/architecture-patterns/live-business-objects/):
   model the context your agents read.
 - [`CREATE SINK`: Kafka](/sql/create-sink/kafka/): sink options, envelopes,
   and headers.

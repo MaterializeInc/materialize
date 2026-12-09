@@ -343,7 +343,7 @@ after the write to Postgres, end to end.
   [Elasticsearch](/export-data/elasticsearch/), and
   [turbopuffer](/export-data/turbopuffer/): step-by-step guides for each
   index.
-- [Live context graph](/fundamentals/architecture-patterns/live-context-graph/):
+- [Live business objects](/fundamentals/architecture-patterns/live-business-objects/):
   model the business objects behind your search documents.
 - [`CREATE SINK`: Kafka](/sql/create-sink/kafka/): sink options and envelopes.
 - [`perfect-embedding`](https://github.com/MaterializeInc/perfect-embedding):

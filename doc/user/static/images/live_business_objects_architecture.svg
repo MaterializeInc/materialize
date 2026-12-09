@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 620" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" role="img" aria-labelledby="t">
+  <title id="t">Live business objects architecture: four services each write to their own database. Their tables flow through CDC into Materialize source tables on an ingest cluster. Views join them into customers and orders business objects, indexed on a serving cluster, and a third object composes the two. Comments and a relationship registry describe them. Agents read the objects through the MCP server and apps through SQL, and agents act by writing to the services.</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c9c4dc"/>
+    </marker>
+    <marker id="am" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d14be0"/>
+    </marker>
+  </defs>
+  <rect width="1280" height="620" fill="#14121f"/>
+
+  <!-- Services, each with its own database -->
+  <g font-family="ui-sans-serif, system-ui, sans-serif">
+    <rect x="40" y="50" width="190" height="100" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+    <text x="135" y="85" fill="#f2f0fa" font-size="15" text-anchor="middle" letter-spacing="1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">ACCOUNTS</text>
+    <rect x="65" y="100" width="140" height="32" rx="6" fill="#2a2739" stroke="#8b86a3"/>
+    <text x="135" y="121" fill="#f2f0fa" font-size="14" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">customers</text>
+
+    <rect x="40" y="170" width="190" height="100" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+    <text x="135" y="205" fill="#f2f0fa" font-size="15" text-anchor="middle" letter-spacing="1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">ORDERS</text>
+    <rect x="65" y="220" width="140" height="32" rx="6" fill="#2a2739" stroke="#8b86a3"/>
+    <text x="135" y="241" fill="#f2f0fa" font-size="14" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">orders</text>
+
+    <rect x="40" y="290" width="190" height="100" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+    <text x="135" y="325" fill="#f2f0fa" font-size="15" text-anchor="middle" letter-spacing="1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">SHIPPING</text>
+    <rect x="65" y="340" width="140" height="32" rx="6" fill="#2a2739" stroke="#8b86a3"/>
+    <text x="135" y="361" fill="#f2f0fa" font-size="14" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">shipments</text>
+
+    <rect x="40" y="410" width="190" height="100" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+    <text x="135" y="445" fill="#f2f0fa" font-size="15" text-anchor="middle" letter-spacing="1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">SUPPORT</text>
+    <rect x="65" y="460" width="140" height="32" rx="6" fill="#2a2739" stroke="#8b86a3"/>
+    <text x="135" y="481" fill="#f2f0fa" font-size="14" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">tickets</text>
+  </g>
+  <text x="135" y="36" fill="#a8a4b8" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">one database per service</text>
+
+  <!-- Materialize -->
+  <rect x="320" y="30" width="740" height="500" rx="14" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="690" y="58" fill="#f2f0fa" font-size="18" text-anchor="middle" letter-spacing="2">MATERIALIZE</text>
+
+  <!-- ingest cluster -->
+  <rect x="345" y="70" width="200" height="440" rx="8" fill="none" stroke="#6d4fd8" stroke-dasharray="4 4"/>
+  <text x="445" y="94" fill="#a8a4b8" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">ingest cluster</text>
+  <g font-size="14" fill="#f2f0fa" text-anchor="middle">
+    <rect x="370" y="100" width="150" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="445" y="122">customers</text>
+    <rect x="370" y="220" width="150" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="445" y="242">orders</text>
+    <rect x="370" y="340" width="150" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="445" y="362">shipments</text>
+    <rect x="370" y="460" width="150" height="34" rx="6" fill="#2a2739" stroke="#8b86a3"/><text x="445" y="482">tickets</text>
+  </g>
+
+  <!-- CDC arrows, one source per service database -->
+  <g stroke="#c9c4dc" stroke-width="1.5" stroke-dasharray="6 5" fill="none" marker-end="url(#a)">
+    <path d="M230 117 H368"/>
+    <path d="M230 237 H368"/>
+    <path d="M230 357 H368"/>
+    <path d="M230 477 H368"/>
+  </g>
+  <text x="290" y="108" fill="#c9c4dc" font-size="14" text-anchor="middle">CDC</text>
+
+  <!-- serving cluster -->
+  <rect x="590" y="70" width="450" height="345" rx="8" fill="none" stroke="#6d4fd8" stroke-dasharray="4 4"/>
+  <text x="815" y="94" fill="#a8a4b8" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">serving cluster</text>
+
+  <!-- joins across services -->
+  <g stroke="#c9c4dc" stroke-width="1.5" fill="none">
+    <path d="M520 117 H565"/>
+    <path d="M520 237 H565"/>
+    <path d="M520 357 H565"/>
+    <path d="M520 477 H565"/>
+    <path d="M565 117 V477"/>
+    <path d="M565 150 H613" marker-end="url(#a)"/>
+    <path d="M565 260 H613" marker-end="url(#a)"/>
+  </g>
+  <text x="577" y="420" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" transform="rotate(-90 577 420)">views join across services</text>
+
+  <!-- business objects -->
+  <rect x="615" y="115" width="180" height="70" rx="8" fill="#3a2350" stroke="#d14be0" stroke-width="1.5"/>
+  <text x="705" y="145" fill="#f2f0fa" font-size="14" text-anchor="middle">customers</text>
+  <text x="705" y="166" fill="#e7c6f0" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">business object, indexed</text>
+
+  <rect x="615" y="225" width="180" height="70" rx="8" fill="#3a2350" stroke="#d14be0" stroke-width="1.5"/>
+  <text x="705" y="255" fill="#f2f0fa" font-size="14" text-anchor="middle">orders</text>
+  <text x="705" y="276" fill="#e7c6f0" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">business object, indexed</text>
+
+  <rect x="820" y="170" width="205" height="70" rx="8" fill="#3a2350" stroke="#d14be0" stroke-width="1.5"/>
+  <text x="922" y="200" fill="#f2f0fa" font-size="12" text-anchor="middle">customers_needing_attention</text>
+  <text x="922" y="221" fill="#e7c6f0" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">composed from two objects</text>
+  <g stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M795 150 C 810 150, 805 195, 818 195"/>
+    <path d="M795 260 C 810 260, 805 215, 818 215"/>
+  </g>
+
+  <!-- the contract agents read -->
+  <rect x="615" y="320" width="410" height="70" rx="8" fill="#2a2739" stroke="#8b86a3"/>
+  <text x="820" y="350" fill="#f2f0fa" font-size="14" text-anchor="middle">COMMENT ON · objects.relationships</text>
+  <text x="820" y="371" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">what each object means, and how the objects join</text>
+
+  <!-- serving surfaces -->
+  <rect x="590" y="440" width="450" height="66" rx="8" fill="#2a2739" stroke="#8b86a3"/>
+  <text x="815" y="468" fill="#f2f0fa" font-size="14" text-anchor="middle">MCP server · SQL (pgwire)</text>
+  <text x="815" y="489" fill="#a8a4b8" font-size="12" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">reads at one consistent timestamp</text>
+  <path d="M815 415 V438" stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+
+  <!-- consumers -->
+  <rect x="1100" y="150" width="150" height="100" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="1175" y="196" fill="#f2f0fa" font-size="18" text-anchor="middle" letter-spacing="2">AGENTS</text>
+  <text x="1175" y="220" fill="#c9c4dc" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">through MCP tools</text>
+
+  <rect x="1100" y="330" width="150" height="100" rx="10" fill="#1c1a29" stroke="#6d4fd8" stroke-width="1.5"/>
+  <text x="1175" y="376" fill="#f2f0fa" font-size="18" text-anchor="middle" letter-spacing="2">APPS</text>
+  <text x="1175" y="400" fill="#c9c4dc" font-size="13" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif">through SQL</text>
+
+  <g stroke="#d14be0" stroke-width="2" fill="none" marker-end="url(#am)">
+    <path d="M1040 460 C 1075 460, 1065 200, 1098 200"/>
+    <path d="M1040 480 C 1080 480, 1065 380, 1098 380"/>
+  </g>
+  <text x="1088" y="300" fill="#d14be0" font-size="14" text-anchor="start">reads</text>
+
+  <!-- agents act in the systems of record -->
+  <path d="M1250 200 H1265 V585 H20 V100" stroke="#c9c4dc" stroke-width="1.5" fill="none"/>
+  <g stroke="#c9c4dc" stroke-width="1.5" fill="none" marker-end="url(#a)">
+    <path d="M20 100 H38"/>
+    <path d="M20 220 H38"/>
+    <path d="M20 340 H38"/>
+    <path d="M20 460 H38"/>
+  </g>
+  <text x="700" y="575" fill="#c9c4dc" font-size="14" text-anchor="middle">agents act in the services: writes go to the systems of record</text>
+</svg>
