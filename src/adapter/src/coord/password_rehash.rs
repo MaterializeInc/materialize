@@ -21,6 +21,7 @@ use std::sync::Arc;
 use mz_adapter_types::dyncfgs::ENABLE_PASSWORD_REHASH_ON_LOGIN;
 use mz_auth::hash::{scram256_hash, scram256_parse_opts};
 use mz_auth::password::Password;
+use mz_ore::secure::SecureString;
 use mz_repr::role_id::RoleId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
@@ -48,7 +49,7 @@ impl PendingPasswordRehash {
     /// [`MAX_IN_FLIGHT_PASSWORD_REHASHES`] are in flight already.
     ///
     /// `password` must have verified against `verified_hash`.
-    pub(crate) fn run(self, password: &Password, verified_hash: String) {
+    pub(crate) fn run(self, password: &Password, verified_hash: SecureString) {
         let Ok(permit) = self.permits.try_acquire_owned() else {
             return;
         };
@@ -59,7 +60,7 @@ impl PendingPasswordRehash {
                         .send(Message::RolePasswordRehashed(RolePasswordRehash {
                             role_id: self.role_id,
                             expected_hash: verified_hash,
-                            new_hash,
+                            new_hash: new_hash.into(),
                             _permit: permit,
                         }));
             }
@@ -73,15 +74,15 @@ impl PendingPasswordRehash {
 pub struct RolePasswordRehash {
     role_id: RoleId,
     /// The stored hash that the password verified against.
-    expected_hash: String,
-    new_hash: String,
+    expected_hash: SecureString,
+    new_hash: SecureString,
     /// Released once the coordinator has stored or discarded the hash.
     _permit: OwnedSemaphorePermit,
 }
 
 /// Reports whether `hash` was computed with fewer than `iterations` iterations.
-fn hashed_below(hash: &str, iterations: NonZeroU32) -> bool {
-    scram256_parse_opts(hash).is_ok_and(|opts| opts.iterations < iterations)
+fn hashed_below(hash: &SecureString, iterations: NonZeroU32) -> bool {
+    scram256_parse_opts(hash.unsecure()).is_ok_and(|opts| opts.iterations < iterations)
 }
 
 impl Coordinator {
@@ -90,7 +91,7 @@ impl Coordinator {
     pub(crate) fn pending_password_rehash(
         &self,
         role_id: RoleId,
-        hash: &str,
+        hash: &SecureString,
     ) -> Option<PendingPasswordRehash> {
         let system_config = self.catalog().system_config();
         if !ENABLE_PASSWORD_REHASH_ON_LOGIN.get(system_config.dyncfgs()) {
@@ -145,12 +146,13 @@ mod tests {
     fn test_hashed_below() {
         let iterations = |n| NonZeroU32::new(n).expect("non-zero");
         let hash = scram256_hash(&"password".into(), &iterations(20)).expect("hash password");
+        let hash = SecureString::from(hash);
 
         assert!(hashed_below(&hash, iterations(21)));
         assert!(!hashed_below(&hash, iterations(20)));
         assert!(!hashed_below(&hash, iterations(19)));
         assert!(
-            !hashed_below("not a hash", iterations(21)),
+            !hashed_below(&SecureString::from("not a hash"), iterations(21)),
             "an unparseable hash must not be rehashed"
         );
     }

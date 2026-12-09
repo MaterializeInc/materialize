@@ -29,6 +29,7 @@ use mz_catalog::memory::objects::{
     CatalogItem, DataSourceDesc, Role, Source, Table, TableDataSource,
 };
 use mz_ore::cast::CastFrom;
+use mz_ore::secure::SecureString;
 use mz_ore::task;
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{instrument, soft_panic_or_log};
@@ -801,12 +802,13 @@ impl Coordinator {
 
         if let Some(auth) = role_auth {
             if let Some(hash) = &auth.password_hash {
-                let hash = hash.clone();
+                let hash = SecureString::from(hash.as_str());
                 let rehash = self.pending_password_rehash(auth.role_id, &hash);
                 task::spawn_blocking(
                     || "auth-check-hash",
                     move || {
-                        let verified = mz_auth::hash::scram256_verify(&password, &hash).is_ok();
+                        let verified =
+                            mz_auth::hash::scram256_verify(&password, hash.unsecure()).is_ok();
                         let _ = tx.send(if verified {
                             Ok(())
                         } else {

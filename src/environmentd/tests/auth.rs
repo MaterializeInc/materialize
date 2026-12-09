@@ -4688,9 +4688,9 @@ async fn test_password_auth_rehash_on_login() {
         .password("bar")
         .await
         .unwrap();
-    assert_eq!(
-        role_auth().await.0,
-        old_hash,
+    // `assert!` over `assert_eq!`, so that a failure does not print the hashes.
+    assert!(
+        role_auth().await.0 == old_hash,
         "a login must not rehash while the flag is off"
     );
 
