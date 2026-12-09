@@ -159,8 +159,8 @@ pub fn plan_root_query(
     // `finishing.project`).
     try_push_projection_order_by(&mut expr, &mut finishing.project, &mut finishing.order_by);
 
-    if lifetime.is_maintained() {
-        expr.finish_maintained(&mut finishing, group_size_hints);
+    if lifetime.finishing_as_top_k() {
+        expr.apply_finishing_as_top_k(&mut finishing, group_size_hints);
     }
 
     let typ = qcx.relation_type(&expr);
@@ -6817,6 +6817,9 @@ impl Visit<'_, Aug> for WindowFuncCollector {
 pub enum QueryLifetime {
     /// The query's (or the expression's) result will be computed at one point in time.
     OneShot,
+    /// The query's result will be computed at one point in time and written out by a
+    /// `COPY ... TO <expr>` export dataflow.
+    CopyTo,
     /// The query (or expression) is used in a dataflow that maintains an index.
     Index,
     /// The query (or expression) is used in a dataflow that maintains a materialized view.
@@ -6834,23 +6837,23 @@ impl QueryLifetime {
     /// running, e.g., by calling the `now()` function. Nowadays, this is decided by a different
     /// mechanism, see `ExprPrepStyle`.)
     pub fn is_one_shot(&self) -> bool {
-        let result = match self {
+        match self {
             QueryLifetime::OneShot => true,
+            QueryLifetime::CopyTo => true,
             QueryLifetime::Index => false,
             QueryLifetime::MaterializedView => false,
             QueryLifetime::Subscribe => false,
             QueryLifetime::View => false,
             QueryLifetime::Source => false,
-        };
-        assert_eq!(!result, self.is_maintained());
-        result
+        }
     }
 
-    /// Maintained dataflows can't have a finishing applied directly. Therefore, the finishing is
-    /// turned into a `TopK`.
-    pub fn is_maintained(&self) -> bool {
+    /// Whether the `RowSetFinishing` must be planned as a `TopK`, because nothing applies a
+    /// finishing to the query's result. Only a one-shot peek does.
+    pub fn finishing_as_top_k(&self) -> bool {
         match self {
             QueryLifetime::OneShot => false,
+            QueryLifetime::CopyTo => true,
             QueryLifetime::Index => true,
             QueryLifetime::MaterializedView => true,
             QueryLifetime::Subscribe => true,
@@ -6863,6 +6866,7 @@ impl QueryLifetime {
     pub fn allow_show(&self) -> bool {
         match self {
             QueryLifetime::OneShot => true,
+            QueryLifetime::CopyTo => true,
             QueryLifetime::Index => false,
             QueryLifetime::MaterializedView => false,
             QueryLifetime::Subscribe => true, // SUBSCRIBE allows SHOW commands!
