@@ -419,7 +419,8 @@ pub mod v1alpha1 {
         /// is a valid JSON object containing valid system parameters.
         ///
         /// A document without a `version` key is a flat map whose every key sets
-        /// a parameter for the whole environment. A document with `"version": 2`
+        /// a parameter for the whole environment. This flat format is deprecated.
+        /// A document with `"version": 2`
         /// holds the environment-wide values under `globalParameters` and may
         /// scope parameters to clusters or replicas through `rules`: each rule
         /// names a context kind, `cluster` or `replica`, the clauses selecting
@@ -1830,7 +1831,8 @@ pub mod v1 {
         /// is a valid JSON object containing valid system parameters.
         ///
         /// A document without a `version` key is a flat map whose every key sets
-        /// a parameter for the whole environment. A document with `"version": 2`
+        /// a parameter for the whole environment. This flat format is deprecated.
+        /// A document with `"version": 2`
         /// holds the environment-wide values under `globalParameters` and may
         /// scope parameters to clusters or replicas through `rules`: each rule
         /// names a context kind, `cluster` or `replica`, the clauses selecting
