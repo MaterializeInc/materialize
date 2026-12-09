@@ -75,8 +75,18 @@ Use a bash timeout of at least 600000ms (10 min) for test commands.
 Run sqllogictest files with:
 
 ```
-bin/sqllogictest -- PATH [PATH ...]
+bin/sqllogictest -- --prefix "slt_$(basename "$PWD" | tr -c '[:alnum:]\n' _)" PATH [PATH ...]
 ```
+
+Always pass a `--prefix` that is unique to the worktree, as above. Every run
+keeps persist's consensus state and its timestamp oracle in the shared local
+CockroachDB, in schemas named after the prefix, and drops and recreates the
+oracle's schema at startup (`src/sqllogictest/src/runner.rs`). Concurrent runs
+with the same prefix, which is `sqllogictest` by default, share that state, and
+a query can then hang or fail without the change being at fault. Agents in
+other worktrees may be running sqllogictest at the same time. The prefix
+becomes part of unquoted schema names, so keep it to letters, digits, and
+underscores. The other commands below leave the prefix out for brevity.
 
 `PATH` is relative to the repo root, usually a file in `test/sqllogictest/`.
 sqllogictest accepts a list of files, not just one, and runs them in order.
