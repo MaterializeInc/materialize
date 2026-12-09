@@ -271,8 +271,11 @@ impl PredicatePushdown {
                                         &mut predicate,
                                         &input_type.column_types,
                                     )
-                                    // An equivalence with a runtime constant is pushed down as
-                                    // `expr = constant`, which drops the rows where both are NULL.
+                                    // Skip the translation when either side is a runtime constant (empty support,
+                                    // such as `current_schema()`). The `Join` arm's runtime-constant case would
+                                    // lower the equivalence to the filter `expr = constant`. When the constant is
+                                    // NULL at runtime, that filter drops the rows where both sides are NULL. Kept
+                                    // as a predicate, it still goes whole to the one input it references.
                                     .filter(|(e1, e2)| {
                                         !e1.support().is_empty() && !e2.support().is_empty()
                                     })
