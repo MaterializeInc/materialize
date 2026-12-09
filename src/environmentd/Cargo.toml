@@ -128,6 +128,7 @@ http-body-util.workspace = true
 insta.workspace = true
 itertools.workspace = true
 jsonwebtoken.workspace = true
+mz-compute-types = { path = "../compute-types" }
 mz-environmentd = { path = "../environmentd", default-features = false, features = ["test"] }
 mz-oidc-mock = { path = "../oidc-mock", default-features = false }
 mz-pgrepr = { path = "../pgrepr" }

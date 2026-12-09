@@ -34,6 +34,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
+use mz_compute_types::plan::pinned::PinnedDataflow;
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -9230,10 +9231,16 @@ fn test_pinned_plans_dir() {
         "the restart replanned the control, which now uses the newer index:\n{plan}"
     );
     assert_eq!(fallbacks(&server), 1, "only the control fell back");
-    let repinned = std::fs::read(pin_file(&control)).unwrap();
+    let t1_a = global_id(&mut client, "t1_a");
+    let repinned: PinnedDataflow =
+        serde_json::from_slice(&std::fs::read(pin_file(&control)).unwrap())
+            .expect("the control's unreadable pin was replaced by a loadable one");
     assert!(
-        serde_json::from_slice::<serde_json::Value>(&repinned).is_ok(),
-        "the control's fresh plan replaced its unreadable pin"
+        repinned
+            .sink_exports
+            .contains_key(&control.parse().unwrap())
+            && repinned.index_imports.contains_key(&t1_a.parse().unwrap()),
+        "the control's pin is its fresh plan, which reads t1_a"
     );
     for item in ["MATERIALIZED VIEW mv", "INDEX idx"] {
         let plan = explain(&mut client, item);
@@ -9246,7 +9253,6 @@ fn test_pinned_plans_dir() {
     // check the dependencies compute reports too. A replanned item would
     // depend on `t1_a`, as the control does.
     let tables = BTreeSet::from([global_id(&mut client, "t1"), global_id(&mut client, "t2")]);
-    let t1_a = global_id(&mut client, "t1_a");
     let mut compute_dependencies = |id: &str| -> BTreeSet<String> {
         Retry::default()
             .retry(|_state| {

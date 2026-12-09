@@ -7314,6 +7314,7 @@ dependencies = [
  "mz-build-info",
  "mz-catalog",
  "mz-cloud-resources",
+ "mz-compute-types",
  "mz-controller",
  "mz-controller-types",
  "mz-dyncfg",
