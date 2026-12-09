@@ -9301,6 +9301,65 @@ fn test_pinned_plans_dir() {
     }
 }
 
+/// A read-only deployment counts a stored plan it cannot load but leaves the
+/// file alone, so the leader it becomes, which restarts with a fresh counter,
+/// counts the failure too.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_read_only() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_deploy_generation(1);
+    let unreadable = "not a pinned plan";
+
+    let leader = harness.clone().start_blocking();
+    let mut client = leader.connect(postgres::NoTls).unwrap();
+    for statement in [
+        "CREATE TABLE t (a int)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t",
+    ] {
+        client.batch_execute(statement).unwrap();
+    }
+    let id: String = client
+        .query_one(
+            "SELECT g.global_id
+             FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+             WHERE o.name = 'mv'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let pin_file = pins_dir.path().join(format!("{id}.json"));
+    std::fs::write(&pin_file, unreadable).unwrap();
+
+    let follower = harness.with_deploy_generation(2).start_blocking();
+    Retry::default()
+        .max_duration(Duration::from_secs(60))
+        .retry(|_state| {
+            let fallbacks = test_util::get_counter_value(
+                follower.metrics_registry(),
+                "mz_pinned_plan_fallbacks_total",
+                &[],
+            );
+            if fallbacks == 1 {
+                Ok(())
+            } else {
+                Err(fallbacks)
+            }
+        })
+        .expect("the read-only deployment counted the unreadable pin");
+    assert_eq!(
+        std::fs::read_to_string(&pin_file).unwrap(),
+        unreadable,
+        "the read-only deployment left the pin for the leader"
+    );
+}
+
 /// After `APPLY REPLACEMENT`, an index on the materialized view keeps its
 /// pinned plan, which names the view's id from before the apply, and serves the
 /// replacement's output, including on new input.

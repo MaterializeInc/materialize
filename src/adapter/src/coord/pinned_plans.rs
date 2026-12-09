@@ -97,6 +97,9 @@ impl Coordinator {
     /// pin of `plan`. That, and any unexpected failure to pin or store `plan`,
     /// increments `mz_pinned_plan_fallbacks_total`, which a test that expects
     /// to run its stored plans should assert is zero.
+    ///
+    /// A read-only process loads and counts like any other but never writes
+    /// or removes pins.
     pub(crate) fn pinned_or_fresh_plan(
         &self,
         id: GlobalId,
@@ -125,6 +128,13 @@ impl Coordinator {
             Err(e) => fallback(e),
         }
 
+        // A read-only process leaves the directory to the leader. Repinning
+        // here would replace a stored plan it failed to load, and the promoted
+        // leader, which restarts with a fresh counter, would then load the
+        // repin without counting the failure.
+        if self.controller.read_only() {
+            return plan;
+        }
         match PinnedDataflow::pin(plan.clone(), self.catalog().state()) {
             Ok(pinned) => {
                 if let Err(e) = files.store(id, &pinned) {
@@ -145,7 +155,9 @@ impl Coordinator {
     /// Removes the plan stored for `id`, the export of a dropped index or
     /// materialized view.
     pub(crate) fn drop_pinned_plan(&self, id: GlobalId) {
-        if let Some(files) = &self.pinned_plans {
+        if let Some(files) = &self.pinned_plans
+            && !self.controller.read_only()
+        {
             if let Err(e) = files.remove(id) {
                 warn!("pinned plan for {id}: {e}");
             }
