@@ -135,4 +135,19 @@ describe("getLoginUrlForSignedOutVisitor", () => {
       ),
     ).toBe("/account/login");
   });
+
+  it("leaves out redirectUrl for auth routes themselves", () => {
+    expect(
+      getLoginUrlForSignedOutVisitor(
+        location("/account/login"),
+        FRONTEGG_ROUTES,
+      ),
+    ).toBe("/account/login");
+    expect(
+      getLoginUrlForSignedOutVisitor(
+        location("/oauth/callback"),
+        FRONTEGG_ROUTES,
+      ),
+    ).toBe("/account/login");
+  });
 });
