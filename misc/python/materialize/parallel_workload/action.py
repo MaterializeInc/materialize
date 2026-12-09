@@ -2996,6 +2996,11 @@ class FlipFlagsAction(Action):
         )
         self.flags_with_values["enable_eager_delta_joins"] = BOOLEAN_FLAG_VALUES
         self.flags_with_values["kafka_sink_emit_sink_id_header"] = BOOLEAN_FLAG_VALUES
+        self.flags_with_values["kafka_sink_transaction_coalesce_bytes"] = [
+            "0",
+            "1048576",
+            "134217728",
+        ]
         self.flags_with_values["compute_mv_sink_shared_batch_max_bytes"] = [
             # 0 never shares, 64 KiB, 1 MiB, 128 MiB
             "0",
