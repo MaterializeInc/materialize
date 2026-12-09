@@ -56,5 +56,6 @@ message ProtoSqlServerColumnDesc {
     google.protobuf.Empty date_time = 18;
     google.protobuf.Empty naive_date_time = 19;
     string unsupported = 20;
+    google.protobuf.Empty date_time_fixed_offset = 23;
   }
 }
