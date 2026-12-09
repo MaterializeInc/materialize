@@ -4635,6 +4635,113 @@ async fn test_password_auth_alter_role() {
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+#[allow(clippy::disallowed_methods)]
+async fn test_password_auth_rehash_on_login() {
+    let server = test_util::TestHarness::default()
+        .with_system_parameter_default("enable_password_auth".to_string(), "true".to_string())
+        .with_system_parameter_default(
+            "enable_password_rehash_on_login".to_string(),
+            "false".to_string(),
+        )
+        .with_password_auth(Password("mz_system_password".to_owned()))
+        .start()
+        .await;
+
+    let mz_system_client = server
+        .connect()
+        .no_tls()
+        .user("mz_system")
+        .password("mz_system_password")
+        .await
+        .unwrap();
+    for stmt in [
+        "ALTER SYSTEM SET scram_iterations TO 1000",
+        "CREATE ROLE foo WITH LOGIN PASSWORD 'bar'",
+        "ALTER SYSTEM SET scram_iterations TO 2000",
+    ] {
+        mz_system_client.execute(stmt, &[]).await.unwrap();
+    }
+
+    let role_auth = || async {
+        let row = mz_system_client
+            .query_one(
+                "SELECT a.password_hash, a.updated_at::text
+                 FROM mz_role_auth a JOIN mz_roles r ON a.role_id = r.id
+                 WHERE r.name = 'foo'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, String>(0), row.get::<_, String>(1))
+    };
+    let (old_hash, old_updated_at) = role_auth().await;
+    assert!(
+        old_hash.starts_with("SCRAM-SHA-256$1000:"),
+        "unexpected initial hash parameters"
+    );
+
+    // NOTE: a rehash is stored after the login is answered, so this can only catch a rehash
+    // that happens to land before the query.
+    server
+        .connect()
+        .no_tls()
+        .user("foo")
+        .password("bar")
+        .await
+        .unwrap();
+    // `assert!` over `assert_eq!`, so that a failure does not print the hashes.
+    assert!(
+        role_auth().await.0 == old_hash,
+        "a login must not rehash while the flag is off"
+    );
+
+    mz_system_client
+        .execute(
+            "ALTER SYSTEM SET enable_password_rehash_on_login TO true",
+            &[],
+        )
+        .await
+        .unwrap();
+    server
+        .connect()
+        .no_tls()
+        .user("foo")
+        .password("bar")
+        .await
+        .unwrap();
+    let (new_hash, new_updated_at) = Retry::default()
+        .max_duration(Duration::from_secs(30))
+        .retry_async(|_| async {
+            let (hash, updated_at) = role_auth().await;
+            if hash == old_hash {
+                Err(())
+            } else {
+                Ok((hash, updated_at))
+            }
+        })
+        .await
+        .expect("a login must rehash a password stored with fewer iterations");
+    assert!(
+        new_hash.starts_with("SCRAM-SHA-256$2000:"),
+        "the rehash must use the current scram_iterations"
+    );
+    assert_eq!(
+        new_updated_at, old_updated_at,
+        "a rehash must not change when the password was last updated"
+    );
+
+    server
+        .connect()
+        .no_tls()
+        .user("foo")
+        .password("bar")
+        .await
+        .expect("the password must verify against the rehashed value");
+    assert_err!(server.connect().no_tls().user("foo").password("baz").await);
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
 async fn test_password_auth_http() {
     let metrics_registry = MetricsRegistry::new();
 

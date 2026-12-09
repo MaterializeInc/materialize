@@ -255,6 +255,11 @@ impl Coordinator {
                     .boxed_local()
                     .await;
             }
+            Message::RolePasswordRehashed(rehash) => {
+                self.handle_role_password_rehashed(rehash)
+                    .boxed_local()
+                    .await;
+            }
             Message::DeferredStatementReady => {
                 self.handle_deferred_statement().boxed_local().await;
             }
