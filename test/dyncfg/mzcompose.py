@@ -281,6 +281,11 @@ def workflow_default(c: Composition) -> None:
             # the document as a flat map would prune every override. testdrive
             # retries until a result matches, so these assertions hold only
             # because the sleep gave the sync loop time to apply the document.
+            #
+            # NOTE: these checks run with `no_reset`. A resetting testdrive starts
+            # with `ALTER SYSTEM RESET ALL`, and a document that does not apply
+            # cannot restore the environment-wide values it clears, so
+            # `max_connections` would read its default instead of 67.
             broken_rules: list[dict[str, Any]] = list(system_params_3["rules"])
             broken_rules[2] = {
                 **broken_rules[2],
@@ -314,7 +319,8 @@ def workflow_default(c: Composition) -> None:
             """)
             write_config(config_file, system_params_broken)
             c.sleep(2)
-            c.testdrive(input=unchanged)
+            with c.override(Testdrive(no_reset=True)):
+                c.testdrive(input=unchanged)
             assert file_status(c) == "invalid"
 
             # A well-formed document for another release is not applied either,
@@ -331,7 +337,8 @@ def workflow_default(c: Composition) -> None:
             }
             write_config(config_file, system_params_other_release)
             c.sleep(2)
-            c.testdrive(input=unchanged)
+            with c.override(Testdrive(no_reset=True)):
+                c.testdrive(input=unchanged)
             assert file_status(c) == "release_mismatch"
 
             # Create-time resolution: a cluster created while a rule already
