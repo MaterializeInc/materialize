@@ -1985,10 +1985,17 @@ impl<D: Data> ChunkBuilder<D> {
         // The margin is the widest step so far, not a multiple of it. Only a push that beats it
         // can overflow, and when widths do not track chunk boundaries it does so with odds of
         // about its excess over the margin divided by `CHUNK_BYTES`. The excesses of successive
-        // record steps sum to the widest step, so in any order a builder expects at most about
+        // record steps sum to the widest step, so in a long merge a builder expects at most about
         // `max_step / CHUNK_BYTES` overflows from them in its life, plus those from steps past
-        // `MAX_MARGIN`. A k-fold margin would leave about (k - 1) × `max_step` unused in every
-        // chunk.
+        // `MAX_MARGIN`.
+        //
+        // NOTE: A stage flush breaks that assumption. Updates at one time sort by width, because
+        // `RowRef` orders by length first, and a flush of about one chunk puts its boundary among
+        // its widest rows. In a model of such flushes with lognormal widths, up to 3.3% of chunks
+        // overflowed, and slot RSS per payload byte stayed at or below that of shipping at 90% of
+        // `CHUNK_BYTES`. A 1.5x margin cut RSS per payload byte by up to 4 points there, but cost
+        // 1.5 to 6 points in long merges, since a k-fold margin leaves about (k - 1) × `max_step`
+        // unused in every chunk.
         if len + self.max_step > CHUNK_BYTES {
             let chunk = Chunk::mint(&mut self.current, self.depth);
             // An empty body still serializes its header, which is no part of any push's step.
