@@ -1944,8 +1944,7 @@ const CHUNK_BYTES: usize = 2 << 20;
 /// The most room a chunk leaves for its next update.
 ///
 /// Without a bound, one update as wide as a chunk would make every later chunk from the builder
-/// hold a single update. With it, chunks fill to at least 90% of [`CHUNK_BYTES`], and an update
-/// wider than this can carry one chunk into the next size class.
+/// hold a single update. With it, chunks fill to at least 90% of [`CHUNK_BYTES`].
 const MAX_MARGIN: usize = CHUNK_BYTES / 10;
 
 impl<D: Data> ChunkBuilder<D> {
@@ -1962,6 +1961,11 @@ impl<D: Data> ChunkBuilder<D> {
 
     /// Push an update, returning a chunk if the push completed one.
     ///
+    /// A push's step is how much it grows the body's serialized length. A chunk passes
+    /// [`CHUNK_BYTES`] only when the push that completes it steps further than every earlier
+    /// push to this builder, or further than [`MAX_MARGIN`], and it passes by no more than that
+    /// excess.
+    ///
     /// Accepts whatever [`ColumnBody`]'s [`PushInto`] impl accepts, both the
     /// `Ref<'_, (D, T, R)>` refs produced by cursors and `&(D, T, R)` references to owned
     /// tuples drained from the staging buffer.
@@ -1974,11 +1978,17 @@ impl<D: Data> ChunkBuilder<D> {
     {
         PushInto::push_into(&mut self.current, item);
         // Measuring the length walks the body's slice lengths, so it costs per push, not per
-        // byte. An update wider than the margin can still carry a chunk past `CHUNK_BYTES`,
-        // into the next size class.
+        // byte.
         let len = self.current.length_in_bytes();
         self.max_step = self.max_step.max(len - self.len).min(MAX_MARGIN);
         self.len = len;
+        // The margin is the widest step so far, not a multiple of it. Only a push that beats it
+        // can overflow, and when widths do not track chunk boundaries it does so with odds of
+        // about its excess over the margin divided by `CHUNK_BYTES`. The excesses of successive
+        // record steps sum to the widest step, so in any order a builder expects at most about
+        // `max_step / CHUNK_BYTES` overflows from them in its life, plus those from steps past
+        // `MAX_MARGIN`. A k-fold margin would leave about (k - 1) × `max_step` unused in every
+        // chunk.
         if len + self.max_step > CHUNK_BYTES {
             let chunk = Chunk::mint(&mut self.current, self.depth);
             // An empty body still serializes its header, which is no part of any push's step.
@@ -2187,6 +2197,7 @@ mod tests {
     use mz_persist_client::cfg::PersistConfig;
     use mz_persist_client::metrics::Metrics;
     use mz_repr::{Diff, Timestamp};
+    use proptest::prelude::*;
 
     use super::*;
     use crate::sink::correction::CorrectionV1;
@@ -2296,6 +2307,67 @@ mod tests {
                 bytes > CHUNK_BYTES - MAX_MARGIN && bytes <= CHUNK_BYTES,
                 "a later chunk of {bytes} bytes falls outside the bounded margin"
             );
+        }
+    }
+
+    /// Widths arrive as generated, ascending as a snapshot's rows do (one timestamp, and
+    /// `RowRef` orders by length first), or descending. A few exceed [`MAX_MARGIN`] or a whole
+    /// chunk, so some chunks overflow.
+    #[mz_ore::test]
+    #[cfg_attr(miri, ignore)] // too slow: filling a chunk needs thousands of updates
+    fn chunks_overflow_only_past_the_margin() {
+        let width = proptest::strategy::Union::new_weighted(vec![
+            (90, (0..1_000_usize).boxed()),
+            (9, (1_000..MAX_MARGIN).boxed()),
+            (1, (MAX_MARGIN..CHUNK_BYTES + CHUNK_BYTES / 2).boxed()),
+        ]);
+        proptest!(
+            ProptestConfig::with_cases(32),
+            |(mut widths in prop::collection::vec(width, 1..2_000), order in 0..3_u8)| {
+                match order {
+                    0 => {}
+                    1 => widths.sort(),
+                    _ => widths.sort_by(|a, b| b.cmp(a)),
+                }
+                check_overflow_contract(&widths);
+            }
+        );
+    }
+
+    /// Pushes updates of `widths` through a builder and a shadow body, and checks every chunk
+    /// against [`ChunkBuilder::push`]'s overflow contract.
+    fn check_overflow_contract(widths: &[usize]) {
+        let mut builder = ChunkBuilder::<String>::at_depth(0);
+        let mut shadow = ColumnBody::<(String, Timestamp, Diff)>::default();
+        let mut widest = 0;
+        for &width in widths {
+            let update = ("x".repeat(width), Timestamp::new(0), Diff::ONE);
+            let before = shadow.length_in_bytes();
+            PushInto::push_into(&mut shadow, &update);
+            let step = shadow.length_in_bytes() - before;
+            let margin = widest.min(MAX_MARGIN);
+            widest = widest.max(step);
+            if let Some(chunk) = builder.push(&update) {
+                let bytes = chunk.body_words * std::mem::size_of::<u64>();
+                assert_eq!(
+                    bytes,
+                    shadow.length_in_bytes(),
+                    "the shadow tracks the chunk"
+                );
+                if bytes > CHUNK_BYTES {
+                    assert!(
+                        step > margin,
+                        "a {bytes}-byte chunk overflowed on a {step}-byte step within the \
+                         {margin}-byte margin"
+                    );
+                    assert!(
+                        bytes - CHUNK_BYTES <= step - margin,
+                        "a {bytes}-byte chunk overshot by more than its step's {}-byte excess",
+                        step - margin
+                    );
+                }
+                shadow.clear();
+            }
         }
     }
 
