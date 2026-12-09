@@ -570,11 +570,14 @@ impl TransactionalProducer {
             .key(&self.progress_key);
         self.producer.send(record).map_err(|(e, _)| e)?;
 
-        fail::fail_point!("kafka_sink_commit_transaction");
-
         let timeout = self.transaction_timeout;
         match self
-            .spawn_blocking(move |p| p.commit_transaction(timeout))
+            .spawn_blocking(move |p| {
+                // NOTE: A sleep here delays the commit without blocking the timely worker, so
+                // the input keeps stepping meanwhile, as it does behind a slow broker.
+                fail::fail_point!("kafka_sink_commit_transaction");
+                p.commit_transaction(timeout)
+            })
             .await
         {
             Ok(()) => {
@@ -779,6 +782,8 @@ fn sink_collection<'scope>(
             // This flag tracks whether we have started the transaction.
             let mut transaction_begun = false;
             loop {
+                // Stage all the queued input and commit once at its latest frontier, so a sink
+                // whose commits are slower than its input steps catches up.
                 input.ready().await;
                 let mut progress = None;
                 while let Some(event) = input.next_sync() {
@@ -810,8 +815,13 @@ fn sink_collection<'scope>(
                             }
                         }
                         Event::Progress(next) => {
+                            // NOTE: Reading past a step that is not beyond `upper` would commit
+                            // updates at `upper` under a progress record that excludes them.
+                            let beyond_upper = !next.less_equal(&upper);
                             progress = Some(next);
-                            break;
+                            if !beyond_upper {
+                                break;
+                            }
                         }
                     }
                 }

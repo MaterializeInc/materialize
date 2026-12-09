@@ -14,6 +14,7 @@ network problems and interruptions using Toxiyproxy.
 
 import argparse
 import random
+import time
 
 from materialize.mzcompose.composition import Composition, WorkflowArgumentParser
 from materialize.mzcompose.services.clusterd import Clusterd
@@ -129,6 +130,42 @@ def workflow_sink_kafka_restart(c: Composition, parser: WorkflowArgumentParser) 
             "--default-timeout=40s",
             "sink-kafka-restart/verify.td",
             "sink-kafka-restart/cleanup.td",
+        )
+
+
+def workflow_sink_commit_coalescing(
+    c: Composition, parser: WorkflowArgumentParser
+) -> None:
+    """Test that a sink whose commits are slower than its input steps catches up."""
+    args = parse_args(parser)
+
+    # Commits take 3s against 1s input steps, so a sink that commits once per
+    # step is still 60s behind when verify.td starts.
+    with c.override(
+        Materialized(
+            environment_extra=["FAILPOINTS=kafka_sink_commit_transaction=sleep(3000)"],
+            default_replication_factor=2,
+            support_external_clusterd=True,
+        )
+    ):
+        c.up(*(["materialized"] + get_kafka_services(args.redpanda)))
+
+        seed = random.getrandbits(16)
+        c.run_testdrive_files(
+            "--no-reset",
+            "--max-errors=1",
+            f"--seed={seed}",
+            "sink-commit-coalescing/setup.td",
+        )
+        for i in range(1, 31):
+            c.sql(f"INSERT INTO coalesce_t VALUES ({i})")
+            time.sleep(1)
+        c.run_testdrive_files(
+            "--no-reset",
+            "--max-errors=1",
+            f"--seed={seed}",
+            "--default-timeout=20s",
+            "sink-commit-coalescing/verify.td",
         )
 
 
