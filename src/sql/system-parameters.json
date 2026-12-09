@@ -230,7 +230,7 @@
       "name": "column_paged_batcher_adaptive_budget",
       "typeName": "boolean",
       "default": "off",
-      "description": "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and RSS target as floors.",
+      "description": "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and RSS target as floors. Applies only to replicas under a cgroup memory limit.",
       "scope": "replica",
       "userVisible": false,
       "dyncfg": true

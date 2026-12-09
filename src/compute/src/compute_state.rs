@@ -502,9 +502,17 @@ impl ComputeState {
                 // headroom, which legally collapses the tier. Every backing
                 // write then pages out immediately, the pre-tier behavior.
                 let rss_target = of_ram(COLUMN_PAGED_BATCHER_POOL_RSS_TARGET_FRACTION.get(config));
+                // The adaptive budget grows into `target × RAM − heap`, and the
+                // heap it reads is this process's alone. Without a cgroup limit
+                // RAM is the host's, so it would grow into memory that other
+                // processes on the host use.
+                let cgroup_limited = mz_ore::memory::cgroup_memory_limit_bytes().is_some();
+                let adaptive_enabled = COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET.get(config);
+                if adaptive_enabled && !cgroup_limited {
+                    debug!("adaptive pool budget: no cgroup memory limit, keeping the static budget");
+                }
                 let adaptive =
-                    COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET
-                        .get(config)
+                    (adaptive_enabled && cgroup_limited)
                         .then(|| AdaptiveBudget {
                             ram_bytes: ram,
                             target_fraction: COLUMN_PAGED_BATCHER_ADAPTIVE_TARGET_FRACTION

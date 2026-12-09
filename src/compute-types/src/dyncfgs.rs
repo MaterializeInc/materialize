@@ -274,7 +274,7 @@ pub const COLUMN_PAGED_BATCHER_ADAPTIVE_BUDGET: Config<bool> = Config::new(
     "column_paged_batcher_adaptive_budget",
     false,
     "Let the buffer pool's budget grow into the heap's headroom, with the configured budget and \
-     RSS target as floors.",
+     RSS target as floors. Applies only to replicas under a cgroup memory limit.",
     ParameterScope::Replica,
 );
 
