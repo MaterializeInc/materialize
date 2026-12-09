@@ -31,11 +31,13 @@
 //!
 //! The pool has to give memory back by evicting it when the heap grows, and
 //! eviction runs at a bounded rate. Memory it cannot evict in time the kernel
-//! swaps instead, whatever pages it picks. So the ceiling is also capped at
-//! what the spill threads can evict within the shed window, and the target
-//! grows no faster than they evict. It shrinks at once. The eviction rate
-//! depends on the replica's disk and on what else shares it, so the
-//! controller measures it (see [`ShedRate`]).
+//! swaps instead, whatever pages it picks. So the target grows no further
+//! above the floor than the spill threads can evict within the shed window,
+//! and no faster than they evict. It shrinks at once when the heap grows. The
+//! eviction rate depends on the replica's disk and on what else shares it, so
+//! the controller measures it (see [`ShedRate`]). A lower rate stops growth
+//! but does not shrink the target: the measurement is noisy, and shrinking on
+//! each dip in it would evict with no growth in the heap to make room for.
 //!
 //! The pool's slots and extents are mappings of its own, so the global
 //! allocator does not count them. Its typed chunks keep their bodies on the
@@ -243,7 +245,7 @@ impl Controller {
             .applied
             .get_or_insert(((params.floor_budget, params.floor_rss), now));
         let target = match heap {
-            Some(heap) => limits(params, heap, rate),
+            Some(heap) => limits(params, heap, rate, prev.1),
             None => (params.floor_budget, params.floor_rss),
         };
         let next = damped(params, target, prev.1, now.duration_since(since), rate);
@@ -285,8 +287,7 @@ fn apply(pool: &Pool, budget: usize, rss_target: usize) {
 ///
 /// The rate counts the uncompressed bytes the spill threads evict, which is
 /// the RAM they free. Compressed extent bytes would undercount compressible
-/// chunks, and a lower rate lowers the ceiling at once, so the pool would
-/// evict for no pressure. Inline evictions and inserts written straight to
+/// chunks and stop growth short of what the pool can shed. Inline evictions and inserts written straight to
 /// an extent do not count either: they run on workers when the spill queue
 /// is full, and a shrink cannot count on workers to evict for it.
 #[derive(Debug)]
@@ -325,18 +326,18 @@ impl ShedRate {
     }
 }
 
-/// The budget and RSS target for a heap holding `heap` bytes, before damping,
-/// with the ceiling capped by what the pool evicts at `shed` bytes per second
-/// within the shed window.
-fn limits(params: &Params, heap: usize, shed: f64) -> (usize, usize) {
+/// The budget and RSS target for a heap holding `heap` bytes, before damping.
+/// The target grows past `prev_rss` only as far as the pool evicts at `shed`
+/// bytes per second within the shed window.
+fn limits(params: &Params, heap: usize, shed: f64, prev_rss: usize) -> (usize, usize) {
     let ram = f64::cast_lossy(params.adaptive.ram_bytes);
     let sheddable = shed * params.adaptive.shed_window.as_secs_f64();
+    let shed_cap = params
+        .floor_rss
+        .saturating_add(usize::cast_lossy(sheddable))
+        .max(prev_rss);
     let ceiling = usize::cast_lossy(ram * params.adaptive.ceiling_fraction)
-        .min(
-            params
-                .floor_rss
-                .saturating_add(usize::cast_lossy(sheddable)),
-        )
+        .min(shed_cap)
         .max(params.floor_rss);
     let room = usize::cast_lossy(ram * params.adaptive.target_fraction).saturating_sub(heap);
     let rss = room.clamp(params.floor_rss, ceiling);
@@ -414,15 +415,30 @@ mod tests {
 
     #[mz_ore::test]
     fn sheds_cap_the_ceiling() {
-        let (budget, rss) = limits(&params(), 0, gib_per_sec(0.5));
+        let (budget, rss) = limits(&params(), 0, gib_per_sec(0.5), 25 * GIB);
         assert_eq!(rss, 40 * GIB, "the floor plus 15 GiB shed in 30 s");
         assert_eq!(budget, 35 * GIB);
     }
 
     #[mz_ore::test]
+    fn a_lower_shed_rate_stops_growth_without_shrinking() {
+        let slow = gib_per_sec(0.1);
+        assert_eq!(
+            limits(&params(), 0, slow, 40 * GIB),
+            (35 * GIB, 40 * GIB),
+            "3 GiB shed in 30 s holds the target where it is"
+        );
+        assert_eq!(
+            limits(&params(), 50 * GIB, slow, 40 * GIB),
+            (25 * GIB, 30 * GIB),
+            "a growing heap still shrinks it"
+        );
+    }
+
+    #[mz_ore::test]
     fn grows_no_faster_than_it_sheds() {
         let params = params();
-        let target = limits(&params, 0, shed());
+        let target = limits(&params, 0, shed(), 25 * GIB);
         assert_eq!(
             damped(&params, target, 25 * GIB, Duration::from_secs(5), shed()),
             (30 * GIB, 35 * GIB),
@@ -438,7 +454,7 @@ mod tests {
     #[mz_ore::test]
     fn shrinks_at_once() {
         let params = params();
-        let target = limits(&params, 70 * GIB, shed());
+        let target = limits(&params, 70 * GIB, shed(), 25 * GIB);
         assert_eq!(
             damped(&params, target, 60 * GIB, Duration::ZERO, shed()),
             (20 * GIB, 25 * GIB)
@@ -525,7 +541,7 @@ mod tests {
 
     #[mz_ore::test]
     fn grows_into_headroom() {
-        let (budget, rss) = limits(&params(), 30 * GIB, shed());
+        let (budget, rss) = limits(&params(), 30 * GIB, shed(), 25 * GIB);
         assert_eq!(rss, 50 * GIB, "target 80 GiB minus a 30 GiB heap");
         assert_eq!(
             budget,
@@ -536,7 +552,7 @@ mod tests {
 
     #[mz_ore::test]
     fn stops_at_the_ceiling() {
-        let (budget, rss) = limits(&params(), 0, shed());
+        let (budget, rss) = limits(&params(), 0, shed(), 25 * GIB);
         assert_eq!(rss, 60 * GIB, "an empty heap still leaves 40% of RAM to it");
         assert_eq!(budget, 55 * GIB);
     }
@@ -545,7 +561,7 @@ mod tests {
     fn never_goes_below_the_floors() {
         for heap in [70 * GIB, 80 * GIB, 200 * GIB] {
             assert_eq!(
-                limits(&params(), heap, shed()),
+                limits(&params(), heap, shed(), 25 * GIB),
                 (20 * GIB, 25 * GIB),
                 "a {} GiB heap leaves the configured limits",
                 heap / GIB
@@ -557,7 +573,7 @@ mod tests {
     fn a_ceiling_below_the_floor_keeps_the_floor() {
         let mut params = params();
         params.adaptive.ceiling_fraction = 0.1;
-        assert_eq!(limits(&params, 0, shed()), (20 * GIB, 25 * GIB));
+        assert_eq!(limits(&params, 0, shed(), 25 * GIB), (20 * GIB, 25 * GIB));
     }
 
     #[mz_ore::test]
