@@ -2279,6 +2279,486 @@ SELECT f1, lead(0, f1 , 0) OVER (PARTITION BY f1 ORDER BY f1) FROM t4 GROUP BY f
 ----
 NULL NULL
 
+## lag/lead argument encoding
+
+# `lag`/`lead` take three arguments. Constant `offset` and `default` arguments
+# are hoisted into the aggregate function (printed inside its brackets), so
+# they are not packed into every row the window `Reduce` arranges. A NULL
+# `offset`, or a non-constant `offset` or `default`, keeps all three arguments
+# in a per-row record.
+
+statement ok
+CREATE TABLE t_enc(x int, y int);
+
+# Both implicit: hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x) OVER (ORDER BY x) FROM t_enc
+----
+Explained Query:
+  Project (#2)
+    Map (record_get[0](#1))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[offset=1, default=null, order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), #0{x}), #0{x}))]
+          ReadStorage materialize.public.t_enc
+
+Source materialize.public.t_enc
+
+Target cluster: quickstart
+
+EOF
+
+# Both explicit and constant: hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x, 3, -1) OVER (ORDER BY x) FROM t_enc
+----
+Explained Query:
+  Project (#2)
+    Map (record_get[0](#1))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[offset=3, default=-1, order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), #0{x}), #0{x}))]
+          ReadStorage materialize.public.t_enc
+
+Source materialize.public.t_enc
+
+Target cluster: quickstart
+
+EOF
+
+# A constant NULL offset stays per row.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x, NULL) OVER (ORDER BY x) FROM t_enc
+----
+Explained Query:
+  Project (#2)
+    Map (record_get[0](#1))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), row(#0{x}, null, null)), #0{x}))]
+          ReadStorage materialize.public.t_enc
+
+Source materialize.public.t_enc
+
+Target cluster: quickstart
+
+EOF
+
+# Per-row offset: not hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x, y) OVER (ORDER BY x) FROM t_enc
+----
+Explained Query:
+  Project (#2)
+    Map (record_get[0](#1))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), row(#0{x}, #1{y}, null)), #0{x}))]
+          ReadStorage materialize.public.t_enc
+
+Source materialize.public.t_enc
+
+Target cluster: quickstart
+
+EOF
+
+# Per-row default: not hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x, 1, y) OVER (ORDER BY x) FROM t_enc
+----
+Explained Query:
+  Project (#2)
+    Map (record_get[0](#1))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), row(#0{x}, 1, #1{y})), #0{x}))]
+          ReadStorage materialize.public.t_enc
+
+Source materialize.public.t_enc
+
+Target cluster: quickstart
+
+EOF
+
+# Fused calls hoist independently of each other.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x) OVER (ORDER BY x), lag(y, x) OVER (ORDER BY x) FROM t_enc
+----
+Explained Query:
+  Project (#4, #3)
+    Map (record_get[0](#1), record_get[0](#2), record_get[1](#2))
+      FlatMap unnest_list(#0{fused_value_window_func})
+        Reduce aggregates=[fused_value_window_func[lag[order_by=[#0{x} asc nulls_last]], lag[offset=1, default=null, order_by=[#0{x} asc nulls_last]] order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), row(row(#1{y}, #0{x}, null), #0{x})), #0{x}))]
+          ReadStorage materialize.public.t_enc
+
+Source materialize.public.t_enc
+
+Target cluster: quickstart
+
+EOF
+
+statement ok
+INSERT INTO t_enc VALUES (1, 10), (2, 20), (3, 30);
+
+# A fused group that mixes a hoisted call and a per-row call.
+query III
+SELECT x, lag(x) OVER (ORDER BY x), lag(y, x - 1) OVER (ORDER BY x) FROM t_enc ORDER BY x
+----
+1  NULL  10
+2  1  10
+3  2  10
+
+statement ok
+CREATE TABLE t_enc2(x int, b bigint, n numeric);
+
+# A default coerced to the value's type is a cast of a literal, which is still a constant: hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(b, 1, 0) OVER (ORDER BY x), lag(n, 2, 0) OVER (ORDER BY x) FROM t_enc2
+----
+Explained Query:
+  Project (#4, #3)
+    Map (record_get[0](#1), record_get[0](#2), record_get[1](#2))
+      FlatMap unnest_list(#0{fused_value_window_func})
+        Reduce aggregates=[fused_value_window_func[lag[offset=2, default=0, order_by=[#0{x} asc nulls_last]], lag[offset=1, default=0, order_by=[#0{x} asc nulls_last]] order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{b}, #2{n}), row(#2{n}, #1{b})), #0{x}))]
+          ReadStorage materialize.public.t_enc2
+
+Source materialize.public.t_enc2
+
+Target cluster: quickstart
+
+EOF
+
+# A constant expression as the offset, and a string literal coerced to the value's type: hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x, 1 + 1, '5') OVER (ORDER BY x) FROM t_enc2
+----
+Explained Query:
+  Project (#2)
+    Map (record_get[0](#1))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[offset=2, default=5, order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{b}, #2{n}), #0{x}), #0{x}))]
+          ReadStorage materialize.public.t_enc2
+
+Source materialize.public.t_enc2
+
+Target cluster: quickstart
+
+EOF
+
+# A default that reduces to an error stays per row, so the error is raised only when the input has rows.
+query T multiline
+EXPLAIN DECORRELATED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x, 1, 1/0) OVER (ORDER BY x) FROM t_enc2
+----
+Project (#4)
+  Map (#3)
+    Project (#2..=#5)
+      Map (record_get[0](record_get[1](#1)), record_get[1](record_get[1](#1)), record_get[2](record_get[1](#1)), record_get[0](#1))
+        FlatMap unnest_list(#0{lag})
+          Reduce aggregates=[lag[order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{b}, #2{n}), row(#0{x}, 1, (1 / 0))), #0{x}))]
+            CrossJoin
+              Constant
+                - ()
+              Get materialize.public.t_enc2
+
+Target cluster: quickstart
+
+EOF
+
+query I
+SELECT lag(x, 1, 1/0) OVER (ORDER BY x) FROM t_enc2
+----
+
+
+# A subquery default is a column of the window's input when the arguments are lowered: not hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(x, 1, (SELECT 0)) OVER (ORDER BY x) FROM t_enc2
+----
+Explained Query:
+  Project (#2)
+    Map (record_get[0](#1))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{b}, #2{n}, #0{x}, #1{b}, #2{n}, 0), row(#0{x}, 1, 0)), #0{x}))]
+          ReadStorage materialize.public.t_enc2
+
+Source materialize.public.t_enc2
+
+Target cluster: quickstart
+
+EOF
+
+statement ok
+INSERT INTO t_enc2 VALUES (1, 10, 1.5), (2, 20, 2.5), (3, 30, 3.5);
+
+# The error default from above, now that the input has rows.
+query error division by zero
+SELECT lag(x, 1, 1/0) OVER (ORDER BY x) FROM t_enc2
+
+query IIT
+SELECT x, lag(b, 1, 0) OVER (ORDER BY x), (lead(n, 1, -1) OVER (ORDER BY x))::text FROM t_enc2 ORDER BY x
+----
+1  0  2.5
+2  10  3.5
+3  20  -1
+
+# A coerced default over a unique input, where `on_unique` turns the call into a scalar expression.
+query II
+SELECT x, lag(b, 1, 0) OVER (PARTITION BY x ORDER BY x) FROM (SELECT x, max(b) AS b FROM t_enc2 GROUP BY x) ORDER BY x
+----
+1  0
+2  0
+3  0
+
+statement ok
+DROP TABLE t_enc2;
+
+statement ok
+CREATE TABLE t_rec(a int NOT NULL, j jsonb);
+
+statement ok
+INSERT INTO t_rec VALUES (1, '{"k": 1}'), (3, '[]');
+
+# Container defaults are hoisted too, here a record and a jsonb object.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(ROW(a, a), 1, ROW(NULL::int, 5)) OVER (ORDER BY a), lag(j, 1, '{}') OVER (ORDER BY a) FROM t_rec
+----
+Explained Query:
+  Project (#4, #3)
+    Map (record_get[0](#1), record_get[0](#2), record_get[1](#2))
+      FlatMap unnest_list(#0{fused_value_window_func})
+        Reduce aggregates=[fused_value_window_func[lag[offset=1, default={}, order_by=[#0{a} asc nulls_last]], lag[offset=1, default=[null, 5], order_by=[#0{a} asc nulls_last]] order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(#1{j}, row(#0{a}, #0{a}))), #0{a}))]
+          ReadStorage materialize.public.t_rec
+
+Source materialize.public.t_rec
+
+Target cluster: quickstart
+
+EOF
+
+# The record default over a unique input, where `on_unique` turns the call into a scalar expression around a literal
+# of the default. The default's first field is NULL, and the value's type declares that field NOT NULL, so the literal
+# needs the default's own type.
+query IT
+SELECT a, (lag(ROW(a, a), 1, ROW(NULL::int, 5)) OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT DISTINCT a FROM t_rec) ORDER BY a
+----
+1  (,5)
+3  (,5)
+
+statement ok
+CREATE TABLE t_rec_n(x int);
+
+statement ok
+INSERT INTO t_rec_n VALUES (1), (3);
+
+# Like the case above, but the value's fields become NOT NULL only in the optimizer, from `x IS NOT NULL`, after
+# lowering has chosen the encoding. The default comes in as a bound parameter.
+statement ok
+PREPARE lag_record_default AS SELECT x, (lag(ROW(x, x), 1, $1) OVER (PARTITION BY x ORDER BY x))::text FROM (SELECT DISTINCT x FROM t_rec_n WHERE x IS NOT NULL) ORDER BY x
+
+query IT
+EXECUTE lag_record_default(ROW(NULL::int, NULL::int))
+----
+1  (,)
+3  (,)
+
+# A hoisted range default and a hoisted jsonb scalar default over a unique input (`on_unique`).
+query IT
+SELECT a, (lag(int4range(a, a + 1), 1, '[0,1)'::int4range) OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT DISTINCT a FROM t_rec) ORDER BY a
+----
+1  [0,1)
+3  [0,1)
+
+query IT
+SELECT a, (lag(j, 1, '1') OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT a, min(j::text)::jsonb AS j FROM t_rec GROUP BY a) ORDER BY a
+----
+1  1
+3  1
+
+# Records nested in a list and in an array, and a jsonb object, through the `on_unique` of fused calls.
+query ITTT
+SELECT a, (lag(LIST[ROW(a)], 1, LIST[ROW(NULL::int)]) OVER (PARTITION BY a ORDER BY a))::text, (lag(ARRAY[ROW(a)], 1, ARRAY[ROW(NULL::int)]) OVER (PARTITION BY a ORDER BY a))::text, (lag(j, 1, '{"k": null}') OVER (PARTITION BY a ORDER BY a))::text FROM (SELECT a, min(j::text)::jsonb AS j FROM t_rec GROUP BY a) ORDER BY a
+----
+1  {()}  {()}  {"k":null}
+3  {()}  {()}  {"k":null}
+
+# Array and range defaults are hoisted.
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT lag(ARRAY[a], 1, ARRAY[0]) OVER (ORDER BY a), lag(int4range(a, a + 1), 1, '[0,1)') OVER (ORDER BY a) FROM t_rec
+----
+Explained Query:
+  Project (#4, #3)
+    Map (record_get[0](#1), record_get[0](#2), record_get[1](#2))
+      FlatMap unnest_list(#0{fused_value_window_func})
+        Reduce aggregates=[fused_value_window_func[lag[offset=1, default=[0,1), order_by=[#0{a} asc nulls_last]], lag[offset=1, default={0}, order_by=[#0{a} asc nulls_last]] order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(int4range(#0{a}, (#0{a} + 1), "[)"), array[#0{a}])), #0{a}))]
+          ReadStorage materialize.public.t_rec
+
+Source materialize.public.t_rec
+
+Target cluster: quickstart
+
+EOF
+
+# Scalar bound parameters as the offset and the default.
+statement ok
+PREPARE lag_scalar_params AS SELECT a, lag(a, $1, $2) OVER (ORDER BY a) FROM t_rec ORDER BY a
+
+query II
+EXECUTE lag_scalar_params(1, -1)
+----
+1  -1
+3  1
+
+statement ok
+DROP TABLE t_rec_n;
+
+statement ok
+DROP TABLE t_rec;
+
+statement ok
+DROP TABLE t_enc;
+
+# Hoisted container defaults that the window `Reduce` evaluates. The input is not unique on the partition key, so
+# `on_unique` does not replace the `Reduce`.
+statement ok
+CREATE TABLE t_lag_cont(a int NOT NULL, j jsonb);
+
+statement ok
+INSERT INTO t_lag_cont VALUES (1, '{"k": 1}'), (3, '[]');
+
+query T multiline
+EXPLAIN OPTIMIZED PLAN WITH(humanized expressions) AS VERBOSE TEXT FOR
+SELECT (lag(ROW(a, a), 1, ROW(NULL::int, 5)) OVER (ORDER BY a))::text FROM t_lag_cont
+----
+Explained Query:
+  Project (#2)
+    Map (recordtostr(record_get[0](#1)))
+      FlatMap unnest_list(#0{lag})
+        Reduce aggregates=[lag[offset=1, default=[null, 5], order_by=[#0{a} asc nulls_last]](row(row(row(#0{a}, #1{j}), row(#0{a}, #0{a})), #0{a}))]
+          ReadStorage materialize.public.t_lag_cont
+
+Source materialize.public.t_lag_cont
+
+Target cluster: quickstart
+
+EOF
+
+query IT
+SELECT a, (lag(ROW(a, a), 1, ROW(NULL::int, 5)) OVER (ORDER BY a))::text FROM t_lag_cont ORDER BY a
+----
+1  (,5)
+3  (1,1)
+
+# A record, a jsonb object, an array and a list default in one fused call.
+query ITTTT
+SELECT a, (lag(ROW(a, a), 1, ROW(NULL::int, 5)) OVER (ORDER BY a))::text, (lead(j, 1, '{"k": null}') OVER (ORDER BY a))::text, (lag(ARRAY[a], 1, ARRAY[NULL::int]) OVER (ORDER BY a))::text, (lead(LIST[a], 1, LIST[NULL::int]) OVER (ORDER BY a))::text FROM t_lag_cont ORDER BY a
+----
+1  (,5)  []  {NULL}  {3}
+3  (1,1)  {"k":null}  {1}  {NULL}
+
+statement ok
+DROP TABLE t_lag_cont;
+
+## lag/lead result type
+
+# The result type is the union of the value's and the default's types, so a NULL field of a record default makes that
+# field nullable in the result, both with a hoisted default and with a per-row offset.
+statement ok
+CREATE TABLE t_nn(a int NOT NULL, b int NOT NULL);
+
+statement ok
+INSERT INTO t_nn VALUES (1, 2), (3, 4);
+
+query IT
+SELECT a, ((l).f1 IS NULL)::text FROM (SELECT a, lag(ROW(a, b), 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn) q WHERE l IS NOT NULL ORDER BY a
+----
+1  true
+3  false
+
+query IT
+SELECT a, ((l).f1 IS NULL)::text FROM (SELECT a, lag(ROW(a, b), a - a + 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn) q WHERE l IS NOT NULL ORDER BY a
+----
+1  true
+3  false
+
+query II
+SELECT a, coalesce((l).f1, -1) FROM (SELECT a, lag(ROW(a, b), 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn) q WHERE l IS NOT NULL ORDER BY a
+----
+1  -1
+3  1
+
+statement ok
+CREATE MATERIALIZED VIEW mv_lag_rec AS SELECT a, lag(ROW(a, b), 1, ROW(NULL::int, 5)) OVER (ORDER BY a) AS l FROM t_nn;
+
+query IT
+SELECT a, l::text FROM mv_lag_rec ORDER BY a
+----
+1  (,5)
+3  (1,2)
+
+statement ok
+DROP MATERIALIZED VIEW mv_lag_rec;
+
+statement ok
+DROP TABLE t_nn;
+
+# The result keeps the value's type modifiers, also where the default has none (a literal or a NULL), with a hoisted
+# default and with a per-row offset. So `char(5)` results are padded to 5 characters.
+statement ok
+CREATE TABLE t_lag_mod(k int NOT NULL, c5 char(5), vc varchar(3), n numeric(10,2));
+
+statement ok
+INSERT INTO t_lag_mod VALUES (1, 'c1', 'v1', 1.50), (2, 'c2', 'v2', 2.25);
+
+query ITTTT
+SELECT k, lag(c5, 1, 'ab') OVER (ORDER BY k), lag(c5, 1, NULL) OVER (ORDER BY k), lag(c5, k - k + 1, 'ab') OVER (ORDER BY k), lag(c5, k - k + 1, NULL) OVER (ORDER BY k) FROM t_lag_mod ORDER BY k
+----
+1  ab␠␠␠  NULL  ab␠␠␠  NULL
+2  c1␠␠␠  c1␠␠␠  c1␠␠␠  c1␠␠␠
+
+# A single call, which is not fused with others.
+query IT
+SELECT k, lag(c5, 1, 'ab') OVER (ORDER BY k) FROM t_lag_mod ORDER BY k
+----
+1  ab␠␠␠
+2  c1␠␠␠
+
+# The column types of a view: `char(5)`, `varchar(3)` and `numeric(10,2)` keep their type modifiers.
+statement ok
+CREATE VIEW v_lag_mod AS SELECT lag(c5, 1, 'ab') OVER (ORDER BY k) AS c_lit, lag(c5, 1, NULL) OVER (ORDER BY k) AS c_null, lag(c5, k - k + 1, 'ab') OVER (ORDER BY k) AS c_perrow, lag(vc, 1, 'x') OVER (ORDER BY k) AS v_lit, lag(vc, k - k + 1, 'x') OVER (ORDER BY k) AS v_perrow, lag(n, 1, 0) OVER (ORDER BY k) AS n_lit, lag(n, k - k + 1, 0) OVER (ORDER BY k) AS n_perrow, lag(c5) OVER (ORDER BY k) AS c_bare, lag(vc) OVER (ORDER BY k) AS v_bare, lag(n) OVER (ORDER BY k) AS n_bare FROM t_lag_mod;
+
+query TTI
+SELECT c.name, c.type, c.type_mod FROM mz_columns c JOIN mz_views v ON c.id = v.id WHERE v.name = 'v_lag_mod' ORDER BY c.position
+----
+c_lit  character  9
+c_null  character  9
+c_perrow  character  9
+v_lit  character␠varying  7
+v_perrow  character␠varying  7
+n_lit  numeric  2555910
+n_perrow  numeric  2555910
+c_bare  character  9
+v_bare  character␠varying  7
+n_bare  numeric  2555910
+
+# Nested in a record, too: the default's NULL field widens the result's field, and the `char(5)` field stays padded.
+query IT
+SELECT k, (lag(ROW(k, c5), 1, ROW(NULL::int, 'ab')) OVER (ORDER BY k))::text FROM t_lag_mod ORDER BY k
+----
+1  (,"ab␠␠␠")
+2  (1,"c1␠␠␠")
+
+statement ok
+DROP VIEW v_lag_mod;
+
+statement ok
+DROP TABLE t_lag_mod;
+
 ## lag/lead ignore nulls
 
 statement ok
@@ -7459,19 +7939,19 @@ Explained Query:
     Project (#3, #4, #16, #15, #14, #17, #13, #9, #11, #10, #18, #8, #7, #6, #5)
       Map (record_get[1](#1), record_get[0](#2), record_get[1](#2), record_get[2](#2), record_get[4](#2), record_get[5](#2), record_get[7](#2), record_get[8](#2), record_get[10](#2), record_get[12](#2), record_get[0](#1), record_get[0](#12), record_get[1](#12), record_get[2](#12), record_get[3](#12), (#3{x} * #4{y}), (#3{x} + #4{y}))
         FlatMap unnest_list(#0{fused_value_window_func})
-          Reduce aggregates=[fused_value_window_func[lag[order_by=[#0 asc nulls_last]], last_value[order_by=[#0 asc nulls_last]], first_value[order_by=[#0 asc nulls_last]], lag[order_by=[#0 asc nulls_last]] order_by=[#0 asc nulls_last]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[2](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[4](record_get[1](#0)), record_get[5](record_get[1](#0)), record_get[6](record_get[1](#0)), record_get[7](record_get[1](#0)), record_get[8](record_get[1](#0)), record_get[9](record_get[1](#0)), record_get[10](record_get[1](#0)), record_get[0](#0), record_get[0](#0)), row(row(record_get[1](record_get[1](#0)), 1, null), record_get[0](record_get[1](#0)), record_get[0](record_get[1](#0)), row(record_get[0](record_get[1](#0)), 1, null))), record_get[0](record_get[1](#0))))]
+          Reduce aggregates=[fused_value_window_func[lag[offset=1, default=null, order_by=[#0 asc nulls_last]], last_value[order_by=[#0 asc nulls_last]], first_value[order_by=[#0 asc nulls_last]], lag[offset=1, default=null, order_by=[#0 asc nulls_last]] order_by=[#0 asc nulls_last]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[2](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[4](record_get[1](#0)), record_get[5](record_get[1](#0)), record_get[6](record_get[1](#0)), record_get[7](record_get[1](#0)), record_get[8](record_get[1](#0)), record_get[9](record_get[1](#0)), record_get[10](record_get[1](#0)), record_get[0](#0), record_get[0](#0)), row(record_get[1](record_get[1](#0)), record_get[0](record_get[1](#0)), record_get[0](record_get[1](#0)), record_get[0](record_get[1](#0)))), record_get[0](record_get[1](#0))))]
             Project (#1)
               FlatMap unnest_list(#0{lead})
                 Project (#1{lead})
-                  Reduce group_by=[record_get[0](record_get[1](#0))] aggregates=[lead[order_by=[#0 asc nulls_first]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[2](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[4](record_get[1](#0)), record_get[5](record_get[1](#0)), record_get[6](record_get[1](#0)), record_get[7](record_get[1](#0)), record_get[8](record_get[1](#0)), record_get[0](#0), record_get[0](#0)), row(record_get[0](record_get[1](#0)), 2, null)), -(record_get[1](record_get[1](#0)))))]
+                  Reduce group_by=[record_get[0](record_get[1](#0))] aggregates=[lead[offset=2, default=null, order_by=[#0 asc nulls_first]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[2](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[4](record_get[1](#0)), record_get[5](record_get[1](#0)), record_get[6](record_get[1](#0)), record_get[7](record_get[1](#0)), record_get[8](record_get[1](#0)), record_get[0](#0), record_get[0](#0)), record_get[0](record_get[1](#0))), -(record_get[1](record_get[1](#0)))))]
                     Project (#1)
                       FlatMap unnest_list(#0{lead})
                         Project (#1{lead})
-                          Reduce group_by=[record_get[0](record_get[1](#0))] aggregates=[lead[order_by=[#0 asc nulls_last]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[2](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[4](record_get[1](#0)), record_get[5](record_get[1](#0)), record_get[0](#0), record_get[0](record_get[0](#0)), record_get[1](record_get[0](#0))), row(record_get[0](record_get[1](#0)), 2, null)), -(record_get[1](record_get[1](#0)))))]
+                          Reduce group_by=[record_get[0](record_get[1](#0))] aggregates=[lead[offset=2, default=null, order_by=[#0 asc nulls_last]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[2](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[4](record_get[1](#0)), record_get[5](record_get[1](#0)), record_get[0](#0), record_get[0](record_get[0](#0)), record_get[1](record_get[0](#0))), record_get[0](record_get[1](#0))), -(record_get[1](record_get[1](#0)))))]
                             Project (#1)
                               FlatMap unnest_list(#0{fused_value_window_func})
                                 Project (#1{fused_value_window_func})
-                                  Reduce group_by=[record_get[0](record_get[1](#0))] aggregates=[fused_value_window_func[lag[order_by=[#0 asc nulls_last]], lag[order_by=[#0 asc nulls_last]] order_by=[#0 asc nulls_last]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[0](#0), record_get[0](record_get[0](#0)), record_get[1](record_get[0](#0))), row(row((record_get[0](record_get[1](#0)) + record_get[0](record_get[1](#0))), 2, null), row((record_get[0](record_get[1](#0)) + record_get[0](record_get[1](#0))), 1, null))), record_get[1](record_get[1](#0))))]
+                                  Reduce group_by=[record_get[0](record_get[1](#0))] aggregates=[fused_value_window_func[lag[offset=2, default=null, order_by=[#0 asc nulls_last]], lag[offset=1, default=null, order_by=[#0 asc nulls_last]] order_by=[#0 asc nulls_last]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[3](record_get[1](#0)), record_get[0](#0), record_get[0](record_get[0](#0)), record_get[1](record_get[0](#0))), row((record_get[0](record_get[1](#0)) + record_get[0](record_get[1](#0))), (record_get[0](record_get[1](#0)) + record_get[0](record_get[1](#0))))), record_get[1](record_get[1](#0))))]
                                     Project (#1)
                                       FlatMap unnest_list(#0{fused_window_agg})
                                         Reduce aggregates=[fused_window_agg(row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[0](#0), record_get[0](#0)), row(record_get[0](record_get[1](#0)), record_get[0](record_get[1](#0)))), record_get[0](record_get[1](#0))))]
@@ -7557,7 +8037,7 @@ Explained Query:
                                     Reduce group_by=[record_get[0](record_get[1](#0))] aggregates=[last_value[order_by=[#0 asc nulls_last]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[0](#0), record_get[0](#0)), (record_get[0](record_get[1](#0)) + record_get[1](record_get[1](#0)))), (record_get[1](record_get[1](#0)) + record_get[1](record_get[1](#0)))))]
                                       Project (#1)
                                         FlatMap unnest_list(#0{lag})
-                                          Reduce aggregates=[lag[order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), row(#1{y}, 1, null)), #0{x}))]
+                                          Reduce aggregates=[lag[offset=1, default=null, order_by=[#0{x} asc nulls_last]](row(row(row(#0{x}, #1{y}), #1{y}), #0{x}))]
                                             ReadStorage materialize.public.t7
 
 Source materialize.public.t7
@@ -7610,7 +8090,7 @@ Explained Query:
     Project (#3, #4, #9, #8, #6, #5)
       Map (record_get[1](#1), record_get[0](#2), record_get[1](#2), record_get[3](#2), record_get[4](#2), record_get[0](#1), record_get[0](#7), record_get[1](#7))
         FlatMap unnest_list(#0{fused_value_window_func})
-          Reduce aggregates=[fused_value_window_func[lag[order_by=[]], lag[order_by=[]] order_by=[]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[0](#0), record_get[0](record_get[0](#0)), record_get[1](record_get[0](#0))), row(row(record_get[1](record_get[1](#0)), 1, null), row(record_get[0](record_get[1](#0)), 1, null)))))]
+          Reduce aggregates=[fused_value_window_func[lag[offset=1, default=null, order_by=[]], lag[offset=1, default=null, order_by=[]] order_by=[]](row(row(row(record_get[0](record_get[1](#0)), record_get[1](record_get[1](#0)), record_get[0](#0), record_get[0](record_get[0](#0)), record_get[1](record_get[0](#0))), row(record_get[1](record_get[1](#0)), record_get[0](record_get[1](#0))))))]
             Project (#1)
               FlatMap unnest_list(#0{fused_window_agg})
                 Reduce aggregates=[fused_window_agg(row(row(row(#0{x}, #1{y}), row(#0{x}, #0{x}))))]
@@ -7801,12 +8281,12 @@ Explained Query:
       map=(record_get[0](#0), record_get[1](#0), record_get[0](#2), record_get[1](#2))
       input_key=
       Reduce::Basic
-        aggr=(lag[order_by=[#0 asc nulls_last]](row(row(row(#0, #1), row(#0{x}, 1, null)), #0{x})), fused_unnest_list=true)
+        aggr=(lag[offset=1, default=null, order_by=[#0 asc nulls_last]](row(row(row(#0, #1), #0{x}), #0{x})), fused_unnest_list=true)
         key_plan
           project=()
         val_plan
           project=(#2)
-          map=(row(row(row(#0, #1), row(#0{x}, 1, null)), #0{x}))
+          map=(row(row(row(#0, #1), #0{x}), #0{x}))
         mfp_after
           filter=((record_get[0](#0) < 14))
         Get::PassArrangements materialize.public.t7
@@ -7835,12 +8315,12 @@ Explained Query:
       map=(record_get[1](#0), record_get[0](#1), record_get[1](#1), record_get[0](#0), record_get[0](#4), record_get[1](#4))
       input_key=
       Reduce::Basic
-        aggr=(fused_value_window_func[lag[order_by=[]], lag[order_by=[]] order_by=[]](row(row(row(#0, #1), row(row(#1{y}, 1, null), row(#0{x}, 1, null))))), fused_unnest_list=true)
+        aggr=(fused_value_window_func[lag[offset=1, default=null, order_by=[]], lag[offset=1, default=null, order_by=[]] order_by=[]](row(row(row(#0, #1), row(#1{y}, #0{x})))), fused_unnest_list=true)
         key_plan
           project=()
         val_plan
           project=(#2)
-          map=(row(row(row(#0, #1), row(row(#1{y}, 1, null), row(#0{x}, 1, null)))))
+          map=(row(row(row(#0, #1), row(#1{y}, #0{x}))))
         Get::PassArrangements materialize.public.t7
           raw=true
 
