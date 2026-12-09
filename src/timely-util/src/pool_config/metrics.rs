@@ -131,6 +131,40 @@ fn adaptive_gauges(registry: &MetricsRegistry) {
         ),
         || SHED_BYTES_PER_SEC.load(Relaxed),
     );
+    heap_growth_gauges(registry);
+}
+
+/// Registers the adaptive budget's heap-growth histogram as one computed
+/// gauge per bucket, like [`read_latency_gauges`]. Each 10 s period counts
+/// once, under the largest rise of the heap over any 10 s span that ended in
+/// it. Bucket `i` below the last holds rises of at most `64 MiB << i`.
+fn heap_growth_gauges(registry: &MetricsRegistry) {
+    use crate::pool_config::adaptive::{HEAP_GROWTH, HEAP_GROWTH_BUCKETS};
+    use std::sync::atomic::Ordering::Relaxed;
+    const BOUNDS: [&str; HEAP_GROWTH_BUCKETS] = [
+        "67108864",
+        "134217728",
+        "268435456",
+        "536870912",
+        "1073741824",
+        "2147483648",
+        "4294967296",
+        "8589934592",
+        "17179869184",
+        "34359738368",
+        "68719476736",
+        "+Inf",
+    ];
+    for (bucket, le) in BOUNDS.into_iter().enumerate() {
+        let _gauge: ComputedUIntGauge = registry.register_computed_gauge(
+            metric!(
+                name: "mz_column_pool_adaptive_heap_growth_bucket",
+                help: "Cumulative count of 10 s periods, while the adaptive budget runs, whose largest rise of the heap over any 10 s span was at most `le` bytes.",
+                const_labels: {"le" => le}
+            ),
+            move || HEAP_GROWTH[..=bucket].iter().map(|c| c.load(Relaxed)).sum(),
+        );
+    }
 }
 
 /// Registers one computed gauge over a [`mz_ore::pool::PoolStats`] field.

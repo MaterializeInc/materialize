@@ -127,6 +127,66 @@ pub(super) static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The eviction rate the controller last used, zero while it is not running.
 pub(super) static SHED_BYTES_PER_SEC: AtomicU64 = AtomicU64::new(0);
 
+/// Buckets of the heap-growth histogram. Bucket `i` below the last counts
+/// periods whose growth was at most `64 MiB << i`, and the last is `+Inf`.
+pub(super) const HEAP_GROWTH_BUCKETS: usize = 12;
+/// Per-bucket counts of [`HeapGrowth`] periods, by their largest rise.
+pub(super) static HEAP_GROWTH: [AtomicU64; HEAP_GROWTH_BUCKETS] =
+    [const { AtomicU64::new(0) }; HEAP_GROWTH_BUCKETS];
+
+/// Tracks the largest rise of the heap over any 10 s span, and reports it
+/// every 10 s.
+///
+/// The pool has to evict what the heap takes from it, so how fast the heap
+/// grows within seconds decides whether eviction keeps up. Scrapes a minute
+/// apart cannot tell a step spread over that minute from one that lands in a
+/// few seconds.
+#[derive(Debug, Default)]
+struct HeapGrowth {
+    /// Readings over the last window, oldest first.
+    readings: std::collections::VecDeque<usize>,
+    /// The largest rise seen this period.
+    period_max: usize,
+    /// Readings taken this period.
+    period_len: usize,
+}
+
+impl HeapGrowth {
+    /// Readings in 10 s, at one per [`INTERVAL`].
+    const READINGS: usize = 40;
+
+    /// Records a reading and returns the period's largest rise when the
+    /// reading closes it. A rise is measured from the lowest reading in the
+    /// window before it, so one that straddles two periods counts in full in
+    /// the later one.
+    fn record(&mut self, heap: usize) -> Option<usize> {
+        if self.readings.len() > Self::READINGS {
+            self.readings.pop_front();
+        }
+        let low = self.readings.iter().copied().min().unwrap_or(heap);
+        self.readings.push_back(heap);
+        self.period_max = self.period_max.max(heap.saturating_sub(low));
+        self.period_len += 1;
+        if self.period_len < Self::READINGS {
+            return None;
+        }
+        self.period_len = 0;
+        Some(std::mem::take(&mut self.period_max))
+    }
+
+    /// Forgets the readings, for a gap in them.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The [`HEAP_GROWTH`] bucket that counts a rise of `growth` bytes.
+fn growth_bucket(growth: usize) -> usize {
+    (0..HEAP_GROWTH_BUCKETS - 1)
+        .find(|i| growth <= 64 << 20 << i)
+        .unwrap_or(HEAP_GROWTH_BUCKETS - 1)
+}
+
 /// Registers how the process reads the bytes its heap holds. The first
 /// registration wins. Without one the adaptive budget stays at its floor.
 pub fn set_heap_source(source: fn() -> Option<usize>) {
@@ -235,6 +295,7 @@ fn start() {
 
 fn run() {
     let mut controller = Controller::default();
+    let mut growth = HeapGrowth::default();
     let mut resets = 0;
     loop {
         std::thread::sleep(INTERVAL);
@@ -254,6 +315,7 @@ fn run() {
         let Some(params) = shared.params else {
             // An interval spanning the time off would average over it.
             controller.shed.last = None;
+            growth.clear();
             HEAP_BYTES.store(0, Ordering::Relaxed);
             SHED_BYTES_PER_SEC.store(0, Ordering::Relaxed);
             continue;
@@ -268,6 +330,14 @@ fn run() {
             .and_then(|read| read())
             .map(|heap| heap.saturating_sub(typed));
         HEAP_BYTES.store(u64::cast_from(heap.unwrap_or(0)), Ordering::Relaxed);
+        match heap {
+            Some(heap) => {
+                if let Some(rise) = growth.record(heap) {
+                    HEAP_GROWTH[growth_bucket(rise)].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => growth.clear(),
+        }
         let next = controller.step(
             &params,
             heap,
@@ -852,6 +922,52 @@ mod tests {
             applied.last(),
             Some(&(20 * GIB, 25 * GIB)),
             "switching back on resets to the floors on the controller"
+        );
+    }
+
+    /// Feeds `readings` to a fresh [`HeapGrowth`] and returns what each closed
+    /// period reported.
+    fn periods(readings: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        let mut growth = HeapGrowth::default();
+        readings
+            .into_iter()
+            .filter_map(|heap| growth.record(heap))
+            .collect()
+    }
+
+    #[mz_ore::test]
+    fn a_rise_across_periods_counts_in_full_where_it_ends() {
+        // Rises 1 GiB a reading from the 38th to the 43rd, across the end of
+        // the first period at the 40th.
+        let heap = |i: usize| (10 + i.clamp(37, 43) - 37) * GIB;
+        assert_eq!(
+            periods((1..=80).map(heap)),
+            [3 * GIB, 6 * GIB],
+            "the first period sees the rise so far, the second all of it"
+        );
+    }
+
+    #[mz_ore::test]
+    fn a_rise_leaves_the_window_after_10_s() {
+        let heap = |i: usize| if i <= 40 { 10 * GIB } else { 20 * GIB };
+        assert_eq!(
+            periods((1..=120).map(heap)),
+            [0, 10 * GIB, 0],
+            "a flat heap after the step reports no rise"
+        );
+    }
+
+    #[mz_ore::test]
+    fn the_growth_buckets_double_from_64_mib() {
+        let bucket = growth_bucket;
+        assert_eq!(bucket(0), 0);
+        assert_eq!(bucket(64 << 20), 0, "a bound is inclusive");
+        assert_eq!(bucket((64 << 20) + 1), 1);
+        assert_eq!(bucket(64 * GIB), HEAP_GROWTH_BUCKETS - 2);
+        assert_eq!(
+            bucket(64 * GIB + 1),
+            HEAP_GROWTH_BUCKETS - 1,
+            "past the last bound"
         );
     }
 }
