@@ -32,3 +32,27 @@ simple conn=conn_1
 DROP TABLE t1 CASCADE;
 ----
 COMPLETE 0
+
+# Unqualified function and type names do not resolve to temporary relations.
+
+statement ok
+CREATE TEMPORARY VIEW lower AS SELECT 'view' AS a
+
+query T
+SELECT lower('ABC')
+----
+abc
+
+simple
+SELECT * FROM lower
+----
+view
+COMPLETE 1
+
+statement ok
+CREATE TEMPORARY TABLE int4 (a int)
+
+query II
+SELECT 1::int4, '2'::int
+----
+1  2
