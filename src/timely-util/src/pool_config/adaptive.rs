@@ -247,13 +247,15 @@ impl Controller {
             None => (params.floor_budget, params.floor_rss),
         };
         let next = damped(params, target, prev.1, now.duration_since(since), rate);
-        if moved(prev, next, step_bytes(params.adaptive.ram_bytes)) {
+        let step = step_bytes(params.adaptive.ram_bytes);
+        if moved(prev, next, step) {
             self.applied = Some((next, now));
             Some(next)
         } else {
-            // Growth may only accrue while there is room to grow into, or
-            // the target would jump after a quiet spell.
-            if target.1 <= prev.1 {
+            // Growth may only accrue while the target is far enough above
+            // the limits to move them, or the target would jump after a
+            // quiet spell.
+            if target.1 < prev.1.saturating_add(step) {
                 self.applied = Some((prev, now));
             }
             None
@@ -445,10 +447,23 @@ mod tests {
 
     #[mz_ore::test]
     fn growth_does_not_accrue_while_there_is_no_room() {
+        assert_growth_starts_when_the_heap_empties(70 * GIB);
+    }
+
+    #[mz_ore::test]
+    fn growth_does_not_accrue_within_a_step_of_the_target() {
+        // A target half a step above the floor RSS.
+        assert_growth_starts_when_the_heap_empties(80 * GIB - 25 * GIB - GIB / 2);
+    }
+
+    /// Holds the heap at `heap` bytes for a quiet spell in which the limits
+    /// do not move, then empties it, and checks growth from then on stays
+    /// within what the default rate allows since the heap emptied.
+    fn assert_growth_starts_when_the_heap_empties(heap: usize) {
         let params = params();
         let mut controller = Controller::default();
         let start = Instant::now();
-        let full = Some(70 * GIB);
+        let full = Some(heap);
         assert_eq!(controller.step(&params, full, 0, false, start), None);
         let quiet = start + Duration::from_secs(600);
         assert_eq!(controller.step(&params, full, 0, false, quiet), None);
