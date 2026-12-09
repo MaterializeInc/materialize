@@ -9361,8 +9361,14 @@ fn test_pinned_plans_read_only() {
 }
 
 /// After `APPLY REPLACEMENT`, an index on the materialized view keeps its
-/// pinned plan, which names the view's id from before the apply, and serves the
+/// pinned plan, which reads the view's id from before the apply, and serves the
 /// replacement's output, including on new input.
+///
+/// A freshly planned index reads the replacement's id instead, so the id tells
+/// the two plans apart. A plan cached from before the apply also reads the old
+/// id, so the restart forces a cache miss as `test_pinned_plans_dir` does. The
+/// `control` index, on a second view with its own applied replacement and
+/// with its pin made unreadable, checks both.
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
@@ -9377,6 +9383,23 @@ fn test_pinned_plans_survive_apply_replacement() {
             "enable_replacement_materialized_views".into(),
             "true".into(),
         );
+    // The item's ids, oldest first.
+    let global_ids = |client: &mut postgres::Client, name: &str| -> Vec<String> {
+        let mut ids: Vec<String> = client
+            .query(
+                "SELECT g.global_id
+                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                 WHERE o.name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        ids.sort_by_key(|id| id[1..].parse::<u64>().unwrap());
+        ids
+    };
+    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
     let rows = |client: &mut postgres::Client| -> Vec<(i32, i32)> {
         client
             .query("SELECT a, b FROM tgt ORDER BY a", &[])
@@ -9386,7 +9409,7 @@ fn test_pinned_plans_survive_apply_replacement() {
             .collect()
     };
 
-    {
+    let (old, index, control, control_new) = {
         let server = harness.clone().start_blocking();
         let mut client = server.connect(postgres::NoTls).unwrap();
         for statement in [
@@ -9394,35 +9417,38 @@ fn test_pinned_plans_survive_apply_replacement() {
             "INSERT INTO t VALUES (1, 1)",
             "CREATE MATERIALIZED VIEW tgt AS SELECT a, b FROM t",
             "CREATE INDEX tgt_i ON tgt (a)",
+            "CREATE MATERIALIZED VIEW control_tgt AS SELECT a, b FROM t",
+            "CREATE INDEX control ON control_tgt (a)",
             "CREATE REPLACEMENT MATERIALIZED VIEW r FOR tgt AS SELECT a, b + 1 AS b FROM t",
-            "ALTER MATERIALIZED VIEW tgt APPLY REPLACEMENT r",
+            "CREATE REPLACEMENT MATERIALIZED VIEW control_r FOR control_tgt \
+             AS SELECT a, b + 1 AS b FROM t",
+            "ALTER MATERIALIZED VIEW control_tgt APPLY REPLACEMENT control_r",
         ] {
             client.batch_execute(statement).unwrap();
         }
+        let [old] = <[String; 1]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        client
+            .batch_execute("ALTER MATERIALIZED VIEW tgt APPLY REPLACEMENT r")
+            .unwrap();
         assert_eq!(rows(&mut client), [(1, 2)]);
-        for name in ["tgt", "tgt_i"] {
-            // The newest of the item's ids, which for `tgt` is the one the
-            // replacement wrote under.
-            let id = client
-                .query(
-                    "SELECT g.global_id
-                     FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
-                     WHERE o.name = $1",
-                    &[&name],
-                )
-                .unwrap()
-                .into_iter()
-                .map(|row| row.get::<_, String>(0))
-                .max_by_key(|id| id[1..].parse::<u64>().unwrap())
-                .unwrap();
+        let [_, new] = <[String; 2]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        let [index] = <[String; 1]>::try_from(global_ids(&mut client, "tgt_i")).unwrap();
+        let [control] = <[String; 1]>::try_from(global_ids(&mut client, "control")).unwrap();
+        let [_, control_new] =
+            <[String; 2]>::try_from(global_ids(&mut client, "control_tgt")).unwrap();
+        for (name, id) in [("tgt", &new), ("tgt_i", &index)] {
             assert!(
-                pins_dir.path().join(format!("{id}.json")).exists(),
+                pin_file(id).exists(),
                 "{name} ({id}) keeps its pin through the apply"
             );
         }
-    }
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (old, index, control, control_new)
+    };
 
-    let server = harness.start_blocking();
+    let server = harness
+        .with_system_parameter_default("persist_fast_path_limit".into(), "26".into())
+        .start_blocking();
     let mut client = server.connect(postgres::NoTls).unwrap();
     assert_eq!(
         test_util::get_counter_value(
@@ -9430,8 +9456,39 @@ fn test_pinned_plans_survive_apply_replacement() {
             "mz_pinned_plan_fallbacks_total",
             &[],
         ),
-        0,
-        "every item ran its pinned plan"
+        1,
+        "only the control fell back"
+    );
+    let mut compute_dependencies = |id: &str| -> Vec<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: Vec<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert_eq!(
+        compute_dependencies(&control),
+        [control_new],
+        "the restart replanned the control, which reads the replacement's id"
+    );
+    assert_eq!(
+        compute_dependencies(&index),
+        [old],
+        "tgt_i runs its pinned plan, which reads the id from before the apply"
     );
     let plan: String = client
         .query_one("EXPLAIN SELECT a, b FROM tgt", &[])
