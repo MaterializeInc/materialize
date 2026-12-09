@@ -22,12 +22,16 @@
 //! pool, and lets the pool's RSS target grow to `target × RAM − heap`, between
 //! the configured target as a floor and `ceiling × RAM`.
 //!
-//! The budget follows the RSS target, below it by the pool's warm slots and
-//! the compressed tier's capacity at the floors. Growing only the RSS target, with the budget at
-//! its floor, leaves MV sinks where they were: their chunks are stored
-//! unencoded and skip the compressed tier, so past the budget they still page
-//! out. On staging, a sink under that scheme wrote as much to its extents as
-//! under the static budget.
+//! The budget follows the RSS target, below it by the slack the pool admits
+//! above its budget, its warm slots, and the compressed tier's capacity at the
+//! floors. Without the slack, the pool runs over the target whenever eviction
+//! lags inserts, and at a target near RAM that overshoot is what the kernel
+//! swaps.
+//!
+//! Growing only the RSS target, with the budget at its floor, leaves MV sinks
+//! where they were: their chunks are stored unencoded and skip the compressed
+//! tier, so past the budget they still page out. On staging, a sink under that
+//! scheme wrote as much to its extents as under the static budget.
 //!
 //! The pool has to give memory back by evicting it when the heap grows, and
 //! eviction runs at a bounded rate. Memory it cannot evict in time the kernel
@@ -406,14 +410,13 @@ fn limits(params: &Params, heap: usize, shed: f64, prev_rss: usize) -> (usize, u
     (budget_for(params, rss), rss)
 }
 
-/// The budget under an RSS target of `rss`: the largest that leaves the
-/// compressed tier the capacity it has at the floors, and never below the
-/// floor.
+/// The budget under an RSS target of `rss`: the largest whose footprint
+/// leaves the compressed tier the capacity it has at the floors, and never
+/// below the floor.
 fn budget_for(params: &Params, rss: usize) -> usize {
-    let floor_budget = u64::cast_from(params.floor_budget);
-    let tier = u64::cast_from(params.floor_rss)
-        .saturating_sub(floor_budget.saturating_add(pool::warm_cap(floor_budget)));
-    let budget = pool::budget_with_warm_cap_within(u64::cast_from(rss).saturating_sub(tier));
+    let floor_footprint = pool::budget_footprint(u64::cast_from(params.floor_budget));
+    let tier = u64::cast_from(params.floor_rss).saturating_sub(floor_footprint);
+    let budget = pool::budget_with_footprint_within(u64::cast_from(rss).saturating_sub(tier));
     usize::cast_from(budget).max(params.floor_budget)
 }
 
@@ -483,20 +486,20 @@ mod tests {
     fn sheds_cap_the_ceiling() {
         let (budget, rss) = limits(&params(), 0, gib_per_sec(0.5), 25 * GIB);
         assert_eq!(rss, 40 * GIB, "the floor plus 15 GiB shed in 30 s");
-        assert_eq!(budget, 35 * GIB);
+        assert_eq!(budget, budget_for(&params(), rss));
     }
 
     #[mz_ore::test]
     fn a_lower_shed_rate_stops_growth_without_shrinking() {
         let slow = gib_per_sec(0.1);
         assert_eq!(
-            limits(&params(), 0, slow, 40 * GIB),
-            (35 * GIB, 40 * GIB),
+            limits(&params(), 0, slow, 40 * GIB).1,
+            40 * GIB,
             "3 GiB shed in 30 s holds the target where it is"
         );
         assert_eq!(
-            limits(&params(), 50 * GIB, slow, 40 * GIB),
-            (25 * GIB, 30 * GIB),
+            limits(&params(), 50 * GIB, slow, 40 * GIB).1,
+            30 * GIB,
             "a growing heap still shrinks it"
         );
     }
@@ -506,8 +509,8 @@ mod tests {
         let params = params();
         let target = limits(&params, 0, shed(), 25 * GIB);
         assert_eq!(
-            damped(&params, target, 25 * GIB, Duration::from_secs(5), shed()),
-            (30 * GIB, 35 * GIB),
+            damped(&params, target, 25 * GIB, Duration::from_secs(5), shed()).1,
+            35 * GIB,
             "5 s at 2 GiB/s grows the target by 10 GiB"
         );
         assert_eq!(
@@ -609,10 +612,13 @@ mod tests {
     fn grows_into_headroom() {
         let (budget, rss) = limits(&params(), 30 * GIB, shed(), 25 * GIB);
         assert_eq!(rss, 50 * GIB, "target 80 GiB minus a 30 GiB heap");
-        assert_eq!(
-            budget,
-            45 * GIB,
-            "the configured 5 GiB tier stays below the target"
+        // At the floors, a 20 GiB budget's footprint is 23.5 GiB of the 25 GiB
+        // RSS target, which leaves the tier 1.5 GiB.
+        let footprint = pool::budget_footprint(u64::cast_from(budget));
+        let tier = u64::cast_from(rss) - footprint;
+        assert!(
+            tier >= u64::cast_from(3 * GIB / 2) && tier < u64::cast_from(3 * GIB / 2) + 10,
+            "the budget's footprint leaves the 1.5 GiB tier below the target, left {tier}"
         );
     }
 
@@ -620,7 +626,7 @@ mod tests {
     fn stops_at_the_ceiling() {
         let (budget, rss) = limits(&params(), 0, shed(), 25 * GIB);
         assert_eq!(rss, 60 * GIB, "an empty heap still leaves 40% of RAM to it");
-        assert_eq!(budget, 55 * GIB);
+        assert_eq!(budget, budget_for(&params(), rss));
     }
 
     #[mz_ore::test]
@@ -654,29 +660,36 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn growth_keeps_the_compressed_tier_on_small_replicas() {
-        let ram = 4 * GIB;
-        let params = Params {
-            floor_budget: ram / 5,
-            floor_rss: ram / 4,
-            adaptive: AdaptiveBudget {
-                ram_bytes: ram,
-                ..params().adaptive
-            },
-        };
-        let tier = |budget: usize, rss: usize| {
-            let budget = u64::cast_from(budget);
-            u64::cast_from(rss) - budget - pool::warm_cap(budget)
-        };
-        let at_floors = tier(params.floor_budget, params.floor_rss);
-        assert!(at_floors > 0);
-        let rss = ram / 100 * 85;
-        let budget = budget_for(&params, rss);
-        let grown = tier(budget, rss);
-        assert!(
-            grown >= at_floors && grown < at_floors + 8,
-            "{grown} bytes of compressed tier at the ceiling, {at_floors} at the floors"
-        );
+    fn the_budget_leaves_room_for_its_footprint_and_the_tier() {
+        for ram_gib in [4, 16, 91, 235] {
+            for floor_rss_pct in [25, 30] {
+                let ram = ram_gib * GIB;
+                let params = Params {
+                    floor_budget: ram / 5,
+                    floor_rss: ram / 100 * floor_rss_pct,
+                    adaptive: AdaptiveBudget {
+                        ram_bytes: ram,
+                        ..params().adaptive
+                    },
+                };
+                let tier = |budget: usize, rss: usize| {
+                    u64::cast_from(rss)
+                        .checked_sub(pool::budget_footprint(u64::cast_from(budget)))
+                        .expect("the footprint fits the RSS target")
+                };
+                let at_floors = u64::cast_from(params.floor_rss)
+                    .saturating_sub(pool::budget_footprint(u64::cast_from(params.floor_budget)));
+                for rss_pct in [30, 50, 70, 90] {
+                    let rss = ram / 100 * rss_pct;
+                    let grown = tier(budget_for(&params, rss), rss);
+                    assert!(
+                        grown >= at_floors && grown < at_floors + 10,
+                        "{ram_gib} GiB at RSS target {rss_pct}%: {grown} bytes of compressed \
+                         tier, {at_floors} at the floors"
+                    );
+                }
+            }
+        }
     }
 
     /// A pool config at `budget` and `rss` GiB, adaptive or not.

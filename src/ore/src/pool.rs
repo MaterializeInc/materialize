@@ -260,22 +260,31 @@ fn insert_slack(budget: u64) -> u64 {
 /// The most bytes warm free slots may hold under `budget`: an eighth of it,
 /// clamped at 1 GiB. The fraction sizes fault amortization at small budgets;
 /// the clamp keeps large budgets from parking gigabytes of idle warm slots no
-/// fault rate could justify. The RSS target holds the warm slots, so they
-/// take their share of the gap above the budget before the compressed tier.
-pub fn warm_cap(budget: u64) -> u64 {
+/// fault rate could justify.
+fn warm_cap(budget: u64) -> u64 {
     (budget / 8).min(WARM_CAP_MAX)
 }
 
 const WARM_CAP_MAX: u64 = 1 << 30;
 
-/// The largest budget that, with its [`warm_cap`], fits in `bytes`.
-pub fn budget_with_warm_cap_within(bytes: u64) -> u64 {
-    // Below the clamp, a budget of 8k + j bytes, j < 8, has a warm cap of k.
-    if bytes <= 9 * WARM_CAP_MAX {
-        let k = bytes / 9;
-        8 * k + (bytes - 9 * k).min(7)
+/// The most bytes the pool's slots hold under `budget`: the budget, the
+/// [`insert_slack`] above it, and the warm cap. The RSS target holds all three
+/// ahead of the compressed tier, whose capacity is what remains.
+pub fn budget_footprint(budget: u64) -> u64 {
+    budget + insert_slack(budget) + warm_cap(budget)
+}
+
+/// The largest budget whose [`budget_footprint`] fits in `bytes`.
+pub fn budget_with_footprint_within(bytes: u64) -> u64 {
+    // A budget of 8k + j bytes, j < 8, has a slack of k and, below the warm
+    // cap's clamp, a warm cap of k.
+    if bytes <= 10 * WARM_CAP_MAX {
+        let k = bytes / 10;
+        8 * k + (bytes - 10 * k).min(7)
     } else {
-        bytes - WARM_CAP_MAX
+        let rest = bytes - WARM_CAP_MAX;
+        let k = rest / 9;
+        8 * k + (rest - 9 * k).min(7)
     }
 }
 
@@ -5269,7 +5278,7 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn budget_with_warm_cap_within_is_the_largest_that_fits() {
+    fn budget_with_footprint_within_is_the_largest_that_fits() {
         let gib = 1_u64 << 30;
         let edges = [
             0,
@@ -5277,21 +5286,23 @@ mod tests {
             7,
             8,
             9,
-            17,
-            18,
+            10,
+            19,
+            20,
             100 << 20,
-            9 * gib - 1,
-            9 * gib,
-            9 * gib + 1,
+            10 * gib - 1,
+            10 * gib,
+            10 * gib + 1,
+            10 * gib + 9,
         ];
         for bytes in edges.into_iter().chain((0..2_000).map(|i| i * 7_919_993)) {
-            let budget = budget_with_warm_cap_within(bytes);
+            let budget = budget_with_footprint_within(bytes);
             assert!(
-                budget + warm_cap(budget) <= bytes,
+                budget_footprint(budget) <= bytes,
                 "{budget} overfills {bytes}"
             );
             assert!(
-                budget + 1 + warm_cap(budget + 1) > bytes,
+                budget_footprint(budget + 1) > bytes,
                 "{} also fits in {bytes}",
                 budget + 1
             );
