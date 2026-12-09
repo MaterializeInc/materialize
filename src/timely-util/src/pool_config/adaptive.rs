@@ -205,7 +205,7 @@ fn run() {
             &params,
             heap,
             stats.spill_evicted_bytes,
-            stats.spill_threads > 0 && stats.spill_in_flight >= stats.spill_threads,
+            stats.spill_threads > 0 && stats.spill_evictions_in_flight >= stats.spill_threads,
             Instant::now(),
         );
         SHED_BYTES_PER_SEC.store(
@@ -274,10 +274,12 @@ fn apply(pool: &Pool, budget: usize, rss_target: usize) {
 /// which the spill threads were saturated.
 ///
 /// Rates from other intervals measure how much there was to evict, not how
-/// fast the pool can evict. An interval counts as saturated when the spill
-/// queue held at least one entry per thread at both of its ends. Without
-/// spill threads no interval is saturated, and the rate stays at
-/// [`DEFAULT_SHED_BYTES_PER_SEC`].
+/// fast the pool can evict. An interval counts as saturated when at least one
+/// eviction per spill thread was queued or running at both of its ends. Eager
+/// backing does not count: idle threads take it on whenever there is anything
+/// to back, so counting it would mark intervals saturated in which the
+/// threads evicted little, and the rate would fall. Without spill threads no
+/// interval is saturated, and the rate stays at [`DEFAULT_SHED_BYTES_PER_SEC`].
 ///
 /// The rate counts the uncompressed bytes the spill threads evict, which is
 /// the RAM they free. Compressed extent bytes would undercount compressible

@@ -316,6 +316,9 @@ pub struct PoolStats {
     pub spill_cancelled: u64,
     /// Entries currently queued for or being processed by spill threads.
     pub spill_in_flight: u64,
+    /// The evictions among `spill_in_flight`. The rest is eager backing,
+    /// which idle spill threads take on.
+    pub spill_evictions_in_flight: u64,
     /// Spill threads taking evictions: those spawned, or zero while
     /// evictions run inline.
     pub spill_threads: u64,
@@ -607,6 +610,8 @@ struct Spill {
     threads: AtomicU64,
     /// Queued plus currently-processing entries; `quiesce` waits on zero.
     in_flight: AtomicU64,
+    /// The evictions among `in_flight`, leaving out eager backing.
+    evictions_in_flight: AtomicU64,
     /// Lifecycle: production spill threads are immortal (the pool is a
     /// process singleton) and never set `stop`, but Miri rejects a test
     /// binary exiting with live threads, so tests stop and join them.
@@ -1199,6 +1204,11 @@ impl Pool {
             spill_scheduled: c.spill_scheduled.load(Ordering::Relaxed),
             spill_cancelled: c.spill_cancelled.load(Ordering::Relaxed),
             spill_in_flight: self.0.spill.in_flight.load(Ordering::Relaxed),
+            spill_evictions_in_flight: self
+                .0
+                .spill
+                .evictions_in_flight
+                .load(Ordering::Relaxed),
             spill_threads: if self.0.spill.enabled.load(Ordering::Relaxed) {
                 self.0.spill.threads.load(Ordering::Relaxed)
             } else {
@@ -1631,8 +1641,20 @@ impl PoolInner {
             .spill_scheduled
             .fetch_add(1, Ordering::Relaxed);
         self.spill.in_flight.fetch_add(1, Ordering::Relaxed);
+        self.spill
+            .evictions_in_flight
+            .fetch_add(1, Ordering::Relaxed);
         self.spill_queue().push_back(meta);
         self.spill.cv.notify_one();
+    }
+
+    /// Performs an eviction popped from the spill queue.
+    fn spill_evict(&self, meta: &Arc<ChunkMeta>) {
+        self.spill_process(meta, SpillKind::Evict);
+        self.spill
+            .evictions_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        self.spill.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Spill-thread main loop. The thread owns an `Arc<PoolInner>`, so the
@@ -1651,8 +1673,7 @@ impl PoolInner {
             self.spill_file_upkeep();
             let popped = self.spill_queue().pop_front();
             if let Some(meta) = popped {
-                self.spill_process(&meta, SpillKind::Evict);
-                self.spill.in_flight.fetch_sub(1, Ordering::Relaxed);
+                self.spill_evict(&meta);
                 continue;
             }
             if self.spill.eager.load(Ordering::Relaxed) && self.back_one() {
@@ -4852,6 +4873,39 @@ mod tests {
         );
         pool.set_spill_threads(0);
         assert_eq!(pool.stats().spill_threads, 0, "evictions run inline");
+        pool.join_spill_threads();
+    }
+
+    #[mz_ore::test]
+    fn evictions_in_flight_leave_out_eager_backing() {
+        let pool = test_pool(usize::MAX);
+        pool.enable_spill_without_threads();
+        let _backed = insert(&pool, &mut payload(SMALL, 1));
+        let evicted = insert(&pool, &mut payload(SMALL, 2));
+        pool.evict(&evicted);
+        let in_flight = |pool: &Pool| {
+            let stats = pool.stats();
+            (stats.spill_in_flight, stats.spill_evictions_in_flight)
+        };
+        assert_eq!(in_flight(&pool), (1, 1), "the queued eviction");
+        assert!(pool.back_step(), "backs the other chunk");
+        assert_eq!(in_flight(&pool), (1, 1));
+        assert!(pool.spill_step());
+        assert_eq!(in_flight(&pool), (0, 0));
+
+        let pool = test_pool(usize::MAX);
+        pool.set_rss_target(usize::MAX / 2);
+        pool.set_spill_threads(2);
+        pool.set_eager_backing(true);
+        let _chunks: Vec<_> = (0..64)
+            .map(|i| insert(&pool, &mut payload(SMALL, i)))
+            .collect();
+        while pool.stats().eager_backs < 64 {
+            assert_eq!(pool.stats().spill_evictions_in_flight, 0);
+            std::thread::yield_now();
+        }
+        pool.set_eager_backing(false);
+        pool.quiesce_spill();
         pool.join_spill_threads();
     }
 

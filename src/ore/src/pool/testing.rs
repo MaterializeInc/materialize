@@ -128,8 +128,7 @@ impl Pool {
         let Some(meta) = popped else {
             return false;
         };
-        self.0.spill_process(&meta, SpillKind::Evict);
-        self.0.spill.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.0.spill_evict(&meta);
         // The spill loop's trim, without its pacing, so tests observe
         // deterministic post-commit states. While the full hint is set, a
         // pass would probe the store for nothing.
