@@ -514,8 +514,8 @@ COPY ssh_known_hosts /etc/ssh/ssh_known_hosts
 # and a build that sets CFLAGS itself, such as a sanitizer build, replaces
 # them. Rust code is unaffected. _FORTIFY_SOURCE is inert below -O1, so
 # it only takes effect in the optimized profiles.
-ENV CFLAGS="-fstack-protector-strong -D_FORTIFY_SOURCE=2 $C_BRANCH_PROTECTION"
-ENV CXXFLAGS="-fstack-protector-strong -D_FORTIFY_SOURCE=2 $C_BRANCH_PROTECTION"
+ENV CFLAGS="-fstack-protector-strong -fstack-clash-protection -D_FORTIFY_SOURCE=3 $C_BRANCH_PROTECTION"
+ENV CXXFLAGS="$CFLAGS"
 ENV LDFLAGS="-fuse-ld=lld -static-libstdc++"
 ENV RUSTFLAGS="-Clink-arg=-Wl,--compress-debug-sections=zstd -Clink-arg=-Wl,-O3 -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--icf=all -Csymbol-mangling-version=v0 -Ctarget-cpu=$RUST_CPU_TARGET -Ctarget-feature=$RUST_TARGET_FEATURES --cfg=tokio_unstable"
 ENV PATH=/opt/google-cloud-sdk/bin:$PATH

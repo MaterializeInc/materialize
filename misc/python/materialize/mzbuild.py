@@ -257,6 +257,7 @@ class RepositoryDetails:
         rustflags: list[str],
         channel: str | None = None,
         extra_env: dict[str, str] = {},
+        extra_cflags: list[str] = [],
     ) -> list[str]:
         """Start a build invocation for the configured architecture."""
         return xcompile.cargo(
@@ -265,6 +266,7 @@ class RepositoryDetails:
             subcommand=subcommand,
             rustflags=rustflags,
             extra_env=extra_env,
+            extra_cflags=extra_cflags,
         )
 
     def tool(self, name: str) -> list[str]:
@@ -763,6 +765,7 @@ class CargoBuild(CargoPreImage):
             if rd.sanitizer != Sanitizer.none
             else {}
         )
+        extra_cflags: list[str] = []
 
         # clang/lld `-22` suffixes must match the LLVM version of the rustc in
         # rust-version (root Cargo.toml) and the apt.llvm.org release in
@@ -776,13 +779,12 @@ class CargoBuild(CargoPreImage):
             rustflags += [
                 "-Clinker-plugin-lto",
             ]
+            extra_cflags = ["-flto=thin"]
             extra_env = {
                 "CC": "clang-22",
                 "CXX": "clang++-22",
                 "AR": "llvm-ar-22",
                 "RANLIB": "llvm-ranlib-22",
-                "CFLAGS": "-flto=thin",
-                "CXXFLAGS": "-flto=thin",
                 # `-static-libstdc++` is unused when clang links a C program,
                 # and jemalloc's configure runs its `strerror_r` link checks
                 # with `-Werror`. Without `-Wno-unused-command-line-argument`
@@ -801,7 +803,11 @@ class CargoBuild(CargoPreImage):
             features = [*(features or []), "mz-ore/antithesis"]
 
         cargo_build = rd.build(
-            "build", channel=None, rustflags=rustflags, extra_env=extra_env
+            "build",
+            channel=None,
+            rustflags=rustflags,
+            extra_env=extra_env,
+            extra_cflags=extra_cflags,
         )
 
         packages = set()
