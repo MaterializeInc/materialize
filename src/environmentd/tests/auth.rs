@@ -4635,6 +4635,7 @@ async fn test_password_auth_alter_role() {
 
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `OPENSSL_init_ssl` on OS `linux`
+#[allow(clippy::disallowed_methods)]
 async fn test_password_auth_rehash_on_login() {
     let server = test_util::TestHarness::default()
         .with_system_parameter_default("enable_password_auth".to_string(), "true".to_string())
