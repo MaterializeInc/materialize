@@ -7,17 +7,17 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-"""Expose Materialize data products as views in an Aurora PostgreSQL gateway.
+"""Expose Materialize views in an Aurora PostgreSQL gateway.
 
-Lists the data products (indexed views and materialized views) in one
-Materialize schema that the gateway's Materialize login can read. In the
-gateway database, it imports them as foreign tables into the private schema
-mz_fdw, puts one plain view per data product in the schema context, copies
+Lists the indexed views and materialized views in one Materialize schema that
+the gateway's Materialize login can read. In the gateway database, it imports
+them as foreign tables into the private schema mz_fdw, puts one plain view
+per Materialize view in the schema context, copies
 the Materialize comments onto the views and their columns, and grants the
 read-only login SELECT on the views. The whole rebuild runs in one
 transaction, so readers never see a half-synced schema.
 
-Rerun it whenever the data products change.
+Rerun it whenever the Materialize views change.
 
 Usage:
   export MZ_URL=postgres://<user>:<password>@<host>:6875/<db>?sslmode=require
@@ -49,20 +49,32 @@ args = p.parse_args()
 database, schema = args.schema.split(".")
 
 with psycopg.connect(os.environ["MZ_URL"], autocommit=True) as mz:
+    # Unindexed views are left out: every read of one recomputes it.
     rows = mz.execute(
-        "SELECT object_name, description, schema"
-        " FROM mz_internal.mz_mcp_data_product_details"
-        " WHERE object_name LIKE %s",
-        (f'"{database}"."{schema}".%',),
+        """
+        SELECT o.name, oc.comment, c.name, cc.comment
+        FROM mz_catalog.mz_objects o
+        JOIN mz_catalog.mz_schemas s ON s.id = o.schema_id
+        JOIN mz_catalog.mz_databases d ON d.id = s.database_id
+        JOIN mz_catalog.mz_columns c ON c.id = o.id
+        LEFT JOIN mz_internal.mz_comments oc
+          ON oc.id = o.id AND oc.object_sub_id IS NULL
+        LEFT JOIN mz_internal.mz_comments cc
+          ON cc.id = o.id AND cc.object_sub_id = c.position
+        WHERE d.name = %s AND s.name = %s
+          AND (o.type = 'materialized-view' OR (o.type = 'view' AND EXISTS (
+            SELECT 1 FROM mz_catalog.mz_indexes i WHERE i.on_id = o.id)))
+          AND has_table_privilege(o.oid, 'SELECT')
+        ORDER BY o.name, c.position
+        """,
+        (database, schema),
     ).fetchall()
 
-# A view indexed on several clusters appears once per cluster.
-products = {}
-for object_name, description, json_schema in rows:
-    name = object_name.split('"."')[-1].rstrip('"')
-    products.setdefault(name, (description, json_schema["properties"]))
-if not products:
-    sys.exit(f"no data products in {args.schema} that this login can read")
+views = {}
+for name, description, column, column_comment in rows:
+    views.setdefault(name, (description, {}))[1][column] = column_comment
+if not views:
+    sys.exit(f"no indexed or materialized views in {args.schema} to read")
 
 with psycopg.connect(os.environ["GATEWAY_URL"]) as gw, gw.transaction():
     gw.execute("DROP SCHEMA IF EXISTS context CASCADE")
@@ -74,11 +86,11 @@ with psycopg.connect(os.environ["GATEWAY_URL"]) as gw, gw.transaction():
             "IMPORT FOREIGN SCHEMA {} LIMIT TO ({}) FROM SERVER {} INTO mz_fdw"
         ).format(
             sql.Identifier(schema),
-            sql.SQL(", ").join(map(sql.Identifier, sorted(products))),
+            sql.SQL(", ").join(map(sql.Identifier, sorted(views))),
             sql.Identifier(args.server),
         )
     )
-    for name, (description, columns) in sorted(products.items()):
+    for name, (description, columns) in sorted(views.items()):
         view = sql.Identifier("context", name)
         gw.execute(
             sql.SQL("CREATE VIEW {} AS SELECT * FROM {}").format(
@@ -91,12 +103,12 @@ with psycopg.connect(os.environ["GATEWAY_URL"]) as gw, gw.transaction():
                     view, sql.Literal(description)
                 )
             )
-        for column, spec in columns.items():
-            if spec.get("description"):
+        for column, comment in columns.items():
+            if comment:
                 gw.execute(
                     sql.SQL("COMMENT ON COLUMN {} IS {}").format(
                         sql.Identifier("context", name, column),
-                        sql.Literal(spec["description"]),
+                        sql.Literal(comment),
                     )
                 )
         print(f"  context.{name}: {len(columns)} columns")
@@ -105,4 +117,4 @@ with psycopg.connect(os.environ["GATEWAY_URL"]) as gw, gw.transaction():
     gw.execute(
         sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA context TO {}").format(reader)
     )
-print(f"{len(products)} views synced")
+print(f"{len(views)} views synced")

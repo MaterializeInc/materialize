@@ -77,13 +77,14 @@ The identity that asks questions needs `context:AgenticRetrieve`.
 
 ## Step 1: Prepare Materialize
 
-Put the views AWS Context should answer from in one schema, make each one a
-data product, and create a service account for the gateway to connect as. The
+Put the views AWS Context should answer from in one schema, index them, and
+create a service account for the gateway to connect as. The
 examples use the `core.public` schema and the `serving` cluster. Substitute
 your own.
 
-1. Make each view a data product: index it on the cluster that serves the
-   gateway, or make it a materialized view. Add comments. The sync script
+1. Index each view on the cluster that serves the gateway, or make it a
+   materialized view. The sync script skips unindexed views, because every
+   read of one recomputes it. Add comments. The sync script
    copies them to the gateway, and the data dictionary carries them into AWS
    Context.
 
@@ -113,9 +114,9 @@ your own.
    GRANT SELECT ON core.public.delivery_risk TO gateway_reader;
    ```
 
-   Grant `SELECT` on each data product, not on the whole schema. The sync
-   script exposes every data product the role can read, and a schema-wide
-   grant does not cover views created later.
+   Grant `SELECT` on each view, not on the whole schema. The sync script
+   exposes every indexed or materialized view the role can read, and a
+   schema-wide grant does not cover views created later.
 
 1. Create the [service
    account](/security/cloud/users-service-accounts/create-service-accounts/).
@@ -174,9 +175,9 @@ aggregates still reach Materialize.
    Materialize password.
 
 1. Run the [`sync_gateway.py`](/scripts/aws-context/sync_gateway.py) script.
-   It lists the data products in the Materialize schema that `aws_gateway`
-   can read, imports them as foreign tables, creates one view per data product
-   in `context`, copies the Materialize comments onto the views, and grants
+   It lists the indexed and materialized views in the Materialize schema that
+   `aws_gateway` can read, imports them as foreign tables, creates one view
+   per Materialize view in `context`, copies the Materialize comments onto the views, and grants
    `context_reader` `SELECT` on them.
 
    ```bash
@@ -543,7 +544,7 @@ instructions.
 
 After every deploy that adds, renames or re-comments views:
 
-1. Grant `gateway_reader` `SELECT` on any new data product.
+1. Grant `gateway_reader` `SELECT` on any new view.
 1. Rerun `sync_gateway.py`. It rebuilds the gateway's schemas in one
    transaction, so queries never see a partial set of views.
 1. Wait for Glue discovery to pick up the changes.
