@@ -2,8 +2,6 @@
 title: "AWS Context"
 description: "Let AWS Context answer questions from live Materialize data through an Aurora PostgreSQL gateway that reads Materialize with postgres_fdw."
 mermaid: true
-aliases:
-  - /developer-tools/mcp-server/mcp-agent-aws-context/
 menu:
   main:
     parent: "agent-platforms"
