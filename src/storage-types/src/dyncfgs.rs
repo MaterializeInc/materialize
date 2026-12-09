@@ -86,7 +86,7 @@ pub const FRESHNESS_HISTOGRAM_FLUSH_INTERVAL: Config<Duration> = Config::new(
 
 pub const FRESHNESS_HISTOGRAM_MINUTE_RETENTION_INTERVAL: Config<Duration> = Config::new(
     "freshness_histogram_minute_retention_interval",
-    Duration::from_secs(24 * 60 * 60),
+    Duration::from_secs(10 * 24 * 60 * 60),
     "How long to keep a per-minute freshness histogram after its minute ends.",
     ParameterScope::Environment,
 );

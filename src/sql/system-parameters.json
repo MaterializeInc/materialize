@@ -1915,7 +1915,7 @@
     {
       "name": "freshness_histogram_minute_retention_interval",
       "typeName": "duration",
-      "default": "1 d",
+      "default": "10 d",
       "description": "How long to keep a per-minute freshness histogram after its minute ends.",
       "scope": "environment",
       "userVisible": false,
