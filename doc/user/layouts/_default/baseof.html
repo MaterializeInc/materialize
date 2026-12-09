@@ -51,7 +51,7 @@ Apache License, Version 2.0. */}}
       {{ partial "sidebar.html" . }}
 
       <main
-        class="content {{ if .Params.make_table_row_headers_searchable }} docsearch_index_table_headers {{ end }}"
+        class="content {{ if .IsHome }}content--home{{ end }} {{ if .Params.make_table_row_headers_searchable }} docsearch_index_table_headers {{ end }}"
       >
         <button class="show-topics" aria-label="Open the topics sidebar">
           <svg

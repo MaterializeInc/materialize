@@ -118,7 +118,12 @@ include!(concat!(env!("OUT_DIR"), "/mz_repr.row.rs"));
 /// avoids the allocations involved in `Row::new()`.
 #[derive(Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Row {
+    #[serde(serialize_with = "serialize_row_data")]
     data: CompactBytes,
+}
+
+fn serialize_row_data<S: serde::Serializer>(data: &CompactBytes, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_bytes(data.as_slice())
 }
 
 impl Row {

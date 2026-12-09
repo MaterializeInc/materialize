@@ -10,6 +10,11 @@ rows:
     environmentd version: v26.54
     Release date: "2026-12-11"
     Notes: "See [v26.54 release notes](/releases/#v26540)"
+  - Materialize Operator: v26.53
+    orchestratord version: v26.53
+    environmentd version: v26.53
+    Release date: "2026-12-04"
+    Notes: "See [v26.53 release notes](/releases/#v26530)"
   - Materialize Operator: v26.52
     orchestratord version: v26.52
     environmentd version: v26.52

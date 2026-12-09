@@ -177,7 +177,7 @@ CREATE SOURCE avro_source
   FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION csr_connection;
 ```
 
-**Using AWS Glue Schema Registry** {{< private-preview-inline />}}
+**Using AWS Glue Schema Registry**
 
 ```mzsql
 CREATE SOURCE avro_source

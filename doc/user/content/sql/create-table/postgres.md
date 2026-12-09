@@ -37,6 +37,12 @@ use within a [transaction block](/sql/begin/#ddl-only-transactions).
 
 {{% include-headless "/headless/create-table-from-source-snapshotting" %}}
 
+{{< note >}}
+
+{{% include-headless "/headless/concurrent-snapshotting-note" %}}
+
+{{< /note >}}
+
 ### Supported data types
 
 {{% include-from-yaml data="postgres_source_details" name="postgres-supported-types" %}}

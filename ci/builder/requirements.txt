@@ -44,7 +44,7 @@ authlib==1.9.10
     # via confluent-kafka
 babel==2.19.0
     # via jupyterlab-server
-bcrypt==5.0.0
+bcrypt==5.1.0
     # via paramiko
 beautifulsoup4==4.15.0
     # via nbconvert
@@ -54,11 +54,11 @@ black==26.10.1
     #   jupyter-black
 bleach==6.4.0
     # via nbconvert
-boto3==1.44.2
+boto3==1.44.19
     # via -r requirements.in
-boto3-stubs==1.44.2
+boto3-stubs==1.44.19
     # via -r requirements.in
-botocore==1.44.13
+botocore==1.44.19
     # via
     #   boto3
     #   ec2instanceconnectcli
@@ -67,7 +67,7 @@ botocore-stubs==1.43.126
     # via boto3-stubs
 build==1.6.1
     # via -r requirements.in
-cachetools==8.0.3
+cachetools==8.0.5
     # via confluent-kafka
 certifi==2026.11.20
     # via
@@ -104,7 +104,7 @@ confluent-kafka==2.16.2
     # via -r requirements.in
 contourpy==1.4.0
     # via matplotlib
-cryptography==50.0.2
+cryptography==51.0.0
     # via
     #   -r requirements.in
     #   authlib
@@ -120,7 +120,7 @@ defusedxml==0.7.1
     # via nbconvert
 docker==7.2.0
     # via -r requirements.in
-docutils==0.23
+docutils==0.23.1
     # via readme-renderer
 durationpy==0.12
     # via kubernetes
@@ -128,7 +128,7 @@ ec2instanceconnectcli==1.0.3
     # via -r requirements.in
 executing==2.3.0
     # via stack-data
-fastavro==1.13.1
+fastavro==1.14.0
     # via -r requirements.in
 fastjsonschema==2.22.3
     # via nbformat
@@ -148,11 +148,11 @@ hatchling==1.33.0
     # via -r requirements.in
 httpcore==1.0.9
     # via httpx
-httpcore2==2.16.2 ; sys_platform != 'emscripten'
+httpcore2==2.17.0 ; sys_platform != 'emscripten'
     # via httpx2
 httpx==0.29.0
     # via jupyterlab
-httpx2==2.16.2
+httpx2==2.17.0
     # via confluent-kafka
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
     # via httpx2
@@ -281,7 +281,7 @@ launchdarkly-api==26.2.0
     # via -r requirements.in
 markdown-it-py==4.3.0
     # via rich
-markdown2==2.5.5
+markdown2==2.5.6
     # via pdoc
 markupsafe==3.0.4
     # via
@@ -313,21 +313,21 @@ multidict==7.2.1
     # via
     #   aiohttp
     #   yarl
-mypy-boto3-ec2==1.44.8
+mypy-boto3-ec2==1.44.16
     # via boto3-stubs
-mypy-boto3-iam==1.44.7
+mypy-boto3-iam==1.44.17
     # via boto3-stubs
 mypy-boto3-kinesis==1.44.5
     # via boto3-stubs
-mypy-boto3-s3==1.44.6
+mypy-boto3-s3==1.44.14
     # via boto3-stubs
-mypy-boto3-s3tables==1.44.7
+mypy-boto3-s3tables==1.44.14
     # via boto3-stubs
 mypy-boto3-sqs==1.44.0
     # via boto3-stubs
 mypy-boto3-ssm==1.44.8
     # via boto3-stubs
-mypy-boto3-sts==1.44.7
+mypy-boto3-sts==1.44.17
     # via boto3-stubs
 mypy-extensions==1.2.0
     # via black
@@ -384,11 +384,11 @@ packaging==26.4
     #   nbconvert
     #   pytest
     #   twine
-pandas==3.1.1
+pandas==3.1.2
     # via
     #   -r requirements.in
     #   matplotlib-stubs
-pandas-stubs==3.1.0.261029
+pandas-stubs==3.1.2.261202
     # via -r requirements.in
 pandocfilters==1.5.1
     # via nbconvert
@@ -407,7 +407,7 @@ pdoc==16.0.0
     # via -r requirements.in
 pexpect==4.9.0 ; sys_platform != 'emscripten' and sys_platform != 'win32'
     # via ipython
-pg8000==1.31.6
+pg8000==1.31.7
     # via -r requirements.in
 pillow==13.0.0
     # via
@@ -453,7 +453,7 @@ pyarrow-stubs==20.0.0.20260819
     # via -r requirements.in
 pycparser==3.12 ; implementation_name != 'PyPy'
     # via cffi
-pycryptodome==4.6.0
+pycryptodome==4.7.0
     # via minio
 pydantic==2.14.4
     # via
@@ -582,14 +582,14 @@ semver==3.2.0
     # via -r requirements.in
 send2trash==2.2.0
     # via jupyter-server
-shtab==1.13.0
+shtab==1.14.0
     # via -r requirements.in
 six==1.17.0
     # via
     #   junit-xml
     #   python-dateutil
     #   rfc3339-validator
-soupsieve==4.1.3
+soupsieve==4.1.4
     # via beautifulsoup4
 sqlparse==0.6.1
     # via -r requirements.in
@@ -640,7 +640,7 @@ twine==7.0.0
     # via -r requirements.in
 ty==1.0.0
     # via -r requirements.in
-types-markdown==3.11.3.20261122
+types-markdown==3.11.4.20261128
     # via -r requirements.in
 types-prettytable==3.4.2.6
     # via -r requirements.in

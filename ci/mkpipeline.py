@@ -22,10 +22,12 @@ pipeline.template.yml and the docstring on `trim_tests_pipeline` below.
 """
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import os
 import re
+import subprocess
 import sys
 import threading
 import traceback
@@ -198,17 +200,17 @@ def nightly_steps_with_changed_tests() -> list[str]:
     template = "ci/nightly/pipeline.template.yml"
     repo = mzbuild.Repository(Path("."))
     with open(template) as f:
-        # Left out: steps limited to opted-in branches, disabled steps, and
-        # steps using shared external resources or real AWS resources, which a
-        # cancelled build can leak.
+        # Left out: disabled steps and steps limited to main and release
+        # branches, such as the paid Antithesis run. A step that a branch name
+        # opts into, such as with `*terraform*`, is opted into by a change to
+        # its test code too.
         candidates = {
             step["id"]: step
             for step in steps(yaml.safe_load(f))
             if "id" in step
-            and not {"branches", "skip", "concurrency_group"} & step.keys()
-            and not any(
-                "./ci/plugins/scratch-aws-access" in plugin
-                for plugin in step.get("plugins", [])
+            and "skip" not in step
+            and not (
+                "branches" in step and set(step["branches"].split()) <= {"main", "v*.*"}
             )
         }
     compositions = {
@@ -286,6 +288,20 @@ def enable_nightly_for_changed_tests(
             env["CI_PRIORITY"] = str(priority)
 
 
+def use_internal_pipelines(pipeline: Any) -> None:
+    """Point the trigger steps at the `-internal` pipelines, since the others
+    check out the public repository, which lacks the internal commits."""
+    for step in steps(pipeline):
+        if "trigger" not in step:
+            continue
+        # Deploy pipelines publish publicly, for example the Console to Vercel,
+        # the website, and packages to PyPI and npm.
+        if step["trigger"].startswith("deploy"):
+            step["skip"] = "Not deployed from the internal repository"
+        else:
+            step["trigger"] += "-internal"
+
+
 def annotate(style: str, context: str, markdown: str) -> None:
     """Post a Buildkite annotation. Best-effort: a failure here must not break
     pipeline generation."""
@@ -349,7 +365,24 @@ so it is executed.""",
 
     if not args.dry_run:
         # Before any step that installs or builds the dependencies it checks.
-        spawn.runv([str(Path(__file__).parent / "lint-malicious-deps.sh")])
+        scan, log = "ci/lint-malicious-deps.sh", "lint-malicious-deps.log"
+        result = subprocess.run([scan], stderr=subprocess.PIPE, text=True)
+        sys.stderr.write(result.stderr)
+        status = result.returncode
+        flagged = re.findall(r"^malicious package: .*", result.stderr, re.M)
+        # Records findings for the CI ledger. Exit status 1 is a completed scan
+        # with findings. ci-annotate-errors imports ci-builder's PyPI packages,
+        # so it runs only when the scan cleared them. add_build_job asserts
+        # STEP_START_TIMESTAMP_WITH_TZ.
+        if status == 1 and flagged and not any(" PyPI " in f for f in flagged):
+            Path(log).write_text(result.stderr)
+            env = dict(os.environ, STEP_START_TIMESTAMP_WITH_TZ=str(datetime.now(UTC)))
+            flags = [f"--test-cmd={scan}", f"--test-result={status}", log]
+            # It makes network requests without timeouts.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(["bin/ci-annotate-errors", *flags], env=env, timeout=300)
+        if status:
+            return status
         ci_trigger_thread = threading.Thread(target=post_ci_trigger_status, daemon=True)
         ci_trigger_thread.start()
 
@@ -367,6 +400,9 @@ so it is executed.""",
         for step in steps(pipeline):
             if step.get("id") == "deploy-malware-scan":
                 step["skip"] = True
+
+    if git.get_github_repo().lower() != git.DEFAULT_GITHUB_REPO.lower():
+        use_internal_pipelines(pipeline)
 
     lto = (
         pipeline.get("env", {}).get("CI_LTO", 0) == 1
@@ -433,8 +469,6 @@ so it is executed.""",
         and not args.coverage
         and args.sanitizer == Sanitizer.none
         and not {"ci-no-build", "ci-no-test", "ci-no-nightly"} & pr_labels
-        # The trigger targets this repository's Nightly pipeline.
-        and git.get_github_repo().lower() == git.DEFAULT_GITHUB_REPO.lower()
     ):
         nightly_selection = nightly_steps_with_changed_tests()
     if nightly_selection:
@@ -1226,6 +1260,10 @@ def trim_test_selection_name(pipeline: Any, steps_to_run: set[str]) -> None:
             and not step.get("async")
         ):
             step["skip"] = True
+        elif ident in steps_to_run:
+            # A selected step runs on any branch, including the `-auto` branch
+            # of a PR's Nightly build.
+            step.pop("branches", None)
 
 
 def skip_all_steps(pipeline: Any) -> None:
@@ -1449,11 +1487,12 @@ def add_cargo_test_dependency(
     """Cargo Test normally doesn't have to wait for the build to complete, but it requires a few images (debian-base, postgres), which are rarely changed. So only add a dependency when those images are not on Dockerhub yet."""
     if pipeline_name not in ("test", "nightly"):
         return
-    if ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test":
-        for step in steps(pipeline):
-            if step.get("id") == "cargo-test":
-                step["depends_on"] = "build-x86_64"
-        return
+
+    # cargo-test builds clusterd itself when its image isn't there yet, so on
+    # PRs don't wait for the build just for clusterd.
+    skip_clusterd = (
+        ui.env_is_truthy("BUILDKITE_PULL_REQUEST") and pipeline_name == "test"
+    )
 
     repo = mzbuild.Repository(
         Path("."),
@@ -1462,8 +1501,13 @@ def add_cargo_test_dependency(
         coverage=coverage,
         sanitizer=sanitizer,
     )
-    composition = Composition(repo, name="cargo-test")
-    deps = composition.dependencies
+    composition = Composition(repo, name="cargo-test", munge_services=False)
+    deps = repo.resolve_dependencies(
+        repo.images[config["mzbuild"]]
+        for config in composition.compose["services"].values()
+        if "mzbuild" in config
+        and not (skip_clusterd and config["mzbuild"] == "clusterd")
+    )
     if deps.check():
         # We already have the dependencies available, no need to add a build dependency
         return

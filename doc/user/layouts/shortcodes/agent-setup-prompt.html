@@ -1,0 +1,62 @@
+{{- /*
+  A "copy prompt" box that points a coding agent at a Markdown file to follow,
+  so the instructions live in that file, not in the prompt.
+
+  Parameters (all optional):
+    task  the sentence before "Fetch <url>". Defaults to the home page's.
+    then  a sentence after "and follow it."
+    self  "true" points at this page's Markdown rendition instead of
+          static/prompts/agent-setup.md.
+
+  Usage:
+    {{< agent-setup-prompt >}}
+    {{< agent-setup-prompt self="true" task="Build X." then="Ask me Y." >}}
+*/ -}}
+{{- $p := partial "agent-prompt.html" . -}}
+<div class="agent-prompt">
+  <div class="agent-prompt__header">
+    <span class="agent-prompt__label">Agent prompt</span>
+    <button type="button" class="agent-prompt__copy" aria-live="polite">
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+      <span class="agent-prompt__copy-label">Copy prompt</span>
+    </button>
+  </div>
+  <div class="agent-prompt__panel">
+    <pre><code>{{ $p.task }} Fetch <a href="{{ $p.url }}">{{ $p.url }}</a> and follow it.{{ with $p.then }} {{ . }}{{ end }}</code></pre>
+  </div>
+</div>
+<script>
+  (function () {
+    const root = document.currentScript.previousElementSibling;
+    const copy = root.querySelector(".agent-prompt__copy");
+    const label = copy.querySelector(".agent-prompt__copy-label");
+
+    const flash = (text, copied) => {
+      copy.classList.toggle("copied", copied);
+      label.textContent = text;
+      setTimeout(() => {
+        copy.classList.remove("copied");
+        label.textContent = "Copy prompt";
+      }, 2500);
+    };
+
+    copy.addEventListener("click", () => {
+      const code = root.querySelector("code");
+      // navigator.clipboard is undefined outside a secure context, and the
+      // write can be refused. Either way, select the prompt to copy by hand.
+      const write = navigator.clipboard
+        ? navigator.clipboard.writeText(code.textContent.trim())
+        : Promise.reject();
+      write.then(
+        () => {
+          flash("Copied", true);
+          window.analytics && window.analytics.track("Agent Prompt Copied");
+        },
+        () => {
+          window.getSelection().selectAllChildren(code);
+          flash("Copy failed, prompt selected", false);
+        },
+      );
+    });
+  })();
+</script>

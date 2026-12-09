@@ -1,0 +1,49 @@
+# Customer proof for the "Why Materialize" section of the docs home page.
+# Every figure comes from proof/stats.md in the product marketing repo, and
+# every quote is verbatim from the published case study at `url`.
+
+bilt:
+  customer: Bilt Rewards
+  url: https://materialize.com/customer-stories/bilt/
+  stats:
+    - label: End-to-end freshness
+      before: about an hour
+      after: "~1 s"
+    - label: Query latency
+      before: up to 2 s
+      after: "<10 ms"
+  quote: >-
+    We can control the world in SQL, using familiar technologies like dbt. We
+    can have sub-second freshness rather than an hour. And we can have query
+    latencies in single-digit milliseconds.
+  attribution: James Dorado, VP of Data, Bilt Rewards
+
+vontive:
+  customer: Vontive
+  url: https://materialize.com/customer-stories/vontive/
+  stats:
+    - label: Loan eligibility check
+      before: 27 s
+      after: 0.5 s
+  # Story text, not a quote. It sits above the quote, without quotation marks.
+  summary: >-
+    With strong consistency, the results always match the input data, so
+    Vontive can always make accurate loan decisions.
+  quote: >-
+    Our success was pretty head-spinning. It didn't take long to set up
+    Materialize, and once we did, we saw loan determination times drop to half
+    a second.
+  attribution: Wolf Rendall, Director of Data Products, Vontive
+
+zepz:
+  customer: Zepz
+  url: https://materialize.com/customer-stories/zepz/
+  stats:
+    - label: Time to test a new fraud feature
+      before: weeks or months
+      after: 1 to 2 days
+  quote: >-
+    We had been debating one new fraud signal for three months and getting
+    nowhere. Now I go to the data directly, build the feature, and test it the
+    same day.
+  attribution: Anson Yu, Director of Engineering, Zepz

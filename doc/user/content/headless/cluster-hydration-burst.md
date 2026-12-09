@@ -1,10 +1,6 @@
 ---
 headless: true
 ---
-{{% public-preview %}}
-Cluster autoscaling
-{{% /public-preview %}}
-
 When you create an index, materialized view, or Kafka upsert source, or when a
 cluster restarts, the cluster must
 [hydrate](/fundamentals/concepts/hydration/) the affected

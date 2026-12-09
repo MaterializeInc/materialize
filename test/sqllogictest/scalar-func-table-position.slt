@@ -125,6 +125,72 @@ SELECT lat_mod FROM mod(3,4), LATERAL (SELECT mod AS lat_mod) lat;
 ----
 3
 
+# SQL-926: mod binds x from the preceding FROM item in the same query.
+query II
+SELECT x, (SELECT r FROM (VALUES (5)) AS inner_t(x), mod(x, 2) AS r)
+FROM (VALUES (4)) AS outer_t(x);
+----
+4
+1
+
+# SQL-924: catalog-only functions on the right side of a join.
+query II
+SELECT * FROM (VALUES (5)) AS t(x) CROSS JOIN mod(x, 2);
+----
+5
+1
+
+query II
+SELECT * FROM (VALUES (5)) AS t(x) JOIN mod(x, 2) AS r ON r = 1;
+----
+5
+1
+
+query II
+SELECT * FROM (VALUES (5)) AS t(x) LEFT JOIN mod(x, 2) AS r ON r = 0;
+----
+5
+NULL
+
+query II
+SELECT * FROM (VALUES (5)) AS t(x) RIGHT JOIN mod(7, 2) AS r ON true;
+----
+5
+1
+
+query II
+SELECT * FROM (VALUES (5)) AS t(x) FULL JOIN mod(7, 2) AS r ON true;
+----
+5
+1
+
+query error column "x" cannot be referenced from this part of the query: the combining JOIN type must be INNER or LEFT for a LATERAL reference
+SELECT * FROM (VALUES (5)) AS t(x) RIGHT JOIN mod(x, 2) AS r ON true;
+
+query error aggregate functions are not supported in functions in FROM
+SELECT * FROM (VALUES (5)) AS t(x) CROSS JOIN avg(x);
+
+# Catalog-only functions in ROWS FROM.
+query I
+SELECT * FROM ROWS FROM (mod(5, 2));
+----
+1
+
+query II
+SELECT * FROM (VALUES (5)) AS t(x), ROWS FROM (mod(x, 2)) AS r;
+----
+5
+1
+
+query error mod in ROWS FROM with multiple functions not yet supported
+SELECT * FROM ROWS FROM (mod(5, 2), generate_series(1, 2));
+
+query error aggregate functions are not supported in functions in FROM
+SELECT * FROM ROWS FROM (avg(4));
+
+query error aggregate functions are not supported in functions in FROM
+SELECT * FROM ROWS FROM (avg(4), generate_series(1, 2));
+
 # Aliases
 query I colnames
 SELECT x FROM mod(3,4) AS x;

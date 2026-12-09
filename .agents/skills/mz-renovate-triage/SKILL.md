@@ -6,8 +6,9 @@ description: >
   changes that touch our code, renamed config, dev scripts, Node and browser
   support), and post one verdict comment per PR. Trigger: "triage the renovate
   PRs", "are the dependency PRs safe to merge", "check this renovate PR", a
-  renovate[bot] PR link, or the scheduled Renovate triage routine. When doing a
-  major upgrade by hand, read lessons.md for what past upgrades needed.
+  materialize-renovate[bot] PR link, or the scheduled Renovate triage routine.
+  When doing a major upgrade by hand, read lessons.md for what past upgrades
+  needed.
 argument-hint: [pr-number]
 allowed-tools: [Bash, Read, Grep, Glob, WebFetch]
 ---

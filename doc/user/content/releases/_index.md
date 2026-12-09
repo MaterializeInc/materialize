@@ -61,6 +61,51 @@ The `Materialize` resource now takes an `additionalTrustBundle` field, which poi
 - The `query_system_catalog` MCP tool now binds every object name in a statement, including in `SHOW` and `EXPLAIN`, to a system catalog object, so it can no longer reach user objects; use the `query` tool for those.
 - Fixed the Materialize Emulator refusing to start after a crash shortly after its first start, which could leave its environment ID file empty.
 
+## v26.53.0
+*Released to Materialize Cloud: 2026-12-03* <br>
+*Released to Materialize Self-Managed: 2026-12-04* <br>
+
+### Better freshness when adding tables to PostgreSQL and MySQL sources {#v26.53-add-table-freshness}
+
+Better freshness when adding tables to [PostgreSQL](#v26.47-postgres-add-table-freshness) and [MySQL](#v26.51-mysql-add-table-freshness) sources is now generally available on Materialize Cloud. It will be available on Materialize Self-Managed next week.
+
+When you add a table to a PostgreSQL or MySQL source, with `CREATE TABLE ... FROM SOURCE`, Materialize can now snapshot the new table while reading the replication stream or binlog. This means that existing tables continue making progress during the snapshot. Previously, if you added a new table, progress on existing tables would be halted until the new table's snapshot finished.
+
+The snapshot and the replication stream now run at the same time on the same replica. On a single-worker replica (`25cc` or `50cc`), existing tables still fall behind during the snapshot. Before adding a table, use a source cluster size of `100cc` or larger, or temporarily resize it up for the snapshot.
+
+### Write user-defined functions using `jq()` {#v26.53-jq-function}
+
+{{< private-preview />}}
+
+You can now write user-defined functions with [`jq`](/sql/functions/jq/), which applies a [jq program](https://jqlang.org/manual/) to a `jsonb` value and returns `jsonb`. In SQL, per-row logic such as sorting, filtering, or deduplicating a list means unnesting the list, aggregating it back, and joining it to the original row, which keeps several arrangements in memory. `jq` does the same work in a single step with no extra state, which can significantly reduce memory usage. In real-world usage, replacing a recursive SQL implementation with `jq` cut memory usage from 44.75 GB to 5.87 GB, an 87% reduction. It also cut hydration time by 30% and hydration CPU by about 13%, with no change to steady-state CPU.
+
+jq programs have no evaluation limit, so test a program with ad hoc `SELECT` queries before using it in an index or a materialized view. To get started, see [Write functions with jq](/transform-data/user-defined-functions/jq/).
+
+### Improvements {#v26.53-improvements}
+- **Iceberg sinks, cluster autoscaling, AWS Glue Schema Registry, and excluding upstream constraints are generally available**: [Iceberg sinks](/sql/create-sink/iceberg/) and [Iceberg catalog connections](/sql/create-connection/#iceberg-catalog) (except GCP BigLake, which remains in private preview), [cluster autoscaling](/clusters/autoscaling/), [AWS Glue Schema Registry connections](/sql/create-connection/#aws-glue-schema-registry), and the `EXCLUDE CONSTRAINTS`, `EXCLUDE ALL CONSTRAINTS`, and `EXCLUDE ALL NOT NULL CONSTRAINTS` options for [handling an upstream constraint drop](/ingest-data/postgres/source-versioning/#handle-upstream-constraint-drop) are out of preview.
+- **Faster prepared-statement execution**: A portal is no longer re-described on every execution, which removed a full planning pass per `SELECT` or DML and cut about 12% of `environmentd` CPU on a query with 50 bound parameters, and a transaction that runs many statements no longer searches portal names from the start, which made 10,000 single-row inserts in one transaction 75% faster.
+- **Fewer AWS STS requests for IAM-authenticated sources**: PostgreSQL and MySQL connections that authenticate to Amazon RDS and Aurora with an AWS IAM token now reuse the credentials of an `ASSUME ROLE ARN` connection across connection attempts instead of assuming the role again for each one, which took creating and starting a PostgreSQL source from 22 `AssumeRole` calls to 2, and a source reconnect from 8 to 0, so a mass reconnect is much less likely to hit the account's STS rate limit.
+- **Faster rehydration on Azure Blob Storage**: Dropping the segments of a fetched blob is cheaper, which in a quick test made rehydration from Azure Blob Storage about 30% faster.
+- **Read-only root filesystems in Self-Managed deployments**: With the security context enabled, the operator now runs `environmentd`, `clusterd`, `balancerd`, and the Console with `readOnlyRootFilesystem: true`, writing only to dedicated temporary volumes, which clears Trivy KSV-0014 for those pods; upgrading the operator rolls the existing `balancerd` and Console deployments, because their pod templates change.
+- **Self-Managed instances can keep their resource ID across a recreate**: A `Materialize` resource recreated during a restore can carry a `materialize.cloud/last-known-resource-id` annotation so the operator reuses the old resource ID, and so the names derived from it, instead of generating a new one; the operator validates the annotation's format and refuses an ID another resource already holds, and a malformed `materialize.cloud/last-known-active-generation` annotation now fails reconciliation with an error rather than panicking the operator.
+
+### Agent Skills {#v26.53-agent-skills}
+- **mz-debug-freshness and mz-optimize-memory**: Both skills now ask before running `EXPLAIN ANALYZE` and `mz_introspection` reads against a production replica, because those reads run as dataflows on the replica they read and can push the lag of its objects higher for a while, or risk a memory kill near the memory limit.
+
+### Guides {#v26.53-guides}
+- [Write functions with jq](/transform-data/user-defined-functions/jq/)
+- [VS Code extension](/developer-tools/vs-code/)
+
+### Bug Fixes {#v26.53-bug-fixes}
+- Fixed renaming a view or materialized view being rejected when the destination name appears in the view's own query even though the name was free, and fixed a rename rewriting the input names stored in that query, which left `SHOW CREATE VIEW` displaying an input under the wrong name.
+- Fixed `DELETE ... USING` resolving a reference to the target table at the wrong nesting depth, so a predicate can now refer to the intended target row from inside a subquery.
+- Fixed negative Avro `decimal` values whose coefficient needs a wider intermediate representation decoding as their positive magnitude.
+- Fixed chained list slices returning elements from outside a preceding slice when a later slice starts past that slice's end; such a slice now returns an empty list.
+- Fixed `COPY FROM STDIN` in CSV format being unable to read back a one-column `NULL` written by `COPY TO STDOUT`; a blank line is now a record when one column or none is copied, so a stray blank line in a one-column file becomes a row or an error instead of being skipped, `CR` and `LF` are rejected as the CSV quote character for `STDIN`, and a quoted first field following a byte-order mark now loads as an empty string rather than `NULL`.
+- Fixed the MCP developer endpoint's `query_system_catalog` tool matching relation names as text, which let a user schema named `information_schema`, or a quoted name such as `"MZ_CATALOG"`, make an approved query read a user object; the tool now binds every relation it reads to its built-in catalog ID.
+- Fixed a Self-Managed rollout that uses `ImmediatelyPromoteCausingDowntime` or `forcePromote` hanging, answering every promotion attempt with `cannot promote leader while initializing`, when `environmentd` restarted after the skip-catchup request was sent.
+- Fixed `mz-deploy stage` pointing at a cluster that was never created when the project's cluster name is not a bare identifier, and fixed an incremental stage failing when it recreated an index belonging to an unchanged object and the index collided with the production index of the same name.
+
 ## v26.52.0
 *Scheduled for release to Materialize Cloud: 2026-12-03* <br>
 *Released to Materialize Self-Managed: 2026-11-24* <br>

@@ -307,7 +307,7 @@ replicating and ignores the new column. Migrate whenever convenient.
 
    {{< note >}}
 
-   {{% include-headless "/headless/source-versioning-snapshotting-note" %}}
+   {{% include-headless "/headless/concurrent-snapshotting-note" %}}
 
    {{< /note >}}
 

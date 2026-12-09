@@ -16,11 +16,10 @@
 
 aiohttp==3.14.5
 black==26.10.1
-# Pulls in dependencies that make launchdarkly/cloud tests fail, keep for now
-boto3-stubs[ec2,iam,kinesis,s3,sqs,ssm,sts,s3tables]==1.44.2  # renovate: ignore
-boto3==1.44.2  # renovate: ignore
+boto3-stubs[ec2,iam,kinesis,s3,sqs,ssm,sts,s3tables]==1.44.19
+boto3==1.44.19
 click==8.5.1
-cryptography==50.0.2
+cryptography==51.0.0
 colored==2.3.2
 docker==7.2.0
 ec2instanceconnectcli==1.0.3
@@ -44,12 +43,12 @@ networkx-stubs==0.0.1
 # NOTE numpy 2.2.6 is required for Python 3.10 compatibility
 numpy==2.2.6; python_version < "3.11"  # renovate: ignore
 numpy==2.5.5; python_version >= "3.11"
-pandas==3.1.1
-pandas-stubs==3.1.0.261029
+pandas==3.1.2
+pandas-stubs==3.1.2.261202
 parameterized==0.9.0
 paramiko==5.1.0
 pdoc==16.0.0
-pg8000==1.31.6
+pg8000==1.31.7
 prettytable==3.19.0
 psutil==7.2.2
 psycopg==3.3.9
@@ -69,12 +68,12 @@ scipy==1.15.3; python_version < "3.11"  # renovate: ignore
 scipy==1.18.1; python_version >= "3.11"
 scipy-stubs==1.18.1.1
 semver==3.2.0
-shtab==1.13.0
+shtab==1.14.0
 sqlparse==0.6.1
 toml==0.10.2
 twine==7.0.0
 ty==1.0.0
-types-Markdown==3.11.3.20261122
+types-Markdown==3.11.4.20261128
 types-prettytable==3.4.2.6
 types-psutil==7.2.2.20261122
 types-PyMYSQL==1.2.4.20261122
@@ -88,7 +87,7 @@ yamllint==1.38.0
 # NOTE confluent-kafka only has wheels for a few python versions
 confluent-kafka==2.6.1; python_version < "3.13"  # renovate: ignore
 confluent-kafka[schema-registry]==2.16.2; python_version >= "3.13"
-fastavro==1.13.1
+fastavro==1.14.0
 websocket-client==1.9.2
 pyarrow-stubs==20.0.0.20260819
 pyarrow==26.0.1

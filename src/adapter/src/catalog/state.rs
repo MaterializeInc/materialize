@@ -2570,7 +2570,7 @@ impl CatalogState {
                     &SchemaSpecifier::Temporary,
                     conn_id,
                 )
-                .and_then(|schema| schema.items.get(&name.item))
+                .and_then(|schema| get_schema_entries(schema).get(&name.item))
             {
                 Some(id) => return Ok(self.get_entry(id)),
                 None => search_path.to_vec(),
@@ -3142,6 +3142,13 @@ impl CatalogState {
 
     pub fn get_comment_id_entry(&self, id: &CommentObjectId) -> Option<&CatalogEntry> {
         Self::comment_id_to_item_id(id).map(|id| self.get_entry(&id))
+    }
+
+    pub fn get_comment(&self, id: CommentObjectId, sub_component: Option<usize>) -> Option<&str> {
+        self.comments
+            .get_object_comments(id)
+            .and_then(|comments| comments.get(&sub_component))
+            .map(String::as_str)
     }
 
     pub fn comment_id_to_audit_log_name(

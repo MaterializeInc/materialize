@@ -1149,6 +1149,8 @@ pub fn create_new_client_config(
 /// Leaves the calling thread's OpenSSL error queue empty, see
 /// [`create_with_context`].
 pub fn create<T: FromClientConfig>(config: &ClientConfig) -> KafkaResult<T> {
+    // See `create_with_context`.
+    openssl::init();
     #[allow(clippy::disallowed_methods)]
     let client = config.create();
     drop(openssl::error::ErrorStack::get());
@@ -1163,6 +1165,11 @@ where
     C: ClientContext,
     T: FromClientConfigAndContext<C>,
 {
+    // NOTE: Initialize OpenSSL before librdkafka does. Its initialization
+    // registers an exit handler that double frees with librdkafka threads
+    // still exiting after rust-rdkafka's detached destroy. `openssl::init`
+    // registers none.
+    openssl::init();
     #[allow(clippy::disallowed_methods)]
     let client = config.create_with_context(context);
     // NOTE: librdkafka loads `ssl.ca.pem` by reading certificates until

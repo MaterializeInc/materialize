@@ -1,0 +1,15 @@
+{{- /*
+  A card for use inside `cards`. With `href`, a docs path such as
+  "/ingest-data/" or an absolute URL, the whole card is a link.
+
+  Usage:
+    {{< card title="Ingest data" href="/ingest-data/" >}}Body text.{{< /card >}}
+*/ -}}
+{{- $href := .Get "href" -}}
+{{- if hasPrefix $href "/" -}}{{- $href = strings.TrimPrefix "/" $href | relURL -}}{{- end -}}
+{{- $inner := printf `<span class="card__title">%s</span><span class="card__body">%s</span>` (.Get "title") (.Inner | $.Page.RenderString) | safeHTML -}}
+{{- if $href -}}
+<a class="card card--link" href="{{ $href }}">{{ $inner }}</a>
+{{- else -}}
+<div class="card">{{ $inner }}</div>
+{{- end -}}

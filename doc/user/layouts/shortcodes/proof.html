@@ -1,0 +1,46 @@
+{{- /*
+  A "Why Materialize" benefit: its explanation, then a customer proof panel
+  that compares each metric before and after Materialize, with a quote and a
+  link to the case study. The panel's content lives in
+  data/homepage/proof.yml under `name`.
+
+  Usage:
+    {{< proof name="bilt" >}}Markdown explanation.{{< /proof >}}
+*/ -}}
+{{- $name := .Get "name" -}}
+{{- $p := index hugo.Data.homepage.proof $name -}}
+{{- if not $p -}}{{- errorf "proof: no entry %q in data/homepage/proof.yml (%s)" $name .Position -}}{{- end -}}
+<div class="proof">
+  <div class="proof__text">{{ .Inner | $.Page.RenderString (dict "display" "block") }}</div>
+  <aside class="proof__panel" aria-label="{{ $p.customer }} customer story">
+    <div class="proof__customer">{{ $p.customer }}</div>
+    <div class="proof__body">
+    <div class="proof__evidence">
+    <div class="proof__compare" role="table" aria-label="{{ $p.customer }}, before and after Materialize">
+      <div class="proof__row proof__row--head" role="row">
+        <span role="columnheader" class="proof__label"><span class="visually-hidden">Metric</span></span>
+        <span role="columnheader" class="proof__colhead">Before</span>
+        <span aria-hidden="true"></span>
+        <span role="columnheader" class="proof__colhead proof__colhead--after">With Materialize</span>
+      </div>
+      {{- range $p.stats }}
+      <div class="proof__row" role="row">
+        <span role="rowheader" class="proof__label">{{ .label }}</span>
+        <span role="cell" class="proof__before">{{ .before }}</span>
+        <span class="proof__arrow" aria-hidden="true">&rarr;</span>
+        <span role="cell" class="proof__after">{{ .after }}</span>
+      </div>
+      {{- end }}
+    </div>
+    </div>
+    <figure class="proof__quote">
+      {{- with $p.summary }}
+      <p class="proof__summary">{{ . }}</p>
+      {{- end }}
+      <blockquote>{{ $p.quote }}</blockquote>
+      <figcaption>{{ $p.attribution }}</figcaption>
+      <a class="proof__link" href="{{ $p.url }}">Read the {{ $p.customer }} story&nbsp;&rarr;</a>
+    </figure>
+    </div>
+  </aside>
+</div>

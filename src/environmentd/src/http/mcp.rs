@@ -27,7 +27,8 @@
 //! dyncfg-gated. `list_data_products` and `get_data_products` are one tool, and
 //! either name works on the agent route and on `/api/mcp`.
 //!
-//! Data products are discovered via `mz_internal.mz_mcp_data_products` system view.
+//! The agent route discovers data products through `mz_internal.mz_mcp_data_products`,
+//! and `/api/mcp` through `mz_internal.mz_mcp_data_product_reads`.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -51,9 +52,11 @@ use mz_ore::cast::CastLossy;
 use mz_repr::namespaces::{self, SYSTEM_SCHEMAS};
 use mz_sql::names::ResolvedDatabaseSpecifier;
 use mz_sql::parse::{parse_item_name_with_limit, parse_with_limit};
+use mz_sql::plan::is_side_effecting_func_name;
 use mz_sql::session::metadata::SessionMetadata;
 use mz_sql::session::vars::{APPLICATION_NAME, Var, VarInput};
 use mz_sql_parser::ast::display::{AstDisplay, escaped_string_literal};
+use mz_sql_parser::ast::visit::{self, Visit};
 use mz_sql_parser::ast::visit_mut::{self, VisitMut};
 use mz_sql_parser::ast::{
     CteBlock, Function, Ident, Raw, RawItemName, ShowStatement, Statement, UnresolvedItemName,
@@ -66,7 +69,7 @@ use tracing::{debug, warn};
 
 use crate::http::AuthedClient;
 use crate::http::mcp_metrics::{McpCallStatus, McpMetrics, ToolCallGuard};
-use crate::http::sql::{SqlRequest, SqlResponse, SqlResult, execute_request};
+use crate::http::sql::{SqlError, SqlRequest, SqlResponse, SqlResult, execute_request};
 
 // To add a tool: a `ToolsCallParams` variant and its `route_name` arm, an entry in
 // `handle_tools_list`, a `handle_tools_call` arm, and a mention in each route's
@@ -316,6 +319,12 @@ fn decode_mcp_name(value: &str) -> Result<Cow<'_, str>, McpRequestError> {
 const DISCOVERY_QUERY: &str = "SELECT * FROM mz_internal.mz_mcp_data_products";
 const DETAILS_QUERY_PREFIX: &str =
     "SELECT * FROM mz_internal.mz_mcp_data_product_details WHERE object_name = ";
+const UNIFIED_DISCOVERY_QUERY: &str = "SELECT object_name, cluster, description \
+     FROM mz_internal.mz_mcp_data_product_reads ORDER BY object_name";
+/// Selects the columns of [`DataProductReadRow`], in its field order.
+const UNIFIED_DETAILS_QUERY_PREFIX: &str = "SELECT object_name, object_type, description, \
+     columns, cluster, uses_index, index_keys, hydration, faster_read_available \
+     FROM mz_internal.mz_mcp_data_product_reads WHERE object_name = ";
 
 /// MCP request errors, mapped to JSON-RPC error codes.
 #[derive(Debug, Error)]
@@ -326,7 +335,9 @@ enum McpRequestError {
     MethodNotFound(String),
     #[error("Tool not found: {0}")]
     ToolNotFound(String),
-    #[error("Data product not found: {0}")]
+    #[error(
+        "Data product not found: {0}. It may not exist, or your role may lack the privileges to read it."
+    )]
     DataProductNotFound(String),
     #[error("Query validation failed: {0}")]
     QueryValidationFailed(String),
@@ -358,6 +369,19 @@ impl McpRequestError {
             Self::InvalidRequest(_) => error_codes::INVALID_REQUEST,
             Self::ParseError(_) => error_codes::PARSE_ERROR,
         }
+    }
+
+    /// Whether this is a failed tool run, which `tools/call` answers with an
+    /// `isError` result so the model reads the message and can correct its
+    /// call. The MCP spec keeps JSON-RPC errors for protocol problems, such as
+    /// an unknown tool or malformed params.
+    fn is_tool_error(&self) -> bool {
+        matches!(
+            self,
+            Self::DataProductNotFound(_)
+                | Self::QueryValidationFailed(_)
+                | Self::QueryExecutionFailed(_)
+        )
     }
 
     fn error_type(&self) -> &'static str {
@@ -841,9 +865,20 @@ const READ_ONLY_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
 #[derive(Debug, Serialize)]
 struct ToolContentResult {
     content: Vec<ContentBlock>,
-    /// Always `false`: tool failures surface as JSON-RPC errors instead.
     #[serde(rename = "isError")]
     is_error: bool,
+}
+
+impl ToolContentResult {
+    fn error(err: McpRequestError) -> McpResult {
+        McpResult::ToolContent(ToolContentResult {
+            content: vec![ContentBlock {
+                content_type: "text".to_string(),
+                text: err.to_string(),
+            }],
+            is_error: true,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1197,6 +1232,7 @@ async fn handle_mcp_request(
     }
 
     let request_id = request.id.clone().unwrap_or(serde_json::Value::Null);
+    let is_tools_call = matches!(request.method, McpMethod::ToolsCall(_));
 
     // The transport leaves header rules for notification POSTs undefined, so
     // only requests are checked. A failed check is transport validation, so it
@@ -1242,14 +1278,18 @@ async fn handle_mcp_request(
                 timeout = ?request_timeout,
                 "MCP request timed out",
             );
-            let response = McpResponse::error(
-                request_id,
-                McpRequestError::QueryExecutionFailed(format!(
-                    "Request timed out after {} seconds.",
-                    request_timeout.as_secs(),
-                ))
-                .into(),
-            );
+            let err = McpRequestError::QueryExecutionFailed(format!(
+                "Request timed out after {} seconds.",
+                request_timeout.as_secs(),
+            ));
+            let response = if is_tools_call {
+                McpResponse::success(
+                    request_id,
+                    ToolContentResult::error(err).into_body(protocol, endpoint_type),
+                )
+            } else {
+                McpResponse::error(request_id, err.into())
+            };
             (response, McpCallStatus::Timeout)
         }
     };
@@ -1352,7 +1392,14 @@ async fn handle_mcp_request_inner(
             ) {
                 warn!(error = %e, method = %request.method, "MCP method execution failed");
             }
-            McpResponse::error(request_id, e.into())
+            if matches!(request.method, McpMethod::ToolsCall(_)) && e.is_tool_error() {
+                McpResponse::success(
+                    request_id,
+                    ToolContentResult::error(e).into_body(protocol, endpoint_type),
+                )
+            } else {
+                McpResponse::error(request_id, e.into())
+            }
         }
     };
 
@@ -1524,13 +1571,14 @@ You are connected to the Materialize MCP server. It reads data products and the 
 
 Tools:
 - list_data_products: the data products your role can read. Start here.
-- get_data_product_details: one data product's columns, its cluster, and its `hydration`.
+- get_data_product_details: one data product's columns and how to read it.
 - query: read-only SELECT, SHOW, or EXPLAIN against anything your role can read, data products and system catalog alike.
 
 Reading data products:
-- Pass the `cluster` from get_data_product_details to query, so indexed reads hit the arrangement. Prefer indexed objects (served from memory) over unindexed materialized views (read from persistent storage).
-- A null `cluster` means your role lacks USAGE on that cluster. Omit `cluster`, and the query runs on your session's default cluster.
-- Check `hydration` before reading. Reads never return partial data: a read of a product that is not hydrated blocks until the dataflow catches up, and may hit the request timeout. If `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the cluster has no replicas and the read cannot make progress until one is added.
+- Pass `read.cluster` from get_data_product_details to query. It is the cluster where the read uses an index.
+- A null `read.cluster` means the read uses a materialized view's stored results. Omit `cluster`.
+- Check `read.hydration` before reading. Reads never return partial data: a read of a product that is not hydrated blocks until the dataflow catches up, and may hit the request timeout. If `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the cluster has no replicas and the read cannot make progress until one is added.
+- `read.faster_read_available` means an index on the product exists on a cluster your role cannot use. If reads are slow, an admin can grant access to it.
 
 System catalog:
 - Write system object names with their schema, for example mz_internal.mz_source_statuses. query does not add the system schemas to the search path.
@@ -1588,6 +1636,8 @@ fn handle_discover(
 }
 
 const DATA_PRODUCTS_DESCRIPTION: &str = "Discover all available real-time data views (data products) that represent business entities like customers, orders, products, etc. Each data product provides fresh, queryable data with defined schemas. Use this first to see what data is available before querying specific information.";
+
+const UNIFIED_DATA_PRODUCT_DETAILS_DESCRIPTION: &str = "Get one data product's columns and how to read it. `read.cluster` is the cluster to pass to `query`, one your role can use with an index on the product. A null `read.cluster` means the read uses a materialized view's stored results: omit `cluster`. The server picks a hydrated read first, and at equal readiness an index over stored results. `read.uses_index` says whether the read is served from an index, and `read.index_keys` lists each index's key columns. `read.hydration` (`{hydrated, replica_count, hydrated_replica_count}`) describes that read. Reads never return partial data: if `hydrated` is false and `replica_count` is greater than 0, wait and retry. If `replica_count` is 0, the read cannot make progress until a replica is added. `read.faster_read_available` is true when an index on the product exists on a cluster your role cannot use.";
 
 const DATA_PRODUCT_DETAILS_DESCRIPTION: &str = "Get the complete schema and structure of a specific data product, plus a `hydration` object reporting whether the dataflow is ready across the cluster's replicas (`{hydrated, replica_count, hydrated_replica_count}`). This shows you exactly what fields are available, their types, and what data you can query. Reads never return partial data, so check `hydration` before reading: if `hydrated` is false and `replica_count` is greater than 0 the dataflow is still warming up (a read would block until it catches up, possibly hitting the request timeout), so wait and retry; if `replica_count` is 0 the cluster has no replicas and the read cannot make progress until one is added.";
 
@@ -1699,7 +1749,7 @@ fn handle_tools_list(
             ToolDefinition {
                 name: "get_data_product_details".to_string(),
                 title: Some("Get Data Product Details".to_string()),
-                description: DATA_PRODUCT_DETAILS_DESCRIPTION.to_string(),
+                description: UNIFIED_DATA_PRODUCT_DETAILS_DESCRIPTION.to_string(),
                 input_schema: json!({
                     "type": "object",
                     "properties": {
@@ -1809,14 +1859,18 @@ async fn handle_tools_call(
     let mut guard = ToolCallGuard::new(metrics, endpoint_type.as_label(), tool_name.to_string());
 
     let result = match (endpoint_type, params) {
-        (
-            McpEndpointType::Agent | McpEndpointType::Unified,
-            ToolsCallParams::GetDataProducts(_),
-        ) => get_data_products(client, max_response_size).await,
-        (
-            McpEndpointType::Agent | McpEndpointType::Unified,
-            ToolsCallParams::GetDataProductDetails(p),
-        ) => get_data_product_details(client, &p.name, max_response_size).await,
+        (McpEndpointType::Agent, ToolsCallParams::GetDataProducts(_)) => {
+            get_data_products(client, max_response_size).await
+        }
+        (McpEndpointType::Agent, ToolsCallParams::GetDataProductDetails(p)) => {
+            get_data_product_details(client, &p.name, max_response_size).await
+        }
+        (McpEndpointType::Unified, ToolsCallParams::GetDataProducts(_)) => {
+            list_data_products(client, max_response_size).await
+        }
+        (McpEndpointType::Unified, ToolsCallParams::GetDataProductDetails(p)) => {
+            get_data_product_read_details(client, &p.name, max_response_size).await
+        }
         (McpEndpointType::Agent, ToolsCallParams::ReadDataProduct(_))
             if !read_data_product_tool_enabled =>
         {
@@ -1931,7 +1985,7 @@ fn select_single_rows(
                 rows = Some(r);
             }
             SqlResult::Err { error, .. } => {
-                return Err(McpRequestError::QueryExecutionFailed(error.message));
+                return Err(McpRequestError::QueryExecutionFailed(sql_error_text(error)));
             }
             SqlResult::Ok { .. } => continue,
         }
@@ -1940,6 +1994,19 @@ fn select_single_rows(
     rows.ok_or_else(|| {
         McpRequestError::QueryExecutionFailed("Query did not return any results".to_string())
     })
+}
+
+/// The error's message with its DETAIL line, as psql prints it. The detail often
+/// names what to fix, such as the privilege a role lacks.
+// NOTE: The HINT is left out. Hints are written for pgwire sessions, for example
+// "Use `SET cluster_replica = ...`", which the MCP tools refuse to run.
+fn sql_error_text(error: SqlError) -> String {
+    let mut text = error.message;
+    if let Some(detail) = error.detail {
+        text.push_str("\nDETAIL: ");
+        text.push_str(&detail);
+    }
+    text
 }
 
 /// Serialize rows to JSON and enforce the response size cap.
@@ -1955,7 +2022,11 @@ fn format_rows_response(
     // verbatim, so the outer array is pretty-printed while rows stay compact.
     let text =
         serde_json::to_string_pretty(&rows).map_err(|e| McpRequestError::Internal(anyhow!(e)))?;
+    text_response(text, max_size)
+}
 
+/// Wraps `text` as tool content, failing when it exceeds `max_size` bytes.
+fn text_response(text: String, max_size: usize) -> Result<McpResult, McpRequestError> {
     if text.len() > max_size {
         return Err(McpRequestError::QueryExecutionFailed(format!(
             "Response size ({} bytes) exceeds the {} byte limit. \
@@ -2001,6 +2072,106 @@ async fn get_data_product_details(
     }
 
     format_rows_response(rows, max_response_size)
+}
+
+async fn list_data_products(
+    client: &mut AuthedClient,
+    max_response_size: usize,
+) -> Result<McpResult, McpRequestError> {
+    let rows = execute_sql(client, UNIFIED_DISCOVERY_QUERY).await?;
+    format_rows_response(rows, max_response_size)
+}
+
+/// A row of [`UNIFIED_DETAILS_QUERY_PREFIX`].
+#[derive(Deserialize)]
+struct DataProductReadRow(
+    String,
+    String,
+    Option<String>,
+    serde_json::Value,
+    Option<String>,
+    bool,
+    Vec<Vec<String>>,
+    serde_json::Value,
+    bool,
+);
+
+/// The `/api/mcp` shape of `get_data_product_details`.
+#[derive(Serialize)]
+struct DataProductReadDetails {
+    name: String,
+    #[serde(rename = "type")]
+    object_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    columns: serde_json::Value,
+    read: DataProductRead,
+}
+
+#[derive(Serialize)]
+struct DataProductRead {
+    cluster: Option<String>,
+    uses_index: bool,
+    index_keys: Vec<Vec<String>>,
+    hydration: serde_json::Value,
+    faster_read_available: bool,
+}
+
+impl From<DataProductReadRow> for DataProductReadDetails {
+    fn from(row: DataProductReadRow) -> Self {
+        let DataProductReadRow(
+            name,
+            object_type,
+            description,
+            columns,
+            cluster,
+            uses_index,
+            index_keys,
+            hydration,
+            faster_read_available,
+        ) = row;
+        DataProductReadDetails {
+            name,
+            object_type,
+            description,
+            columns,
+            read: DataProductRead {
+                cluster,
+                uses_index,
+                index_keys,
+                hydration,
+                faster_read_available,
+            },
+        }
+    }
+}
+
+async fn get_data_product_read_details(
+    client: &mut AuthedClient,
+    name: &str,
+    max_response_size: usize,
+) -> Result<McpResult, McpRequestError> {
+    let query = format!(
+        "{}{}",
+        UNIFIED_DETAILS_QUERY_PREFIX,
+        escaped_string_literal(name)
+    );
+    let rows = execute_sql(client, &query).await?;
+    let row = match rows.as_slice() {
+        [] => return Err(McpRequestError::DataProductNotFound(name.to_string())),
+        [row] => row,
+        _ => {
+            return Err(McpRequestError::Internal(anyhow!(
+                "mz_mcp_data_product_reads returned {} rows for {name}",
+                rows.len()
+            )));
+        }
+    };
+    let row: DataProductReadRow =
+        serde_json::from_str(row.get()).map_err(|e| McpRequestError::Internal(anyhow!(e)))?;
+    let text = serde_json::to_string_pretty(&DataProductReadDetails::from(row))
+        .map_err(|e| McpRequestError::Internal(anyhow!(e)))?;
+    text_response(text, max_response_size)
 }
 
 /// Parses a data product name and returns it safely quoted for SQL interpolation.
@@ -2170,10 +2341,52 @@ fn validate_readonly_query(sql: &str) -> Result<(), McpRequestError> {
         | Statement::ExplainTimestamp(_)
         | Statement::ExplainSinkSchema(_)
         | Statement::ExplainAnalyzeObject(_)
-        | Statement::ExplainAnalyzeCluster(_) => Ok(()),
-        _ => Err(McpRequestError::QueryValidationFailed(
-            "Only SELECT, SHOW, and EXPLAIN statements are allowed".to_string(),
-        )),
+        | Statement::ExplainAnalyzeCluster(_) => {}
+        _ => {
+            return Err(McpRequestError::QueryValidationFailed(
+                "Only SELECT, SHOW, and EXPLAIN statements are allowed".to_string(),
+            ));
+        }
+    }
+
+    // A SELECT of a side-effecting function such as `pg_cancel_backend` plans
+    // to `Plan::SideEffectingFunc`, which `BEGIN READ ONLY` does not block.
+    let mut finder = SideEffectingCallFinder::default();
+    finder.visit_statement(&stmt.ast);
+    if !finder.rejected.is_empty() {
+        return Err(McpRequestError::QueryValidationFailed(format!(
+            "Query calls functions with side effects or by ID: {}. Only read-only queries are allowed.",
+            finder.rejected.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Collects calls to side-effecting functions, and calls that name a function
+/// by ID.
+///
+/// NOTE: Materialize has no user-defined functions, so a function name always
+/// refers to a builtin and its last part identifies it. Revisit this check if
+/// `CREATE FUNCTION` is ever added.
+#[derive(Default)]
+struct SideEffectingCallFinder {
+    rejected: Vec<String>,
+}
+
+impl<'ast> Visit<'ast, Raw> for SideEffectingCallFinder {
+    fn visit_function(&mut self, function: &'ast Function<Raw>) {
+        let rejected = match &function.name {
+            // The name in `[<id> AS <name>]` need not be the function's name.
+            RawItemName::Id(..) => true,
+            RawItemName::Name(name) => name
+                .0
+                .last()
+                .is_some_and(|ident| is_side_effecting_func_name(ident.as_str())),
+        };
+        if rejected {
+            self.rejected.push(function.name.to_ast_string_simple());
+        }
+        visit::visit_function(self, function);
     }
 }
 
@@ -2539,6 +2752,29 @@ mod tests {
         }
     }
 
+    #[mz_ore::test]
+    fn test_select_single_rows_keeps_detail_drops_hint() {
+        let error = SqlResult::Err {
+            error: SqlError {
+                message: "permission denied for TABLE \"t\"".to_string(),
+                code: "42501".to_string(),
+                detail: Some("The 'r' role needs SELECT privileges on TABLE \"t\"".to_string()),
+                hint: Some("Ask an administrator.".to_string()),
+                position: None,
+            },
+            notices: vec![],
+        };
+        let err = select_single_rows(vec![error]).unwrap_err();
+        match err {
+            McpRequestError::QueryExecutionFailed(msg) => assert_eq!(
+                msg,
+                "permission denied for TABLE \"t\"\n\
+                 DETAIL: The 'r' role needs SELECT privileges on TABLE \"t\""
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
     /// The DNS-rebinding defense: a disallowed `Origin` is rejected with 403,
     /// an allowed one passes, and a missing one passes (non-browser clients).
     #[mz_ore::test]
@@ -2671,6 +2907,24 @@ mod tests {
         assert!(validate_readonly_query("DELETE FROM t").is_err());
         assert!(validate_readonly_query("CREATE TABLE t (a INT)").is_err());
         assert!(validate_readonly_query("DROP TABLE t").is_err());
+    }
+
+    #[mz_ore::test]
+    fn test_validate_readonly_query_rejects_side_effecting_functions() {
+        for sql in [
+            "SELECT pg_cancel_backend(1)",
+            "SELECT pg_catalog.pg_cancel_backend(1)",
+            "SELECT materialize.pg_catalog.pg_cancel_backend(1)",
+            r#"SELECT "pg_cancel_backend"(1)"#,
+            "SELECT [s1 AS pg_catalog.abs](1)",
+            "SELECT * FROM mz_tables WHERE pg_cancel_backend(1)",
+            "SELECT (SELECT pg_cancel_backend(1))",
+            "EXPLAIN SELECT pg_cancel_backend(1)",
+        ] {
+            let err = validate_readonly_query(sql).expect_err(sql).to_string();
+            assert!(err.contains("side effects"), "{sql}: {err}");
+        }
+        assert!(validate_readonly_query("SELECT abs(-1), pg_backend_pid()").is_ok());
     }
 
     #[mz_ore::test]

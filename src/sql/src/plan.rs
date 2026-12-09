@@ -120,7 +120,7 @@ pub use query::{
     ExprContext, QueryContext, QueryLifetime, is_supported_collation, scalar_type_from_catalog,
 };
 pub use scope::Scope;
-pub use side_effecting_func::SideEffectingFunc;
+pub use side_effecting_func::{SideEffectingFunc, is_side_effecting_func_name};
 pub use statement::ddl::{
     AlterSourceAddSubsourceOptionExtracted, METRIC_SINK_CURATED_PREFIX_MARKER,
     MySqlConfigOptionExtracted, PgConfigOptionExtracted, PlannedAlterRoleOption,

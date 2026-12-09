@@ -42,6 +42,7 @@ use mz_ore::str::StrExt;
 use mz_ore::{assert_none, assert_ok, instrument, soft_assert_eq_or_log, soft_assert_or_log};
 use mz_pgcopy::{
     CopyCsvFormatParams, CopyFormatParams, CopyTextFormatParams, csv_blank_line_is_record,
+    ends_with_escape,
 };
 use mz_pgwire_common::{
     ConnectionCounter, Cursor, ErrorResponse, Format, FrontendMessage, Severity, VERSION_3,
@@ -2168,7 +2169,11 @@ where
         self.send_parameter_statuses(reverted_parameters).await?;
         let txn_state = self.adapter_client.session().transaction().into();
         self.send(BackendMessage::ReadyForQuery(txn_state)).await?;
-        self.flush().await
+        let state = self.flush().await?;
+        // The connection may now sit unused in a pool, so give back buffers that grew for a large
+        // message. The next statement that needs one pays to regrow it.
+        self.conn.release_large_buffers();
+        Ok(state)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3597,6 +3602,8 @@ struct CopyRowScanner {
     end_marker_end: Option<usize>,
     // Start of the current CSV record, including any bytes read in prior messages.
     record_start: usize,
+    // Whether a backslash before an LF keeps the LF in the row.
+    text_escapes: bool,
     csv: Option<CsvScanState>,
 }
 
@@ -3640,6 +3647,7 @@ impl CopyRowScanner {
             last_row_end: None,
             end_marker_end: None,
             record_start: 0,
+            text_escapes: matches!(params, CopyFormatParams::Text(p) if p.delimiter != b'\\'),
             csv,
         }
     }
@@ -3714,19 +3722,19 @@ impl CopyRowScanner {
             }
         } else {
             let mut row_start = self.last_row_end.unwrap_or(0);
-            for (offset, b) in data[self.scan_pos..].iter().enumerate() {
-                if *b == b'\n' {
-                    let row_end = self.scan_pos + offset + 1;
-                    self.last_row_end = Some(row_end);
-                    if self.end_marker_end.is_none() {
-                        let row = &data[row_start..row_end];
-                        if row.get(0..2) == Some(b"\\.") {
-                            self.end_marker_end = Some(row_end);
-                            break;
-                        }
-                    }
-                    row_start = row_end;
+            for offset in memchr::memchr_iter(b'\n', &data[self.scan_pos..]) {
+                let row_end = self.scan_pos + offset + 1;
+                let row = &data[row_start..row_end];
+                let end_marker = self.end_marker_end.is_none() && row.starts_with(br"\.");
+                if !end_marker && self.text_escapes && ends_with_escape(&row[..row.len() - 1]) {
+                    continue;
                 }
+                self.last_row_end = Some(row_end);
+                if end_marker {
+                    self.end_marker_end = Some(row_end);
+                    break;
+                }
+                row_start = row_end;
             }
         }
 
@@ -3913,6 +3921,33 @@ mod test {
             let mut data = format!("{row}\n{row}").into_bytes();
             scanner.scan_new_bytes(&mut data);
             assert_eq!(scanner.last_row_end(), Some(row.len() + 1));
+        }
+    }
+
+    #[mz_ore::test]
+    fn test_copy_text_row_boundaries() {
+        for (delimiter, row) in [
+            (b'\t', &b"NULLsuffix\\\ncontinued\\\\\n"[..]),
+            (b'\t', b"a\\\tb\\\nc\\\ncontinued\n"),
+            (b'\\', b"a\\\n"),
+        ] {
+            let params = CopyFormatParams::Text(CopyTextFormatParams {
+                delimiter,
+                ..Default::default()
+            });
+            let mut scanner = CopyRowScanner::new(&params, 1);
+            for end in 1..=row.len() {
+                scanner.scan_new_bytes(&mut row[..end].to_vec());
+                assert_eq!(
+                    scanner.last_row_end(),
+                    (end == row.len()).then_some(end),
+                    "{row:?} at {end}"
+                );
+            }
+            scanner.on_split(row.len());
+            let marker = b"\\.suffix\\\n";
+            scanner.scan_new_bytes(&mut marker.to_vec());
+            assert_eq!(scanner.end_marker_end(), Some(marker.len()));
         }
     }
 

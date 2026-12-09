@@ -39,7 +39,7 @@ SERVICES = [
         "polaris-proxy",
         {
             # renovate: datasource=docker depName=python versioning=docker
-            "image": "python:3.11-slim@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535",
+            "image": "python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e",
             "command": ["python", "-u", "polaris_proxy.py"],
             "working_dir": "/workdir",
             "volumes": [".:/workdir"],
@@ -294,6 +294,31 @@ def workflow_restart_nested_column(c: Composition) -> None:
         "--var=aws-endpoint=minio:9000",
         "restart-nested-column-verify.td",
     )
+
+
+def workflow_restart_after_alter_sink(c: Composition) -> None:
+    """A sink restart that is still looking up its as-of when an ALTER SINK
+    arrives must not bring back the definition the ALTER replaced. Here the
+    replaced definition does not match the table's schema, so bringing it back
+    suspends the sink for good."""
+    with c.override(
+        Materialized(
+            depends_on=["minio"],
+            sanity_restart=False,
+            # The second rendering of the sink fails, and the restart that
+            # follows spends 6s looking up its as-of.
+            environment_extra=[
+                "FAILPOINTS=iceberg_sink_creation_error=1*off->1*return->off;sink_frontier_lookup_delay=return(6000)"
+            ],
+        )
+    ):
+        key = _setup(c)
+
+        c.run_testdrive_files(
+            f"--var=s3-access-key={key}",
+            "--var=aws-endpoint=minio:9000",
+            "restart-after-alter-sink.td",
+        )
 
 
 def workflow_alter_table_add_column(c: Composition) -> None:
@@ -941,6 +966,16 @@ def workflow_large_upsert_batch(c: Composition) -> None:
         f"--var=s3-access-key={key}",
         "--var=aws-endpoint=minio:9000",
         "large-upsert-batch.td",
+    )
+
+
+def workflow_row_batches(c: Composition) -> None:
+    key = _setup(c)
+
+    c.run_testdrive_files(
+        f"--var=s3-access-key={key}",
+        "--var=aws-endpoint=minio:9000",
+        "row-batches.td",
     )
 
 

@@ -22,7 +22,7 @@ use mz_ore::error::ErrorExt;
 use mz_ore::num::NonNeg;
 use mz_ore::soft_panic_or_log;
 use mz_ore::str::separated;
-use mz_pgcopy::{CopyCsvFormatParams, CopyFormatParams, CopyTextFormatParams};
+use mz_pgcopy::{CopyCsvFormatParams, CopyFormatParams, CopyTextFormatParams, ends_with_escape};
 use mz_repr::adt::numeric::NumericMaxScale;
 use mz_repr::bytes::ByteSize;
 use mz_repr::explain::{ExplainConfig, ExplainFormat};
@@ -2051,10 +2051,22 @@ fn plan_copy_from(
             only_available_with_csv(options.header, "HEADER")?;
             let delimiter =
                 extract_byte_param_value(options.delimiter, "delimiter")?.unwrap_or(b'\t');
+            if matches!(delimiter, b'\r' | b'\n') {
+                sql_bail!("COPY delimiter cannot be newline or carriage return");
+            }
             let null = match options.null {
                 Some(null) => Cow::from(null),
                 None => Cow::from("\\N"),
             };
+            if null.contains(['\r', '\n']) {
+                sql_bail!("COPY null representation cannot use newline or carriage return");
+            }
+            // The marker's last backslash would escape the delimiter or newline that ends its
+            // field. The decoder matches the marker anyway, but the row scanner in pgwire
+            // continues the row.
+            if ends_with_escape(null.as_bytes()) {
+                sql_bail!("COPY null representation cannot end with an unescaped backslash");
+            }
             CopyFormatParams::Text(CopyTextFormatParams { null, delimiter })
         }
         CopyFormat::Csv => {
