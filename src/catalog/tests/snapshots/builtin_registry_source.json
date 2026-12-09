@@ -13,6 +13,7 @@
     "JsonbAgg": {"display":"jsonb_agg","sqlfunc_decl":null,"body_fingerprint":null},
     "JsonbObjectAgg": {"display":"jsonb_object_agg","sqlfunc_decl":null,"body_fingerprint":null},
     "LagLead": {"display":"lag","sqlfunc_decl":null,"body_fingerprint":null},
+    "LagLead[constant_args]": {"display":"lag","sqlfunc_decl":null,"body_fingerprint":null},
     "LagLead[lead]": {"display":"lead","sqlfunc_decl":null,"body_fingerprint":null},
     "LastValue": {"display":"last_value","sqlfunc_decl":null,"body_fingerprint":null},
     "ListConcat": {"display":"list_agg","sqlfunc_decl":null,"body_fingerprint":null},

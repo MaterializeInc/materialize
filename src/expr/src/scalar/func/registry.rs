@@ -49,7 +49,10 @@ use mz_repr::adt::numeric::NumericMaxScale;
 use mz_repr::adt::regex::Regex;
 use mz_repr::adt::timestamp::TimestampPrecision;
 use mz_repr::adt::varchar::VarCharMaxLength;
-use mz_repr::{ColumnName, Datum, Row, SqlColumnType, SqlRelationType, SqlScalarType, StableRow};
+use mz_repr::{
+    ColumnName, Datum, ReprScalarType, Row, SqlColumnType, SqlRelationType, SqlScalarType,
+    StableRow,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -60,8 +63,8 @@ use crate::func::variadic::{
 };
 use crate::func::*;
 use crate::{
-    AggregateFunc, AnalyzedRegex, AnalyzedRegexOpts, BinaryFunc, ColumnOrder, LagLeadType,
-    MirScalarExpr, TableFunc, UnaryFunc, VariadicFunc, WindowFrame, WindowFrameBound,
+    AggregateFunc, AnalyzedRegex, AnalyzedRegexOpts, BinaryFunc, ColumnOrder, ConstantLagLeadArgs,
+    LagLeadType, MirScalarExpr, TableFunc, UnaryFunc, VariadicFunc, WindowFrame, WindowFrameBound,
     WindowFrameUnits, like_pattern,
 };
 
@@ -1342,6 +1345,7 @@ fn aggregate_samples() -> Vec<Sample<AggregateFunc>> {
         order_by: order_by(),
         lag_lead,
         ignore_nulls: false,
+        constant_args: None,
     };
     // Order-sensitive aggregates take a record of the aggregated value and
     // the ORDER BY columns. The ORDER BY column's type differs from every
@@ -1455,6 +1459,22 @@ fn aggregate_samples() -> Vec<Sample<AggregateFunc>> {
             window_input(lag_lead_args.clone()),
         )
         .labeled("lead"),
+        // With a constant offset and default hoisted into the payload, the
+        // encoded arguments are the value alone.
+        aggregate(
+            AggregateFunc::LagLead {
+                order_by: order_by(),
+                lag_lead: LagLeadType::Lag,
+                ignore_nulls: false,
+                constant_args: ConstantLagLeadArgs::new(
+                    Datum::Int32(1),
+                    Datum::String("d"),
+                    ReprScalarType::String,
+                ),
+            },
+            window_input(SqlScalarType::String),
+        )
+        .labeled("constant_args"),
         aggregate(
             AggregateFunc::FirstValue {
                 order_by: order_by(),
