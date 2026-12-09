@@ -26,6 +26,7 @@ use mz_controller::clusters::{ClusterRole, ClusterStatus, ReplicaConfig, Replica
 use mz_controller_types::{ClusterId, ReplicaId};
 use mz_expr::{MirScalarExpr, OptimizedMirRelationExpr};
 use mz_ore::collections::CollectionExt;
+use mz_ore::secure::SecureString;
 use mz_repr::adt::mz_acl_item::{AclMode, MzAclItem, PrivilegeMap};
 use mz_repr::network_policy_id::NetworkPolicyId;
 use mz_repr::optimize::OptimizerFeatureOverrides;
@@ -298,10 +299,10 @@ impl UpdateFrom<durable::Role> for Role {
     }
 }
 
-#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleAuth {
     pub role_id: RoleId,
-    pub password_hash: Option<String>,
+    pub password_hash: Option<SecureString>,
     pub updated_at: u64,
 }
 

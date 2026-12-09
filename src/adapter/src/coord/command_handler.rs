@@ -29,7 +29,6 @@ use mz_catalog::memory::objects::{
     CatalogItem, DataSourceDesc, Role, Source, Table, TableDataSource,
 };
 use mz_ore::cast::CastFrom;
-use mz_ore::secure::SecureString;
 use mz_ore::task;
 use mz_ore::tracing::OpenTelemetryContext;
 use mz_ore::{instrument, soft_panic_or_log};
@@ -666,7 +665,7 @@ impl Coordinator {
         let real_hash = role_auth
             .as_ref()
             .and_then(|auth| auth.password_hash.as_ref());
-        let hash_ref = real_hash.map(|s| s.as_str()).unwrap_or(&mock_hash);
+        let hash_ref = real_hash.map(|s| s.unsecure()).unwrap_or(&mock_hash);
 
         match mz_auth::hash::sasl_verify(hash_ref, &proof, &auth_message) {
             Ok(verifier) => {
@@ -737,7 +736,7 @@ impl Coordinator {
         match role_auth {
             Some(auth) if auth.password_hash.is_some() => {
                 let hash = auth.password_hash.as_ref().expect("checked above");
-                match mz_auth::hash::scram256_parse_opts(hash) {
+                match mz_auth::hash::scram256_parse_opts(hash.unsecure()) {
                     Ok(opts) => {
                         let _ = tx.send(Ok(SASLChallengeResponse {
                             iteration_count: mz_ore::cast::u32_to_usize(opts.iterations.get()),
@@ -802,7 +801,7 @@ impl Coordinator {
 
         if let Some(auth) = role_auth {
             if let Some(hash) = &auth.password_hash {
-                let hash = SecureString::from(hash.as_str());
+                let hash = hash.clone();
                 let rehash = self.pending_password_rehash(auth.role_id, &hash);
                 task::spawn_blocking(
                     || "auth-check-hash",
