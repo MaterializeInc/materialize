@@ -22,19 +22,19 @@ Enterprises including Notion, Bilt Rewards, General Mills, Mercari and Crane Wor
 Materialize to handle:
 
 {{< cards >}}
-{{< card title="Live business objects for context layers" >}}
+{{< card title="Live business objects for context layers" href="/fundamentals/architecture-patterns/live-context-graph/" >}}
 Turn the data siloed across your microservices into business objects that
 agents and apps can use, kept up to date as the data changes.
 {{< /card >}}
-{{< card title="Proactive agents" >}}
+{{< card title="Proactive agents" href="/fundamentals/architecture-patterns/proactive-agents/" >}}
 Define business events in SQL. Materialize pushes each one the moment it
 happens, so agents wake up when the business needs them instead of polling.
 {{< /card >}}
-{{< card title="Vector search pipelines" >}}
+{{< card title="Vector search pipelines" href="/fundamentals/architecture-patterns/search-index/" >}}
 Keep search and vector indexes current as operational data changes, without
 rebuilding them.
 {{< /card >}}
-{{< card title="Query offload" >}}
+{{< card title="Query offload" href="/fundamentals/architecture-patterns/query-offload/" >}}
 Move the heavy, joined queries that agents and apps run off the databases that
 run your business.
 {{< /card >}}
